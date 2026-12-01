@@ -6,6 +6,7 @@ import {
   computeCredentialFingerprint,
   constantTimeEqualUtf8,
   createDefaultMessengerTransport,
+  createSuppressedDeliveryResult,
   DEFAULT_PROVIDER_METADATA,
   extractActionCommandFromCallback,
   MessengerAdapterError,
@@ -19,7 +20,9 @@ import {
   type OutboundDeliveryRequest,
   type OutboundDeliveryResult,
   parseWebhookJsonBody,
+  prepareOutboundDeliveryRequest,
   renderCardFallbackText,
+  resolveDeliverableOutboundRequest,
   sanitizeSecretError,
   toSafeEnvelopeId,
 } from "./connector-types";
@@ -294,20 +297,28 @@ export class TelegramChannelAdapter implements MessengerConnector {
   }
 
   formatOutboundPayload(request: OutboundDeliveryRequest): Readonly<Record<string, unknown>> {
-    assertSafeOutboundContent(request);
-    const text = request.card ? renderCardFallbackText(request.card) : (request.text ?? "");
+    const normalized = resolveDeliverableOutboundRequest(request);
+    return this.formatNormalizedOutboundPayload(normalized);
+  }
+
+  private formatNormalizedOutboundPayload(
+    normalized: OutboundDeliveryRequest,
+  ): Readonly<Record<string, unknown>> {
+    const text = normalized.card
+      ? renderCardFallbackText(normalized.card)
+      : (normalized.text ?? "");
     const payload: Record<string, unknown> = {
-      chat_id: decodeTelegramChatId(request.channelId),
+      chat_id: decodeTelegramChatId(normalized.channelId),
       text,
       disable_web_page_preview: true,
     };
-    if (request.threadId && /^\d+$/.test(request.threadId)) {
-      payload.message_thread_id = Number(request.threadId);
+    if (normalized.threadId && /^\d+$/.test(normalized.threadId)) {
+      payload.message_thread_id = Number(normalized.threadId);
     }
-    if (request.card?.buttons && request.card.buttons.length > 0) {
+    if (normalized.card?.buttons && normalized.card.buttons.length > 0) {
       payload.reply_markup = {
         inline_keyboard: [
-          request.card.buttons.map((button) => ({
+          normalized.card.buttons.map((button) => ({
             text: button.label.slice(0, 64),
             callback_data: truncateCallbackData(`approve:${button.actionId}`),
           })),
@@ -318,9 +329,19 @@ export class TelegramChannelAdapter implements MessengerConnector {
   }
 
   async sendMessage(request: OutboundDeliveryRequest): Promise<OutboundDeliveryResult> {
-    const payload = this.formatOutboundPayload(request);
-    const url = `${this.apiBaseUrl}/bot${this.botToken}/sendMessage`;
     const deliveredAt = new Date(this.now()).toISOString();
+    const prepared = prepareOutboundDeliveryRequest(request);
+    if (prepared.action === "suppress") {
+      return createSuppressedDeliveryResult({
+        provider: this.provider,
+        channelId: request.channelId,
+        deliveredAt,
+        reason: prepared.reason,
+      });
+    }
+    assertSafeOutboundContent(prepared.request);
+    const payload = this.formatNormalizedOutboundPayload(prepared.request);
+    const url = `${this.apiBaseUrl}/bot${this.botToken}/sendMessage`;
     try {
       const response = await this.transport({
         url,

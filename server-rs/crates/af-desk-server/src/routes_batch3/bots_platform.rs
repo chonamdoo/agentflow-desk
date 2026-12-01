@@ -11,11 +11,12 @@ use af_desk_db::write_bots::{
     RecordToolReceiptInput, UpdateMemoryNoteInput,
 };
 use bytes::Bytes;
-use http::header::CONTENT_SECURITY_POLICY;
-use http::{HeaderName, Method, StatusCode};
+use http::{Method, StatusCode};
 use http_body_util::Full;
 use hyper::Response;
 use serde_json::{Value, json};
+
+use crate::artifact_security::with_sandboxed_artifact_headers;
 
 use crate::bot_chat_runner::{
     BotChatOrigin, BotChatRuntime, prepare_bot_chat_turn, spawn_bot_chat_turn,
@@ -235,18 +236,6 @@ fn resolve_strict_dir_under(
     } else {
         Ok(cur)
     }
-}
-
-fn with_page_bundle_headers(mut resp: Response<Full<Bytes>>) -> Response<Full<Bytes>> {
-    resp.headers_mut().insert(
-        CONTENT_SECURITY_POLICY,
-        http::HeaderValue::from_static("default-src 'none'; sandbox"),
-    );
-    resp.headers_mut().insert(
-        HeaderName::from_static("x-content-type-options"),
-        http::HeaderValue::from_static("nosniff"),
-    );
-    resp
 }
 
 fn room_runner_runtime(ctx: &Batch3Context<'_>) -> RoomRunnerRuntime {
@@ -1564,7 +1553,7 @@ async fn handle_bot_subroute(
                     "cspHeader": "default-src 'none'; sandbox"
                 })
             });
-            return Some(with_page_bundle_headers(json_response_opts(
+            return Some(with_sandboxed_artifact_headers(json_response_opts(
                 StatusCode::OK,
                 &json!({ "page": page, "bundle": bundle }),
                 ctx.csp_host,

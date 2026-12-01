@@ -1,8 +1,9 @@
 import { spawn } from "node:child_process";
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, symlinkSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { ProcessSupervisor } from "../src/process/supervisor";
+import { pruneSingleWorktreeMetadata } from "../src/workspace/pending-prunes";
 import { removeWorkspace, worktreeState } from "../src/workspace/removal";
 import { emptyTrash, isManagedWorktreePath, trashDir } from "../src/workspace/trash";
 import { prepareWorkspace } from "../src/workspace/worktree";
@@ -145,6 +146,56 @@ describe("workspace.remove", () => {
     await expect(removeWorkspace(remove(repo, wt.cwd), home)).resolves.toEqual({ removed: true });
     expect(existsSync(wt.cwd)).toBe(false);
     expect(sh(repo, "branch", "--list", wt.branch ?? "")).toContain(wt.branch);
+  });
+
+  it("removes only target worktree metadata and preserves unmounted sibling worktree metadata", async () => {
+    const { repo, home, ctx } = setup();
+    const sibling = await prepareWorkspace(prepare("sess-sibling", repo), ctx);
+    const target = await prepareWorkspace(prepare("sess-target", repo), ctx);
+    const siblingName = basename(sibling.cwd);
+    const targetName = basename(target.cwd);
+
+    rmSync(sibling.cwd, { recursive: true, force: true });
+    expect(listed(repo)).toContain(siblingName);
+
+    await expect(removeWorkspace(remove(repo, target.cwd), home)).resolves.toEqual({
+      removed: true,
+    });
+    expect(existsSync(target.cwd)).toBe(false);
+    const afterList = listed(repo);
+    expect(afterList).not.toContain(targetName);
+    expect(afterList).toContain(siblingName);
+  });
+
+  it("rejects symlinked worktrees dir and skips locked metadata unless force is true", async () => {
+    const { repo, home, ctx } = setup();
+    const wt = await prepareWorkspace(prepare("sess-locked-meta", repo), ctx);
+    sh(repo, "worktree", "lock", wt.cwd);
+    const metaDir = join(repo, ".git", "worktrees", basename(wt.cwd));
+    expect(existsSync(join(metaDir, "locked"))).toBe(true);
+
+    rmSync(wt.cwd, { recursive: true, force: true });
+    const logs: string[] = [];
+    await pruneSingleWorktreeMetadata(repo, wt.cwd, { log: (m) => logs.push(m) });
+    expect(existsSync(metaDir)).toBe(true);
+    expect(logs.some((m) => m.includes("locked"))).toBe(true);
+
+    await expect(removeWorkspace(remove(repo, wt.cwd), home)).resolves.toEqual({ removed: true });
+    expect(existsSync(metaDir)).toBe(true);
+
+    await expect(removeWorkspace(remove(repo, wt.cwd, { force: true }), home)).resolves.toEqual({
+      removed: true,
+    });
+    expect(existsSync(metaDir)).toBe(false);
+
+    const wt2 = await prepareWorkspace(prepare("sess-sym-meta", repo), ctx);
+    rmSync(wt2.cwd, { recursive: true, force: true });
+    const worktreesDir = join(repo, ".git", "worktrees");
+    const decoyDir = outsideDir({ "keep.txt": "safe\n" });
+    rmSync(worktreesDir, { recursive: true, force: true });
+    symlinkSync(decoyDir, worktreesDir, "junction");
+    await expect(pruneSingleWorktreeMetadata(repo, wt2.cwd)).rejects.toThrow(/symlinked/i);
+    expect(readFileSync(join(decoyDir, "keep.txt"), "utf8")).toBe("safe\n");
   });
 
   it("never deletes a folder outside <home>/wt/<project>/<session> that isn't a worktree", async () => {

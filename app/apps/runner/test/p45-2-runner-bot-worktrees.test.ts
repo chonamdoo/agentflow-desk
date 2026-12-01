@@ -213,8 +213,15 @@ describe("P4.5-2 Runner Desk-Private Inspection Git, Hostile Guards, Shadow Chec
     await expect(
       runInspectionGitCommand(
         checkout.mirrorRepoPath,
-        { kind: "worktree_prune_expire_now" },
+        { kind: "init_bare_mirror" },
         { deskHome, botId: "../escape", forbiddenCodingRepoRoots: [codingRepo] },
+      ),
+    ).rejects.toThrow();
+    await expect(
+      runInspectionGitCommand(
+        checkout.mirrorRepoPath,
+        { kind: "worktree_prune_expire_now" } as never,
+        { deskHome, botId: "bot-alpha", forbiddenCodingRepoRoots: [codingRepo] },
       ),
     ).rejects.toThrow();
     await expect(
@@ -541,5 +548,123 @@ describe("P4.5-2 Runner Desk-Private Inspection Git, Hostile Guards, Shadow Chec
     await expect(scanNestedProtectedRepos(symWs)).rejects.toMatchObject({
       code: "E_NESTED_SCAN_SYMLINK_PROTECTED",
     });
+  });
+
+  it("removes a locked inspection checkout without pruning an unmounted sibling worktree in the same mirror", async () => {
+    const root = makeTempDir("p45-2-no-prune-");
+    const codingRepo = join(root, "coding-repo");
+    const deskHome = join(root, "desk-home");
+    const { featureSha } = initCodingRepo(codingRepo);
+
+    const sibling = await createLockedInspectionCheckout({
+      deskHome,
+      botId: "bot-noprune",
+      repoIdSlug: "repo-noprune",
+      slug: "wt_keep_sibling",
+      sourceRepoDir: codingRepo,
+      commitSha: featureSha,
+      lockReason: "keep-sibling",
+    });
+    const target = await createLockedInspectionCheckout({
+      deskHome,
+      botId: "bot-noprune",
+      repoIdSlug: "repo-noprune",
+      slug: "wt_remove_target",
+      sourceRepoDir: codingRepo,
+      commitSha: featureSha,
+      lockReason: "remove-target",
+    });
+
+    execFileSync(
+      "git",
+      ["-C", sibling.mirrorRepoPath, "worktree", "unlock", sibling.checkoutPath],
+      {
+        stdio: "pipe",
+      },
+    );
+    rmSync(sibling.checkoutPath, { recursive: true, force: true });
+
+    const outcome = await removeLockedInspectionCheckout({
+      deskHome,
+      botId: "bot-noprune",
+      mirrorRepoPath: target.mirrorRepoPath,
+      checkoutPath: target.checkoutPath,
+      expectedBaseCommitSha: featureSha,
+      forbiddenCodingRepoRoots: [codingRepo],
+    });
+    expect(outcome.removed).toBe(true);
+    expect(existsSync(target.checkoutPath)).toBe(false);
+    expect(existsSync(join(target.mirrorRepoPath, "worktrees", "wt_remove_target"))).toBe(false);
+    expect(existsSync(join(sibling.mirrorRepoPath, "worktrees", "wt_keep_sibling"))).toBe(true);
+    const worktreeList = execFileSync(
+      "git",
+      ["-C", target.mirrorRepoPath, "worktree", "list", "--porcelain"],
+      { encoding: "utf8" },
+    );
+    expect(worktreeList).not.toContain("wt_remove_target");
+    expect(worktreeList).toContain("wt_keep_sibling");
+  });
+
+  it("refuses to delete dirty files when worktree_unlock_remove lacks force and cleans .git-less metadata by exact gitdir match", async () => {
+    const root = makeTempDir("p45-2-dirty-half-");
+    const codingRepo = join(root, "coding-repo");
+    const deskHome = join(root, "desk-home");
+    const { featureSha } = initCodingRepo(codingRepo);
+
+    const sibling = await createLockedInspectionCheckout({
+      deskHome,
+      botId: "bot-dirty-half",
+      repoIdSlug: "repo-dirty-half",
+      slug: "wt_keep_sibling",
+      sourceRepoDir: codingRepo,
+      commitSha: featureSha,
+      lockReason: "keep-sibling",
+    });
+    const dirtyCheckout = await createLockedInspectionCheckout({
+      deskHome,
+      botId: "bot-dirty-half",
+      repoIdSlug: "repo-dirty-half",
+      slug: "wt_dirty_target",
+      sourceRepoDir: codingRepo,
+      commitSha: featureSha,
+      lockReason: "dirty-target",
+    });
+
+    const dirtyFile = join(dirtyCheckout.checkoutPath, "unsaved-work.txt");
+    writeFileSync(dirtyFile, "must not be deleted\n");
+
+    await expect(
+      runInspectionGitCommand(
+        dirtyCheckout.mirrorRepoPath,
+        { kind: "worktree_unlock_remove", worktreePath: dirtyCheckout.checkoutPath },
+        { deskHome, botId: "bot-dirty-half", forbiddenCodingRepoRoots: [codingRepo] },
+      ),
+    ).rejects.toMatchObject({ code: "E_GIT_EXEC_FAILED" });
+    expect(existsSync(dirtyFile)).toBe(true);
+    expect(readFileSync(dirtyFile, "utf8")).toBe("must not be deleted\n");
+    expect(existsSync(join(dirtyCheckout.mirrorRepoPath, "worktrees", "wt_dirty_target"))).toBe(
+      true,
+    );
+
+    rmSync(join(dirtyCheckout.checkoutPath, ".git"), { force: true });
+    await expect(
+      runInspectionGitCommand(
+        dirtyCheckout.mirrorRepoPath,
+        { kind: "worktree_unlock_remove", worktreePath: dirtyCheckout.checkoutPath },
+        { deskHome, botId: "bot-dirty-half", forbiddenCodingRepoRoots: [codingRepo] },
+      ),
+    ).rejects.toMatchObject({ code: "E_GIT_EXEC_FAILED" });
+    expect(existsSync(dirtyFile)).toBe(true);
+
+    await runInspectionGitCommand(
+      dirtyCheckout.mirrorRepoPath,
+      { kind: "worktree_unlock_remove", worktreePath: dirtyCheckout.checkoutPath, force: true },
+      { deskHome, botId: "bot-dirty-half", forbiddenCodingRepoRoots: [codingRepo] },
+    );
+    expect(existsSync(dirtyCheckout.checkoutPath)).toBe(false);
+    expect(existsSync(join(dirtyCheckout.mirrorRepoPath, "worktrees", "wt_dirty_target"))).toBe(
+      false,
+    );
+    expect(existsSync(join(sibling.mirrorRepoPath, "worktrees", "wt_keep_sibling"))).toBe(true);
   });
 });

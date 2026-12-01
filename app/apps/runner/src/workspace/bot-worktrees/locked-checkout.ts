@@ -194,15 +194,5 @@ export async function removeLockedInspectionCheckout(
     },
   );
 
-  await runInspectionGitCommand(
-    safeMirror,
-    { kind: "worktree_prune_expire_now" },
-    {
-      deskHome: input.deskHome,
-      botId: safeBotId,
-      forbiddenCodingRepoRoots: input.forbiddenCodingRepoRoots,
-    },
-  );
-
   return { removed: true, inspection };
 }

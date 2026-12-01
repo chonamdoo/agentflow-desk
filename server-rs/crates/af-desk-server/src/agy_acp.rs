@@ -62,6 +62,7 @@ const PLAN_MODE_ID: &str = "plan";
 const MODEL_CONFIG_ID: &str = "model";
 const MODE_CONFIG_ID: &str = "mode";
 const THOUGHT_LEVEL_CONFIG_ID: &str = "thought_level";
+const MODEL_PLACEHOLDER_PREFIX: &str = "MODEL_PLACEHOLDER_";
 const READ_ONLY_TOOL_KINDS: [&str; 4] = ["read", "search", "think", "fetch"];
 const INTERACTION_TOOL_PREFIX: &str = "interaction_";
 const ALLOW_ONCE_OR_REJECT_ONCE: [&str; 2] = ["allow_once", "reject_once"];
@@ -312,18 +313,23 @@ pub(crate) fn classify_acp_error_text(raw: &str) -> CliTurnError {
     CliTurnError::new("cli_failed", reason)
 }
 
+fn config_option_matches(option: &Value, config_id: &str) -> bool {
+    option
+        .get("id")
+        .or_else(|| option.get("configId"))
+        .and_then(Value::as_str)
+        == Some(config_id)
+}
+
 fn find_config_option<'a>(setup: &'a Value, config_id: &str) -> Option<&'a Value> {
-    setup
-        .get("configOptions")?
-        .as_array()?
-        .iter()
-        .find(|option| {
-            option
-                .get("id")
-                .or_else(|| option.get("configId"))
-                .and_then(Value::as_str)
-                == Some(config_id)
-        })
+    if let Some(options) = setup.get("configOptions").and_then(Value::as_array)
+        && let Some(option) = options
+            .iter()
+            .find(|option| config_option_matches(option, config_id))
+    {
+        return Some(option);
+    }
+    config_option_matches(setup, config_id).then_some(setup)
 }
 
 fn config_option_current_value(setup: &Value, config_id: &str) -> Option<String> {
@@ -334,12 +340,26 @@ fn config_option_current_value(setup: &Value, config_id: &str) -> Option<String>
         .map(ToString::to_string)
 }
 
+fn is_placeholder_model_key(value: &str) -> bool {
+    value
+        .trim()
+        .get(..MODEL_PLACEHOLDER_PREFIX.len())
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(MODEL_PLACEHOLDER_PREFIX))
+}
+
+fn push_config_option_value(values: &mut Vec<String>, config_id: &str, value: &str) {
+    if value.is_empty() || (config_id == MODEL_CONFIG_ID && is_placeholder_model_key(value)) {
+        return;
+    }
+    values.push(value.to_string());
+}
+
 fn config_option_values(setup: &Value, config_id: &str) -> Option<Vec<String>> {
     let option = find_config_option(setup, config_id)?;
     let mut values = Vec::new();
     for entry in option.get("options").and_then(Value::as_array)? {
         if let Some(value) = entry.get("value").and_then(Value::as_str) {
-            values.push(value.to_string());
+            push_config_option_value(&mut values, config_id, value);
         }
         for nested in entry
             .get("options")
@@ -348,11 +368,85 @@ fn config_option_values(setup: &Value, config_id: &str) -> Option<Vec<String>> {
             .flatten()
         {
             if let Some(value) = nested.get("value").and_then(Value::as_str) {
-                values.push(value.to_string());
+                push_config_option_value(&mut values, config_id, value);
             }
         }
     }
     Some(values)
+}
+
+fn direct_model_current_value(setup: &Value) -> Option<String> {
+    setup
+        .pointer("/models/currentModelId")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .map(ToString::to_string)
+}
+
+fn available_model_ids(setup: &Value) -> Option<Vec<String>> {
+    let entries = setup.pointer("/models/availableModels")?.as_array()?;
+    Some(
+        entries
+            .iter()
+            .filter_map(|model| {
+                model
+                    .get("modelId")
+                    .or_else(|| model.get("id"))
+                    .and_then(Value::as_str)
+            })
+            .filter(|id| !id.is_empty() && !is_placeholder_model_key(id))
+            .map(ToString::to_string)
+            .collect(),
+    )
+}
+
+fn placeholder_model_in_value(value: &Value) -> Option<String> {
+    [
+        config_option_current_value(value, MODEL_CONFIG_ID),
+        direct_model_current_value(value),
+        value
+            .get("currentModelId")
+            .and_then(Value::as_str)
+            .map(ToString::to_string),
+        value
+            .get("modelId")
+            .and_then(Value::as_str)
+            .map(ToString::to_string),
+    ]
+    .into_iter()
+    .flatten()
+    .find(|id| is_placeholder_model_key(id))
+}
+
+fn bound_model_in_value(value: &Value) -> Option<String> {
+    placeholder_model_in_value(value)
+        .or_else(|| config_option_current_value(value, MODEL_CONFIG_ID))
+        .or_else(|| direct_model_current_value(value))
+        .or_else(|| {
+            value
+                .get("currentModelId")
+                .or_else(|| value.get("modelId"))
+                .and_then(Value::as_str)
+                .filter(|id| !id.is_empty())
+                .map(ToString::to_string)
+        })
+}
+
+fn verify_config_response_model(resp: &Value, config_id: &str) -> Result<(), AcpFailure> {
+    let direct_placeholder = (config_id == MODEL_CONFIG_ID)
+        .then(|| {
+            resp.get("currentValue")
+                .and_then(Value::as_str)
+                .filter(|value| is_placeholder_model_key(value))
+                .map(ToString::to_string)
+        })
+        .flatten();
+    if let Some(placeholder) = placeholder_model_in_value(resp).or(direct_placeholder) {
+        return Err(AcpFailure::Protocol(format!(
+            "AGY 세션이 플레이스홀더 모델({placeholder})에 연결되어 작업을 계속할 수 없습니다."
+        )));
+    }
+    Ok(())
 }
 
 fn available_mode_ids(setup: &Value) -> Vec<String> {
@@ -382,14 +476,15 @@ fn resolve_model_selection<'a>(
     levels: &[String],
 ) -> ModelSelection<'a> {
     let lists = |values: &[String], wanted: &str| values.iter().any(|value| value == wanted);
-    if lists(models, model) {
+    let lists_model = |wanted: &str| !is_placeholder_model_key(wanted) && lists(models, wanted);
+    if lists_model(model) {
         return ModelSelection::Config {
             model,
             thought_level: effort.filter(|level| lists(levels, level)),
         };
     }
     if let Some((base, suffix)) = model.rsplit_once('-')
-        && lists(models, base)
+        && lists_model(base)
         && lists(levels, suffix)
     {
         return ModelSelection::Config {
@@ -512,6 +607,9 @@ struct TurnState<F> {
     session_id: Option<String>,
     resumed_session: bool,
     active_mode: Option<String>,
+    active_model: Option<String>,
+    active_config_model: Option<String>,
+    active_thought_level: Option<String>,
     cancelling: bool,
     capabilities: AgentCapabilities,
     capture_updates: bool,
@@ -543,6 +641,9 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
             session_id: None,
             resumed_session: false,
             active_mode: None,
+            active_model: None,
+            active_config_model: None,
+            active_thought_level: None,
             cancelling: false,
             capabilities: AgentCapabilities::default(),
             capture_updates: false,
@@ -561,7 +662,7 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
         }
     }
 
-    fn sync_mode_from_setup(&mut self, value: &Value) {
+    fn sync_setup(&mut self, value: &Value) {
         let mode = value
             .pointer("/modes/currentModeId")
             .and_then(Value::as_str)
@@ -572,6 +673,15 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
             .or_else(|| config_option_current_value(value, MODE_CONFIG_ID));
         if let Some(mode) = mode {
             self.active_mode = Some(mode);
+        }
+        if let Some(model) = bound_model_in_value(value) {
+            self.active_model = Some(model);
+        }
+        if let Some(model) = config_option_current_value(value, MODEL_CONFIG_ID) {
+            self.active_config_model = Some(model);
+        }
+        if let Some(level) = config_option_current_value(value, THOUGHT_LEVEL_CONFIG_ID) {
+            self.active_thought_level = Some(level);
         }
     }
 
@@ -648,7 +758,7 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
         };
         match update.get("sessionUpdate").and_then(Value::as_str) {
             Some("current_mode_update" | "config_option_update") => {
-                self.sync_mode_from_setup(update);
+                self.sync_setup(update);
             }
             Some("agent_message_chunk") if self.capture_updates => self.absorb_message_chunk(update),
             Some("tool_call" | "tool_call_update") if self.capture_updates => {
@@ -1152,19 +1262,38 @@ where
             json!({ "sessionId": resume_id, "cwd": cwd }),
             session_fields,
         );
-        if let Some(setup) = tolerate_rpc(resume_session(conn, state, params, caps).await)? {
-            let session_id = setup
-                .get("sessionId")
-                .and_then(Value::as_str)
-                .filter(|id| !id.is_empty())
-                .unwrap_or(resume_id)
-                .to_string();
-            return Ok(OpenedSession {
-                session_id,
-                resumed: true,
-                setup,
-                prompt: plan.prompt.clone(),
-            });
+        state.session_id = Some(resume_id.to_string());
+        match tolerate_rpc(resume_session(conn, state, params, caps).await) {
+            Ok(Some(setup)) => {
+                let session_id = setup
+                    .get("sessionId")
+                    .and_then(Value::as_str)
+                    .filter(|id| !id.is_empty())
+                    .unwrap_or(resume_id)
+                    .to_string();
+                state.session_id = Some(session_id.clone());
+                return Ok(OpenedSession {
+                    session_id,
+                    resumed: true,
+                    setup,
+                    prompt: plan.prompt.clone(),
+                });
+            }
+            Ok(None) => {
+                state.session_id = None;
+                state.active_mode = None;
+                state.active_model = None;
+                state.active_config_model = None;
+                state.active_thought_level = None;
+            }
+            Err(err) => {
+                state.session_id = None;
+                state.active_mode = None;
+                state.active_model = None;
+                state.active_config_model = None;
+                state.active_thought_level = None;
+                return Err(err);
+            }
         }
     }
     let setup = conn
@@ -1212,10 +1341,58 @@ where
         )
         .await,
     )?;
-    if let Some(ref value) = resp {
-        state.sync_mode_from_setup(value);
+    if let Some(ref payload) = resp {
+        state.sync_setup(payload);
+        verify_config_response_model(payload, config_id)?;
     }
     Ok(resp)
+}
+
+enum ConfigOptionOutcome {
+    Unchanged,
+    Updated,
+    Rejected,
+}
+
+impl ConfigOptionOutcome {
+    fn is_applied(&self) -> bool {
+        !matches!(self, Self::Rejected)
+    }
+}
+
+async fn apply_config_option_if_changed<W, R, F>(
+    conn: &mut AcpConnection<W, R>,
+    state: &mut TurnState<F>,
+    session_id: &str,
+    config_id: &str,
+    current_value: Option<&str>,
+    target_value: &str,
+) -> Result<ConfigOptionOutcome, AcpFailure>
+where
+    W: AsyncWrite + Unpin,
+    R: AsyncRead + Unpin,
+    F: FnMut(CliProgressSignal),
+{
+    if current_value == Some(target_value) {
+        return Ok(ConfigOptionOutcome::Unchanged);
+    }
+    match set_config_option(conn, state, session_id, config_id, target_value).await? {
+        Some(_) => Ok(ConfigOptionOutcome::Updated),
+        None => Ok(ConfigOptionOutcome::Rejected),
+    }
+}
+
+fn ensure_active_model_not_placeholder<F>(state: &TurnState<F>) -> Result<(), AcpFailure> {
+    if let Some(model) = state
+        .active_model
+        .as_deref()
+        .filter(|model| is_placeholder_model_key(model))
+    {
+        return Err(AcpFailure::Protocol(format!(
+            "AGY 세션이 플레이스홀더 모델({model})에 연결되어 작업을 계속할 수 없습니다."
+        )));
+    }
+    Ok(())
 }
 
 fn ensure_read_only_mode_confirmed<F>(state: &TurnState<F>) -> Result<(), AcpFailure> {
@@ -1258,7 +1435,7 @@ where
                 state,
             )
             .await?;
-        state.sync_mode_from_setup(&resp);
+        state.sync_setup(&resp);
         conn.drain_buffered_notifications(state).await?;
         return ensure_read_only_mode_confirmed(state);
     }
@@ -1273,7 +1450,7 @@ where
                 state,
             )
             .await?;
-        state.sync_mode_from_setup(&resp);
+        state.sync_setup(&resp);
         conn.drain_buffered_notifications(state).await?;
         return ensure_read_only_mode_confirmed(state);
     }
@@ -1295,33 +1472,86 @@ where
 {
     let models = config_option_values(&opened.setup, MODEL_CONFIG_ID).unwrap_or_default();
     let levels = config_option_values(&opened.setup, THOUGHT_LEVEL_CONFIG_ID).unwrap_or_default();
+    let current_model = state
+        .active_config_model
+        .clone()
+        .or_else(|| config_option_current_value(&opened.setup, MODEL_CONFIG_ID));
+    let mut current_level = state
+        .active_thought_level
+        .clone()
+        .or_else(|| config_option_current_value(&opened.setup, THOUGHT_LEVEL_CONFIG_ID));
     let effort = plan.effort.as_deref();
     let session_id = opened.session_id.as_str();
     let Some(model) = plan.model.as_deref() else {
         if let Some(level) = effort.filter(|level| levels.iter().any(|value| value == level)) {
-            set_config_option(conn, state, session_id, THOUGHT_LEVEL_CONFIG_ID, level).await?;
+            apply_config_option_if_changed(
+                conn,
+                state,
+                session_id,
+                THOUGHT_LEVEL_CONFIG_ID,
+                current_level.as_deref(),
+                level,
+            )
+            .await?;
         }
         return Ok(());
     };
+    if is_placeholder_model_key(model) {
+        return Err(AcpFailure::Protocol(format!(
+            "AGY 세션에 내부 플레이스홀더 모델({model})을 선택할 수 없습니다."
+        )));
+    }
     if let ModelSelection::Config {
         model: base,
         thought_level,
     } = resolve_model_selection(model, effort, &models, &levels)
     {
-        let model_set = set_config_option(conn, state, session_id, MODEL_CONFIG_ID, base)
-            .await?
-            .is_some();
-        let level_set = match thought_level {
-            Some(level) if model_set => {
-                set_config_option(conn, state, session_id, THOUGHT_LEVEL_CONFIG_ID, level)
-                    .await?
-                    .is_some()
+        let prev_thought_level = state.active_thought_level.take();
+        let model_outcome = apply_config_option_if_changed(
+            conn,
+            state,
+            session_id,
+            MODEL_CONFIG_ID,
+            current_model.as_deref(),
+            base,
+        )
+        .await?;
+        match model_outcome {
+            ConfigOptionOutcome::Updated => {
+                conn.drain_buffered_notifications(state).await?;
+                current_level = state.active_thought_level.clone();
             }
-            _ => model_set,
+            ConfigOptionOutcome::Unchanged | ConfigOptionOutcome::Rejected => {
+                if state.active_thought_level.is_none() {
+                    state.active_thought_level = prev_thought_level;
+                }
+            }
+        }
+        let level_applied = match thought_level {
+            Some(level) if model_outcome.is_applied() => apply_config_option_if_changed(
+                conn,
+                state,
+                session_id,
+                THOUGHT_LEVEL_CONFIG_ID,
+                current_level.as_deref(),
+                level,
+            )
+            .await?
+            .is_applied(),
+            _ => model_outcome.is_applied(),
         };
-        if model_set && level_set {
+        if model_outcome.is_applied() && level_applied {
             return Ok(());
         }
+    }
+    let direct_model_listed =
+        available_model_ids(&opened.setup).is_none_or(|ids| ids.iter().any(|id| id == model));
+    let current_direct_model = state
+        .active_model
+        .clone()
+        .or_else(|| direct_model_current_value(&opened.setup));
+    if direct_model_listed && current_direct_model.as_deref() == Some(model) {
+        return Ok(());
     }
     let resp = conn
         .request(
@@ -1330,21 +1560,40 @@ where
             state,
         )
         .await?;
-    state.sync_mode_from_setup(&resp);
+    state.sync_setup(&resp);
+    verify_config_response_model(&resp, MODEL_CONFIG_ID)?;
     Ok(())
 }
 
 fn effective_model(plan: &AcpTurnPlan, setup: &Value) -> Option<String> {
     plan.model
-        .clone()
+        .as_deref()
+        .filter(|id| !id.is_empty() && !is_placeholder_model_key(id))
+        .map(ToString::to_string)
+        .or_else(|| direct_model_current_value(setup).filter(|id| !is_placeholder_model_key(id)))
         .or_else(|| {
-            setup
-                .pointer("/models/currentModelId")
-                .and_then(Value::as_str)
-                .filter(|id| !id.is_empty())
+            config_option_current_value(setup, MODEL_CONFIG_ID)
+                .filter(|id| !is_placeholder_model_key(id))
+        })
+}
+
+fn effective_model_for_state<F>(
+    plan: &AcpTurnPlan,
+    state: &TurnState<F>,
+    setup: &Value,
+) -> Option<String> {
+    plan.model
+        .as_deref()
+        .filter(|id| !id.is_empty() && !is_placeholder_model_key(id))
+        .map(ToString::to_string)
+        .or_else(|| {
+            state
+                .active_model
+                .as_deref()
+                .filter(|id| !id.is_empty() && !is_placeholder_model_key(id))
                 .map(ToString::to_string)
         })
-        .or_else(|| config_option_current_value(setup, MODEL_CONFIG_ID))
+        .or_else(|| effective_model(plan, setup))
 }
 
 async fn drive_turn<W, R, F>(
@@ -1386,13 +1635,16 @@ where
     let opened = open_session(conn, state, plan, cwd, caps, &session_fields).await?;
     state.session_id = Some(opened.session_id.clone());
     state.resumed_session = opened.resumed;
-    state.sync_mode_from_setup(&opened.setup);
+    state.sync_setup(&opened.setup);
+    conn.drain_buffered_notifications(state).await?;
     apply_model_selection(conn, state, &opened, plan).await?;
     conn.drain_buffered_notifications(state).await?;
+    ensure_active_model_not_placeholder(state)?;
     apply_read_only_mode(conn, state, &opened).await?;
     conn.drain_buffered_notifications(state).await?;
     ensure_read_only_mode_confirmed(state)?;
-    state.usage.model = effective_model(plan, &opened.setup);
+    ensure_active_model_not_placeholder(state)?;
+    state.usage.model = effective_model_for_state(plan, state, &opened.setup);
     state.capture_updates = true;
     let prompt_params = json!({
         "sessionId": opened.session_id,
@@ -2852,5 +3104,877 @@ done
             "expected session/cancel notification: {rpcs:?}"
         );
         std::fs::remove_dir_all(dir).expect("cleanup");
+    }
+
+    async fn run_model_selection_turn<F>(
+        turn_plan: AcpTurnPlan,
+        setup_result: Value,
+        mut on_rpc: F,
+    ) -> (Result<String, AcpFailure>, Vec<Value>)
+    where
+        F: FnMut(&str, &Value) -> (Value, Option<Value>) + Send + 'static,
+    {
+        let (client, agent) = tokio::io::duplex(1 << 16);
+        let (client_read, client_write) = tokio::io::split(client);
+        let (agent_read, mut agent_write) = tokio::io::split(agent);
+        let agent_task = tokio::spawn(async move {
+            let mut lines = BufReader::new(agent_read).lines();
+            let mut log = Vec::new();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let msg: Value = serde_json::from_str(&line).expect("json");
+                log.push(msg.clone());
+                let method = msg["method"].as_str().unwrap_or_default().to_string();
+                let id = msg["id"].clone();
+                let (result, notif) = match method.as_str() {
+                    "initialize" => (json!({ "protocolVersion": 1 }), None),
+                    "session/new" => (setup_result.clone(), None),
+                    "session/prompt" => (json!({ "stopReason": "end_turn" }), None),
+                    other => on_rpc(other, &msg["params"]),
+                };
+                let reply = json!({ "jsonrpc": "2.0", "id": id, "result": result });
+                if agent_write
+                    .write_all(format!("{reply}\n").as_bytes())
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+                if let Some(extra) = notif
+                    && agent_write
+                        .write_all(format!("{extra}\n").as_bytes())
+                        .await
+                        .is_err()
+                {
+                    break;
+                }
+            }
+            log
+        });
+        let mut state = TurnState::new(
+            turn_plan.tool_profile,
+            UsageSnapshotSink::default(),
+            Duration::from_secs(10),
+            |_| {},
+        );
+        let mut conn = AcpConnection::new(client_write, client_read, Duration::from_secs(10));
+        let outcome = drive_turn(&mut conn, &mut state, &turn_plan, "/tmp").await;
+        drop(conn);
+        let log = agent_task.await.expect("agent task");
+        (outcome, log)
+    }
+
+    #[tokio::test]
+    async fn model_selection_skips_set_config_option_when_current_values_match() {
+        let setup = json!({
+            "sessionId": "m-same",
+            "configOptions": [
+                {
+                    "id": "model",
+                    "currentValue": "gemini-4-neon",
+                    "options": [{ "value": "gemini-4-neon" }, { "value": "gemini-3.8-flash" }]
+                },
+                {
+                    "id": "thought_level",
+                    "currentValue": "high",
+                    "options": [{ "value": "low" }, { "value": "high" }]
+                }
+            ]
+        });
+        for (model, effort) in [
+            (Some("gemini-4-neon"), Some("high")),
+            (Some("gemini-4-neon-high"), None),
+            (None, Some("high")),
+        ] {
+            let mut req_plan = plan(ToolProfile::WriteWorker);
+            req_plan.model = model.map(ToString::to_string);
+            req_plan.effort = effort.map(ToString::to_string);
+            let (outcome, log) =
+                run_model_selection_turn(req_plan, setup.clone(), |_, _| (json!({}), None)).await;
+            assert_eq!(outcome.ok().as_deref(), Some("end_turn"));
+            let config_calls: Vec<&Value> = log
+                .iter()
+                .filter(|msg| msg["method"] == "session/set_config_option")
+                .collect();
+            assert!(
+                config_calls.is_empty(),
+                "expected zero set_config_option calls for ({model:?}, {effort:?}), got {config_calls:?}"
+            );
+            assert!(!log.iter().any(|msg| msg["method"] == "session/set_model"));
+        }
+    }
+
+    #[tokio::test]
+    async fn model_selection_updates_only_changed_config_option() {
+        let thought_only_setup = json!({
+            "sessionId": "m-thought-only",
+            "configOptions": [
+                {
+                    "id": "model",
+                    "currentValue": "gemini-4-neon",
+                    "options": [{ "value": "gemini-4-neon" }, { "value": "gemini-3.8-flash" }]
+                },
+                {
+                    "id": "thought_level",
+                    "currentValue": "low",
+                    "options": [{ "value": "low" }, { "value": "high" }]
+                }
+            ]
+        });
+        for (model, effort) in [
+            (Some("gemini-4-neon"), Some("high")),
+            (Some("gemini-4-neon-high"), None),
+        ] {
+            let mut req_plan = plan(ToolProfile::WriteWorker);
+            req_plan.model = model.map(ToString::to_string);
+            req_plan.effort = effort.map(ToString::to_string);
+            let (outcome, log) = run_model_selection_turn(
+                req_plan,
+                thought_only_setup.clone(),
+                |method, params| {
+                    if method == "session/set_config_option" {
+                        (
+                            json!({
+                                "configOptions": [
+                                    { "id": "model", "currentValue": "gemini-4-neon" },
+                                    { "id": "thought_level", "currentValue": params["value"] }
+                                ]
+                            }),
+                            None,
+                        )
+                    } else {
+                        (json!({}), None)
+                    }
+                },
+            )
+            .await;
+            assert_eq!(outcome.ok().as_deref(), Some("end_turn"));
+            let config_calls: Vec<&Value> = log
+                .iter()
+                .filter(|msg| msg["method"] == "session/set_config_option")
+                .collect();
+            assert_eq!(config_calls.len(), 1, "expected 1 call, got {config_calls:?}");
+            assert_eq!(
+                config_calls[0]["params"],
+                json!({
+                    "sessionId": "m-thought-only",
+                    "configId": "thought_level",
+                    "value": "high"
+                })
+            );
+            assert!(!log.iter().any(|msg| msg["method"] == "session/set_model"));
+        }
+
+        let model_only_setup = json!({
+            "sessionId": "m-model-only",
+            "configOptions": [
+                {
+                    "id": "model",
+                    "currentValue": "gemini-3.8-flash",
+                    "options": [{ "value": "gemini-4-neon" }, { "value": "gemini-3.8-flash" }]
+                },
+                {
+                    "id": "thought_level",
+                    "currentValue": "high",
+                    "options": [{ "value": "low" }, { "value": "high" }]
+                }
+            ]
+        });
+        let mut req_plan = plan(ToolProfile::WriteWorker);
+        req_plan.model = Some("gemini-4-neon".to_string());
+        req_plan.effort = Some("high".to_string());
+        let (outcome, log) =
+            run_model_selection_turn(req_plan, model_only_setup, |method, params| {
+                if method == "session/set_config_option" {
+                    (
+                        json!({
+                            "configOptions": [
+                                { "id": "model", "currentValue": params["value"] },
+                                { "id": "thought_level", "currentValue": "high" }
+                            ]
+                        }),
+                        None,
+                    )
+                } else {
+                    (json!({}), None)
+                }
+            })
+            .await;
+        assert_eq!(outcome.ok().as_deref(), Some("end_turn"));
+        let config_calls: Vec<&Value> = log
+            .iter()
+            .filter(|msg| msg["method"] == "session/set_config_option")
+            .collect();
+        assert_eq!(config_calls.len(), 1, "expected 1 call, got {config_calls:?}");
+        assert_eq!(
+            config_calls[0]["params"],
+            json!({
+                "sessionId": "m-model-only",
+                "configId": "model",
+                "value": "gemini-4-neon"
+            })
+        );
+    }
+
+    #[test]
+    fn placeholder_model_is_filtered_from_candidates_and_effective_model() {
+        let setup = json!({
+            "configOptions": [
+                {
+                    "id": "model",
+                    "currentValue": "MODEL_PLACEHOLDER_M532",
+                    "options": [
+                        { "value": "MODEL_PLACEHOLDER_M532" },
+                        { "value": "gemini-4-neon" },
+                        {
+                            "group": "fast",
+                            "options": [
+                                { "value": "MODEL_PLACEHOLDER_M999" },
+                                { "value": "gemini-3.8-flash" }
+                            ]
+                        }
+                    ]
+                }
+            ],
+            "models": {
+                "currentModelId": "MODEL_PLACEHOLDER_M532",
+                "availableModels": [
+                    { "modelId": "MODEL_PLACEHOLDER_M532" },
+                    { "modelId": "gemini-4-neon" }
+                ]
+            }
+        });
+        assert_eq!(
+            config_option_values(&setup, "model"),
+            Some(strings(&["gemini-4-neon", "gemini-3.8-flash"]))
+        );
+        assert_eq!(
+            available_model_ids(&setup),
+            Some(strings(&["gemini-4-neon"]))
+        );
+        let raw_models = strings(&["MODEL_PLACEHOLDER_M532", "gemini-4-neon"]);
+        let levels = strings(&["low", "high"]);
+        assert_eq!(
+            resolve_model_selection("MODEL_PLACEHOLDER_M532", Some("high"), &raw_models, &levels),
+            ModelSelection::Direct("MODEL_PLACEHOLDER_M532")
+        );
+        assert_eq!(
+            resolve_model_selection("MODEL_PLACEHOLDER_M532-high", None, &raw_models, &levels),
+            ModelSelection::Direct("MODEL_PLACEHOLDER_M532-high")
+        );
+        assert_eq!(effective_model(&plan(ToolProfile::WriteWorker), &setup), None);
+    }
+
+    #[tokio::test]
+    async fn placeholder_model_request_or_binding_fails_fast_before_prompt() {
+        let valid_setup = json!({
+            "sessionId": "m-placeholder",
+            "configOptions": [
+                {
+                    "id": "model",
+                    "currentValue": "gemini-3.8-flash",
+                    "options": [
+                        { "value": "gemini-4-neon" },
+                        { "value": "gemini-3.8-flash" },
+                        { "value": "MODEL_PLACEHOLDER_M532" }
+                    ]
+                },
+                {
+                    "id": "thought_level",
+                    "currentValue": "low",
+                    "options": [{ "value": "low" }, { "value": "high" }]
+                }
+            ]
+        });
+
+        for requested in ["MODEL_PLACEHOLDER_M532", "MODEL_PLACEHOLDER_M532-high"] {
+            let mut req_plan = plan(ToolProfile::WriteWorker);
+            req_plan.model = Some(requested.to_string());
+            let (outcome, log) =
+                run_model_selection_turn(req_plan, valid_setup.clone(), |_, _| (json!({}), None))
+                    .await;
+            assert!(
+                matches!(&outcome, Err(AcpFailure::Protocol(msg)) if msg.contains(requested)),
+                "expected protocol error for {requested}, got {outcome:?}"
+            );
+            assert!(!log.iter().any(|msg| {
+                matches!(
+                    msg["method"].as_str(),
+                    Some("session/set_config_option" | "session/set_model" | "session/prompt")
+                )
+            }));
+        }
+
+        let mut model_change_plan = plan(ToolProfile::WriteWorker);
+        model_change_plan.model = Some("gemini-4-neon".to_string());
+        let (outcome, log) =
+            run_model_selection_turn(model_change_plan, valid_setup.clone(), |method, _| {
+                if method == "session/set_config_option" {
+                    (
+                        json!({
+                            "configOptions": [
+                                { "id": "model", "currentValue": "MODEL_PLACEHOLDER_M532" }
+                            ]
+                        }),
+                        None,
+                    )
+                } else {
+                    (json!({}), None)
+                }
+            })
+            .await;
+        assert!(
+            matches!(&outcome, Err(AcpFailure::Protocol(msg)) if msg.contains("MODEL_PLACEHOLDER_M532")),
+            "expected protocol error on placeholder set_config_option reply, got {outcome:?}"
+        );
+        assert!(!log.iter().any(|msg| msg["method"] == "session/prompt"));
+
+        let mut thought_change_plan = plan(ToolProfile::WriteWorker);
+        thought_change_plan.model = Some("gemini-3.8-flash".to_string());
+        thought_change_plan.effort = Some("high".to_string());
+        let (outcome, log) =
+            run_model_selection_turn(thought_change_plan, valid_setup.clone(), |method, _| {
+                if method == "session/set_config_option" {
+                    (
+                        json!({
+                            "configOptions": [
+                                { "id": "model", "currentValue": "MODEL_PLACEHOLDER_M532" },
+                                { "id": "thought_level", "currentValue": "high" }
+                            ]
+                        }),
+                        None,
+                    )
+                } else {
+                    (json!({}), None)
+                }
+            })
+            .await;
+        assert!(
+            matches!(&outcome, Err(AcpFailure::Protocol(msg)) if msg.contains("MODEL_PLACEHOLDER_M532")),
+            "expected protocol error on thought_level placeholder binding, got {outcome:?}"
+        );
+        assert!(!log.iter().any(|msg| msg["method"] == "session/prompt"));
+
+        let mut notif_plan = plan(ToolProfile::WriteWorker);
+        notif_plan.model = Some("gemini-4-neon".to_string());
+        let (outcome, log) =
+            run_model_selection_turn(notif_plan, valid_setup.clone(), |method, _| {
+                if method == "session/set_config_option" {
+                    (
+                        json!({}),
+                        Some(json!({
+                            "jsonrpc": "2.0",
+                            "method": "session/update",
+                            "params": {
+                                "sessionId": "m-placeholder",
+                                "update": {
+                                    "sessionUpdate": "config_option_update",
+                                    "configOptions": [
+                                        { "id": "model", "currentValue": "MODEL_PLACEHOLDER_M532" }
+                                    ]
+                                }
+                            }
+                        })),
+                    )
+                } else {
+                    (json!({}), None)
+                }
+            })
+            .await;
+        assert!(
+            matches!(&outcome, Err(AcpFailure::Protocol(msg)) if msg.contains("MODEL_PLACEHOLDER_M532")),
+            "expected protocol error on placeholder notification, got {outcome:?}"
+        );
+        assert!(!log.iter().any(|msg| msg["method"] == "session/prompt"));
+
+        let mut direct_plan = plan(ToolProfile::WriteWorker);
+        direct_plan.model = Some("gemini-9-custom".to_string());
+        let (outcome, log) =
+            run_model_selection_turn(direct_plan, valid_setup.clone(), |method, _| {
+                if method == "session/set_model" {
+                    (json!({ "modelId": "MODEL_PLACEHOLDER_M532" }), None)
+                } else {
+                    (json!({}), None)
+                }
+            })
+            .await;
+        assert!(
+            matches!(&outcome, Err(AcpFailure::Protocol(msg)) if msg.contains("MODEL_PLACEHOLDER_M532")),
+            "expected protocol error on placeholder set_model reply, got {outcome:?}"
+        );
+        assert!(!log.iter().any(|msg| msg["method"] == "session/prompt"));
+
+        let placeholder_setup = json!({
+            "sessionId": "m-start-placeholder",
+            "configOptions": [
+                {
+                    "id": "model",
+                    "currentValue": "MODEL_PLACEHOLDER_M532",
+                    "options": [
+                        { "value": "MODEL_PLACEHOLDER_M532" },
+                        { "value": "gemini-4-neon" }
+                    ]
+                }
+            ]
+        });
+        let (outcome, log) = run_model_selection_turn(
+            plan(ToolProfile::WriteWorker),
+            placeholder_setup.clone(),
+            |_, _| (json!({}), None),
+        )
+        .await;
+        assert!(
+            matches!(&outcome, Err(AcpFailure::Protocol(msg)) if msg.contains("MODEL_PLACEHOLDER_M532")),
+            "expected protocol error when setup starts on placeholder without reselection, got {outcome:?}"
+        );
+        assert!(!log.iter().any(|msg| msg["method"] == "session/prompt"));
+
+        let mut recover_plan = plan(ToolProfile::WriteWorker);
+        recover_plan.model = Some("gemini-4-neon".to_string());
+        let (outcome, log) =
+            run_model_selection_turn(recover_plan, placeholder_setup, |method, _| {
+                if method == "session/set_config_option" {
+                    (
+                        json!({
+                            "configOptions": [
+                                { "id": "model", "currentValue": "gemini-4-neon" }
+                            ]
+                        }),
+                        None,
+                    )
+                } else {
+                    (json!({}), None)
+                }
+            })
+            .await;
+        assert_eq!(outcome.ok().as_deref(), Some("end_turn"));
+        assert!(log.iter().any(|msg| msg["method"] == "session/prompt"));
+    }
+
+    #[tokio::test]
+    async fn model_selection_reapplies_thought_level_after_model_update_without_thought_confirmation() {
+        let setup = json!({
+            "sessionId": "m-reapply-level",
+            "configOptions": [
+                {
+                    "id": "model",
+                    "currentValue": "gemini-3.8-flash",
+                    "options": [{ "value": "gemini-4-neon" }, { "value": "gemini-3.8-flash" }]
+                },
+                {
+                    "id": "thought_level",
+                    "currentValue": "high",
+                    "options": [{ "value": "low" }, { "value": "high" }]
+                }
+            ]
+        });
+
+        for buffered_level in [None, Some("low"), Some("high")] {
+            let mut req_plan = plan(ToolProfile::WriteWorker);
+            req_plan.model = Some("gemini-4-neon".to_string());
+            req_plan.effort = Some("high".to_string());
+            let (outcome, log) =
+                run_model_selection_turn(req_plan, setup.clone(), move |method, params| {
+                    if method != "session/set_config_option" {
+                        return (json!({}), None);
+                    }
+                    if params["configId"] == "model" {
+                        let notif = buffered_level.map(|level| {
+                            json!({
+                                "jsonrpc": "2.0",
+                                "method": "session/update",
+                                "params": {
+                                    "sessionId": "m-reapply-level",
+                                    "update": {
+                                        "sessionUpdate": "config_option_update",
+                                        "id": "thought_level",
+                                        "currentValue": level
+                                    }
+                                }
+                            })
+                        });
+                        (
+                            json!({
+                                "configOptions": [
+                                    { "id": "model", "currentValue": params["value"] }
+                                ]
+                            }),
+                            notif,
+                        )
+                    } else {
+                        (
+                            json!({
+                                "configOptions": [
+                                    { "id": "thought_level", "currentValue": params["value"] }
+                                ]
+                            }),
+                            None,
+                        )
+                    }
+                })
+                .await;
+            assert_eq!(outcome.ok().as_deref(), Some("end_turn"));
+            let config_calls: Vec<&Value> = log
+                .iter()
+                .filter(|msg| msg["method"] == "session/set_config_option")
+                .collect();
+            if buffered_level == Some("high") {
+                assert_eq!(config_calls.len(), 1);
+                assert_eq!(config_calls[0]["params"]["configId"], "model");
+            } else {
+                assert_eq!(config_calls.len(), 2);
+                assert_eq!(config_calls[0]["params"]["configId"], "model");
+                assert_eq!(config_calls[0]["params"]["value"], "gemini-4-neon");
+                assert_eq!(config_calls[1]["params"]["configId"], "thought_level");
+                assert_eq!(config_calls[1]["params"]["value"], "high");
+            }
+        }
+    }
+
+    #[test]
+    fn placeholder_model_key_is_ascii_case_insensitive_and_single_option_updates_parse() {
+        assert!(is_placeholder_model_key("MODEL_PLACEHOLDER_M532"));
+        assert!(is_placeholder_model_key("model_placeholder_m532"));
+        assert!(is_placeholder_model_key("  Model_Placeholder_X  "));
+        assert!(!is_placeholder_model_key("gemini-4-neon"));
+        assert!(!is_placeholder_model_key("한글모델"));
+
+        let single_id_placeholder = json!({
+            "sessionUpdate": "config_option_update",
+            "id": "model",
+            "currentValue": "model_placeholder_m532"
+        });
+        assert_eq!(
+            placeholder_model_in_value(&single_id_placeholder).as_deref(),
+            Some("model_placeholder_m532")
+        );
+        assert_eq!(
+            bound_model_in_value(&single_id_placeholder).as_deref(),
+            Some("model_placeholder_m532")
+        );
+
+        let single_config_id_model = json!({
+            "sessionUpdate": "config_option_update",
+            "configId": "model",
+            "currentValue": "gemini-4-neon"
+        });
+        assert_eq!(placeholder_model_in_value(&single_config_id_model), None);
+        assert_eq!(
+            bound_model_in_value(&single_config_id_model).as_deref(),
+            Some("gemini-4-neon")
+        );
+
+        let non_model_option = json!({
+            "sessionUpdate": "config_option_update",
+            "id": "thought_level",
+            "currentValue": "model_placeholder_ignored"
+        });
+        assert_eq!(placeholder_model_in_value(&non_model_option), None);
+        assert_eq!(bound_model_in_value(&non_model_option), None);
+    }
+
+    async fn run_scripted_turn<F>(
+        turn_plan: AcpTurnPlan,
+        mut handler: F,
+    ) -> (Result<String, AcpFailure>, TurnState<fn(CliProgressSignal)>, Vec<Value>)
+    where
+        F: FnMut(&str, &Value, &Value) -> (Value, Vec<Value>) + Send + 'static,
+    {
+        let (client, agent) = tokio::io::duplex(1 << 16);
+        let (client_read, client_write) = tokio::io::split(client);
+        let (agent_read, mut agent_write) = tokio::io::split(agent);
+        let agent_task = tokio::spawn(async move {
+            let mut lines = BufReader::new(agent_read).lines();
+            let mut log = Vec::new();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let msg: Value = serde_json::from_str(&line).expect("json");
+                log.push(msg.clone());
+                let method = msg["method"].as_str().unwrap_or_default().to_string();
+                let id = msg["id"].clone();
+                let (reply, pre_or_post) = handler(&method, &id, &msg["params"]);
+                for extra in pre_or_post {
+                    if agent_write
+                        .write_all(format!("{extra}\n").as_bytes())
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+                if agent_write
+                    .write_all(format!("{reply}\n").as_bytes())
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+            log
+        });
+        let noop_progress: fn(CliProgressSignal) = |_| {};
+        let mut state = TurnState::new(
+            turn_plan.tool_profile,
+            UsageSnapshotSink::default(),
+            Duration::from_secs(10),
+            noop_progress,
+        );
+        let mut conn = AcpConnection::new(client_write, client_read, Duration::from_secs(10));
+        let outcome = drive_turn(&mut conn, &mut state, &turn_plan, "/tmp").await;
+        drop(conn);
+        let log = agent_task.await.expect("agent task");
+        (outcome, state, log)
+    }
+
+    #[tokio::test]
+    async fn buffered_single_option_placeholder_update_before_model_selection_is_caught_or_recovered() {
+        for requested_model in [None, Some("gemini-4-neon")] {
+            let (client, agent) = tokio::io::duplex(1 << 16);
+            let (client_read, client_write) = tokio::io::split(client);
+            let (agent_read, mut agent_write) = tokio::io::split(agent);
+            let agent_task = tokio::spawn(async move {
+                let mut lines = BufReader::new(agent_read).lines();
+                let mut log = Vec::new();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    let msg: Value = serde_json::from_str(&line).expect("json");
+                    log.push(msg.clone());
+                    let method = msg["method"].as_str().unwrap_or_default().to_string();
+                    let id = msg["id"].clone();
+                    let (reply, post_notif) = match method.as_str() {
+                        "initialize" => (json!({ "jsonrpc": "2.0", "id": id, "result": { "protocolVersion": 1 } }), None),
+                        "session/new" => (
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {
+                                    "sessionId": "m-buf",
+                                    "configOptions": [{
+                                        "id": "model",
+                                        "currentValue": "gemini-4-neon",
+                                        "options": [{ "value": "gemini-4-neon" }]
+                                    }]
+                                }
+                            }),
+                            Some(json!({
+                                "jsonrpc": "2.0",
+                                "method": "session/update",
+                                "params": {
+                                    "sessionId": "m-buf",
+                                    "update": {
+                                        "sessionUpdate": "config_option_update",
+                                        "configId": "model",
+                                        "currentValue": "model_placeholder_m532"
+                                    }
+                                }
+                            })),
+                        ),
+                        "session/set_config_option" => (
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {
+                                    "sessionUpdate": "config_option_update",
+                                    "id": "model",
+                                    "currentValue": msg["params"]["value"]
+                                }
+                            }),
+                            None,
+                        ),
+                        "session/prompt" => (
+                            json!({ "jsonrpc": "2.0", "id": id, "result": { "stopReason": "end_turn" } }),
+                            None,
+                        ),
+                        _ => (json!({ "jsonrpc": "2.0", "id": id, "result": {} }), None),
+                    };
+                    if agent_write
+                        .write_all(format!("{reply}\n").as_bytes())
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                    if let Some(extra) = post_notif
+                        && agent_write
+                            .write_all(format!("{extra}\n").as_bytes())
+                            .await
+                            .is_err()
+                    {
+                        break;
+                    }
+                }
+                log
+            });
+            let mut req_plan = plan(ToolProfile::WriteWorker);
+            req_plan.model = requested_model.map(ToString::to_string);
+            let mut state = TurnState::new(
+                req_plan.tool_profile,
+                UsageSnapshotSink::default(),
+                Duration::from_secs(10),
+                |_| {},
+            );
+            let mut conn = AcpConnection::new(client_write, client_read, Duration::from_secs(10));
+            let outcome = drive_turn(&mut conn, &mut state, &req_plan, "/tmp").await;
+            drop(conn);
+            let log = agent_task.await.expect("agent task");
+            if requested_model.is_none() {
+                assert!(
+                    matches!(&outcome, Err(AcpFailure::Protocol(msg)) if msg.contains("model_placeholder_m532")),
+                    "expected fail-fast on buffered lowercase placeholder, got {outcome:?}"
+                );
+                assert!(!log.iter().any(|msg| msg["method"] == "session/prompt"));
+            } else {
+                assert_eq!(outcome.ok().as_deref(), Some("end_turn"));
+                assert!(log.iter().any(|msg| {
+                    msg["method"] == "session/set_config_option"
+                        && msg["params"]["configId"] == "model"
+                        && msg["params"]["value"] == "gemini-4-neon"
+                }));
+                assert_eq!(state.usage.model.as_deref(), Some("gemini-4-neon"));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn session_resume_and_load_retain_notifications_and_reset_on_fallback_to_new() {
+        let mut load_plan = plan(ToolProfile::WriteWorker);
+        load_plan.resume_session_id = Some("load-1".to_string());
+        let (outcome, state, log) = run_scripted_turn(load_plan, |method, id, _params| {
+            match method {
+                "initialize" => (
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": { "protocolVersion": 1, "agentCapabilities": { "loadSession": true } }
+                    }),
+                    vec![],
+                ),
+                "session/load" => (
+                    json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
+                    vec![json!({
+                        "jsonrpc": "2.0",
+                        "method": "session/update",
+                        "params": {
+                            "sessionId": "load-1",
+                            "update": {
+                                "sessionUpdate": "config_option_update",
+                                "id": "model",
+                                "currentValue": "gemini-4-neon"
+                            }
+                        }
+                    })],
+                ),
+                "session/prompt" => (
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": { "stopReason": "end_turn", "usage": { "inputTokens": 10, "outputTokens": 5 } }
+                    }),
+                    vec![],
+                ),
+                _ => (json!({ "jsonrpc": "2.0", "id": id, "result": {} }), vec![]),
+            }
+        })
+        .await;
+        assert_eq!(outcome.ok().as_deref(), Some("end_turn"));
+        assert_eq!(state.active_model.as_deref(), Some("gemini-4-neon"));
+        assert_eq!(state.usage.model.as_deref(), Some("gemini-4-neon"));
+        assert!(!log.iter().any(|msg| msg["method"] == "session/new"));
+
+        let mut placeholder_load_plan = plan(ToolProfile::WriteWorker);
+        placeholder_load_plan.resume_session_id = Some("load-bad".to_string());
+        let (outcome, _state, log) =
+            run_scripted_turn(placeholder_load_plan, |method, id, _params| match method {
+                "initialize" => (
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": { "protocolVersion": 1, "agentCapabilities": { "loadSession": true } }
+                    }),
+                    vec![],
+                ),
+                "session/load" => (
+                    json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
+                    vec![json!({
+                        "jsonrpc": "2.0",
+                        "method": "session/update",
+                        "params": {
+                            "sessionId": "load-bad",
+                            "update": {
+                                "sessionUpdate": "config_option_update",
+                                "configId": "model",
+                                "currentValue": "model_placeholder_m532"
+                            }
+                        }
+                    })],
+                ),
+                _ => (json!({ "jsonrpc": "2.0", "id": id, "result": {} }), vec![]),
+            })
+            .await;
+        assert!(
+            matches!(&outcome, Err(AcpFailure::Protocol(msg)) if msg.contains("model_placeholder_m532")),
+            "expected protocol error on placeholder notification during session/load, got {outcome:?}"
+        );
+        assert!(!log.iter().any(|msg| msg["method"] == "session/prompt"));
+
+        let mut fallback_plan = plan(ToolProfile::WriteWorker);
+        fallback_plan.resume_session_id = Some("stale-1".to_string());
+        let (outcome, state, log) =
+            run_scripted_turn(fallback_plan, |method, id, _params| match method {
+                "initialize" => (
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "protocolVersion": 1,
+                            "agentCapabilities": { "sessionCapabilities": { "resume": {} } }
+                        }
+                    }),
+                    vec![],
+                ),
+                "session/resume" => (
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": { "code": -32002, "message": "session not found" }
+                    }),
+                    vec![json!({
+                        "jsonrpc": "2.0",
+                        "method": "session/update",
+                        "params": {
+                            "sessionId": "stale-1",
+                            "update": {
+                                "sessionUpdate": "config_option_update",
+                                "id": "model",
+                                "currentValue": "model_placeholder_m532"
+                            }
+                        }
+                    })],
+                ),
+                "session/new" => (
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "sessionId": "fresh-1",
+                            "configOptions": [{
+                                "id": "model",
+                                "currentValue": "gemini-4-neon",
+                                "options": [{ "value": "gemini-4-neon" }]
+                            }]
+                        }
+                    }),
+                    vec![],
+                ),
+                "session/prompt" => (
+                    json!({ "jsonrpc": "2.0", "id": id, "result": { "stopReason": "end_turn" } }),
+                    vec![],
+                ),
+                _ => (json!({ "jsonrpc": "2.0", "id": id, "result": {} }), vec![]),
+            })
+            .await;
+        assert_eq!(outcome.ok().as_deref(), Some("end_turn"));
+        assert_eq!(state.session_id.as_deref(), Some("fresh-1"));
+        assert!(!state.resumed_session);
+        assert_eq!(state.active_model.as_deref(), Some("gemini-4-neon"));
+        assert_eq!(state.usage.model.as_deref(), Some("gemini-4-neon"));
+        assert!(log.iter().any(|msg| msg["method"] == "session/new"));
     }
 }

@@ -252,10 +252,12 @@ export class MessengerConnectorRegistry {
     this.recordEvent(
       provider,
       "outbound",
-      result.ok ? "ok" : "rejected",
-      result.ok
-        ? `Delivered to ${request.channelId}`
-        : (result.errorCode ?? `HTTP ${result.status}`),
+      result.suppressed ? "ignored" : result.ok ? "ok" : "rejected",
+      result.suppressed
+        ? `Suppressed (${result.suppressionReason ?? "filtered"}) for ${request.channelId}`
+        : result.ok
+          ? `Delivered to ${request.channelId}`
+          : (result.errorCode ?? `HTTP ${result.status}`),
     );
     return result;
   }

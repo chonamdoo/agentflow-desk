@@ -6,6 +6,7 @@ import {
   buildActionTicketCard,
   computeCredentialFingerprint,
   createDefaultMessengerTransport,
+  createSuppressedDeliveryResult,
   DEFAULT_MAX_WEBHOOK_SKEW_SECONDS,
   DEFAULT_PROVIDER_METADATA,
   extractActionCommandFromCallback,
@@ -20,7 +21,9 @@ import {
   type OutboundDeliveryRequest,
   type OutboundDeliveryResult,
   parseWebhookJsonBody,
+  prepareOutboundDeliveryRequest,
   renderCardFallbackText,
+  resolveDeliverableOutboundRequest,
   sanitizeSecretError,
   toSafeEnvelopeId,
 } from "./connector-types";
@@ -377,10 +380,16 @@ export class DiscordChannelAdapter implements MessengerConnector {
   }
 
   formatOutboundPayload(request: OutboundDeliveryRequest): Readonly<Record<string, unknown>> {
-    assertSafeOutboundContent(request);
-    if (!request.card) {
+    const normalized = resolveDeliverableOutboundRequest(request);
+    return this.formatNormalizedOutboundPayload(normalized);
+  }
+
+  private formatNormalizedOutboundPayload(
+    normalized: OutboundDeliveryRequest,
+  ): Readonly<Record<string, unknown>> {
+    if (!normalized.card) {
       return Object.freeze({
-        content: (request.text ?? "").slice(0, 2_000),
+        content: (normalized.text ?? "").slice(0, 2_000),
         allowed_mentions: { parse: [] },
       });
     }
@@ -389,32 +398,34 @@ export class DiscordChannelAdapter implements MessengerConnector {
       readonly value: string;
       readonly inline: boolean;
     }> = [];
-    if (request.card.project) {
-      fields.push({ name: "Project", value: request.card.project, inline: true });
+    if (normalized.card.project) {
+      fields.push({ name: "Project", value: normalized.card.project, inline: true });
     }
-    if (request.card.run) {
-      fields.push({ name: "Run", value: request.card.run, inline: true });
+    if (normalized.card.run) {
+      fields.push({ name: "Run", value: normalized.card.run, inline: true });
     }
-    if (request.card.riskLabel) {
-      fields.push({ name: "Risk", value: request.card.riskLabel, inline: true });
+    if (normalized.card.riskLabel) {
+      fields.push({ name: "Risk", value: normalized.card.riskLabel, inline: true });
     }
     const embed: Record<string, unknown> = {
-      title: request.card.title.slice(0, 256),
-      description: request.card.body.slice(0, 4_096),
+      title: normalized.card.title.slice(0, 256),
+      description: normalized.card.body.slice(0, 4_096),
       color: 0x2563eb,
       ...(fields.length > 0 ? { fields } : {}),
-      ...(request.card.expiresAt ? { footer: { text: `Expires ${request.card.expiresAt}` } } : {}),
+      ...(normalized.card.expiresAt
+        ? { footer: { text: `Expires ${normalized.card.expiresAt}` } }
+        : {}),
     };
     const payload: Record<string, unknown> = {
-      content: renderCardFallbackText(request.card).slice(0, 2_000),
+      content: renderCardFallbackText(normalized.card).slice(0, 2_000),
       embeds: [embed],
       allowed_mentions: { parse: [] },
     };
-    if (request.card.buttons && request.card.buttons.length > 0) {
+    if (normalized.card.buttons && normalized.card.buttons.length > 0) {
       payload.components = [
         {
           type: 1,
-          components: request.card.buttons.slice(0, 5).map((button) => ({
+          components: normalized.card.buttons.slice(0, 5).map((button) => ({
             type: 2,
             style: button.style === "danger" ? 4 : button.style === "secondary" ? 2 : 1,
             label: button.label.slice(0, 80),
@@ -427,8 +438,18 @@ export class DiscordChannelAdapter implements MessengerConnector {
   }
 
   async sendMessage(request: OutboundDeliveryRequest): Promise<OutboundDeliveryResult> {
-    const payload = this.formatOutboundPayload(request);
     const deliveredAt = new Date(this.now()).toISOString();
+    const prepared = prepareOutboundDeliveryRequest(request);
+    if (prepared.action === "suppress") {
+      return createSuppressedDeliveryResult({
+        provider: this.provider,
+        channelId: request.channelId,
+        deliveredAt,
+        reason: prepared.reason,
+      });
+    }
+    assertSafeOutboundContent(prepared.request);
+    const payload = this.formatNormalizedOutboundPayload(prepared.request);
     const targetChannel = encodeURIComponent(request.channelId);
     try {
       const response = await this.transport({

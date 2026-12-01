@@ -1,4 +1,4 @@
-import { lstat, realpath } from "node:fs/promises";
+import { lstat } from "node:fs/promises";
 import { resolve } from "node:path";
 import type { RunnerCommandOf, RunnerCommandResult } from "@codeden/contracts";
 import { CommandError } from "../errors";
@@ -6,9 +6,11 @@ import { git } from "../git/exec";
 import { currentBranch } from "../git/ops";
 import { isInside } from "../util/paths";
 import {
+  canonicalWorktreePath,
   clearPendingPrune,
   listRepoWorktrees,
   pendingPruneGeneration,
+  pruneSingleWorktreeMetadata,
   recordPendingPrune,
   retryPendingPrunes,
 } from "./pending-prunes";
@@ -36,8 +38,7 @@ export interface WorktreeInfo {
 }
 
 async function canonical(path: string): Promise<string> {
-  const real = await realpath(path).catch(() => resolve(path));
-  return process.platform === "win32" ? real.toLowerCase() : real;
+  return canonicalWorktreePath(path);
 }
 
 export async function listWorktrees(repo: string): Promise<{ path: string; locked: boolean }[]> {
@@ -118,6 +119,7 @@ export async function assertRemovable(
 export interface PruneWorktreesOptions {
   home?: string;
   targetPath?: string;
+  force?: boolean;
   log?: (message: string) => void;
   runPrune?: (repo: string) => Promise<unknown>;
   listWorktrees?: (repo: string) => Promise<{ path: string; locked: boolean }[]>;
@@ -129,7 +131,18 @@ export async function pruneWorktrees(
   repo: string,
   opts: PruneWorktreesOptions = {},
 ): Promise<boolean> {
-  const runPrune = opts.runPrune ?? ((dir: string) => git(dir, ["worktree", "prune"]));
+  const runPrune =
+    opts.runPrune ??
+    (opts.targetPath
+      ? (dir: string) =>
+          pruneSingleWorktreeMetadata(dir, opts.targetPath as string, {
+            force: opts.force,
+            log: opts.log,
+          })
+      : async (dir: string) => {
+          opts.log?.(`worktree prune skipped for ${dir}: no targetPath specified`);
+          return undefined;
+        });
   const readWorktrees = opts.listWorktrees ?? listWorktrees;
   const execute = () =>
     opts.skipLock ? runPrune(repo) : withCommonDirLock(repo, "worktree", () => runPrune(repo));
@@ -214,7 +227,7 @@ export async function removeWorkspace(
   } finally {
     // Also after a failure: if an in-place delete got past `.git`, the record is stale and the
     // leftover folder is an orphan the next attempt deletes.
-    await pruneWorktrees(cmd.repoPath, { home, targetPath: path, log });
+    await pruneWorktrees(cmd.repoPath, { home, targetPath: path, force: cmd.force, log });
     await retryPendingPrunes(home, { log, skip: [cmd.repoPath] }).catch((retryErr) => {
       log?.(
         `worktree pending prune retry failed: ${retryErr instanceof Error ? retryErr.message : String(retryErr)}`,
