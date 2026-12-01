@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use af_desk_db::validation::truncate_utf8_chars;
-use af_redact::redact_sensitive_text_untruncated;
+use af_redact::{is_sensitive_json_key, redact_sensitive_text_untruncated, redacted_marker};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::process::Command;
@@ -67,6 +67,30 @@ const READ_ONLY_TOOL_KINDS: [&str; 4] = ["read", "search", "think", "fetch"];
 const INTERACTION_TOOL_PREFIX: &str = "interaction_";
 const ALLOW_ONCE_OR_REJECT_ONCE: [&str; 2] = ["allow_once", "reject_once"];
 const REJECT_ONCE_ONLY: [&str; 1] = ["reject_once"];
+const MAX_EXECUTOR_ERROR_TAIL_BYTES: usize = 16 * 1024;
+const MAX_DIAGNOSTICS: usize = 32;
+const EXECUTOR_ERROR_PREFIXES: [&str; 3] = [
+    "agent executor error:",
+    "failed to construct executor:",
+    "executor error:",
+];
+const USER_MESSAGE_MARKER: &str = "[User Message]\n";
+const NON_USER_CONTEXT_PREFIXES: [&str; 5] = [
+    "[Role & Workspace Context]",
+    "[Previous Conversation Handoff]",
+    "[Shared Room Transcript]",
+    "[Group Room Context]",
+    "[Bot Instructions]",
+];
+const RPC_ERROR_REASON_KEYS: [&str; 7] = [
+    "reason",
+    "message",
+    "detail",
+    "details",
+    "description",
+    "cause",
+    "error",
+];
 
 /// One agy turn executed over ACP: the prompt, optional resume target, and session settings.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -152,11 +176,7 @@ impl AcpFailure {
     fn describe(&self, stderr: &str) -> String {
         match self {
             Self::Rpc { message, data, .. } => {
-                let detail = match data {
-                    Some(Value::String(text)) => text.clone(),
-                    Some(other) => other.to_string(),
-                    None => String::new(),
-                };
+                let detail = extract_rpc_error_data_text(data.as_ref()).unwrap_or_default();
                 [message.trim(), detail.trim()]
                     .into_iter()
                     .filter(|part| !part.is_empty())
@@ -177,12 +197,109 @@ impl AcpFailure {
     }
 }
 
-fn tolerate_rpc(result: Result<Value, AcpFailure>) -> Result<Option<Value>, AcpFailure> {
-    match result {
-        Ok(value) => Ok(Some(value)),
-        Err(failure) if failure.is_rpc() => Ok(None),
-        Err(failure) => Err(failure),
+fn push_unique_text(out: &mut Vec<String>, remaining_chars: &mut usize, candidate: &str) {
+    if *remaining_chars == 0 {
+        return;
     }
+    let trimmed = candidate.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let bounded = truncate_utf8_chars(trimmed, *remaining_chars);
+    let redacted = redact_sensitive_text_untruncated(bounded);
+    let final_part = truncate_utf8_chars(redacted.trim(), *remaining_chars).to_string();
+    if !final_part.is_empty() && !out.iter().any(|existing| existing == &final_part) {
+        let len = final_part.chars().count();
+        *remaining_chars = remaining_chars.saturating_sub(len);
+        out.push(final_part);
+    }
+}
+
+fn redacted_value_marker(value: &Value) -> String {
+    let raw = match value {
+        Value::String(text) => text.clone(),
+        other => other.to_string(),
+    };
+    redacted_marker(truncate_utf8_chars(&raw, MAX_ACP_ERROR_CHARS))
+}
+
+fn collect_rpc_error_data_parts(
+    value: &Value,
+    out: &mut Vec<String>,
+    remaining_chars: &mut usize,
+    depth: usize,
+) {
+    if depth > 4 || out.len() >= 8 || *remaining_chars == 0 {
+        return;
+    }
+    match value {
+        Value::Null => {}
+        Value::String(text) => push_unique_text(out, remaining_chars, text),
+        Value::Number(num) => push_unique_text(out, remaining_chars, &num.to_string()),
+        Value::Bool(flag) => push_unique_text(out, remaining_chars, &flag.to_string()),
+        Value::Array(items) => {
+            for item in items.iter().take(8) {
+                if *remaining_chars == 0 {
+                    break;
+                }
+                collect_rpc_error_data_parts(item, out, remaining_chars, depth + 1);
+            }
+        }
+        Value::Object(map) => {
+            let before = out.len();
+            for key in RPC_ERROR_REASON_KEYS {
+                if *remaining_chars == 0 {
+                    break;
+                }
+                if let Some(val) = map.get(key) {
+                    collect_rpc_error_data_parts(val, out, remaining_chars, depth + 1);
+                }
+            }
+            for key in ["resetsAt", "resets_at"] {
+                if *remaining_chars == 0 {
+                    break;
+                }
+                if let Some(Value::String(ts)) = map.get(key) {
+                    push_unique_text(out, remaining_chars, ts);
+                }
+            }
+            if out.len() == before {
+                for (key, val) in map.iter().take(8) {
+                    if *remaining_chars == 0 || out.len() >= 8 {
+                        break;
+                    }
+                    if is_sensitive_json_key(key) {
+                        if !val.is_null() {
+                            push_unique_text(
+                                out,
+                                remaining_chars,
+                                &format!("{key}: {}", redacted_value_marker(val)),
+                            );
+                        }
+                        continue;
+                    }
+                    let mut nested = Vec::new();
+                    let mut nested_budget = (*remaining_chars).min(MAX_ACP_ERROR_CHARS);
+                    collect_rpc_error_data_parts(val, &mut nested, &mut nested_budget, depth + 1);
+                    if !nested.is_empty() {
+                        push_unique_text(
+                            out,
+                            remaining_chars,
+                            &format!("{key}: {}", nested.join("; ")),
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn extract_rpc_error_data_text(data: Option<&Value>) -> Option<String> {
+    let value = data?;
+    let mut parts = Vec::new();
+    let mut remaining_chars = MAX_ACP_ERROR_CHARS;
+    collect_rpc_error_data_parts(value, &mut parts, &mut remaining_chars, 0);
+    (!parts.is_empty()).then(|| truncate_utf8_chars(&parts.join("; "), MAX_ACP_ERROR_CHARS).to_string())
 }
 
 fn tail_chars(text: &str, max_chars: usize) -> &str {
@@ -515,27 +632,297 @@ fn select_permission(params: &Value, kinds: &[&str]) -> Value {
     )
 }
 
-fn permission_outcome(profile: ToolProfile, params: &Value) -> Value {
-    let tool_call = params.get("toolCall").unwrap_or(&Value::Null);
+fn starts_with_ignore_ascii_case(text: &str, prefix: &str) -> bool {
+    text.len() >= prefix.len()
+        && text.is_char_boundary(prefix.len())
+        && text[..prefix.len()].eq_ignore_ascii_case(prefix)
+}
+
+fn is_interaction_tool_call(tool_call: &Value) -> bool {
     let tool_call_id = tool_call
         .get("toolCallId")
         .and_then(Value::as_str)
-        .unwrap_or_default();
+        .unwrap_or_default()
+        .trim();
+    let kind = tool_call
+        .get("kind")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .trim();
+    starts_with_ignore_ascii_case(tool_call_id, INTERACTION_TOOL_PREFIX)
+        || tool_call_id.eq_ignore_ascii_case("interaction")
+        || starts_with_ignore_ascii_case(kind, INTERACTION_TOOL_PREFIX)
+        || kind.eq_ignore_ascii_case("interaction")
+}
+
+fn permission_outcome(profile: ToolProfile, params: &Value) -> Value {
+    let tool_call = params.get("toolCall").unwrap_or(&Value::Null);
     let kind = tool_call
         .get("kind")
         .and_then(Value::as_str)
         .unwrap_or_default();
-    let is_interaction = tool_call_id.starts_with(INTERACTION_TOOL_PREFIX);
+    let is_interaction = is_interaction_tool_call(tool_call);
+    let has_tool_call_id = tool_call
+        .get("toolCallId")
+        .and_then(Value::as_str)
+        .is_some_and(|id| !id.trim().is_empty());
     let kinds: &[&str] = match profile {
         ToolProfile::NoTools => &REJECT_ONCE_ONLY,
-        ToolProfile::ReadOnlyExplorer if !is_interaction && READ_ONLY_TOOL_KINDS.contains(&kind) => {
+        ToolProfile::ReadOnlyExplorer
+            if !is_interaction && has_tool_call_id && READ_ONLY_TOOL_KINDS.contains(&kind) =>
+        {
             &ALLOW_ONCE_OR_REJECT_ONCE
         }
         ToolProfile::ReadOnlyExplorer => &REJECT_ONCE_ONLY,
         ToolProfile::WriteWorker if is_interaction => return json!({ "outcome": "cancelled" }),
+        ToolProfile::WriteWorker if !has_tool_call_id => &REJECT_ONCE_ONLY,
         ToolProfile::WriteWorker => &ALLOW_ONCE_OR_REJECT_ONCE,
     };
     select_permission(params, kinds)
+}
+
+fn starts_with_executor_error_label(after_warning: &str) -> bool {
+    let rest = after_warning
+        .strip_prefix('\u{fe0f}')
+        .unwrap_or(after_warning)
+        .trim_start();
+    EXECUTOR_ERROR_PREFIXES
+        .iter()
+        .any(|prefix| starts_with_ignore_ascii_case(rest, prefix))
+}
+
+fn has_closing_fence(rest: &str, fence_byte: u8, min_len: usize) -> bool {
+    rest.split_inclusive('\n')
+        .any(|line| is_fence_close(line, fence_byte, min_len))
+}
+
+fn markdown_code_ranges(text: &str) -> Vec<(usize, usize)> {
+    let mut ranges = Vec::new();
+    let bytes = text.as_bytes();
+    let mut idx = 0;
+    while idx < bytes.len() {
+        let at_line_start = idx == 0 || bytes[idx - 1] == b'\n';
+        if at_line_start {
+            let line_end = text[idx..].find('\n').map_or(text.len(), |n| idx + n + 1);
+            let line = &text[idx..line_end];
+            if let Some((fence_byte, fence_len)) = parse_fence_open(line)
+                && has_closing_fence(&text[line_end..], fence_byte, fence_len)
+            {
+                let start = idx;
+                idx = line_end;
+                while idx < bytes.len() {
+                    let next_end = text[idx..].find('\n').map_or(text.len(), |n| idx + n + 1);
+                    let next_line = &text[idx..next_end];
+                    idx = next_end;
+                    if is_fence_close(next_line, fence_byte, fence_len) {
+                        break;
+                    }
+                }
+                ranges.push((start, idx));
+                continue;
+            }
+        }
+        if bytes[idx] == b'`' {
+            let tick_len = bytes[idx..].iter().take_while(|byte| **byte == b'`').count();
+            let span_limit = text[idx + tick_len..]
+                .find("\n\n")
+                .map_or(text.len(), |n| idx + tick_len + n);
+            if let Some(close_rel) =
+                find_matching_backtick_run(&text[idx + tick_len..span_limit], tick_len)
+            {
+                let end = idx + tick_len + close_rel;
+                ranges.push((idx, end));
+                idx = end;
+            } else {
+                idx += tick_len;
+            }
+            continue;
+        }
+        match text[idx..].find(['`', '\n']) {
+            Some(rel) => {
+                let next = idx + rel;
+                idx = if bytes[next] == b'\n' { next + 1 } else { next };
+            }
+            None => break,
+        }
+    }
+    ranges
+}
+
+fn in_code_ranges(ranges: &[(usize, usize)], idx: usize) -> bool {
+    ranges
+        .iter()
+        .any(|(start, end)| idx >= *start && idx < *end)
+}
+
+fn extract_executor_error_frame(text: &str) -> Option<String> {
+    let warning_len = '\u{26a0}'.len_utf8();
+    let code_ranges = markdown_code_ranges(text);
+    for (idx, _) in text.rmatch_indices('\u{26a0}') {
+        if in_code_ranges(&code_ranges, idx)
+            || !starts_with_executor_error_label(&text[idx + warning_len..])
+        {
+            continue;
+        }
+        let before = &text[..idx];
+        let tail = text[idx..].trim();
+        let is_full_frame = before.trim().is_empty();
+        let is_trailing_frame = !tail.contains("\n\n");
+        if is_full_frame || is_trailing_frame {
+            return Some(truncate_utf8_chars(tail, MAX_ACP_ERROR_CHARS).to_string());
+        }
+    }
+    None
+}
+
+fn find_matching_backtick_run(rest: &str, tick_len: usize) -> Option<usize> {
+    let bytes = rest.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'`' {
+            let start = i;
+            while i < bytes.len() && bytes[i] == b'`' {
+                i += 1;
+            }
+            if i - start == tick_len {
+                return Some(i);
+            }
+        } else {
+            i += 1;
+        }
+    }
+    None
+}
+
+fn parse_fence_open(line: &str) -> Option<(u8, usize)> {
+    let trimmed = line.trim_start_matches([' ', '\t']);
+    let fence_byte = *trimmed.as_bytes().first()?;
+    if fence_byte != b'`' && fence_byte != b'~' {
+        return None;
+    }
+    let fence_len = trimmed
+        .bytes()
+        .take_while(|byte| *byte == fence_byte)
+        .count();
+    if fence_len < 3 {
+        return None;
+    }
+    if fence_byte == b'`' && trimmed[fence_len..].contains('`') {
+        return None;
+    }
+    Some((fence_byte, fence_len))
+}
+
+fn is_fence_close(line: &str, fence_byte: u8, min_len: usize) -> bool {
+    let trimmed = line.trim_start_matches([' ', '\t']);
+    let close_len = trimmed
+        .bytes()
+        .take_while(|byte| *byte == fence_byte)
+        .count();
+    close_len >= min_len && trimmed[close_len..].trim().is_empty()
+}
+
+fn slash_command_token_len(after_slash: &str) -> Option<usize> {
+    let mut chars = after_slash.chars();
+    let first = chars.next()?;
+    if !first.is_ascii_alphabetic() {
+        return None;
+    }
+    let token_len = after_slash
+        .bytes()
+        .take_while(|byte| byte.is_ascii_alphanumeric() || *byte == b'-' || *byte == b'_')
+        .count();
+    let tail = &after_slash[token_len..];
+    match tail.chars().next() {
+        Some('/' | '\\' | '@' | '=') => return None,
+        Some('.')
+            if tail[1..]
+                .chars()
+                .next()
+                .is_some_and(|ch| ch.is_ascii_alphanumeric() || ch == '_') =>
+        {
+            return None;
+        }
+        _ => {}
+    }
+    Some(token_len)
+}
+
+fn escape_slash_tokens_in_plain_slice(slice: &str, base_prev: Option<char>, out: &mut String) {
+    let mut idx = 0;
+    let bytes = slice.as_bytes();
+    while idx < bytes.len() {
+        if bytes[idx] == b'/' {
+            let prev_char = if idx == 0 {
+                base_prev
+            } else {
+                slice[..idx].chars().next_back()
+            };
+            let valid_prefix = prev_char.is_none_or(|ch| {
+                ch.is_whitespace() || matches!(ch, '(' | '[' | '{' | '"' | '\'' | '“' | '‘')
+            });
+            if valid_prefix && let Some(tok_len) = slash_command_token_len(&slice[idx + 1..]) {
+                let token_end = idx + 1 + tok_len;
+                out.push('`');
+                out.push_str(&slice[idx..token_end]);
+                out.push('`');
+                idx = token_end;
+                continue;
+            }
+            out.push('/');
+            idx += 1;
+            continue;
+        }
+        match slice[idx..].find('/') {
+            Some(rel) => {
+                let next = idx + rel;
+                out.push_str(&slice[idx..next]);
+                idx = next;
+            }
+            None => {
+                out.push_str(&slice[idx..]);
+                break;
+            }
+        }
+    }
+}
+
+fn escape_bare_slash_tokens(text: &str) -> String {
+    let code_ranges = markdown_code_ranges(text);
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0;
+    for (start, end) in code_ranges {
+        if cursor < start {
+            let base_prev = text[..cursor].chars().next_back();
+            escape_slash_tokens_in_plain_slice(&text[cursor..start], base_prev, &mut out);
+        }
+        out.push_str(&text[start..end]);
+        cursor = end;
+    }
+    if cursor < text.len() {
+        let base_prev = text[..cursor].chars().next_back();
+        escape_slash_tokens_in_plain_slice(&text[cursor..], base_prev, &mut out);
+    }
+    out
+}
+
+fn guard_non_user_slash_commands(prompt: &str) -> String {
+    if prompt.starts_with(USER_MESSAGE_MARKER) {
+        return prompt.to_string();
+    }
+    let has_context_header = NON_USER_CONTEXT_PREFIXES
+        .iter()
+        .any(|prefix| prompt.starts_with(prefix));
+    if !has_context_header {
+        return prompt.to_string();
+    }
+    if let Some(pos) = prompt.rfind("\n[User Message]\n") {
+        let split_at = pos + 1;
+        let mut guarded = escape_bare_slash_tokens(&prompt[..split_at]);
+        guarded.push_str(&prompt[split_at..]);
+        return guarded;
+    }
+    escape_bare_slash_tokens(prompt)
 }
 
 fn json_i64_field(obj: &Value, key: &str) -> i64 {
@@ -614,8 +1001,10 @@ struct TurnState<F> {
     capabilities: AgentCapabilities,
     capture_updates: bool,
     text_bytes: Vec<u8>,
+    text_tail: String,
     text_truncated: bool,
     text_has_content: bool,
+    diagnostics: Vec<String>,
     tool_events: Vec<Value>,
     file_sink: Option<FileEvidenceSink>,
     seen_tool_calls: HashSet<String>,
@@ -648,8 +1037,10 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
             capabilities: AgentCapabilities::default(),
             capture_updates: false,
             text_bytes: Vec::new(),
+            text_tail: String::new(),
             text_truncated: false,
             text_has_content: false,
+            diagnostics: Vec::new(),
             tool_events: Vec::new(),
             file_sink: None,
             seen_tool_calls: HashSet::new(),
@@ -706,17 +1097,59 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
         }
     }
 
+    fn record_diagnostic(&mut self, message: impl Into<String>) {
+        let redacted = redact_sensitive_text_untruncated(message.into().trim());
+        let bounded = truncate_utf8_chars(&redacted, MAX_ACP_ERROR_CHARS).to_string();
+        if bounded.is_empty() {
+            return;
+        }
+        eprintln!("{bounded}");
+        if self.diagnostics.len() < MAX_DIAGNOSTICS && !self.diagnostics.contains(&bounded) {
+            self.diagnostics.push(bounded);
+        }
+    }
+
+    fn append_text_tail(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        self.text_tail.push_str(text);
+        if self.text_tail.len() > MAX_EXECUTOR_ERROR_TAIL_BYTES {
+            let mut cut = self.text_tail.len() - MAX_EXECUTOR_ERROR_TAIL_BYTES;
+            while !self.text_tail.is_char_boundary(cut) {
+                cut += 1;
+            }
+            self.text_tail.drain(..cut);
+        }
+    }
+
+    fn executor_error_frame(&self) -> Option<String> {
+        if !self.text_truncated {
+            let full = String::from_utf8_lossy(&self.text_bytes);
+            return extract_executor_error_frame(&full);
+        }
+        extract_executor_error_frame(&self.text_tail)
+    }
+
+    fn matches_active_session(&self, params: &Value) -> bool {
+        let Some(session_id) = self.session_id.as_deref() else {
+            return false;
+        };
+        params.get("sessionId").and_then(Value::as_str) == Some(session_id)
+    }
+
     fn is_routing_permission(&self, params: &Value) -> bool {
-        let (Some(routing), Some(session_id)) = (&self.routing, self.session_id.as_deref()) else {
+        let Some(routing) = &self.routing else {
             return false;
         };
         let tool_call = params.get("toolCall").unwrap_or(&Value::Null);
         let addressable = tool_call
             .get("toolCallId")
             .and_then(Value::as_str)
-            .is_some_and(|id| !id.is_empty() && !id.starts_with(INTERACTION_TOOL_PREFIX));
+            .is_some_and(|id| !id.is_empty())
+            && !is_interaction_tool_call(tool_call);
         self.capture_updates
-            && params.get("sessionId").and_then(Value::as_str) == Some(session_id)
+            && self.matches_active_session(params)
             && addressable
             && is_routing_tool_call(tool_call, routing.tool_name)
     }
@@ -724,8 +1157,17 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
     fn answer_request(&self, request_id: &Value, method: &str, params: &Value) -> String {
         let reply = match method {
             "session/request_permission" => {
+                let tool_call = params.get("toolCall").unwrap_or(&Value::Null);
                 let outcome = if self.cancelling {
                     json!({ "outcome": "cancelled" })
+                } else if !self.capture_updates || !self.matches_active_session(params) {
+                    if self.tool_profile == ToolProfile::WriteWorker
+                        && is_interaction_tool_call(tool_call)
+                    {
+                        json!({ "outcome": "cancelled" })
+                    } else {
+                        select_permission(params, &REJECT_ONCE_ONLY)
+                    }
                 } else if self.is_routing_permission(params) {
                     select_permission(params, &ALLOW_ONCE_OR_REJECT_ONCE)
                 } else {
@@ -781,6 +1223,7 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
                 && let Some(text) = block.get("text").and_then(Value::as_str)
             {
                 self.text_has_content = self.text_has_content || !text.trim().is_empty();
+                self.append_text_tail(text);
                 append_capped_chunk(
                     &mut self.text_bytes,
                     &mut self.text_truncated,
@@ -911,6 +1354,9 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
                 "AGY 응답이 취소되었습니다.",
             ))),
             _ => {
+                if let Some(executor_error) = self.executor_error_frame() {
+                    return Err(self.attach_usage(classify_acp_error_text(&executor_error)));
+                }
                 let usage = self.usage_snapshot();
                 let machine_fallback = !self.text_has_content;
                 let text = if machine_fallback {
@@ -1263,8 +1709,8 @@ where
             session_fields,
         );
         state.session_id = Some(resume_id.to_string());
-        match tolerate_rpc(resume_session(conn, state, params, caps).await) {
-            Ok(Some(setup)) => {
+        match resume_session(conn, state, params, caps).await {
+            Ok(setup) => {
                 let session_id = setup
                     .get("sessionId")
                     .and_then(Value::as_str)
@@ -1279,7 +1725,16 @@ where
                     prompt: plan.prompt.clone(),
                 });
             }
-            Ok(None) => {
+            Err(failure) if failure.is_rpc() => {
+                let has_data = matches!(&failure, AcpFailure::Rpc { data: Some(_), .. });
+                if has_data || !failure.is_method_not_found() {
+                    let detail = failure.describe("");
+                    if !detail.is_empty() {
+                        state.record_diagnostic(format!(
+                            "AGY 세션 재개 실패로 새 세션으로 전환합니다: {detail}"
+                        ));
+                    }
+                }
                 state.session_id = None;
                 state.active_mode = None;
                 state.active_model = None;
@@ -1333,19 +1788,39 @@ where
     R: AsyncRead + Unpin,
     F: FnMut(CliProgressSignal),
 {
-    let resp = tolerate_rpc(
-        conn.request(
+    match conn
+        .request(
             "session/set_config_option",
             json!({ "sessionId": session_id, "configId": config_id, "value": value }),
             state,
         )
-        .await,
-    )?;
-    if let Some(ref payload) = resp {
-        state.sync_setup(payload);
-        verify_config_response_model(payload, config_id)?;
+        .await
+    {
+        Ok(payload) => {
+            state.sync_setup(&payload);
+            verify_config_response_model(&payload, config_id)?;
+            Ok(Some(payload))
+        }
+        Err(failure) if failure.is_rpc() => {
+            let detail = failure.describe("");
+            if config_id == THOUGHT_LEVEL_CONFIG_ID {
+                let message = if detail.is_empty() {
+                    format!("AGY thought_level(\"{value}\") 설정이 거부되어 기본값으로 폴백합니다.")
+                } else {
+                    format!(
+                        "AGY thought_level(\"{value}\") 설정이 거부되어 기본값으로 폴백합니다: {detail}"
+                    )
+                };
+                state.record_diagnostic(message);
+            } else if !detail.is_empty() {
+                state.record_diagnostic(format!(
+                    "AGY {config_id}(\"{value}\") 설정이 거부되었습니다: {detail}"
+                ));
+            }
+            Ok(None)
+        }
+        Err(failure) => Err(failure),
     }
-    Ok(resp)
 }
 
 enum ConfigOptionOutcome {
@@ -1527,20 +2002,18 @@ where
                 }
             }
         }
-        let level_applied = match thought_level {
-            Some(level) if model_outcome.is_applied() => apply_config_option_if_changed(
-                conn,
-                state,
-                session_id,
-                THOUGHT_LEVEL_CONFIG_ID,
-                current_level.as_deref(),
-                level,
-            )
-            .await?
-            .is_applied(),
-            _ => model_outcome.is_applied(),
-        };
-        if model_outcome.is_applied() && level_applied {
+        if model_outcome.is_applied() {
+            if let Some(level) = thought_level {
+                let _ = apply_config_option_if_changed(
+                    conn,
+                    state,
+                    session_id,
+                    THOUGHT_LEVEL_CONFIG_ID,
+                    current_level.as_deref(),
+                    level,
+                )
+                .await?;
+            }
             return Ok(());
         }
     }
@@ -1646,9 +2119,10 @@ where
     ensure_active_model_not_placeholder(state)?;
     state.usage.model = effective_model_for_state(plan, state, &opened.setup);
     state.capture_updates = true;
+    let guarded_prompt = guard_non_user_slash_commands(&opened.prompt);
     let prompt_params = json!({
         "sessionId": opened.session_id,
-        "prompt": [{ "type": "text", "text": opened.prompt }],
+        "prompt": [{ "type": "text", "text": guarded_prompt }],
     });
     let result = match conn.send_request("session/prompt", prompt_params).await {
         Ok(prompt_id) => {
@@ -1663,7 +2137,7 @@ where
     state.capture_updates = false;
     let result = result?;
     state.absorb_prompt_usage(&result);
-    result
+    let stop_reason = result
         .get("stopReason")
         .and_then(Value::as_str)
         .filter(|reason| ACP_STOP_REASONS.contains(reason))
@@ -1673,7 +2147,13 @@ where
                 "agy가 응답 종료 사유(stopReason)를 보내지 않았거나 알 수 없는 값을 보냈습니다."
                     .to_string(),
             )
-        })
+        })?;
+    if !matches!(stop_reason.as_str(), "refusal" | "cancelled")
+        && let Some(executor_error) = state.executor_error_frame()
+    {
+        return Err(AcpFailure::Protocol(executor_error));
+    }
+    Ok(stop_reason)
 }
 
 async fn drain_bounded_stderr<R: AsyncRead + Unpin>(mut pipe: R) -> String {
@@ -3976,5 +4456,673 @@ done
         assert_eq!(state.active_model.as_deref(), Some("gemini-4-neon"));
         assert_eq!(state.usage.model.as_deref(), Some("gemini-4-neon"));
         assert!(log.iter().any(|msg| msg["method"] == "session/new"));
+    }
+
+    #[tokio::test]
+    async fn executor_error_frame_after_end_turn_fails_fast_and_classifies_error() {
+        for (chunks, expected_snippet) in [
+            (
+                vec!["⚠ agent executor error: upstream backend crashed"],
+                "agent executor error: upstream backend crashed",
+            ),
+            (
+                vec![
+                    "부분 응답 텍스트\n\n",
+                    "⚠️ failed to construct executor: missing credentials",
+                ],
+                "failed to construct executor: missing credentials",
+            ),
+            (
+                vec!["진행 중⚠ agent executor error: resource_exhausted quota exceeded"],
+                "resource_exhausted quota exceeded",
+            ),
+        ] {
+            let emitted: Vec<Value> = chunks
+                .into_iter()
+                .map(|text| {
+                    json!({
+                        "jsonrpc": "2.0",
+                        "method": "session/update",
+                        "params": {
+                            "sessionId": "exec-err-1",
+                            "update": {
+                                "sessionUpdate": "agent_message_chunk",
+                                "content": { "type": "text", "text": text }
+                            }
+                        }
+                    })
+                })
+                .collect();
+            let (outcome, state, _log) =
+                run_scripted_turn(plan(ToolProfile::WriteWorker), move |method, id, _params| {
+                    match method {
+                        "initialize" => (
+                            json!({ "jsonrpc": "2.0", "id": id, "result": { "protocolVersion": 1 } }),
+                            vec![],
+                        ),
+                        "session/new" => (
+                            json!({ "jsonrpc": "2.0", "id": id, "result": { "sessionId": "exec-err-1" } }),
+                            vec![],
+                        ),
+                        "session/prompt" => (
+                            json!({ "jsonrpc": "2.0", "id": id, "result": { "stopReason": "end_turn" } }),
+                            emitted.clone(),
+                        ),
+                        _ => (json!({ "jsonrpc": "2.0", "id": id, "result": {} }), vec![]),
+                    }
+                })
+                .await;
+            assert!(
+                matches!(&outcome, Err(AcpFailure::Protocol(msg)) if msg.contains(expected_snippet)),
+                "expected executor error fail-fast for {expected_snippet}, got {outcome:?}"
+            );
+            let finish_err = state
+                .finish("end_turn")
+                .err()
+                .expect("TurnState::finish must also reject executor error frame");
+            assert!(finish_err.message.contains(expected_snippet));
+        }
+
+        for safe_text in [
+            "로그에서 `⚠ agent executor error:` 문자열을 확인하세요.\n\n정상 완료되었습니다.",
+            "예시: `prefix ⚠ agent executor error: ignored` 정상 응답입니다.",
+            "```\n⚠ agent executor error: example inside fence\n```\n정상 답변입니다.",
+            "앞 문단에서 ⚠ agent executor error: 예시를 인용했습니다.\n\n둘째 문단 정상 답변입니다.",
+        ] {
+            let (ok_outcome, ok_state, _) =
+                run_scripted_turn(plan(ToolProfile::WriteWorker), move |method, id, _params| {
+                    match method {
+                        "initialize" => (
+                            json!({ "jsonrpc": "2.0", "id": id, "result": { "protocolVersion": 1 } }),
+                            vec![],
+                        ),
+                        "session/new" => (
+                            json!({ "jsonrpc": "2.0", "id": id, "result": { "sessionId": "exec-ok-1" } }),
+                            vec![],
+                        ),
+                        "session/prompt" => (
+                            json!({ "jsonrpc": "2.0", "id": id, "result": { "stopReason": "end_turn" } }),
+                            vec![json!({
+                                "jsonrpc": "2.0",
+                                "method": "session/update",
+                                "params": {
+                                    "sessionId": "exec-ok-1",
+                                    "update": {
+                                        "sessionUpdate": "agent_message_chunk",
+                                        "content": { "type": "text", "text": safe_text }
+                                    }
+                                }
+                            })],
+                        ),
+                        _ => (json!({ "jsonrpc": "2.0", "id": id, "result": {} }), vec![]),
+                    }
+                })
+                .await;
+            assert_eq!(ok_outcome.ok().as_deref(), Some("end_turn"), "{safe_text}");
+            assert!(ok_state.finish("end_turn").is_ok(), "{safe_text}");
+        }
+
+        assert!(
+            extract_executor_error_frame("```\nunclosed code block\n⚠ agent executor error: mid-fence crash")
+                .is_some()
+        );
+
+        let mut truncated_state = TurnState::new(
+            ToolProfile::WriteWorker,
+            UsageSnapshotSink::default(),
+            Duration::from_secs(1),
+            |_| {},
+        );
+        truncated_state.session_id = Some("s-trunc".to_string());
+        truncated_state.capture_updates = true;
+        let filler = "x".repeat(300_000);
+        for _ in 0..4 {
+            truncated_state.handle_notification(
+                "session/update",
+                &json!({
+                    "sessionId": "s-trunc",
+                    "update": {
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": { "type": "text", "text": filler }
+                    }
+                }),
+            );
+        }
+        truncated_state.handle_notification(
+            "session/update",
+            &json!({
+                "sessionId": "s-trunc",
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {
+                        "type": "text",
+                        "text": "\n⚠ agent executor error: quota exceeded until 2026-12-01T09:30:00Z"
+                    }
+                }
+            }),
+        );
+        assert!(truncated_state.text_truncated);
+        let err = truncated_state
+            .finish("end_turn")
+            .err()
+            .expect("truncated stream ending with executor error must fail");
+        assert_eq!(err.code, "usage_limit_reached");
+        assert_eq!(err.resets_at.as_deref(), Some("2026-12-01T09:30:00.000Z"));
+    }
+
+    #[tokio::test]
+    async fn unattended_permission_and_interaction_requests_reject_or_cancel_immediately() {
+        for profile in [
+            ToolProfile::NoTools,
+            ToolProfile::ReadOnlyExplorer,
+            ToolProfile::WriteWorker,
+        ] {
+            let (client, agent) = tokio::io::duplex(1 << 16);
+            let (client_read, client_write) = tokio::io::split(client);
+            let (agent_read, mut agent_write) = tokio::io::split(agent);
+            let agent_task = tokio::spawn(async move {
+                let mut lines = BufReader::new(agent_read).lines();
+                let mut replies = Vec::new();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    let msg: Value = serde_json::from_str(&line).expect("json");
+                    let Some(method) = msg.get("method").and_then(Value::as_str) else {
+                        continue;
+                    };
+                    let id = msg["id"].clone();
+                    match method {
+                        "initialize" => {
+                            let reply = json!({ "jsonrpc": "2.0", "id": id, "result": { "protocolVersion": 1 } });
+                            agent_write
+                                .write_all(format!("{reply}\n").as_bytes())
+                                .await
+                                .expect("write init");
+                        }
+                        "session/new" => {
+                            let pre_prompt_perm = json!({
+                                "jsonrpc": "2.0",
+                                "id": 700,
+                                "method": "session/request_permission",
+                                "params": {
+                                    "sessionId": "perm-s1",
+                                    "toolCall": { "toolCallId": "early-edit", "kind": "edit" },
+                                    "options": [
+                                        { "optionId": "allow-1", "kind": "allow_once" },
+                                        { "optionId": "reject-1", "kind": "reject_once" }
+                                    ]
+                                }
+                            });
+                            let reply = json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {
+                                    "sessionId": "perm-s1",
+                                    "modes": {
+                                        "currentModeId": "plan",
+                                        "availableModes": [{ "id": "default" }, { "id": "plan" }]
+                                    }
+                                }
+                            });
+                            agent_write
+                                .write_all(format!("{reply}\n{pre_prompt_perm}\n").as_bytes())
+                                .await
+                                .expect("write new session");
+                            let early_reply = lines.next_line().await.expect("line").expect("early reply");
+                            replies.push(serde_json::from_str::<Value>(&early_reply).expect("json"));
+                        }
+                        "session/set_mode" => {
+                            let reply = json!({ "jsonrpc": "2.0", "id": id, "result": { "modeId": "plan" } });
+                            agent_write
+                                .write_all(format!("{reply}\n").as_bytes())
+                                .await
+                                .expect("write mode");
+                        }
+                        "session/prompt" => {
+                            let reqs = [
+                                json!({
+                                    "jsonrpc": "2.0",
+                                    "id": 701,
+                                    "method": "session/request_permission",
+                                    "params": {
+                                        "sessionId": "perm-s1",
+                                        "toolCall": { "toolCallId": "interaction_confirm", "kind": "other" },
+                                        "options": [{ "optionId": "allow-1", "kind": "allow_once" }]
+                                    }
+                                }),
+                                json!({
+                                    "jsonrpc": "2.0",
+                                    "id": 702,
+                                    "method": "session/request_permission",
+                                    "params": {
+                                        "sessionId": "perm-s1",
+                                        "toolCall": { "toolCallId": "call-702", "kind": "interaction" },
+                                        "options": [
+                                            { "optionId": "allow-1", "kind": "allow_once" },
+                                            { "optionId": "reject-1", "kind": "reject_once" }
+                                        ]
+                                    }
+                                }),
+                                json!({
+                                    "jsonrpc": "2.0",
+                                    "id": 703,
+                                    "method": "session/request_permission",
+                                    "params": {
+                                        "sessionId": "foreign-session",
+                                        "toolCall": { "toolCallId": "call-703", "kind": "execute" },
+                                        "options": [
+                                            { "optionId": "allow-1", "kind": "allow_once" },
+                                            { "optionId": "reject-1", "kind": "reject_once" }
+                                        ]
+                                    }
+                                }),
+                                json!({
+                                    "jsonrpc": "2.0",
+                                    "id": 704,
+                                    "method": "interaction_ask",
+                                    "params": { "sessionId": "perm-s1", "prompt": "Proceed?" }
+                                }),
+                            ];
+                            for req in reqs {
+                                agent_write
+                                    .write_all(format!("{req}\n").as_bytes())
+                                    .await
+                                    .expect("write req");
+                            }
+                            for _ in 0..4 {
+                                let reply_line = lines.next_line().await.expect("line").expect("reply");
+                                replies.push(serde_json::from_str::<Value>(&reply_line).expect("json"));
+                            }
+                            let done = json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": { "stopReason": "end_turn" }
+                            });
+                            agent_write
+                                .write_all(format!("{done}\n").as_bytes())
+                                .await
+                                .expect("write done");
+                        }
+                        _ => {
+                            let reply = json!({ "jsonrpc": "2.0", "id": id, "result": {} });
+                            agent_write
+                                .write_all(format!("{reply}\n").as_bytes())
+                                .await
+                                .expect("write default");
+                        }
+                    }
+                }
+                replies
+            });
+
+            let mut state = TurnState::new(
+                profile,
+                UsageSnapshotSink::default(),
+                Duration::from_secs(10),
+                |_| {},
+            );
+            let mut conn = AcpConnection::new(client_write, client_read, Duration::from_secs(10));
+            let started = tokio::time::Instant::now();
+            let stop = tokio::time::timeout(
+                Duration::from_secs(2),
+                drive_turn(&mut conn, &mut state, &plan(profile), "/tmp"),
+            )
+            .await
+            .expect("must not stall or time out")
+            .expect("turn must finish cleanly");
+            assert!(started.elapsed() < Duration::from_secs(1));
+            assert_eq!(stop, "end_turn");
+            drop(conn);
+            let replies = agent_task.await.expect("agent task");
+            let reply_for = |id: i64| {
+                replies
+                    .iter()
+                    .find(|msg| msg["id"] == id)
+                    .expect("reply present")
+            };
+            assert_eq!(
+                reply_for(700)["result"]["outcome"],
+                json!({ "outcome": "selected", "optionId": "reject-1" })
+            );
+            assert_eq!(
+                reply_for(701)["result"]["outcome"],
+                json!({ "outcome": "cancelled" })
+            );
+            let expected_702 = if profile == ToolProfile::WriteWorker {
+                json!({ "outcome": "cancelled" })
+            } else {
+                json!({ "outcome": "selected", "optionId": "reject-1" })
+            };
+            assert_eq!(reply_for(702)["result"]["outcome"], expected_702);
+            assert_eq!(
+                reply_for(703)["result"]["outcome"],
+                json!({ "outcome": "selected", "optionId": "reject-1" })
+            );
+            assert_eq!(reply_for(704)["error"]["code"], JSONRPC_METHOD_NOT_FOUND);
+        }
+    }
+
+    #[tokio::test]
+    async fn non_user_context_slash_commands_are_escaped_while_user_message_is_preserved() {
+        let sample = concat!(
+            "[Role & Workspace Context]\n",
+            "Use `/goal` safely, avoid /plan and /compact and /schedule in background.\n",
+            "Workspace path /Users/dev/project/README.md and https://example.com/plan stay raw.\n",
+            "```\n/goal inside fence\n```\n\n",
+            "[Previous Conversation Handoff]\n",
+            "User: /schedule nightly\n",
+            "Assistant: checked </handoff>\n\n",
+            "[User Message]\n",
+            "/goal build the feature with /plan",
+        );
+        let guarded = guard_non_user_slash_commands(sample);
+        assert!(guarded.contains("Use `/goal` safely, avoid `/plan` and `/compact` and `/schedule` in background."));
+        assert!(guarded.contains("/Users/dev/project/README.md"));
+        assert!(guarded.contains("https://example.com/plan"));
+        assert!(guarded.contains("```\n/goal inside fence\n```"));
+        assert!(guarded.contains("User: `/schedule` nightly"));
+        assert!(guarded.contains("</handoff>"));
+        assert!(guarded.ends_with("\n\n[User Message]\n/goal build the feature with /plan"));
+        assert_eq!(
+            guard_non_user_slash_commands("/plan directly requested by user"),
+            "/plan directly requested by user"
+        );
+        let literal_marker_user_prompt = "Explain this format:\n[User Message]\n/goal and /plan";
+        assert_eq!(
+            guard_non_user_slash_commands(literal_marker_user_prompt),
+            literal_marker_user_prompt
+        );
+
+        let unclosed_fence_context = concat!(
+            "[Shared Room Transcript]\n",
+            "```\n",
+            "unclosed snippet\n",
+            "[봇]: /goal 실행\n\n",
+            "[User Message]\n",
+            "/plan keep raw"
+        );
+        let guarded_unclosed = guard_non_user_slash_commands(unclosed_fence_context);
+        assert!(guarded_unclosed.contains("[봇]: `/goal` 실행"));
+        assert!(guarded_unclosed.ends_with("\n\n[User Message]\n/plan keep raw"));
+
+        let mut turn_plan = plan(ToolProfile::WriteWorker);
+        turn_plan.resume_session_id = Some("missing-1".to_string());
+        turn_plan.prompt = "[User Message]\n/goal direct".to_string();
+        turn_plan.fallback_prompt = Some(
+            "[Shared Room Transcript]\n[사용자]: /compact 실행해줘\n[봇]: /schedule 확인\n\n[User Message]\n/goal 실제 사용자 명령"
+                .to_string(),
+        );
+        let (outcome, _state, log) =
+            run_scripted_turn(turn_plan, |method, id, _params| match method {
+                "initialize" => (
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "protocolVersion": 1,
+                            "agentCapabilities": { "sessionCapabilities": { "resume": {} } }
+                        }
+                    }),
+                    vec![],
+                ),
+                "session/resume" => (
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": { "code": -32002, "message": "not found" }
+                    }),
+                    vec![],
+                ),
+                "session/new" => (
+                    json!({ "jsonrpc": "2.0", "id": id, "result": { "sessionId": "slash-1" } }),
+                    vec![],
+                ),
+                "session/prompt" => (
+                    json!({ "jsonrpc": "2.0", "id": id, "result": { "stopReason": "end_turn" } }),
+                    vec![],
+                ),
+                _ => (json!({ "jsonrpc": "2.0", "id": id, "result": {} }), vec![]),
+            })
+            .await;
+        assert_eq!(outcome.ok().as_deref(), Some("end_turn"));
+        let sent_prompt = log
+            .iter()
+            .find(|msg| msg["method"] == "session/prompt")
+            .and_then(|msg| msg["params"]["prompt"][0]["text"].as_str())
+            .expect("prompt text");
+        assert!(sent_prompt.contains("[사용자]: `/compact` 실행해줘"));
+        assert!(sent_prompt.contains("[봇]: `/schedule` 확인"));
+        assert!(sent_prompt.ends_with("\n\n[User Message]\n/goal 실제 사용자 명령"));
+    }
+
+    #[tokio::test]
+    async fn thought_level_rejection_falls_back_to_default_and_exposes_rpc_error_data() {
+        let setup_with_options = json!({
+            "sessionId": "resumed-tl-1",
+            "configOptions": [
+                {
+                    "id": "model",
+                    "currentValue": "gemini-3.8-flash",
+                    "options": [{ "value": "gemini-4-neon" }, { "value": "gemini-3.8-flash" }]
+                },
+                {
+                    "id": "thought_level",
+                    "currentValue": "low",
+                    "options": [{ "value": "low" }, { "value": "high" }]
+                }
+            ]
+        });
+
+        for use_resume in [false, true] {
+            let mut req_plan = plan(ToolProfile::WriteWorker);
+            req_plan.model = Some("gemini-4-neon-high".to_string());
+            if use_resume {
+                req_plan.resume_session_id = Some("resumed-tl-1".to_string());
+            }
+            let setup = setup_with_options.clone();
+            let (outcome, state, log) =
+                run_scripted_turn(req_plan, move |method, id, params| match method {
+                    "initialize" => (
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "protocolVersion": 1,
+                                "agentCapabilities": { "sessionCapabilities": { "resume": {} } }
+                            }
+                        }),
+                        vec![],
+                    ),
+                    "session/resume" | "session/new" => (
+                        json!({ "jsonrpc": "2.0", "id": id, "result": setup.clone() }),
+                        vec![],
+                    ),
+                    "session/set_config_option" => {
+                        if params["configId"] == "thought_level" {
+                            (
+                                json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "error": {
+                                        "code": -32602,
+                                        "message": "Invalid config option",
+                                        "data": {
+                                            "reason": "high thought_level is disabled on resumed tier",
+                                            "detail": "use default low"
+                                        }
+                                    }
+                                }),
+                                vec![],
+                            )
+                        } else {
+                            (
+                                json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": {
+                                        "configOptions": [
+                                            { "id": "model", "currentValue": params["value"] },
+                                            { "id": "thought_level", "currentValue": "low" }
+                                        ]
+                                    }
+                                }),
+                                vec![],
+                            )
+                        }
+                    }
+                    "session/set_model" => (
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "error": { "code": -32601, "message": "set_model unsupported" }
+                        }),
+                        vec![],
+                    ),
+                    "session/prompt" => (
+                        json!({ "jsonrpc": "2.0", "id": id, "result": { "stopReason": "end_turn" } }),
+                        vec![],
+                    ),
+                    _ => (json!({ "jsonrpc": "2.0", "id": id, "result": {} }), vec![]),
+                })
+                .await;
+
+            assert_eq!(outcome.ok().as_deref(), Some("end_turn"));
+            assert!(!log.iter().any(|msg| msg["method"] == "session/set_model"));
+            assert!(log.iter().any(|msg| msg["method"] == "session/prompt"));
+            assert_eq!(state.active_thought_level.as_deref(), Some("low"));
+            assert!(
+                state.diagnostics.iter().any(|diag| {
+                    diag.contains("thought_level")
+                        && diag.contains("high thought_level is disabled on resumed tier")
+                        && diag.contains("use default low")
+                        && !diag.contains('{')
+                        && !diag.contains('}')
+                }),
+                "expected plain-text diagnostic with error.data reason, got {:?}",
+                state.diagnostics
+            );
+        }
+
+        let mut effort_only_plan = plan(ToolProfile::WriteWorker);
+        effort_only_plan.effort = Some("high".to_string());
+        let setup = setup_with_options;
+        let (outcome, state, _log) =
+            run_scripted_turn(effort_only_plan, move |method, id, params| match method {
+                "initialize" => (
+                    json!({ "jsonrpc": "2.0", "id": id, "result": { "protocolVersion": 1 } }),
+                    vec![],
+                ),
+                "session/new" => (
+                    json!({ "jsonrpc": "2.0", "id": id, "result": setup.clone() }),
+                    vec![],
+                ),
+                "session/set_config_option" if params["configId"] == "thought_level" => (
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": {
+                            "code": -32602,
+                            "message": "Invalid config option",
+                            "data": "unsupported thought level for account"
+                        }
+                    }),
+                    vec![],
+                ),
+                "session/prompt" => (
+                    json!({ "jsonrpc": "2.0", "id": id, "result": { "stopReason": "end_turn" } }),
+                    vec![],
+                ),
+                _ => (json!({ "jsonrpc": "2.0", "id": id, "result": {} }), vec![]),
+            })
+            .await;
+        assert_eq!(outcome.ok().as_deref(), Some("end_turn"));
+        assert_eq!(state.active_thought_level.as_deref(), Some("low"));
+        assert!(state.diagnostics.iter().any(|diag| {
+            diag.contains("unsupported thought level for account")
+                && !diag.contains('{')
+                && !diag.contains('}')
+        }));
+    }
+
+    #[tokio::test]
+    async fn rpc_error_data_is_extracted_as_plain_text_on_fatal_failure() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("af-acp-errdata-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let script = dir.join("agy");
+        std::fs::write(
+            &script,
+            r#"#!/bin/sh
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/^{"jsonrpc":"2.0","id":\([0-9]*\),.*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1}}\n' "$id" ;;
+    *'"method":"session/new"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"err-data-1"}}\n' "$id" ;;
+    *'"method":"session/prompt"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32000,"message":"Request rejected","data":{"reason":"quota exceeded for model","resetsAt":"2026-12-01T10:00:00Z"}}}\n' "$id" ;;
+    *'"method":"session/close"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id"
+      exit 0 ;;
+  esac
+done
+"#,
+        )
+        .expect("write mock");
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod mock");
+
+        let mut cmd = Command::new(&script);
+        cmd.args(["acp", "--stdio", "--process-per-session"]);
+        let err = run_agy_acp_turn(
+            cmd,
+            AcpTurnRequest {
+                plan: &plan(ToolProfile::WriteWorker),
+                cwd: &dir,
+                heartbeat_interval: Duration::from_secs(5),
+                usage_sink: None,
+                file_sink: None,
+                cancel_rx: None,
+            },
+            |_| {},
+        )
+        .await
+        .err()
+        .expect("rpc error must fail turn");
+        assert_eq!(err.code, "usage_limit_reached");
+        assert_eq!(err.resets_at.as_deref(), Some("2026-12-01T10:00:00.000Z"));
+        assert!(err.message.contains("quota exceeded for model"));
+        assert!(!err.message.contains('{') && !err.message.contains('}'));
+
+        let secret_data = json!({
+            "token": "ghp_synthetic_secret_123",
+            "password": "synthetic-password-456",
+            "note": "visible context"
+        });
+        let redacted_plain = extract_rpc_error_data_text(Some(&secret_data)).expect("data text");
+        assert!(!redacted_plain.contains("ghp_synthetic_secret_123"));
+        assert!(!redacted_plain.contains("synthetic-password-456"));
+        assert!(redacted_plain.contains("[REDACTED"));
+        assert!(redacted_plain.contains("note: visible context"));
+
+        let nested_secret = json!({
+            "details": {
+                "apiKey": "sk_synthetic_secret_789",
+                "field": "thought_level"
+            }
+        });
+        let nested_plain = extract_rpc_error_data_text(Some(&nested_secret)).expect("nested");
+        assert!(!nested_plain.contains("sk_synthetic_secret_789"));
+        assert!(nested_plain.contains("[REDACTED"));
+        assert!(nested_plain.contains("field: thought_level"));
+
+        let oversized_data = json!({
+            "reason": "r".repeat(MAX_ACP_ERROR_CHARS * 2),
+            "detail": "d".repeat(MAX_ACP_ERROR_CHARS)
+        });
+        let bounded = extract_rpc_error_data_text(Some(&oversized_data)).expect("bounded");
+        assert!(bounded.chars().count() <= MAX_ACP_ERROR_CHARS);
+
+        std::fs::remove_dir_all(dir).expect("cleanup");
     }
 }
