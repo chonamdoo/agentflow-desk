@@ -15,7 +15,7 @@ import pytest
 
 import host_cli as hc
 
-KNOWN_HOSTS = ["claude", "codex", "omp", "pi", "generic"]
+KNOWN_HOSTS = ["claude", "codex", "omp", "pi", "agy", "generic"]
 
 
 def test_adapter_capabilities_are_declared_per_role(af_bin: Path, tmp_path: Path):

@@ -151,7 +151,7 @@ const USAGE: &str = "usage: af --version | af kit assets --list | af boundary --
                      | af review show [--seq <n>] [--run <uuidv7>|--worktree int-<run>] \
                      | af handoff schema | af render --task <id> [--run <uuidv7>|--worktree int-<run>] \
                      | af hook <name> [--host <host>] \
-                     | af host normalize|capabilities --host <claude|generic> \
+                     | af host normalize|capabilities --host <claude|codex|omp|pi|agy|generic> \
                      | af host collect --host <h> [--exit-code N|--signal N] \
                      | af host transcript --host <h> --transcript <path> --since <t> --until <t> \
                      | af decl check <kind> <path> | af decl profile <id> [--stack <id>] \
@@ -358,7 +358,7 @@ fn is_hook(words: &[&str]) -> bool {
     match words {
         ["hook", name] => HOOK_NAMES.contains(name),
         ["hook", name, "--host", host] => {
-            HOOK_NAMES.contains(name) && ["claude", "codex", "omp", "pi"].contains(host)
+            HOOK_NAMES.contains(name) && ["claude", "codex", "omp", "pi", "agy"].contains(host)
         }
         _ => false,
     }
@@ -1438,6 +1438,15 @@ fn run(
     }
 }
 
+fn hook_no_judgement(args: &[String]) -> String {
+    match args {
+        [_, name, flag, host] if flag == "--host" && host == af_host::Host::Agy.name() => {
+            af_host::agy::fallback_output(name)
+        }
+        _ => String::new(),
+    }
+}
+
 fn write_all(stdout: &str, stderr: &str, code: u8) -> ExitCode {
     let _ = io::stderr().lock().write_all(stderr.as_bytes());
     let mut out = io::stdout().lock();
@@ -1645,7 +1654,7 @@ fn managed_checkout_refusal(args: &[String]) -> Option<ExitCode> {
         if let Some(why) = why {
             if args.first().is_some_and(|arg| arg == "hook") {
                 return Some(write_all(
-                    "",
+                    &hook_no_judgement(args),
                     &format!("af hook: {why}; no judgement made\n"),
                     0,
                 ));
@@ -1939,7 +1948,7 @@ fn main() -> ExitCode {
                         Err((why, _)) if args[0] == "hook" => {
                             drop(start_relay_lock);
                             return write_all(
-                                "",
+                                &hook_no_judgement(&args),
                                 &format!("af hook: {why}; no judgement made\n"),
                                 0,
                             );
@@ -2044,7 +2053,7 @@ fn main() -> ExitCode {
                     if error.raw_os_error() == Some(rustix::io::Errno::TXTBSY.raw_os_error()) {
                         if args[0] == "hook" {
                             return write_all(
-                                "",
+                                &hook_no_judgement(&args),
                                 "af hook: busy: installed kit replacement is in progress; no judgement made\n",
                                 0,
                             );
@@ -2072,7 +2081,7 @@ fn main() -> ExitCode {
                         io::stderr().lock(),
                         "af hook: kit_too_old: installed kit lacks capability {required:?} (has {installed:?}); no judgement made"
                     );
-                    return ExitCode::SUCCESS;
+                    return write_all(&hook_no_judgement(&args), "", 0);
                 }
                 let _ = writeln!(
                     io::stderr().lock(),
@@ -2092,7 +2101,7 @@ fn main() -> ExitCode {
                     io::stderr().lock(),
                     "af hook: installation could not be {word} ({why}); no judgement made — see `af status` (hook_integrity)"
                 );
-                return ExitCode::SUCCESS;
+                return write_all(&hook_no_judgement(&args), "", 0);
             }
             if verb != "doctor" && !RECOVERY.contains(&args[0].as_str()) {
                 // §16 v2.10.15 R3: a clone without an installation is told the

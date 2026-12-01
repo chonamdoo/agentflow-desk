@@ -46,8 +46,8 @@ use std::path::{Path, PathBuf};
 
 /// Host configuration directory names protected under every protected
 /// parent (HOME, the leader, the live worktree; ledger #197).
-pub const HOST_CONFIG_NAMES: [&str; 7] = [
-    ".Codex", ".agents", ".claude", ".codex", ".devin", ".omp", ".pi",
+pub const HOST_CONFIG_NAMES: [&str; 8] = [
+    ".Codex", ".agents", ".claude", ".codex", ".devin", ".gemini", ".omp", ".pi",
 ];
 
 /// Symlink expansions allowed in one resolution (the kernel's limit).
@@ -852,6 +852,23 @@ mod tests {
     }
 
     #[test]
+    fn every_host_config_name_including_agy_state_conflicts_with_a_link_into_the_writable_set() {
+        assert!(HOST_CONFIG_NAMES.contains(&".gemini"));
+        assert!(HOST_CONFIG_NAMES.contains(&".agents"));
+        for name in HOST_CONFIG_NAMES {
+            let tree = Tree::new(&format!("each-{}", name.trim_start_matches('.')));
+            let home = tree.0.join("home");
+            let scratch = tree.0.join("scratch");
+            let writable = [open(&scratch)];
+            let parents = std::slice::from_ref(&home);
+            symlink(scratch.join("state"), home.join(name)).unwrap();
+            let found = check(parents, &writable).unwrap_err();
+            assert_eq!(found.name, home.join(name), "{name}");
+            assert_eq!(found.reason, Reason::InsideWritable, "{name}");
+        }
+    }
+
+    #[test]
     fn dot_dot_is_applied_after_symlink_expansion() {
         let tree = Tree::new("dotdot");
         let scratch = tree.0.join("scratch");
@@ -1174,5 +1191,42 @@ mod tests {
         mounts.extend([own, below]);
         let root = root_of(&open(&home), &mounts).unwrap();
         assert_eq!(root.mounted_below, vec![(8, PathBuf::from("/sub"))]);
+    }
+}
+
+#[cfg(test)]
+mod host_config_tests {
+    use super::*;
+
+    #[test]
+    fn host_config_names_include_agy_paths_and_stay_sorted() {
+        assert!(HOST_CONFIG_NAMES.contains(&".gemini"));
+        assert!(HOST_CONFIG_NAMES.contains(&".agents"));
+        assert!(HOST_CONFIG_NAMES.windows(2).all(|w| w[0] < w[1]));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_check_refuses_writable_roots_beneath_agy_host_config_names() {
+        use std::os::fd::OwnedFd;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let root = std::env::temp_dir().join(format!(
+            "af-protect-macos-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let home = root.join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        for name in [".gemini", ".agents"] {
+            let nested = home.join(name).join("writable");
+            std::fs::create_dir_all(&nested).unwrap();
+            let fd = OwnedFd::from(std::fs::File::open(&nested).unwrap());
+            let found = check(std::slice::from_ref(&home), &[fd]).unwrap_err();
+            assert_eq!(found.reason, Reason::ContainsWritable, "{name}");
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

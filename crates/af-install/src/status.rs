@@ -69,6 +69,14 @@ fn current_projection_as(
         "claude" if shared => json(&claude::CLAUDE_SHARED),
         "claude" => json(&claude::CLAUDE),
         "codex" => json(&claude::CODEX),
+        "agy" => {
+            let value = read_json(leader, crate::agy::FILE)
+                .ok_or_else(|| format!("{} is missing or not JSON", crate::agy::FILE))?;
+            Ok((
+                crate::agy::FILE,
+                crate::agy::managed_projection(&value, binary),
+            ))
+        }
         "omp" | "pi" => {
             let file = extension::file_of(host).expect("extension host");
             let bytes = crate::fsutil::read_regular(&leader.join(file))

@@ -1,14 +1,16 @@
 //! Host adapters (design §3 Host adapter, §8.2; R12 r1 §3).
 //!
-//! The host enum is closed (`{claude, codex, omp, pi, generic}`); every host
-//! has an adapter since 1b PR 6 (Codex from captured 0.165.0 payloads, OMP
-//! and Pi from the generated-extension shim contract, unmeasured — design
-//! §32.x `feat/1b-codex-omp-adapters`). Every function here is pure
+//! The host enum is closed (`{claude, codex, omp, pi, agy, generic}`); every
+//! host has an adapter since 1b PR 6 (Codex from captured 0.165.0 payloads,
+//! OMP and Pi from the generated-extension shim contract, unmeasured — design
+//! §32.x `feat/1b-codex-omp-adapters`; agy from documented payloads only,
+//! unmeasured — design §8.2 agy column). Every function here is pure
 //! over bytes: the caller (`af-cli`, later the hook binaries) does the IO.
 //! Nothing in this crate is a gate input — a host report is routing data
 //! (§9, R12 K4·K5), and `next()` never reads host fields (INV-2 부기).
 #![forbid(unsafe_code)]
 
+pub mod agy;
 pub mod caps;
 pub mod collect;
 pub mod decision;
@@ -28,20 +30,22 @@ pub enum Host {
     Codex,
     Omp,
     Pi,
+    Agy,
     Generic,
 }
 
 /// Every host name, in the enum's declared order.
-pub const KNOWN_HOSTS: [Host; 5] = [
+pub const KNOWN_HOSTS: [Host; 6] = [
     Host::Claude,
     Host::Codex,
     Host::Omp,
     Host::Pi,
+    Host::Agy,
     Host::Generic,
 ];
 
 /// Hosts with an adapter in this kit (design §32.x `feat/1b-codex-omp-adapters`).
-pub const ADAPTERS: [Host; 5] = KNOWN_HOSTS;
+pub const ADAPTERS: [Host; 6] = KNOWN_HOSTS;
 
 /// The diagnostic value for an attribution mismatch (R12 §3.3 rule 4).
 pub const UNKNOWN_HOST: &str = "unknown";
@@ -53,6 +57,7 @@ impl Host {
             Self::Codex => "codex",
             Self::Omp => "omp",
             Self::Pi => "pi",
+            Self::Agy => "agy",
             Self::Generic => "generic",
         }
     }
@@ -76,7 +81,7 @@ impl Host {
             Self::Claude => &["CLAUDECODE"],
             Self::Codex => &["CODEX_THREAD_ID"],
             Self::Generic => &["AF_HOST_SESSION"],
-            Self::Omp | Self::Pi => &[],
+            Self::Omp | Self::Pi | Self::Agy => &[],
         }
     }
 }
@@ -126,6 +131,7 @@ mod tests {
         assert!(KNOWN_HOSTS.into_iter().all(Host::has_adapter));
         assert_eq!(Host::Codex.session_markers(), ["CODEX_THREAD_ID"]);
         assert!(Host::Omp.session_markers().is_empty() && Host::Pi.session_markers().is_empty());
+        assert!(Host::Agy.session_markers().is_empty());
         assert_eq!(session_host(|n| n == "CODEX_THREAD_ID"), Some(Host::Codex));
         assert_eq!(session_host(|_| true), Some(Host::Claude));
     }

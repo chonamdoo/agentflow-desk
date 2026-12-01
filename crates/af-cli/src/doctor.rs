@@ -341,7 +341,9 @@ type Verifier = fn(&str, &Layout, &KitRecord) -> Vec<String>;
 
 fn verifier(host: &str) -> Option<Verifier> {
     match host {
-        "claude" | "codex" | "omp" | "pi" => Some(af_install::status::registration_problems),
+        "claude" | "codex" | "omp" | "pi" | "agy" => {
+            Some(af_install::status::registration_problems)
+        }
         _ => None,
     }
 }
@@ -383,6 +385,26 @@ fn host_checks(layout: &Layout, record: &KitRecord, out: &mut Vec<Check>) {
                 "codex runs the agent-flow hooks only once trusted in Codex (/hooks); trust is per checkout path and is not checked here".to_owned(),
                 "codex (/hooks)",
             ));
+        }
+        if host == "agy" {
+            out.push(check(
+                "host.trust",
+                Info,
+                host.clone(),
+                "agy loads a workspace hook only once the folder is trusted in agy; agent-flow neither reads nor writes agy's trust, so an untrusted folder and a hook that did not fire look the same here".to_owned(),
+                "agy (trust this folder)",
+            ));
+            let codex_copies = layout.leader.join(".agents/skills").is_dir()
+                && registered_hosts(record).iter().any(|h| h == "codex");
+            if codex_copies {
+                out.push(check(
+                    "skill.warning",
+                    Warning,
+                    host.clone(),
+                    "skill_export_visible_to: agy — the Codex skill copies under .agents/skills are also loaded by agy (not blocked)".to_owned(),
+                    "af skill apply",
+                ));
+            }
         }
         match verifier(&host) {
             Some(verify) => {
@@ -2128,7 +2150,7 @@ mod tests {
 
     #[test]
     fn every_registering_host_has_the_one_verifier() {
-        for host in ["claude", "codex", "omp", "pi"] {
+        for host in ["claude", "codex", "omp", "pi", "agy"] {
             assert!(verifier(host).is_some(), "{host}");
         }
         for host in ["generic", "other"] {

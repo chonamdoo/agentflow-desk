@@ -1,0 +1,24 @@
+{
+ "_about": "PreToolUse of `read_file` (path key `Path`). Documented example of the agy hook payload (antigravity.google/docs/hooks, collected 2026-12-01; design §8.2 agy column) — not captured from a running agy (§33.15 M-4·M-5 are unmeasured). Ids, paths and the command are placeholders filled by tests/conformance_ld.py.",
+ "source": "documented",
+ "payload": {
+  "conversationId": "${SESSION}",
+  "workspacePaths": [
+   "${CWD}"
+  ],
+  "transcriptPath": "${HOME}/.gemini/antigravity-cli/brain/${SESSION}/.system_generated/logs/transcript.jsonl",
+  "artifactDirectoryPath": "${HOME}/.gemini/antigravity-cli/brain/${SESSION}/artifacts",
+  "modelName": "model-placeholder",
+  "lastUserInput": "PRIVATE-USER-TURN",
+  "hookEventName": "PreToolUse",
+  "cwd": "${CWD}",
+  "toolCall": {
+   "id": "call-1",
+   "name": "read_file",
+   "args": {
+    "Path": "${PATH}"
+   }
+  },
+  "stepIdx": 2
+ }
+}

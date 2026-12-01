@@ -1,7 +1,7 @@
 //! `assets/conformance.json` — the shipped host conformance record (design
 //! §32.x `feat/1b-host-conformance`, §8.2; multi r1 §4.4). Read strictly like
 //! every declaration file (G-P15): every level is a closed mapping, the host
-//! set is the closed host enum, the check set is C01–C21, and the closed value
+//! set is the closed host enum, the check set is C01–C24, and the closed value
 //! sets are checked. The record is display data: nothing reads it as a
 //! decision input.
 
@@ -13,7 +13,7 @@ use crate::schema::{Cx, R, hex, index, obj, one_of, schema_one, seq, string, tex
 use crate::yaml::{self, Node, Value};
 
 /// The closed host enum, in its declared order (design §3).
-pub const HOSTS: [&str; 5] = ["claude", "codex", "omp", "pi", "generic"];
+pub const HOSTS: [&str; 6] = ["claude", "codex", "omp", "pi", "agy", "generic"];
 pub const ROLES: [&str; 3] = ["session", "worker", "reviewer"];
 pub const LD: [&str; 4] = ["pass", "not_applicable", "deferred", "no_adapter"];
 pub const LH: [&str; 5] = [
@@ -26,9 +26,9 @@ pub const LH: [&str; 5] = [
 pub const GRADES: [&str; 3] = ["full", "degraded", "unsupported"];
 pub const PROJECTION_SCHEMA: u64 = 1;
 
-/// `C01` … `C21`.
+/// `C01` … `C24`.
 pub fn check_ids() -> Vec<String> {
-    (1..=21).map(|i| format!("C{i:02}")).collect()
+    (1..=24).map(|i| format!("C{i:02}")).collect()
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -124,7 +124,7 @@ fn measurement(cx: &Cx, node: &Node, path: &str, ids: &[String]) -> R<Measuremen
     let check_node = o.req(cx, "check")?;
     let check = string(cx, check_node, &o.at("check"))?;
     if check != "probe" && !ids.iter().any(|id| id == check) {
-        return Err(cx.err(check_node, &o.at("check"), "must be probe or C01 … C21"));
+        return Err(cx.err(check_node, &o.at("check"), "must be probe or C01 … C24"));
     }
     let n = uint(cx, o.req(cx, "n")?, &o.at("n"))?;
     let pass_node = o.req(cx, "pass")?;
@@ -285,9 +285,9 @@ mod tests {
     #[test]
     fn a_well_formed_record_reads() {
         let c = parse(doc("", M).as_bytes(), "c.json").unwrap();
-        assert_eq!(c.hosts.len(), 5);
+        assert_eq!(c.hosts.len(), 6);
         assert_eq!(c.hosts["claude"].measurements[0].n, 3);
-        assert_eq!(c.hosts["pi"].checks.len(), 21);
+        assert_eq!(c.hosts["pi"].checks.len(), 24);
     }
 
     #[test]
@@ -298,7 +298,7 @@ mod tests {
                 doc("", &M.replace("\"n\": 3", "\"n\": 2")),
                 "must not exceed n",
             ),
-            (doc("", &M.replace("C20", "C22")), "must be probe or C01"),
+            (doc("", &M.replace("C20", "C25")), "must be probe or C01"),
             (doc("", &M.replace("2026-10-29", "29 Oct")), "YYYY-MM-DD"),
             (
                 doc("", M).replacen("\"lh\": \"not_applicable\"", "\"lh\": \"ok\"", 1),

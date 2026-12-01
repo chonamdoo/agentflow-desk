@@ -5,6 +5,7 @@
   "codex",
   "omp",
   "pi",
+  "agy",
   "generic"
  ],
  "checks": {
@@ -54,6 +55,19 @@
      ],
      "note": "whether OMP/Pi discovery loads an excluded extension is unmeasured (D-H16)"
     },
+    "agy": {
+     "expect": "full",
+     "ld": "pass",
+     "lh": "unmeasured",
+     "guards": [
+      "tests/test_agy_host.py::test_install_registers_one_named_group_untracked",
+      "tests/test_agy_host.py::test_agy_group_merge_keeps_other_groups",
+      "tests/test_agy_host.py::test_tracked_or_symlinked_agents_leaves_agy_unregistered",
+      "tests/test_agy_host.py::test_install_never_writes_agy_trust_or_home",
+      "tests/test_agy_host.py::test_uninstall_removes_only_the_agent_flow_group"
+     ],
+     "note": "workspace hooks load only after the folder is trusted in agy; whether an excluded `.agents/hooks.json` is discovered is unmeasured (M-2·M-3); the group shape is a documented example"
+    },
     "generic": {
      "expect": "none",
      "ld": "pass",
@@ -100,6 +114,15 @@
      "guards": [
       "tests/test_conformance.py::test_start_records_available_roles_and_the_asset_grade"
      ]
+    },
+    "agy": {
+     "expect": "degraded",
+     "ld": "pass",
+     "lh": "unmeasured",
+     "guards": [
+      "tests/test_agy_host.py::test_start_records_agy_as_a_degraded_session_host"
+     ],
+     "note": "session only: worker and reviewer are unavailable for agy"
     },
     "generic": {
      "expect": "degraded",
@@ -154,6 +177,16 @@
      ],
      "note": "fixture only — no OMP/Pi install was available (the generated extension's shim payload; unmeasured)"
     },
+    "agy": {
+     "expect": "full",
+     "ld": "pass",
+     "lh": "unmeasured",
+     "guards": [
+      "tests/test_agy_host.py::test_agy_pre_tool_guard_answers_decision_json",
+      "tests/test_conformance.py::test_ld_hook_scenarios_match_per_host_expectations"
+     ],
+     "note": "the session is never bound, so the unbound-session rule applies while a run is active; payload is a documented example (M-4 unmeasured)"
+    },
     "generic": {
      "expect": "degraded",
      "ld": "pass",
@@ -203,6 +236,16 @@
       "tests/test_conformance.py::test_ld_hook_scenarios_match_per_host_expectations"
      ],
      "note": "fixture only — no OMP/Pi install was available (the generated extension's shim payload; unmeasured)"
+    },
+    "agy": {
+     "expect": "full",
+     "ld": "pass",
+     "lh": "unmeasured",
+     "guards": [
+      "tests/test_conformance.py::test_ld_hook_scenarios_match_per_host_expectations",
+      "tests/test_agy_host.py::test_agy_pre_tool_guard_answers_decision_json"
+     ],
+     "note": "payload is a documented example (M-4 unmeasured)"
     },
     "generic": {
      "expect": "degraded",
@@ -260,6 +303,16 @@
      ],
      "note": "fixture only — no OMP/Pi install was available (the generated extension's shim payload; unmeasured)"
     },
+    "agy": {
+     "expect": "degraded",
+     "ld": "pass",
+     "lh": "unmeasured",
+     "guards": [
+      "tests/test_agy_host.py::test_agy_adapter_normalizes_documented_payloads",
+      "tests/test_agy_host.py::test_agy_non_pre_tool_hooks_answer_empty_json_and_bind_nothing"
+     ],
+     "note": "normalization only: PostToolUse is not registered in stage 1 and the spool stage needs a binding, so no exit code is ever spooled; the `exit status N` form is a documented example (M-5 unmeasured)"
+    },
     "generic": {
      "expect": "degraded",
      "ld": "pass",
@@ -312,6 +365,14 @@
       "tests/test_codex_omp_adapters.py::test_registration_tampering_is_an_integrity_violation_on_every_host"
      ]
     },
+    "agy": {
+     "expect": "full",
+     "ld": "pass",
+     "lh": "unmeasured",
+     "guards": [
+      "tests/test_cli_lifecycle.py::test_recovery_command_passes_in_every_blocked_state"
+     ]
+    },
     "generic": {
      "expect": "none",
      "ld": "not_applicable",
@@ -356,6 +417,15 @@
      "expect": "full",
      "ld": "pass",
      "lh": "not_applicable",
+     "guards": [
+      "tests/test_cli_lifecycle.py::test_install_is_not_lifecycle_exempt_and_verbs_stay_four",
+      "tests/test_cli.py::test_boundary_constants_dump_names_the_narrow_exemption_set"
+     ]
+    },
+    "agy": {
+     "expect": "full",
+     "ld": "pass",
+     "lh": "unmeasured",
      "guards": [
       "tests/test_cli_lifecycle.py::test_install_is_not_lifecycle_exempt_and_verbs_stay_four",
       "tests/test_cli.py::test_boundary_constants_dump_names_the_narrow_exemption_set"
@@ -408,6 +478,15 @@
       "tests/test_conformance.py::test_ld_c18_claude_and_generic_runs_reach_done_with_one_projection"
      ]
     },
+    "agy": {
+     "expect": "full",
+     "ld": "pass",
+     "lh": "unmeasured",
+     "guards": [
+      "tests/test_conformance.py::test_ld_c18_claude_and_generic_runs_reach_done_with_one_projection"
+     ],
+     "note": "completion is host-independent: an agy-registered run reaches `run.done` through the controller verify alone"
+    },
     "generic": {
      "expect": "degraded",
      "ld": "pass",
@@ -457,6 +536,16 @@
      ],
      "note": "outside the reviewer pool in stage 1"
     },
+    "agy": {
+     "expect": "none",
+     "ld": "pass",
+     "lh": "unmeasured",
+     "guards": [
+      "tests/test_agy_host.py::test_agy_adapter_declaration_is_unmeasured_and_degraded",
+      "tests/test_review.py::test_reviewer_pool_excludes_hosts_without_isolation_flags"
+     ],
+     "note": "outside the reviewer pool: agy has no flag that turns off hooks, rules, skills, MCP and AGENTS.md"
+    },
     "generic": {
      "expect": "none",
      "ld": "pass",
@@ -504,6 +593,13 @@
      "lh": "not_applicable",
      "guards": [],
      "note": "no session event is wired (no measured injection API) — the render_reinject delta"
+    },
+    "agy": {
+     "expect": "none",
+     "ld": "not_applicable",
+     "lh": "unmeasured",
+     "guards": [],
+     "note": "no binding, so no SessionStart render has a session to reach; delivery is `offered` through the `continue` stdout head"
     },
     "generic": {
      "expect": "none",
@@ -558,6 +654,13 @@
      "guards": [],
      "note": "no blockable stop event is wired (the extension wires tool events only) — the stop_notice delta"
     },
+    "agy": {
+     "expect": "none",
+     "ld": "not_applicable",
+     "lh": "unmeasured",
+     "guards": [],
+     "note": "Stop is not registered in stage 1 (stop-gate acts on a live owner binding only, `stop_notice` is in the delta); the adapter's notice-only output rule is guarded by test_agy_stop_is_notice_only_and_never_blocks"
+    },
     "generic": {
      "expect": "none",
      "ld": "not_applicable",
@@ -609,6 +712,16 @@
       "tests/test_conformance.py::test_ld_hook_scenarios_match_per_host_expectations"
      ],
      "note": "fixture only — no OMP/Pi install was available (the generated extension's shim payload; unmeasured)"
+    },
+    "agy": {
+     "expect": "degraded",
+     "ld": "pass",
+     "lh": "unmeasured",
+     "guards": [
+      "tests/test_agy_host.py::test_agy_session_has_no_binding_and_usage_is_unobserved",
+      "tests/test_conformance.py::test_ld_hook_scenarios_match_per_host_expectations"
+     ],
+     "note": "session id from `conversationId`; no binding is possible (no tool output in PostToolUse)"
     },
     "generic": {
      "expect": "degraded",
@@ -664,6 +777,15 @@
      ],
      "note": "usage unobserved (no captured transcript): usd null, never 0"
     },
+    "agy": {
+     "expect": "degraded",
+     "ld": "pass",
+     "lh": "unmeasured",
+     "guards": [
+      "tests/test_agy_host.py::test_agy_session_has_no_binding_and_usage_is_unobserved"
+     ],
+     "note": "subscription host: `usd` is null, never 0; host-session usage is unobserved until M-18"
+    },
     "generic": {
      "expect": "degraded",
      "ld": "pass",
@@ -714,6 +836,14 @@
       "tests/test_codex_omp_adapters.py::test_registration_tampering_is_an_integrity_violation_on_every_host"
      ]
     },
+    "agy": {
+     "expect": "full",
+     "ld": "pass",
+     "lh": "unmeasured",
+     "guards": [
+      "tests/test_agy_host.py::test_agy_registration_tampering_is_an_integrity_violation"
+     ]
+    },
     "generic": {
      "expect": "none",
      "ld": "not_applicable",
@@ -757,6 +887,13 @@
      "lh": "not_applicable",
      "guards": [],
      "note": "no OMP/Pi launcher in stage 1 (worker spawn is stage 3; outside the reviewer pool)"
+    },
+    "agy": {
+     "expect": "none",
+     "ld": "deferred",
+     "lh": "unmeasured",
+     "guards": [],
+     "note": "deferred to PR 2 of the agy plan (P-b2): the ACP launcher and its forbidden-flag guard do not exist yet and AGY_SPAWN_ENABLED stays false"
     },
     "generic": {
      "expect": "none",
@@ -802,6 +939,13 @@
      "lh": "not_applicable",
      "guards": [],
      "note": "no Pi provider pin in this kit (outside the reviewer pool; no launcher)"
+    },
+    "agy": {
+     "expect": "none",
+     "ld": "deferred",
+     "lh": "unmeasured",
+     "guards": [],
+     "note": "deferred to PR 2 of the agy plan (P-b2): the agy provider pin and version drift check arrive with the ACP launcher"
     },
     "generic": {
      "expect": "none",
@@ -851,6 +995,16 @@
       "tests/test_approval.py::test_tripwire_passes_once_the_reported_status_is_approved",
       "tests/test_approval.py::test_next_command_never_carries_the_approve_token"
      ]
+    },
+    "agy": {
+     "expect": "full",
+     "ld": "pass",
+     "lh": "unmeasured",
+     "guards": [
+      "tests/test_approval.py::test_tripwire_passes_once_the_reported_status_is_approved",
+      "tests/test_approval.py::test_next_command_never_carries_the_approve_token"
+     ],
+     "note": "host-independent"
     },
     "generic": {
      "expect": "degraded",
@@ -902,6 +1056,15 @@
      ],
      "note": "the same scenario bound and spooled through the shim payload"
     },
+    "agy": {
+     "expect": "full",
+     "ld": "pass",
+     "lh": "unmeasured",
+     "guards": [
+      "tests/test_conformance.py::test_ld_c18_claude_and_generic_runs_reach_done_with_one_projection"
+     ],
+     "note": "an agy-registered run (hooks fire nothing: no binding) projects like generic"
+    },
     "generic": {
      "expect": "degraded",
      "ld": "pass",
@@ -942,6 +1105,13 @@
      "expect": "none",
      "ld": "not_applicable",
      "lh": "not_applicable",
+     "guards": [],
+     "note": "Claude `--bare` only"
+    },
+    "agy": {
+     "expect": "none",
+     "ld": "not_applicable",
+     "lh": "unmeasured",
      "guards": [],
      "note": "Claude `--bare` only"
     },
@@ -994,6 +1164,15 @@
      ],
      "note": "L-D drives the generated extension with a stand-in host object; whether OMP/Pi loads it is unmeasured"
     },
+    "agy": {
+     "expect": "degraded",
+     "ld": "pass",
+     "lh": "unmeasured",
+     "guards": [
+      "tests/test_agy_host.py::test_registered_agy_command_blocks_a_leader_write_as_the_host_runs_it"
+     ],
+     "note": "the spool stage needs a binding and does not exist for agy; discovery is the `/hooks` probe (M-2) and firing is a PreToolUse block (M-9)"
+    },
     "generic": {
      "expect": "none",
      "ld": "not_applicable",
@@ -1038,12 +1217,165 @@
      "guards": [],
      "note": "Codex only"
     },
+    "agy": {
+     "expect": "none",
+     "ld": "not_applicable",
+     "lh": "unmeasured",
+     "guards": [],
+     "note": "Codex only"
+    },
     "generic": {
      "expect": "none",
      "ld": "not_applicable",
      "lh": "not_applicable",
      "guards": [],
      "note": "Codex only"
+    }
+   }
+  },
+  "C22": {
+   "title": "workspace trust gate hides the registered hooks",
+   "design": "§8.2 agy 등록 위치·§33.8 agy 칸·§37.2 (agy 주석)",
+   "hosts": {
+    "claude": {
+     "expect": "none",
+     "ld": "not_applicable",
+     "lh": "not_applicable",
+     "guards": [],
+     "note": "agy only"
+    },
+    "codex": {
+     "expect": "none",
+     "ld": "not_applicable",
+     "lh": "not_applicable",
+     "guards": [],
+     "note": "agy only"
+    },
+    "omp": {
+     "expect": "none",
+     "ld": "not_applicable",
+     "lh": "not_applicable",
+     "guards": [],
+     "note": "agy only"
+    },
+    "pi": {
+     "expect": "none",
+     "ld": "not_applicable",
+     "lh": "not_applicable",
+     "guards": [],
+     "note": "agy only"
+    },
+    "agy": {
+     "expect": "degraded",
+     "ld": "pass",
+     "lh": "unmeasured",
+     "guards": [
+      "tests/test_agy_host.py::test_doctor_says_agy_trust_is_not_read_and_warns_about_codex_skill_copies"
+     ],
+     "note": "without trust no agy hook loads; agent-flow does not read trust, so an untrusted folder and a hook that did not fire look the same (`registered: true, observed: false`)"
+    },
+    "generic": {
+     "expect": "none",
+     "ld": "not_applicable",
+     "lh": "not_applicable",
+     "guards": [],
+     "note": "agy only"
+    }
+   }
+  },
+  "C23": {
+   "title": "af command inside the agy sandbox writes the runtime root",
+   "design": "§33.15 M-13·원장 #87·#88·#89",
+   "hosts": {
+    "claude": {
+     "expect": "none",
+     "ld": "not_applicable",
+     "lh": "not_applicable",
+     "guards": [],
+     "note": "agy only"
+    },
+    "codex": {
+     "expect": "none",
+     "ld": "not_applicable",
+     "lh": "not_applicable",
+     "guards": [],
+     "note": "agy only"
+    },
+    "omp": {
+     "expect": "none",
+     "ld": "not_applicable",
+     "lh": "not_applicable",
+     "guards": [],
+     "note": "agy only"
+    },
+    "pi": {
+     "expect": "none",
+     "ld": "not_applicable",
+     "lh": "not_applicable",
+     "guards": [],
+     "note": "agy only"
+    },
+    "agy": {
+     "expect": "degraded",
+     "ld": "deferred",
+     "lh": "unmeasured",
+     "guards": [],
+     "note": "deferred to PR 2 of the agy plan (P-b2): whether `af continue` can write the runtime root inside agy's sandbox is M-13, and the honest error and recovery text follows its result"
+    },
+    "generic": {
+     "expect": "none",
+     "ld": "not_applicable",
+     "lh": "not_applicable",
+     "guards": [],
+     "note": "agy only"
+    }
+   }
+  },
+  "C24": {
+   "title": "no descendant survives an ACP session cancel",
+   "design": "§8.1 취소·정지 (INV-4)·§33.15 M-12",
+   "hosts": {
+    "claude": {
+     "expect": "none",
+     "ld": "not_applicable",
+     "lh": "not_applicable",
+     "guards": [],
+     "note": "agy only"
+    },
+    "codex": {
+     "expect": "none",
+     "ld": "not_applicable",
+     "lh": "not_applicable",
+     "guards": [],
+     "note": "agy only"
+    },
+    "omp": {
+     "expect": "none",
+     "ld": "not_applicable",
+     "lh": "not_applicable",
+     "guards": [],
+     "note": "agy only"
+    },
+    "pi": {
+     "expect": "none",
+     "ld": "not_applicable",
+     "lh": "not_applicable",
+     "guards": [],
+     "note": "agy only"
+    },
+    "agy": {
+     "expect": "none",
+     "ld": "deferred",
+     "lh": "unmeasured",
+     "guards": [],
+     "note": "deferred to PR 2 of the agy plan (P-b2): no descendant may survive `session/cancel` (INV-4); needs the ACP launcher and a Linux measurement (M-12)"
+    },
+    "generic": {
+     "expect": "none",
+     "ld": "not_applicable",
+     "lh": "not_applicable",
+     "guards": [],
+     "note": "agy only"
     }
    }
   }

@@ -61,7 +61,7 @@ pub fn upgrade_install_options(
             .value
             .get("host_registrations")
             .unwrap_or(&Value::Null);
-        let hosts: Vec<&str> = ["claude", "codex", "omp", "pi"]
+        let hosts: Vec<&str> = ["claude", "codex", "omp", "pi", "agy"]
             .into_iter()
             .filter(|host| registrations.get(*host).is_some())
             .collect();

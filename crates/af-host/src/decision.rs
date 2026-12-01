@@ -123,10 +123,24 @@ fn json_channel(event: EventKind, verdict: &Verdict) -> HookOutput {
     }
 }
 
+fn agy_channel(event: EventKind, verdict: &Verdict) -> HookOutput {
+    let stdout = match (event, verdict) {
+        (EventKind::PreTool, Verdict::Block(reason)) => crate::agy::deny(reason),
+        (EventKind::PreTool | EventKind::Stop, _) => crate::agy::allow(),
+        _ => crate::agy::empty(),
+    };
+    HookOutput {
+        exit_code: 0,
+        stdout,
+        stderr: String::new(),
+    }
+}
+
 /// The process outcome a hook returns to `host` for `verdict` on `event`.
 pub fn decision_out(host: Host, event: EventKind, verdict: &Verdict) -> HookOutput {
     match host {
         Host::Claude => {}
+        Host::Agy => return agy_channel(event, verdict),
         Host::Codex | Host::Omp | Host::Pi => return json_channel(event, verdict),
         // generic registers no hooks; nothing it could return is a signal.
         Host::Generic => return silent(),
@@ -384,6 +398,66 @@ mod tests {
             );
             assert!(bind.stderr.is_empty());
         }
+    }
+
+    #[test]
+    fn agy_answers_decision_json_with_documented_fields_only() {
+        let verdicts = || {
+            let mut all = verdicts().to_vec();
+            all.extend([
+                Verdict::Context("c".to_owned()),
+                Verdict::Notice("n".to_owned()),
+                Verdict::StopBlock("b".to_owned()),
+                Verdict::StopNote("s".to_owned()),
+            ]);
+            all
+        };
+        for event in EVENTS {
+            for verdict in verdicts() {
+                let out = decision_out(Host::Agy, event, &verdict);
+                assert_eq!(out.exit_code, 0, "{event:?} {verdict:?}");
+                assert!(out.stderr.is_empty());
+                for forbidden in [
+                    "updatedInput",
+                    "overwrite",
+                    "permissionOverrides",
+                    "auto_approve",
+                    "force_ask",
+                    "injectSteps",
+                ] {
+                    assert!(!out.stdout.contains(forbidden), "{forbidden}");
+                }
+                let value: serde_json::Value = serde_json::from_str(&out.stdout).expect("json");
+                let keys: Vec<&str> = value
+                    .as_object()
+                    .expect("object")
+                    .keys()
+                    .map(String::as_str)
+                    .collect();
+                let blocks = event == EventKind::PreTool && matches!(verdict, Verdict::Block(_));
+                let expected: &[&str] = match event {
+                    EventKind::PreTool | EventKind::Stop if blocks => &["decision", "reason"],
+                    EventKind::PreTool | EventKind::Stop => &["decision"],
+                    _ => &[],
+                };
+                assert_eq!(keys, expected, "{event:?} {verdict:?}");
+                if !keys.is_empty() {
+                    let decision = value["decision"].as_str().expect("decision");
+                    assert_eq!(decision, if blocks { "deny" } else { "allow" });
+                }
+            }
+        }
+        let deny = decision_out(
+            Host::Agy,
+            EventKind::PreTool,
+            &Verdict::Block("leader\nwrite".to_owned()),
+        );
+        assert_eq!(
+            deny.stdout,
+            "{\"decision\":\"deny\",\"reason\":\"leader\\nwrite\"}\n"
+        );
+        let allow = decision_out(Host::Agy, EventKind::PreTool, &Verdict::JudgeError);
+        assert_eq!(allow.stdout, "{\"decision\":\"allow\"}\n");
     }
 
     #[test]

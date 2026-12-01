@@ -1,0 +1,21 @@
+{
+ "_about": "Stop of a turn that a previous Stop already continued (`continuationActive` true). Documented example of the agy hook payload (antigravity.google/docs/hooks, collected 2026-12-01; design §8.2 agy column) — not captured from a running agy (§33.15 M-4·M-5 are unmeasured). Ids, paths and the command are placeholders filled by tests/conformance_ld.py.",
+ "source": "documented",
+ "payload": {
+  "conversationId": "${SESSION}",
+  "workspacePaths": [
+   "${CWD}"
+  ],
+  "transcriptPath": "${HOME}/.gemini/antigravity-cli/brain/${SESSION}/.system_generated/logs/transcript.jsonl",
+  "artifactDirectoryPath": "${HOME}/.gemini/antigravity-cli/brain/${SESSION}/artifacts",
+  "modelName": "model-placeholder",
+  "lastUserInput": "PRIVATE-USER-TURN",
+  "hookEventName": "Stop",
+  "cwd": "${CWD}",
+  "executionNum": 1,
+  "terminationReason": "NO_TOOL_CALL",
+  "error": "",
+  "fullyIdle": true,
+  "continuationActive": true
+ }
+}

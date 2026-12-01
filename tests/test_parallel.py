@@ -969,7 +969,7 @@ finish()
 # (`start_helpers.repeats_work_without_progress`). 무시되지 않은 사용자 untracked 파일은 지금처럼 통합을 멈추고
 # (`blocked(int_moved)`) 바이트가 그대로 남는다. 이 절의 host 열은 `orchestrate@1`과 함께 `test_orchestrate`에도 있다.
 
-HOSTS = ("claude", "codex", "omp", "pi", "generic")
+HOSTS = ("claude", "codex", "omp", "pi", "agy", "generic")
 BRANCH_BYTES = "branch bytes\n"
 USER_BYTES = "user bytes\n"
 LOCAL_CFG = "local-tool.cfg"

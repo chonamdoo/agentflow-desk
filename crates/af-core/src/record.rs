@@ -1841,6 +1841,7 @@ pub enum RenderRole {
 pub enum Placement {
     SystemAppend,
     UserMessage,
+    SystemMessage,
     FooterAppend,
     StdoutPath,
 }
@@ -2822,6 +2823,41 @@ mod tests {
         };
         assert_eq!(rem.rule_config_sha256, None);
         assert_eq!(serde_json::to_value(&rem).unwrap(), legacy_render);
+    }
+
+    #[test]
+    fn render_emitted_placement_accepts_system_message_and_nothing_unknown() {
+        let render = |placement: &str| {
+            json!({
+                "invocation": "i1", "attempt": null, "role": "worker", "render_digest": "d",
+                "prefix_digest": "d", "suffix_digest": "d", "prefix_bytes": 10, "suffix_bytes": 20,
+                "est_tokens": 5, "placement": placement, "delivery": "offered", "channel": "stdout_path",
+                "render_ref": {"path": "runs/r/render/a.md", "sha256": "d"},
+                "prompt_ref": {"ref": "prompts/work.md", "sha256": "d"}, "skills": [],
+                "budget": {"per_node_max": 1024, "used": 0, "over": false}, "truncated": [],
+                "kit_version": "2.0.0-alpha.2"
+            })
+        };
+        for placement in [
+            "system_append",
+            "user_message",
+            "system_message",
+            "footer_append",
+            "stdout_path",
+        ] {
+            let Ok(Payload::RenderEmitted(parsed)) =
+                parse_payload("render.emitted", render(placement))
+            else {
+                panic!("{placement} parses");
+            };
+            assert_eq!(serde_json::to_value(&parsed).unwrap(), render(placement));
+        }
+        for bad in ["system", "SystemMessage", "developer_message", ""] {
+            assert!(
+                parse_payload("render.emitted", render(bad)).is_err(),
+                "{bad}"
+            );
+        }
     }
 
     #[test]

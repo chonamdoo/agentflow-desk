@@ -192,7 +192,7 @@ const EXIT_CODE_CONTAINERS: [&str; 5] = [
     "result",
     "details",
 ];
-const PATH_KEYS: [&str; 3] = ["file_path", "notebook_path", "path"];
+pub const PATH_KEYS: [&str; 3] = ["file_path", "notebook_path", "path"];
 
 /// An adapter's payload vocabulary (R12 r1 §3.6: host constants live here).
 pub struct Vocabulary {
@@ -209,6 +209,17 @@ pub struct Vocabulary {
     /// Session fields (`session_id`, `agent_id`, `permission_mode`,
     /// `tool_use_id`) are read from the payload.
     pub session_fields: bool,
+    /// The object holding the tool's name, arguments and id; `None` = they
+    /// sit at the top level.
+    pub tool_call: Option<&'static str>,
+    pub tool_use_id_key: &'static str,
+    pub session_key: &'static str,
+    pub transcript_key: &'static str,
+    pub command_keys: &'static [&'static str],
+    pub path_keys: &'static [&'static str],
+    /// `agent_id`, `permission_mode`, `SessionStart.source` and
+    /// `PreCompact.trigger` are read (hosts of the Claude payload shape).
+    pub session_extras: bool,
 }
 
 const CLAUDE_EVENTS: &[(&str, EventKind)] = &[
@@ -245,6 +256,13 @@ pub const CLAUDE: Vocabulary = Vocabulary {
     edit_tools: &["Edit", "MultiEdit", "NotebookEdit"],
     read_tools: &["Read"],
     session_fields: true,
+    tool_call: None,
+    tool_use_id_key: "tool_use_id",
+    session_key: "session_id",
+    transcript_key: "transcript_path",
+    command_keys: &COMMAND_KEYS,
+    path_keys: &PATH_KEYS,
+    session_extras: true,
 };
 
 /// The generic adapter reads the host-neutral payload shape (no hooks are
@@ -269,6 +287,13 @@ pub const GENERIC: Vocabulary = Vocabulary {
     edit_tools: &["edit", "edit_file", "multiedit", "multi_edit"],
     read_tools: &["read", "read_file"],
     session_fields: false,
+    tool_call: None,
+    tool_use_id_key: "tool_use_id",
+    session_key: "session_id",
+    transcript_key: "transcript_path",
+    command_keys: &COMMAND_KEYS,
+    path_keys: &PATH_KEYS,
+    session_extras: false,
 };
 
 /// Codex CLI hook events (measured 0.165.0, design §32.x
@@ -299,6 +324,13 @@ pub const CODEX: Vocabulary = Vocabulary {
     edit_tools: &[],
     read_tools: &[],
     session_fields: true,
+    tool_call: None,
+    tool_use_id_key: "tool_use_id",
+    session_key: "session_id",
+    transcript_key: "transcript_path",
+    command_keys: &COMMAND_KEYS,
+    path_keys: &PATH_KEYS,
+    session_extras: true,
 };
 
 /// The events the generated OMP/Pi extension forwards (its shim payload,
@@ -324,6 +356,50 @@ pub const EXTENSION: Vocabulary = Vocabulary {
     edit_tools: &["edit"],
     read_tools: &["read"],
     session_fields: true,
+    tool_call: None,
+    tool_use_id_key: "tool_use_id",
+    session_key: "session_id",
+    transcript_key: "transcript_path",
+    command_keys: &COMMAND_KEYS,
+    path_keys: &PATH_KEYS,
+    session_extras: true,
+};
+
+const AGY_EVENTS: &[(&str, EventKind)] = &[
+    ("SessionStart", EventKind::SessionStart),
+    ("PreToolUse", EventKind::PreTool),
+    ("PostToolUse", EventKind::PostTool),
+    ("Stop", EventKind::Stop),
+];
+
+/// agy command key of `run_command` (documented `CommandLine`; one key, so
+/// the #319 priority of the other hosts is untouched).
+pub const AGY_COMMAND_KEYS: [&str; 1] = ["CommandLine"];
+pub const AGY_PATH_KEYS: [&str; 3] = ["Path", "AbsolutePath", "TargetFile"];
+
+/// agy hook payloads (documented camelCase shape, unmeasured — design §8.2
+/// agy column): `hookEventName`, `conversationId`, `transcriptPath`, `cwd`
+/// and the nested `toolCall{id,name,args}`. `PreInvocation` and
+/// `PostInvocation` are delivery channels, not events, and stay unmapped.
+pub const AGY: Vocabulary = Vocabulary {
+    event_keys: &["hookEventName"],
+    events: AGY_EVENTS,
+    tool_keys: &["name"],
+    input_keys: &["args"],
+    cwd_keys: &["cwd"],
+    output_keys: &[],
+    command_tools: &["run_command"],
+    write_tools: &["write_file"],
+    edit_tools: &["edit_file"],
+    read_tools: &["read_file"],
+    session_fields: true,
+    tool_call: Some("toolCall"),
+    tool_use_id_key: "id",
+    session_key: "conversationId",
+    transcript_key: "transcriptPath",
+    command_keys: &AGY_COMMAND_KEYS,
+    path_keys: &AGY_PATH_KEYS,
+    session_extras: false,
 };
 
 /// The vocabulary of a host adapter (every host has one since 1b PR 6).
@@ -332,6 +408,7 @@ pub fn vocabulary(host: Host) -> Option<&'static Vocabulary> {
         Host::Claude => Some(&CLAUDE),
         Host::Codex => Some(&CODEX),
         Host::Omp | Host::Pi => Some(&EXTENSION),
+        Host::Agy => Some(&AGY),
         Host::Generic => Some(&GENERIC),
     }
 }
@@ -395,20 +472,29 @@ fn extension_reported_success(map: &Map<String, Value>) -> Option<bool> {
 const KEY_ALLOWLIST: &[&str] = &[
     "agent_id",
     "agent_type",
+    "artifactDirectoryPath",
     "cmd",
+    "continuationActive",
+    "conversationId",
     "custom_instructions",
     "cwd",
     "details",
     "error",
     "event",
+    "executionNum",
     "exitCode",
     "exit_code",
+    "fullyIdle",
+    "hookEventName",
     "hook_event_name",
+    "initialNumSteps",
     "input",
+    "invocationNum",
     "is_error",
     "is_interrupt",
     "message",
     "model",
+    "modelName",
     "output",
     "parameters",
     "permission_mode",
@@ -422,18 +508,23 @@ const KEY_ALLOWLIST: &[&str] = &[
     "session_id",
     "source",
     "stdout",
+    "stepIdx",
     "stop_hook_active",
+    "terminationReason",
     "tool",
+    "toolCall",
     "toolName",
     "tool_input",
     "tool_name",
     "tool_response",
     "tool_result",
     "tool_use_id",
+    "transcriptPath",
     "transcript_path",
     "trigger",
     "turn_id",
     "workspace",
+    "workspacePaths",
 ];
 
 fn shape(value: &Value) -> (&'static str, u64) {
@@ -510,6 +601,16 @@ pub fn failure_exit_code(error: &str) -> Option<i64> {
     let first = error.split('\n').next().unwrap_or("");
     let first = first.strip_suffix('\r').unwrap_or(first);
     let number = first.strip_prefix("Exit code ")?;
+    if number.is_empty() || number.len() > 10 || !number.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    number.parse().ok().and_then(exit_status)
+}
+
+/// agy PostToolUse `error` that is exactly `exit status N` (documented
+/// example, unmeasured): the only text an exit code is read from.
+pub fn agy_failure_exit_code(error: &str) -> Option<i64> {
+    let number = error.strip_prefix("exit status ")?;
     if number.is_empty() || number.len() > 10 || !number.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
@@ -650,7 +751,24 @@ pub fn normalize(host: Host, raw: &[u8]) -> Option<HostEvent> {
             .map_or(EventKind::Unknown, |(_, kind)| *kind),
         _ => EventKind::Unknown,
     };
-    let (tool, tool_known) = match first_present(&map, vocab.tool_keys) {
+    let no_tool_call = Map::new();
+    let tool_source = match vocab.tool_call {
+        Some(key) => map
+            .get(key)
+            .and_then(Value::as_object)
+            .unwrap_or(&no_tool_call),
+        None => &map,
+    };
+    let agy_error = (host == Host::Agy && event == EventKind::PostTool)
+        .then(|| map.get("error").and_then(Value::as_str))
+        .flatten()
+        .filter(|error| !error.is_empty());
+    let event = if agy_error.is_some() {
+        EventKind::PostToolFailure
+    } else {
+        event
+    };
+    let (tool, tool_known) = match first_present(tool_source, vocab.tool_keys) {
         None => (
             Tool {
                 class: ToolClass::None,
@@ -676,12 +794,13 @@ pub fn normalize(host: Host, raw: &[u8]) -> Option<HostEvent> {
             false,
         ),
     };
-    let input = first_present(&map, vocab.input_keys).and_then(Value::as_object);
+    let input = first_present(tool_source, vocab.input_keys).and_then(Value::as_object);
 
     let mut command = match (tool.class, input) {
-        (ToolClass::Command, Some(input)) => {
-            COMMAND_KEYS.iter().find_map(|key| string_field(input, key))
-        }
+        (ToolClass::Command, Some(input)) => vocab
+            .command_keys
+            .iter()
+            .find_map(|key| string_field(input, key)),
         _ => None,
     };
     let mut paths: Vec<String> = Vec::new();
@@ -695,7 +814,7 @@ pub fn normalize(host: Host, raw: &[u8]) -> Option<HostEvent> {
     }
     if let (ToolClass::Write | ToolClass::Edit | ToolClass::Read, Some(input)) = (tool.class, input)
     {
-        for key in PATH_KEYS {
+        for key in vocab.path_keys {
             if let Some(path) = string_field(input, key)
                 && !paths.contains(&path)
             {
@@ -704,7 +823,11 @@ pub fn normalize(host: Host, raw: &[u8]) -> Option<HostEvent> {
         }
     }
 
-    let (has_key, payload_code) = payload_exit_code(&map);
+    let (has_key, payload_code) = if host == Host::Agy {
+        (false, None)
+    } else {
+        payload_exit_code(&map)
+    };
     let (mut exit_code, mut exit_source) = match payload_code {
         Some(code) => (Some(code), ExitSource::Payload),
         None => (None, ExitSource::None),
@@ -730,6 +853,19 @@ pub fn normalize(host: Host, raw: &[u8]) -> Option<HostEvent> {
             _ => {}
         }
     }
+    if host == Host::Agy {
+        match event {
+            EventKind::PostTool => host_reported_success = Some(true),
+            EventKind::PostToolFailure => {
+                host_reported_success = Some(false);
+                if let Some(code) = agy_error.and_then(agy_failure_exit_code) {
+                    exit_code = Some(code);
+                    exit_source = ExitSource::FailureError;
+                }
+            }
+            _ => {}
+        }
+    }
     if matches!(host, Host::Omp | Host::Pi) && event == EventKind::PostTool {
         // An explicit exit code is the report; otherwise the result state.
         host_reported_success = match payload_code {
@@ -748,9 +884,16 @@ pub fn normalize(host: Host, raw: &[u8]) -> Option<HostEvent> {
         Some(Value::String(s)) if s.starts_with('/') => Some(s.clone()),
         _ => None,
     });
-    let session = |key: &str| {
+    let session = |source: &Map<String, Value>, key: &str| {
         if vocab.session_fields {
-            string_field(&map, key)
+            string_field(source, key)
+        } else {
+            None
+        }
+    };
+    let extra = |key: &str| {
+        if vocab.session_extras {
+            session(&map, key)
         } else {
             None
         }
@@ -769,7 +912,7 @@ pub fn normalize(host: Host, raw: &[u8]) -> Option<HostEvent> {
         host_version: None,
         event,
         tool,
-        tool_use_id: session("tool_use_id"),
+        tool_use_id: session(tool_source, vocab.tool_use_id_key),
         command,
         cwd,
         paths,
@@ -777,11 +920,11 @@ pub fn normalize(host: Host, raw: &[u8]) -> Option<HostEvent> {
         exit_source,
         host_reported_success,
         output_lines: output,
-        session_id: session("session_id"),
-        agent_id: session("agent_id"),
-        permission_mode: session("permission_mode"),
+        session_id: session(&map, vocab.session_key),
+        agent_id: extra("agent_id"),
+        permission_mode: extra("permission_mode"),
         transcript_path: if vocab.session_fields {
-            match map.get("transcript_path") {
+            match map.get(vocab.transcript_key) {
                 Some(Value::String(s)) if s.starts_with('/') => Some(s.clone()),
                 _ => None,
             }
@@ -790,7 +933,7 @@ pub fn normalize(host: Host, raw: &[u8]) -> Option<HostEvent> {
         },
         session_source: match (event, map.get("source")) {
             (EventKind::SessionStart, Some(Value::String(s)))
-                if vocab.session_fields
+                if vocab.session_extras
                     && matches!(
                         s.as_str(),
                         "startup" | "resume" | "clear" | "compact" | "fork"
@@ -802,7 +945,7 @@ pub fn normalize(host: Host, raw: &[u8]) -> Option<HostEvent> {
         },
         compact_trigger: match (event, map.get("trigger")) {
             (EventKind::PreCompact, Some(Value::String(s)))
-                if vocab.session_fields && matches!(s.as_str(), "manual" | "auto") =>
+                if vocab.session_extras && matches!(s.as_str(), "manual" | "auto") =>
             {
                 Some(s.clone())
             }
@@ -917,6 +1060,180 @@ mod tests {
         assert_eq!(result(json!({}), json!("no")), (None, None));
     }
 
+    fn agy_payload(name: &str, extra: Value) -> Value {
+        let mut payload = json!({
+            "hookEventName": name,
+            "conversationId": "6f1c2d3e-0000-4000-8000-000000000001",
+            "transcriptPath": "/home/u/agy/brain/c/transcript.jsonl",
+            "cwd": "/repo",
+            "modelName": "m",
+            "lastUserInput": "SECRET-USER-WORDS",
+        });
+        payload
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        payload
+    }
+
+    #[test]
+    fn agy_pre_tool_reads_the_nested_tool_call_and_its_own_keys() {
+        let run = norm(
+            Host::Agy,
+            &agy_payload(
+                "PreToolUse",
+                json!({"toolCall": {"id": "t1", "name": "run_command",
+                                    "args": {"CommandLine": "rm -rf x", "command": "ignored"}}, "stepIdx": 3}),
+            ),
+        );
+        assert_eq!(run.event, EventKind::PreTool);
+        assert_eq!(run.tool.class, ToolClass::Command);
+        assert_eq!(run.command.as_deref(), Some("rm -rf x"));
+        assert_eq!(run.tool_use_id.as_deref(), Some("t1"));
+        assert_eq!(
+            run.session_id.as_deref(),
+            Some("6f1c2d3e-0000-4000-8000-000000000001")
+        );
+        assert_eq!(run.cwd.as_deref(), Some("/repo"));
+        assert!(
+            run.transcript_path
+                .as_deref()
+                .unwrap()
+                .ends_with("transcript.jsonl")
+        );
+        assert_eq!(run.unrecognized_payload, None);
+        for (name, class) in [
+            ("write_file", ToolClass::Write),
+            ("edit_file", ToolClass::Edit),
+            ("read_file", ToolClass::Read),
+        ] {
+            let event = norm(
+                Host::Agy,
+                &agy_payload(
+                    "PreToolUse",
+                    json!({"toolCall": {"id": "t", "name": name,
+                                        "args": {"Path": "/repo/a", "TargetFile": "/repo/b", "AbsolutePath": "/repo/a"}}}),
+                ),
+            );
+            assert_eq!(event.tool.class, class, "{name}");
+            assert_eq!(event.paths, vec!["/repo/a", "/repo/b"], "{name}");
+            assert_eq!(event.command, None);
+        }
+        let flat = norm(
+            Host::Agy,
+            &agy_payload(
+                "PreToolUse",
+                json!({"name": "run_command", "args": {"CommandLine": "ls"}}),
+            ),
+        );
+        assert_eq!((flat.tool.class, flat.command), (ToolClass::None, None));
+        let other_key = norm(
+            Host::Agy,
+            &agy_payload(
+                "PreToolUse",
+                json!({"toolCall": {"id": "t", "name": "run_command", "args": {"command": "ls"}}}),
+            ),
+        );
+        assert_eq!(other_key.command, None);
+    }
+
+    #[test]
+    fn agy_post_tool_error_decides_the_event_and_only_exit_status_n_is_a_code() {
+        let post = |error: Value| {
+            let event = norm(
+                Host::Agy,
+                &agy_payload(
+                    "PostToolUse",
+                    json!({"toolCall": {"id": "t", "name": "run_command", "args": {"CommandLine": "x"}},
+                           "stepIdx": 1, "error": error, "exit_code": 9}),
+                ),
+            );
+            (
+                event.event,
+                event.exit_code,
+                event.exit_source,
+                event.host_reported_success,
+            )
+        };
+        assert_eq!(
+            post(json!("")),
+            (EventKind::PostTool, None, ExitSource::None, Some(true))
+        );
+        assert_eq!(
+            post(json!(null)),
+            (EventKind::PostTool, None, ExitSource::None, Some(true))
+        );
+        assert_eq!(
+            post(json!("exit status 1")),
+            (
+                EventKind::PostToolFailure,
+                Some(1),
+                ExitSource::FailureError,
+                Some(false)
+            )
+        );
+        for text in [
+            "boom",
+            "exit status",
+            "exit status 1 ",
+            "exit status 1\nmore",
+            "Exit code 1",
+            "exit status 999",
+            "exit status -1",
+        ] {
+            assert_eq!(
+                post(json!(text)),
+                (
+                    EventKind::PostToolFailure,
+                    None,
+                    ExitSource::None,
+                    Some(false)
+                ),
+                "{text:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn agy_events_are_the_documented_four_and_never_carry_the_user_turn() {
+        for (name, kind) in [
+            ("SessionStart", EventKind::SessionStart),
+            ("Stop", EventKind::Stop),
+        ] {
+            let event = norm(Host::Agy, &agy_payload(name, json!({"fullyIdle": true})));
+            assert_eq!(event.event, kind);
+            assert_eq!(event.session_source, None);
+            assert_eq!(event.unrecognized_payload, None);
+        }
+        for name in [
+            "PreInvocation",
+            "PostInvocation",
+            "PreCompact",
+            "UserPromptSubmit",
+            "PostToolUseFailure",
+        ] {
+            let event = norm(Host::Agy, &agy_payload(name, json!({"invocationNum": 0})));
+            assert_eq!(event.event, EventKind::Unknown, "{name}");
+            assert_eq!(
+                event.unrecognized_payload.as_ref().map(|u| u.reason),
+                Some(UnrecognizedReason::UnknownEvent)
+            );
+        }
+        let event = norm(
+            Host::Agy,
+            &agy_payload(
+                "PreToolUse",
+                json!({"toolCall": {"id": "t", "name": "list_dir", "args": {}}}),
+            ),
+        );
+        assert_eq!(event.tool.class, ToolClass::Other);
+        let shown = serde_json::to_string(&event).unwrap();
+        assert!(!shown.contains("SECRET-USER-WORDS"));
+        let unknown = norm(Host::Agy, &agy_payload("PreInvocation", json!({})));
+        let shown = serde_json::to_string(&unknown).unwrap();
+        assert!(!shown.contains("SECRET-USER-WORDS") && !shown.contains("lastUserInput"));
+    }
+
     #[test]
     fn failure_first_line_must_be_exactly_exit_code_n() {
         assert_eq!(failure_exit_code("Exit code 7\nmore"), Some(7));
@@ -1010,7 +1327,7 @@ mod tests {
 
     #[test]
     fn command_tools_are_plain_names() {
-        for vocab in [&CLAUDE, &CODEX, &EXTENSION, &GENERIC] {
+        for vocab in [&CLAUDE, &CODEX, &EXTENSION, &AGY, &GENERIC] {
             for name in vocab
                 .command_tools
                 .iter()

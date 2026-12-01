@@ -646,7 +646,7 @@ def test_a_reviewer_declaration_is_never_ignored_or_stood_in_for(af_bin: Path, t
     assert "claude" not in _verdicts(rp, body)
 
 
-@pytest.mark.parametrize("host", ("omp", "pi", "generic"))
+@pytest.mark.parametrize("host", ("omp", "pi", "agy", "generic"))
 def test_reviewer_pool_excludes_hosts_without_isolation_flags(af_bin: Path, tmp_path: Path, host: str):
     """원장 #30 — 유지(격리 미충족 host는 reviewer pool에서 제외 — D-H11, multi r1) — 설계 §8.2·§9: reviewer 역할은 `headless`·`reviewer_isolation`을 요구하고 그 launcher(격리 플래그 고정)는 Claude·Codex 둘뿐 — generic은 reviewer 역할이 없고, pool 선언에 격리 launcher가 없는 host를 넣으면 `start`가 그 선언의 경로·줄로 거부해 run도 기동도 없다."""
     caps = hc.capabilities(af_bin, tmp_path, "claude")

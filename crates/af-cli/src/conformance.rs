@@ -2,7 +2,7 @@
 //! `feat/1b-host-conformance`, §8.2; multi r1 §4.4·§4.5; #295).
 //!
 //! The embedded `assets/conformance.json` records, per host, the L-D/L-H
-//! state of C01–C21, the measurements and the grades derived from them. A row
+//! state of C01–C24, the measurements and the grades derived from them. A row
 //! counts only while its `adapter_digest` is this binary's adapter
 //! declaration (the `(adapter ↔ kit)` key); otherwise it is `stale` and no
 //! grade is shown. Nothing here is an input of `next()`, a gate or run

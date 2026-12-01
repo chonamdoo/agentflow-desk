@@ -3233,6 +3233,14 @@ fn carry_registrations(
             host.clone(),
             json!({"file": file, "digest": digest, "carry": carried}),
         );
+        if host == "agy" && carried == "copied" {
+            notes.push(format!(
+                "agy: the agent-flow hooks were copied into {} — agy loads workspace hooks only \
+                 once the folder is trusted in agy (unmeasured whether a new workspace path needs \
+                 its own trust); until then agy runs none of them there",
+                ws.join(file).display()
+            ));
+        }
         if host == "codex" && carried == "copied" {
             notes.push(format!(
                 "codex: the agent-flow hooks were copied into {} — Codex trusts hooks per path: \

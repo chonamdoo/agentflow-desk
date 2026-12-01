@@ -403,6 +403,84 @@ fn codex_usage(transcript: &[u8], window: Window, pricing: &Pricing) -> Transcri
     }
 }
 
+/// One agy headless `result.usage` report (documented fields, unmeasured —
+/// design §16.2 agy): tokens are cumulative over the conversation, and a
+/// subscription host has no USD, so `usd` is always `null`.
+#[derive(Serialize, Clone, Debug, PartialEq)]
+pub struct AgyUsage {
+    pub input_tokens: Option<u64>,
+    pub output_tokens: Option<u64>,
+    pub thinking_tokens: Option<u64>,
+    pub cache_read_tokens: Option<u64>,
+    pub total_tokens: Option<u64>,
+    pub usd: Option<f64>,
+}
+
+const AGY_FIELDS: [&str; 5] = [
+    "input_tokens",
+    "output_tokens",
+    "thinking_tokens",
+    "cache_read_tokens",
+    "total_tokens",
+];
+
+fn agy_usage(map: &Map<String, Value>) -> Option<AgyUsage> {
+    let usage = map.get("usage")?.as_object()?;
+    let field = |key: &str| usage.get(key).and_then(Value::as_u64);
+    Some(AgyUsage {
+        input_tokens: field(AGY_FIELDS[0]),
+        output_tokens: field(AGY_FIELDS[1]),
+        thinking_tokens: field(AGY_FIELDS[2]),
+        cache_read_tokens: field(AGY_FIELDS[3]),
+        total_tokens: field(AGY_FIELDS[4]),
+        usd: None,
+    })
+}
+
+/// The last cumulative report of each conversation in an agy `-p
+/// --output-format stream-json` stream; a result without a
+/// `conversation_id` or a `usage` object counts for nothing.
+pub fn agy_headless_usage(stream: &[u8]) -> BTreeMap<String, AgyUsage> {
+    let mut last = BTreeMap::new();
+    for line in stream.split(|b| *b == b'\n') {
+        let Some(map) = input::parse_object(line) else {
+            continue;
+        };
+        if map.get("type").and_then(Value::as_str) != Some("result") {
+            continue;
+        }
+        let Some(id) = map
+            .get("conversation_id")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
+        else {
+            continue;
+        };
+        if let Some(usage) = agy_usage(&map) {
+            last.insert(id.to_owned(), usage);
+        }
+    }
+    last
+}
+
+/// The usage of one call: `now` minus the previous cumulative report of the
+/// same conversation. A field missing on either side, or a counter that went
+/// down, is `null` — never a guess and never 0.
+pub fn agy_usage_delta(previous: Option<&AgyUsage>, now: &AgyUsage) -> AgyUsage {
+    let diff = |now: Option<u64>, before: fn(&AgyUsage) -> Option<u64>| match previous {
+        None => now,
+        Some(prev) => now.zip(before(prev)).and_then(|(n, p)| n.checked_sub(p)),
+    };
+    AgyUsage {
+        input_tokens: diff(now.input_tokens, |u| u.input_tokens),
+        output_tokens: diff(now.output_tokens, |u| u.output_tokens),
+        thinking_tokens: diff(now.thinking_tokens, |u| u.thinking_tokens),
+        cache_read_tokens: diff(now.cache_read_tokens, |u| u.cache_read_tokens),
+        total_tokens: diff(now.total_tokens, |u| u.total_tokens),
+        usd: None,
+    }
+}
+
 /// Read a host transcript (bytes the caller loaded) for one window.
 /// Claude and Codex transcripts are read; OMP and Pi usage is unobserved
 /// (no captured transcript — its shape is not guessed), generic has none.
@@ -701,12 +779,61 @@ mod tests {
         assert_eq!(view.dropped_lines, 1);
         let empty = collect_usage(Host::Codex, b"", window(), &priced());
         assert_eq!(empty.usage.status, CostStatus::Unobserved);
-        for host in [Host::Omp, Host::Pi, Host::Generic] {
+        for host in [Host::Omp, Host::Pi, Host::Agy, Host::Generic] {
             assert_eq!(
                 collect_usage(host, t.as_bytes(), window(), &priced()).usage,
                 HostUsage::unobserved()
             );
         }
+    }
+
+    #[test]
+    fn agy_headless_usage_is_cumulative_per_conversation_and_never_priced() {
+        let result = |id: Value, usage: Value| {
+            json!({"type": "result", "conversation_id": id, "usage": usage}).to_string() + "\n"
+        };
+        let stream = result(
+            json!("c1"),
+            json!({"input_tokens": 10, "output_tokens": 4,
+                                                  "thinking_tokens": 1, "cache_read_tokens": 0, "total_tokens": 15}),
+        ) + &result(
+            json!("c1"),
+            json!({"input_tokens": 25, "output_tokens": 9,
+                                           "thinking_tokens": 3, "cache_read_tokens": 5, "total_tokens": 42}),
+        ) + &result(json!("c2"), json!({"input_tokens": 7}))
+            + &result(json!(null), json!({"input_tokens": 99}))
+            + "{\"type\":\"assistant\",\"usage\":{\"input_tokens\":1}}\ntorn";
+        let reports = agy_headless_usage(stream.as_bytes());
+        assert_eq!(reports.len(), 2);
+        let c1 = &reports["c1"];
+        assert_eq!(
+            (c1.input_tokens, c1.total_tokens, c1.usd),
+            (Some(25), Some(42), None)
+        );
+        assert_eq!(reports["c2"].output_tokens, None);
+        let first = AgyUsage {
+            input_tokens: Some(10),
+            output_tokens: Some(4),
+            thinking_tokens: Some(1),
+            cache_read_tokens: Some(0),
+            total_tokens: Some(15),
+            usd: None,
+        };
+        let delta = agy_usage_delta(Some(&first), c1);
+        assert_eq!(
+            (
+                delta.input_tokens,
+                delta.output_tokens,
+                delta.cache_read_tokens,
+                delta.total_tokens
+            ),
+            (Some(15), Some(5), Some(5), Some(27))
+        );
+        assert_eq!(agy_usage_delta(None, c1).input_tokens, Some(25));
+        let down = agy_usage_delta(Some(c1), &first);
+        assert_eq!((down.input_tokens, down.total_tokens), (None, None));
+        let partial = agy_usage_delta(Some(&first), &reports["c2"]);
+        assert_eq!((partial.input_tokens, partial.output_tokens), (None, None));
     }
 
     #[test]

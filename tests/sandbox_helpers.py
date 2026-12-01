@@ -22,7 +22,7 @@ SH = "/bin/sh"
 
 # Host configuration directory names protected under HOME, leader and
 # worktree (ledger #197; `.devin` and `.pi` were added by the v1 follow-ups).
-HOST_CONFIG_DIRS = (".claude", ".Codex", ".codex", ".omp", ".agents", ".devin", ".pi")
+HOST_CONFIG_DIRS = (".claude", ".Codex", ".codex", ".omp", ".agents", ".devin", ".gemini", ".pi")
 
 
 @dataclass(frozen=True)

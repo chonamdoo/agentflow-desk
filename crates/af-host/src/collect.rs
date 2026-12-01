@@ -134,12 +134,37 @@ pub const CLAUDE_ERROR_KINDS: [(&str, ProviderCategory); 20] = [
     ("timeout_error", ProviderCategory::Timeout),
 ];
 
+/// agy headless `result.finished_reason` values that are provider errors
+/// (documented `print_timeout`; the other documented reasons `interrupted`
+/// and `error` carry no cause). Unmeasured — design §8.2 agy column.
+pub const AGY_ERROR_KINDS: [(&str, ProviderCategory); 1] =
+    [("print_timeout", ProviderCategory::Timeout)];
+
 /// The host-value table of a 1a adapter (empty for generic: no stream).
 pub fn error_kinds(host: Host) -> &'static [(&'static str, ProviderCategory)] {
     match host {
         Host::Claude => &CLAUDE_ERROR_KINDS,
+        Host::Agy => &AGY_ERROR_KINDS,
         _ => &[],
     }
+}
+
+fn agy_result_errors(stream: &[u8]) -> Vec<ProviderObservation> {
+    stream
+        .split(|b| *b == b'\n')
+        .filter_map(input::parse_object)
+        .filter(|map| map.get("type").and_then(Value::as_str) == Some("result"))
+        .filter_map(|map| {
+            let reason = map.get("finished_reason").and_then(Value::as_str)?;
+            let (_, category) = AGY_ERROR_KINDS.iter().find(|(kind, _)| *kind == reason)?;
+            Some(ProviderObservation {
+                category: *category,
+                retry_after_s: None,
+                request_id: None,
+                observed_from: ObservedFrom::Result,
+            })
+        })
+        .collect()
 }
 
 /// Category from a structured HTTP status (an integer field, not text).
@@ -343,6 +368,9 @@ pub fn collect(host: Host, stream: &[u8], end: ProcessEnd) -> Collected {
     let mut errors = Vec::new();
     let mut result: Option<ResultEvent> = None;
     let mut response_started = false;
+    if host == Host::Agy {
+        errors.extend(agy_result_errors(stream));
+    }
     if host == Host::Claude {
         for line in stream.split(|b| *b == b'\n') {
             let Some(map) = input::parse_object(line) else {
@@ -407,6 +435,28 @@ mod tests {
             .map(|e| format!("{e}\n"))
             .collect::<String>()
             .into_bytes()
+    }
+
+    #[test]
+    fn agy_headless_reads_only_the_documented_finished_reason() {
+        let stream = lines(&[
+            json!({"type": "result", "status": "ERROR", "finished_reason": "print_timeout"}),
+            json!({"type": "result", "status": "ERROR", "finished_reason": "interrupted"}),
+            json!({"type": "assistant", "finished_reason": "print_timeout"}),
+            json!({"type": "result", "error": "rate_limit_error", "error_status": 429}),
+        ]);
+        let out = collect(Host::Agy, &stream, ProcessEnd::Exited(1));
+        assert_eq!(out.provider_errors.len(), 1);
+        assert_eq!(out.provider_errors[0].category, ProviderCategory::Timeout);
+        assert_eq!(out.provider_errors[0].observed_from, ObservedFrom::Result);
+        let claude_shaped =
+            lines(&[json!({"type": "system", "subtype": "api_retry", "error_status": 429})]);
+        assert!(
+            collect(Host::Agy, &claude_shaped, ProcessEnd::Exited(1))
+                .provider_errors
+                .is_empty()
+        );
+        assert!(response_start_events(Host::Agy).is_empty());
     }
 
     #[test]
