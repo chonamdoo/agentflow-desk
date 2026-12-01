@@ -76,7 +76,7 @@ pub fn canonicalize_uuid(s: &str) -> Option<String> {
 
 /// Validate `--provider` value (`claude` or `codex`).
 pub fn valid_provider(s: &str) -> bool {
-    matches!(s, "claude" | "codex")
+    af_host::launcher::is_enabled_managed_provider(s)
 }
 
 // --- Control ledger schema & hash chain -----------------------------------------------------

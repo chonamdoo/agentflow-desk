@@ -87,7 +87,7 @@ pub fn parse_run(args: &[&str]) -> Option<Options> {
     let provider = get("--provider")?;
     let task = get("--task");
     (runsel::is_uuidv7(run)
-        && matches!(provider, "claude" | "codex")
+        && af_host::launcher::is_enabled_managed_provider(provider)
         && task.is_none_or(is_task_id))
     .then(|| Options::Launch {
         run: run.into(),
@@ -869,12 +869,69 @@ impl<'a> PendingAllocation<'a> {
     }
 }
 
+fn launch_acp_managed(cx: &Context) -> Outcome {
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| cx.w.leader.clone());
+    let path_env = std::env::var("PATH").unwrap_or_default();
+    let no_launcher = |_: &str, _: Option<&Path>| false;
+    let boundary = af_boundary::judge::Ctx {
+        mode: af_boundary::judge::Mode::Unbound,
+        own: Some(cx.w.leader.clone()),
+        own_runtime: None,
+        controller: vec![cx.w.common.join("agent-flow")],
+        protected: vec![af_boundary::judge::Protected {
+            root: cx.w.leader.clone(),
+            what: "the leader checkout".to_owned(),
+        }],
+        active: vec![],
+        cwd: Some(cx.w.leader.clone()),
+        home: Some(home.clone()),
+        cdpath: false,
+        launcher: &no_launcher,
+    };
+    let config = crate::agy_launcher::AcpSessionConfig {
+        argv: Vec::new(),
+        cwd: cx.w.leader.clone(),
+        caller_home: home,
+        path_env,
+        caller_env: Vec::new(),
+        kit_version: VERSION.to_owned(),
+        render_text: String::new(),
+        timeout: Duration::from_secs(600),
+        cancel_grace: Duration::from_secs(5),
+        sandbox: None,
+    };
+    let outcome = crate::agy_launcher::launch_managed(&config, &boundary).map_err(fail)?;
+    Ok((
+        json!({
+            "session_id": outcome.session_id,
+            "quiescent": outcome.quiescent,
+            "dropped_secret_count": outcome.dropped_secret_count,
+            "evidence_count": outcome.evidence.len(),
+        })
+        .to_string(),
+        0,
+    ))
+}
+
 fn launch(
     cx: &Context,
     provider: &str,
     branch: Option<&str>,
     resolved: Option<&crate::scope::ResolvedScope>,
 ) -> Outcome {
+    let managed_host = af_host::launcher::ManagedHost::from_name(provider)
+        .map_err(|_| fail(format!("unsupported managed worker provider: {provider}")))?;
+    let spec = managed_host.descriptor();
+    if spec.transport == af_host::launcher::ManagedTransport::AcpStdio {
+        return launch_acp_managed(cx);
+    }
+    if !spec.spawn_enabled {
+        return Err(fail(format!(
+            "managed worker provider {provider} is disabled"
+        )));
+    }
     let backend = af_sandbox::probe();
     if !matches!(backend, af_sandbox::Backend::Landlock { abi } if abi >= 6) {
         return Err(fail(
