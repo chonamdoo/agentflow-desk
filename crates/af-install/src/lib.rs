@@ -22,6 +22,7 @@ pub mod launcher;
 pub mod records;
 pub mod repoid;
 pub mod skill_export;
+pub mod skill_release;
 pub mod skill_source;
 pub mod skills;
 pub mod state_root;
@@ -30,6 +31,7 @@ pub mod target;
 pub mod toolchain;
 pub mod txn;
 pub mod uninstall;
+pub mod user_skills;
 pub mod v1;
 
 use std::collections::BTreeMap;

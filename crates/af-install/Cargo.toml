@@ -12,6 +12,7 @@ repository.workspace = true
 af-boundary.workspace = true
 af-core.workspace = true
 af-git.workspace = true
+ed25519-compact.workspace = true
 include_dir.workspace = true
 rustix = { workspace = true, features = ["std", "fs", "process"] }
 serde_json = { workspace = true, features = ["std"] }
