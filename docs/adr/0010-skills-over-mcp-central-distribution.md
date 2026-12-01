@@ -34,7 +34,7 @@ issue: chonamdoo/agentflow-desk#178
 - 네이티브 URI는 `skill://desk/releases/<version>/<name>/<path>`이다(마지막 스킬 경로 조각 = `frontmatter.name`).
 - `skills/list`는 활성 버전만, `skills/get`·`resources/read`는 철회되지 않은 보존 릴리스 전부를 제공한다. 철회된 릴리스는 어떤 경로로도 제공하지 않는다.
 - 검증 실패 릴리스는 목록에서 조용히 빠지지 않는다: `skills/list`는 오류를 반환하거나 해당 항목의 실패를 `_meta`로 명시하고, 서버는 stderr에 기록한다.
-- **게시 관문은 교집합이다**: SEP-2640(512 파일·16 MiB) ∩ Claude Code(텍스트 100 KB/파일·400 KB/스킬) ∩ 코어(safe_tree 허용 목록, 주입 32 KiB, 동반 텍스트 64개·1 MiB, 루트 `manifest.yaml` 허용·스키마 검증). 관문을 통과하지 못하면 릴리스를 만들지 않는다.
+- **게시 관문은 교집합이다**: SEP-2640(512 파일·16 MiB) ∩ Claude Code(텍스트 100 KB/파일·400 KB/스킬) ∩ 코어(safe_tree 허용 목록, 경로 문자 `[A-Za-z0-9._/-]`, 주입 32 KiB, 동반 파일 256 KiB/개·텍스트 64개·1 MiB, 서명 봉투 64 KiB, 루트 `manifest.yaml` 허용·스키마 검증). 관문을 통과하지 못하면 릴리스를 만들지 않는다.
 
 ### 2.2 서버 응답
 
@@ -44,10 +44,10 @@ issue: chonamdoo/agentflow-desk#178
 
 ### 2.3 신뢰 기준점: 개발자 서명
 
-- 개발자(소유자)가 Ed25519 개인 키로 **릴리스 매니페스트**와 **채널 상태**에 서명한다. 개인 키는 개발자 기계에만 있고 서버·Desk·저장소에는 없다. 서버는 서명을 보관·전달만 하므로 서버나 게시 경로가 오염돼도 서명을 만들 수 없다.
+- 개발자(소유자)가 Ed25519(RFC 8032 순수형) 개인 키로 **릴리스 매니페스트**와 **채널 상태**에 서명한다. 릴리스 서명 대상은 `release.json` 원문이 아니라 코어 설계 정본 §32.x(`feat/178-managed-user-skills`)가 정한 정규 바이트 `af-skill-release/1\n` + 압축 JSON `["<name>","<version>",[["<path>","<sha256 소문자 hex>",<size>],…]]`이고, 서명 봉투는 `{schema, manifest{name, version, files}, signer, sig}`이다. Desk와 코어는 이 형식을 바이트 단위로 같게 만든다. 개인 키는 개발자 기계에만 있고 서버·Desk·저장소에는 없다. 서버는 서명을 보관·전달만 하므로 서버나 게시 경로가 오염돼도 서명을 만들 수 없다.
 - 공개 키(교체를 위해 목록)는 Desk 빌드와 코어의 기계 설정에 고정된다. 코어 쪽 신뢰 키 등록은 사람 주체만 하는 동사로 한 번 한다.
 - 클라이언트 검증 순서: 채널 서명 → 채널 revision이 마지막으로 수락한 값보다 작지 않음(되감기 거절) → 릴리스 매니페스트 서명 → 파일별 `digest`·`size`. 하나라도 실패하면 그 상태를 쓰지 않고 마지막으로 검증된 상태를 유지한다.
-- 철회는 서명된 채널 상태의 `revoked`로 전달되고, Desk는 다음 동기화에서 해당 릴리스를 캐시와 코어 사용자 계층에서 제거한다. 이미 시작된 run의 번들 복사본은 그대로다(코어 불변식).
+- 철회는 서명된 채널 상태의 `revoked`로 전달되고, Desk는 다음 동기화에서 해당 릴리스를 캐시와 코어 사용자 계층에서 제거한다. 이미 시작된 run의 번들 복사본은 그대로다(코어 불변식). 코어는 철회와 버전 단조성을 알지 못하므로(서명이 맞으면 철회된 릴리스도 `put`될 수 있다) **이 검사는 Desk의 책임**이다. 코어에서 신뢰 키를 제거하면 그 키로 서명된 항목은 지워지지 않고 다음 `start`부터 제외된다.
 
 ### 2.4 소비자와 경로
 
@@ -64,11 +64,11 @@ issue: chonamdoo/agentflow-desk#178
 
 새 원천 종류를 만들지 않고 기존 **사용자 계층**을 쓴다.
 
-1. 사용자 계층 항목에 출처 `origin: managed`를 둔다. `start`의 번들 고정 기록은 `source{kind: user, origin: managed, release, digest, signer}`이다.
+1. 사용자 계층 항목에 출처 `origin: managed`를 둔다. `start`의 번들 고정 기록은 `source{kind: user, origin: managed, release, digest, signer, path}`이다.
 2. 기계 단위 동사 `af skill user put <name> --from <dir> --signature <file>` / `af skill user remove <name>`: 상태 뿌리 잠금 아래 원자적 디렉터리 교체, safe_tree·V24 검사, **코어가 직접 서명을 검증**한다. 저장소별 설치 lease가 아니므로 활성 run과 무관하게 적용되고, 진행 중 run은 이미 번들에 복사된 바이트를 쓴다.
-3. 주체 규칙: 사람 주체는 언제나 허용. 사람이 아닌 주체(Desk)는 **신뢰 키로 서명이 검증된 managed 릴리스에 한해** 허용한다. 신뢰 키 등록(`af skill user trust-key add|remove`)은 사람 주체만 한다. 이것이 코어의 "사람의 단계" 규칙에 대한 유일한 예외이며 설계 정본에 명시한다.
-4. 가림 규칙: 팀이 선언한 이름은 항상 이긴다. managed 사본이 `team.yaml`에 선언된 이름과 겹치면 V23으로 `start`를 막지 않고 **무시하고 경고**한다. 선언되지 않은 kit 이름을 managed가 대체하면 고정 기록은 기존 규칙대로 `eval_status: custom`이 되며, 이는 측정된 kit 기본값을 대체한다는 뜻임을 화면과 기록에 드러낸다.
-5. 설계 정본에 쓸 것: §11·2263행(사용자 계층 managed 출처와 동사), §4.3 INV-8(사용자 계층은 `start`에서 고정되는 공유 입력), §16(run이 스냅숏하므로 실시간 공유 root가 아님), 주체 예외(위 3). Desk `CONTRACTS.md`에는 §5.3 범위 내 거절 목록에 새 동사를, §7.6에 `desk-skills` 수신 주소·토큰 행을, Desk→`af` 인터페이스에 `skill user put|remove`를 추가한다.
+3. 주체 규칙: `put`은 **모든 주체에 서명 필수**이고(서명 없는 사람의 설치는 managed가 아니라 손으로 놓은 사본이다), 사람이 아닌 주체(Desk)도 신뢰 키로 검증된 managed 릴리스에 한해 허용한다. run 안의 Worker는 `skill user` 동사 전부 거절. `remove`는 서명 없이 무편집(pristine) managed 항목만 지운다. 신뢰 키 등록(`af skill user trust-key add|remove`)은 기존 사람 전용 규칙을 따른다. 이것이 코어의 "사람의 단계" 규칙에 대한 유일한 예외이며 설계 정본에 명시한다. 이 신뢰 기준점이 막는 것은 서버·게시 경로 오염이며, 같은 uid로 도는 Desk 프로세스 자체의 오염은 같은 uid 공격자와 같다.
+4. 가림 규칙: 팀이 선언한 이름(잠금 폐포 포함)은 항상 이긴다. managed 사본이 `team.yaml`에 선언되거나 잠긴 이름과 겹치면 V23으로 `start`를 막지 않고 **무시하고 경고**(W-S9)한다. 선언되지 않은 kit 이름을 managed가 대체하면 고정 기록은 기존 규칙대로 `eval_status: custom`이 되며, 이는 측정된 kit 기본값을 대체한다는 뜻임을 화면과 기록에 드러낸다.
+5. 설계 정본에 쓸 것: §11·2272행(사용자 계층 managed 출처와 동사), §4.3 INV-8(사용자 계층은 `start`에서 고정되는 공유 입력), §16(run이 스냅숏하므로 실시간 공유 root가 아님), 주체 예외(위 3). Desk `CONTRACTS.md`에는 §5.3 범위 내 거절 목록에 새 동사를, §7.6에 `desk-skills` 수신 주소·토큰 행을, Desk→`af` 인터페이스에 `skill user put|remove`를 추가한다.
 
 ### 2.6 Desk 동기화기
 
@@ -76,7 +76,7 @@ issue: chonamdoo/agentflow-desk#178
 - 주기는 서버 `ttlMs`를 Desk의 상한·하한으로 자른 값이고, 채널 revision이 그대로면 릴리스를 다시 받지 않는다.
 - 적용은 `af skill user put|remove` 호출로만 한다(상태 변경은 `af` 동사뿐). 호출은 한 번에 하나, 결과는 화면에 "적용됨/거절됨(사유)/최신 아님"으로 보인다.
 - 캐시 정리 기준은 현재 채널의 활성·보존 릴리스와 봇 고정본이다. 코어 run은 번들에 바이트를 복사하므로 정리 기준에 넣지 않는다.
-- 이 기능은 삭제 가능한 Class B 확장이다(ADR-0002). 꺼져 있거나 캐시가 비어도 `start`는 거절되지 않고 kit 내장본을 쓴다.
+- 이 기능은 삭제 가능한 Class B 확장이다(ADR-0002). 꺼져 있거나 캐시가 비어도 `start`는 거절되지 않고 kit 내장본을 쓴다. 유일한 예외는 `put`과 겹친 `start`가 사용자 계층 공유 잠금을 5초 안에 얻지 못한 경우의 rc 2(재시도 가능)다.
 
 ### 2.7 노출 범위
 
