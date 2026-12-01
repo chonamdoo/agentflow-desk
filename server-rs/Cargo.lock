@@ -24,6 +24,7 @@ dependencies = [
  "af-desk-db",
  "af-redact",
  "af-skill-bundle",
+ "af-skills-sync",
  "bytes",
  "chrono",
  "futures-util",
@@ -81,6 +82,7 @@ dependencies = [
 name = "af-skill-bundle"
 version = "0.1.0"
 dependencies = [
+ "ed25519-compact",
  "libc",
  "rustix",
  "serde",
@@ -94,8 +96,21 @@ name = "af-skills-mcp"
 version = "0.1.0"
 dependencies = [
  "af-skill-bundle",
+ "getrandom 0.3.4",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "af-skills-sync"
+version = "0.1.0"
+dependencies = [
+ "af-skill-bundle",
+ "af-skills-sync",
+ "chrono",
+ "serde",
+ "serde_json",
+ "thiserror",
 ]
 
 [[package]]
@@ -227,6 +242,12 @@ dependencies = [
  "quote",
  "syn 3.0.10",
 ]
+
+[[package]]
+name = "ed25519-compact"
+version = "2.6.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9547879431a90e352a35863a54416d92898a787b9af09e6ae2e09a96bd78be80"
 
 [[package]]
 name = "errno"

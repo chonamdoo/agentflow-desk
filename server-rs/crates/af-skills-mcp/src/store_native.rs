@@ -4,7 +4,12 @@ use serde_json::{Map, Value, json};
 
 use crate::beta_sep2640::mark_cacheable;
 use crate::catalog::{RpcErr, native_resource_uri, native_skill_uri, page_bounds};
-use crate::store_source::{StoreSource, VerifiedSkill, parse_native_uri};
+use crate::store_source::{
+    ExcludedRelease, StoreSnapshot, StoreSource, VerifiedSkill, parse_native_uri,
+};
+use af_skill_bundle::store::channel::ChannelSignature;
+
+pub const META_PREFIX: &str = "com.agentflow.skills/";
 
 const BASE64_ALPHABET: &[u8; 64] =
     b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -64,12 +69,40 @@ fn resource_entries(skill: &VerifiedSkill) -> Vec<Value> {
         .collect()
 }
 
+fn meta_key(name: &str) -> String {
+    format!("{META_PREFIX}{name}")
+}
+
 fn native_skill_json(skill: &VerifiedSkill) -> Value {
-    json!({
+    let mut entry = json!({
         "uri": native_skill_uri(&skill.version, &skill.name),
         "frontmatter": skill.frontmatter.fields,
         "resources": resource_entries(skill)
-    })
+    });
+    if let Some(envelope) = &skill.signature {
+        entry["_meta"] = json!({ meta_key("release"): envelope });
+    }
+    entry
+}
+
+fn channel_meta(snapshot: &StoreSnapshot<'_>) -> Map<String, Value> {
+    let mut meta = Map::new();
+    meta.insert(meta_key("revision"), json!(snapshot.revision()));
+    let signature = snapshot.channel_signature();
+    meta.insert(meta_key("channelSignature"), json!(signature.status()));
+    if let ChannelSignature::Signed(envelope) = signature {
+        meta.insert(meta_key("channel"), json!(envelope));
+    }
+    meta
+}
+
+fn excluded_json(excluded: &[ExcludedRelease]) -> Value {
+    Value::Array(
+        excluded
+            .iter()
+            .map(|entry| json!({ "release": entry.release, "code": entry.code }))
+            .collect(),
+    )
 }
 
 fn paged_result(
@@ -105,12 +138,13 @@ fn required_uri(params: &Value) -> Result<&str, RpcErr> {
 pub fn skills_list(source: &StoreSource, params: &Value) -> Result<Value, RpcErr> {
     let cursor = cursor_of(params)?;
     let snapshot = source.snapshot()?;
-    let skills = snapshot
-        .active_skills()
-        .iter()
-        .map(native_skill_json)
-        .collect();
-    paged_result("skills", skills, source.page_size(), cursor)
+    let report = snapshot.active_report();
+    let skills = report.skills.iter().map(native_skill_json).collect();
+    let mut result = paged_result("skills", skills, source.page_size(), cursor)?;
+    let mut meta = channel_meta(&snapshot);
+    meta.insert(meta_key("excluded"), excluded_json(&report.excluded));
+    result["_meta"] = Value::Object(meta);
+    Ok(result)
 }
 
 /// Serves native `skills/get` for any retained release.
@@ -122,9 +156,9 @@ pub fn skills_get(source: &StoreSource, params: &Value) -> Result<Value, RpcErr>
         .ok_or_else(unknown)?;
     let snapshot = source.snapshot()?;
     let skill = snapshot.retained_skill(native.name, native.version)?;
-    Ok(mark_cacheable(
-        json!({ "skill": native_skill_json(&skill) }),
-    ))
+    let mut result = mark_cacheable(json!({ "skill": native_skill_json(&skill) }));
+    result["_meta"] = Value::Object(channel_meta(&snapshot));
+    Ok(result)
 }
 
 /// Serves native `resources/list`: every file of every active skill, `SKILL.md` first.

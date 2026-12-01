@@ -736,6 +736,9 @@ pub async fn try_handle_batch2(
     if trimmed.starts_with("/af/") || trimmed == "/af" {
         return af_cli::handle(method, trimmed, ctx).await;
     }
+    if trimmed.starts_with("/skills/sync/") {
+        return crate::skills_sync::handle(method, trimmed, ctx).await;
+    }
     if trimmed == "/projects"
         || trimmed.starts_with("/projects/")
             && !trimmed.contains("/automations")

@@ -8,6 +8,7 @@ use crate::store::frontmatter::parse_skill_frontmatter;
 use crate::store::fsio::{
     DirGuard, atomic_write, make_read_only, sync_dir, sync_tree, unique_suffix, write_new_synced,
 };
+use crate::store::gate::{GateFile, enforce_publish_gate};
 use crate::store::paths::{
     is_allowed_top_entry, is_safe_segment, validate_rel_path, validate_version,
 };
@@ -195,6 +196,14 @@ fn read_source_tree(from: &Path) -> Result<SourceTree, SkillBundleError> {
         ));
     }
     enforce_text_limits(&files)?;
+    let gate_files: Vec<GateFile<'_>> = files
+        .iter()
+        .map(|file| GateFile {
+            path: &file.path,
+            bytes: &file.bytes,
+        })
+        .collect();
+    enforce_publish_gate(&frontmatter.name, &gate_files)?;
     Ok(SourceTree {
         name: frontmatter.name,
         files,

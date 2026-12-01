@@ -287,7 +287,7 @@ fn happy_path_discover_list_get_read_with_matching_digest_and_size() {
     let source = qa_summary_source();
 
     let discover = server.rpc("server/discover", json!({})).result();
-    validate_cacheable(&discover, CACHE_TTL_MS).expect("discover cacheable");
+    validate_cacheable(&discover, CACHE_TTL_MS, "private").expect("discover cacheable");
     assert_eq!(
         discover["supportedVersions"],
         json!([BETA_PROTOCOL_VERSION])
@@ -306,7 +306,7 @@ fn happy_path_discover_list_get_read_with_matching_digest_and_size() {
         Some("application/json")
     );
     let list = list_response.result();
-    validate_cacheable(&list, CACHE_TTL_MS).expect("list cacheable");
+    validate_cacheable(&list, CACHE_TTL_MS, "private").expect("list cacheable");
     let skill = list["skills"][0].clone();
     assert_eq!(list["skills"].as_array().expect("skills").len(), 1);
     assert_eq!(skill["uri"], QA_NATIVE_URI);
@@ -315,13 +315,13 @@ fn happy_path_discover_list_get_read_with_matching_digest_and_size() {
     let got = server
         .rpc("skills/get", json!({"uri": QA_NATIVE_URI}))
         .result();
-    validate_cacheable(&got, CACHE_TTL_MS).expect("get cacheable");
+    validate_cacheable(&got, CACHE_TTL_MS, "private").expect("get cacheable");
     assert_eq!(got["skill"], skill);
 
     let read = server
         .rpc("resources/read", json!({"uri": QA_NATIVE_URI}))
         .result();
-    validate_cacheable(&read, CACHE_TTL_MS).expect("read cacheable");
+    validate_cacheable(&read, CACHE_TTL_MS, "private").expect("read cacheable");
     let text = read["contents"][0]["text"].as_str().expect("text");
     assert_eq!(read["contents"][0]["uri"], QA_NATIVE_URI);
     assert_eq!(text, source);
@@ -330,7 +330,7 @@ fn happy_path_discover_list_get_read_with_matching_digest_and_size() {
     let ping = server.rpc("ping", json!({})).result();
     assert_eq!(ping, json!({"resultType": "complete"}));
     let resources = server.rpc("resources/list", json!({})).result();
-    validate_cacheable(&resources, CACHE_TTL_MS).expect("resources/list cacheable");
+    validate_cacheable(&resources, CACHE_TTL_MS, "private").expect("resources/list cacheable");
     assert_eq!(resources["resources"][0]["uri"], QA_NATIVE_URI);
 }
 
@@ -644,7 +644,7 @@ fn application_errors_are_json_rpc_errors_with_status_200() {
     let legacy = server
         .rpc("resources/read", json!({"uri": QA_LEGACY_URI}))
         .result();
-    validate_cacheable(&legacy, CACHE_TTL_MS).expect("legacy uri cacheable over http");
+    validate_cacheable(&legacy, CACHE_TTL_MS, "private").expect("legacy uri cacheable over http");
     assert_eq!(legacy["contents"][0]["text"], qa_summary_source());
     let unknown_get = server.rpc("skills/get", json!({"uri": "skill://nope/x/SKILL.md"}));
     assert_eq!(unknown_get.status, 200);

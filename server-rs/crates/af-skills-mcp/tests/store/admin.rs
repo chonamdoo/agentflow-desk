@@ -44,7 +44,6 @@ fn skill_with_files(dir: &TestDir, files: &[(String, Vec<u8>)]) -> PathBuf {
 #[test]
 fn release_add_writes_the_documented_layout_and_manifest() {
     let dir = TestDir::new("layout");
-    let binary: Vec<u8> = vec![0, 159, 146, 150, 255];
     let src = make_skill(
         &dir.source_root(),
         "demo",
@@ -52,7 +51,7 @@ fn release_add_writes_the_documented_layout_and_manifest() {
         &[
             ("references/guide.md", b"guide text\n"),
             ("scripts/run.sh", b"#!/bin/sh\necho hi\n"),
-            ("assets/blob.bin", &binary),
+            ("assets/notes.txt", b"plain asset\n"),
         ],
     );
     let out = cli(&[
@@ -88,7 +87,7 @@ fn release_add_writes_the_documented_layout_and_manifest() {
     let skill_md_bytes = skill_md("demo", "layout").into_bytes();
     let expected: Vec<(&str, Vec<u8>)> = vec![
         ("SKILL.md", skill_md_bytes),
-        ("assets/blob.bin", binary),
+        ("assets/notes.txt", b"plain asset\n".to_vec()),
         ("references/guide.md", b"guide text\n".to_vec()),
         ("scripts/run.sh", b"#!/bin/sh\necho hi\n".to_vec()),
     ];
@@ -421,15 +420,21 @@ fn file_count_and_size_limits_hold_exactly_at_their_boundaries() {
         assert_refused_without_writing(&dir, &src, "1.0.0", code, label);
     };
     let many = |count: usize| -> Vec<(String, Vec<u8>)> {
-        (0..count)
-            .map(|i| (format!("references/f{i:03}.md"), b"x".to_vec()))
+        let paths: Vec<String> = (0..count)
+            .map(|i| format!("references/f{i:03}.md"))
+            .collect();
+        let manifest: String = std::iter::once("inject:\n".to_string())
+            .chain(paths.iter().map(|path| format!("- {path}\n")))
+            .collect();
+        std::iter::once(("manifest.yaml".to_string(), manifest.into_bytes()))
+            .chain(paths.into_iter().map(|path| (path, b"x".to_vec())))
             .collect()
     };
     let text = |len: usize| vec![b'a'; len];
     let skill_md_len = skill_md("demo", "body").len();
 
-    accepted("512 files", many(511));
-    refused("513 files", many(512), "too_many_files");
+    accepted("512 files", many(510));
+    refused("513 files", many(511), "too_many_files");
 
     accepted(
         "text file of 100000 bytes",
@@ -462,24 +467,24 @@ fn file_count_and_size_limits_hold_exactly_at_their_boundaries() {
         "skill_text_too_large",
     );
 
-    let binary = |len: usize| {
-        let mut bytes = vec![0u8; len];
-        bytes[len / 2] = 1;
-        bytes
-    };
-    accepted(
-        "binary asset above the text limits",
-        vec![("assets/big.bin".into(), binary(300_000))],
-    );
-    accepted(
-        "release of exactly 16 MiB",
-        vec![("assets/big.bin".into(), binary(16 * MIB - skill_md_len))],
-    );
     refused(
-        "release of 16 MiB plus one byte",
-        vec![("assets/big.bin".into(), binary(16 * MIB - skill_md_len + 1))],
+        "a file that pushes the release over 16 MiB",
+        vec![("assets/big.bin".into(), vec![0u8; 16 * MIB])],
         "release_too_large",
     );
+}
+
+#[test]
+fn binary_companions_are_refused_at_intake_and_nothing_is_written() {
+    for (label, bytes) in [
+        ("nul byte", vec![0u8, 159, 146, 150, 255]),
+        ("invalid utf-8", vec![0xff, 0xfe, b'x']),
+        ("byte order mark", b"\xef\xbb\xbftext".to_vec()),
+    ] {
+        let dir = TestDir::new("binary-refused");
+        let src = skill_with_files(&dir, &[("assets/blob.bin".to_string(), bytes)]);
+        assert_refused_without_writing(&dir, &src, "1.0.0", "binary_companion_unsupported", label);
+    }
 }
 
 #[test]
@@ -556,7 +561,7 @@ fn channel_show_prints_state_and_an_unwritten_channel_is_revision_zero() {
     };
     assert_eq!(
         show(CHANNEL),
-        json!({"schema": 2, "revision": 0, "active": {}, "retained": []})
+        json!({"schema": 2, "revision": 0, "active": {}, "retained": [], "signature": "unsigned"})
     );
     activate_one(&dir);
     let release_json =
@@ -570,7 +575,8 @@ fn channel_show_prints_state_and_an_unwritten_channel_is_revision_zero() {
             "retained": [{
                 "release": "demo@1.0.0",
                 "manifestSha256": af_skill_bundle::tree::sha256_lower_hex(&release_json)
-            }]
+            }],
+            "signature": "unsigned"
         })
     );
 }
