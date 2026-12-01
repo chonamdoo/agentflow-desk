@@ -328,6 +328,12 @@ async fn workflow_progress_project_stop_rejects_invalid_body_without_changing_lo
     for (body, expected) in [
         (json!({"active": "false"}), StatusCode::BAD_REQUEST),
         (json!({"active": null}), StatusCode::BAD_REQUEST),
+        (json!({"activ": false}), StatusCode::BAD_REQUEST),
+        (json!({"on": false}), StatusCode::BAD_REQUEST),
+        (json!({"active": true, "on": false}), StatusCode::BAD_REQUEST),
+        (json!({"mode": "now", "typo": true}), StatusCode::BAD_REQUEST),
+        (json!({"drainLimitMin": 60}), StatusCode::BAD_REQUEST),
+        (json!({"mode": "drain", "drainLimitMin": 0}), StatusCode::BAD_REQUEST),
         (json!({"mode": "drain"}), StatusCode::CONFLICT),
     ] {
         let (status, _) = http_req(port, Method::POST, &stop, Some(body)).await;

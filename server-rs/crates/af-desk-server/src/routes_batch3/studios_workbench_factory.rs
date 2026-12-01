@@ -1703,17 +1703,31 @@ async fn handle_factory(
                 Err(r) => return Some(*r),
             };
             let target_state = if tail == "kill-switch" {
-                if !body.is_object() || body.get("active").is_some_and(|v| v.as_bool() != Some(true)) {
-                    return Some(ctx.err(StatusCode::BAD_REQUEST, "invalid_request", "Project stop accepts an empty object or active: true"));
+                let valid = body.as_object().is_some_and(|fields| {
+                    fields.iter().all(|(key, value)| match key.as_str() {
+                        "active" | "on" => value.as_bool() == Some(true),
+                        "mode" => matches!(value.as_str(), Some("now" | "drain")),
+                        "drainLimitMin" => {
+                            body["mode"] == "drain"
+                                && (value.is_null()
+                                    || value.as_u64().is_some_and(|n| (1..=10_080).contains(&n)))
+                        }
+                        _ => false,
+                    })
+                });
+                if !valid {
+                    return Some(ctx.err(
+                        StatusCode::BAD_REQUEST,
+                        "invalid_request",
+                        "Invalid project stop command",
+                    ));
                 }
-                if let Some(mode) = body.get("mode") {
-                    match mode.as_str() {
-                        Some("now") => {}
-                        Some("drain") => return Some(ctx.err(
-                            StatusCode::CONFLICT, "drain_unavailable", "This factory does not support draining",
-                        )),
-                        _ => return Some(ctx.err(StatusCode::BAD_REQUEST, "invalid_request", "Invalid kill-switch mode")),
-                    }
+                if body["mode"] == "drain" {
+                    return Some(ctx.err(
+                        StatusCode::CONFLICT,
+                        "drain_unavailable",
+                        "This factory does not support draining",
+                    ));
                 }
                 "stopped"
             } else {

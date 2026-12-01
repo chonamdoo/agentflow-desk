@@ -2294,26 +2294,23 @@ impl StreamingUsageTracker {
 
     fn feed_bytes(&mut self, chunk: &[u8]) {
         for line in chunk.split_inclusive(|&byte| byte == b'\n') {
-            let (piece, newline) = match line.strip_suffix(b"\n") {
-                Some(piece) => (piece, true),
-                None => (line, false),
-            };
-            self.feed_line_piece(piece, newline);
+            self.feed_line_piece(line);
         }
     }
 
-    fn feed_line_piece(&mut self, mut piece: &[u8], newline: bool) {
+    fn feed_line_piece(&mut self, mut line: &[u8]) {
+        let newline = line.ends_with(b"\n");
         let (multiline, mut discarded) = match self.frame {
             StreamFrame::Between => {
-                piece = piece.trim_ascii_start();
-                let Some(first) = piece.first() else { return; };
+                line = line.trim_ascii_start();
+                let Some(first) = line.first() else { return; };
                 if !matches!(first, b'{' | b'[') {
                     if !newline { self.frame = StreamFrame::PlainText; }
                     return;
                 }
                 // The common JSONL record fits in this read: parse it in place.
-                if newline && piece.len() <= MAX_USAGE_LINE_BYTES
-                    && let Ok(value) = serde_json::from_slice::<Value>(piece)
+                if newline && line.len() - 1 <= MAX_USAGE_LINE_BYTES
+                    && let Ok(value) = serde_json::from_slice::<Value>(line)
                 {
                     self.ingest_complete_json(value);
                     return;
@@ -2327,10 +2324,16 @@ impl StreamingUsageTracker {
             StreamFrame::Json { multiline, discarded } => (multiline, discarded),
         };
 
-        // Track the original envelope even after its bytes no longer fit.
-        // A newline inside an object/array does not begin a new provider event.
-        self.nesting.scan(piece);
-        let continues = newline && (self.nesting.depth != 0 || self.nesting.in_string);
+        let piece = line.strip_suffix(b"\n").unwrap_or(line);
+        self.nesting.scan(line);
+        let open = self.nesting.depth != 0 || self.nesting.in_string;
+        if open && !multiline && !discarded && self.impossible_opening_line(line, newline) {
+            self.record.clear();
+            self.nesting.reset();
+            self.frame = if newline { StreamFrame::Between } else { StreamFrame::PlainText };
+            return;
+        }
+        let continues = newline && open;
         let multiline = multiline || continues;
         let cap = if multiline { MAX_USAGE_MULTILINE_BYTES } else { MAX_USAGE_LINE_BYTES };
         if !discarded {
@@ -2344,11 +2347,26 @@ impl StreamingUsageTracker {
             }
         }
         self.frame = StreamFrame::Json { multiline, discarded };
-        if continues {
-            self.nesting.scan(b"\n");
-        } else if newline {
+        if newline && !continues {
             self.flush_remaining();
         }
+    }
+
+    fn impossible_opening_line(&self, line: &[u8], newline: bool) -> bool {
+        let available = MAX_USAGE_LINE_BYTES - self.record.len();
+        if !newline && line.len() <= available {
+            return false;
+        }
+        let prefix = &line[..line.len().min(available)];
+        let parsed = if self.record.is_empty() {
+            serde_json::from_slice::<serde::de::IgnoredAny>(prefix)
+        } else {
+            let parts = std::io::Read::chain(self.record.as_slice(), prefix);
+            serde_json::from_reader::<_, serde::de::IgnoredAny>(parts)
+        };
+        let full_line = newline && prefix.len() == line.len();
+        let prefix_len = self.record.len() + prefix.len();
+        parsed.is_err_and(|error| !error.is_eof() && (full_line || error.column() < prefix_len))
     }
 
     fn looks_like_multiline_json_start(trimmed: &[u8]) -> bool {
@@ -4233,6 +4251,41 @@ mod file_stream_tests {
         }
     }
 
+    #[test]
+    fn claude_stream_recovers_the_terminal_record_after_impossible_json_openers() {
+        let answer = br#"{"type":"result","result":"final answer","session_id":"current"}"#;
+        for diagnostic in [
+            "[INFO", "[2026-11-30", "[true false", "[tru", "[\"unterminated", "{bad",
+        ] {
+            let stream = [diagnostic.as_bytes(), b"\n", answer].concat();
+            for split in 0..=stream.len() {
+                let mut tracker = StreamingUsageTracker::new("claude", None);
+                tracker.feed_bytes(&stream[..split]);
+                tracker.feed_bytes(&stream[split..]);
+                tracker.flush_remaining();
+                let result = tracker.claude_terminal.as_ref().expect("terminal record at EOF");
+                assert_eq!(result["result"], "final answer", "{diagnostic}, split {split}");
+                assert_eq!(result["session_id"], "current");
+            }
+        }
+    }
+
+    #[test]
+    fn claude_stream_only_accepts_a_pretty_array_result_after_its_envelope_closes() {
+        let mut tracker = StreamingUsageTracker::new("claude", None);
+        for byte in br#"[ true, 1.5e-2, null,
+            {"nested": [
+                {"type":"result","result":"not top level"}
+            ]},
+            {"type":"result","result":"array answer"}
+        "#.chunks(1) {
+            tracker.feed_bytes(byte);
+        }
+        assert!(tracker.claude_terminal.is_none());
+        tracker.feed_bytes(b"]\n");
+        assert_eq!(tracker.claude_terminal.as_ref().unwrap()["result"], "array answer");
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn claude_terminal_answer_fields_require_a_successful_result_record() {
@@ -4242,6 +4295,7 @@ mod file_stream_tests {
         for (record, exit, expected) in [
             (r#"{"type":"result","response":"response answer"}"#, "0", Some("response answer")),
             (r#"{"type":"result","text":"text answer"}"#, "0", Some("text answer")),
+            ("[INFO\n{\"type\":\"result\",\"result\":\"after diagnostic\"}", "0", Some("after diagnostic")),
             (r#"{"type":"assistant","text":"tool output"}"#, "0", None),
             (r#"{"type":"tool_result","response":"private output"}"#, "0", None),
             ("{\n\"tool_output\": [\n{\"type\":\"result\",\"response\":\"nested tool output\"}\n]}", "0", None),
