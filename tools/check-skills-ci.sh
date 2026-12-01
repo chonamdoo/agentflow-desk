@@ -8,6 +8,7 @@ SKILLS_ROOT="${REPO_ROOT}/skills/desk"
 THRESHOLD="0.55"
 ALLOWLIST_PATH=""
 REQUIRE_SKILLEVALUATOR=0
+ENABLE_TIER2_EMBEDDINGS=0
 REQUIRE_TIER2_EMBEDDINGS=0
 SKIP_CARGO_TESTS=0
 EXTRA_MCP_CATALOGS=()
@@ -22,7 +23,8 @@ Options:
   --allowlist <file>           Optional overlap allowlist JSON (default: skills/overlap-allowlist.json if present)
   --mcp-catalog <file>         Additional MCP tool catalog JSON to check (repeatable)
   --require-skillevaluator     Fail if skillevaluator CLI is not installed
-  --require-tier2-embeddings   Fail if skillevaluator Tier 2 embeddings extra/provider is unavailable
+  --enable-tier2-embeddings    Opt in to running embedding-backed skillevaluator Tier 2 checks when available
+  --require-tier2-embeddings   Opt in and fail if skillevaluator Tier 2 embeddings extra/provider is unavailable
   --skip-cargo-tests           Skip cargo test -p af-skill-bundle -p af-skills-mcp (for fixture smoke tests)
   -h, --help                   Show this help message
 EOF
@@ -54,7 +56,12 @@ while [[ $# -gt 0 ]]; do
       REQUIRE_SKILLEVALUATOR=1
       shift
       ;;
+    --enable-tier2-embeddings)
+      ENABLE_TIER2_EMBEDDINGS=1
+      shift
+      ;;
     --require-tier2-embeddings)
+      ENABLE_TIER2_EMBEDDINGS=1
       REQUIRE_TIER2_EMBEDDINGS=1
       shift
       ;;
@@ -74,7 +81,8 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-if [[ ! -d "${SKILLS_ROOT}" ]]; then
+SKILLS_ROOT="${SKILLS_ROOT%/}"
+if [[ -z "${SKILLS_ROOT}" || ! -d "${SKILLS_ROOT}" ]]; then
   echo "ERROR: skills root does not exist: ${SKILLS_ROOT}" >&2
   exit 1
 fi
@@ -86,16 +94,24 @@ cleanup() {
 trap cleanup EXIT
 
 CARGO_MANIFEST="${REPO_ROOT}/server-rs/Cargo.toml"
+TARGET_DIR="${CARGO_TARGET_DIR:-${REPO_ROOT}/server-rs/target}"
 
-echo "==> [1/4] Building desk-skills and verifying skill bundle + catalog overlap"
+echo "==> [1/4] Verifying skill bundle tests and building overlap & MCP catalog binaries"
 if [[ "${SKIP_CARGO_TESTS}" -eq 0 ]]; then
   cargo test --manifest-path "${CARGO_MANIFEST}" -p af-skill-bundle -p af-skills-mcp
 fi
-cargo build --manifest-path "${CARGO_MANIFEST}" -p af-skills-mcp --bin desk-skills
+cargo build --manifest-path "${CARGO_MANIFEST}" \
+  -p af-skills-mcp --bin desk-skills \
+  -p af-desk-server --bin dump-mcp-catalog
 
-DESK_SKILLS_BIN="${REPO_ROOT}/server-rs/target/debug/desk-skills"
+DESK_SKILLS_BIN="${TARGET_DIR}/debug/desk-skills"
+DUMP_MCP_BIN="${TARGET_DIR}/debug/dump-mcp-catalog"
 if [[ ! -x "${DESK_SKILLS_BIN}" ]]; then
   echo "ERROR: desk-skills binary not found at ${DESK_SKILLS_BIN}" >&2
+  exit 1
+fi
+if [[ ! -x "${DUMP_MCP_BIN}" ]]; then
+  echo "ERROR: dump-mcp-catalog binary not found at ${DUMP_MCP_BIN}" >&2
   exit 1
 fi
 
@@ -106,76 +122,9 @@ elif [[ -f "${REPO_ROOT}/skills/overlap-allowlist.json" ]]; then
   ALLOWLIST_ARGS=(--allowlist "${REPO_ROOT}/skills/overlap-allowlist.json")
 fi
 
-"${DESK_SKILLS_BIN}" check-overlap \
-  --skills-root "${SKILLS_ROOT}" \
-  --threshold "${THRESHOLD}" \
-  ${ALLOWLIST_ARGS[@]+"${ALLOWLIST_ARGS[@]}"}
-
-echo "==> [2/4] Extracting Desk MCP server tool catalog and checking cross-server + skill overlap"
+echo "==> [2/4] Dumping live Desk MCP catalog and checking skills + cross-server MCP overlap"
 EXTRACTED_MCP_CATALOG="${TMP_DIR}/desk-mcp-catalog.json"
-python3 - "${REPO_ROOT}" "${EXTRACTED_MCP_CATALOG}" <<'PY'
-import json
-import pathlib
-import re
-import sys
-
-repo_root = pathlib.Path(sys.argv[1])
-out_path = pathlib.Path(sys.argv[2])
-
-mcp_endpoint_src = (
-    repo_root / "server-rs/crates/af-desk-server/src/routes_batch4/mcp_endpoint.rs"
-).read_text(encoding="utf-8")
-tools_list_match = re.search(
-    r'"tools/list"\s*=>\s*jsonrpc_ok\((.*?)"tools/call"\s*=>',
-    mcp_endpoint_src,
-    re.DOTALL,
-)
-if not tools_list_match:
-    raise SystemExit("Failed to locate tools/list block in mcp_endpoint.rs")
-
-desk_tools = [
-    {"name": name, "description": desc}
-    for name, desc in re.findall(
-        r'"name"\s*:\s*"([^"]+)"\s*,\s*"description"\s*:\s*"([^"]+)"',
-        tools_list_match.group(1),
-    )
-]
-if not desk_tools:
-    raise SystemExit("Extracted zero MCP tools from mcp_endpoint.rs")
-
-agy_routing_src = (
-    repo_root / "server-rs/crates/af-desk-server/src/agy_routing.rs"
-).read_text(encoding="utf-8")
-const_map = dict(
-    re.findall(
-        r'pub\(crate\)\s+const\s+([A-Z0-9_]+)\s*:\s*&str\s*=\s*"([^"]+)"',
-        agy_routing_src,
-    )
-)
-routing_tools = []
-for const_name, desc in re.findall(
-    r'"name"\s*:\s*([A-Z0-9_]+)\s*,\s*"description"\s*:\s*"([^"]+)"',
-    agy_routing_src,
-):
-    tool_name = const_map.get(const_name)
-    if not tool_name:
-        raise SystemExit(f"Unknown routing tool constant: {const_name}")
-    routing_tools.append({"name": tool_name, "description": desc})
-
-if not routing_tools:
-    raise SystemExit("Extracted zero MCP tools from agy_routing.rs")
-
-payload = {
-    "servers": [
-        {"server": "agentflow-desk-mcp", "tools": desk_tools},
-        {"server": const_map.get("ROUTING_SERVER_NAME", "afdesk"), "tools": routing_tools},
-    ]
-}
-out_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
-print(
-    f"Extracted {len(desk_tools)} agentflow-desk-mcp tools and {len(routing_tools)} routing MCP tools"
-)
-PY
+"${DUMP_MCP_BIN}" > "${EXTRACTED_MCP_CATALOG}"
 
 MCP_CATALOG_ARGS=(--mcp-catalog "${EXTRACTED_MCP_CATALOG}")
 for extra_cat in ${EXTRA_MCP_CATALOGS[@]+"${EXTRA_MCP_CATALOGS[@]}"}; do
@@ -206,55 +155,87 @@ if [[ -z "${SKILLEVALUATOR_BIN}" ]]; then
   exit 0
 fi
 
-echo "==> [3/4] Running skillevaluator tier1 (--no-llm) on every skill under ${SKILLS_ROOT}"
-SKILL_FILES=()
-while IFS= read -r skill_file; do
-  [[ -n "${skill_file}" ]] && SKILL_FILES+=("${skill_file}")
-done < <(find "${SKILLS_ROOT}" -type f -name "SKILL.md" | LC_ALL=C sort)
-
-if [[ "${#SKILL_FILES[@]}" -eq 0 ]]; then
-  echo "ERROR: No SKILL.md files found under ${SKILLS_ROOT}" >&2
-  exit 1
-fi
-
+echo "==> [3/4] Selecting highest SemVer release per skill and running skillevaluator tier1 (--no-llm)"
 STAGED_COLLECTION_ROOT="${TMP_DIR}/staged-collection/skills"
 mkdir -p "${STAGED_COLLECTION_ROOT}"
 
-RELEASE_INDEX=0
-for skill_file in "${SKILL_FILES[@]}"; do
-  RELEASE_INDEX=$((RELEASE_INDEX + 1))
-  release_dir="$(dirname "${skill_file}")"
-  rel_path="${skill_file#${SKILLS_ROOT}/}"
-  IFS='/' read -r -a parts <<< "${rel_path}"
-  if [[ "${#parts[@]}" -ge 3 ]]; then
-    skill_id="${parts[0]}"
-    skill_ver="${parts[1]}"
-  elif [[ "${#parts[@]}" -eq 2 ]]; then
-    skill_id="${parts[0]}"
-    skill_ver="latest"
-  else
-    skill_id="$(basename "${release_dir}")"
-    skill_ver="latest"
-  fi
+SELECTED_RELEASES_FILE="${TMP_DIR}/selected-releases.tsv"
+python3 - "${SKILLS_ROOT}" "${SELECTED_RELEASES_FILE}" <<'PY'
+import pathlib
+import re
+import sys
 
-  staged_release_dir="${TMP_DIR}/staged-tier1/${RELEASE_INDEX}/skills/${skill_id}"
-  report_dir="${TMP_DIR}/tier1-reports/${RELEASE_INDEX}-${skill_id}-${skill_ver}"
-  mkdir -p "${staged_release_dir}" "${report_dir}"
-  cp -R "${release_dir}/." "${staged_release_dir}/"
+skills_root = pathlib.Path(sys.argv[1])
+out_file = pathlib.Path(sys.argv[2])
+
+SEMVER_RE = re.compile(
+    r"^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$"
+)
+
+
+def semver_key(version: str):
+    match = SEMVER_RE.match(version)
+    if not match:
+        return (0, 0, 0, 0, 0, (), version)
+    major, minor, patch = int(match.group(1)), int(match.group(2)), int(match.group(3))
+    pre_raw = match.group(4)
+    if pre_raw is None:
+        return (1, major, minor, patch, 1, (), version)
+    pre_parts = []
+    for part in pre_raw.split("."):
+        if part.isdigit():
+            pre_parts.append((0, int(part), ""))
+        else:
+            pre_parts.append((1, 0, part))
+    return (1, major, minor, patch, 0, tuple(pre_parts), version)
+
+
+best_by_id = {}
+for skill_md in sorted(skills_root.rglob("SKILL.md")):
+    if skill_md.is_symlink():
+        raise SystemExit(f"Symlink is not allowed inside skills root: {skill_md}")
+    rel_parts = skill_md.relative_to(skills_root).parts
+    if len(rel_parts) >= 3:
+        skill_id, version = rel_parts[0], rel_parts[1]
+    elif len(rel_parts) == 2:
+        skill_id, version = rel_parts[0], "0.0.0"
+    else:
+        skill_id, version = skill_md.parent.name, "0.0.0"
+    release_dir = skill_md.parent
+    candidate = (semver_key(version), version, str(release_dir))
+    current = best_by_id.get(skill_id)
+    if current is None or candidate[0] > current[0]:
+        best_by_id[skill_id] = candidate
+
+if not best_by_id:
+    raise SystemExit(f"No SKILL.md files found under {skills_root}")
+
+lines = [
+    f"{skill_id}\t{entry[1]}\t{entry[2]}"
+    for skill_id, entry in sorted(best_by_id.items())
+]
+out_file.write_text("\n".join(lines) + "\n", encoding="utf-8")
+PY
+
+STAGED_SKILLS=()
+while IFS=$'\t' read -r skill_id skill_ver release_dir; do
+  [[ -n "${skill_id}" ]] || continue
+  staged_dir="${STAGED_COLLECTION_ROOT}/${skill_id}"
+  report_dir="${TMP_DIR}/tier1-reports/${skill_id}-${skill_ver}"
+  mkdir -p "${staged_dir}" "${report_dir}"
+  cp -R "${release_dir}/." "${staged_dir}/"
+  STAGED_SKILLS+=("${staged_dir}")
 
   echo "    tier1: ${skill_id}@${skill_ver}"
-  "${SKILLEVALUATOR_BIN}" tier1 "${staged_release_dir}" --no-llm -r cli -o "${report_dir}"
+  "${SKILLEVALUATOR_BIN}" tier1 "${staged_dir}" --no-llm -r cli -o "${report_dir}"
+done < "${SELECTED_RELEASES_FILE}"
 
-  rm -rf "${STAGED_COLLECTION_ROOT:?}/${skill_id}"
-  mkdir -p "${STAGED_COLLECTION_ROOT}/${skill_id}"
-  cp -R "${release_dir}/." "${STAGED_COLLECTION_ROOT}/${skill_id}/"
-done
-
-echo "==> [4/4] Checking skillevaluator tier2 embedding deduplication availability"
-STAGED_SKILLS=()
-while IFS= read -r staged_skill_dir; do
-  [[ -n "${staged_skill_dir}" ]] && STAGED_SKILLS+=("${staged_skill_dir}")
-done < <(find "${STAGED_COLLECTION_ROOT}" -mindepth 1 -maxdepth 1 -type d | LC_ALL=C sort)
+echo "==> [4/4] Checking skillevaluator tier2 embedding deduplication"
+if [[ "${ENABLE_TIER2_EMBEDDINGS}" -eq 0 ]]; then
+  echo "    tier2: disabled by default (pass --enable-tier2-embeddings or --require-tier2-embeddings to opt in; offline overlap already enforced by desk-skills check-overlap)"
+  echo "PASS: All Skills & MCP overlap CI checks succeeded."
+  exit 0
+fi
 
 HAS_EMBEDDING_CONFIG=0
 if [[ -n "${SKILL_EVAL_EMBEDDING_PROVIDER:-}" || -n "${SKILL_EVAL_EMBEDDING_BASE_URL:-}" || -n "${NVIDIA_API_KEY:-}" || -n "${OPENAI_API_KEY:-}" ]]; then
@@ -290,7 +271,7 @@ else
     echo "       Install skillevaluator[tier2] and configure SKILL_EVAL_EMBEDDING_PROVIDER / SKILL_EVAL_EMBEDDING_BASE_URL." >&2
     exit 1
   fi
-  echo "    tier2: skipped embedding-backed scan (offline mode / no embedding provider configured; deterministic offline overlap already verified by desk-skills check-overlap)"
+  echo "    tier2: opted in via --enable-tier2-embeddings, but Tier 2 extra or embedding provider is unavailable; skipping"
 fi
 
 echo "PASS: All Skills & MCP overlap CI checks succeeded."

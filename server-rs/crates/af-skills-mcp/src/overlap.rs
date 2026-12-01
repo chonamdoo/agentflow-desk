@@ -1,10 +1,11 @@
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use af_skill_bundle::store::frontmatter::parse_skill_frontmatter;
 use af_skill_bundle::tree::compute_desk_body_v1;
-use af_skill_bundle::yaml_scalar::unquote_scalar;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -214,6 +215,117 @@ struct McpToolInput {
     description: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PreIdent {
+    Numeric(u64),
+    Alpha(String),
+}
+
+impl Ord for PreIdent {
+    fn cmp(&self, other: &Self) -> Ordering {
+        match (self, other) {
+            (Self::Numeric(a), Self::Numeric(b)) => a.cmp(b),
+            (Self::Numeric(_), Self::Alpha(_)) => Ordering::Less,
+            (Self::Alpha(_), Self::Numeric(_)) => Ordering::Greater,
+            (Self::Alpha(a), Self::Alpha(b)) => a.cmp(b),
+        }
+    }
+}
+
+impl PartialOrd for PreIdent {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ParsedSemVer {
+    major: u64,
+    minor: u64,
+    patch: u64,
+    prerelease: Vec<PreIdent>,
+}
+
+impl Ord for ParsedSemVer {
+    fn cmp(&self, other: &Self) -> Ordering {
+        (self.major, self.minor, self.patch)
+            .cmp(&(other.major, other.minor, other.patch))
+            .then_with(
+                || match (self.prerelease.is_empty(), other.prerelease.is_empty()) {
+                    (true, true) => Ordering::Equal,
+                    (true, false) => Ordering::Greater,
+                    (false, true) => Ordering::Less,
+                    (false, false) => self.prerelease.cmp(&other.prerelease),
+                },
+            )
+    }
+}
+
+impl PartialOrd for ParsedSemVer {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+/// Compares two version strings using SemVer 2.0.0 precedence, preferring valid SemVer over non-SemVer.
+pub fn compare_semver(left: &str, right: &str) -> Ordering {
+    match (parse_semver(left), parse_semver(right)) {
+        (Some(a), Some(b)) => a.cmp(&b).then_with(|| left.cmp(right)),
+        (Some(_), None) => Ordering::Greater,
+        (None, Some(_)) => Ordering::Less,
+        (None, None) => left.cmp(right),
+    }
+}
+
+fn parse_semver(raw: &str) -> Option<ParsedSemVer> {
+    let without_build = raw.split_once('+').map_or(raw, |(core, _)| core);
+    let (core, pre) = match without_build.split_once('-') {
+        Some((c, p)) => (c, Some(p)),
+        None => (without_build, None),
+    };
+    let mut nums = core.split('.');
+    let major = parse_semver_num(nums.next()?)?;
+    let minor = parse_semver_num(nums.next()?)?;
+    let patch = parse_semver_num(nums.next()?)?;
+    if nums.next().is_some() {
+        return None;
+    }
+    let mut prerelease = Vec::new();
+    if let Some(pre_str) = pre {
+        if pre_str.is_empty() {
+            return None;
+        }
+        for part in pre_str.split('.') {
+            if part.is_empty() {
+                return None;
+            }
+            if part.bytes().all(|b| b.is_ascii_digit()) {
+                prerelease.push(PreIdent::Numeric(parse_semver_num(part)?));
+            } else if part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+                prerelease.push(PreIdent::Alpha(part.to_string()));
+            } else {
+                return None;
+            }
+        }
+    }
+    Some(ParsedSemVer {
+        major,
+        minor,
+        patch,
+        prerelease,
+    })
+}
+
+fn parse_semver_num(part: &str) -> Option<u64> {
+    if part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    if part.len() > 1 && part.starts_with('0') {
+        return None;
+    }
+    part.parse::<u64>().ok()
+}
+
 /// Returns true when the first CLI argument selects `check-overlap`.
 pub fn is_overlap_command(args: &[String]) -> bool {
     args.first().map(String::as_str) == Some("check-overlap")
@@ -224,7 +336,15 @@ pub fn run_overlap_cli(args: &[String]) -> Result<OverlapCliOutcome, OverlapCliE
     if args.first().map(String::as_str) != Some("check-overlap") {
         return Err(OverlapCliError::Usage(CHECK_OVERLAP_USAGE.to_string()));
     }
-    let parsed = parse_overlap_cli_args(&args[1..])?;
+    let parsed = match parse_overlap_cli_args(&args[1..])? {
+        ParsedCliAction::Help => {
+            return Ok(OverlapCliOutcome {
+                passed: true,
+                output: CHECK_OVERLAP_USAGE.to_string(),
+            });
+        }
+        ParsedCliAction::Run(run) => run,
+    };
     let skills = load_skills_from_dir(&parsed.skills_root).map_err(OverlapCliError::Failed)?;
 
     let mut mcp_tools = if parsed.include_builtin_mcp {
@@ -237,12 +357,15 @@ pub fn run_overlap_cli(args: &[String]) -> Result<OverlapCliOutcome, OverlapCliE
         mcp_tools.append(&mut loaded);
     }
 
-    let allowlist = resolve_allowlist(&parsed.skills_root, parsed.allowlist_path.as_deref())?;
+    let allowlist = match parsed.allowlist_path.as_deref() {
+        Some(path) => Some(load_allowlist_file(path).map_err(OverlapCliError::Failed)?),
+        None => None,
+    };
     let config = OverlapConfig {
         threshold: parsed.threshold,
         allowlist,
     };
-    let report = check_overlap(&skills, &mcp_tools, &config).map_err(OverlapCliError::Usage)?;
+    let report = check_overlap(&skills, &mcp_tools, &config).map_err(OverlapCliError::Failed)?;
     let output = match parsed.format {
         ReportFormat::Json => serde_json::to_string_pretty(&report)
             .map_err(|e| OverlapCliError::Failed(e.to_string()))?,
@@ -445,9 +568,17 @@ pub fn check_overlap(
     }
 
     let mut raw_findings = Vec::new();
-    check_skill_pairs(skills, config.threshold, &mut raw_findings);
+    detect_duplicate_skill_releases(skills, &mut raw_findings);
+    let active_skills = select_highest_semver_per_skill(skills);
+
+    check_skill_pairs(&active_skills, config.threshold, &mut raw_findings);
     check_mcp_tool_pairs(mcp_tools, config.threshold, &mut raw_findings);
-    check_mcp_vs_skill_pairs(mcp_tools, skills, config.threshold, &mut raw_findings);
+    check_mcp_vs_skill_pairs(
+        mcp_tools,
+        &active_skills,
+        config.threshold,
+        &mut raw_findings,
+    );
 
     let mut violations = Vec::new();
     let mut allowlisted = Vec::new();
@@ -469,7 +600,7 @@ pub fn check_overlap(
     Ok(OverlapReport {
         passed: violations.is_empty(),
         threshold: config.threshold,
-        skills_checked: skills.len(),
+        skills_checked: active_skills.len(),
         mcp_tools_checked: mcp_tools.len(),
         violations,
         allowlisted,
@@ -537,6 +668,11 @@ pub fn format_human_report(report: &OverlapReport) -> String {
     out.trim_end().to_string()
 }
 
+enum ParsedCliAction {
+    Help,
+    Run(ParsedOverlapCliArgs),
+}
+
 struct ParsedOverlapCliArgs {
     skills_root: PathBuf,
     mcp_catalogs: Vec<PathBuf>,
@@ -546,7 +682,7 @@ struct ParsedOverlapCliArgs {
     include_builtin_mcp: bool,
 }
 
-fn parse_overlap_cli_args(args: &[String]) -> Result<ParsedOverlapCliArgs, OverlapCliError> {
+fn parse_overlap_cli_args(args: &[String]) -> Result<ParsedCliAction, OverlapCliError> {
     let usage =
         |message: String| OverlapCliError::Usage(format!("{message}\n{CHECK_OVERLAP_USAGE}"));
     let mut skills_root: Option<PathBuf> = None;
@@ -561,6 +697,7 @@ fn parse_overlap_cli_args(args: &[String]) -> Result<ParsedOverlapCliArgs, Overl
     let mut i = 0usize;
     while i < args.len() {
         match args[i].as_str() {
+            "-h" | "--help" => return Ok(ParsedCliAction::Help),
             "--skills-root" => {
                 if skills_root.is_some() {
                     return Err(usage("Duplicate '--skills-root' flag".to_string()));
@@ -620,9 +757,6 @@ fn parse_overlap_cli_args(args: &[String]) -> Result<ParsedOverlapCliArgs, Overl
             "--no-builtin-mcp" => {
                 include_builtin_mcp = false;
             }
-            "-h" | "--help" => {
-                return Err(OverlapCliError::Usage(CHECK_OVERLAP_USAGE.to_string()));
-            }
             other => {
                 return Err(usage(format!("Unsupported argument '{other}'")));
             }
@@ -634,14 +768,14 @@ fn parse_overlap_cli_args(args: &[String]) -> Result<ParsedOverlapCliArgs, Overl
         return Err(usage("Missing required flag '--skills-root'".to_string()));
     };
 
-    Ok(ParsedOverlapCliArgs {
+    Ok(ParsedCliAction::Run(ParsedOverlapCliArgs {
         skills_root,
         mcp_catalogs,
         threshold,
         allowlist_path,
         format,
         include_builtin_mcp,
-    })
+    }))
 }
 
 fn next_cli_value(
@@ -661,26 +795,6 @@ fn next_cli_value(
     }
     *index += 1;
     Ok(val.clone())
-}
-
-fn resolve_allowlist(
-    skills_root: &Path,
-    explicit_path: Option<&Path>,
-) -> Result<Option<OverlapAllowlist>, OverlapCliError> {
-    if let Some(path) = explicit_path {
-        let loaded = load_allowlist_file(path).map_err(OverlapCliError::Usage)?;
-        return Ok(Some(loaded));
-    }
-    let sibling_default = skills_root
-        .parent()
-        .map(|parent| parent.join("overlap-allowlist.json"));
-    if let Some(default_path) = sibling_default
-        && default_path.exists()
-    {
-        let loaded = load_allowlist_file(&default_path).map_err(OverlapCliError::Usage)?;
-        return Ok(Some(loaded));
-    }
-    Ok(None)
 }
 
 fn build_mcp_tool_record(server: &str, input: McpToolInput) -> Result<McpToolRecord, String> {
@@ -732,6 +846,15 @@ fn validate_allowlist(allowlist: &OverlapAllowlist) -> Result<(), String> {
     Ok(())
 }
 
+fn endpoint_matches(entry_ref: &str, finding_ref: &str) -> bool {
+    if entry_ref == finding_ref {
+        return true;
+    }
+    finding_ref
+        .split_once('@')
+        .is_some_and(|(id, _)| id == entry_ref)
+}
+
 fn find_allowlist_rationale<'a>(
     allowlist: &'a OverlapAllowlist,
     finding: &OverlapFinding,
@@ -744,8 +867,10 @@ fn find_allowlist_rationale<'a>(
         .iter()
         .find(|entry| {
             entry.kind == finding.kind
-                && ((entry.left == finding.left && entry.right == finding.right)
-                    || (entry.left == finding.right && entry.right == finding.left))
+                && ((endpoint_matches(&entry.left, &finding.left)
+                    && endpoint_matches(&entry.right, &finding.right))
+                    || (endpoint_matches(&entry.left, &finding.right)
+                        && endpoint_matches(&entry.right, &finding.left)))
         })
         .map(|entry| entry.rationale.as_str())
 }
@@ -799,147 +924,56 @@ fn parse_skill_markdown_for_overlap(
     }
     let text = std::str::from_utf8(raw_bytes)
         .map_err(|e| format!("'{}' is not valid UTF-8: {e}", path.display()))?;
-    let normalized_text = text.replace("\r\n", "\n");
-    let Some(after_open) = normalized_text.strip_prefix("---\n") else {
-        return Err(format!(
-            "'{}' must start with YAML frontmatter '---'",
-            path.display()
-        ));
-    };
-    let Some(close_idx) = after_open.find("\n---\n") else {
-        return Err(format!(
-            "'{}' frontmatter is missing closing '---'",
-            path.display()
-        ));
-    };
-    let frontmatter = &after_open[..close_idx];
-    let body = after_open[close_idx + "\n---\n".len()..].trim();
-    if body.is_empty() {
-        return Err(format!("'{}' body must be non-empty", path.display()));
-    }
-
-    let scalars = parse_frontmatter_scalars(frontmatter, path)?;
-    let name = scalars
-        .top
-        .get("name")
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| format!("'{}' is missing frontmatter 'name'", path.display()))?;
-    let description = scalars
-        .top
-        .get("description")
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| format!("'{}' is missing frontmatter 'description'", path.display()))?;
-    let version = scalars
-        .metadata
-        .get("version")
-        .cloned()
-        .or_else(|| scalars.top.get("version").cloned())
-        .unwrap_or_default();
+    let fm = parse_skill_frontmatter(text)
+        .map_err(|e| format!("'{}' frontmatter error: {e}", path.display()))?;
+    let body = extract_markdown_body(text, path)?;
     let (body_sha256, _) = compute_desk_body_v1(body);
+    let version = fm
+        .fields
+        .get("metadata")
+        .and_then(Value::as_object)
+        .and_then(|meta| meta.get("version"))
+        .and_then(Value::as_str)
+        .or_else(|| fm.fields.get("version").and_then(Value::as_str))
+        .unwrap_or_default()
+        .to_string();
 
     Ok(ParsedSkillForOverlap {
-        name,
-        description,
+        name: fm.name,
+        description: fm.description,
         version,
         body_sha256,
     })
 }
 
-struct FrontmatterScalars {
-    top: BTreeMap<String, String>,
-    metadata: BTreeMap<String, String>,
+fn strip_line_ending(line: &str) -> &str {
+    let line = line.strip_suffix('\n').unwrap_or(line);
+    line.strip_suffix('\r').unwrap_or(line)
 }
 
-fn parse_frontmatter_scalars(frontmatter: &str, path: &Path) -> Result<FrontmatterScalars, String> {
-    let lines: Vec<&str> = frontmatter.lines().collect();
-    let mut top = BTreeMap::new();
-    let mut metadata = BTreeMap::new();
-    let mut in_metadata = false;
-    let mut idx = 0usize;
-
-    while idx < lines.len() {
-        let raw_line = lines[idx];
-        let trimmed = raw_line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            idx += 1;
-            continue;
-        }
-        let is_indented = raw_line.starts_with(' ') || raw_line.starts_with('\t');
-        if is_indented {
-            if in_metadata && let Some((k, v)) = trimmed.split_once(':') {
-                let key = k.trim();
-                let val_raw = v.trim();
-                if !key.is_empty() && !val_raw.is_empty() {
-                    let val = unquote_scalar(val_raw).map_err(|e| {
-                        format!(
-                            "'{}' invalid metadata value for '{key}': {e}",
-                            path.display()
-                        )
-                    })?;
-                    metadata.insert(key.to_string(), val);
-                }
-            }
-            idx += 1;
-            continue;
-        }
-
-        in_metadata = false;
-        let Some((k, v)) = raw_line.split_once(':') else {
-            return Err(format!(
-                "'{}' malformed frontmatter line: {raw_line}",
-                path.display()
-            ));
-        };
-        let key = k.trim();
-        let val_raw = v.trim();
-        if key == "metadata" {
-            in_metadata = true;
-            idx += 1;
-            continue;
-        }
-        if matches!(val_raw, ">" | ">-" | "|" | "|-") {
-            let folded = val_raw.starts_with('>');
-            let mut block_lines = Vec::new();
-            idx += 1;
-            while idx < lines.len() {
-                let candidate = lines[idx];
-                if candidate.starts_with(' ') || candidate.starts_with('\t') {
-                    block_lines.push(candidate.trim());
-                    idx += 1;
-                } else if candidate.trim().is_empty() {
-                    block_lines.push("");
-                    idx += 1;
-                } else {
-                    break;
-                }
-            }
-            let joined = if folded {
-                block_lines
-                    .into_iter()
-                    .filter(|line| !line.is_empty())
-                    .collect::<Vec<_>>()
-                    .join(" ")
-            } else {
-                block_lines.join("\n").trim().to_string()
-            };
-            top.insert(key.to_string(), joined);
-            continue;
-        }
-        if !val_raw.is_empty() {
-            let val = unquote_scalar(val_raw).map_err(|e| {
-                format!(
-                    "'{}' invalid frontmatter value for '{key}': {e}",
-                    path.display()
-                )
-            })?;
-            top.insert(key.to_string(), val);
-        }
-        idx += 1;
+fn extract_markdown_body<'a>(text: &'a str, path: &Path) -> Result<&'a str, String> {
+    let mut lines = text.split_inclusive('\n');
+    if lines.next().map(strip_line_ending) != Some("---") {
+        return Err(format!(
+            "'{}' must start with YAML frontmatter '---'",
+            path.display()
+        ));
     }
-
-    Ok(FrontmatterScalars { top, metadata })
+    let mut consumed = text.find('\n').map_or(text.len(), |idx| idx + 1);
+    for line in lines {
+        consumed += line.len();
+        if strip_line_ending(line) == "---" {
+            let body = text[consumed..].trim();
+            if body.is_empty() {
+                return Err(format!("'{}' body must be non-empty", path.display()));
+            }
+            return Ok(body);
+        }
+    }
+    Err(format!(
+        "'{}' frontmatter is missing closing '---'",
+        path.display()
+    ))
 }
 
 fn derive_skill_coords(
@@ -974,17 +1008,21 @@ fn derive_skill_coords(
     }
 }
 
-fn check_skill_pairs(skills: &[SkillRecord], threshold: f64, findings: &mut Vec<OverlapFinding>) {
+fn skill_label(skill: &SkillRecord) -> String {
+    format!("{}@{}", skill.id, skill.version)
+}
+
+fn detect_duplicate_skill_releases(skills: &[SkillRecord], findings: &mut Vec<OverlapFinding>) {
     for i in 0..skills.len() {
         for j in (i + 1)..skills.len() {
             let left = &skills[i];
             let right = &skills[j];
-
             if left.id == right.id && left.version == right.version {
+                let label = skill_label(left);
                 findings.push(OverlapFinding {
                     kind: OverlapKind::DuplicateSkillId,
-                    left: format!("{}@{}", left.id, left.version),
-                    right: format!("{}@{}", right.id, right.version),
+                    left: label.clone(),
+                    right: label,
                     detail: format!(
                         "Duplicate skill release '{}@{}' ({} vs {})",
                         left.id, left.version, left.source_path, right.source_path
@@ -994,15 +1032,34 @@ fn check_skill_pairs(skills: &[SkillRecord], threshold: f64, findings: &mut Vec<
                     char4_jaccard: None,
                     shared_triggers: Vec::new(),
                 });
-                continue;
             }
+        }
+    }
+}
 
-            if left.id == right.id && left.name == right.name {
-                continue;
-            }
+fn select_highest_semver_per_skill(skills: &[SkillRecord]) -> Vec<&SkillRecord> {
+    let mut best_by_id: BTreeMap<&str, &SkillRecord> = BTreeMap::new();
+    for skill in skills {
+        best_by_id
+            .entry(skill.id.as_str())
+            .and_modify(|current| {
+                if compare_semver(&skill.version, &current.version) == Ordering::Greater {
+                    *current = skill;
+                }
+            })
+            .or_insert(skill);
+    }
+    best_by_id.into_values().collect()
+}
 
-            let left_label = left.id.clone();
-            let right_label = right.id.clone();
+fn check_skill_pairs(skills: &[&SkillRecord], threshold: f64, findings: &mut Vec<OverlapFinding>) {
+    for i in 0..skills.len() {
+        for j in (i + 1)..skills.len() {
+            let left = skills[i];
+            let right = skills[j];
+
+            let left_label = skill_label(left);
+            let right_label = skill_label(right);
             let left_norm_id = normalize_identifier(&left.id);
             let right_norm_id = normalize_identifier(&right.id);
             let left_norm_name = normalize_identifier(&left.name);
@@ -1130,15 +1187,12 @@ fn check_mcp_tool_pairs(
 
 fn check_mcp_vs_skill_pairs(
     tools: &[McpToolRecord],
-    skills: &[SkillRecord],
+    skills: &[&SkillRecord],
     threshold: f64,
     findings: &mut Vec<OverlapFinding>,
 ) {
-    let mut seen_skill_ids = BTreeSet::new();
     for skill in skills {
-        if !seen_skill_ids.insert((&skill.id, &skill.name)) {
-            continue;
-        }
+        let skill_ref = skill_label(skill);
         let skill_norm_id = normalize_identifier(&skill.id);
         let skill_norm_name = normalize_identifier(&skill.name);
         for tool in tools {
@@ -1148,10 +1202,10 @@ fn check_mcp_vs_skill_pairs(
                 findings.push(OverlapFinding {
                     kind: OverlapKind::McpSkillNameCollision,
                     left: tool_label.clone(),
-                    right: skill.id.clone(),
+                    right: skill_ref.clone(),
                     detail: format!(
                         "MCP tool '{}' collides with skill '{}' ({})",
-                        tool.name, skill.id, skill.name
+                        tool.name, skill_ref, skill.name
                     ),
                     score: Some(1.0),
                     token_jaccard: None,
@@ -1165,10 +1219,10 @@ fn check_mcp_vs_skill_pairs(
                     findings.push(OverlapFinding {
                         kind: OverlapKind::McpSkillDescriptionOverlap,
                         left: tool_label,
-                        right: skill.id.clone(),
+                        right: skill_ref.clone(),
                         detail: format!(
                             "MCP tool '{}' overlaps skill '{}' description above threshold {threshold:.2}",
-                            tool.name, skill.id
+                            tool.name, skill_ref
                         ),
                         score: Some(similarity.score),
                         token_jaccard: Some(similarity.token_jaccard),
