@@ -54,10 +54,19 @@ export const ChannelAllowlistRuleSchema = z
   .object({
     allowlistedSenders: z.array(z.string().min(1).max(160)).max(200).default([]),
     allowlistedChannels: z.array(z.string().min(1).max(160)).max(200).default([]),
-    ownerOnlyChat: z.boolean().default(false),
+    ownerOnlyChat: z.boolean().default(true),
   })
   .strict();
 export type ChannelAllowlistRule = z.infer<typeof ChannelAllowlistRuleSchema>;
+
+export const ChannelAllowlistRuleInputSchema = z
+  .object({
+    allowlistedSenders: z.array(z.string().min(1).max(160)).max(200).default([]),
+    allowlistedChannels: z.array(z.string().min(1).max(160)).max(200).default([]),
+    ownerOnlyChat: z.boolean().optional(),
+  })
+  .strict();
+export type ChannelAllowlistRuleInput = z.infer<typeof ChannelAllowlistRuleInputSchema>;
 
 export const ExternalConnectorStatusSchema = z
   .object({

@@ -9317,7 +9317,7 @@ impl BotsPane {
             };
             let bot_id = bot.bot_id.clone();
             let conn_id = conn.id.clone();
-            let owner_only = bound.is_some_and(|b| b.owner_only_chat);
+            let owner_only = resolved_binding_owner_only_chat(bound);
             let on_toggle_mode = on_upsert.clone();
             let on_unlink = on_delete.clone();
             let unlink_bot = bot.bot_id.clone();
@@ -13889,6 +13889,10 @@ fn room_composer_placeholder(
     format!("{}에 메시지 보내기… (@봇이름 으로 1명 지정 가능)", room.name)
 }
 
+fn resolved_binding_owner_only_chat(bound: Option<&BotChannelBinding>) -> bool {
+    bound.is_none_or(|b| b.owner_only_chat)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -15671,5 +15675,27 @@ mod tests {
         assert!(auto_providers.iter().any(|p| p.id == "codex"));
         let manual_providers = filter_subagent_providers_for_mode(&catalog, "manual");
         assert!(manual_providers.iter().any(|p| p.id == "agy"));
+    }
+
+    #[test]
+    fn unbound_bot_channel_binding_defaults_to_owner_only_chat_and_preserves_existing() {
+        assert!(resolved_binding_owner_only_chat(None));
+
+        let existing_owner_only = BotChannelBinding {
+            bot_id: "bot-1".to_string(),
+            connector_id: "slack-primary".to_string(),
+            kind: Some(desk_protocol::ExternalConnectorKind::Slack),
+            label: Some("Slack".to_string()),
+            mode: BotChannelBindingMode::ReadOnly,
+            owner_only_chat: true,
+            allowlist: desk_protocol::ChannelAllowlistRule::default(),
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+        assert!(resolved_binding_owner_only_chat(Some(&existing_owner_only)));
+
+        let mut existing_shared = existing_owner_only;
+        existing_shared.owner_only_chat = false;
+        assert!(!resolved_binding_owner_only_chat(Some(&existing_shared)));
     }
 }

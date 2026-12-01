@@ -16,6 +16,10 @@ use crate::qa_nodes_leases::{
 };
 use crate::read::get_project_on_conn;
 use crate::settings::try_read_settings_json;
+use crate::write_bots::{
+    ensure_open_channel_bindings_allow_disabled_providers_on_conn,
+    ensure_open_channel_bindings_for_account_change_on_conn,
+};
 
 pub enum GlobalFactoryCommand {
     Stop,
@@ -753,6 +757,14 @@ impl DeskDb {
                         account_id: Some(&aid),
                     },
                 )?;
+                if enabled && auth_mode == "subscription_cli" {
+                    ensure_open_channel_bindings_for_account_change_on_conn(
+                        tx,
+                        self.data_dir(),
+                        &aid,
+                        true,
+                    )?;
+                }
                 Ok(())
             })
         })?;
@@ -766,6 +778,15 @@ impl DeskDb {
             .and_then(Value::as_str)
             .unwrap_or("all")
             .to_string();
+        let auth_mode = existing
+            .get("authMode")
+            .and_then(Value::as_str)
+            .unwrap_or("subscription_cli")
+            .to_string();
+        let prev_enabled = existing
+            .get("enabled")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
         let now = now_iso();
         let aid = id.to_string();
         let patch_clone = patch.clone();
@@ -777,7 +798,8 @@ impl DeskDb {
                         params![label.trim(), now, aid],
                     )?;
                 }
-                if let Some(enabled) = patch_clone.get("enabled").and_then(Value::as_bool) {
+                let next_enabled = patch_clone.get("enabled").and_then(Value::as_bool);
+                if let Some(enabled) = next_enabled {
                     tx.execute(
                         "UPDATE provider_accounts SET enabled = ?1, updated_at = ?2 WHERE id = ?3",
                         params![i64::from(enabled), now, aid],
@@ -810,6 +832,25 @@ impl DeskDb {
                         account_id: Some(&aid),
                     },
                 )?;
+                if let Some(enabled) = next_enabled
+                    && enabled != prev_enabled
+                {
+                    if enabled && auth_mode == "subscription_cli" {
+                        ensure_open_channel_bindings_for_account_change_on_conn(
+                            tx,
+                            self.data_dir(),
+                            &aid,
+                            true,
+                        )?;
+                    } else if !enabled && auth_mode != "subscription_cli" {
+                        ensure_open_channel_bindings_for_account_change_on_conn(
+                            tx,
+                            self.data_dir(),
+                            &aid,
+                            false,
+                        )?;
+                    }
+                }
                 Ok(())
             })
         })?;
@@ -849,6 +890,11 @@ impl DeskDb {
             .and_then(Value::as_str)
             .unwrap_or("all")
             .to_string();
+        let auth_mode = existing
+            .get("authMode")
+            .and_then(Value::as_str)
+            .unwrap_or("subscription_cli")
+            .to_string();
         let aid = id.to_string();
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
@@ -862,6 +908,14 @@ impl DeskDb {
                         account_id: Some(&aid),
                     },
                 )?;
+                if auth_mode != "subscription_cli" {
+                    ensure_open_channel_bindings_for_account_change_on_conn(
+                        tx,
+                        self.data_dir(),
+                        &aid,
+                        false,
+                    )?;
+                }
                 Ok(())
             })
         })
@@ -2721,14 +2775,44 @@ fn append_providers_updated_on_conn(
     append_event_on_conn(tx, None, "providers.updated", &Value::Object(payload))
 }
 
+fn disabled_providers_from_settings(settings: &Value) -> Vec<String> {
+    settings
+        .get("providers")
+        .and_then(|p| p.get("disabled"))
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 fn apply_settings_patch_on_conn(
     tx: &rusqlite::Connection,
     data_dir: &Path,
     patch: &Value,
 ) -> Result<Value, DbError> {
     let mut base = try_read_settings_json(data_dir)?;
+    let prev_disabled = disabled_providers_from_settings(&base);
     merge_settings_value(&mut base, patch);
     crate::settings::dedup_disabled_providers(&mut base);
+    let next_disabled = disabled_providers_from_settings(&base);
+    let newly_disabled: Vec<String> = next_disabled
+        .iter()
+        .filter(|id| !crate::settings::is_provider_disabled(id, &prev_disabled))
+        .cloned()
+        .collect();
+    if !newly_disabled.is_empty() {
+        ensure_open_channel_bindings_allow_disabled_providers_on_conn(
+            tx,
+            &next_disabled,
+            &newly_disabled,
+        )?;
+    }
     persist_settings_on_conn(tx, data_dir, &base)?;
     Ok(base)
 }

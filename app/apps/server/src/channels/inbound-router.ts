@@ -1,5 +1,9 @@
 import { createHash } from "node:crypto";
-import type { ChannelAllowlistRule, ExternalConnectorKind } from "@codeden/contracts";
+import type {
+  BotChannelBinding,
+  ChannelAllowlistRule,
+  ExternalConnectorKind,
+} from "@codeden/contracts";
 import type { BotMemoryStore } from "../bots/memory/memory-notes";
 import {
   type FramedTurnInput,
@@ -48,27 +52,61 @@ function assertSenderAllowlisted(opts: {
   readonly channelId: string;
   readonly allowlist: ChannelAllowlistRule;
   readonly paired: boolean;
+  readonly pairedOwner: boolean;
 }): { readonly allowed: boolean; readonly reason?: string } {
-  const { senderId, channelId, allowlist, paired } = opts;
+  const { senderId, channelId, allowlist, paired, pairedOwner } = opts;
   if (
     allowlist.allowlistedChannels.length > 0 &&
     !allowlist.allowlistedChannels.includes(channelId)
   ) {
     return { allowed: false, reason: "channel_not_allowlisted" };
   }
-  if (allowlist.allowlistedSenders.length > 0) {
-    if (!allowlist.allowlistedSenders.includes(senderId)) {
-      return { allowed: false, reason: "sender_not_allowlisted" };
+  if (allowlist.ownerOnlyChat) {
+    if (!paired || !pairedOwner) {
+      return { allowed: false, reason: "owner_pairing_required" };
     }
-    return { allowed: true };
-  }
-  if (allowlist.ownerOnlyChat && !paired) {
-    return { allowed: false, reason: "owner_pairing_required" };
-  }
-  if (!paired) {
+  } else if (!paired) {
     return { allowed: false, reason: "unpaired_guest_sender" };
   }
+  if (allowlist.allowlistedSenders.length > 0 && !allowlist.allowlistedSenders.includes(senderId)) {
+    return { allowed: false, reason: "sender_not_allowlisted" };
+  }
   return { allowed: true };
+}
+
+function filterAllowedBindings(opts: {
+  readonly bindings: readonly BotChannelBinding[];
+  readonly senderId: string;
+  readonly channelId: string;
+  readonly paired: boolean;
+  readonly pairedOwner: boolean;
+  readonly isSubscriptionBot: (botId: string) => boolean;
+}): { readonly botIds: readonly string[]; readonly deniedReason?: string } {
+  const botIds: string[] = [];
+  let deniedReason: string | undefined;
+  for (const binding of opts.bindings) {
+    const bindingAllowlist: ChannelAllowlistRule = {
+      allowlistedSenders: binding.allowlist.allowlistedSenders,
+      allowlistedChannels: binding.allowlist.allowlistedChannels,
+      ownerOnlyChat:
+        binding.ownerOnlyChat ||
+        binding.allowlist.ownerOnlyChat ||
+        opts.isSubscriptionBot(binding.botId),
+    };
+    const check = assertSenderAllowlisted({
+      senderId: opts.senderId,
+      channelId: opts.channelId,
+      allowlist: bindingAllowlist,
+      paired: opts.paired,
+      pairedOwner: opts.pairedOwner,
+    });
+    if (check.allowed) {
+      botIds.push(binding.botId);
+    } else {
+      deniedReason ??= check.reason;
+    }
+  }
+  return { botIds, deniedReason };
 }
 
 function frameUntrustedChannelMessage(opts: {
@@ -179,11 +217,14 @@ export class ChannelInboundRouter {
 
     const payload = ctx.message.payload;
     const pairing = this.pairingStore.findActiveBySender(payload.provider, payload.senderId);
+    const paired = Boolean(pairing);
+    const pairedOwner = pairing?.isOwner === true;
     const allowCheck = assertSenderAllowlisted({
       senderId: payload.senderId,
       channelId: payload.channelId,
       allowlist: ctx.allowlist,
-      paired: Boolean(pairing),
+      paired,
+      pairedOwner,
     });
 
     if (!allowCheck.allowed) {
@@ -205,6 +246,21 @@ export class ChannelInboundRouter {
     }
 
     const bindings = this.connectorStore.listBindingsForConnector(ctx.connectorId);
+    const allowedBindings = filterAllowedBindings({
+      bindings,
+      senderId: payload.senderId,
+      channelId: payload.channelId,
+      paired,
+      pairedOwner,
+      isSubscriptionBot: (botId) => this.connectorStore.isSubscriptionLoginBot(botId),
+    });
+    if (bindings.length > 0 && allowedBindings.botIds.length === 0) {
+      return {
+        outcome: "quarantined_guest",
+        reason: allowedBindings.deniedReason ?? "binding_not_allowlisted",
+      };
+    }
+
     const framed = frameUntrustedChannelMessage({
       kind: ctx.kind,
       senderId: payload.senderId,
@@ -221,13 +277,13 @@ export class ChannelInboundRouter {
         dedupKey: `${ctx.connectorId}:${payload.messageId}`,
         senderId: payload.senderId,
         payloadText: payload.text,
-        pairedOwner: Boolean(pairing),
+        pairedOwner,
       });
     }
 
     return {
       outcome: "framed_trigger",
-      botIds: bindings.map((b) => b.botId),
+      botIds: allowedBindings.botIds,
       framed,
       taint: 1,
       authorityCeiling: 1,

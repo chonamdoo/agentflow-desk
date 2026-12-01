@@ -206,6 +206,7 @@ describe("ChannelsPage Web UI", () => {
           displayName: "Mobile Ops",
           provenance: "channel:telegram",
           scopes: ["board:read"],
+          isOwner: parsedBody.isOwner === true,
           createdAt: "2026-11-25T10:04:00.000Z",
           expiresAt: "2026-12-25T10:04:00.000Z",
           revokedAt: null,
@@ -300,10 +301,27 @@ describe("ChannelsPage Web UI", () => {
     fireEvent.change(screen.getByTestId("confirm-code-input-pair_pending_1"), {
       target: { value: "ABCD2345" },
     });
+    const confirmOwnerToggle = screen.getByTestId(
+      "confirm-owner-toggle-pair_pending_1",
+    ) as HTMLInputElement;
+    expect(confirmOwnerToggle.checked).toBe(false);
+    fireEvent.click(confirmOwnerToggle);
+    expect(confirmOwnerToggle.checked).toBe(true);
     fireEvent.click(screen.getByTestId("confirm-pairing-btn-pair_pending_1"));
     expect((await screen.findByTestId("pairing-issued-token-value")).textContent).toBe(
       "cdc_test_issued_token_once",
     );
+    const confirmCall = fetchMock.mock.calls.find(
+      ([reqUrl, reqInit]) =>
+        String(reqUrl).endsWith("/api/channels/pairings/confirm") && reqInit?.method === "POST",
+    );
+    expect(JSON.parse(String(confirmCall?.[1]?.body ?? "{}"))).toMatchObject({
+      pairingId: "pair_pending_1",
+      confirmationCode: "ABCD2345",
+      confirmedHuman: true,
+      isOwner: true,
+    });
+    expect(screen.getByTestId("paired-record-pair-rec-2").textContent).toContain("소유자");
 
     fireEvent.click(screen.getByTestId("revoke-pairing-btn-pair-rec-1"));
     await waitFor(() =>

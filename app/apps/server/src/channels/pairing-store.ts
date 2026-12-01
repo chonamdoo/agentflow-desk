@@ -91,6 +91,7 @@ export interface ConfirmPairingInput {
   readonly grantedScopes?: readonly string[];
   readonly grantedProjects?: readonly string[];
   readonly ttlMs?: number;
+  readonly isOwner?: boolean;
 }
 
 export interface ChannelPairingStoreOptions {
@@ -426,6 +427,7 @@ export class ChannelPairingStore {
       provenance: `channel:${request.provider}`,
       scopes: grantedScopes,
       ...(grantedProjects ? { allowedProjects: grantedProjects } : {}),
+      isOwner: input.isOwner === true,
       tokenHash,
       createdAt: new Date(nowMs).toISOString(),
       expiresAt: new Date(nowMs + ttlMs).toISOString(),

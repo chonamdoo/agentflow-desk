@@ -1,6 +1,7 @@
 import type { DatabaseSync } from "node:sqlite";
 import {
   BotChannelBindingModeSchema,
+  ChannelAllowlistRuleInputSchema,
   ChannelAllowlistRuleSchema,
   ConnectorTransportModeSchema,
   ExternalConnectorKindSchema,
@@ -9,7 +10,7 @@ import {
 import { type Context, Hono } from "hono";
 import { z } from "zod";
 import { ReadAndDraftFence } from "../bots/draft-fence/read-and-draft-fence";
-import { ConnectorStore } from "../channels/connector-store";
+import { ConnectorBindingPolicyError, ConnectorStore } from "../channels/connector-store";
 import type { ConnectorSupervisor } from "../channels/connector-supervisor";
 import {
   computeCredentialFingerprint,
@@ -106,7 +107,7 @@ const UpsertBotBindingBodySchema = z
   .object({
     mode: BotChannelBindingModeSchema,
     ownerOnlyChat: z.boolean().optional(),
-    allowlist: ChannelAllowlistRuleSchema.optional(),
+    allowlist: ChannelAllowlistRuleInputSchema.optional(),
   })
   .strict();
 
@@ -201,6 +202,7 @@ export function createConnectorsRoutes(deps: ConnectorsRoutesDeps) {
         return c.json({ error: { code: error.code, message: error.message } }, error.status);
       }
       if (
+        error instanceof ConnectorBindingPolicyError ||
         error instanceof OutboundSendGateError ||
         error instanceof OAuthFlowError ||
         error instanceof GmailConnectorError ||

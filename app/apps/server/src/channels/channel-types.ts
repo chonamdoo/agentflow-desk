@@ -58,6 +58,7 @@ export interface PairedChannelRecord {
   readonly provenance: `channel:${ChannelProvider}`;
   readonly scopes: readonly ChannelScope[];
   readonly allowedProjects?: readonly string[];
+  readonly isOwner: boolean;
   readonly tokenHash: string;
   readonly createdAt: string;
   readonly expiresAt: string;

@@ -1,0 +1,587 @@
+#![forbid(unsafe_code)]
+
+use std::fs;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use af_desk_db::DeskDb;
+use af_desk_server::bot_chat_runner::resolve_bot_provider;
+use af_desk_server::config::{Config, HostMode};
+use af_desk_server::server::spawn_server;
+use http::{Method, Request, StatusCode};
+use http_body_util::{BodyExt, Full};
+use hyper_util::rt::TokioIo;
+use serde_json::{Value, json};
+use tokio::net::TcpStream;
+
+const TEST_TOKEN: &str = "p5-owner-only-test-token-0123456789abcdef0123456789";
+static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn unique_temp_dir(label: &str) -> PathBuf {
+    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!(
+        "af-desk-p5-{label}-{}-{seq}-{nanos}",
+        std::process::id()
+    ));
+    fs::create_dir_all(&dir).expect("create temp dir");
+    dir
+}
+
+fn migrations_dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../app/apps/server/drizzle")
+}
+
+async fn http_req(
+    port: u16,
+    method: Method,
+    path: &str,
+    body: Option<Value>,
+) -> (StatusCode, Value) {
+    let stream = TcpStream::connect(("127.0.0.1", port))
+        .await
+        .expect("connect");
+    let io = TokioIo::new(stream);
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(io)
+        .await
+        .expect("handshake");
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let bytes = body
+        .map(|v| serde_json::to_vec(&v).expect("encode"))
+        .unwrap_or_default();
+    let mut builder = Request::builder()
+        .method(method)
+        .uri(path)
+        .header("host", format!("127.0.0.1:{port}"))
+        .header("authorization", format!("Bearer {TEST_TOKEN}"));
+    if !bytes.is_empty() {
+        builder = builder.header("content-type", "application/json");
+    }
+    let req = builder
+        .body(Full::new(bytes::Bytes::from(bytes)))
+        .expect("req");
+    let resp = sender.send_request(req).await.expect("send");
+    let status = resp.status();
+    let raw = resp
+        .into_body()
+        .collect()
+        .await
+        .expect("collect")
+        .to_bytes();
+    let parsed = serde_json::from_slice::<Value>(&raw).unwrap_or(Value::Null);
+    (status, parsed)
+}
+
+#[tokio::test]
+async fn bot_channel_binding_enforces_owner_only_for_subscription_bots_and_defaults_true() {
+    let root = unique_temp_dir("owner-only");
+    let data_dir = root.join("data");
+    let lock_dir = root.join("lock");
+    fs::create_dir_all(&data_dir).expect("data dir");
+    fs::create_dir_all(&lock_dir).expect("lock dir");
+
+    let cfg = Config {
+        port: 0,
+        host: "127.0.0.1".to_string(),
+        token: TEST_TOKEN.to_string(),
+        allowed_origins: Vec::new(),
+        legacy_upstream: None,
+        shadow_log: None,
+        lock_home: lock_dir,
+        data_dir: Some(data_dir.clone()),
+        web_dir: None,
+        migrations_dir: Some(migrations_dir()),
+        version: "0.7.10-p5".to_string(),
+        instance_id: "inst-p5".to_string(),
+        headless_host: true,
+        host_mode: HostMode::Normal,
+        resume_cmd: None,
+    };
+
+    let srv = spawn_server(cfg, None).await.expect("spawn server");
+    let port = srv.port();
+
+    let (st, _) = http_req(
+        port,
+        Method::POST,
+        "/api/connectors",
+        Some(json!({ "id": "conn-slack", "kind": "slack", "label": "Slack" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    let (st, sub_acc) = http_req(
+        port,
+        Method::POST,
+        "/api/provider-accounts",
+        Some(json!({
+            "id": "acc-sub-cli",
+            "providerKind": "claude",
+            "label": "Claude Sub",
+            "authMode": "subscription_cli"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "sub_acc: {sub_acc}");
+
+    let (st, api_acc) = http_req(
+        port,
+        Method::POST,
+        "/api/provider-accounts",
+        Some(json!({
+            "id": "acc-api-key",
+            "providerKind": "codex",
+            "label": "OpenAI API",
+            "authMode": "api_key",
+            "vaultSecretRef": "vault:openai_api_key"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "api_acc: {api_acc}");
+
+    let (st, claude_api_acc) = http_req(
+        port,
+        Method::POST,
+        "/api/provider-accounts",
+        Some(json!({
+            "id": "acc-claude-api",
+            "providerKind": "claude",
+            "label": "Claude API",
+            "authMode": "api_key",
+            "vaultSecretRef": "vault:claude_api_key"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "claude_api_acc: {claude_api_acc}");
+
+    for (binding_id, payload) in [
+        (
+            "bind-host-cli",
+            json!({
+                "harness": "agy",
+                "model": "gemini-4-neon",
+                "authMode": "host_cli_login"
+            }),
+        ),
+        (
+            "bind-sub-account",
+            json!({
+                "harness": "claude-code",
+                "model": "claude-sonnet-5-5",
+                "authMode": "vault_ref",
+                "vaultRef": "vault:dummy_ref",
+                "accountId": "acc-sub-cli"
+            }),
+        ),
+        (
+            "bind-api-key",
+            json!({
+                "harness": "codex",
+                "model": "gpt-6.2",
+                "authMode": "vault_ref",
+                "vaultRef": "vault:openai_api_key",
+                "accountId": "acc-api-key"
+            }),
+        ),
+    ] {
+        let (st, body) = http_req(
+            port,
+            Method::PUT,
+            &format!("/api/bots/provider-bindings/{binding_id}"),
+            Some(payload),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "binding {binding_id}: {body}");
+    }
+
+    for payload in [
+        json!({
+            "botId": "bot-host-cli",
+            "slug": "bot-host-cli",
+            "displayName": "bot-host-cli",
+            "bindingId": "bind-host-cli",
+            "agentHarness": "agy",
+            "subagentConfig": { "mode": "off" }
+        }),
+        json!({
+            "botId": "bot-sub-acc",
+            "slug": "bot-sub-acc",
+            "displayName": "bot-sub-acc",
+            "bindingId": "bind-sub-account",
+            "agentHarness": "claude",
+            "accountId": "acc-sub-cli",
+            "subagentConfig": { "mode": "off" }
+        }),
+        json!({
+            "botId": "bot-binding-only-no-pref",
+            "slug": "bot-binding-only-no-pref",
+            "displayName": "bot-binding-only-no-pref",
+            "bindingId": "bind-api-key",
+            "subagentConfig": { "mode": "off" }
+        }),
+        json!({
+            "botId": "bot-auto-pool-sub",
+            "slug": "bot-auto-pool-sub",
+            "displayName": "bot-auto-pool-sub",
+            "bindingId": "bind-api-key",
+            "agentHarness": "codex",
+            "accountId": "acc-api-key"
+        }),
+        json!({
+            "botId": "bot-route-sub",
+            "slug": "bot-route-sub",
+            "displayName": "bot-route-sub",
+            "bindingId": "bind-api-key",
+            "agentHarness": "codex",
+            "accountId": "acc-api-key",
+            "subagentConfig": { "mode": "off" }
+        }),
+        json!({
+            "botId": "bot-unbound",
+            "slug": "bot-unbound",
+            "displayName": "bot-unbound"
+        }),
+        json!({
+            "botId": "bot-api-key",
+            "slug": "bot-api-key",
+            "displayName": "bot-api-key",
+            "bindingId": "bind-api-key",
+            "agentHarness": "codex",
+            "accountId": "acc-api-key",
+            "subagentConfig": { "mode": "off" }
+        }),
+        json!({
+            "botId": "bot-api-manual",
+            "slug": "bot-api-manual",
+            "displayName": "bot-api-manual",
+            "agentHarness": "claude",
+            "accountId": "acc-claude-api",
+            "subagentConfig": {
+                "mode": "manual",
+                "failoverOnLimit": false,
+                "subAgents": [
+                    { "harness": "codex", "accountId": "acc-api-key" }
+                ]
+            }
+        }),
+    ] {
+        let (st, body) = http_req(port, Method::POST, "/api/bots", Some(payload.clone())).await;
+        assert_eq!(st, StatusCode::CREATED, "bot {payload}: {body}");
+    }
+
+    let (st, route_body) = http_req(
+        port,
+        Method::PUT,
+        "/api/bots/bot-route-sub/route-steps",
+        Some(json!({
+            "routineKey": "default",
+            "steps": [
+                {
+                    "seq": 1,
+                    "stepKey": "draft",
+                    "slot": "bot_draft",
+                    "bindingId": "bind-host-cli"
+                }
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "route steps: {route_body}");
+
+    let db = DeskDb::open(&data_dir.join("agentflow.db"), Some(&migrations_dir()))
+        .expect("open server db");
+    assert_eq!(
+        resolve_bot_provider(&db, "bot-binding-only-no-pref").expect("resolve binding-only"),
+        ("codex".to_string(), None, None)
+    );
+    assert_eq!(
+        resolve_bot_provider(&db, "bot-api-key").expect("resolve api key"),
+        ("codex".to_string(), None, Some("acc-api-key".to_string()))
+    );
+    assert_eq!(
+        resolve_bot_provider(&db, "bot-api-manual").expect("resolve api manual"),
+        (
+            "claude".to_string(),
+            None,
+            Some("acc-claude-api".to_string())
+        )
+    );
+    drop(db);
+
+    for sub_bot in [
+        "bot-host-cli",
+        "bot-sub-acc",
+        "bot-binding-only-no-pref",
+        "bot-auto-pool-sub",
+        "bot-route-sub",
+        "bot-unbound",
+    ] {
+        let path = format!("/api/connectors/bots/{sub_bot}/bindings/conn-slack");
+
+        let (st, err_body) = http_req(
+            port,
+            Method::PUT,
+            &path,
+            Some(json!({ "mode": "owner_chat", "ownerOnlyChat": false })),
+        )
+        .await;
+        assert_eq!(
+            st,
+            StatusCode::FORBIDDEN,
+            "{sub_bot} ownerOnlyChat=false: {err_body}"
+        );
+        assert_eq!(
+            err_body["error"]["code"],
+            "subscription_owner_only_required"
+        );
+
+        let (st, err_body) = http_req(
+            port,
+            Method::PUT,
+            &path,
+            Some(json!({
+                "mode": "owner_chat",
+                "allowlist": { "ownerOnlyChat": false }
+            })),
+        )
+        .await;
+        assert_eq!(
+            st,
+            StatusCode::FORBIDDEN,
+            "{sub_bot} allowlist=false: {err_body}"
+        );
+        assert_eq!(
+            err_body["error"]["code"],
+            "subscription_owner_only_required"
+        );
+
+        let (st, err_body) = http_req(
+            port,
+            Method::PUT,
+            &path,
+            Some(json!({
+                "mode": "owner_chat",
+                "ownerOnlyChat": true,
+                "allowlist": { "ownerOnlyChat": false }
+            })),
+        )
+        .await;
+        assert_eq!(
+            st,
+            StatusCode::FORBIDDEN,
+            "{sub_bot} mixed allowlist=false: {err_body}"
+        );
+        assert_eq!(
+            err_body["error"]["code"],
+            "subscription_owner_only_required"
+        );
+
+        let (st, ok_body) = http_req(
+            port,
+            Method::PUT,
+            &path,
+            Some(json!({ "mode": "read_only" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{sub_bot} omitted default: {ok_body}");
+        assert_eq!(ok_body["ownerOnlyChat"], true);
+        assert_eq!(ok_body["allowlist"]["ownerOnlyChat"], true);
+
+        let (st, listed) = http_req(
+            port,
+            Method::GET,
+            &format!("/api/connectors/bots/{sub_bot}/bindings"),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(listed["bindings"][0]["ownerOnlyChat"], true);
+        assert_eq!(listed["bindings"][0]["allowlist"]["ownerOnlyChat"], true);
+    }
+
+    for non_sub_bot in ["bot-api-key", "bot-api-manual"] {
+        let path = format!("/api/connectors/bots/{non_sub_bot}/bindings/conn-slack");
+
+        let (st, default_body) = http_req(
+            port,
+            Method::PUT,
+            &path,
+            Some(json!({ "mode": "read_only" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{non_sub_bot} default: {default_body}");
+        assert_eq!(default_body["ownerOnlyChat"], true);
+        assert_eq!(default_body["allowlist"]["ownerOnlyChat"], true);
+
+        let (st, open_body) = http_req(
+            port,
+            Method::PUT,
+            &path,
+            Some(json!({ "mode": "owner_chat", "ownerOnlyChat": false })),
+        )
+        .await;
+        assert_eq!(
+            st,
+            StatusCode::OK,
+            "{non_sub_bot} explicit false: {open_body}"
+        );
+        assert_eq!(open_body["ownerOnlyChat"], false);
+        assert_eq!(open_body["allowlist"]["ownerOnlyChat"], false);
+
+        let (st, listed) = http_req(
+            port,
+            Method::GET,
+            &format!("/api/connectors/bots/{non_sub_bot}/bindings"),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(listed["bindings"][0]["ownerOnlyChat"], false);
+        assert_eq!(listed["bindings"][0]["allowlist"]["ownerOnlyChat"], false);
+    }
+
+    let (st, rename_ok) = http_req(
+        port,
+        Method::PATCH,
+        "/api/provider-accounts/acc-api-key",
+        Some(json!({ "label": "OpenAI API Renamed" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "renaming api key account: {rename_ok}");
+
+    let (st, new_api_ok) = http_req(
+        port,
+        Method::POST,
+        "/api/provider-accounts",
+        Some(json!({
+            "id": "acc-api-unreferenced",
+            "providerKind": "codex",
+            "label": "Unreferenced API",
+            "authMode": "api_key",
+            "vaultSecretRef": "vault:unreferenced_api"
+        })),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::CREATED,
+        "creating unreferenced api key account: {new_api_ok}"
+    );
+
+    let (st, del_unref_ok) = http_req(
+        port,
+        Method::DELETE,
+        "/api/provider-accounts/acc-api-unreferenced",
+        None,
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::OK,
+        "deleting unreferenced api key account: {del_unref_ok}"
+    );
+
+    let (st, disable_codex_err) = http_req(
+        port,
+        Method::PATCH,
+        "/api/settings",
+        Some(json!({ "providers": { "disabled": ["codex"] } })),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::FORBIDDEN,
+        "disabling codex while open bot uses it: {disable_codex_err}"
+    );
+    assert_eq!(
+        disable_codex_err["error"]["code"],
+        "subscription_owner_only_required"
+    );
+
+    let (st, disable_agy_ok) = http_req(
+        port,
+        Method::PATCH,
+        "/api/settings",
+        Some(json!({ "providers": { "disabled": ["agy"] } })),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::OK,
+        "disabling unrelated provider agy: {disable_agy_ok}"
+    );
+
+    let (st, disable_err) = http_req(
+        port,
+        Method::PATCH,
+        "/api/provider-accounts/acc-api-key",
+        Some(json!({ "enabled": false })),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::FORBIDDEN,
+        "disabling api key account backing open bot: {disable_err}"
+    );
+    assert_eq!(
+        disable_err["error"]["code"],
+        "subscription_owner_only_required"
+    );
+
+    let (st, delete_err) = http_req(
+        port,
+        Method::DELETE,
+        "/api/provider-accounts/acc-claude-api",
+        None,
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::FORBIDDEN,
+        "deleting api key account backing open bot: {delete_err}"
+    );
+    assert_eq!(
+        delete_err["error"]["code"],
+        "subscription_owner_only_required"
+    );
+
+    let api_path = "/api/connectors/bots/bot-api-key/bindings/conn-slack";
+    let (st, bad_type) = http_req(
+        port,
+        Method::PUT,
+        api_path,
+        Some(json!({ "mode": "read_only", "ownerOnlyChat": "false" })),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::BAD_REQUEST,
+        "bad ownerOnlyChat type: {bad_type}"
+    );
+
+    let (st, bad_allow) = http_req(
+        port,
+        Method::PUT,
+        api_path,
+        Some(json!({
+            "mode": "read_only",
+            "ownerOnlyChat": true,
+            "allowlist": { "ownerOnlyChat": false }
+        })),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::BAD_REQUEST,
+        "conflicting allowlist: {bad_allow}"
+    );
+
+    srv.shutdown().await;
+    let _ = fs::remove_dir_all(&root);
+}

@@ -52,6 +52,7 @@ export interface PairedChannelRecord {
   readonly provenance: `channel:${ChannelProvider}`;
   readonly scopes: readonly ChannelScope[];
   readonly allowedProjects?: readonly string[];
+  readonly isOwner?: boolean;
   readonly createdAt: string;
   readonly expiresAt: string;
   readonly revokedAt: string | null;
@@ -235,6 +236,7 @@ export function confirmChannelPairing(input: {
   confirmedHuman: true;
   grantedScopes?: ChannelScope[];
   grantedProjects?: string[];
+  isOwner?: boolean;
 }) {
   return requestJson<{ token: string; record: PairedChannelRecord }>("/pairings/confirm", {
     method: "POST",
@@ -442,6 +444,18 @@ export interface BotChannelBinding {
   readonly updatedAt: string;
 }
 
+export class ConnectorApiError extends Error {
+  readonly status: number;
+  readonly code?: string;
+
+  constructor(status: number, message: string, code?: string) {
+    super(message);
+    this.name = "ConnectorApiError";
+    this.status = status;
+    this.code = code;
+  }
+}
+
 async function requestConnectorJson<T>(path: string, init: RequestInit = {}): Promise<T> {
   const res = await fetch(`${serverOrigin}/api/connectors${path}`, {
     credentials: "include",
@@ -456,7 +470,7 @@ async function requestConnectorJson<T>(path: string, init: RequestInit = {}): Pr
     | null;
   if (!res.ok) {
     const message = data?.error?.message ?? `Request failed (${res.status})`;
-    throw new Error(message);
+    throw new ConnectorApiError(res.status, message, data?.error?.code);
   }
   return data as T;
 }

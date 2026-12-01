@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, HashSet};
+use std::path::Path;
 
 use af_redact::{
     SecretVerdict, inspect_chat_markdown_for_persistence, inspect_json_for_persistence,
@@ -18,8 +19,11 @@ use crate::read_bots::{
     BotProviderPreference, BotSubagentConfig, BotSubagentSpec, REWRITE_AND_EXECUTE, SINGLE_PASS,
     SUBAGENT_DEFAULT_MAX_CONCURRENCY, SUBAGENT_MAX_SLOTS, SUBAGENT_MODE_AUTO,
     SUBAGENT_MODE_MANUAL, SUBAGENT_MODE_OFF, bot_provider_preference_on_conn,
+    bot_references_account_on_conn, bot_requires_owner_only_chat_on_conn,
+    bot_requires_owner_only_chat_with_disabled_on_conn, bot_uses_auto_or_failover_pool_on_conn,
+    get_bot_on_conn,
 };
-use crate::settings::{is_known_provider_id, normalize_provider_id};
+use crate::settings::{is_known_provider_id, is_provider_disabled, normalize_provider_id};
 use crate::skill_release::{SkillReleaseBinding, lookup_reserved_host_tool};
 use crate::write::{append_event_on_conn, new_uuid, now_millis, sha256_lower_hex, with_write_tx};
 
@@ -1082,6 +1086,7 @@ struct BotChatSettingsPatch<'a> {
     execution_mode: Option<&'a str>,
     harness: Option<Option<&'a str>>,
     model: Option<Option<&'a str>>,
+    account_id: Option<Option<&'a str>>,
     subagent_config: Option<Option<BotSubagentConfig>>,
 }
 
@@ -1112,7 +1117,33 @@ impl<'a> BotChatSettingsPatch<'a> {
         }
         let harness = optional_text(input, "agentHarness")?;
         let model = optional_text(input, "model")?;
-        for value in [instructions, harness.flatten(), model.flatten()] {
+        let raw_account_id = match input
+            .get("providerAccountId")
+            .or_else(|| input.get("accountId"))
+        {
+            None => None,
+            Some(Value::Null) => Some(None),
+            Some(Value::String(text)) => {
+                let trimmed = text.trim();
+                if trimmed.is_empty() {
+                    Some(None)
+                } else {
+                    Some(Some(trimmed))
+                }
+            }
+            Some(_) => {
+                return Err(DbError::InvalidInput {
+                    code: "invalid_bot_settings",
+                    message: "accountId must be a string or null".to_string(),
+                });
+            }
+        };
+        for value in [
+            instructions,
+            harness.flatten(),
+            model.flatten(),
+            raw_account_id.flatten(),
+        ] {
             inspect_opt_text_clean(value)?;
         }
         let subagent_config = parse_bot_subagent_config_patch(input)?;
@@ -1121,6 +1152,7 @@ impl<'a> BotChatSettingsPatch<'a> {
             execution_mode,
             harness,
             model,
+            account_id: raw_account_id,
             subagent_config,
         })
     }
@@ -1157,7 +1189,7 @@ impl<'a> BotChatSettingsPatch<'a> {
                 Some(cfg) => write_flag("bot_subagent_config", &serde_json::to_string(cfg)?)?,
             }
         }
-        if self.harness.is_none() && self.model.is_none() {
+        if self.harness.is_none() && self.model.is_none() && self.account_id.is_none() {
             return Ok(());
         }
         let mut pref = bot_provider_preference_on_conn(conn, bot_id)?.unwrap_or_default();
@@ -1167,6 +1199,25 @@ impl<'a> BotChatSettingsPatch<'a> {
         if let Some(model) = self.model {
             pref.model = model.map(str::to_owned);
         }
+        if let Some(account_id) = self.account_id {
+            if let Some(aid) = account_id {
+                let exists: Option<i64> = conn
+                    .query_row(
+                        "SELECT 1 FROM provider_accounts \
+                         WHERE id = ?1 AND archived_at IS NULL LIMIT 1",
+                        [aid],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                if exists.is_none() {
+                    return Err(DbError::NotFound {
+                        code: "provider_account_not_found",
+                        message: format!("Provider account {aid} not found"),
+                    });
+                }
+            }
+            pref.account_id = account_id.map(str::to_owned);
+        }
         if pref == BotProviderPreference::default() {
             delete_flag("bot_provider_pref")?;
             delete_flag("bot_pref")?;
@@ -1175,6 +1226,248 @@ impl<'a> BotChatSettingsPatch<'a> {
         }
         Ok(())
     }
+}
+
+fn subscription_owner_only_error(message: impl Into<String>) -> DbError {
+    DbError::Forbidden {
+        code: "subscription_owner_only_required",
+        message: message.into(),
+    }
+}
+
+fn normalize_channel_binding_allowlist(
+    owner_only: bool,
+    requires_owner_only: bool,
+    allowlist: &Value,
+) -> Result<Value, DbError> {
+    let mut obj = allowlist
+        .as_object()
+        .ok_or_else(|| DbError::InvalidInput {
+            code: "invalid_allowlist",
+            message: "allowlist must be a JSON object".to_string(),
+        })?
+        .clone();
+    let allowlist_owner_only = match obj.get("ownerOnlyChat") {
+        None | Some(Value::Null) => None,
+        Some(Value::Bool(v)) => Some(*v),
+        Some(_) => {
+            return Err(DbError::InvalidInput {
+                code: "invalid_allowlist",
+                message: "allowlist.ownerOnlyChat must be a boolean".to_string(),
+            });
+        }
+    };
+    if requires_owner_only && (!owner_only || allowlist_owner_only == Some(false)) {
+        return Err(subscription_owner_only_error(
+            "Subscription login bots require ownerOnlyChat=true",
+        ));
+    }
+    if let Some(explicit) = allowlist_owner_only
+        && explicit != owner_only
+    {
+        return Err(DbError::InvalidInput {
+            code: "invalid_allowlist",
+            message: "allowlist.ownerOnlyChat conflicts with ownerOnlyChat".to_string(),
+        });
+    }
+    obj.insert("ownerOnlyChat".to_string(), Value::Bool(owner_only));
+    Ok(Value::Object(obj))
+}
+
+fn ensure_bot_channel_bindings_allow_auth_on_conn(
+    conn: &Connection,
+    data_dir: Option<&Path>,
+    bot_id: &str,
+) -> Result<(), DbError> {
+    let bot = get_bot_on_conn(conn, bot_id)?;
+    let canonical_id = bot["botId"].as_str().unwrap_or(bot_id);
+    let slug = bot["slug"].as_str().unwrap_or(canonical_id);
+    if !bot_requires_owner_only_chat_on_conn(conn, data_dir, canonical_id)? {
+        return Ok(());
+    }
+    let mut stmt = conn.prepare(
+        "SELECT owner_only_chat, allowlist_json FROM bot_channel_bindings \
+         WHERE bot_id = ?1 OR bot_id = ?2",
+    )?;
+    let rows = stmt
+        .query_map(params![canonical_id, slug], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    for (owner_only_col, allow_raw) in rows {
+        let allow_owner_only = serde_json::from_str::<Value>(&allow_raw)
+            .ok()
+            .and_then(|v| v.get("ownerOnlyChat").and_then(Value::as_bool));
+        if owner_only_col == 0 || allow_owner_only == Some(false) {
+            return Err(subscription_owner_only_error(
+                "Subscription login bots require ownerOnlyChat=true on all channel bindings",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn collect_active_open_channel_binding_bots_on_conn(
+    conn: &Connection,
+) -> Result<Vec<(String, Option<String>)>, DbError> {
+    let mut stmt = conn.prepare(
+        "SELECT bot_id, owner_only_chat, allowlist_json FROM bot_channel_bindings",
+    )?;
+    let rows = stmt
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for (stored_bot_id, owner_only_col, allow_raw) in rows {
+        let allow_owner_only = serde_json::from_str::<Value>(&allow_raw)
+            .ok()
+            .and_then(|v| v.get("ownerOnlyChat").and_then(Value::as_bool));
+        if owner_only_col != 0 && allow_owner_only != Some(false) {
+            continue;
+        }
+        let Ok(bot) = get_bot_on_conn(conn, &stored_bot_id) else {
+            continue;
+        };
+        if bot.get("state").and_then(Value::as_str) == Some("archived") {
+            continue;
+        }
+        let canonical_id = bot["botId"].as_str().unwrap_or(&stored_bot_id).to_string();
+        if seen.insert(canonical_id.clone()) {
+            let binding_id = bot["bindingId"].as_str().map(ToString::to_string);
+            out.push((canonical_id, binding_id));
+        }
+    }
+    Ok(out)
+}
+
+pub(crate) fn ensure_open_channel_bindings_for_account_change_on_conn(
+    conn: &Connection,
+    data_dir: Option<&Path>,
+    account_id: &str,
+    include_auto_pool: bool,
+) -> Result<(), DbError> {
+    for (canonical_id, binding_id) in collect_active_open_channel_binding_bots_on_conn(conn)? {
+        let relevant = bot_references_account_on_conn(
+            conn,
+            &canonical_id,
+            binding_id.as_deref(),
+            account_id,
+        )? || (include_auto_pool
+            && bot_uses_auto_or_failover_pool_on_conn(conn, &canonical_id)?);
+        if relevant && bot_requires_owner_only_chat_on_conn(conn, data_dir, &canonical_id)? {
+            return Err(subscription_owner_only_error(
+                "Subscription login bots require ownerOnlyChat=true on all channel bindings",
+            ));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn ensure_open_channel_bindings_allow_disabled_providers_on_conn(
+    conn: &Connection,
+    next_disabled: &[String],
+    newly_disabled: &[String],
+) -> Result<(), DbError> {
+    if newly_disabled.is_empty() {
+        return Ok(());
+    }
+    for (canonical_id, _) in collect_active_open_channel_binding_bots_on_conn(conn)? {
+        let pref_uses_newly_disabled = bot_provider_preference_on_conn(conn, &canonical_id)?
+            .and_then(|pref| pref.harness)
+            .is_some_and(|harness| is_provider_disabled(&harness, newly_disabled));
+        if pref_uses_newly_disabled
+            && bot_requires_owner_only_chat_with_disabled_on_conn(
+                conn,
+                next_disabled,
+                &canonical_id,
+            )?
+        {
+            return Err(subscription_owner_only_error(
+                "Subscription login bots require ownerOnlyChat=true on all channel bindings",
+            ));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn backfill_subscription_bot_channel_bindings_on_conn(
+    conn: &Connection,
+    data_dir: Option<&Path>,
+) -> Result<(), DbError> {
+    let table_exists: Option<i64> = conn
+        .query_row(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'bot_channel_bindings' LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if table_exists.is_none() {
+        return Ok(());
+    }
+    let mut stmt = conn.prepare(
+        "SELECT bot_id, connector_id, owner_only_chat, allowlist_json FROM bot_channel_bindings",
+    )?;
+    let rows = stmt
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, String>(3)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    drop(stmt);
+
+    let mut updates: Vec<(String, String, String)> = Vec::new();
+    for (stored_bot_id, connector_id, owner_only_col, allow_raw) in rows {
+        let parsed = serde_json::from_str::<Value>(&allow_raw).ok();
+        let allow_already_true = parsed
+            .as_ref()
+            .and_then(Value::as_object)
+            .and_then(|obj| obj.get("ownerOnlyChat"))
+            .and_then(Value::as_bool)
+            == Some(true);
+        if owner_only_col == 1 && allow_already_true {
+            continue;
+        }
+        let requires_owner_only =
+            match bot_requires_owner_only_chat_on_conn(conn, data_dir, &stored_bot_id) {
+                Ok(v) => v,
+                Err(DbError::NotFound { .. }) => true,
+                Err(err) => return Err(err),
+            };
+        if !requires_owner_only {
+            continue;
+        }
+        let mut obj = parsed
+            .and_then(|v| v.as_object().cloned())
+            .unwrap_or_default();
+        obj.insert("ownerOnlyChat".to_string(), Value::Bool(true));
+        let next_allow_json = serde_json::to_string(&Value::Object(obj))?;
+        updates.push((stored_bot_id, connector_id, next_allow_json));
+    }
+    if updates.is_empty() {
+        return Ok(());
+    }
+    let now = now_millis();
+    with_write_tx(conn, |tx| {
+        for (stored_bot_id, connector_id, allow_json) in &updates {
+            tx.execute(
+                "UPDATE bot_channel_bindings \
+                 SET owner_only_chat = 1, allowlist_json = ?3, updated_at = ?4 \
+                 WHERE bot_id = ?1 AND connector_id = ?2",
+                params![stored_bot_id, connector_id, allow_json, now],
+            )?;
+        }
+        Ok(())
+    })
 }
 
 impl DeskDb {
@@ -1471,6 +1764,15 @@ impl DeskDb {
                     [&bid],
                 )?;
                 settings.persist(tx, &bid, now)?;
+                let reactivating = refreshed.get("state").and_then(Value::as_str) == Some("archived");
+                if state != "archived"
+                    && (reactivating
+                        || settings.subagent_config.is_some()
+                        || settings.harness.is_some()
+                        || settings.account_id.is_some())
+                {
+                    ensure_bot_channel_bindings_allow_auth_on_conn(tx, self.data_dir(), &bid)?;
+                }
                 append_event_on_conn(
                     tx,
                     None,
@@ -2793,27 +3095,46 @@ impl DeskDb {
         owner_only: bool,
         allowlist: &Value,
     ) -> Result<Value, DbError> {
-        let _ = self.get_bot(bot_id)?;
         let checked_mode = match mode {
             "read_only" | "draft_only" | "owner_chat" | "send_with_approval" => mode,
             _ => "read_only",
         };
-        let allow_json = serde_json::to_string(allowlist)?;
         let now = now_millis();
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
+                let bot = get_bot_on_conn(tx, bot_id)?;
+                let canonical_bot_id = bot["botId"].as_str().unwrap_or(bot_id).to_string();
+                let requires_owner_only = bot_requires_owner_only_chat_on_conn(
+                    tx,
+                    self.data_dir(),
+                    &canonical_bot_id,
+                )?;
+                let normalized_allowlist = normalize_channel_binding_allowlist(
+                    owner_only,
+                    requires_owner_only,
+                    allowlist,
+                )?;
+                let allow_json = serde_json::to_string(&normalized_allowlist)?;
                 tx.execute(
                     "INSERT INTO bot_channel_bindings (bot_id, connector_id, mode, owner_only_chat, allowlist_json, created_at, updated_at) \
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6) \
                      ON CONFLICT(bot_id, connector_id) DO UPDATE SET mode = excluded.mode, \
                      owner_only_chat = excluded.owner_only_chat, allowlist_json = excluded.allowlist_json, updated_at = excluded.updated_at",
-                    params![bot_id, connector_id, checked_mode, i64::from(owner_only), allow_json, now],
+                    params![
+                        canonical_bot_id,
+                        connector_id,
+                        checked_mode,
+                        i64::from(owner_only),
+                        allow_json,
+                        now
+                    ],
                 )?;
                 Ok(json!({
-                    "botId": bot_id,
+                    "botId": canonical_bot_id,
                     "connectorId": connector_id,
                     "mode": checked_mode,
                     "ownerOnlyChat": owner_only,
+                    "allowlist": normalized_allowlist,
                     "updatedAt": now
                 }))
             })
@@ -3074,6 +3395,11 @@ impl DeskDb {
                     let mut sorted_ids: Vec<String> = bot_ids.into_iter().collect();
                     sorted_ids.sort();
                     for affected_bot_id in sorted_ids {
+                        ensure_bot_channel_bindings_allow_auth_on_conn(
+                            tx,
+                            self.data_dir(),
+                            &affected_bot_id,
+                        )?;
                         tx.execute(
                             "UPDATE bots SET binding_generation = binding_generation + 1, \
                              policy_epoch = policy_epoch + 1, updated_at = ?2 WHERE bot_id = ?1",
@@ -3186,6 +3512,7 @@ impl DeskDb {
                         ),
                     });
                 }
+                ensure_bot_channel_bindings_allow_auth_on_conn(tx, self.data_dir(), &bid)?;
                 tx.execute(
                     "UPDATE bot_approvals SET status = 'void' \
                      WHERE bot_id = ?1 AND status IN ('pending', 'approved')",
@@ -3460,6 +3787,7 @@ impl DeskDb {
                         ],
                     )?;
                 }
+                ensure_bot_channel_bindings_allow_auth_on_conn(tx, self.data_dir(), &bid)?;
                 append_event_on_conn(
                     tx,
                     None,
@@ -6471,6 +6799,751 @@ mod bot_name_dedup_tests {
         }
 
         drop(db);
+        fs::remove_dir_all(dir).expect("cleanup temp dir");
+    }
+
+    #[test]
+    fn bot_channel_binding_owner_only_enforced_for_subscription_and_downgrades() {
+        let (dir, db) = open_temp_db();
+
+        db.upsert_connector(&json!({
+            "id": "conn-slack-unit",
+            "kind": "slack",
+            "label": "Slack Unit"
+        }))
+        .expect("create connector");
+
+        db.create_provider_account(&json!({
+            "id": "acc-sub-unit",
+            "providerKind": "claude",
+            "label": "Claude Sub",
+            "authMode": "subscription_cli"
+        }))
+        .expect("create subscription account");
+        db.create_provider_account(&json!({
+            "id": "acc-api-unit",
+            "providerKind": "codex",
+            "label": "Codex API",
+            "authMode": "api_key",
+            "vaultSecretRef": "vault:codex_api"
+        }))
+        .expect("create api key account");
+        db.create_provider_account(&json!({
+            "id": "acc-api-claude-unit",
+            "providerKind": "claude",
+            "label": "Claude API",
+            "authMode": "api_key",
+            "vaultSecretRef": "vault:claude_api"
+        }))
+        .expect("create claude api key account");
+        db.create_provider_account(&json!({
+            "id": "acc-local-unit",
+            "providerKind": "ollama",
+            "label": "Ollama Local",
+            "authMode": "local_none"
+        }))
+        .expect("create local account");
+
+        db.upsert_provider_binding(
+            "bind-host-unit",
+            &json!({
+                "harness": "agy",
+                "model": "gemini-4-neon",
+                "authMode": "host_cli_login"
+            }),
+        )
+        .expect("host_cli_login binding");
+        db.upsert_provider_binding(
+            "bind-sub-acc-unit",
+            &json!({
+                "harness": "claude-code",
+                "model": "claude-sonnet-5-5",
+                "authMode": "vault_ref",
+                "vaultRef": "vault:sub_placeholder",
+                "accountId": "acc-sub-unit"
+            }),
+        )
+        .expect("subscription_cli account binding");
+        db.upsert_provider_binding(
+            "bind-api-unit",
+            &json!({
+                "harness": "codex",
+                "model": "gpt-6.2",
+                "authMode": "vault_ref",
+                "vaultRef": "vault:codex_api",
+                "accountId": "acc-api-unit"
+            }),
+        )
+        .expect("api_key binding");
+        db.upsert_provider_binding(
+            "bind-vault-only-unit",
+            &json!({
+                "harness": "codex",
+                "model": "gpt-6.2",
+                "authMode": "vault_ref",
+                "vaultRef": "vault:codex_only"
+            }),
+        )
+        .expect("vault_ref only binding");
+        db.upsert_provider_binding(
+            "bind-local-unit",
+            &json!({
+                "harness": "ollama",
+                "model": "llama3",
+                "authMode": "none",
+                "endpoint": "http://127.0.0.1:11434",
+                "accountId": "acc-local-unit"
+            }),
+        )
+        .expect("local_none binding");
+
+        for bot_input in [
+            json!({
+                "botId": "b-host",
+                "slug": "b-host",
+                "displayName": "b-host",
+                "bindingId": "bind-host-unit",
+                "agentHarness": "agy",
+                "subagentConfig": { "mode": "off" }
+            }),
+            json!({
+                "botId": "b-sub-acc",
+                "slug": "b-sub-acc",
+                "displayName": "b-sub-acc",
+                "bindingId": "bind-sub-acc-unit",
+                "agentHarness": "claude",
+                "accountId": "acc-sub-unit",
+                "subagentConfig": { "mode": "off" }
+            }),
+            json!({
+                "botId": "b-binding-only-no-pref",
+                "slug": "b-binding-only-no-pref",
+                "displayName": "b-binding-only-no-pref",
+                "bindingId": "bind-api-unit",
+                "subagentConfig": { "mode": "off" }
+            }),
+            json!({
+                "botId": "b-ollama-fallback",
+                "slug": "b-ollama-fallback",
+                "displayName": "b-ollama-fallback",
+                "bindingId": "bind-local-unit",
+                "agentHarness": "ollama",
+                "accountId": "acc-local-unit",
+                "subagentConfig": { "mode": "off" }
+            }),
+            json!({
+                "botId": "b-auto-subagent-default",
+                "slug": "b-auto-subagent-default",
+                "displayName": "b-auto-subagent-default",
+                "bindingId": "bind-api-unit",
+                "agentHarness": "codex",
+                "accountId": "acc-api-unit"
+            }),
+            json!({
+                "botId": "b-manual-failover-sub",
+                "slug": "b-manual-failover-sub",
+                "displayName": "b-manual-failover-sub",
+                "bindingId": "bind-api-unit",
+                "agentHarness": "codex",
+                "accountId": "acc-api-unit",
+                "subagentConfig": {
+                    "mode": "manual",
+                    "failoverOnLimit": true,
+                    "subAgents": []
+                }
+            }),
+            json!({
+                "botId": "b-route-sub",
+                "slug": "b-route-sub",
+                "displayName": "b-route-sub",
+                "bindingId": "bind-api-unit",
+                "agentHarness": "codex",
+                "accountId": "acc-api-unit",
+                "subagentConfig": { "mode": "off" }
+            }),
+            json!({
+                "botId": "b-unbound",
+                "slug": "b-unbound",
+                "displayName": "b-unbound"
+            }),
+            json!({
+                "botId": "b-api",
+                "slug": "b-api",
+                "displayName": "b-api",
+                "bindingId": "bind-api-unit",
+                "agentHarness": "codex",
+                "accountId": "acc-api-unit",
+                "subagentConfig": { "mode": "off" }
+            }),
+            json!({
+                "botId": "b-api-manual",
+                "slug": "b-api-manual",
+                "displayName": "b-api-manual",
+                "bindingId": "bind-vault-only-unit",
+                "agentHarness": "codex",
+                "accountId": "acc-api-unit",
+                "subagentConfig": {
+                    "mode": "manual",
+                    "failoverOnLimit": false,
+                    "subAgents": [
+                        { "harness": "claude", "accountId": "acc-api-claude-unit" }
+                    ]
+                }
+            }),
+        ] {
+            db.create_bot(&bot_input).expect("create bot");
+        }
+
+        db.replace_bot_route_steps(
+            "b-route-sub",
+            "default",
+            &[json!({
+                "seq": 1,
+                "stepKey": "review",
+                "slot": "bot_polish",
+                "bindingId": "bind-sub-acc-unit"
+            })],
+        )
+        .expect("add subscription route step");
+
+        for sub_bot in [
+            "b-host",
+            "b-sub-acc",
+            "b-binding-only-no-pref",
+            "b-ollama-fallback",
+            "b-auto-subagent-default",
+            "b-manual-failover-sub",
+            "b-route-sub",
+            "b-unbound",
+        ] {
+            assert!(
+                db.bot_requires_owner_only_chat(sub_bot)
+                    .expect("check requires owner only"),
+                "{sub_bot} must require ownerOnlyChat"
+            );
+
+            let err = db
+                .upsert_bot_channel_binding(
+                    sub_bot,
+                    "conn-slack-unit",
+                    "owner_chat",
+                    false,
+                    &json!({}),
+                )
+                .expect_err("subscription bot must reject ownerOnlyChat=false");
+            assert!(
+                matches!(
+                    err,
+                    crate::DbError::Forbidden {
+                        code: "subscription_owner_only_required",
+                        ..
+                    }
+                ),
+                "unexpected error for {sub_bot}: {err:?}"
+            );
+
+            let err = db
+                .upsert_bot_channel_binding(
+                    sub_bot,
+                    "conn-slack-unit",
+                    "owner_chat",
+                    true,
+                    &json!({ "ownerOnlyChat": false }),
+                )
+                .expect_err("subscription bot must reject allowlist.ownerOnlyChat=false");
+            assert!(matches!(
+                err,
+                crate::DbError::Forbidden {
+                    code: "subscription_owner_only_required",
+                    ..
+                }
+            ));
+
+            let saved = db
+                .upsert_bot_channel_binding(
+                    sub_bot,
+                    "conn-slack-unit",
+                    "read_only",
+                    true,
+                    &json!({}),
+                )
+                .expect("subscription bot accepts ownerOnlyChat=true");
+            assert_eq!(saved["ownerOnlyChat"], true);
+            assert_eq!(saved["allowlist"]["ownerOnlyChat"], true);
+        }
+
+        for non_sub_bot in ["b-api", "b-api-manual"] {
+            assert!(
+                !db.bot_requires_owner_only_chat(non_sub_bot)
+                    .expect("check non-subscription"),
+                "{non_sub_bot} must not require ownerOnlyChat"
+            );
+
+            let saved_open = db
+                .upsert_bot_channel_binding(
+                    non_sub_bot,
+                    "conn-slack-unit",
+                    "owner_chat",
+                    false,
+                    &json!({}),
+                )
+                .expect("non-subscription bot accepts explicit ownerOnlyChat=false");
+            assert_eq!(saved_open["ownerOnlyChat"], false);
+            assert_eq!(saved_open["allowlist"]["ownerOnlyChat"], false);
+        }
+
+        let err = db
+            .switch_bot_binding("b-api", "bind-host-unit", 1)
+            .expect_err("switching open channel bot to subscription binding must fail");
+        assert!(matches!(
+            err,
+            crate::DbError::Forbidden {
+                code: "subscription_owner_only_required",
+                ..
+            }
+        ));
+        assert_eq!(db.get_bot("b-api").expect("bot")["bindingId"], "bind-api-unit");
+
+        let err = db
+            .upsert_provider_binding(
+                "bind-vault-only-unit",
+                &json!({
+                    "harness": "codex",
+                    "model": "gpt-6.2",
+                    "authMode": "host_cli_login"
+                }),
+            )
+            .expect_err("mutating provider binding to host_cli_login for open bot must fail");
+        assert!(matches!(
+            err,
+            crate::DbError::Forbidden {
+                code: "subscription_owner_only_required",
+                ..
+            }
+        ));
+        assert!(
+            !db.bot_requires_owner_only_chat("b-api-manual")
+                .expect("rolled back")
+        );
+
+        let err = db
+            .replace_bot_route_steps(
+                "b-api",
+                "default",
+                &[json!({
+                    "seq": 1,
+                    "stepKey": "draft",
+                    "slot": "bot_draft",
+                    "bindingId": "bind-host-unit"
+                })],
+            )
+            .expect_err("adding subscription route step to open bot must fail");
+        assert!(matches!(
+            err,
+            crate::DbError::Forbidden {
+                code: "subscription_owner_only_required",
+                ..
+            }
+        ));
+
+        let err = db
+            .update_bot(
+                "b-api",
+                &json!({
+                    "subagentConfig": {
+                        "mode": "manual",
+                        "failoverOnLimit": false,
+                        "subAgents": [
+                            { "harness": "claude", "accountId": "acc-sub-unit" }
+                        ]
+                    }
+                }),
+            )
+            .expect_err("adding subscription subagent to open bot must fail");
+        assert!(matches!(
+            err,
+            crate::DbError::Forbidden {
+                code: "subscription_owner_only_required",
+                ..
+            }
+        ));
+
+        let err = db
+            .update_bot("b-api", &json!({ "agentHarness": "agy" }))
+            .expect_err("switching open bot harness preference to agy host CLI must fail");
+        assert!(matches!(
+            err,
+            crate::DbError::Forbidden {
+                code: "subscription_owner_only_required",
+                ..
+            }
+        ));
+
+        let err = db
+            .update_bot("b-api", &json!({ "accountId": null }))
+            .expect_err("clearing open bot accountId must fail");
+        assert!(matches!(
+            err,
+            crate::DbError::Forbidden {
+                code: "subscription_owner_only_required",
+                ..
+            }
+        ));
+
+        let err = db
+            .update_provider_account("acc-api-unit", &json!({ "enabled": false }))
+            .expect_err("disabling api_key account backing open channel bot must fail");
+        assert!(matches!(
+            err,
+            crate::DbError::Forbidden {
+                code: "subscription_owner_only_required",
+                ..
+            }
+        ));
+        assert_eq!(
+            db.get_provider_account("acc-api-unit").expect("acc")["enabled"],
+            true
+        );
+
+        let err = db
+            .delete_provider_account("acc-api-claude-unit")
+            .expect_err("deleting api_key subagent account backing open bot must fail");
+        assert!(matches!(
+            err,
+            crate::DbError::Forbidden {
+                code: "subscription_owner_only_required",
+                ..
+            }
+        ));
+        assert!(db.get_provider_account("acc-api-claude-unit").is_ok());
+
+        db.create_bot(&json!({
+            "botId": "bot-id-distinct",
+            "slug": "bot-slug-distinct",
+            "displayName": "Distinct Slug Bot",
+            "agentHarness": "codex",
+            "accountId": "acc-api-unit",
+            "subagentConfig": { "mode": "off" }
+        }))
+        .expect("create distinct slug bot");
+        db.with_conn(|conn| {
+            conn.execute_batch("PRAGMA foreign_keys = OFF;")?;
+            conn.execute(
+                "INSERT INTO bot_channel_bindings \
+                 (bot_id, connector_id, mode, owner_only_chat, allowlist_json, created_at, updated_at) \
+                 VALUES ('bot-slug-distinct', 'conn-slack-unit', 'owner_chat', 0, '{\"ownerOnlyChat\":false}', 1, 1)",
+                [],
+            )?;
+            conn.execute_batch("PRAGMA foreign_keys = ON;")?;
+            Ok(())
+        })
+        .expect("seed legacy slug-keyed open binding");
+        let err = db
+            .update_bot("bot-id-distinct", &json!({ "accountId": null }))
+            .expect_err("legacy slug-keyed open binding must block downgrade");
+        assert!(matches!(
+            err,
+            crate::DbError::Forbidden {
+                code: "subscription_owner_only_required",
+                ..
+            }
+        ));
+        db.with_conn(|conn| {
+            conn.execute(
+                "DELETE FROM bot_channel_bindings WHERE bot_id = 'bot-slug-distinct'",
+                [],
+            )?;
+            Ok(())
+        })
+        .expect("cleanup legacy slug binding");
+
+        let err = db
+            .patch_settings_json(&dir, &json!({ "providers": { "disabled": ["codex"] } }))
+            .expect_err("disabling primary provider of open channel bot must fail");
+        assert!(matches!(
+            err,
+            crate::DbError::Forbidden {
+                code: "subscription_owner_only_required",
+                ..
+            }
+        ));
+        let err = db
+            .toggle_provider_disabled(&dir, "codex", false)
+            .expect_err("toggling off primary provider of open channel bot must fail");
+        assert!(matches!(
+            err,
+            crate::DbError::Forbidden {
+                code: "subscription_owner_only_required",
+                ..
+            }
+        ));
+        db.patch_settings_json(&dir, &json!({ "providers": { "disabled": ["agy"] } }))
+            .expect("disabling unrelated provider must succeed");
+        db.patch_settings_json(&dir, &json!({ "providers": { "disabled": [] } }))
+            .expect("clear disabled providers");
+
+        db.upsert_bot_channel_binding(
+            "b-api",
+            "conn-slack-unit",
+            "owner_chat",
+            true,
+            &json!({}),
+        )
+        .expect("tighten channel binding to ownerOnlyChat=true");
+        db.upsert_bot_channel_binding(
+            "b-api-manual",
+            "conn-slack-unit",
+            "owner_chat",
+            true,
+            &json!({}),
+        )
+        .expect("tighten manual bot binding");
+        db.patch_settings_json(&dir, &json!({ "providers": { "disabled": ["codex"] } }))
+            .expect("disabling codex succeeds once open bindings are tightened");
+        assert!(
+            db.bot_requires_owner_only_chat("b-api")
+                .expect("disabled primary harness falls back and requires owner-only")
+        );
+        db.patch_settings_json(&dir, &json!({ "providers": { "disabled": [] } }))
+            .expect("re-enable codex provider");
+        db.switch_bot_binding("b-api", "bind-host-unit", 1)
+            .expect("switch succeeds once all channel bindings are ownerOnlyChat=true");
+        assert!(
+            db.bot_requires_owner_only_chat("b-api")
+                .expect("now requires owner only")
+        );
+
+        db.update_provider_account("acc-sub-unit", &json!({ "enabled": false }))
+            .expect("disable subscription account");
+        db.update_bot(
+            "b-auto-subagent-default",
+            &json!({ "subagentConfig": { "mode": "auto" } }),
+        )
+        .expect("auto mode allowed when no enabled subscription accounts exist");
+        db.upsert_bot_channel_binding(
+            "b-auto-subagent-default",
+            "conn-slack-unit",
+            "owner_chat",
+            false,
+            &json!({}),
+        )
+        .expect("open channel binding allowed while no active subscription account exists");
+        let err = db
+            .create_provider_account(&json!({
+                "id": "acc-sub-new",
+                "providerKind": "codex",
+                "label": "New Sub",
+                "authMode": "subscription_cli"
+            }))
+            .expect_err("creating enabled subscription account must fail while open auto bot exists");
+        assert!(matches!(
+            err,
+            crate::DbError::Forbidden {
+                code: "subscription_owner_only_required",
+                ..
+            }
+        ));
+        assert!(db.get_provider_account("acc-sub-new").is_err());
+
+        drop(db);
+        fs::remove_dir_all(dir).expect("cleanup temp dir");
+    }
+
+    #[test]
+    fn startup_backfill_and_scoped_account_guards_do_not_block_unrelated_mutations() {
+        let dir = std::env::temp_dir().join(format!(
+            "af-desk-db-backfill-{}-{}",
+            std::process::id(),
+            crate::write::now_millis()
+        ));
+        fs::create_dir_all(&dir).expect("create temp dir");
+        let db_path = dir.join("test.sqlite");
+        let migrations =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../app/apps/server/drizzle");
+
+        {
+            let db = DeskDb::open(&db_path, Some(&migrations)).expect("open initial db");
+            db.upsert_connector(&json!({
+                "id": "conn-backfill",
+                "kind": "slack",
+                "label": "Slack Backfill"
+            }))
+            .expect("create connector");
+            db.create_provider_account(&json!({
+                "id": "acc-api-keep",
+                "providerKind": "codex",
+                "label": "Keep API",
+                "authMode": "api_key",
+                "vaultSecretRef": "vault:keep_api"
+            }))
+            .expect("create api key account");
+            db.create_provider_account(&json!({
+                "id": "acc-sub-existing",
+                "providerKind": "claude",
+                "label": "Existing Sub",
+                "authMode": "subscription_cli"
+            }))
+            .expect("create sub account");
+
+            db.create_bot(&json!({
+                "botId": "bot-legacy-sub",
+                "slug": "bot-legacy-sub",
+                "displayName": "Legacy Sub"
+            }))
+            .expect("create legacy sub bot");
+            db.create_bot(&json!({
+                "botId": "bot-legacy-slug-id",
+                "slug": "bot-legacy-slug-name",
+                "displayName": "Legacy Slug Sub"
+            }))
+            .expect("create legacy slug sub bot");
+            db.create_bot(&json!({
+                "botId": "bot-verified-api",
+                "slug": "bot-verified-api",
+                "displayName": "Verified API",
+                "agentHarness": "codex",
+                "accountId": "acc-api-keep",
+                "subagentConfig": { "mode": "off" }
+            }))
+            .expect("create verified api bot");
+            db.upsert_bot_channel_binding(
+                "bot-verified-api",
+                "conn-backfill",
+                "owner_chat",
+                false,
+                &json!({}),
+            )
+            .expect("verified api bot open binding");
+
+            db.with_conn(|conn| {
+                conn.execute(
+                    "INSERT INTO bot_channel_bindings \
+                     (bot_id, connector_id, mode, owner_only_chat, allowlist_json, created_at, updated_at) \
+                     VALUES ('bot-legacy-sub', 'conn-backfill', 'read_only', 0, '{\"allowlistedChannels\":[\"C1\"]}', 1, 1)",
+                    [],
+                )?;
+                conn.execute(
+                    "INSERT INTO bot_channel_bindings \
+                     (bot_id, connector_id, mode, owner_only_chat, allowlist_json, created_at, updated_at) \
+                     VALUES ('bot-legacy-slug-id', 'conn-backfill', 'owner_chat', 1, '{}', 1, 1)",
+                    [],
+                )?;
+                Ok(())
+            })
+            .expect("seed legacy open rows");
+        }
+
+        let reopened = DeskDb::open(&db_path, Some(&migrations)).expect("reopen with backfill");
+        let sub_bindings = reopened
+            .list_bot_channel_bindings("bot-legacy-sub")
+            .expect("list legacy sub bindings");
+        assert_eq!(sub_bindings[0]["ownerOnlyChat"], true);
+        assert_eq!(sub_bindings[0]["allowlist"]["ownerOnlyChat"], true);
+        assert_eq!(
+            sub_bindings[0]["allowlist"]["allowlistedChannels"],
+            json!(["C1"])
+        );
+
+        let normalized_bindings = reopened
+            .list_bot_channel_bindings("bot-legacy-slug-id")
+            .expect("list normalized legacy bindings");
+        assert_eq!(normalized_bindings[0]["ownerOnlyChat"], true);
+        assert_eq!(normalized_bindings[0]["allowlist"]["ownerOnlyChat"], true);
+
+        let api_bindings = reopened
+            .list_bot_channel_bindings("bot-verified-api")
+            .expect("list verified api bindings");
+        assert_eq!(api_bindings[0]["ownerOnlyChat"], false);
+        assert_eq!(api_bindings[0]["allowlist"]["ownerOnlyChat"], false);
+
+        reopened
+            .with_conn(|conn| {
+                conn.execute_batch("PRAGMA foreign_keys = OFF;")?;
+                conn.execute(
+                    "INSERT INTO bot_channel_bindings \
+                     (bot_id, connector_id, mode, owner_only_chat, allowlist_json, created_at, updated_at) \
+                     VALUES ('bot-legacy-slug-name', 'conn-backfill', 'owner_chat', 0, '{\"ownerOnlyChat\":false}', 1, 1)",
+                    [],
+                )?;
+                super::backfill_subscription_bot_channel_bindings_on_conn(conn, Some(&dir))?;
+                let (owner_col, allow_raw): (i64, String) = conn.query_row(
+                    "SELECT owner_only_chat, allowlist_json FROM bot_channel_bindings \
+                     WHERE bot_id = 'bot-legacy-slug-name' AND connector_id = 'conn-backfill'",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )?;
+                assert_eq!(owner_col, 1);
+                let parsed: serde_json::Value =
+                    serde_json::from_str(&allow_raw).expect("parse allowlist");
+                assert_eq!(parsed["ownerOnlyChat"], true);
+                conn.execute(
+                    "DELETE FROM bot_channel_bindings WHERE bot_id = 'bot-legacy-slug-name'",
+                    [],
+                )?;
+                conn.execute_batch("PRAGMA foreign_keys = ON;")?;
+                Ok(())
+            })
+            .expect("slug-keyed row backfill");
+
+        reopened
+            .create_bot(&json!({
+                "botId": "bot-archived-open",
+                "slug": "bot-archived-open",
+                "displayName": "Archived Open"
+            }))
+            .expect("create archived candidate");
+        reopened
+            .archive_bot("bot-archived-open")
+            .expect("archive bot");
+        reopened
+            .with_conn(|conn| {
+                conn.execute(
+                    "INSERT INTO bot_channel_bindings \
+                     (bot_id, connector_id, mode, owner_only_chat, allowlist_json, created_at, updated_at) \
+                     VALUES ('bot-archived-open', 'conn-backfill', 'owner_chat', 0, '{\"ownerOnlyChat\":false}', 1, 1)",
+                    [],
+                )?;
+                Ok(())
+            })
+            .expect("seed archived open binding");
+
+        let renamed = reopened
+            .update_provider_account("acc-api-keep", &json!({ "label": "Renamed API" }))
+            .expect("renaming account must not be blocked");
+        assert_eq!(renamed["label"], "Renamed API");
+
+        let renamed_sub = reopened
+            .update_provider_account("acc-sub-existing", &json!({ "label": "Renamed Sub" }))
+            .expect("renaming subscription account must not be blocked");
+        assert_eq!(renamed_sub["label"], "Renamed Sub");
+
+        let extra_api = reopened
+            .create_provider_account(&json!({
+                "id": "acc-api-extra",
+                "providerKind": "claude",
+                "label": "Extra API",
+                "authMode": "api_key",
+                "vaultSecretRef": "vault:extra_api"
+            }))
+            .expect("creating new api_key account must not be blocked");
+        assert_eq!(extra_api["id"], "acc-api-extra");
+
+        reopened
+            .delete_provider_account("acc-api-extra")
+            .expect("deleting unreferenced api_key account must not be blocked");
+
+        let err = reopened
+            .update_bot("bot-archived-open", &json!({ "state": "active" }))
+            .expect_err("un-archiving subscription bot with open channel binding must fail");
+        assert!(matches!(
+            err,
+            crate::DbError::Forbidden {
+                code: "subscription_owner_only_required",
+                ..
+            }
+        ));
+
+        drop(reopened);
         fs::remove_dir_all(dir).expect("cleanup temp dir");
     }
 }

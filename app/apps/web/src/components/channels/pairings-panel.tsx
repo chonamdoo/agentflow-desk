@@ -26,6 +26,7 @@ export interface PairingsPanelProps {
     pairingId: string;
     confirmationCode: string;
     confirmedHuman: true;
+    isOwner?: boolean;
   }) => Promise<{ token: string; record: PairedChannelRecord }>;
   readonly onRevokePairing: (id: string) => Promise<void>;
 }
@@ -52,6 +53,7 @@ export function PairingsPanel({
   const [selectedScopes, setSelectedScopes] = useState<ChannelScope[]>(["board:read"]);
   const [projectsCsv, setProjectsCsv] = useState("");
   const [confirmCodes, setConfirmCodes] = useState<Record<string, string>>({});
+  const [confirmOwners, setConfirmOwners] = useState<Record<string, boolean>>({});
   const [issuedToken, setIssuedToken] = useState<{ token: string; displayName: string } | null>(
     null,
   );
@@ -106,9 +108,15 @@ export function PairingsPanel({
         pairingId,
         confirmationCode: code,
         confirmedHuman: true,
+        isOwner: confirmOwners[pairingId] === true,
       });
       setIssuedToken({ token: result.token, displayName: result.record.displayName });
       setConfirmCodes((prev) => {
+        const next = { ...prev };
+        delete next[pairingId];
+        return next;
+      });
+      setConfirmOwners((prev) => {
         const next = { ...prev };
         delete next[pairingId];
         return next;
@@ -282,7 +290,7 @@ export function PairingsPanel({
                     Scopes: {item.requestedScopes.join(", ")} · Expires {item.expiresAt}
                   </span>
                 </div>
-                <div className="flex items-center gap-2">
+                <div className="flex flex-wrap items-center gap-2">
                   <Input
                     data-testid={`confirm-code-input-${item.pairingId}`}
                     value={confirmCodes[item.pairingId] ?? ""}
@@ -292,6 +300,20 @@ export function PairingsPanel({
                     placeholder="8-char code"
                     className="w-32 font-mono text-xs"
                   />
+                  <label className="flex cursor-pointer items-center gap-1.5 text-xs text-fg">
+                    <input
+                      type="checkbox"
+                      data-testid={`confirm-owner-toggle-${item.pairingId}`}
+                      checked={confirmOwners[item.pairingId] === true}
+                      onChange={(e) =>
+                        setConfirmOwners((prev) => ({
+                          ...prev,
+                          [item.pairingId]: e.target.checked,
+                        }))
+                      }
+                    />
+                    <span>소유자 본인 계정으로 승인</span>
+                  </label>
                   <Button
                     type="button"
                     size="sm"
@@ -339,6 +361,11 @@ export function PairingsPanel({
                       >
                         {isRevoked ? "Revoked" : "Active"}
                       </Badge>
+                      {record.isOwner === true ? (
+                        <Badge tone="done" icon="check">
+                          소유자
+                        </Badge>
+                      ) : null}
                     </div>
                     <span className="text-fg3">
                       Scopes: {record.scopes.join(", ")}

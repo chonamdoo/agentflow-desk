@@ -42,9 +42,11 @@ describe("Channels Wizard, Email/Social Gate, Bindings & Outbound Send Preview",
   });
 
   it("walks through 3-step Slack Socket Mode wizard, calls upsert + test, and never leaks secrets in DOM", async () => {
+    let capturedUpsertBody: Record<string, unknown> | null = null;
     const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = typeof input === "string" ? input : input.toString();
       if (url.endsWith("/api/connectors") && init?.method === "POST") {
+        capturedUpsertBody = JSON.parse(String(init.body ?? "{}")) as Record<string, unknown>;
         return new Response(JSON.stringify({ connector: makeConnector() }), {
           status: 201,
           headers: { "Content-Type": "application/json" },
@@ -83,6 +85,9 @@ describe("Channels Wizard, Email/Social Gate, Bindings & Outbound Send Preview",
       expect(screen.getByTestId("wizard-confirm-policy-checkbox")).toBeTruthy();
     });
 
+    fireEvent.change(screen.getByTestId("wizard-allowlist-input"), {
+      target: { value: "U_OWNER_1" },
+    });
     fireEvent.click(screen.getByTestId("wizard-confirm-policy-checkbox"));
     fireEvent.click(screen.getByTestId("wizard-next-btn"));
     await waitFor(() => {
@@ -94,6 +99,13 @@ describe("Channels Wizard, Email/Social Gate, Bindings & Outbound Send Preview",
       expect(onConnected).toHaveBeenCalledTimes(1);
     });
 
+    expect(capturedUpsertBody).toMatchObject({
+      allowlist: {
+        allowlistedSenders: ["U_OWNER_1"],
+        allowlistedChannels: [],
+        ownerOnlyChat: true,
+      },
+    });
     expect(document.body.textContent).not.toContain("xoxb-super-secret-value-999");
     expect(document.body.textContent).not.toContain("xapp-super-secret-app-888");
   });
@@ -173,6 +185,18 @@ describe("Channels Wizard, Email/Social Gate, Bindings & Outbound Send Preview",
         url.endsWith("/api/connectors/bots/bot-1/bindings/slack-primary") &&
         init?.method === "PUT"
       ) {
+        const parsed = JSON.parse(String(init.body ?? "{}")) as { ownerOnlyChat?: boolean };
+        if (parsed.ownerOnlyChat === false) {
+          return new Response(
+            JSON.stringify({
+              error: {
+                code: "subscription_owner_only_required",
+                message: "Subscription-login bot bot-1 requires ownerOnlyChat=true",
+              },
+            }),
+            { status: 403, headers: { "Content-Type": "application/json" } },
+          );
+        }
         bindings = [
           {
             botId: "bot-1",
@@ -207,6 +231,9 @@ describe("Channels Wizard, Email/Social Gate, Bindings & Outbound Send Preview",
 
     renderWithClient(<BotConnectorBindings botId="bot-1" connectors={[makeConnector()]} />);
 
+    const ownerOnlyToggle = screen.getByTestId("binding-owner-only-toggle") as HTMLInputElement;
+    expect(ownerOnlyToggle.checked).toBe(true);
+
     const saveBtn = screen.getByTestId("binding-save-btn");
     fireEvent.click(saveBtn);
 
@@ -217,6 +244,20 @@ describe("Channels Wizard, Email/Social Gate, Bindings & Outbound Send Preview",
           reqInit?.method === "PUT",
       );
       expect(putCall).toBeTruthy();
+      expect(JSON.parse(String(putCall?.[1]?.body ?? "{}"))).toMatchObject({
+        mode: "read_only",
+        ownerOnlyChat: true,
+      });
+    });
+
+    fireEvent.click(ownerOnlyToggle);
+    expect(ownerOnlyToggle.checked).toBe(false);
+    fireEvent.click(saveBtn);
+
+    await waitFor(() => {
+      expect(screen.getByTestId("binding-error-banner").textContent).toContain(
+        "구독 로그인을 쓰는 봇은 소유자 전용 대화를 끌 수 없습니다.",
+      );
     });
   });
 

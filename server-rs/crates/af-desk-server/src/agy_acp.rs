@@ -64,6 +64,8 @@ const MODE_CONFIG_ID: &str = "mode";
 const THOUGHT_LEVEL_CONFIG_ID: &str = "thought_level";
 const READ_ONLY_TOOL_KINDS: [&str; 4] = ["read", "search", "think", "fetch"];
 const INTERACTION_TOOL_PREFIX: &str = "interaction_";
+const ALLOW_ONCE_OR_REJECT_ONCE: [&str; 2] = ["allow_once", "reject_once"];
+const REJECT_ONCE_ONLY: [&str; 1] = ["reject_once"];
 
 /// One agy turn executed over ACP: the prompt, optional resume target, and session settings.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -430,13 +432,13 @@ fn permission_outcome(profile: ToolProfile, params: &Value) -> Value {
         .unwrap_or_default();
     let is_interaction = tool_call_id.starts_with(INTERACTION_TOOL_PREFIX);
     let kinds: &[&str] = match profile {
-        ToolProfile::NoTools => &["reject_once"],
+        ToolProfile::NoTools => &REJECT_ONCE_ONLY,
         ToolProfile::ReadOnlyExplorer if !is_interaction && READ_ONLY_TOOL_KINDS.contains(&kind) => {
-            &["allow_once"]
+            &ALLOW_ONCE_OR_REJECT_ONCE
         }
-        ToolProfile::ReadOnlyExplorer => &["reject_once"],
+        ToolProfile::ReadOnlyExplorer => &REJECT_ONCE_ONLY,
         ToolProfile::WriteWorker if is_interaction => return json!({ "outcome": "cancelled" }),
-        ToolProfile::WriteWorker => &["allow_once", "allow_always"],
+        ToolProfile::WriteWorker => &ALLOW_ONCE_OR_REJECT_ONCE,
     };
     select_permission(params, kinds)
 }
@@ -615,7 +617,7 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
                 let outcome = if self.cancelling {
                     json!({ "outcome": "cancelled" })
                 } else if self.is_routing_permission(params) {
-                    select_permission(params, &["allow_once", "reject_once"])
+                    select_permission(params, &ALLOW_ONCE_OR_REJECT_ONCE)
                 } else {
                     permission_outcome(self.tool_profile, params)
                 };
@@ -1947,7 +1949,18 @@ mod tests {
         });
         assert_eq!(
             permission_outcome(ToolProfile::WriteWorker, &only_always),
-            selected("always")
+            cancelled
+        );
+        let write_always_or_reject = json!({
+            "toolCall": { "toolCallId": "t5b", "kind": "edit" },
+            "options": [
+                { "optionId": "always", "kind": "allow_always" },
+                { "optionId": "reject-once", "kind": "reject_once" }
+            ]
+        });
+        assert_eq!(
+            permission_outcome(ToolProfile::WriteWorker, &write_always_or_reject),
+            selected("reject-once")
         );
         let only_always_read = json!({
             "toolCall": { "toolCallId": "t6", "kind": "read" },
@@ -1956,14 +1969,30 @@ mod tests {
                 { "optionId": "reject-all", "kind": "reject_always" }
             ]
         });
-        assert_eq!(
-            permission_outcome(ToolProfile::NoTools, &only_always_read),
-            cancelled
-        );
-        assert_eq!(
-            permission_outcome(ToolProfile::ReadOnlyExplorer, &only_always_read),
-            cancelled
-        );
+        for profile in [
+            ToolProfile::NoTools,
+            ToolProfile::ReadOnlyExplorer,
+            ToolProfile::WriteWorker,
+        ] {
+            assert_eq!(permission_outcome(profile, &only_always_read), cancelled);
+        }
+        let read_always_or_reject = json!({
+            "toolCall": { "toolCallId": "t6b", "kind": "read" },
+            "options": [
+                { "optionId": "allow-all", "kind": "allow_always" },
+                { "optionId": "reject-once", "kind": "reject_once" }
+            ]
+        });
+        for profile in [
+            ToolProfile::NoTools,
+            ToolProfile::ReadOnlyExplorer,
+            ToolProfile::WriteWorker,
+        ] {
+            assert_eq!(
+                permission_outcome(profile, &read_always_or_reject),
+                selected("reject-once")
+            );
+        }
         let readonly_mixed = json!({
             "toolCall": { "toolCallId": "t7", "kind": "edit" },
             "options": [
@@ -1984,6 +2013,10 @@ mod tests {
         });
         assert_eq!(
             permission_outcome(ToolProfile::ReadOnlyExplorer, &readonly_read_mixed),
+            selected("allow-once")
+        );
+        assert_eq!(
+            permission_outcome(ToolProfile::WriteWorker, &readonly_read_mixed),
             selected("allow-once")
         );
     }

@@ -9,6 +9,7 @@ use serde_json::{Value, json};
 
 use crate::migrate::{DbError, DeskDb};
 use crate::projection::ProjectionReader;
+use crate::settings::{is_provider_disabled, normalize_provider_id, read_disabled_providers};
 use crate::write::{now_millis, sha256_lower_hex};
 use crate::write_bots::{
     GENESIS_EVENT_SHA256, MAX_BOT_RUN_EVENT_PAYLOAD_BYTES, compute_bot_run_event_sha256,
@@ -303,7 +304,7 @@ fn bot_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
     }))
 }
 
-fn get_bot_on_conn(conn: &Connection, bot_id: &str) -> Result<Value, DbError> {
+pub(crate) fn get_bot_on_conn(conn: &Connection, bot_id: &str) -> Result<Value, DbError> {
     conn.query_row(
         &format!("{BOT_SELECT} WHERE bot_id = ?1 OR slug = ?1 ORDER BY bot_id = ?1 DESC LIMIT 1"),
         [bot_id],
@@ -314,6 +315,257 @@ fn get_bot_on_conn(conn: &Connection, bot_id: &str) -> Result<Value, DbError> {
         code: "bot_not_found",
         message: format!("Bot {bot_id} not found"),
     })
+}
+
+const BOT_CHAT_PROVIDERS: &[&str] = &["codex", "claude", "agy"];
+
+fn account_is_non_subscription_auth(auth_mode: Option<&str>) -> bool {
+    matches!(auth_mode, Some("api_key" | "local_none"))
+}
+
+fn binding_uses_subscription_auth(
+    binding_auth_mode: &str,
+    account_id: Option<&str>,
+    account_auth_mode: Option<&str>,
+) -> bool {
+    if binding_auth_mode == "host_cli_login" || account_auth_mode == Some("subscription_cli") {
+        return true;
+    }
+    if !matches!(binding_auth_mode, "vault_ref" | "none") {
+        return true;
+    }
+    account_id.is_some() && !account_is_non_subscription_auth(account_auth_mode)
+}
+
+fn account_matches_verified_non_subscription_on_conn(
+    conn: &Connection,
+    account_id: &str,
+    expected_harness: &str,
+) -> Result<bool, DbError> {
+    let row: Option<(String, String, i64)> = conn
+        .query_row(
+            "SELECT provider_kind, auth_mode, enabled FROM provider_accounts \
+             WHERE id = ?1 AND archived_at IS NULL LIMIT 1",
+            [account_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    let Some((provider_kind, auth_mode, enabled)) = row else {
+        return Ok(false);
+    };
+    if enabled == 0 || !account_is_non_subscription_auth(Some(&auth_mode)) {
+        return Ok(false);
+    }
+    let kind_norm = normalize_provider_id(&provider_kind.trim().to_ascii_lowercase()).to_string();
+    Ok(kind_norm == expected_harness)
+}
+
+fn has_active_subscription_account_on_conn(conn: &Connection) -> Result<bool, DbError> {
+    let hit: Option<i64> = conn
+        .query_row(
+            "SELECT 1 FROM provider_accounts \
+             WHERE enabled = 1 AND archived_at IS NULL \
+               AND auth_mode NOT IN ('api_key', 'local_none') \
+             LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(hit.is_some())
+}
+
+fn primary_runtime_uses_subscription_on_conn(
+    conn: &Connection,
+    disabled_providers: &[String],
+    canonical_id: &str,
+) -> Result<bool, DbError> {
+    let Some(pref) = bot_provider_preference_on_conn(conn, canonical_id)? else {
+        return Ok(true);
+    };
+    let Some(raw_harness) = pref
+        .harness
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Ok(true);
+    };
+    let lower_harness = raw_harness.to_ascii_lowercase();
+    let harness = normalize_provider_id(&lower_harness);
+    if !BOT_CHAT_PROVIDERS.contains(&harness) {
+        return Ok(true);
+    }
+    if is_provider_disabled(harness, disabled_providers) {
+        return Ok(true);
+    }
+    let Some(aid) = pref
+        .account_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Ok(true);
+    };
+    Ok(!account_matches_verified_non_subscription_on_conn(
+        conn, aid, harness,
+    )?)
+}
+
+pub(crate) fn bot_uses_auto_or_failover_pool_on_conn(
+    conn: &Connection,
+    canonical_id: &str,
+) -> Result<bool, DbError> {
+    let cfg = bot_subagent_config_on_conn(conn, canonical_id)?.unwrap_or_default();
+    Ok(cfg.mode != SUBAGENT_MODE_OFF
+        && (cfg.mode == SUBAGENT_MODE_AUTO || cfg.failover_on_limit))
+}
+
+pub(crate) fn bot_references_account_on_conn(
+    conn: &Connection,
+    canonical_id: &str,
+    binding_id: Option<&str>,
+    account_id: &str,
+) -> Result<bool, DbError> {
+    if let Some(pref) = bot_provider_preference_on_conn(conn, canonical_id)?
+        && pref.account_id.as_deref().map(str::trim) == Some(account_id)
+    {
+        return Ok(true);
+    }
+    if let Some(cfg) = bot_subagent_config_on_conn(conn, canonical_id)?
+        && cfg.mode != SUBAGENT_MODE_OFF
+        && cfg
+            .sub_agents
+            .iter()
+            .any(|spec| spec.account_id.as_deref().map(str::trim) == Some(account_id))
+    {
+        return Ok(true);
+    }
+    if let Some(bid) = binding_id.map(str::trim).filter(|s| !s.is_empty()) {
+        let hit: Option<i64> = conn
+            .query_row(
+                "SELECT 1 FROM provider_bindings \
+                 WHERE binding_id = ?1 AND account_id = ?2 LIMIT 1",
+                params![bid, account_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if hit.is_some() {
+            return Ok(true);
+        }
+    }
+    let step_hit: Option<i64> = conn
+        .query_row(
+            "SELECT 1 FROM bot_route_steps brs \
+             INNER JOIN provider_bindings pb ON pb.binding_id = brs.binding_id \
+             WHERE brs.bot_id = ?1 AND pb.account_id = ?2 LIMIT 1",
+            params![canonical_id, account_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(step_hit.is_some())
+}
+
+fn subagent_runtime_uses_subscription_on_conn(
+    conn: &Connection,
+    canonical_id: &str,
+) -> Result<bool, DbError> {
+    let cfg = bot_subagent_config_on_conn(conn, canonical_id)?.unwrap_or_default();
+    if cfg.mode == SUBAGENT_MODE_OFF {
+        return Ok(false);
+    }
+    for spec in &cfg.sub_agents {
+        let Some(aid) = spec
+            .account_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return Ok(true);
+        };
+        let lower_harness = spec.harness.trim().to_ascii_lowercase();
+        let spec_harness = normalize_provider_id(&lower_harness);
+        if !account_matches_verified_non_subscription_on_conn(conn, aid, spec_harness)? {
+            return Ok(true);
+        }
+    }
+    if cfg.mode == SUBAGENT_MODE_AUTO || cfg.failover_on_limit {
+        return has_active_subscription_account_on_conn(conn);
+    }
+    Ok(false)
+}
+
+pub(crate) fn bot_requires_owner_only_chat_with_disabled_on_conn(
+    conn: &Connection,
+    disabled_providers: &[String],
+    bot_id: &str,
+) -> Result<bool, DbError> {
+    let bot = get_bot_on_conn(conn, bot_id)?;
+    let canonical_id = bot["botId"].as_str().unwrap_or(bot_id);
+
+    if primary_runtime_uses_subscription_on_conn(conn, disabled_providers, canonical_id)? {
+        return Ok(true);
+    }
+
+    if let Some(binding_id) = bot["bindingId"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let binding_row: Option<(String, Option<String>, Option<String>)> = conn
+            .query_row(
+                "SELECT pb.auth_mode, pb.account_id, pa.auth_mode \
+                 FROM provider_bindings pb \
+                 LEFT JOIN provider_accounts pa \
+                   ON pa.id = pb.account_id AND pa.enabled = 1 AND pa.archived_at IS NULL \
+                 WHERE pb.binding_id = ?1 LIMIT 1",
+                [binding_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        let Some((pb_auth, pb_account, pa_auth)) = binding_row else {
+            return Ok(true);
+        };
+        if binding_uses_subscription_auth(&pb_auth, pb_account.as_deref(), pa_auth.as_deref()) {
+            return Ok(true);
+        }
+    }
+
+    let mut step_stmt = conn.prepare(
+        "SELECT pb.auth_mode, pb.account_id, pa.auth_mode \
+         FROM bot_route_steps brs \
+         LEFT JOIN provider_bindings pb ON pb.binding_id = brs.binding_id \
+         LEFT JOIN provider_accounts pa \
+           ON pa.id = pb.account_id AND pa.enabled = 1 AND pa.archived_at IS NULL \
+         WHERE brs.bot_id = ?1",
+    )?;
+    let step_rows = step_stmt
+        .query_map([canonical_id], |r| {
+            Ok((
+                r.get::<_, Option<String>>(0)?,
+                r.get::<_, Option<String>>(1)?,
+                r.get::<_, Option<String>>(2)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    for (pb_auth, pb_account, pa_auth) in step_rows {
+        let Some(auth_mode) = pb_auth.as_deref() else {
+            return Ok(true);
+        };
+        if binding_uses_subscription_auth(auth_mode, pb_account.as_deref(), pa_auth.as_deref()) {
+            return Ok(true);
+        }
+    }
+
+    subagent_runtime_uses_subscription_on_conn(conn, canonical_id)
+}
+
+pub(crate) fn bot_requires_owner_only_chat_on_conn(
+    conn: &Connection,
+    data_dir: Option<&Path>,
+    bot_id: &str,
+) -> Result<bool, DbError> {
+    let disabled = data_dir.map(read_disabled_providers).unwrap_or_default();
+    bot_requires_owner_only_chat_with_disabled_on_conn(conn, &disabled, bot_id)
 }
 
 fn bot_flag_on_conn(
@@ -363,6 +615,13 @@ impl DeskDb {
 
     pub fn get_bot(&self, bot_id: &str) -> Result<Value, DbError> {
         self.with_conn(|conn| get_bot_on_conn(conn, bot_id))
+    }
+
+    /// Returns whether the bot uses subscription login or lacks verified non-subscription auth,
+    /// requiring owner-only channel chat enforcement.
+    pub fn bot_requires_owner_only_chat(&self, bot_id: &str) -> Result<bool, DbError> {
+        let data_dir = self.data_dir();
+        self.with_conn(|conn| bot_requires_owner_only_chat_on_conn(conn, data_dir, bot_id))
     }
 
     pub fn get_bot_instructions_md(&self, bot_id: &str) -> Result<Option<String>, DbError> {

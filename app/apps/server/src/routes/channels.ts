@@ -105,6 +105,7 @@ const ConfirmPairingBody = z
     confirmedHuman: z.literal(true),
     grantedScopes: z.array(ChannelScopeSchema).min(1).max(8).optional(),
     grantedProjects: z.array(z.string().min(1).max(128)).min(1).max(32).optional(),
+    isOwner: z.boolean().optional(),
     ttlMs: z
       .number()
       .int()
@@ -644,6 +645,7 @@ export function channelGatewayRoutes(deps: ChannelRoutesDeps) {
         approval,
         grantedScopes: body.grantedScopes,
         grantedProjects: body.grantedProjects,
+        isOwner: body.isOwner,
         ttlMs: body.ttlMs,
       });
       return c.json(

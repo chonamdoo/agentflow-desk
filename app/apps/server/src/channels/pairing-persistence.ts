@@ -53,6 +53,7 @@ const StoredRecordSchema = z
     provenance: z.string().startsWith("channel:"),
     scopes: z.array(ChannelScopeSchema).min(1),
     allowedProjects: z.array(SafeProjectIdSchema).min(1).optional(),
+    isOwner: z.boolean().optional().default(false),
     tokenHash: z.string().regex(/^[0-9a-f]{64}$/),
     createdAt: FiniteIsoTimestampSchema,
     expiresAt: FiniteIsoTimestampSchema,

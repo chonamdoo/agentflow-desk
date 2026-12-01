@@ -3232,7 +3232,9 @@ impl BackendController {
                 }
                 Err(err) => {
                     let _ = tx
-                        .send(BackendMsg::ConnectorUpserted(Err(err.to_string())))
+                        .send(BackendMsg::ConnectorUpserted(Err(
+                            format_bot_channel_binding_error_ko(&err),
+                        )))
                         .await;
                 }
             }
@@ -3333,6 +3335,9 @@ impl BackendController {
         owner_only_chat: bool,
     ) {
         let Some(client) = self.client_slot.lock().expect("client").clone() else {
+            let _ = self.ui_tx.try_send(BackendMsg::BotsActionResult(Err(
+                "Desk 서버에 연결되지 않았습니다.".to_string(),
+            )));
             return;
         };
         let tx = self.ui_tx.clone();
@@ -3345,7 +3350,7 @@ impl BackendController {
             let res = client
                 .upsert_bot_channel_binding(&bot_id, &connector_id, &body)
                 .await
-                .map_err(|e| e.to_string());
+                .map_err(|e| format_bot_channel_binding_error_ko(&e));
             if let Ok(bindings) = client.list_bot_channel_bindings(&bot_id).await {
                 let _ = tx
                     .send(BackendMsg::BotBindingsLoaded { bot_id, bindings })
@@ -5670,6 +5675,30 @@ pub fn format_automation_api_error_ko(err: &DeskError) -> String {
         }
         DeskError::InvalidConfig(_) => "입력한 예약 설정 값을 확인해 주세요.".to_string(),
         _ => "예약 설정 요청을 처리하지 못했습니다.".to_string(),
+    }
+}
+
+pub(crate) fn format_bot_channel_binding_error_ko(err: &DeskError) -> String {
+    match err {
+        DeskError::SessionRevoked => "세션이 만료되었습니다. 다시 연결해 주세요.".to_string(),
+        DeskError::Transport(_) => {
+            "서버와 통신하지 못했습니다. 연결 상태를 확인한 뒤 다시 시도해 주세요.".to_string()
+        }
+        DeskError::HttpStatus { status, message } => {
+            let lower = message.to_ascii_lowercase();
+            if lower.contains("subscription_owner_only_required") {
+                return "구독 로그인 봇은 소유자 전용 대화를 켜야 외부 채널에 연결할 수 있습니다."
+                    .to_string();
+            }
+            if lower.contains("estop_active") {
+                return "전체 정지 상태에서는 채널 연결을 변경할 수 없습니다.".to_string();
+            }
+            if lower.contains("host_boot_hold") {
+                return "호스트 재개 대기 중에는 채널 연결을 변경할 수 없습니다.".to_string();
+            }
+            format!("채널 연결을 저장하지 못했습니다 (HTTP {status}).")
+        }
+        _ => "채널 연결을 저장하지 못했습니다.".to_string(),
     }
 }
 
@@ -8136,6 +8165,43 @@ Idle: 2
 
         let revoked = format_archive_session_error(&DeskError::SessionRevoked);
         assert!(revoked.contains("세션이 만료"));
+    }
+
+    #[test]
+    fn formats_bot_channel_binding_403_owner_only_error_in_plain_korean() {
+        let forbidden = DeskError::HttpStatus {
+            status: 403,
+            message: r#"{"error":{"code":"subscription_owner_only_required","message":"Subscription login bots require ownerOnlyChat=true"}}"#
+                .to_string(),
+        };
+        let msg = format_bot_channel_binding_error_ko(&forbidden);
+        assert!(msg.contains("구독 로그인 봇"));
+        assert!(msg.contains("소유자 전용 대화"));
+        assert!(!msg.contains("subscription_owner_only_required"));
+        assert!(!msg.contains("ownerOnlyChat"));
+
+        let estop = DeskError::HttpStatus {
+            status: 403,
+            message: r#"{"error":{"code":"estop_active"}}"#.to_string(),
+        };
+        assert!(format_bot_channel_binding_error_ko(&estop).contains("전체 정지"));
+
+        let boot_hold = DeskError::HttpStatus {
+            status: 409,
+            message: r#"{"error":{"code":"host_boot_hold"}}"#.to_string(),
+        };
+        assert!(format_bot_channel_binding_error_ko(&boot_hold).contains("재개 대기"));
+
+        let generic = DeskError::HttpStatus {
+            status: 500,
+            message: "internal".to_string(),
+        };
+        assert_eq!(
+            format_bot_channel_binding_error_ko(&generic),
+            "채널 연결을 저장하지 못했습니다 (HTTP 500)."
+        );
+
+        assert!(format_bot_channel_binding_error_ko(&DeskError::SessionRevoked).contains("만료"));
     }
 
     #[tokio::test]
