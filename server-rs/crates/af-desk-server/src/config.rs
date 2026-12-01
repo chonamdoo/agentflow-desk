@@ -23,6 +23,9 @@ pub const LEGACY_HOME_ENV_VAR: &str = "AFDESK_LEGACY_HOME";
 pub const DATA_DIR_ENV_VAR: &str = "AFDESK_DATA_DIR";
 pub const WEB_DIR_ENV_VAR: &str = "AFDESK_WEB_DIR";
 pub const MIGRATIONS_DIR_ENV_VAR: &str = "AFDESK_MIGRATIONS_DIR";
+pub use crate::publish_credential::{
+    AFDESK_DATA_VOLUME_ROOT_ENV, CODEDEN_GIT_CREDENTIAL_FILE_ENV,
+};
 pub const MIN_TOKEN_CHARS: usize = 32;
 
 static INSTANCE_SEQ: AtomicU64 = AtomicU64::new(1);

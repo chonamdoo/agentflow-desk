@@ -15,6 +15,7 @@ pub mod lock;
 pub mod model_discovery;
 pub mod providers;
 pub mod proxy;
+pub mod publish_credential;
 mod qa_browser;
 pub mod room_runner;
 pub mod routes_batch1;
