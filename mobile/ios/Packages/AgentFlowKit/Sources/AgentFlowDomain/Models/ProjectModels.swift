@@ -202,6 +202,18 @@ public struct EstopState: Codable, Sendable, Equatable, Hashable {
     public static let inactive = EstopState(active: false, estopEpoch: 0)
 }
 
+public struct OrchestratorPromptReceipt: Sendable, Equatable, Hashable {
+    public let sessionId: String?
+    public let turnId: String?
+    public let status: String
+
+    public init(sessionId: String?, turnId: String? = nil, status: String) {
+        self.sessionId = sessionId
+        self.turnId = turnId
+        self.status = status
+    }
+}
+
 public struct OrchestratorMessage: Identifiable, Codable, Sendable, Equatable, Hashable {
     public enum Role: String, Codable, Sendable, Equatable, Hashable {
         case user
@@ -213,11 +225,13 @@ public struct OrchestratorMessage: Identifiable, Codable, Sendable, Equatable, H
     public let role: Role
     public let text: String
     public let timestamp: Date
+    public let isError: Bool
 
-    public init(id: String, role: Role, text: String, timestamp: Date) {
+    public init(id: String, role: Role, text: String, timestamp: Date, isError: Bool = false) {
         self.id = id
         self.role = role
         self.text = text
         self.timestamp = timestamp
+        self.isError = isError
     }
 }

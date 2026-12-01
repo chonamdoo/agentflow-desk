@@ -811,50 +811,36 @@ public struct BotLiveRunView: View {
         .navigationBarTitleDisplayMode(.inline)
         #endif
         .safeAreaInset(edge: .bottom, spacing: 0) {
-            VStack(alignment: .leading, spacing: 0) {
-                if let modelRepository {
-                    ComposerModelPicker(repository: modelRepository, target: .bot(botId), currentModel: currentModel, selection: $selectedModel)
-                        .disabled(!canCompose || sending)
+            UnifiedChatComposer(
+                text: $draft,
+                placeholder: "\(botName)에게 말하기",
+                isSending: sending,
+                canSend: canSend,
+                isInputDisabled: !canCompose,
+                isFocused: $composerFocused,
+                modelConfig: modelRepository.map { repo in
+                    UnifiedComposerModelConfig(
+                        repository: repo,
+                        target: .bot(botId),
+                        currentModel: currentModel,
+                        selection: $selectedModel,
+                        isDisabled: !canCompose || sending
+                    )
+                },
+                textFieldIdentifier: "bot-composer-field",
+                sendButtonIdentifier: "bot-composer-send",
+                onSubmit: {
+                    let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !text.isEmpty else { return }
+                    lastSubmittedPrompt = text
+                    userStopped = false
+                    runStartedAt = Date()
+                    lastEventAt = Date()
+                    lastSubmittedModel = selectedModel
+                    onSendPrompt(text, selectedModel)
+                    composerFocused = false
                 }
-                HStack(spacing: AgentFlowSpace.u2) {
-                    TextField("\(botName)에게 말하기", text: $draft)
-                        .focused($composerFocused)
-                        .font(AgentFlowFont.ui)
-                        .foregroundStyle(palette.fg)
-                        .padding(.horizontal, 12)
-                        .frame(minHeight: 44)
-                        .background(RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous).fill(palette.sunk))
-                        .overlay(RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous).strokeBorder(palette.line2, lineWidth: 1))
-                    Button {
-                        let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
-                        guard !text.isEmpty else { return }
-                        lastSubmittedPrompt = text
-                        userStopped = false
-                        runStartedAt = Date()
-                        lastEventAt = Date()
-                        lastSubmittedModel = selectedModel
-                        onSendPrompt(text, selectedModel)
-                        composerFocused = false
-                    } label: {
-                        Image(systemName: "arrow.up")
-                            .font(.system(size: 16, weight: .semibold))
-                            .foregroundStyle(palette.actionInk)
-                            .frame(width: 44, height: 44)
-                            .background(RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous).fill(palette.action))
-                    }
-                    .buttonStyle(.plain)
-                    .opacity(canSend ? 1.0 : 0.36)
-                    .disabled(!canSend)
-                    .accessibilityLabel("보내기")
-                }
-            }
-            .padding(.horizontal, AgentFlowSpace.u4)
-            .padding(.top, AgentFlowSpace.u2)
-            .padding(.bottom, AgentFlowSpace.u3)
-            .background(palette.s2, ignoresSafeAreaEdges: .bottom)
-            .overlay(alignment: .top) {
-                Rectangle().fill(palette.line2).frame(height: 0.5)
-            }
+            )
         }
         .onChange(of: sentCount) { _, _ in
             if draft.trimmingCharacters(in: .whitespacesAndNewlines) == lastSubmittedPrompt { draft = "" }

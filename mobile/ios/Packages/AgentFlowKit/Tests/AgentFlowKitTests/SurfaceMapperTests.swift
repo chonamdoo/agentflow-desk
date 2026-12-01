@@ -153,5 +153,11 @@ final class SurfaceMapperTests: XCTestCase {
         let json = try JSONSerialization.jsonObject(with: data) as? [String: Any]
         XCTAssertEqual((json?["input"] as? [String: String])?["text"], "상태 알려줘")
         XCTAssertEqual(json?["whenBusy"] as? String, "queue")
+        XCTAssertNil(json?["modelSelection"])
+
+        let model = ComposerModel(accountId: "acc-1", provider: "codex", model: "gpt-5", label: "GPT-5")
+        let withModel = OrchestratorMessageRequestDTO(input: OrchestratorInput(text: "모델 지정"), whenBusy: "queue", model: model)
+        let withModelJson = try JSONSerialization.jsonObject(with: try JSONEncoder().encode(withModel)) as? [String: Any]
+        XCTAssertEqual(withModelJson?["modelSelection"] as? [String: String], ["accountId": "acc-1", "model": "gpt-5"])
     }
 }

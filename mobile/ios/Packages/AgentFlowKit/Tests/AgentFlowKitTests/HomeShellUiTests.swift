@@ -193,4 +193,129 @@ final class HomeShellUiTests: XCTestCase {
         XCTAssertNotNil(userBubble.body)
         XCTAssertNotNil(assistantProse.body)
     }
+
+    func testOrchestratorReducerLoadsRealSessionReconcilesPendingAndNeverFakesReply() {
+        let reducer = OrchestratorReducer()
+        let initial = reducer.reduce(state: OrchestratorState(), intent: .load)
+        XCTAssertTrue(initial.state.isFetching)
+        XCTAssertTrue(initial.state.isLoading)
+        XCTAssertEqual(initial.effects, [.fetchSession(knownSessionId: nil, resolveSession: true, generation: 1)])
+
+        let idleSession = ProjectSessionSummary(
+            id: "orch-1",
+            projectId: "",
+            title: "홈 대화",
+            status: "idle",
+            role: "orchestrator",
+            provider: "claude",
+            model: "claude-sonnet"
+        )
+        let loaded = reducer.reduce(
+            state: initial.state,
+            intent: .sessionLoaded(ProjectSessionDetail(session: idleSession, messages: []), generation: 1)
+        )
+        XCTAssertEqual(loaded.state.sessionId, "orch-1")
+        XCTAssertEqual(loaded.state.currentModel, "claude-sonnet")
+        XCTAssertFalse(loaded.state.showsThinkingIndicator)
+        XCTAssertTrue(loaded.state.messages.isEmpty)
+
+        let model = ComposerModel(accountId: "acc-1", provider: "codex", model: "gpt-5", label: "GPT-5")
+        let selected = reducer.reduce(state: loaded.state, intent: .selectModel(model))
+        XCTAssertEqual(selected.state.selectedModel, model)
+
+        let drafted = reducer.reduce(state: selected.state, intent: .updateComposer("  오늘 진행 상황 알려 줘  "))
+        let submitted = reducer.reduce(state: drafted.state, intent: .submitPrompt)
+        XCTAssertEqual(submitted.state.composerText, "")
+        XCTAssertTrue(submitted.state.isSending)
+        XCTAssertTrue(submitted.state.showsThinkingIndicator)
+        XCTAssertEqual(submitted.state.messages.map(\.text), ["오늘 진행 상황 알려 줘"])
+        XCTAssertEqual(submitted.effects, [.sendPrompt(text: "오늘 진행 상황 알려 줘", model: model, sendToken: 1)])
+
+        let accepted = reducer.reduce(
+            state: submitted.state,
+            intent: .promptAccepted(sessionId: "orch-1", status: "running", sentText: "오늘 진행 상황 알려 줘", sendToken: 1)
+        )
+        XCTAssertFalse(accepted.state.isSending)
+        XCTAssertTrue(accepted.state.isAwaitingReply)
+        XCTAssertTrue(accepted.state.showsThinkingIndicator)
+        XCTAssertEqual(accepted.state.messages.map(\.text), ["오늘 진행 상황 알려 줘"])
+        XCTAssertFalse(accepted.state.messages.contains { $0.text.contains("접수했습니다") })
+        XCTAssertEqual(accepted.effects, [.fetchSession(knownSessionId: "orch-1", resolveSession: false, generation: 2)])
+
+        let runningWithUser = ProjectSessionDetail(
+            session: ProjectSessionSummary(id: "orch-1", projectId: "", title: "홈 대화", status: "running", model: "gpt-5"),
+            messages: [ProjectSessionMessage(id: "m-u1", role: .user, content: "오늘 진행 상황 알려 줘")]
+        )
+        let runningLoaded = reducer.reduce(
+            state: accepted.state,
+            intent: .sessionLoaded(runningWithUser, generation: 2)
+        )
+        XCTAssertEqual(runningLoaded.state.messages.count, 1)
+        XCTAssertTrue(runningLoaded.state.pendingMessages.isEmpty)
+        XCTAssertTrue(runningLoaded.state.showsThinkingIndicator)
+
+        let refreshed = reducer.reduce(state: runningLoaded.state, intent: .refresh)
+        XCTAssertEqual(refreshed.effects, [.fetchSession(knownSessionId: "orch-1", resolveSession: false, generation: 3)])
+
+        let completedDetail = ProjectSessionDetail(
+            session: ProjectSessionSummary(id: "orch-1", projectId: "", title: "홈 대화", status: "idle", model: "gpt-5"),
+            messages: [
+                ProjectSessionMessage(id: "m-u1", role: .user, content: "오늘 진행 상황 알려 줘"),
+                ProjectSessionMessage(id: "m-a1", role: .assistant, content: "현재 진행 중인 작업은 2건입니다.")
+            ]
+        )
+        let completed = reducer.reduce(state: refreshed.state, intent: .sessionLoaded(completedDetail, generation: 3))
+        XCTAssertFalse(completed.state.showsThinkingIndicator)
+        XCTAssertEqual(completed.state.messages.map(\.role), [.user, .orchestrator])
+        XCTAssertEqual(completed.state.messages.map(\.text), ["오늘 진행 상황 알려 줘", "현재 진행 중인 작업은 2건입니다."])
+    }
+
+    @MainActor
+    func testBriefingSyncLoopPollsFastWhileAwaitingAndSlowWhenIdle() async {
+        final class Probe: @unchecked Sendable {
+            var sleeps: [TimeInterval] = []
+            var fetchCount = 0
+        }
+        let probe = Probe()
+        let activeDetail = ProjectSessionDetail(
+            session: ProjectSessionSummary(id: "orch-1", projectId: "", title: "홈", status: "running"),
+            messages: [ProjectSessionMessage(id: "u1", role: .user, content: "안녕")]
+        )
+        let idleDetail = ProjectSessionDetail(
+            session: ProjectSessionSummary(id: "orch-1", projectId: "", title: "홈", status: "idle"),
+            messages: [
+                ProjectSessionMessage(id: "u1", role: .user, content: "안녕"),
+                ProjectSessionMessage(id: "a1", role: .assistant, content: "안녕하세요!")
+            ]
+        )
+        let store = OrchestratorStore(
+            initialState: OrchestratorState(sessionId: "orch-1", sessionStatus: "running", isAwaitingReply: true),
+            reducer: OrchestratorReducer()
+        ) { effect, dispatch in
+            if case .fetchSession(_, _, let generation) = effect {
+                probe.fetchCount += 1
+                let detail = probe.fetchCount < 2 ? activeDetail : idleDetail
+                dispatch(.sessionLoaded(detail, generation: generation))
+            }
+        }
+
+        let task = Task { @MainActor in
+            await BriefingView.runSyncLoop(
+                sessionId: "orch-1",
+                store: store,
+                sleep: { seconds in
+                    probe.sleeps.append(seconds)
+                    try await Task.sleep(for: .milliseconds(5))
+                    if probe.sleeps.count >= 3 {
+                        throw CancellationError()
+                    }
+                }
+            )
+        }
+        await task.value
+
+        XCTAssertEqual(probe.sleeps, [2, 2, 5])
+        XCTAssertEqual(store.state.messages.last?.text, "안녕하세요!")
+        XCTAssertFalse(store.state.showsThinkingIndicator)
+    }
 }
