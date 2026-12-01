@@ -4,7 +4,7 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use af_desk_server::config::{Config, HostMode};
 use af_desk_server::server::{RunningServer, spawn_server_with_tailscale_bin};
@@ -168,6 +168,22 @@ async fn send_http(
     (status, parsed)
 }
 
+async fn wait_for_tailscale_enabled(srv: &RunningServer, timeout: Duration) -> u16 {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if srv.tailscale_enabled()
+            && let Some(port) = srv.tailscale_ingress_port()
+        {
+            return port;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for background tailscale serve auto-restore"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
 async fn enable_and_pair_mobile(srv: &RunningServer) -> (u16, String) {
     let (st, enabled) = send_http(
         srv.port(),
@@ -212,7 +228,10 @@ async fn enable_and_pair_mobile(srv: &RunningServer) -> (u16, String) {
     )
     .await;
     assert_eq!(st, StatusCode::OK, "exchange: {ex}");
-    let session_token = ex["sessionToken"].as_str().expect("sessionToken").to_string();
+    let session_token = ex["sessionToken"]
+        .as_str()
+        .expect("sessionToken")
+        .to_string();
     (ts_port, session_token)
 }
 
@@ -255,7 +274,10 @@ async fn desired_serve_persists_and_auto_restores_across_restarts_in_normal_and_
     assert_eq!(desired_json["servePort"].as_u64(), Some(443));
 
     srv1.shutdown().await;
-    assert!(!state_file.exists(), "shutdown should tear down live serve route");
+    assert!(
+        !state_file.exists(),
+        "shutdown should tear down live serve route"
+    );
 
     let srv2 = spawn_server_with_tailscale_bin(
         make_config(&data_dir, &lock_dir, true, HostMode::Normal, "inst-2"),
@@ -264,8 +286,7 @@ async fn desired_serve_persists_and_auto_restores_across_restarts_in_normal_and_
     )
     .await
     .expect("spawn srv2");
-    assert!(srv2.tailscale_enabled(), "serve should auto-restore in normal mode");
-    let ts_port2 = srv2.tailscale_ingress_port().expect("restored ts port");
+    let ts_port2 = wait_for_tailscale_enabled(&srv2, Duration::from_secs(5)).await;
     let (st, _) = send_http(
         ts_port2,
         "GET",
@@ -276,7 +297,11 @@ async fn desired_serve_persists_and_auto_restores_across_restarts_in_normal_and_
         None,
     )
     .await;
-    assert_eq!(st, StatusCode::OK, "existing mobile session passes after normal restart");
+    assert_eq!(
+        st,
+        StatusCode::OK,
+        "existing mobile session passes after normal restart"
+    );
     srv2.shutdown().await;
 
     let srv3 = spawn_server_with_tailscale_bin(
@@ -287,11 +312,7 @@ async fn desired_serve_persists_and_auto_restores_across_restarts_in_normal_and_
     .await
     .expect("spawn srv3");
     assert_eq!(srv3.current_host_mode(), HostMode::BootHold);
-    assert!(
-        srv3.tailscale_enabled(),
-        "serve should auto-restore in boot-hold mode"
-    );
-    let ts_port3 = srv3.tailscale_ingress_port().expect("boot-hold ts port");
+    let ts_port3 = wait_for_tailscale_enabled(&srv3, Duration::from_secs(5)).await;
     let (st, _) = send_http(
         ts_port3,
         "GET",
@@ -302,7 +323,11 @@ async fn desired_serve_persists_and_auto_restores_across_restarts_in_normal_and_
         None,
     )
     .await;
-    assert_eq!(st, StatusCode::OK, "existing mobile session passes after boot-hold restart");
+    assert_eq!(
+        st,
+        StatusCode::OK,
+        "existing mobile session passes after boot-hold restart"
+    );
     srv3.shutdown().await;
 
     let _ = fs::remove_dir_all(&root);
@@ -349,7 +374,7 @@ async fn startup_runs_stale_cleanup_before_restoring_desired_serve() {
     )
     .await
     .expect("spawn srv2");
-    assert!(srv2.tailscale_enabled());
+    let ts_port2 = wait_for_tailscale_enabled(&srv2, Duration::from_secs(5)).await;
 
     let lines: Vec<String> = fs::read_to_string(&args_log)
         .expect("read log")
@@ -369,7 +394,6 @@ async fn startup_runs_stale_cleanup_before_restoring_desired_serve() {
         "stale cleanup must run before auto-restore: {lines:?}"
     );
 
-    let ts_port2 = srv2.tailscale_ingress_port().expect("ts port");
     let (st, _) = send_http(
         ts_port2,
         "GET",
@@ -492,9 +516,196 @@ async fn non_headless_quarantine_and_adopting_do_not_restore_serve_and_clean_sta
         assert!(!srv.tailscale_enabled(), "{label} must not restore serve");
         assert_eq!(srv.tailscale_ingress_port(), None, "{label} no ts port");
         assert_eq!(srv.ssh_attach_port(), None, "{label} no ssh-attach port");
-        assert!(!state_file.exists(), "{label} must clean up stale serve route");
+        assert!(
+            !state_file.exists(),
+            "{label} must clean up stale serve route"
+        );
         srv.shutdown().await;
     }
 
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn desired_state_persist_failure_fails_enable_and_disable() {
+    let root = temp_dir("persist-failure");
+    let data_dir = root.join("data");
+    let lock_dir = root.join("lock");
+    let state_file = root.join("ts-state.txt");
+    let args_log = root.join("ts-args.log");
+    let stub_bin = write_stateful_stub_tailscale(&root, MAGIC_DNS, &state_file, &args_log);
+
+    let srv = spawn_server_with_tailscale_bin(
+        make_config(&data_dir, &lock_dir, true, HostMode::Normal, "inst-pf"),
+        None,
+        Some(stub_bin),
+    )
+    .await
+    .expect("spawn server");
+
+    let desired_path = data_dir.join(TAILSCALE_DESIRED_FILE);
+    fs::create_dir_all(&desired_path).expect("create blocking dir at desired path");
+
+    let (st, err_enable) = send_http(
+        srv.port(),
+        "POST",
+        "/api/network/tailscale/enable",
+        None,
+        None,
+        Some(TEST_TOKEN),
+        Some(&json!({})),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "enable: {err_enable}"
+    );
+    assert_eq!(
+        err_enable["error"]["code"].as_str(),
+        Some("tailscale_desired_persist_failed")
+    );
+    assert!(
+        !srv.tailscale_enabled(),
+        "failed enable must not stay active"
+    );
+
+    fs::remove_dir(&desired_path).expect("remove blocking dir");
+    let (st, ok_enable) = send_http(
+        srv.port(),
+        "POST",
+        "/api/network/tailscale/enable",
+        None,
+        None,
+        Some(TEST_TOKEN),
+        Some(&json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "enable ok: {ok_enable}");
+    assert!(srv.tailscale_enabled());
+
+    fs::remove_file(&desired_path).expect("remove desired file");
+    fs::create_dir_all(&desired_path).expect("create blocking dir before disable");
+
+    let (st, err_disable) = send_http(
+        srv.port(),
+        "POST",
+        "/api/network/tailscale/disable",
+        None,
+        None,
+        Some(TEST_TOKEN),
+        Some(&json!({})),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "disable: {err_disable}"
+    );
+    assert_eq!(
+        err_disable["error"]["code"].as_str(),
+        Some("tailscale_desired_persist_failed")
+    );
+
+    fs::remove_dir(&desired_path).expect("remove blocking dir after check");
+    srv.shutdown().await;
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn restore_retries_after_transient_boot_failure_and_recovers() {
+    let root = temp_dir("boot-retry");
+    let data_dir = root.join("data");
+    let lock_dir = root.join("lock");
+    let state_file = root.join("ts-state.txt");
+    let args_log = root.join("ts-args.log");
+    let counter_file = root.join("status-calls.txt");
+
+    let healthy_bin = write_stateful_stub_tailscale(&root, MAGIC_DNS, &state_file, &args_log);
+    let srv1 = spawn_server_with_tailscale_bin(
+        make_config(&data_dir, &lock_dir, true, HostMode::Normal, "inst-r1"),
+        None,
+        Some(healthy_bin),
+    )
+    .await
+    .expect("spawn srv1");
+    let (_, mobile_token) = enable_and_pair_mobile(&srv1).await;
+    srv1.shutdown().await;
+
+    let flaky_bin = root.join("tailscale-flaky-boot");
+    let status_json = format!(
+        r#"{{"BackendState":"Running","Self":{{"DNSName":"{MAGIC_DNS}.","TailscaleIPs":["100.64.20.30"],"CapMap":{{"https":[]}}}}}}"#
+    );
+    let flaky_script = format!(
+        "#!/bin/sh\n\
+         if [ \"$1\" = \"status\" ] && [ \"$2\" = \"--json\" ]; then\n\
+           n=0\n\
+           if [ -f \"{counter}\" ]; then n=$(cat \"{counter}\"); fi\n\
+           n=$((n + 1))\n\
+           printf '%s' \"$n\" > \"{counter}\"\n\
+           if [ \"$n\" -le 2 ]; then\n\
+             printf 'tailscaled starting up\\n' >&2\n\
+             exit 1\n\
+           fi\n\
+           printf '%s\\n' '{status_json}'\n\
+           exit 0\n\
+         fi\n\
+         if [ \"$1\" = \"serve\" ] && [ \"$2\" = \"status\" ] && [ \"$3\" = \"--json\" ]; then\n\
+           if [ -s \"{state}\" ]; then\n\
+             IFS='|' read -r sp tgt < \"{state}\"\n\
+             printf '{{\"Web\":{{\"{host}:%s\":{{\"Handlers\":{{\"/\":{{\"Proxy\":\"%s\"}}}}}}}}}}\\n' \"$sp\" \"$tgt\"\n\
+           else\n\
+             printf '{{}}\\n'\n\
+           fi\n\
+           exit 0\n\
+         fi\n\
+         if [ \"$1\" = \"serve\" ] && [ \"$2\" = \"--bg\" ]; then\n\
+           sp=\"${{4#--https=}}\"\n\
+           printf '%s|%s\\n' \"$sp\" \"$5\" > \"{state}\"\n\
+           exit 0\n\
+         fi\n\
+         if [ \"$1\" = \"serve\" ]; then\n\
+           rm -f \"{state}\"\n\
+           exit 0\n\
+         fi\n\
+         exit 1\n",
+        counter = counter_file.display(),
+        status_json = status_json,
+        state = state_file.display(),
+        host = MAGIC_DNS,
+    );
+    fs::write(&flaky_bin, flaky_script).expect("write flaky stub");
+    let mut perms = fs::metadata(&flaky_bin).expect("stat").permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&flaky_bin, perms).expect("chmod");
+
+    let boot_start = Instant::now();
+    let srv2 = spawn_server_with_tailscale_bin(
+        make_config(&data_dir, &lock_dir, true, HostMode::Normal, "inst-r2"),
+        None,
+        Some(flaky_bin),
+    )
+    .await
+    .expect("spawn srv2");
+    let (health_st, _) = send_http(srv2.port(), "GET", "/api/health", None, None, None, None).await;
+    assert_eq!(health_st, StatusCode::OK);
+    assert!(
+        boot_start.elapsed() < Duration::from_secs(2),
+        "startup must remain non-blocking while tailscale restore retries"
+    );
+
+    let ts_port2 = wait_for_tailscale_enabled(&srv2, Duration::from_secs(6)).await;
+    let (st, _) = send_http(
+        ts_port2,
+        "GET",
+        "/api/snapshot",
+        Some(MAGIC_DNS),
+        Some(MAGIC_ORIGIN),
+        Some(&mobile_token),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    srv2.shutdown().await;
     let _ = fs::remove_dir_all(&root);
 }

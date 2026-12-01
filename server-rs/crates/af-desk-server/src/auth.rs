@@ -1,5 +1,6 @@
 use std::collections::HashSet;
 use std::net::IpAddr;
+use std::time::Instant;
 
 use bytes::Bytes;
 use http::header::{
@@ -88,6 +89,7 @@ pub struct VerifiedAttachSession {
     pub session_id: String,
     pub bound_origin: String,
     pub bound_host: String,
+    pub expires_at: Instant,
 }
 
 pub enum AuthDecision {
@@ -354,18 +356,22 @@ pub fn authorize_request_with_verifiers_and_mode(
         ));
     }
 
-    if let IngressMode::SshAttach { attach_port } = ingress_mode {
-        return authorize_ssh_attach_request(
-            parts,
-            is_ws_upgrade,
-            raw_host_header,
-            skip_csp,
-            verifiers,
-            *attach_port,
-        );
-    }
+    let standard_ingress = match ingress_mode {
+        IngressMode::SshAttach { attach_port } => {
+            return authorize_ssh_attach_request(
+                parts,
+                is_ws_upgrade,
+                raw_host_header,
+                skip_csp,
+                verifiers,
+                *attach_port,
+            );
+        }
+        IngressMode::Local => StandardIngress::Local,
+        IngressMode::TailscaleServe { host } => StandardIngress::TailscaleServe { host },
+    };
 
-    if matches!(ingress_mode, IngressMode::Local) {
+    if matches!(standard_ingress, StandardIngress::Local) {
         for name in FORBIDDEN_LOCAL_PROXY_HEADERS {
             if parts.headers.contains_key(*name) {
                 return AuthDecision::Respond(text_response(
@@ -379,8 +385,8 @@ pub fn authorize_request_with_verifiers_and_mode(
     }
 
     let raw_host = raw_host_header.unwrap_or("");
-    let normalized_host = match ingress_mode {
-        IngressMode::Local => {
+    let normalized_host = match standard_ingress {
+        StandardIngress::Local => {
             let norm = normalize_host_header(raw_host);
             let host_name = hostname_of(&norm);
             if norm.is_empty() || !is_loopback_host(&host_name) {
@@ -393,7 +399,7 @@ pub fn authorize_request_with_verifiers_and_mode(
             }
             norm
         }
-        IngressMode::TailscaleServe { host: expected_host } => {
+        StandardIngress::TailscaleServe { host: expected_host } => {
             let norm = normalize_host_header_with_default_port(raw_host, 443);
             let norm_expected = normalize_host_header_with_default_port(expected_host, 443);
             if norm.is_empty() || norm_expected.is_empty() || norm != norm_expected {
@@ -406,7 +412,6 @@ pub fn authorize_request_with_verifiers_and_mode(
             }
             norm
         }
-        IngressMode::SshAttach { .. } => unreachable!(),
     };
 
     let mut origin_values = Vec::new();
@@ -423,8 +428,8 @@ pub fn authorize_request_with_verifiers_and_mode(
     }
     if !origin_values.is_empty() {
         let joined = origin_values.join(", ");
-        match ingress_mode {
-            IngressMode::Local => {
+        match standard_ingress {
+            StandardIngress::Local => {
                 if !joined.is_empty()
                     && (is_wildcard_origin_value(&joined)
                         || !config.allowed_origins.contains(&joined))
@@ -437,7 +442,7 @@ pub fn authorize_request_with_verifiers_and_mode(
                     ));
                 }
             }
-            IngressMode::TailscaleServe { host: expected_host } => {
+            StandardIngress::TailscaleServe { host: expected_host } => {
                 let norm_expected = normalize_host_header_with_default_port(expected_host, 443);
                 let expected_origin = format!("https://{norm_expected}");
                 if !joined.eq_ignore_ascii_case(&expected_origin) {
@@ -449,7 +454,6 @@ pub fn authorize_request_with_verifiers_and_mode(
                     ));
                 }
             }
-            IngressMode::SshAttach { .. } => unreachable!(),
         }
     }
 
@@ -457,7 +461,7 @@ pub fn authorize_request_with_verifiers_and_mode(
     let decoded_path = decode_hono_path(&resolved_path);
     let has_query_token = extract_query_param(parts.uri.query(), "token").is_some();
 
-    if matches!(ingress_mode, IngressMode::TailscaleServe { .. }) {
+    if matches!(standard_ingress, StandardIngress::TailscaleServe { .. }) {
         if matches_path_prefix(&decoded_path, "/mcp")
             || matches_path_prefix(&decoded_path, "/runner")
         {
@@ -521,20 +525,19 @@ pub fn authorize_request_with_verifiers_and_mode(
         ));
     }
 
-    let is_unauth_allowed_path = match ingress_mode {
-        IngressMode::Local => {
+    let is_unauth_allowed_path = match standard_ingress {
+        StandardIngress::Local => {
             PUBLIC_PATHS.contains(&decoded_path.as_str())
                 || PWA_FILES.contains(&decoded_path.as_str())
                 || AUTH_PATHS.contains(&decoded_path.as_str())
         }
-        IngressMode::TailscaleServe { .. } => matches!(
+        StandardIngress::TailscaleServe { .. } => matches!(
             decoded_path.as_str(),
             "/api/health"
                 | "/.well-known/afdesk/environment"
                 | "/api/auth/pair/exchange"
                 | "/api/auth/status"
         ),
-        IngressMode::SshAttach { .. } => unreachable!(),
     };
 
     if is_unauth_allowed_path {
@@ -666,6 +669,12 @@ pub fn authorize_request_with_verifiers_and_mode(
     }
 
     AuthDecision::Respond(unauthorized_response(parts, raw_host_header, skip_csp))
+}
+
+#[derive(Clone, Copy)]
+enum StandardIngress<'a> {
+    Local,
+    TailscaleServe { host: &'a str },
 }
 
 fn authorize_ssh_attach_request(

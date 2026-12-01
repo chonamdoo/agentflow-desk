@@ -104,6 +104,7 @@ pub struct Batch3Context<'a> {
     pub realtime: &'a Arc<Batch4State>,
     pub data_dir: &'a Path,
     pub host_state: &'a HostRuntimeState,
+    pub ingress_mode: &'a crate::auth::IngressMode,
     pub install_token: &'a str,
     pub version: &'a str,
     pub port: u16,
@@ -113,8 +114,6 @@ pub struct Batch3Context<'a> {
     pub body: &'a [u8],
 }
 
-static LOCAL_INGRESS: crate::auth::IngressMode = crate::auth::IngressMode::Local;
-
 impl<'a> Batch3Context<'a> {
     pub fn as_batch2(&self) -> Batch2Context<'a> {
         Batch2Context {
@@ -123,9 +122,10 @@ impl<'a> Batch3Context<'a> {
             server_state: None,
             tailscale_serve: None,
             ssh_attach: None,
-            ingress_mode: &LOCAL_INGRESS,
+            ingress_mode: self.ingress_mode,
             attach_session: None,
             origin: None,
+            peer_ip: None,
             bearer_token: None,
             tailscale_ingress_host: None,
             tailscale_authenticated: false,

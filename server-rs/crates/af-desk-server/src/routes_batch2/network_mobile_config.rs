@@ -3236,12 +3236,13 @@ fn handle_device_exchange(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
         .map(str::trim)
         .filter(|s| !s.is_empty());
 
+    let peer_key_owned = ctx.peer_ip.map(|ip| ip.to_string());
     match manager.exchange_code(DeviceExchangeInput {
         code,
         device_label,
         instance_id,
         origin: ctx.origin,
-        peer_key: ctx.origin,
+        peer_key: peer_key_owned.as_deref(),
     }) {
         Ok(success) => {
             let mut resp = with_no_store(json_response_opts(

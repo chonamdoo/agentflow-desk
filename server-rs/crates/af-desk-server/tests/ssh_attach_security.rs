@@ -6,9 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use af_desk_server::config::{
-    Config, DEFAULT_ATTACH_PORT, HostMode, resolve_attach_port,
-};
+use af_desk_server::config::{Config, DEFAULT_ATTACH_PORT, HostMode, resolve_attach_port};
 use af_desk_server::server::{RunningServer, spawn_server, spawn_server_with_tailscale_bin};
 use futures_util::{SinkExt, StreamExt};
 use http::header::{AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE, COOKIE, HOST, ORIGIN, SET_COOKIE};
@@ -221,7 +219,10 @@ async fn issue_and_exchange_attach(
     .await;
     assert_eq!(issue.status, StatusCode::OK, "issue body: {}", issue.text);
     assert_eq!(
-        issue.headers.get(CACHE_CONTROL).and_then(|v| v.to_str().ok()),
+        issue
+            .headers
+            .get(CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
         Some("no-store")
     );
     assert!(!issue.text.contains(TEST_TOKEN));
@@ -303,10 +304,7 @@ async fn attach_port_resolution_and_headless_gating() {
     assert_eq!(resolve_attach_port(None, None, 0).unwrap(), 0);
     assert_eq!(resolve_attach_port(Some(4427), None, 4317).unwrap(), 4427);
     assert_eq!(resolve_attach_port(Some(0), None, 4317).unwrap(), 0);
-    assert_eq!(
-        resolve_attach_port(None, Some("4527"), 4317).unwrap(),
-        4527
-    );
+    assert_eq!(resolve_attach_port(None, Some("4527"), 4317).unwrap(), 4527);
     assert_eq!(
         resolve_attach_port(Some(4627), Some("4527"), 4317).unwrap(),
         4627
@@ -387,8 +385,11 @@ async fn ssh_attach_e2e_auth_ws_tailscale_and_sign_out() {
     let root = temp_dir("e2e");
     let web_dir = root.join("web");
     fs::create_dir_all(&web_dir).expect("mkdir web");
-    fs::write(web_dir.join("index.html"), "<!doctype html><h1>AgentFlow</h1>")
-        .expect("write index");
+    fs::write(
+        web_dir.join("index.html"),
+        "<!doctype html><h1>AgentFlow</h1>",
+    )
+    .expect("write index");
     let state_file = root.join("ts-state.txt");
     let stub_bin = write_stateful_stub_tailscale(&root, MAGIC_DNS, &state_file);
 
@@ -492,7 +493,9 @@ async fn ssh_attach_e2e_auth_ws_tailscale_and_sign_out() {
     assert_eq!(hello["type"].as_str(), Some("hello"));
 
     ws.send(Message::Text(
-        json!({ "type": "ping", "id": "cd4-ping" }).to_string().into(),
+        json!({ "type": "ping", "id": "cd4-ping" })
+            .to_string()
+            .into(),
     ))
     .await
     .expect("send ping");
@@ -513,10 +516,8 @@ async fn ssh_attach_e2e_auth_ws_tailscale_and_sign_out() {
     )
     .await;
     assert_eq!(sign_out.status, StatusCode::OK);
-    let (_, clear_cookie) = extract_set_cookie(
-        &sign_out.headers,
-        &format!("codeden_attach_{attach_port}"),
-    );
+    let (_, clear_cookie) =
+        extract_set_cookie(&sign_out.headers, &format!("codeden_attach_{attach_port}"));
     assert!(clear_cookie.contains("Max-Age=0"), "clear: {clear_cookie}");
 
     let ws_closed = tokio::time::timeout(Duration::from_secs(2), async {
@@ -540,7 +541,7 @@ async fn ssh_attach_e2e_auth_ws_tailscale_and_sign_out() {
 
 #[tokio::test]
 async fn ssh_attach_rejects_install_token_replay_expiry_bad_origin_wrong_instance_and_post_restart_cookie()
-{
+ {
     let root = temp_dir("negatives");
     let data_dir = root.join("data");
     let lock_dir = root.join("lock");
@@ -563,7 +564,7 @@ async fn ssh_attach_rejects_install_token_replay_expiry_bad_origin_wrong_instanc
     )
     .await
     .expect("spawn srv1");
-    let (attach_port, used_code, exchanged1, cookie_pair) =
+    let (attach_port, used_code, _exchanged1, cookie_pair) =
         issue_and_exchange_attach(&srv1, FORWARD_HOST, FORWARD_ORIGIN).await;
     let local_auth = format!("Bearer {TEST_TOKEN}");
     let install_cookie = format!("codeden_token_{}={TEST_TOKEN}", srv1.port());
@@ -601,7 +602,11 @@ async fn ssh_attach_rejects_install_token_replay_expiry_bad_origin_wrong_instanc
         ),
     ] {
         let res = send_req(attach_port, "GET", &path, &headers, None).await;
-        assert_eq!(res.status, StatusCode::UNAUTHORIZED, "install token on {path}");
+        assert_eq!(
+            res.status,
+            StatusCode::UNAUTHORIZED,
+            "install token on {path}"
+        );
         assert!(res.headers.get(SET_COOKIE).is_none());
     }
 
@@ -613,7 +618,10 @@ async fn ssh_attach_rejects_install_token_replay_expiry_bad_origin_wrong_instanc
         Some(&json!({})),
     )
     .await;
-    let code_tok_reject = issue_for_tok_reject.json["code"].as_str().unwrap().to_string();
+    let code_tok_reject = issue_for_tok_reject.json["code"]
+        .as_str()
+        .unwrap()
+        .to_string();
 
     let ex_with_bearer = send_req(
         attach_port,
@@ -784,7 +792,6 @@ async fn ssh_attach_rejects_install_token_replay_expiry_bad_origin_wrong_instanc
     .await;
     assert_eq!(after_revoke.status, StatusCode::UNAUTHORIZED);
 
-    let _ = exchanged1;
     srv1.shutdown().await;
 
     let srv2 = spawn_server(
@@ -883,7 +890,10 @@ async fn per_ingress_security_matrix_across_local_ssh_attach_and_tailscale_remot
     )
     .await;
     assert_eq!(ts_exchange.status, StatusCode::OK, "{}", ts_exchange.text);
-    let mobile_token = ts_exchange.json["sessionToken"].as_str().unwrap().to_string();
+    let mobile_token = ts_exchange.json["sessionToken"]
+        .as_str()
+        .unwrap()
+        .to_string();
     let mobile_auth = format!("Bearer {mobile_token}");
 
     let local_headers = [("authorization", local_auth.as_str())];
@@ -900,12 +910,20 @@ async fn per_ingress_security_matrix_across_local_ssh_attach_and_tailscale_remot
 
     let local_mcp = send_req(srv.port(), "POST", "/mcp", &local_headers, Some(&json!({}))).await;
     assert_ne!(local_mcp.status, StatusCode::NOT_FOUND);
-    let attach_mcp = send_req(attach_port, "POST", "/mcp", &attach_headers, Some(&json!({}))).await;
+    let attach_mcp = send_req(
+        attach_port,
+        "POST",
+        "/mcp",
+        &attach_headers,
+        Some(&json!({})),
+    )
+    .await;
     assert_eq!(attach_mcp.status, StatusCode::NOT_FOUND);
     let ts_mcp = send_req(ts_port, "POST", "/mcp", &ts_headers, Some(&json!({}))).await;
     assert_eq!(ts_mcp.status, StatusCode::NOT_FOUND);
 
-    let local_runner_status = send_req(srv.port(), "GET", "/runner/status", &local_headers, None).await;
+    let local_runner_status =
+        send_req(srv.port(), "GET", "/runner/status", &local_headers, None).await;
     assert_eq!(local_runner_status.status, StatusCode::OK);
     for path in ["/runner", "/runner/status"] {
         let a = send_req(attach_port, "GET", path, &attach_headers, None).await;
@@ -914,7 +932,8 @@ async fn per_ingress_security_matrix_across_local_ssh_attach_and_tailscale_remot
         assert_eq!(t.status, StatusCode::NOT_FOUND, "ts {path}");
     }
 
-    let local_shutdown_unauth = send_req(srv.port(), "POST", "/api/shutdown", &[], Some(&json!({}))).await;
+    let local_shutdown_unauth =
+        send_req(srv.port(), "POST", "/api/shutdown", &[], Some(&json!({}))).await;
     assert_eq!(local_shutdown_unauth.status, StatusCode::UNAUTHORIZED);
     let attach_shutdown = send_req(
         attach_port,
@@ -939,11 +958,23 @@ async fn per_ingress_security_matrix_across_local_ssh_attach_and_tailscale_remot
     assert_eq!(local_secrets.status, StatusCode::OK);
     for (method, path, body) in [
         ("GET", "/api/secrets", None),
-        ("PUT", "/api/secrets/test.key", Some(json!({ "value": "x" }))),
+        (
+            "PUT",
+            "/api/secrets/test.key",
+            Some(json!({ "value": "x" })),
+        ),
         ("PUT", "/api/network", Some(json!({ "enabled": true }))),
-        ("POST", "/api/network/password", Some(json!({ "password": "secret-password" }))),
+        (
+            "POST",
+            "/api/network/password",
+            Some(json!({ "password": "secret-password" })),
+        ),
         ("GET", "/api/files?path=/etc/hosts", None),
-        ("PUT", "/api/files", Some(json!({ "path": "/tmp/a", "content": "x" }))),
+        (
+            "PUT",
+            "/api/files",
+            Some(json!({ "path": "/tmp/a", "content": "x" })),
+        ),
         ("GET", "/api/directories?path=/tmp", None),
         ("GET", "/api/fs/list?path=/tmp", None),
     ] {
@@ -951,6 +982,21 @@ async fn per_ingress_security_matrix_across_local_ssh_attach_and_tailscale_remot
         assert_eq!(a.status, StatusCode::NOT_FOUND, "attach {method} {path}");
         let t = send_req(ts_port, method, path, &ts_headers, body.as_ref()).await;
         assert_eq!(t.status, StatusCode::FORBIDDEN, "ts {method} {path}");
+    }
+
+    for (method, path) in [
+        ("GET", "/api/./secrets"),
+        ("GET", "/api/x/../secrets"),
+        ("GET", "/api/%73ecrets"),
+        ("GET", "/api/secrets/"),
+        ("OPTIONS", "/mcp"),
+    ] {
+        let bypass = send_req(attach_port, method, path, &attach_headers, None).await;
+        assert_eq!(
+            bypass.status,
+            StatusCode::NOT_FOUND,
+            "ssh-attach normalization bypass {method} {path}"
+        );
     }
 
     let local_put_net = send_req(

@@ -63,7 +63,7 @@ use crate::routes_wave0::{
 use crate::shadow_log::ShadowLogger;
 use crate::ssh_attach::SshAttachManager;
 use crate::static_web::{WellKnownContext, try_handle_static_web, try_handle_well_known};
-use crate::tailscale_serve::TailscaleServeManager;
+use crate::tailscale_serve::{DEFAULT_RESTORE_RETRY_DELAYS, TailscaleServeManager};
 
 const RESUME_SHUTDOWN_DELAY: Duration = Duration::from_millis(50);
 const DRAIN_CONNECTIONS_TIMEOUT: Duration = Duration::from_secs(2);
@@ -324,7 +324,7 @@ impl ServerState {
         let listener = TcpListener::bind(("127.0.0.1", attach_port)).await?;
         let bound_port = listener.local_addr()?.port();
         let (stop_tx, stop_rx) = watch::channel(false);
-        let task = tokio::spawn(serve_tailscale_ingress(
+        let task = tokio::spawn(serve_ingress_listener(
             listener,
             Arc::clone(state),
             IngressMode::SshAttach {
@@ -335,12 +335,26 @@ impl ServerState {
         ));
         state.ssh_attach.set_listener_handle(bound_port, stop_tx, task);
 
-        if state.data_dir.is_some() {
-            let paired_count = state.batch2_state.mobile_session_count();
-            let _ = state
+        if state.data_dir.is_some()
+            && state
                 .tailscale_serve
-                .restore_desired_serve(Arc::clone(state), paired_count)
-                .await;
+                .read_desired_state()
+                .is_some_and(|desired| desired.desired)
+        {
+            let restore_state = Arc::clone(state);
+            let shutdown_rx = state.shutdown_tx.subscribe();
+            tokio::spawn(async move {
+                let paired_count = restore_state.batch2_state.mobile_session_count();
+                let _ = restore_state
+                    .tailscale_serve
+                    .restore_desired_serve(
+                        Arc::clone(&restore_state),
+                        paired_count,
+                        shutdown_rx,
+                        DEFAULT_RESTORE_RETRY_DELAYS,
+                    )
+                    .await;
+            });
         }
         Ok(())
     }
@@ -795,7 +809,7 @@ where
     Ok(())
 }
 
-pub async fn serve_tailscale_ingress(
+pub async fn serve_ingress_listener(
     listener: TcpListener,
     state: Arc<ServerState>,
     ingress_mode: IngressMode,
@@ -1389,9 +1403,16 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> AsyncWrite for ProxyStr
     }
 }
 
+struct AttachWsWatch {
+    session_id: String,
+    expires_at: Instant,
+    revoke_rx: tokio::sync::broadcast::Receiver<String>,
+}
+
 struct LifecycleCall {
     parts: http::request::Parts,
     body: Incoming,
+    peer_ip: IpAddr,
     req_id: u64,
     chunk_watch: ChunkSizeWatch,
     max_body_bytes: usize,
@@ -1446,6 +1467,7 @@ async fn run_lifecycle_call(
     let args = OwnedDispatchArgs {
         parts: call.parts,
         body_bytes,
+        peer_ip: call.peer_ip,
         decoded_path: call.decoded_path,
         set_cookie: call.set_cookie,
         strip_query_token: call.strip_query_token,
@@ -1471,7 +1493,7 @@ struct ConnCtx {
     framing_active: Arc<AtomicBool>,
     pre_response_1xx: PreResponse1xx,
     ws_tunnel_tx: mpsc::UnboundedSender<WsTunnel>,
-    native_ws_tx: mpsc::UnboundedSender<(NativeWsFuture, Option<String>)>,
+    native_ws_tx: mpsc::UnboundedSender<(NativeWsFuture, Option<AttachWsWatch>)>,
     body_drain_tx: mpsc::UnboundedSender<(Incoming, usize)>,
     lifecycle_tx: mpsc::UnboundedSender<LifecycleCall>,
     req_seq: Arc<AtomicU64>,
@@ -1621,30 +1643,41 @@ pub async fn handle_connection_with_mode<S: AsyncRead + AsyncWrite + Unpin + Sen
             _ = tunnel.run() => {}
             _ = wait_for_shutdown_signal(&mut shutdown_rx) => {}
         }
-    } else if let Ok((ws_fut, ws_session_id)) = native_ws_rx.try_recv()
+    } else if let Ok((ws_fut, mut attach_ws_watch)) = native_ws_rx.try_recv()
         && !*shutdown_rx.borrow()
     {
-        let mut revoke_rx = ws_session_id
-            .as_ref()
-            .map(|_| state.ssh_attach.subscribe_revocations());
         tokio::select! {
             _ = ws_fut => {}
             _ = wait_for_shutdown_signal(&mut shutdown_rx) => {}
             _ = async {
-                match (ws_session_id.as_deref(), revoke_rx.as_mut()) {
-                    (Some(sid), Some(rx)) => {
-                        loop {
-                            match rx.recv().await {
-                                Ok(revoked_id) if revoked_id == "*" || revoked_id == sid => break,
-                                Ok(_) => {}
-                                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                                    break;
+                match attach_ws_watch.as_mut() {
+                    Some(watch) => {
+                        let deadline = tokio::time::Instant::from_std(watch.expires_at);
+                        tokio::select! {
+                            _ = tokio::time::sleep_until(deadline) => {}
+                            _ = async {
+                                loop {
+                                    match watch.revoke_rx.recv().await {
+                                        Ok(revoked_id)
+                                            if revoked_id == "*" || revoked_id == watch.session_id =>
+                                        {
+                                            break;
+                                        }
+                                        Ok(_) => {}
+                                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                                            if !state.ssh_attach.is_session_active(&watch.session_id) {
+                                                break;
+                                            }
+                                        }
+                                        Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                                            break;
+                                        }
+                                    }
                                 }
-                                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-                            }
+                            } => {}
                         }
                     }
-                    _ => std::future::pending::<()>().await,
+                    None => std::future::pending::<()>().await,
                 }
             } => {}
         }
@@ -1784,6 +1817,7 @@ fn dispatch_service_request(
     let _ = ctx.lifecycle_tx.send(LifecycleCall {
         parts,
         body,
+        peer_ip: ctx.peer_ip,
         req_id,
         chunk_watch: ctx.chunk_watch.clone(),
         max_body_bytes,
@@ -2020,6 +2054,7 @@ async fn handle_http_request(
             .send(LifecycleCall {
                 parts,
                 body,
+                peer_ip,
                 req_id,
                 chunk_watch: ctx.chunk_watch.clone(),
                 max_body_bytes,
@@ -2154,6 +2189,26 @@ async fn handle_http_request(
             }
             return Ok(resp);
         }
+        let pre_ws_watch = if let Some(attach_sess) = auth_parts.attach_session.as_ref() {
+            let revoke_rx = state.ssh_attach.subscribe_revocations();
+            if !state.ssh_attach.is_session_active(&attach_sess.session_id) {
+                let resp = boxed_response(json_error_opts(
+                    StatusCode::UNAUTHORIZED,
+                    "sign_in_required",
+                    "Desktop attach session required",
+                    csp_host,
+                    skip_csp,
+                ));
+                return Ok(ws_rejected_response(resp, is_head));
+            }
+            Some(AttachWsWatch {
+                session_id: attach_sess.session_id.clone(),
+                expires_at: attach_sess.expires_at,
+                revoke_rx,
+            })
+        } else {
+            None
+        };
         if let Some(db) = state.db.as_ref()
             && let Some((resp, fut_opt)) = try_handle_batch4_ws(Batch4WsParams {
                 parts: &parts,
@@ -2169,8 +2224,7 @@ async fn handle_http_request(
             })
         {
             if let Some(fut) = fut_opt {
-                let ws_session_id = auth_parts.attach_session.as_ref().map(|s| s.session_id.clone());
-                let _ = ctx.native_ws_tx.send((fut, ws_session_id));
+                let _ = ctx.native_ws_tx.send((fut, pre_ws_watch));
             }
             return Ok(resp);
         }
@@ -2197,6 +2251,7 @@ async fn handle_http_request(
     let args = OwnedDispatchArgs {
         parts,
         body_bytes,
+        peer_ip,
         decoded_path: auth_parts.decoded_path,
         set_cookie: auth_parts.set_cookie,
         strip_query_token: auth_parts.strip_query_token,
@@ -2217,6 +2272,7 @@ async fn handle_http_request(
 struct OwnedDispatchArgs {
     parts: http::request::Parts,
     body_bytes: Bytes,
+    peer_ip: IpAddr,
     decoded_path: String,
     set_cookie: Option<String>,
     strip_query_token: bool,
@@ -2283,6 +2339,7 @@ async fn dispatch_authenticated(
     let OwnedDispatchArgs {
         parts,
         body_bytes,
+        peer_ip,
         decoded_path,
         set_cookie,
         strip_query_token,
@@ -2465,6 +2522,7 @@ async fn dispatch_authenticated(
             ingress_mode: &ingress_mode,
             attach_session: attach_session.as_ref(),
             origin: origin_header,
+            peer_ip: Some(peer_ip),
             bearer_token,
             tailscale_ingress_host,
             tailscale_authenticated,
@@ -2504,6 +2562,7 @@ async fn dispatch_authenticated(
             realtime: &state.batch4_state,
             data_dir,
             host_state: &state.host_state,
+            ingress_mode: &ingress_mode,
             install_token: &state.auth.token,
             version: &state.config.version,
             port: state.auth.port,

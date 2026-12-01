@@ -295,11 +295,7 @@ impl Config {
     }
 
     pub fn effective_attach_port(&self) -> u16 {
-        match self.attach_port {
-            Some(p) => p,
-            None if self.port == 0 => 0,
-            None => DEFAULT_ATTACH_PORT,
-        }
+        resolve_attach_port(self.attach_port, None, self.port).unwrap_or(DEFAULT_ATTACH_PORT)
     }
 }
 
@@ -316,10 +312,11 @@ pub fn resolve_attach_port(
             .parse::<u16>()
             .map_err(|_| ConfigError::InvalidPort(raw.to_string()));
     }
-    if main_port == 0 {
-        return Ok(0);
-    }
-    Ok(DEFAULT_ATTACH_PORT)
+    Ok(if main_port == 0 {
+        0
+    } else {
+        DEFAULT_ATTACH_PORT
+    })
 }
 
 fn resolve_optional_path(cli: Option<PathBuf>, env_var: &str) -> Option<PathBuf> {

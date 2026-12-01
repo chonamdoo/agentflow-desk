@@ -18,9 +18,16 @@ use tokio::sync::{Mutex as AsyncMutex, watch};
 use url::Url;
 
 use crate::auth::IngressMode;
-use crate::server::{MAX_CONCURRENT_CONNECTIONS, ServerState, serve_tailscale_ingress};
+use crate::server::{MAX_CONCURRENT_CONNECTIONS, ServerState, serve_ingress_listener};
 
 pub const DEFAULT_TAILSCALE_SERVE_PORT: u16 = 443;
+pub const DEFAULT_RESTORE_RETRY_DELAYS: &[Duration] = &[
+    Duration::from_millis(150),
+    Duration::from_millis(300),
+    Duration::from_millis(600),
+    Duration::from_millis(1200),
+    Duration::from_millis(2400),
+];
 const TAILSCALE_COMMAND_TIMEOUT: Duration = Duration::from_millis(3500);
 const TAILSCALE_SERVE_TIMEOUT: Duration = Duration::from_millis(15000);
 const TAILSCALE_PORT_PROBE_TIMEOUT: Duration = Duration::from_millis(300);
@@ -331,11 +338,20 @@ impl TailscaleServeManager {
         Some(parsed)
     }
 
-    fn write_desired_state(&self, state: TailscaleServeDesiredState) {
+    fn write_desired_state(
+        &self,
+        state: TailscaleServeDesiredState,
+    ) -> Result<(), TailscaleServeError> {
         let Some(path) = self.desired_file_path() else {
-            return;
+            return Ok(());
         };
-        let _ = write_json_atomic_durable(&path, &state, true);
+        write_json_atomic_durable(&path, &state, true).map_err(|err| {
+            TailscaleServeError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "tailscale_desired_persist_failed",
+                format!("Failed to persist Tailscale Serve desired state: {err}"),
+            )
+        })
     }
 
     fn read_owner_file(&self) -> Option<TailscaleServeOwner> {
@@ -1171,14 +1187,23 @@ impl TailscaleServeManager {
                 .await
                     == ServeRootHolder::Ours
             {
+                if let Err(err) = self.write_desired_state(TailscaleServeDesiredState {
+                    desired: true,
+                    serve_port: snap.serve_port,
+                }) {
+                    if let Ok(mut guard) = self.runtime.lock() {
+                        guard.last_error = Some(TailscaleLastError {
+                            code: err.code.to_string(),
+                            message: err.message.clone(),
+                        });
+                        guard.last_error_serve_port = Some(snap.serve_port);
+                    }
+                    return Err(err);
+                }
                 if let Ok(mut guard) = self.runtime.lock() {
                     guard.last_error = None;
                     guard.last_error_serve_port = None;
                 }
-                self.write_desired_state(TailscaleServeDesiredState {
-                    desired: true,
-                    serve_port: snap.serve_port,
-                });
                 let state = if paired_device_count > 0 {
                     "paired_active"
                 } else {
@@ -1220,12 +1245,23 @@ impl TailscaleServeManager {
         let res = self
             .enable_inner(server_state, serve_port, paired_device_count)
             .await;
-        match &res {
-            Ok(_) => {
-                self.write_desired_state(TailscaleServeDesiredState {
+        match res {
+            Ok(status) => {
+                if let Err(err) = self.write_desired_state(TailscaleServeDesiredState {
                     desired: true,
                     serve_port,
-                });
+                }) {
+                    let _ = self.teardown_active().await;
+                    if let Ok(mut guard) = self.runtime.lock() {
+                        guard.last_error = Some(TailscaleLastError {
+                            code: err.code.to_string(),
+                            message: err.message.clone(),
+                        });
+                        guard.last_error_serve_port = Some(serve_port);
+                    }
+                    return Err(err);
+                }
+                Ok(status)
             }
             Err(err) => {
                 if let Ok(mut guard) = self.runtime.lock() {
@@ -1235,9 +1271,9 @@ impl TailscaleServeManager {
                     });
                     guard.last_error_serve_port = Some(serve_port);
                 }
+                Err(err)
             }
         }
-        res
     }
 
     async fn enable_inner(
@@ -1340,7 +1376,7 @@ impl TailscaleServeManager {
         let ingress_mode = IngressMode::TailscaleServe {
             host: expected_host.clone(),
         };
-        let task = tokio::spawn(serve_tailscale_ingress(
+        let task = tokio::spawn(serve_ingress_listener(
             listener,
             server_state,
             ingress_mode,
@@ -1484,10 +1520,19 @@ impl TailscaleServeManager {
             .map(|snap| snap.serve_port)
             .or_else(|| self.read_desired_state().map(|s| s.serve_port))
             .unwrap_or(DEFAULT_TAILSCALE_SERVE_PORT);
-        self.write_desired_state(TailscaleServeDesiredState {
+        if let Err(err) = self.write_desired_state(TailscaleServeDesiredState {
             desired: false,
             serve_port: desired_port,
-        });
+        }) {
+            if let Ok(mut guard) = self.runtime.lock() {
+                guard.last_error = Some(TailscaleLastError {
+                    code: err.code.to_string(),
+                    message: err.message.clone(),
+                });
+                guard.last_error_serve_port = Some(desired_port);
+            }
+            return Err(err);
+        }
         let err_opt = self.teardown_active().await;
         if let Some(err) = err_opt {
             if let Ok(mut guard) = self.runtime.lock() {
@@ -1510,6 +1555,8 @@ impl TailscaleServeManager {
         &self,
         server_state: Arc<ServerState>,
         paired_device_count: u32,
+        mut shutdown_rx: watch::Receiver<bool>,
+        retry_delays: &[Duration],
     ) -> bool {
         let Some(desired_state) = self.read_desired_state() else {
             return false;
@@ -1517,9 +1564,48 @@ impl TailscaleServeManager {
         if !desired_state.desired {
             return false;
         }
-        self.enable(server_state, desired_state.serve_port, paired_device_count)
-            .await
-            .is_ok()
+
+        let mut retry_idx = 0usize;
+        loop {
+            if *shutdown_rx.borrow() {
+                return false;
+            }
+            if !self
+                .read_desired_state()
+                .is_some_and(|current| current.desired)
+            {
+                return false;
+            }
+            match self
+                .enable(
+                    Arc::clone(&server_state),
+                    desired_state.serve_port,
+                    paired_device_count,
+                )
+                .await
+            {
+                Ok(_) => return true,
+                Err(err) => {
+                    eprintln!(
+                        "af-desk-server: tailscale serve auto-restore failed ({}): {}",
+                        err.code, err.message
+                    );
+                    if !is_transient_restore_error(err.code) || retry_idx >= retry_delays.len() {
+                        return false;
+                    }
+                    let delay = retry_delays[retry_idx];
+                    retry_idx += 1;
+                    tokio::select! {
+                        _ = tokio::time::sleep(delay) => {}
+                        changed = shutdown_rx.changed() => {
+                            if changed.is_err() || *shutdown_rx.borrow() {
+                                return false;
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     pub async fn shutdown(&self) {
@@ -1606,6 +1692,18 @@ impl TailscaleServeManager {
         self.remove_owner_file_if_matches(serve_port, ingress_port);
         None
     }
+}
+
+fn is_transient_restore_error(code: &str) -> bool {
+    matches!(
+        code,
+        "tailscale_not_running"
+            | "tailscale_timeout"
+            | "tailscale_unavailable"
+            | "tailscale_status_failed"
+            | "tailscale_status_invalid"
+            | "tailscale_serve_failed"
+    )
 }
 
 pub(crate) fn write_json_atomic_durable<T: Serialize>(

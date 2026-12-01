@@ -665,6 +665,7 @@ pub struct Batch2Context<'a> {
     pub ingress_mode: &'a crate::auth::IngressMode,
     pub attach_session: Option<&'a crate::auth::VerifiedAttachSession>,
     pub origin: Option<&'a str>,
+    pub peer_ip: Option<std::net::IpAddr>,
     pub bearer_token: Option<&'a str>,
     pub tailscale_ingress_host: Option<&'a str>,
     pub tailscale_authenticated: bool,

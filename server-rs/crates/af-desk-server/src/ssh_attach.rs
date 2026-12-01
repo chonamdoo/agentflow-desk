@@ -14,7 +14,6 @@ use uuid::Uuid;
 use crate::auth::VerifiedAttachSession;
 use crate::config::HostMode;
 
-pub const DEFAULT_SSH_ATTACH_PORT: u16 = 4327;
 pub const SSH_ATTACH_SESSION_TTL_SECS: u64 = 43_200;
 pub const DEFAULT_DEVICE_CODE_TTL_SECS: u64 = 120;
 const MIN_DEVICE_CODE_TTL_SECS: u64 = 1;
@@ -59,10 +58,8 @@ pub struct DeviceExchangeInput<'a> {
 }
 
 pub struct DeviceExchangeSuccess {
-    pub token: String,
     pub set_cookie: String,
     pub response: DeviceExchangeResponse,
-    pub device_record: Value,
 }
 
 #[derive(Debug, Clone)]
@@ -95,16 +92,13 @@ impl SshAttachError {
 
 struct ActiveAttachGrant {
     code_digest: [u8; 32],
-    instance_id: String,
     default_label: Option<String>,
     expires_at: Instant,
 }
 
 struct AttachSessionRecord {
     token_digest: [u8; 32],
-    token_hash_hex: String,
     label: String,
-    instance_id: String,
     bound_origin: String,
     bound_host: String,
     created_at: String,
@@ -197,17 +191,13 @@ impl SshAttachManager {
     }
 
     pub async fn shutdown(&self) {
-        let handle = self
-            .runtime
-            .lock()
-            .ok()
-            .and_then(|mut rt| {
-                rt.active_grants.clear();
-                rt.sessions.clear();
-                rt.consecutive_failures = 0;
-                rt.burned_until = None;
-                rt.listener.take()
-            });
+        let handle = self.runtime.lock().ok().and_then(|mut rt| {
+            rt.active_grants.clear();
+            rt.sessions.clear();
+            rt.consecutive_failures = 0;
+            rt.burned_until = None;
+            rt.listener.take()
+        });
         let _ = self.revoked_tx.send("*".to_string());
         if let Some(mut handle) = handle {
             let _ = handle.stop_tx.send(true);
@@ -236,9 +226,7 @@ impl SshAttachManager {
         }
         let ttl = match ttl_secs {
             None => DEFAULT_DEVICE_CODE_TTL_SECS,
-            Some(secs)
-                if (MIN_DEVICE_CODE_TTL_SECS..=MAX_DEVICE_CODE_TTL_SECS).contains(&secs) =>
-            {
+            Some(secs) if (MIN_DEVICE_CODE_TTL_SECS..=MAX_DEVICE_CODE_TTL_SECS).contains(&secs) => {
                 secs
             }
             Some(_) => {
@@ -280,7 +268,6 @@ impl SshAttachManager {
             grant_id,
             ActiveAttachGrant {
                 code_digest,
-                instance_id: self.instance_id.clone(),
                 default_label: label
                     .map(|s| s.trim().to_string())
                     .filter(|s| !s.is_empty()),
@@ -398,12 +385,12 @@ impl SshAttachManager {
 
         let trimmed_code = input.code.trim();
         let mut matched_id: Option<String> = None;
-        if trimmed_code.starts_with(DEVICE_CODE_PREFIX) && trimmed_code.len() > DEVICE_CODE_PREFIX.len()
+        if trimmed_code.starts_with(DEVICE_CODE_PREFIX)
+            && trimmed_code.len() > DEVICE_CODE_PREFIX.len()
         {
             let candidate_digest = sha256_digest(trimmed_code.as_bytes());
             for (id, grant) in &rt.active_grants {
-                let code_ok = bool::from(grant.code_digest.ct_eq(&candidate_digest));
-                if code_ok && grant.instance_id == self.instance_id {
+                if bool::from(grant.code_digest.ct_eq(&candidate_digest)) {
                     matched_id = Some(id.clone());
                 }
             }
@@ -445,12 +432,12 @@ impl SshAttachManager {
 
         let token = format!("{ATTACH_TOKEN_PREFIX}{}", generate_random_b64url(32)?);
         let token_digest = sha256_digest(token.as_bytes());
-        let token_hash_hex = encode_hex(&token_digest);
         let session_id = Uuid::new_v4().to_string();
         let now_utc = Utc::now();
         let created_at = now_utc.to_rfc3339_opts(SecondsFormat::Millis, true);
-        let expires_at_iso = (now_utc + chrono::Duration::seconds(SSH_ATTACH_SESSION_TTL_SECS as i64))
-            .to_rfc3339_opts(SecondsFormat::Millis, true);
+        let expires_at_iso = (now_utc
+            + chrono::Duration::seconds(SSH_ATTACH_SESSION_TTL_SECS as i64))
+        .to_rfc3339_opts(SecondsFormat::Millis, true);
         let expires_at_inst = now + Duration::from_secs(SSH_ATTACH_SESSION_TTL_SECS);
         let label = input
             .device_label
@@ -465,31 +452,18 @@ impl SshAttachManager {
             session_id.clone(),
             AttachSessionRecord {
                 token_digest,
-                token_hash_hex: token_hash_hex.clone(),
-                label: label.clone(),
-                instance_id: self.instance_id.clone(),
+                label,
                 bound_origin: origin.to_string(),
                 bound_host,
-                created_at: created_at.clone(),
+                created_at,
                 expires_at_iso: expires_at_iso.clone(),
                 expires_at: expires_at_inst,
             },
         );
 
         let set_cookie = format_set_attach_cookie(attach_port, &token);
-        let device_record = json!({
-            "id": session_id,
-            "tokenHash": token_hash_hex,
-            "label": label,
-            "scope": "desktop:attach",
-            "boundHost": origin,
-            "instanceId": self.instance_id,
-            "createdAt": created_at,
-            "expiresAt": expires_at_iso,
-        });
 
         Ok(DeviceExchangeSuccess {
-            token,
             set_cookie,
             response: DeviceExchangeResponse {
                 session_id,
@@ -499,7 +473,6 @@ impl SshAttachManager {
                 instance_id: self.instance_id.clone(),
                 server_version: self.version.clone(),
             },
-            device_record,
         })
     }
 
@@ -517,16 +490,28 @@ impl SshAttachManager {
         rt.sessions.retain(|_, s| s.expires_at > now);
         let mut matched: Option<VerifiedAttachSession> = None;
         for (id, record) in &rt.sessions {
-            let token_ok = bool::from(record.token_digest.ct_eq(&candidate_digest));
-            if token_ok && record.instance_id == self.instance_id {
+            if bool::from(record.token_digest.ct_eq(&candidate_digest)) {
                 matched = Some(VerifiedAttachSession {
                     session_id: id.clone(),
                     bound_origin: record.bound_origin.clone(),
                     bound_host: record.bound_host.clone(),
+                    expires_at: record.expires_at,
                 });
             }
         }
         matched
+    }
+
+    pub fn is_session_active(&self, session_id: &str) -> bool {
+        if !self.is_enabled() {
+            return false;
+        }
+        let now = Instant::now();
+        let Ok(mut rt) = self.runtime.lock() else {
+            return false;
+        };
+        rt.sessions.retain(|_, s| s.expires_at > now);
+        rt.sessions.contains_key(session_id)
     }
 
     pub fn revoke_session(&self, session_id: &str) -> bool {
@@ -558,7 +543,6 @@ impl SshAttachManager {
             .iter()
             .map(|(id, rec)| {
                 let is_current = current_session_id == Some(id.as_str());
-                let _ = &rec.token_hash_hex;
                 json!({
                     "id": id,
                     "label": rec.label,
@@ -649,16 +633,6 @@ fn sha256_digest(bytes: &[u8]) -> [u8; 32] {
     let mut hasher = Sha256::new();
     hasher.update(bytes);
     hasher.finalize().into()
-}
-
-fn encode_hex(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for &byte in bytes {
-        out.push(HEX[(byte >> 4) as usize] as char);
-        out.push(HEX[(byte & 0x0f) as usize] as char);
-    }
-    out
 }
 
 fn generate_random_b64url(len: usize) -> Result<String, SshAttachError> {
