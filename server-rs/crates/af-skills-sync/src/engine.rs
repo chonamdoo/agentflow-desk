@@ -12,9 +12,7 @@ use crate::clock::now_ms;
 use crate::config::SyncConfig;
 use crate::error::SyncError;
 use crate::paths::CachePaths;
-use crate::state::{
-    AcceptedChannel, AppliedRelease, ErrorRecord, RejectedRelease, SyncState, identity_key,
-};
+use crate::state::{AcceptedChannel, AppliedRelease, ErrorRecord, RejectedRelease, SyncState};
 use crate::transport::McpTransport;
 use crate::verify::{
     self, VerifiedChannel, VerifiedRelease, check_bytes, check_files_match_manifest,
@@ -200,6 +198,10 @@ impl SyncEngine {
             Ok(done) if done.succeeded_with(&["removed", "absent"])
         );
         if removed {
+            if matches!(&outcome, Ok(done) if done.status().as_deref() == Some("removed")) {
+                let reason = if recorded { "revoked" } else { "lag_removal" };
+                state.record_removal(release, reason, now_ms());
+            }
             state.applied.remove(name);
             report.removed.push(release.to_string());
         } else {
@@ -450,9 +452,8 @@ fn accept_revision(
     channel_name: &str,
     channel: &VerifiedChannel,
 ) -> Result<BTreeSet<String>, SyncError> {
-    let key = identity_key(channel_name, &channel.signer);
     let mut revoked_ever: BTreeSet<String> = BTreeSet::new();
-    if let Some(accepted) = state.channels.get(&key) {
+    if let Some(accepted) = state.channels.get(channel_name) {
         revoked_ever.extend(accepted.revoked_ever.iter().cloned());
         if channel.revision < accepted.revision {
             return Err(SyncError::rejected(
@@ -464,7 +465,7 @@ fn accept_revision(
             ));
         }
         if channel.revision == accepted.revision {
-            if channel.state_digest != accepted.state_digest {
+            if accepted.conflicted || channel.state_digest != accepted.state_digest {
                 return Err(SyncError::rejected(
                     "revision_conflict",
                     format!(
@@ -478,7 +479,7 @@ fn accept_revision(
     }
     revoked_ever.extend(channel.revoked.iter().cloned());
     state.channels.insert(
-        key,
+        channel_name.to_string(),
         AcceptedChannel {
             revision: channel.revision,
             state_digest: channel.state_digest.clone(),
@@ -486,6 +487,7 @@ fn accept_revision(
             active: channel.active.clone(),
             revoked: channel.revoked.iter().cloned().collect(),
             revoked_ever: revoked_ever.iter().cloned().collect(),
+            conflicted: false,
             accepted_at_ms: now_ms(),
         },
     );

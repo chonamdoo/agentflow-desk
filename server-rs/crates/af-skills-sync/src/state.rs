@@ -8,12 +8,10 @@ use serde::{Deserialize, Serialize};
 use crate::error::SyncError;
 use crate::paths::CachePaths;
 
-pub const STATE_SCHEMA: u32 = 2;
-const LEGACY_SCHEMA: u32 = 1;
-
-pub fn identity_key(channel: &str, signer: &str) -> String {
-    format!("{channel}|{signer}")
-}
+pub const STATE_SCHEMA: u32 = 3;
+const SCHEMA_PER_SERVER: u32 = 1;
+const SCHEMA_PER_SIGNER: u32 = 2;
+const REMOVAL_HISTORY: usize = 50;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
@@ -25,7 +23,40 @@ pub struct AcceptedChannel {
     pub revoked: Vec<String>,
     #[serde(default)]
     pub revoked_ever: Vec<String>,
+    #[serde(default)]
+    pub conflicted: bool,
     pub accepted_at_ms: u64,
+}
+
+impl AcceptedChannel {
+    fn merge(&mut self, other: Self) {
+        let mut union: Vec<String> = self
+            .revoked_ever
+            .iter()
+            .chain(other.revoked_ever.iter())
+            .cloned()
+            .collect();
+        union.sort();
+        union.dedup();
+        let tied = other.revision == self.revision;
+        let diverged = tied && other.state_digest != self.state_digest;
+        let conflicted = tied && (self.conflicted || other.conflicted || diverged);
+        if other.revision > self.revision {
+            *self = other;
+        }
+        self.revoked_ever = union;
+        if tied {
+            self.conflicted = conflicted;
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct RemovalRecord {
+    pub release: String,
+    pub reason: String,
+    pub at_ms: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -60,6 +91,8 @@ pub struct SyncState {
     pub rejected: Vec<RejectedRelease>,
     #[serde(default)]
     pub revocations_done: Vec<String>,
+    #[serde(default)]
+    pub removals: Vec<RemovalRecord>,
     pub last_error: Option<ErrorRecord>,
     pub last_sync_at_ms: Option<u64>,
     pub last_ok_at_ms: Option<u64>,
@@ -74,6 +107,7 @@ impl Default for SyncState {
             applied: BTreeMap::new(),
             rejected: Vec::new(),
             revocations_done: Vec::new(),
+            removals: Vec::new(),
             last_error: None,
             last_sync_at_ms: None,
             last_ok_at_ms: None,
@@ -93,7 +127,7 @@ impl SyncState {
         let state: Self = serde_json::from_slice(&bytes).map_err(|err| unreadable(&file, err))?;
         match state.schema {
             STATE_SCHEMA => Ok(state),
-            LEGACY_SCHEMA => Ok(state.migrated_from_legacy()),
+            SCHEMA_PER_SERVER | SCHEMA_PER_SIGNER => Ok(state.migrated()),
             other => Err(SyncError::State(format!(
                 "{} has schema {other}, this build reads schema {STATE_SCHEMA}",
                 file.display()
@@ -101,26 +135,22 @@ impl SyncState {
         }
     }
 
-    fn migrated_from_legacy(mut self) -> Self {
+    fn migrated(mut self) -> Self {
+        let from_server = self.schema == SCHEMA_PER_SERVER;
         let legacy = std::mem::take(&mut self.channels);
         for (old_key, mut entry) in legacy {
-            let channel = old_key.rsplit('|').next().unwrap_or_default();
-            entry.revoked_ever = entry.revoked.clone();
-            let key = identity_key(channel, &entry.signer);
-            match self.channels.get_mut(&key) {
-                Some(kept) if kept.revision >= entry.revision => {
-                    kept.revoked_ever.extend(entry.revoked_ever);
-                    kept.revoked_ever.sort();
-                    kept.revoked_ever.dedup();
-                }
-                Some(kept) => {
-                    entry.revoked_ever.extend(kept.revoked_ever.clone());
-                    entry.revoked_ever.sort();
-                    entry.revoked_ever.dedup();
-                    *kept = entry;
-                }
+            let channel = if from_server {
+                entry.revoked_ever = entry.revoked.clone();
+                old_key.rsplit('|').next()
+            } else {
+                old_key.split('|').next()
+            }
+            .unwrap_or_default()
+            .to_string();
+            match self.channels.get_mut(&channel) {
+                Some(kept) => kept.merge(entry),
                 None => {
-                    self.channels.insert(key, entry);
+                    self.channels.insert(channel, entry);
                 }
             }
         }
@@ -128,13 +158,19 @@ impl SyncState {
         self
     }
 
+    pub fn record_removal(&mut self, release: &str, reason: &str, at_ms: u64) {
+        self.removals.push(RemovalRecord {
+            release: release.to_string(),
+            reason: reason.to_string(),
+            at_ms,
+        });
+        if self.removals.len() > REMOVAL_HISTORY {
+            self.removals.remove(0);
+        }
+    }
+
     pub fn accepted_for_channel(&self, channel: &str) -> Option<&AcceptedChannel> {
-        let prefix = format!("{channel}|");
-        self.channels
-            .iter()
-            .filter(|(key, _)| key.starts_with(&prefix))
-            .map(|(_, accepted)| accepted)
-            .max_by_key(|accepted| accepted.revision)
+        self.channels.get(channel)
     }
 
     pub fn save(&self, paths: &CachePaths) -> Result<(), SyncError> {

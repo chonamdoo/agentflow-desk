@@ -80,6 +80,8 @@ pub struct Fixture {
     pub store: PathBuf,
     pub private_key: PathBuf,
     pub public_key: PathBuf,
+    second: Mutex<Option<(PathBuf, PathBuf)>>,
+    using_second: std::sync::atomic::AtomicBool,
 }
 
 impl Fixture {
@@ -93,6 +95,8 @@ impl Fixture {
             store: root.join("store"),
             private_key: root.join("dev.key"),
             public_key: root.join("dev.pub"),
+            second: Mutex::new(None),
+            using_second: std::sync::atomic::AtomicBool::new(false),
             root,
         };
         fs::create_dir_all(&fixture.data_dir).expect("data dir");
@@ -114,6 +118,48 @@ impl Fixture {
             "--out-public",
             path_str(&self.public_key),
         ]);
+    }
+
+    pub fn current_key(&self) -> PathBuf {
+        if self.using_second.load(Ordering::SeqCst) {
+            return self
+                .second
+                .lock()
+                .expect("lock")
+                .clone()
+                .expect("second key")
+                .0;
+        }
+        self.private_key.clone()
+    }
+
+    pub fn second_public(&self) -> VerifyingKey {
+        let mut second = self.second.lock().expect("lock");
+        if second.is_none() {
+            let private = self.root.join("second.key");
+            let public = self.root.join("second.pub");
+            ok_cli(&[
+                "key",
+                "generate",
+                "--out-private",
+                path_str(&private),
+                "--out-public",
+                path_str(&public),
+            ]);
+            *second = Some((private, public));
+        }
+        VerifyingKey::read(&second.as_ref().expect("second").1).expect("second public key")
+    }
+
+    pub fn sign_with_second_key(&self, enabled: bool) {
+        if enabled {
+            self.second_public();
+        }
+        self.using_second.store(enabled, Ordering::SeqCst);
+    }
+
+    pub fn both_anchors(&self) -> TrustAnchors {
+        TrustAnchors::from_keys(vec![self.public(), self.second_public()])
     }
 
     pub fn public(&self) -> VerifyingKey {
@@ -163,7 +209,7 @@ impl Fixture {
             "--version",
             version,
             "--key",
-            path_str(&self.private_key),
+            path_str(&self.current_key()),
         ]);
     }
 
@@ -174,6 +220,7 @@ impl Fixture {
 
     pub fn activate(&self, specs: &[&str], expect_revision: u64, signed: bool) {
         let expect = expect_revision.to_string();
+        let key = self.current_key();
         let mut args = vec![
             "channel",
             "set",
@@ -185,7 +232,7 @@ impl Fixture {
             &expect,
         ];
         if signed {
-            args.extend(["--key", path_str(&self.private_key)]);
+            args.extend(["--key", path_str(&key)]);
         }
         for spec in specs {
             args.extend(["--set", spec]);
@@ -195,6 +242,7 @@ impl Fixture {
 
     pub fn revoke(&self, release: &str, replace_with: Option<&str>, expect_revision: u64) {
         let expect = expect_revision.to_string();
+        let key = self.current_key();
         let mut args = vec![
             "channel",
             "revoke",
@@ -209,7 +257,7 @@ impl Fixture {
             "--expect-revision",
             &expect,
             "--key",
-            path_str(&self.private_key),
+            path_str(&key),
         ];
         if let Some(replacement) = replace_with {
             args.extend(["--replace-with", replacement]);
@@ -230,12 +278,12 @@ impl Fixture {
             "--expect-revision",
             &expect_revision.to_string(),
             "--key",
-            path_str(&self.private_key),
+            path_str(&self.current_key()),
         ]);
     }
 
     pub fn signing_key(&self) -> af_skill_bundle::store::keys::SigningKey {
-        af_skill_bundle::store::keys::SigningKey::read(&self.private_key).expect("signing key")
+        af_skill_bundle::store::keys::SigningKey::read(&self.current_key()).expect("signing key")
     }
 
     pub fn write_stdio_config_for_store(&self, store_spelling: &str) {

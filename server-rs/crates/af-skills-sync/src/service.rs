@@ -47,6 +47,14 @@ pub struct AppliedView {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct RemovedView {
+    pub release: String,
+    pub reason: String,
+    pub at: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ErrorView {
     pub code: String,
     pub message: String,
@@ -60,6 +68,7 @@ pub struct StatusView {
     pub server: Option<String>,
     pub channel: Option<String>,
     pub last_accepted_revision: Option<u64>,
+    pub last_signer: Option<String>,
     pub last_sync_at: Option<String>,
     pub state: &'static str,
     pub reason: Option<String>,
@@ -67,6 +76,7 @@ pub struct StatusView {
     pub ttl_ms: Option<u64>,
     pub trusted_keys: Vec<String>,
     pub applied: Vec<AppliedView>,
+    pub removed: Vec<RemovedView>,
     pub rejected: Vec<RejectedRelease>,
 }
 
@@ -176,6 +186,7 @@ impl SkillsSync {
             server: None,
             channel: None,
             last_accepted_revision: None,
+            last_signer: None,
             last_sync_at: None,
             state: "disabled",
             reason: None,
@@ -183,6 +194,7 @@ impl SkillsSync {
             ttl_ms: None,
             trusted_keys: self.anchors.key_ids(),
             applied: Vec::new(),
+            removed: Vec::new(),
             rejected: Vec::new(),
         };
         if let Ok(state) = &state {
@@ -220,9 +232,9 @@ impl SkillsSync {
                 return;
             }
         };
-        view.last_accepted_revision = state
-            .accepted_for_channel(&config.channel)
-            .map(|accepted| accepted.revision);
+        let accepted = state.accepted_for_channel(&config.channel);
+        view.last_accepted_revision = accepted.map(|accepted| accepted.revision);
+        view.last_signer = accepted.map(|accepted| accepted.signer.clone());
         if let Some(refusal) = self.anchors.refusal() {
             view.state = "error";
             view.reason = Some(refusal);
@@ -324,6 +336,15 @@ fn fill_from_state(view: &mut StatusView, state: &SyncState) {
             name: name.clone(),
             release: applied.release.clone(),
             at: iso(applied.at_ms),
+        })
+        .collect();
+    view.removed = state
+        .removals
+        .iter()
+        .map(|removal| RemovedView {
+            release: removal.release.clone(),
+            reason: removal.reason.clone(),
+            at: iso(removal.at_ms),
         })
         .collect();
     view.rejected = state.rejected.clone();
