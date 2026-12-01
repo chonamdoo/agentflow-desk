@@ -151,7 +151,7 @@ const USAGE: &str = "usage: af --version | af kit assets --list | af boundary --
                      | af review show [--seq <n>] [--run <uuidv7>|--worktree int-<run>] \
                      | af handoff schema | af render --task <id> [--run <uuidv7>|--worktree int-<run>] \
                      | af hook <name> [--host <host>] \
-                     | af host normalize|capabilities --host <claude|generic> \
+                     | af host normalize|capabilities --host <claude|codex|omp|pi|agy|generic> \
                      | af host collect --host <h> [--exit-code N|--signal N] \
                      | af host transcript --host <h> --transcript <path> --since <t> --until <t> \
                      | af decl check <kind> <path> | af decl profile <id> [--stack <id>] \
@@ -358,7 +358,7 @@ fn is_hook(words: &[&str]) -> bool {
     match words {
         ["hook", name] => HOOK_NAMES.contains(name),
         ["hook", name, "--host", host] => {
-            HOOK_NAMES.contains(name) && ["claude", "codex", "omp", "pi"].contains(host)
+            HOOK_NAMES.contains(name) && ["claude", "codex", "omp", "pi", "agy"].contains(host)
         }
         _ => false,
     }

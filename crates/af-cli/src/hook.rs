@@ -45,7 +45,7 @@ use af_boundary::{LIFECYCLE_EXEMPT, OWN_ABORT, PROTECTED_BRANCHES, repo, spool};
 use af_core::ledger::Record;
 use af_core::record::Payload;
 use af_host::Host;
-use af_host::decision::{Verdict, decision_out};
+use af_host::decision::{HookOutput, Verdict, decision_out};
 use af_host::event::{EventKind, HostEvent, ToolClass};
 use af_install::kitjson::{Installed, KitRecord, Layout};
 use serde_json::{Map, Value, json};
@@ -3597,7 +3597,7 @@ fn comment_checker(host: Host, event: &HostEvent, raw: &[u8], diag: &mut HookDia
     let wanted = match host {
         Host::Claude | Host::Omp | Host::Pi => EventKind::PostTool,
         Host::Codex => EventKind::PreTool,
-        Host::Generic => {
+        Host::Agy | Host::Generic => {
             diag.push(DiagSpec {
                 verdict_category: Some(VerdictCategory::Observed),
                 reason_code: Some(ReasonCode::CommentCheckerAllowed),
@@ -3909,8 +3909,37 @@ fn note(name: &str, why: &str) {
     );
 }
 
-/// Run one hook; returns (stdout, exit code). Never fails.
+/// Run one hook; returns (stdout, exit code). Never fails. An agy hook
+/// always answers with JSON (`decision` is a required field there), so every
+/// path that judged nothing says `allow` on a PreToolUse hook and `{}` on any
+/// other.
 pub fn run(name: &str, host_flag: Option<&str>) -> (String, u8) {
+    let (stdout, code) = run_judged(name, host_flag);
+    if host_flag == Some(Host::Agy.name()) && stdout.is_empty() && code == 0 {
+        return (af_host::agy::fallback_output(name), 0);
+    }
+    (stdout, code)
+}
+
+fn agy_stop_output(raw: &Result<Vec<u8>, String>, verdict: &Verdict) -> HookOutput {
+    let state = raw
+        .as_ref()
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Value>(bytes).ok())
+        .and_then(|value| value.as_object().map(af_host::agy::stop_state))
+        .unwrap_or_default();
+    let notice = match verdict {
+        Verdict::StopNote(text) => Some(text.as_str()),
+        _ => None,
+    };
+    HookOutput {
+        exit_code: 0,
+        stdout: af_host::agy::stop_output(notice, state),
+        stderr: String::new(),
+    }
+}
+
+fn run_judged(name: &str, host_flag: Option<&str>) -> (String, u8) {
     let mut diag = HookDiag::new(name);
     if let Some(h) = host_flag {
         diag.set_host(Host::parse(h).unwrap_or(Host::Generic).name(), None);
@@ -4150,7 +4179,11 @@ pub fn run(name: &str, host_flag: Option<&str>) -> (String, u8) {
     if verdict == Verdict::JudgeError {
         note(name, "the boundary inputs could not be read");
     }
-    let out = decision_out(host, event.event, &verdict);
+    let out = if host == Host::Agy && event.event == EventKind::Stop {
+        agy_stop_output(&raw, &verdict)
+    } else {
+        decision_out(host, event.event, &verdict)
+    };
     let _ = io::stderr().lock().write_all(out.stderr.as_bytes());
     if out.exit_code == 0 && !out.stdout.is_empty() && emit_submitted(&out.stdout, &mut diag) {
         diag.finish(&verdict, out.exit_code);

@@ -450,7 +450,7 @@ mod tests {
 
     #[test]
     fn only_known_hosts_parse() {
-        for host in ["claude", "codex", "omp", "pi", "generic"] {
+        for host in ["claude", "codex", "omp", "pi", "agy", "generic"] {
             assert!(parse(&["normalize", "--host", host]).is_some(), "{host}");
         }
         for host in ["unknown", "", "Claude"] {

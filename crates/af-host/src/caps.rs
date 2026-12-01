@@ -69,6 +69,8 @@ pub enum Placement {
     UserMessage,
     /// Codex `additionalContext` arrives as a developer message (measured).
     DeveloperMessage,
+    /// agy `injectSteps[].systemMessage` (design §8.3 agy delivery (5)).
+    SystemMessage,
     FooterAppend,
     StdoutPath,
 }
@@ -389,6 +391,46 @@ fn decl(host: Host) -> Decl {
             },
             delta: Vec::new(),
         },
+        Host::Agy => Decl {
+            provides: vec![
+                HOOK_EVENTS,
+                POST_TOOL_FAILURE_EVENT,
+                LOCAL_REGISTRATION_FILE,
+                SESSION_ID,
+                HEADLESS,
+            ],
+            registration: vec![Registration {
+                file: ".agents/hooks.json",
+                form: RegistrationForm::MachineLocal,
+                scope: RegistrationScope::Cwd,
+                local_only: false,
+                exclude_needed: true,
+                skill_links: Vec::new(),
+            }],
+            events: Events {
+                registered: vec![EventKind::PreTool],
+                declared: vec![
+                    EventKind::PreTool,
+                    EventKind::PostTool,
+                    EventKind::PostToolFailure,
+                    EventKind::Stop,
+                    EventKind::SessionStart,
+                ],
+            },
+            block_signal: Some("json_decision_deny"),
+            session_id: Some("payload"),
+            post_tool_result: Some("host_reported"),
+            usage: None,
+            inject: InjectRender {
+                placement: Placement::SystemMessage,
+                max_bytes: None,
+                reinject_on: Vec::new(),
+            },
+            delta: DEGRADED_DELTA
+                .into_iter()
+                .filter(|item| *item != "pre_block")
+                .collect(),
+        },
         Host::Omp => extension_decl(".omp/extensions/agent-flow-hooks.ts"),
         Host::Pi => extension_decl(".pi/extensions/agent-flow-hooks.ts"),
         Host::Generic => Decl {
@@ -425,7 +467,11 @@ pub fn capabilities(host: Host) -> Option<Capabilities> {
         registration: d.registration,
         events: d.events,
         command_tools: vocab.command_tools.to_vec(),
-        command_matcher: vocab.command_tools.join("|"),
+        command_matcher: if host == Host::Agy {
+            crate::agy::PRE_TOOL_MATCHER.to_owned()
+        } else {
+            vocab.command_tools.join("|")
+        },
         write_tools: vocab.write_tools.to_vec(),
         edit_tools: vocab.edit_tools.to_vec(),
         read_tools: vocab.read_tools.to_vec(),
@@ -455,8 +501,9 @@ mod tests {
             let caps = capabilities(host).unwrap();
             let vocab = vocabulary(host).unwrap();
             for event in &caps.events.declared {
+                let promoted = host == Host::Agy && *event == EventKind::PostToolFailure;
                 assert!(
-                    vocab.events.iter().any(|(_, kind)| kind == event),
+                    promoted || vocab.events.iter().any(|(_, kind)| kind == event),
                     "{host:?} {event:?}"
                 );
             }
@@ -466,6 +513,73 @@ mod tests {
         }
         let claude = capabilities(Host::Claude).unwrap();
         assert!(!claude.events.declared.contains(&EventKind::PromptSubmit));
+    }
+
+    #[test]
+    fn agy_declares_what_it_registers_and_no_more() {
+        let agy = capabilities(Host::Agy).unwrap();
+        assert_eq!(agy.events.registered, vec![EventKind::PreTool]);
+        assert_eq!(
+            agy.provides,
+            vec![
+                cap::HOOK_EVENTS,
+                cap::POST_TOOL_FAILURE_EVENT,
+                cap::LOCAL_REGISTRATION_FILE,
+                cap::SESSION_ID,
+                cap::HEADLESS,
+            ]
+        );
+        for missing in [
+            cap::POST_TOOL_OUTPUT,
+            cap::INJECT_RENDER_HOOK,
+            cap::TRANSCRIPT_USAGE,
+            cap::REVIEWER_ISOLATION,
+            cap::SUBAGENT_START_EVENT,
+            cap::PORTABLE_REGISTRATION,
+        ] {
+            assert!(!agy.provides.contains(&missing), "{missing}");
+        }
+        assert_eq!(agy.degraded_delta.len(), DEGRADED_DELTA.len() - 1);
+        assert!(!agy.degraded_delta.contains(&"pre_block"));
+        for item in [
+            "binding",
+            "stop_notice",
+            "render_reinject",
+            "r2",
+            "skill_export",
+        ] {
+            assert!(agy.degraded_delta.contains(&item), "{item}");
+        }
+        assert!(agy.inject_render.reinject_on.is_empty());
+        assert_eq!(agy.inject_render.max_bytes, None);
+        assert_eq!(agy.usage, None);
+        assert_eq!(agy.registration.len(), 1);
+        assert_eq!(agy.registration[0].file, ".agents/hooks.json");
+        assert!(agy.registration[0].exclude_needed && !agy.registration[0].local_only);
+    }
+
+    #[test]
+    fn the_agy_matcher_is_the_exact_alternation_of_its_tool_names() {
+        let agy = capabilities(Host::Agy).unwrap();
+        let mut names: Vec<&str> = Vec::new();
+        for list in [
+            &agy.command_tools,
+            &agy.write_tools,
+            &agy.edit_tools,
+            &agy.read_tools,
+        ] {
+            names.extend(list.iter().copied());
+        }
+        assert_eq!(agy.command_matcher, names.join("|"));
+        assert_eq!(agy.command_tools, vec!["run_command"]);
+    }
+
+    #[test]
+    fn only_agy_places_a_render_as_a_system_message() {
+        for host in KNOWN_HOSTS {
+            let placement = capabilities(host).unwrap().inject_render.placement;
+            assert_eq!(placement == Placement::SystemMessage, host == Host::Agy);
+        }
     }
 
     #[test]
@@ -481,6 +595,10 @@ mod tests {
         let codex = capabilities(Host::Codex).unwrap();
         assert!(codex.roles.session.available && codex.roles.worker.available);
         assert!(codex.roles.reviewer.available);
+        let agy = capabilities(Host::Agy).unwrap();
+        assert!(agy.roles.session.available);
+        assert!(!agy.roles.worker.available, "no post_tool_output");
+        assert!(!agy.roles.reviewer.available, "no isolation flags");
         for host in [Host::Omp, Host::Pi] {
             let ext = capabilities(host).unwrap();
             assert!(ext.roles.session.available && ext.roles.worker.available);
