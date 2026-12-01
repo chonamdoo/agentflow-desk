@@ -96,13 +96,13 @@ pub fn try_resources_list(catalog: &SkillCatalog, params: &Value) -> Option<Resu
 /// Serves `resources/read` for native SEP-2640 URIs, returning `None` for any other URI.
 pub fn try_resources_read(catalog: &SkillCatalog, params: &Value) -> Option<Result<Value, RpcErr>> {
     let uri = params.get("uri").and_then(Value::as_str)?;
-    let entry = catalog.get_by_native_uri(uri)?;
+    let file = catalog.get_file_by_native_uri(uri)?;
     Some(Ok(mark_cacheable(json!({
         "contents": [
             {
-                "uri": entry.native_uri,
-                "mimeType": "text/markdown",
-                "text": entry.raw_text
+                "uri": file.native_uri,
+                "mimeType": file.mime_type,
+                "text": file.raw_text
             }
         ]
     }))))
@@ -130,16 +130,21 @@ pub fn try_dispatch(
 }
 
 fn native_skill_json(entry: &PublishedSkillEntry) -> Value {
+    let resources: Vec<Value> = entry
+        .files
+        .iter()
+        .map(|file| {
+            json!({
+                "uri": file.native_uri,
+                "digest": file.digest,
+                "size": file.byte_len
+            })
+        })
+        .collect();
     json!({
         "uri": entry.native_uri,
         "frontmatter": entry.manifest,
-        "resources": [
-            {
-                "uri": entry.native_uri,
-                "digest": entry.digest,
-                "size": entry.byte_len
-            }
-        ]
+        "resources": resources
     })
 }
 

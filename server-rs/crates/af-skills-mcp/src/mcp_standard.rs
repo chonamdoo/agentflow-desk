@@ -122,15 +122,15 @@ pub fn handle_resources_read(catalog: &SkillCatalog, params: &Value) -> Result<V
             "Missing required string parameter 'uri'".to_string(),
         )
     })?;
-    let Some(entry) = catalog.get_by_uri(uri) else {
+    let Some(file) = catalog.get_file_by_uri(uri) else {
         return Err((-32602, format!("Unknown resource URI: {uri}")));
     };
     Ok(json!({
         "contents": [
             {
-                "uri": entry.uri,
-                "mimeType": "text/markdown",
-                "text": entry.raw_text
+                "uri": file.uri,
+                "mimeType": file.mime_type,
+                "text": file.raw_text
             }
         ]
     }))

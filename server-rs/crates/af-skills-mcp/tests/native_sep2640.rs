@@ -3,6 +3,7 @@
 mod common;
 
 use af_skills_mcp::beta_sep2640::{BETA_PROTOCOL_VERSION, CACHE_TTL_MS, SKILLS_EXTENSION_KEY};
+use af_skills_mcp::publish::load_embedded_publish_config;
 use af_skills_mcp::wire::{ProtocolMode, SkillsWireState};
 use common::{
     PROTOCOL_META_KEY, QA_LEGACY_URI, QA_NATIVE_URI, qa_summary_source, validate_cacheable,
@@ -59,18 +60,34 @@ fn discover_declares_resources_and_skills_extension_without_directory_read() {
 #[test]
 fn list_get_read_are_spec_shaped_and_bytes_match_advertised_digest() {
     let source = qa_summary_source();
+    let expected_total = load_embedded_publish_config().expect("publish config").len();
     for wire in wires() {
-        let list = call(&wire, "skills/list", json!({}));
-        validate_cacheable(&list["result"], CACHE_TTL_MS, "public").expect("list cacheable");
-        let skills = list["result"]["skills"].as_array().expect("skills");
-        assert_eq!(skills.len(), 1);
-        assert_eq!(skills[0]["uri"], QA_NATIVE_URI);
-        validate_native_skill(&skills[0], &source).expect("listed skill valid");
-        assert!(list["result"].get("nextCursor").is_none());
+        let mut all_skills = Vec::new();
+        let mut cursor: Option<String> = None;
+        loop {
+            let params = match &cursor {
+                Some(c) => json!({ "cursor": c }),
+                None => json!({}),
+            };
+            let list = call(&wire, "skills/list", params);
+            validate_cacheable(&list["result"], CACHE_TTL_MS, "public").expect("list cacheable");
+            let page = list["result"]["skills"].as_array().expect("skills");
+            all_skills.extend(page.iter().cloned());
+            cursor = list["result"]
+                .get("nextCursor")
+                .and_then(Value::as_str)
+                .map(ToString::to_string);
+            if cursor.is_none() {
+                break;
+            }
+        }
+        assert_eq!(all_skills.len(), expected_total);
+        assert_eq!(all_skills[0]["uri"], QA_NATIVE_URI);
+        validate_native_skill(&all_skills[0], &source).expect("listed skill valid");
 
         let got = call(&wire, "skills/get", json!({"uri": QA_NATIVE_URI}));
         validate_cacheable(&got["result"], CACHE_TTL_MS, "public").expect("get cacheable");
-        assert_eq!(got["result"]["skill"], skills[0]);
+        assert_eq!(got["result"]["skill"], all_skills[0]);
         assert!(got["result"].get("files").is_none());
         assert!(got["result"]["skill"].get("manifest").is_none());
 
@@ -82,7 +99,29 @@ fn list_get_read_are_spec_shaped_and_bytes_match_advertised_digest() {
         assert_eq!(contents[0]["mimeType"], "text/markdown");
         let text = contents[0]["text"].as_str().expect("text");
         assert_eq!(text, source);
-        verify_read_bytes(&skills[0]["resources"][0], text).expect("advertised bytes");
+        verify_read_bytes(&all_skills[0]["resources"][0], text).expect("advertised bytes");
+
+        let tdd = all_skills
+            .iter()
+            .find(|s| s["frontmatter"]["name"] == "tdd")
+            .expect("tdd skill published");
+        let tdd_resources = tdd["resources"].as_array().expect("tdd resources");
+        assert!(tdd_resources.len() >= 3);
+        let mocking_res = tdd_resources
+            .iter()
+            .find(|r| r["uri"] == "skill://desk/releases/1.0.0/tdd/references/mocking.md")
+            .expect("tdd mocking companion");
+        let mocking_read = call(
+            &wire,
+            "resources/read",
+            json!({"uri": mocking_res["uri"]}),
+        );
+        validate_cacheable(&mocking_read["result"], CACHE_TTL_MS, "public")
+            .expect("companion read cacheable");
+        let mocking_text = mocking_read["result"]["contents"][0]["text"]
+            .as_str()
+            .expect("mocking text");
+        verify_read_bytes(mocking_res, mocking_text).expect("companion bytes match digest");
     }
 }
 

@@ -300,6 +300,9 @@ fn happy_path_discover_list_get_read_with_matching_digest_and_size() {
     assert!(discover["capabilities"].get("tools").is_none());
     assert!(discover["capabilities"].get("prompts").is_none());
 
+    let expected_total = af_skills_mcp::publish::load_embedded_publish_config()
+        .expect("publish config")
+        .len();
     let list_response = server.rpc("skills/list", json!({}));
     assert_eq!(
         list_response.header("Content-Type"),
@@ -308,7 +311,21 @@ fn happy_path_discover_list_get_read_with_matching_digest_and_size() {
     let list = list_response.result();
     validate_cacheable(&list, CACHE_TTL_MS, "private").expect("list cacheable");
     let skill = list["skills"][0].clone();
-    assert_eq!(list["skills"].as_array().expect("skills").len(), 1);
+    let mut total_listed = list["skills"].as_array().expect("skills").len();
+    let mut cursor = list
+        .get("nextCursor")
+        .and_then(Value::as_str)
+        .map(ToString::to_string);
+    while let Some(c) = cursor {
+        let next = server.rpc("skills/list", json!({"cursor": c})).result();
+        validate_cacheable(&next, CACHE_TTL_MS, "private").expect("next page cacheable");
+        total_listed += next["skills"].as_array().expect("skills").len();
+        cursor = next
+            .get("nextCursor")
+            .and_then(Value::as_str)
+            .map(ToString::to_string);
+    }
+    assert_eq!(total_listed, expected_total);
     assert_eq!(skill["uri"], QA_NATIVE_URI);
     validate_native_skill(&skill, &source).expect("valid skill");
 

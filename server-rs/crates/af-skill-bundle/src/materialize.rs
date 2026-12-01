@@ -5,8 +5,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::SkillBundleError;
 use crate::fs_no_follow::{MAX_DESK_SKILL_MD_BYTES, read_regular_file_no_follow};
-use crate::lock::verify_release_bytes;
+use crate::lock::verify_release_files;
 use crate::registry::{ReviewedRelease, find_reviewed_release};
+use crate::store::paths::validate_rel_path;
+use crate::store::{MAX_TEXT_FILE_BYTES, SKILL_MD};
 use crate::tree::sha256_lower_hex;
 
 /// Target CLI surface for local skill materialization.
@@ -78,7 +80,7 @@ fn require_non_revoked_release(
     Ok(rel)
 }
 
-/// Materializes a reviewed `desk` release into `<cwd>/<active-client-dir>/<id>/SKILL.md`.
+/// Materializes a reviewed `desk` release into `<cwd>/<active-client-dir>/<id>/` and returns the `SKILL.md` path.
 pub fn materialize_release(
     client: ClientTarget,
     cwd: &Path,
@@ -86,12 +88,18 @@ pub fn materialize_release(
     version: &str,
 ) -> Result<PathBuf, SkillBundleError> {
     let rel = require_non_revoked_release(id, version)?;
-    let _ = verify_release_bytes(&rel.id, &rel.release, rel.raw_skill_md)?;
+    let _ = verify_release_files(&rel.id, &rel.release, &rel.files)?;
     let skill_dir = cwd.join(client.active_dir_rel(id));
     fs::create_dir_all(&skill_dir)?;
-    let target = skill_dir.join("SKILL.md");
-    fs::write(&target, rel.raw_skill_md)?;
-    Ok(target)
+    for &(rel_path, bytes) in &rel.files {
+        validate_rel_path(rel_path)?;
+        let target = skill_dir.join(rel_path);
+        if let Some(parent) = target.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(&target, bytes)?;
+    }
+    Ok(skill_dir.join(SKILL_MD))
 }
 
 fn collect_shadow_paths(
@@ -159,11 +167,36 @@ pub fn verify_materialized(
     version: &str,
 ) -> Result<MaterializeVerifyReport, SkillBundleError> {
     let rel = require_non_revoked_release(id, version)?;
-    let rel_str = client.active_rel_str(id);
-    let raw_bytes = read_regular_file_no_follow(cwd, &rel_str, MAX_DESK_SKILL_MD_BYTES)?;
-    let _ = verify_release_bytes(&rel.id, &rel.release, &raw_bytes)?;
-    let selected_sha256 = sha256_lower_hex(&raw_bytes);
-    let active_path = cwd.join(&rel_str);
+    let base_rel = client
+        .active_dir_rel(id)
+        .to_string_lossy()
+        .replace('\\', "/");
+    let mut loaded: Vec<(String, Vec<u8>)> = Vec::with_capacity(rel.release.files.len());
+    for file in &rel.release.files {
+        validate_rel_path(&file.rel_path)?;
+        let rel_str = format!("{base_rel}/{}", file.rel_path);
+        let max_bytes = if file.rel_path == SKILL_MD {
+            MAX_DESK_SKILL_MD_BYTES
+        } else {
+            MAX_TEXT_FILE_BYTES
+        };
+        let bytes = read_regular_file_no_follow(cwd, &rel_str, max_bytes)?;
+        loaded.push((file.rel_path.clone(), bytes));
+    }
+    let borrowed: Vec<(&str, &[u8])> = loaded
+        .iter()
+        .map(|(path, bytes)| (path.as_str(), bytes.as_slice()))
+        .collect();
+    let _ = verify_release_files(&rel.id, &rel.release, &borrowed)?;
+    let raw_skill_md = loaded
+        .iter()
+        .find(|(path, _)| path == SKILL_MD)
+        .map(|(_, bytes)| bytes.as_slice())
+        .ok_or_else(|| {
+            SkillBundleError::rejected("missing_skill_file", "Materialized SKILL.md missing")
+        })?;
+    let selected_sha256 = sha256_lower_hex(raw_skill_md);
+    let active_path = cwd.join(client.active_rel_str(id));
     let shadowed_by = collect_shadow_paths(client, cwd, home_dir, id, &active_path);
     if !shadowed_by.is_empty() {
         return Err(SkillBundleError::rejected(

@@ -49,8 +49,13 @@ fn copy_dir_recursive(src: &Path, dst: &Path) {
 
 #[test]
 fn embedded_reviewed_registry_matches_repo_lock_exactly() {
+    let root = repo_root();
+    let lock = read_skill_lock_file(&root.join("skills/skills.lock.json")).expect("read repo lock");
+    let expected_release_count: usize = lock.skills.iter().map(|s| s.releases.len()).sum();
+
     let releases = reviewed_releases().expect("registry self-verifies");
-    assert_eq!(releases.len(), 1);
+    assert_eq!(releases.len(), expected_release_count);
+    assert!(releases.len() >= 72);
     let qa = &releases[0];
     assert_eq!(qa.id, "qa-summary");
     assert_eq!(qa.release.version, "1.0.0");
@@ -69,9 +74,26 @@ fn embedded_reviewed_registry_matches_repo_lock_exactly() {
     );
     assert_eq!(qa.release.body.bytes, 1305);
 
-    let root = repo_root();
-    let lock = read_skill_lock_file(&root.join("skills/skills.lock.json")).expect("read repo lock");
     verify_lock_against_repo(&root, &lock, Some(&lock)).expect("verify repo lock");
+
+    let store_tmp = temp_dir("store-intake-all");
+    let stage_root = store_tmp.join("staged");
+    let store = af_skill_bundle::store::SkillStore::new(store_tmp.join("store"));
+    for entry in &lock.skills {
+        for rel in &entry.releases {
+            let staged_dir = stage_root.join(&entry.id);
+            copy_dir_recursive(&root.join(&rel.source.path), &staged_dir);
+            store
+                .add_release(&staged_dir, &rel.version, Default::default())
+                .unwrap_or_else(|err| {
+                    panic!(
+                        "desk release {}@{} failed ADR-0010 store publish gate: {err}",
+                        entry.id, rel.version
+                    )
+                });
+        }
+    }
+    let _ = fs::remove_dir_all(&store_tmp);
 }
 
 #[test]

@@ -1,10 +1,23 @@
 use std::collections::BTreeMap;
 
-use af_skill_bundle::lock::verify_release_bytes;
+use af_skill_bundle::lock::verify_release_files;
 use af_skill_bundle::registry::{ReviewedRelease, reviewed_releases};
+use af_skill_bundle::store::SKILL_MD;
 use serde_json::{Map, Value, json};
 
 use crate::publish::load_embedded_publish_config;
+
+/// One verified file belonging to a published immutable skill release.
+#[derive(Debug, Clone)]
+pub struct PublishedSkillFile {
+    pub rel_path: String,
+    pub uri: String,
+    pub native_uri: String,
+    pub mime_type: String,
+    pub raw_text: String,
+    pub byte_len: u64,
+    pub digest: String,
+}
 
 /// Published immutable skill entry exposed over read-only MCP transports.
 #[derive(Debug, Clone)]
@@ -19,6 +32,7 @@ pub struct PublishedSkillEntry {
     pub byte_len: u64,
     pub digest: String,
     pub manifest: Map<String, Value>,
+    pub files: Vec<PublishedSkillFile>,
 }
 
 /// Verified immutable catalog of published desk skills.
@@ -35,9 +49,26 @@ pub type SkillPage<'a> = (Vec<&'a PublishedSkillEntry>, Option<String>);
 /// RPC error pair `(code, message)`.
 pub type RpcErr = (i64, String);
 
+/// Builds the canonical immutable URI for one file of a reviewed desk skill release.
+pub fn canonical_resource_uri(id: &str, version: &str, rel_path: &str) -> String {
+    format!("skill://desk/{id}/{version}/{rel_path}")
+}
+
 /// Builds the canonical immutable URI for a reviewed desk skill release.
 pub fn canonical_skill_uri(id: &str, version: &str) -> String {
-    format!("skill://desk/{id}/{version}/SKILL.md")
+    canonical_resource_uri(id, version, SKILL_MD)
+}
+
+/// Returns the MIME type for a plain-text skill file path.
+pub fn text_mime_type_for(rel_path: &str) -> &'static str {
+    let extension = rel_path.rsplit_once('.').map(|(_, ext)| ext);
+    match extension {
+        Some(ext) if ext.eq_ignore_ascii_case("md") || ext.eq_ignore_ascii_case("markdown") => {
+            "text/markdown"
+        }
+        Some(ext) if ext.eq_ignore_ascii_case("json") => "application/json",
+        _ => "text/plain",
+    }
 }
 
 /// Builds the SEP-2640 native URI of one file of a release.
@@ -106,14 +137,62 @@ impl SkillCatalog {
                     "Published skill {pub_id}@{pub_ver} is revoked and cannot be served"
                 ));
             }
-            let parsed = verify_release_bytes(&found.id, &found.release, found.raw_skill_md)
+            let parsed = verify_release_files(&found.id, &found.release, &found.files)
                 .map_err(|e| format!("Embedded release failed verification: {e}"))?;
             let raw_text = std::str::from_utf8(found.raw_skill_md)
                 .map_err(|e| format!("SKILL.md UTF-8 error: {e}"))?
                 .to_string();
             let uri = canonical_skill_uri(&found.id, &found.release.version);
-            let digest = format!("sha256:{}", found.release.files[0].sha256);
+            let skill_md_lock = found
+                .release
+                .files
+                .iter()
+                .find(|f| f.rel_path == SKILL_MD)
+                .ok_or_else(|| format!("Locked SKILL.md missing for {pub_id}@{pub_ver}"))?;
+            let digest = format!("sha256:{}", skill_md_lock.sha256);
             let native_uri = native_skill_uri(&found.release.version, &parsed.name);
+
+            let bytes_by_path: BTreeMap<&str, &'static [u8]> =
+                found.files.iter().copied().collect();
+            let mut ordered_locked: Vec<&_> = found
+                .release
+                .files
+                .iter()
+                .filter(|f| f.rel_path == SKILL_MD)
+                .collect();
+            ordered_locked.extend(
+                found
+                    .release
+                    .files
+                    .iter()
+                    .filter(|f| f.rel_path != SKILL_MD),
+            );
+            let mut files = Vec::with_capacity(ordered_locked.len());
+            for locked in ordered_locked {
+                let raw = bytes_by_path.get(locked.rel_path.as_str()).ok_or_else(|| {
+                    format!(
+                        "Embedded file '{}' missing for {pub_id}@{pub_ver}",
+                        locked.rel_path
+                    )
+                })?;
+                let file_text = std::str::from_utf8(raw)
+                    .map_err(|e| format!("File '{}' UTF-8 error: {e}", locked.rel_path))?
+                    .to_string();
+                files.push(PublishedSkillFile {
+                    rel_path: locked.rel_path.clone(),
+                    uri: canonical_resource_uri(&found.id, &found.release.version, &locked.rel_path),
+                    native_uri: native_resource_uri(
+                        &found.release.version,
+                        &parsed.name,
+                        &locked.rel_path,
+                    ),
+                    mime_type: text_mime_type_for(&locked.rel_path).to_string(),
+                    raw_text: file_text,
+                    byte_len: locked.bytes,
+                    digest: format!("sha256:{}", locked.sha256),
+                });
+            }
+
             let entry = PublishedSkillEntry {
                 uri: uri.clone(),
                 native_uri,
@@ -122,9 +201,10 @@ impl SkillCatalog {
                 name: parsed.name.clone(),
                 description: parsed.description.clone(),
                 raw_text,
-                byte_len: found.release.files[0].bytes,
+                byte_len: skill_md_lock.bytes,
                 digest,
                 manifest: parsed.raw_frontmatter,
+                files,
             };
             if allowlist_by_uri.insert(uri.clone(), entry).is_none() {
                 ordered_uris.push(uri);
@@ -186,11 +266,27 @@ impl SkillCatalog {
         self.allowlist_by_uri.get(uri)
     }
 
+    /// Looks up any locked file strictly by its exact canonical URI.
+    pub fn get_file_by_uri(&self, uri: &str) -> Option<&PublishedSkillFile> {
+        self.allowlist_by_uri
+            .values()
+            .flat_map(|entry| entry.files.iter())
+            .find(|file| file.uri == uri)
+    }
+
     /// Looks up a skill strictly by its exact native SEP-2640 URI.
     pub fn get_by_native_uri(&self, uri: &str) -> Option<&PublishedSkillEntry> {
         self.allowlist_by_uri
             .values()
             .find(|entry| entry.native_uri == uri)
+    }
+
+    /// Looks up any locked file strictly by its exact native SEP-2640 URI.
+    pub fn get_file_by_native_uri(&self, uri: &str) -> Option<&PublishedSkillFile> {
+        self.allowlist_by_uri
+            .values()
+            .flat_map(|entry| entry.files.iter())
+            .find(|file| file.native_uri == uri)
     }
 
     /// Looks up a skill by ID and optional version, failing closed on missing or ambiguous matches.
@@ -235,6 +331,19 @@ pub fn parse_optional_cursor(params: &Value) -> Result<Option<&str>, RpcErr> {
 
 /// Renders the shared progressive-disclosure summary object for one skill.
 pub fn skill_summary_json(entry: &PublishedSkillEntry) -> Value {
+    let files: Vec<Value> = entry
+        .files
+        .iter()
+        .map(|file| {
+            json!({
+                "uri": file.uri,
+                "relPath": file.rel_path,
+                "mimeType": file.mime_type,
+                "bytes": file.byte_len,
+                "digest": file.digest
+            })
+        })
+        .collect();
     json!({
         "uri": entry.uri,
         "id": entry.id,
@@ -242,20 +351,26 @@ pub fn skill_summary_json(entry: &PublishedSkillEntry) -> Value {
         "version": entry.version,
         "description": entry.description,
         "manifest": entry.manifest,
-        "files": [
-            {
-                "uri": entry.uri,
-                "relPath": "SKILL.md",
-                "mimeType": "text/markdown",
-                "bytes": entry.byte_len,
-                "digest": entry.digest
-            }
-        ]
+        "files": files
     })
 }
 
-/// Renders the shared inline verified `SKILL.md` payload for one skill.
+/// Renders the shared inline verified payload for one skill.
 pub fn skill_inline_payload_json(entry: &PublishedSkillEntry) -> Value {
+    let files: Vec<Value> = entry
+        .files
+        .iter()
+        .map(|file| {
+            json!({
+                "uri": file.uri,
+                "relPath": file.rel_path,
+                "mimeType": file.mime_type,
+                "bytes": file.byte_len,
+                "digest": file.digest,
+                "text": file.raw_text
+            })
+        })
+        .collect();
     json!({
         "resultType": "inline",
         "ttlMs": 300_000,
@@ -267,16 +382,7 @@ pub fn skill_inline_payload_json(entry: &PublishedSkillEntry) -> Value {
             "version": entry.version,
             "description": entry.description,
             "manifest": entry.manifest,
-            "files": [
-                {
-                    "uri": entry.uri,
-                    "relPath": "SKILL.md",
-                    "mimeType": "text/markdown",
-                    "bytes": entry.byte_len,
-                    "digest": entry.digest,
-                    "text": entry.raw_text
-                }
-            ]
+            "files": files
         }
     })
 }

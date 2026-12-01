@@ -13,6 +13,8 @@ use af_skill_bundle::tree::sha256_lower_hex;
 #[cfg(feature = "sep2640-beta")]
 use af_skills_mcp::beta_sep2640::{BETA_PROTOCOL_VERSION, SKILLS_EXTENSION_KEY};
 use af_skills_mcp::mcp_standard::DEFAULT_STANDARD_PROTOCOL_VERSION;
+#[cfg(feature = "sep2640-beta")]
+use af_skills_mcp::publish::load_embedded_publish_config;
 use af_skills_mcp::publish::{ClientConfigTarget, parse_cli_args};
 use af_skills_mcp::transport::serve_stdio;
 use af_skills_mcp::wire::{ProtocolMode, SkillsWireState};
@@ -281,14 +283,31 @@ fn sep2640_only_mode_preserves_strict_zero_tools_contract() {
     assert_eq!(init["result"]["protocolVersion"], BETA_PROTOCOL_VERSION);
     assert!(init["result"]["capabilities"].get("tools").is_none());
 
-    let list = wire
-        .dispatch_request(&json!({"jsonrpc":"2.0","id":3,"method":"skills/list"}))
-        .expect("skills/list");
-    let skills = list["result"]["skills"].as_array().expect("skills array");
-    assert_eq!(skills.len(), 1);
-    assert_eq!(list["result"]["resultType"], "complete");
-    assert_eq!(skills[0]["uri"], QA_SUMMARY_NATIVE_URI);
-    assert_eq!(skills[0]["resources"][0]["digest"], QA_SUMMARY_DIGEST);
+    let expected_total = load_embedded_publish_config().expect("publish config").len();
+    let mut all_skills = Vec::new();
+    let mut cursor: Option<String> = None;
+    loop {
+        let params = match &cursor {
+            Some(c) => json!({"cursor": c}),
+            None => json!({}),
+        };
+        let list = wire
+            .dispatch_request(&json!({"jsonrpc":"2.0","id":3,"method":"skills/list","params":params}))
+            .expect("skills/list");
+        assert_eq!(list["result"]["resultType"], "complete");
+        let page = list["result"]["skills"].as_array().expect("skills array");
+        all_skills.extend(page.iter().cloned());
+        cursor = list["result"]
+            .get("nextCursor")
+            .and_then(Value::as_str)
+            .map(ToString::to_string);
+        if cursor.is_none() {
+            break;
+        }
+    }
+    assert_eq!(all_skills.len(), expected_total);
+    assert_eq!(all_skills[0]["uri"], QA_SUMMARY_NATIVE_URI);
+    assert_eq!(all_skills[0]["resources"][0]["digest"], QA_SUMMARY_DIGEST);
 
     let got = wire
         .dispatch_request(&json!({

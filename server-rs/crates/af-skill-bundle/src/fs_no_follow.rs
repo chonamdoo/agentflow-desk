@@ -3,8 +3,10 @@ use std::io::Read;
 use std::path::Path;
 
 use crate::SkillBundleError;
+use crate::store::{MAX_FILES, MAX_TEXT_FILE_BYTES, MAX_TOTAL_BYTES};
 
 pub const MAX_DESK_SKILL_MD_BYTES: u64 = 64 * 1024;
+const MAX_SKILL_TREE_DEPTH: usize = 16;
 const FORBIDDEN_PATH_SEGMENTS: &[&str] = &[".git", ".agent-flow", "agent-flow"];
 
 /// Opens a regular file relative to `root` without following symlinks at any segment.
@@ -171,6 +173,154 @@ pub fn read_single_desk_skill_dir_no_follow(dir: &Path) -> Result<Vec<u8>, Skill
     }
 
     read_regular_file_no_follow(dir, "SKILL.md", MAX_DESK_SKILL_MD_BYTES)
+}
+
+fn collect_desk_skill_tree_no_follow(
+    dir: &Path,
+    prefix: &str,
+    depth: usize,
+    total_bytes: &mut u64,
+    out: &mut Vec<(String, Vec<u8>)>,
+) -> Result<(), SkillBundleError> {
+    if depth > MAX_SKILL_TREE_DEPTH {
+        return Err(SkillBundleError::rejected(
+            "path_escape",
+            "Skill directory nesting exceeds maximum depth",
+        ));
+    }
+    let _ = open_dir_no_follow(dir)?;
+    let mut entries = Vec::new();
+    for entry_res in fs::read_dir(dir)? {
+        entries.push(entry_res?);
+    }
+    entries.sort_by_key(|e| e.file_name());
+
+    for entry in entries {
+        let name_os = entry.file_name();
+        let Some(name) = name_os.to_str() else {
+            return Err(SkillBundleError::rejected(
+                "unexpected_skill_files",
+                format!("Non-UTF-8 file name in desk skill release: {name_os:?}"),
+            ));
+        };
+        if name.is_empty()
+            || name == "."
+            || name == ".."
+            || name.starts_with('.')
+            || FORBIDDEN_PATH_SEGMENTS
+                .iter()
+                .any(|f| name.eq_ignore_ascii_case(f))
+        {
+            return Err(SkillBundleError::rejected(
+                "unexpected_skill_files",
+                format!("Disallowed entry '{name}' in desk skill release"),
+            ));
+        }
+        let child = dir.join(name);
+        let meta = fs::symlink_metadata(&child)?;
+        if meta.file_type().is_symlink() {
+            return Err(SkillBundleError::rejected(
+                "symlink_rejected",
+                format!("Symlink rejected in desk skill release: {}", child.display()),
+            ));
+        }
+        let rel = if prefix.is_empty() {
+            name.to_string()
+        } else {
+            format!("{prefix}/{name}")
+        };
+        if meta.file_type().is_dir() {
+            collect_desk_skill_tree_no_follow(&child, &rel, depth + 1, total_bytes, out)?;
+        } else if meta.file_type().is_file() {
+            if out.len() >= MAX_FILES {
+                return Err(SkillBundleError::rejected(
+                    "too_many_files",
+                    format!("Desk skill release exceeds {MAX_FILES} files"),
+                ));
+            }
+            let max_for_file = if rel == "SKILL.md" {
+                MAX_DESK_SKILL_MD_BYTES
+            } else {
+                MAX_TEXT_FILE_BYTES
+            };
+            let bytes = read_opened_regular_no_follow(&child, max_for_file)?;
+            *total_bytes = total_bytes.saturating_add(bytes.len() as u64);
+            if *total_bytes > MAX_TOTAL_BYTES {
+                return Err(SkillBundleError::rejected(
+                    "release_too_large",
+                    format!("Desk skill release exceeds {MAX_TOTAL_BYTES} bytes"),
+                ));
+            }
+            out.push((rel, bytes));
+        } else {
+            return Err(SkillBundleError::rejected(
+                "non_regular_file",
+                format!("Non-regular file in desk skill release: {}", child.display()),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Walks `rel_dir` under `repo_root` checking every component for symlinks and reads all regular files in the release tree.
+pub fn read_desk_skill_tree_no_follow(
+    repo_root: &Path,
+    rel_dir: &str,
+) -> Result<Vec<(String, Vec<u8>)>, SkillBundleError> {
+    if rel_dir.is_empty()
+        || rel_dir.starts_with('/')
+        || rel_dir.contains('\\')
+        || rel_dir.contains('\0')
+    {
+        return Err(SkillBundleError::rejected(
+            "path_escape",
+            format!("Unsafe relative skill directory: {rel_dir}"),
+        ));
+    }
+    let root_meta = fs::symlink_metadata(repo_root)?;
+    if root_meta.file_type().is_symlink() || !root_meta.file_type().is_dir() {
+        return Err(SkillBundleError::rejected(
+            "symlink_rejected",
+            format!(
+                "Repository root is invalid or a symlink: {}",
+                repo_root.display()
+            ),
+        ));
+    }
+    let mut cur = repo_root.to_path_buf();
+    for seg in rel_dir.split('/') {
+        if seg.is_empty()
+            || seg == "."
+            || seg == ".."
+            || FORBIDDEN_PATH_SEGMENTS
+                .iter()
+                .any(|f| seg.eq_ignore_ascii_case(f))
+        {
+            return Err(SkillBundleError::rejected(
+                "path_escape",
+                format!("Forbidden path segment '{seg}' in {rel_dir}"),
+            ));
+        }
+        cur.push(seg);
+        let meta = fs::symlink_metadata(&cur)?;
+        if meta.file_type().is_symlink() {
+            return Err(SkillBundleError::rejected(
+                "symlink_rejected",
+                format!("Symlink rejected at path segment: {}", cur.display()),
+            ));
+        }
+        if !meta.file_type().is_dir() {
+            return Err(SkillBundleError::rejected(
+                "not_a_directory",
+                format!("Skill path segment is not a directory: {}", cur.display()),
+            ));
+        }
+    }
+    let mut total_bytes = 0u64;
+    let mut out = Vec::new();
+    collect_desk_skill_tree_no_follow(&cur, "", 0, &mut total_bytes, &mut out)?;
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(out)
 }
 
 #[cfg(windows)]
