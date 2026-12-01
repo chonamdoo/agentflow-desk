@@ -145,7 +145,7 @@ fn original_session_receives_one_post_and_late_ack_leaves_next_send_pending() {
         release.send(()).unwrap();
         let (socket, body) = x.post("/api/sessions/A/messages").await;
         original_input(&body, "original A");
-        respond(socket, "200 OK", r#"{"status":"sent"}"#).await;
+        respond(socket, "200 OK", r#"{"status":"running"}"#).await;
         assert_eq!(h.receipt(a.id).await.unwrap(), None);
         assert!(h.outbox.finish(a.id, None).is_none());
         let current = h.outbox.visible().next().unwrap();
