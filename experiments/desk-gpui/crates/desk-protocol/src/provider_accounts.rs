@@ -292,6 +292,17 @@ struct ReorderBody<'a> {
     ordered_ids: &'a [String],
 }
 
+#[derive(Serialize)]
+struct ProbeRefreshBody<'a> {
+    refresh: &'a str,
+}
+
+pub fn is_manual_refresh_only_provider(provider_kind: &str, account_id: &str) -> bool {
+    let kind = provider_kind.trim().to_ascii_lowercase();
+    let id = account_id.trim().to_ascii_lowercase();
+    matches!(kind.as_str(), "agy" | "antigravity") || id == "default:agy"
+}
+
 pub fn parse_provider_failover_event(raw: &RawEventEnvelope) -> Option<ProviderFailoverEvent> {
     if raw.event_type != "provider.failover" {
         return None;
@@ -391,6 +402,21 @@ impl DeskClient {
         let url = self.account_url(account_id, Some("probe"))?;
         let response = self
             .authorized_request(Method::POST, url)?
+            .send()
+            .await
+            .map_err(|err| DeskError::Transport(err.to_string()))?;
+        decode_json_response(response).await
+    }
+
+    pub async fn probe_provider_account_manual(
+        &self,
+        account_id: &str,
+    ) -> Result<ProviderAccountWithStatus, DeskError> {
+        let mut url = self.account_url(account_id, Some("probe"))?;
+        url.query_pairs_mut().append_pair("refresh", "manual");
+        let response = self
+            .authorized_request(Method::POST, url)?
+            .json(&ProbeRefreshBody { refresh: "manual" })
             .send()
             .await
             .map_err(|err| DeskError::Transport(err.to_string()))?;
@@ -712,6 +738,45 @@ mod tests {
         assert_eq!(reordered.len(), 2);
         assert_eq!(reordered[0].account.id, "acct_1");
         assert_eq!(reordered[1].account.id, "default:agy");
+
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn probe_provider_account_manual_sends_query_and_json_body() {
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let (headers, body) = read_http_request(&mut stream).await;
+            let request_line = headers.lines().next().unwrap_or("");
+            assert_eq!(
+                request_line,
+                "POST /api/provider-accounts/default:agy/probe?refresh=manual HTTP/1.1"
+            );
+            let req_json: Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(req_json, json!({ "refresh": "manual" }));
+            let resp_body =
+                sample_account_with_status("default:agy", "agy", "AGY Default", true, 0)
+                    .to_string();
+            let http_resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                resp_body.len()
+            );
+            stream.write_all(http_resp.as_bytes()).await.unwrap();
+        });
+
+        let cfg = crate::DeskConfig::new(format!("http://{addr}"), "test-token").unwrap();
+        let client = DeskClient::new(cfg).unwrap();
+        let probed = client
+            .probe_provider_account_manual("default:agy")
+            .await
+            .unwrap();
+        assert_eq!(probed.account.id, "default:agy");
 
         server.await.unwrap();
     }

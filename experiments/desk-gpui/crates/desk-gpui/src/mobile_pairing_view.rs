@@ -19,7 +19,9 @@ use crate::theme::{
     MONO_FONT_FAMILY, StatusTone, ThemeMode, ThemePalette, danger_pill_colors,
     primary_action_style, radius, status_pill, type_scale,
 };
-use crate::ui_components::render_block_scroll_viewport;
+use crate::ui_components::{
+    format_remote_device_name, render_block_scroll_viewport, render_device_scope_pill,
+};
 
 const QR_QUIET_MODULES: usize = 4;
 const ISSUANCE_QR_SIZE_PX: f32 = 168.0;
@@ -831,48 +833,7 @@ pub fn format_relative_time_ko(ts: &str, now_secs: i64) -> String {
 
 /// Derives a readable device label from a raw browser user-agent or device label.
 pub fn parse_device_display_name(raw: &str) -> String {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return "모바일 기기".to_string();
-    }
-    let lower = trimmed.to_ascii_lowercase();
-    if !lower.contains("mozilla/") && !lower.contains("applewebkit") && trimmed.len() <= 48 {
-        return trimmed.to_string();
-    }
-    let device = if lower.contains("iphone") {
-        "iPhone"
-    } else if lower.contains("ipad") {
-        "iPad"
-    } else if lower.contains("android") {
-        if lower.contains("mobile") {
-            "Android 스마트폰"
-        } else {
-            "Android 태블릿"
-        }
-    } else if lower.contains("mac os") {
-        "Mac"
-    } else if lower.contains("windows") {
-        "Windows"
-    } else if lower.contains("linux") {
-        "Linux"
-    } else {
-        "기기"
-    };
-    let browser = if lower.contains("edg/") {
-        Some("Edge")
-    } else if lower.contains("firefox") || lower.contains("fxios") {
-        Some("Firefox")
-    } else if lower.contains("chrome") || lower.contains("crios") {
-        Some("Chrome")
-    } else if lower.contains("safari") {
-        Some("Safari")
-    } else {
-        None
-    };
-    match browser {
-        Some(b) => format!("{device} · {b}"),
-        None => device.to_string(),
-    }
+    format_remote_device_name(raw)
 }
 
 /// Returns whether a base URL targets a loopback host that phones cannot reach directly.
@@ -1225,6 +1186,9 @@ pub struct MobilePairingMeasuredBounds {
     pub tailscale_toggle_btn_bounds: Option<Bounds<Pixels>>,
     pub scope_caption_bounds: Option<Bounds<Pixels>>,
     pub rendered_scope_caption: Option<String>,
+    pub device_row_children: Vec<Vec<Bounds<Pixels>>>,
+    pub device_meta_bounds: Vec<Bounds<Pixels>>,
+    pub device_meta_texts: Vec<String>,
     pub tailscale_toggle_click: Option<MobilePairingClickProbe>,
 }
 
@@ -1244,6 +1208,9 @@ impl std::fmt::Debug for MobilePairingMeasuredBounds {
             )
             .field("scope_caption_bounds", &self.scope_caption_bounds)
             .field("rendered_scope_caption", &self.rendered_scope_caption)
+            .field("device_row_children", &self.device_row_children)
+            .field("device_meta_bounds", &self.device_meta_bounds)
+            .field("device_meta_texts", &self.device_meta_texts)
             .field(
                 "tailscale_toggle_click",
                 &self.tailscale_toggle_click.as_ref().map(|_| "<fn>"),
@@ -1292,7 +1259,7 @@ pub struct MobilePairingView {
     pub error_message: Option<String>,
     pub status_banner: Option<String>,
     pub setup_guide_expanded_when_enabled: bool,
-    scroll: ScrollHandle,
+    pub(crate) scroll: ScrollHandle,
     callbacks: MobilePairingCallbacks,
     on_toggle_tailscale_scoped: Option<ScopedTailscaleToggleCallback>,
     on_issue_mobile_pair_gen: Option<ScopedPairCallback>,
@@ -3018,6 +2985,7 @@ impl MobilePairingView {
         device: &RemoteDevice,
         now_secs: i64,
         palette: &'static ThemePalette,
+        measure_slot: Option<&Rc<std::cell::RefCell<MobilePairingMeasuredBounds>>>,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
         let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
@@ -3033,8 +3001,71 @@ impl MobilePairingView {
             .filter(|s| !s.trim().is_empty())
             .unwrap_or("직접 페어링");
         let meta = format!("{addr_label} · 최근 접속 {seen_ko} · 연결 {created_ko}");
+        let meta_for_probe = meta.clone();
 
-        div()
+        let mut info_col = div()
+            .flex_1()
+            .min_w(px(180.0))
+            .max_w_full()
+            .flex()
+            .flex_col()
+            .gap(px(3.0))
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .min_w(px(120.0))
+                            .max_w_full()
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(palette.fg))
+                            .child(display_name),
+                    )
+                    .when(device.current, |row| {
+                        row.child(status_pill(
+                            palette,
+                            "●",
+                            "현재 기기",
+                            StatusTone::Done,
+                        ))
+                    })
+                    .child(render_device_scope_pill(palette, device.scope.as_deref()))
+                    .when(device.biometric_key_registered, |row| {
+                        row.child(status_pill(
+                            palette,
+                            "✓",
+                            "생체인증",
+                            StatusTone::Done,
+                        ))
+                    }),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .min_w(px(160.0))
+                    .max_w_full()
+                    .text_size(px(11.0))
+                    .line_height(px(16.5))
+                    .text_color(rgb(palette.fg3))
+                    .child(meta),
+            );
+
+        if let Some(slot) = measure_slot {
+            let slot_meta = Rc::clone(slot);
+            info_col = info_col.on_children_prepainted(move |children, _, _| {
+                if let Some(meta_bounds) = children.get(1).copied() {
+                    let mut guard = slot_meta.borrow_mut();
+                    guard.device_meta_bounds.push(meta_bounds);
+                    guard.device_meta_texts.push(meta_for_probe.clone());
+                }
+            });
+        }
+
+        let mut row = div()
             .w_full()
             .min_w_0()
             .px(px(12.0))
@@ -3048,65 +3079,7 @@ impl MobilePairingView {
             .items_center()
             .justify_between()
             .gap(px(10.0))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w(px(180.0))
-                    .flex()
-                    .flex_col()
-                    .gap(px(3.0))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .items_center()
-                            .gap(px(6.0))
-                            .child(
-                                div()
-                                    .text_size(px(12.5))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(palette.fg))
-                                    .child(display_name),
-                            )
-                            .when(device.current, |row| {
-                                row.child(status_pill(
-                                    palette,
-                                    "●",
-                                    "현재 기기",
-                                    StatusTone::Done,
-                                ))
-                            })
-                            .when_some(device.scope.as_deref(), |row, sc| {
-                                row.child(status_pill(
-                                    palette,
-                                    "●",
-                                    if sc == "mobile:readonly" {
-                                        "읽기 전용"
-                                    } else {
-                                        "표준 접근"
-                                    },
-                                    StatusTone::Idle,
-                                ))
-                            })
-                            .when(device.biometric_key_registered, |row| {
-                                row.child(status_pill(
-                                    palette,
-                                    "✓",
-                                    "생체인증",
-                                    StatusTone::Done,
-                                ))
-                            }),
-                    )
-                    .child(
-                        div()
-                            .w_full()
-                            .min_w_0()
-                            .text_size(px(11.0))
-                            .text_color(rgb(palette.fg3))
-                            .truncate()
-                            .child(meta),
-                    ),
-            )
+            .child(info_col)
             .child(
                 div()
                     .id(SharedString::from(format!("mobile-revoke-device-{ix}")))
@@ -3130,13 +3103,22 @@ impl MobilePairingView {
                     })
                     .when(self.devices_busy, |d| d.opacity(0.45))
                     .child("연결 해제"),
-            )
+            );
+
+        if let Some(slot) = measure_slot {
+            let slot_row = Rc::clone(slot);
+            row = row.on_children_prepainted(move |children, _, _| {
+                slot_row.borrow_mut().device_row_children.push(children);
+            });
+        }
+        row
     }
 
     fn render_devices_section(
         &self,
         palette: &'static ThemePalette,
         now_secs: i64,
+        measure_slot: Option<&Rc<std::cell::RefCell<MobilePairingMeasuredBounds>>>,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
         let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
@@ -3229,7 +3211,14 @@ impl MobilePairingView {
             );
         } else {
             for (ix, device) in self.network.devices.iter().enumerate() {
-                section = section.child(self.render_device_row(ix, device, now_secs, palette, cx));
+                section = section.child(self.render_device_row(
+                    ix,
+                    device,
+                    now_secs,
+                    palette,
+                    measure_slot,
+                    cx,
+                ));
             }
         }
 
@@ -3417,7 +3406,12 @@ impl Render for MobilePairingView {
             .child(self.render_tailscale_section(palette, shared_measure.as_ref(), cx))
             .child(self.render_setup_guide_card(palette, cx))
             .child(self.render_network_addresses_section(palette, cx))
-            .child(self.render_devices_section(palette, now_secs, cx));
+            .child(self.render_devices_section(
+                palette,
+                now_secs,
+                shared_measure.as_ref(),
+                cx,
+            ));
 
         if let Some(ref slot) = shared_measure {
             let slot_sections = Rc::clone(slot);

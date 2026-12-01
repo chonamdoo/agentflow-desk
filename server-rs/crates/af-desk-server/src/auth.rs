@@ -3,7 +3,8 @@ use std::net::IpAddr;
 
 use bytes::Bytes;
 use http::header::{
-    ACCEPT, AUTHORIZATION, CONTENT_TYPE, COOKIE, HOST, LOCATION, ORIGIN, SET_COOKIE, UPGRADE,
+    ACCEPT, ACCESS_CONTROL_ALLOW_CREDENTIALS, ACCESS_CONTROL_ALLOW_ORIGIN, AUTHORIZATION,
+    CONTENT_TYPE, COOKIE, HOST, LOCATION, ORIGIN, SET_COOKIE, UPGRADE,
 };
 use http::request::Parts;
 use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
@@ -66,7 +67,7 @@ impl AuthConfig {
         }
         for origin in extra_origins {
             let trimmed = origin.trim();
-            if !trimmed.is_empty() {
+            if !trimmed.is_empty() && trimmed != "*" {
                 allowed_origins.insert(trimmed.to_string());
             }
         }
@@ -125,7 +126,44 @@ pub fn ui_content_security_policy(host: Option<&str>) -> String {
     )
 }
 
+fn is_wildcard_origin_value(raw: &str) -> bool {
+    raw.split(',').any(|part| part.trim() == "*")
+}
+
+pub fn has_wildcard_cors_with_credentials(headers: &HeaderMap) -> bool {
+    let has_wildcard_origin = headers
+        .get_all(ACCESS_CONTROL_ALLOW_ORIGIN)
+        .iter()
+        .any(|val| val.to_str().ok().is_some_and(is_wildcard_origin_value));
+    if !has_wildcard_origin {
+        return false;
+    }
+    headers
+        .get_all(ACCESS_CONTROL_ALLOW_CREDENTIALS)
+        .iter()
+        .any(|val| {
+            val.to_str()
+                .ok()
+                .is_some_and(|s| s.trim().eq_ignore_ascii_case("true"))
+        })
+}
+
+pub fn strip_invalid_cors_wildcard_credentials(headers: &mut HeaderMap) -> bool {
+    if !has_wildcard_cors_with_credentials(headers) {
+        return false;
+    }
+    headers.remove(ACCESS_CONTROL_ALLOW_CREDENTIALS);
+    headers.remove(ACCESS_CONTROL_ALLOW_ORIGIN);
+    true
+}
+
+pub fn enforce_cors_credentials_guard<B>(mut response: Response<B>) -> Response<B> {
+    strip_invalid_cors_wildcard_credentials(response.headers_mut());
+    response
+}
+
 pub fn with_csp_header<B>(mut response: Response<B>, raw_host: Option<&str>) -> Response<B> {
+    strip_invalid_cors_wildcard_credentials(response.headers_mut());
     let csp_name = HeaderName::from_static("content-security-policy");
     if !response.headers().contains_key(&csp_name) {
         let csp = ui_content_security_policy(raw_host);
@@ -361,7 +399,10 @@ pub fn authorize_request_with_verifiers_and_mode(
         let joined = origin_values.join(", ");
         match ingress_mode {
             IngressMode::Local => {
-                if !joined.is_empty() && !config.allowed_origins.contains(&joined) {
+                if !joined.is_empty()
+                    && (is_wildcard_origin_value(&joined)
+                        || !config.allowed_origins.contains(&joined))
+                {
                     return AuthDecision::Respond(text_response(
                         StatusCode::FORBIDDEN,
                         "Forbidden origin",
@@ -478,7 +519,7 @@ pub fn authorize_request_with_verifiers_and_mode(
                 .header(SET_COOKIE, cookie_header);
             if let Ok(resp) = builder.body(Full::new(Bytes::new())) {
                 return AuthDecision::Respond(if skip_csp {
-                    resp
+                    enforce_cors_credentials_guard(resp)
                 } else {
                     with_csp_header(resp, raw_host_header)
                 });
@@ -1133,7 +1174,7 @@ fn text_response(
         .body(Full::new(Bytes::from(body.to_string())))
         .unwrap_or_else(|_| Response::new(Full::new(Bytes::from(body.to_string()))));
     if skip_csp {
-        resp
+        enforce_cors_credentials_guard(resp)
     } else {
         with_csp_header(resp, csp_host)
     }
@@ -1151,7 +1192,7 @@ fn html_response(
         .body(Full::new(Bytes::from(body.to_string())))
         .unwrap_or_else(|_| Response::new(Full::new(Bytes::from(body.to_string()))));
     if skip_csp {
-        resp
+        enforce_cors_credentials_guard(resp)
     } else {
         with_csp_header(resp, csp_host)
     }

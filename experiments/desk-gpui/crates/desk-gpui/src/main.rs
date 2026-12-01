@@ -4191,6 +4191,9 @@ impl DeskApp {
         let b_github = backend.clone();
         let b_net_pw = backend.clone();
         let b_net_upd = backend.clone();
+        let b_net_dev_refresh = backend.clone();
+        let b_net_dev_revoke = backend.clone();
+        let b_net_dev_revoke_all = backend.clone();
         let b_wf = backend.ui_tx.clone();
         cx.new(|cx| {
             SettingsPane::new(
@@ -4255,6 +4258,15 @@ impl DeskApp {
                     }),
                     on_update_network: Arc::new(move |req| {
                         b_net_upd.update_network_settings(req);
+                    }),
+                    on_refresh_network_devices: Arc::new(move || {
+                        b_net_dev_refresh.refresh_network_status();
+                    }),
+                    on_revoke_network_device: Arc::new(move |device_id| {
+                        b_net_dev_revoke.revoke_network_device(device_id);
+                    }),
+                    on_revoke_all_network_devices: Arc::new(move || {
+                        b_net_dev_revoke_all.revoke_all_network_devices();
                     }),
                     on_open_af_workflow: Arc::new(move |project_id| {
                         let _ = b_wf.try_send(BackendMsg::OpenAfWorkflowModal {
@@ -5348,6 +5360,29 @@ impl DeskApp {
                 result,
             } => match result {
                 Ok(bundle) => {
+                    let devices_for_settings = bundle.network.devices.clone();
+                    let net_enabled = bundle.network.enabled;
+                    let net_port = bundle.network.port;
+                    let net_has_pw = bundle.network.password_set;
+                    self.settings_pane.update(cx, |pane, cx| {
+                        pane.connected_devices = devices_for_settings;
+                        match pane.network_status.as_mut() {
+                            Some(existing) => {
+                                existing.enabled = net_enabled;
+                                existing.port = net_port;
+                                existing.has_password = net_has_pw;
+                            }
+                            None => {
+                                pane.network_status = Some(desk_protocol::NetworkSettingsResponse {
+                                    enabled: net_enabled,
+                                    port: net_port,
+                                    has_password: net_has_pw,
+                                    ..Default::default()
+                                });
+                            }
+                        }
+                        cx.notify();
+                    });
                     self.mobile_pairing_view.update(cx, |view, cx| {
                         view.apply_network_state_with_gen(
                             request_gen,
@@ -5397,6 +5432,13 @@ impl DeskApp {
                 });
             }
             BackendMsg::NetworkDeviceRevoked(res) => {
+                if let Ok((_, ref bundle)) = res {
+                    let devices_for_settings = bundle.network.devices.clone();
+                    self.settings_pane.update(cx, |pane, cx| {
+                        pane.connected_devices = devices_for_settings;
+                        cx.notify();
+                    });
+                }
                 self.mobile_pairing_view.update(cx, |view, cx| {
                     view.apply_device_revoked(
                         res.map(|(message, b)| RevokeDeviceUpdate {
@@ -7295,6 +7337,14 @@ impl DeskApp {
                     });
                 }
             },
+            BackendMsg::ProviderAccountProbeStarted(_, request, account_id) => {
+                if !self.backend.latest_account_action(request) {
+                    return;
+                }
+                self.provider_accounts_state.probing_account_id = Some(account_id);
+                self.provider_accounts_state.error_message = None;
+                cx.notify();
+            }
             BackendMsg::ProviderAccountActionResult(_, request, res) => {
                 if res.is_ok() {
                     self.backend.refresh_provider_accounts();

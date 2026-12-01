@@ -673,7 +673,7 @@ pub async fn forward_request_outcome(
     });
     let rebuilt = Response::from_parts(res_parts, stream_body);
     ForwardOutcome::Response(if omit_csp || opts.skip_csp {
-        rebuilt
+        crate::auth::enforce_cors_credentials_guard(rebuilt)
     } else {
         with_csp_header(rebuilt, opts.csp_host)
     })
@@ -1218,6 +1218,7 @@ fn translate_response_headers(headers: &mut HeaderMap, opts: ResponseHeaderOpts<
             headers.append(&ACCESS_CONTROL_ALLOW_ORIGIN, val);
         }
     }
+    crate::auth::strip_invalid_cors_wildcard_credentials(headers);
 
     let csp_name = HeaderName::from_static("content-security-policy");
     if opts.omit_csp {

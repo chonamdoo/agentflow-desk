@@ -1,0 +1,515 @@
+#![forbid(unsafe_code)]
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command as StdCommand;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use af_desk_db::DeskDb;
+use af_desk_server::config::{Config, HostMode};
+use af_desk_server::server::{RunningServer, spawn_server};
+use http::{Method, StatusCode};
+use http_body_util::{BodyExt, Full};
+use hyper::Request;
+use hyper_util::rt::TokioIo;
+use serde_json::{Value, json};
+use tokio::net::TcpStream;
+
+const TEST_TOKEN: &str = "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789";
+static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn temp_dir(label: &str) -> PathBuf {
+    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let dir = std::env::temp_dir().join(format!(
+        "af-desk-rel-{label}-{}-{seq}-{nanos}",
+        std::process::id()
+    ));
+    fs::create_dir_all(&dir).expect("create temp dir");
+    dir
+}
+
+fn migrations_dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../app/apps/server/drizzle")
+}
+
+#[cfg(unix)]
+fn write_fake_cli(path: &Path, script: &str) {
+    use std::os::unix::fs::PermissionsExt;
+
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).expect("create parent dirs");
+    }
+    fs::write(path, script).expect("write fake cli");
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).expect("chmod fake cli");
+}
+
+async fn spawn_test_server(root: &Path, fake_cli: Option<PathBuf>) -> RunningServer {
+    let data_dir = root.join("data");
+    let lock_home = root.join("lock");
+    fs::create_dir_all(&data_dir).expect("data dir");
+    fs::create_dir_all(&lock_home).expect("lock dir");
+
+    let cfg = Config {
+        host: "127.0.0.1".to_string(),
+        port: 0,
+        token: TEST_TOKEN.to_string(),
+        host_mode: HostMode::Normal,
+        headless_host: true,
+        instance_id: "inst-rel".to_string(),
+        allowed_origins: Vec::new(),
+        legacy_upstream: None,
+        shadow_log: None,
+        resume_cmd: None,
+        lock_home,
+        data_dir: Some(data_dir),
+        migrations_dir: Some(migrations_dir()),
+        web_dir: None,
+        version: "0.1.0-test".to_string(),
+    };
+    let server = spawn_server(cfg, None).await.expect("spawn server");
+    server.set_test_provider_bin(fake_cli);
+    server
+}
+
+async fn http_req(
+    port: u16,
+    method: Method,
+    path: &str,
+    json_body: Option<Value>,
+) -> (StatusCode, Value) {
+    let stream = TcpStream::connect(("127.0.0.1", port))
+        .await
+        .expect("connect");
+    let io = TokioIo::new(stream);
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(io)
+        .await
+        .expect("handshake");
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let mut builder = Request::builder()
+        .method(method)
+        .uri(path)
+        .header("host", format!("127.0.0.1:{port}"))
+        .header("authorization", format!("Bearer {TEST_TOKEN}"));
+    let body_bytes = match json_body {
+        Some(v) => {
+            builder = builder.header("content-type", "application/json");
+            serde_json::to_vec(&v).expect("encode body")
+        }
+        None => Vec::new(),
+    };
+    let req = builder
+        .body(Full::new(bytes::Bytes::from(body_bytes)))
+        .expect("build request");
+    let resp = sender.send_request(req).await.expect("send request");
+    let status = resp.status();
+    let raw = resp
+        .into_body()
+        .collect()
+        .await
+        .expect("collect body")
+        .to_bytes()
+        .to_vec();
+    let parsed = serde_json::from_slice(&raw).unwrap_or(Value::Null);
+    (status, parsed)
+}
+
+fn run_git_sync(dir: &Path, args: &[&str]) {
+    let out = StdCommand::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .env("GIT_AUTHOR_NAME", "Test")
+        .env("GIT_AUTHOR_EMAIL", "test@example.com")
+        .env("GIT_COMMITTER_NAME", "Test")
+        .env("GIT_COMMITTER_EMAIL", "test@example.com")
+        .output()
+        .expect("spawn git");
+    assert!(
+        out.status.success(),
+        "git {:?} failed: {}",
+        args,
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+fn init_temp_git_repo(root: &Path, name: &str) -> PathBuf {
+    let repo = root.join(name);
+    fs::create_dir_all(&repo).expect("create repo dir");
+    run_git_sync(&repo, &["init"]);
+    fs::write(repo.join("README.md"), "initial\n").expect("write readme");
+    run_git_sync(&repo, &["add", "README.md"]);
+    run_git_sync(&repo, &["commit", "-m", "init"]);
+    repo
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn agy_probe_requires_manual_refresh_and_probe_all_excludes_agy_without_spawning_cli() {
+    let root = temp_dir("agy-manual-probe");
+    let agy_marker = root.join("agy-was-called.marker");
+    let fake_agy = root.join("bin/agy");
+    write_fake_cli(
+        &fake_agy,
+        &format!(
+            "#!/bin/sh\ntouch \"{}\"\nexit 99\n",
+            agy_marker.display()
+        ),
+    );
+    let server = spawn_test_server(&root, Some(fake_agy)).await;
+    let port = server.port();
+
+    for (id, kind) in [
+        ("acc-agy-1", "agy"),
+        ("acc-antigravity-1", "antigravity"),
+        ("acc-codex-1", "codex"),
+    ] {
+        let (st, _) = http_req(
+            port,
+            Method::POST,
+            "/api/provider-accounts",
+            Some(json!({
+                "id": id,
+                "label": id,
+                "providerKind": kind,
+                "authMode": "subscription_cli",
+                "enabled": true
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
+    }
+
+    for target in ["acc-agy-1", "acc-antigravity-1", "default:agy"] {
+        let (st_empty, err_empty) = http_req(
+            port,
+            Method::POST,
+            &format!("/api/provider-accounts/{target}/probe"),
+            None,
+        )
+        .await;
+        assert_eq!(st_empty, StatusCode::BAD_REQUEST, "{target}: {err_empty}");
+        assert_eq!(err_empty["error"]["code"], "manual_refresh_required");
+
+        let (st_auto_body, err_auto_body) = http_req(
+            port,
+            Method::POST,
+            &format!("/api/provider-accounts/{target}/probe"),
+            Some(json!({ "refresh": "auto" })),
+        )
+        .await;
+        assert_eq!(st_auto_body, StatusCode::BAD_REQUEST);
+        assert_eq!(err_auto_body["error"]["code"], "manual_refresh_required");
+
+        let (st_auto_q, err_auto_q) = http_req(
+            port,
+            Method::POST,
+            &format!("/api/provider-accounts/{target}/probe?refresh=auto"),
+            None,
+        )
+        .await;
+        assert_eq!(st_auto_q, StatusCode::BAD_REQUEST);
+        assert_eq!(err_auto_q["error"]["code"], "manual_refresh_required");
+
+        let (st_manual_body, ok_body) = http_req(
+            port,
+            Method::POST,
+            &format!("/api/provider-accounts/{target}/probe"),
+            Some(json!({ "refresh": "manual" })),
+        )
+        .await;
+        assert_eq!(st_manual_body, StatusCode::OK, "{target}: {ok_body}");
+        assert_eq!(ok_body["id"], target);
+
+        let (st_manual_q, ok_q) = http_req(
+            port,
+            Method::POST,
+            &format!("/api/provider-accounts/{target}/probe?refresh=manual"),
+            None,
+        )
+        .await;
+        assert_eq!(st_manual_q, StatusCode::OK, "{target}: {ok_q}");
+        assert_eq!(ok_q["id"], target);
+    }
+
+    let (st_all, all_resp) =
+        http_req(port, Method::POST, "/api/provider-accounts/probe-all", None).await;
+    assert_eq!(st_all, StatusCode::OK);
+    let results = all_resp["results"].as_array().expect("results array");
+    assert!(
+        !results
+            .iter()
+            .any(|r| r["id"] == "acc-agy-1" || r["id"] == "acc-antigravity-1" || r["id"] == "default:agy"),
+        "probe-all must exclude agy/antigravity: {results:?}"
+    );
+
+    assert!(
+        !agy_marker.exists(),
+        "agy CLI must never be spawned during quota probes"
+    );
+
+    server.shutdown().await;
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn http_session_messages_queue_idempotency_and_archive_worktree_safety() {
+    let root = temp_dir("http-idemp-wt");
+    let approved = init_temp_git_repo(&root, "approved-repo");
+    let external = init_temp_git_repo(&root, "external-repo");
+    let call_log = root.join("calls.log");
+    let gate_file = root.join("release.gate");
+    let cli = root.join("fake-claude");
+    write_fake_cli(
+        &cli,
+        &format!(
+            "#!/bin/sh\n\
+             set -eu\n\
+             printf 'call\\n' >> \"{}\"\n\
+             i=0\n\
+             while [ ! -f \"{}\" ] && [ \"$i\" -lt 150 ]; do\n\
+               /bin/sleep 0.02\n\
+               i=$((i + 1))\n\
+             done\n\
+             printf '%s\\n' '{{\"type\":\"result\",\"result\":\"turn done\"}}'\n",
+            call_log.display(),
+            gate_file.display()
+        ),
+    );
+    let server = spawn_test_server(&root, Some(cli)).await;
+    let port = server.port();
+
+    let (pst, proj_resp) = http_req(
+        port,
+        Method::POST,
+        "/api/projects",
+        Some(json!({
+            "name": "Rel Project",
+            "path": approved.display().to_string()
+        })),
+    )
+    .await;
+    assert_eq!(pst, StatusCode::CREATED);
+    let project_id = proj_resp["project"]["id"]
+        .as_str()
+        .or_else(|| proj_resp["id"].as_str())
+        .expect("project id")
+        .to_string();
+
+    let (sst, sess_resp) = http_req(
+        port,
+        Method::POST,
+        "/api/sessions",
+        Some(json!({
+            "projectId": project_id,
+            "role": "worker",
+            "provider": "claude",
+            "cwd": approved.display().to_string()
+        })),
+    )
+    .await;
+    assert_eq!(sst, StatusCode::CREATED);
+    let sid = sess_resp["sessionId"].as_str().expect("sid").to_string();
+
+    let (m1_st, m1) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/sessions/{sid}/messages"),
+        Some(json!({
+            "text": "first turn",
+            "clientMessageId": "http-cmid-1"
+        })),
+    )
+    .await;
+    assert_eq!(m1_st, StatusCode::OK);
+    assert_eq!(m1["status"], "running");
+
+    let (m1_dup_st, m1_dup) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/sessions/{sid}/messages"),
+        Some(json!({
+            "text": "first turn",
+            "clientMessageId": "http-cmid-1",
+            "whenBusy": "reject"
+        })),
+    )
+    .await;
+    assert_eq!(m1_dup_st, StatusCode::OK);
+    assert_eq!(m1_dup["duplicate"], true);
+    assert_eq!(m1_dup["turnId"], m1["turnId"]);
+
+    let (q1_st, q1) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/sessions/{sid}/queue"),
+        Some(json!({
+            "input": { "text": "queued step" },
+            "clientMessageId": "q-http-1"
+        })),
+    )
+    .await;
+    assert_eq!(q1_st, StatusCode::CREATED);
+    assert_eq!(q1["messages"].as_array().map(Vec::len), Some(1));
+
+    let (q2_st, q2) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/sessions/{sid}/queue"),
+        Some(json!({
+            "input": { "text": "queued step" },
+            "clientMessageId": "q-http-1"
+        })),
+    )
+    .await;
+    assert_eq!(q2_st, StatusCode::CREATED);
+    assert_eq!(q2["messages"].as_array().map(Vec::len), Some(1));
+    assert_eq!(q2["message"]["id"], q1["message"]["id"]);
+
+    fs::write(&gate_file, "go").expect("release turn");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let (_, snap) = http_req(port, Method::GET, &format!("/api/sessions/{sid}"), None).await;
+        if snap["session"]["status"] == "idle" {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "turn did not finish");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let call_count = fs::read_to_string(&call_log)
+        .expect("read call log")
+        .lines()
+        .count();
+    assert_eq!(call_count, 1);
+
+    let db_for_wt = DeskDb::open(&root.join("data/agentflow.db"), Some(&migrations_dir()))
+        .expect("open server db for worktree fixture");
+
+    let wt_dirty = root.join("wt-http-dirty");
+    run_git_sync(
+        &approved,
+        &["worktree", "add", "-b", "http-dirty", wt_dirty.to_str().unwrap()],
+    );
+    fs::write(wt_dirty.join("untracked.txt"), "keep me\n").expect("write untracked");
+    let (_, dirty_sess) = http_req(
+        port,
+        Method::POST,
+        "/api/sessions",
+        Some(json!({
+            "projectId": project_id,
+            "role": "worker",
+            "provider": "claude",
+            "cwd": wt_dirty.display().to_string()
+        })),
+    )
+    .await;
+    let dirty_sid = dirty_sess["sessionId"].as_str().expect("dirty sid");
+    db_for_wt
+        .with_conn(|conn| {
+            conn.execute(
+                "UPDATE sessions SET worktree_path = ?2 WHERE id = ?1",
+                af_desk_db::rusqlite::params![dirty_sid, wt_dirty.display().to_string()],
+            )?;
+            Ok(())
+        })
+        .expect("bind dirty worktree_path");
+    let (arch_dirty_st, arch_dirty) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/sessions/{dirty_sid}/archive"),
+        None,
+    )
+    .await;
+    assert_eq!(arch_dirty_st, StatusCode::OK);
+    assert_eq!(arch_dirty["worktree"]["status"], "kept_changes");
+    assert!(arch_dirty["session"]["worktreeRemovedAt"].is_null());
+    assert!(wt_dirty.join("untracked.txt").exists());
+
+    let wt_ext = root.join("wt-http-ext");
+    run_git_sync(
+        &external,
+        &["worktree", "add", "-b", "http-ext", wt_ext.to_str().unwrap()],
+    );
+    let (_, ext_sess) = http_req(
+        port,
+        Method::POST,
+        "/api/sessions",
+        Some(json!({
+            "projectId": project_id,
+            "role": "worker",
+            "provider": "claude",
+            "cwd": wt_ext.display().to_string()
+        })),
+    )
+    .await;
+    let ext_sid = ext_sess["sessionId"].as_str().expect("ext sid");
+    db_for_wt
+        .with_conn(|conn| {
+            conn.execute(
+                "UPDATE sessions SET worktree_path = ?2 WHERE id = ?1",
+                af_desk_db::rusqlite::params![ext_sid, wt_ext.display().to_string()],
+            )?;
+            Ok(())
+        })
+        .expect("bind ext worktree_path");
+    let (arch_ext_st, arch_ext) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/sessions/{ext_sid}/archive"),
+        None,
+    )
+    .await;
+    assert_eq!(arch_ext_st, StatusCode::OK);
+    assert_eq!(arch_ext["worktree"]["status"], "skipped_external");
+    assert!(wt_ext.exists());
+
+    let wt_clean = root.join("wt-http-clean");
+    run_git_sync(
+        &approved,
+        &["worktree", "add", "-b", "http-clean", wt_clean.to_str().unwrap()],
+    );
+    let (_, clean_sess) = http_req(
+        port,
+        Method::POST,
+        "/api/sessions",
+        Some(json!({
+            "projectId": project_id,
+            "role": "worker",
+            "provider": "claude",
+            "cwd": wt_clean.display().to_string()
+        })),
+    )
+    .await;
+    let clean_sid = clean_sess["sessionId"].as_str().expect("clean sid");
+    db_for_wt
+        .with_conn(|conn| {
+            conn.execute(
+                "UPDATE sessions SET worktree_path = ?2 WHERE id = ?1",
+                af_desk_db::rusqlite::params![clean_sid, wt_clean.display().to_string()],
+            )?;
+            Ok(())
+        })
+        .expect("bind clean worktree_path");
+    drop(db_for_wt);
+    let (arch_clean_st, arch_clean) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/sessions/{clean_sid}/archive"),
+        None,
+    )
+    .await;
+    assert_eq!(arch_clean_st, StatusCode::OK);
+    assert_eq!(arch_clean["worktree"]["status"], "removed");
+    assert!(arch_clean["session"]["worktreeRemovedAt"].is_string());
+    assert!(!wt_clean.exists());
+
+    server.shutdown().await;
+    let _ = fs::remove_dir_all(&root);
+}

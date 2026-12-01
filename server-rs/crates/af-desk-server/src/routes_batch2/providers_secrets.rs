@@ -220,12 +220,44 @@ pub async fn handle(
                     });
                 }
                 (&Method::POST, Some("probe")) => {
+                    let body = match parse_json_body_or_empty_obj(ctx.body, ctx) {
+                        Ok(v) => v,
+                        Err(r) => return Some(*r),
+                    };
+                    let manual_refresh = has_explicit_manual_refresh(ctx.raw_query, &body);
+                    if is_legacy_agy_alias(&id) {
+                        if !manual_refresh {
+                            return Some(manual_refresh_required_response(ctx));
+                        }
+                        let secrets = read_secrets_map(ctx.data_dir);
+                        let wrapped = wrap_provider_account_with_status(
+                            build_default_agy_probe_account(&id),
+                            &secrets,
+                        );
+                        return Some(json_response_opts(
+                            StatusCode::OK,
+                            &wrapped,
+                            ctx.csp_host,
+                            ctx.skip_csp,
+                        ));
+                    }
                     let res = run_db(ctx.db, move |db| db.get_provider_account(&id)).await;
                     return Some(match res {
                         Ok(acc) => {
-                            let fresh = match refresh_account_quota(&acc, ctx).await {
-                                Ok(fresh) => fresh,
-                                Err(err) => return Some(db_error_response(err, &b1)),
+                            let is_agy = acc
+                                .get("providerKind")
+                                .and_then(Value::as_str)
+                                .is_some_and(is_agy_provider_kind);
+                            if is_agy && !manual_refresh {
+                                return Some(manual_refresh_required_response(ctx));
+                            }
+                            let fresh = if is_agy {
+                                None
+                            } else {
+                                match refresh_account_quota(&acc, ctx).await {
+                                    Ok(fresh) => fresh,
+                                    Err(err) => return Some(db_error_response(err, &b1)),
+                                }
                             };
                             let secrets = read_secrets_map(ctx.data_dir);
                             let mut wrapped = wrap_provider_account_with_status(acc, &secrets);
@@ -740,6 +772,52 @@ fn build_provider_accounts_list_response(
     })
 }
 
+fn is_agy_provider_kind(raw: &str) -> bool {
+    normalize_account_provider_kind(raw) == "agy"
+}
+
+fn has_explicit_manual_refresh(raw_query: Option<&str>, body: &Value) -> bool {
+    let q = parse_query_map(raw_query);
+    let query_refresh = q.get("refresh").map(|s| s.trim());
+    if query_refresh.is_some_and(|v| !v.eq_ignore_ascii_case("manual")) {
+        return false;
+    }
+    let body_refresh = match body.get("refresh") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            if !trimmed.eq_ignore_ascii_case("manual") {
+                return false;
+            }
+            Some(trimmed)
+        }
+        Some(_) => return false,
+    };
+    query_refresh.is_some_and(|v| v.eq_ignore_ascii_case("manual"))
+        || body_refresh.is_some_and(|v| v.eq_ignore_ascii_case("manual"))
+}
+
+fn manual_refresh_required_response(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
+    json_error_opts(
+        StatusCode::BAD_REQUEST,
+        "manual_refresh_required",
+        "Antigravity usage quota can only be refreshed manually with refresh=manual",
+        ctx.csp_host,
+        ctx.skip_csp,
+    )
+}
+
+fn build_default_agy_probe_account(id: &str) -> Value {
+    json!({
+        "id": id,
+        "providerKind": "agy",
+        "label": "AGY Default",
+        "authMode": "subscription_cli",
+        "profileIsolation": "host_default",
+        "enabled": true,
+    })
+}
+
 fn normalize_account_provider_kind(raw: &str) -> &str {
     let normalized = normalize_provider_id(raw);
     if normalized.eq_ignore_ascii_case("antigravity") || normalized.eq_ignore_ascii_case("agy") {
@@ -949,5 +1027,47 @@ mod tests {
         let matched_claude = select_active_account_for_provider(&accounts, "claude", None)
             .expect("should match claude-code alias for claude");
         assert_eq!(matched_claude["id"], "acc-claude");
+    }
+
+    #[test]
+    fn agy_manual_refresh_contract_and_probe_all_exclusion() {
+        assert!(super::is_agy_provider_kind("agy"));
+        assert!(super::is_agy_provider_kind("antigravity"));
+        assert!(!super::is_agy_provider_kind("codex"));
+
+        assert!(!super::has_explicit_manual_refresh(None, &json!({})));
+        assert!(!super::has_explicit_manual_refresh(
+            Some("refresh=auto"),
+            &json!({})
+        ));
+        assert!(!super::has_explicit_manual_refresh(
+            None,
+            &json!({ "refresh": "auto" })
+        ));
+        assert!(!super::has_explicit_manual_refresh(
+            Some("refresh=manual"),
+            &json!({ "refresh": "auto" })
+        ));
+        assert!(!super::has_explicit_manual_refresh(
+            None,
+            &json!({ "refresh": true })
+        ));
+        assert!(super::has_explicit_manual_refresh(
+            Some("refresh=manual"),
+            &json!({})
+        ));
+        assert!(super::has_explicit_manual_refresh(
+            None,
+            &json!({ "refresh": "manual" })
+        ));
+
+        let agy_acc = json!({
+            "id": "acc-agy",
+            "providerKind": "antigravity",
+            "authMode": "subscription_cli",
+            "enabled": true,
+            "archivedAt": null,
+        });
+        assert!(!super::eligible_codex_subscription(&agy_acc));
     }
 }

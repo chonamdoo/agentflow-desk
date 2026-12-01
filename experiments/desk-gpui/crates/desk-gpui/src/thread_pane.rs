@@ -62,7 +62,8 @@ use crate::theme::{
 };
 use crate::ui_components::{
     BotMentionCandidate, HoverPausableTimer, MentionSegment, UserMessageBubbleStyle,
-    apply_at_mention, extract_at_mention_query, filter_mention_candidates, parse_mention_segments,
+    apply_at_mention, explain_inbox_approval_reason_ko, extract_at_mention_query,
+    filter_mention_candidates, parse_mention_segments, render_approval_reason_callout,
     render_bot_mention_popup, render_mcp_preview_tray, render_restart_recovery_card,
     render_user_message_bubble, render_user_message_with_mentions,
 };
@@ -124,6 +125,7 @@ pub(crate) enum MessageBlock {
 pub enum InlineSpan {
     Plain(String),
     Bold(String),
+    Italic(String),
     Code(String),
 }
 
@@ -150,7 +152,7 @@ pub fn parse_inline_markdown(input: &str) -> Vec<InlineSpan> {
         }
 
         if let Some(after_bold) = rest.strip_prefix("**") {
-            if let Some(close_ix) = after_bold.find("**")
+            if let Some(close_ix) = find_closing_double_asterisk(after_bold)
                 && close_ix > 0
             {
                 if !plain_buf.is_empty() {
@@ -162,6 +164,22 @@ pub fn parse_inline_markdown(input: &str) -> Vec<InlineSpan> {
             }
             plain_buf.push_str("**");
             rest = after_bold;
+            continue;
+        }
+
+        if let Some(after_italic) = rest.strip_prefix('*') {
+            let can_open =
+                !after_italic.is_empty() && !after_italic.starts_with(char::is_whitespace);
+            if can_open && let Some(close_ix) = find_closing_single_asterisk(after_italic) {
+                if !plain_buf.is_empty() {
+                    spans.push(InlineSpan::Plain(std::mem::take(&mut plain_buf)));
+                }
+                spans.push(InlineSpan::Italic(after_italic[..close_ix].to_string()));
+                rest = &after_italic[close_ix + 1..];
+                continue;
+            }
+            plain_buf.push('*');
+            rest = after_italic;
             continue;
         }
 
@@ -181,6 +199,50 @@ pub fn parse_inline_markdown(input: &str) -> Vec<InlineSpan> {
     spans
 }
 
+fn find_closing_double_asterisk(after_open: &str) -> Option<usize> {
+    let bytes = after_open.as_bytes();
+    let mut i = 0usize;
+    while i + 1 < bytes.len() {
+        if bytes[i] == b'*' && bytes[i + 1] == b'*' {
+            if i + 2 < bytes.len() && bytes[i + 2] == b'*' {
+                i += 1;
+                continue;
+            }
+            return Some(i);
+        }
+        let ch_len = after_open[i..]
+            .chars()
+            .next()
+            .map(char::len_utf8)
+            .unwrap_or(1);
+        i += ch_len;
+    }
+    None
+}
+
+fn find_closing_single_asterisk(after_open: &str) -> Option<usize> {
+    let bytes = after_open.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'*' {
+            if i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+                i += 2;
+                continue;
+            }
+            if i > 0 && !after_open[..i].ends_with(char::is_whitespace) {
+                return Some(i);
+            }
+        }
+        let ch_len = after_open[i..]
+            .chars()
+            .next()
+            .map(char::len_utf8)
+            .unwrap_or(1);
+        i += ch_len;
+    }
+    None
+}
+
 pub fn build_inline_markdown_runs(
     input: &str,
     palette: &'static ThemePalette,
@@ -194,6 +256,8 @@ pub fn build_inline_markdown_runs(
     let plain_font = gpui::font(".SystemUIFont");
     let mut bold_font = gpui::font(".SystemUIFont");
     bold_font.weight = FontWeight::BOLD;
+    let mut italic_font = gpui::font(".SystemUIFont");
+    italic_font.style = gpui::FontStyle::Italic;
     let mut code_font = gpui::font(crate::theme::MONO_FONT_FAMILY);
     code_font.weight = FontWeight::MEDIUM;
 
@@ -222,6 +286,20 @@ pub fn build_inline_markdown_runs(
                     len: s.len(),
                     font: bold_font.clone(),
                     color: rgb(palette.fg).into(),
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                });
+            }
+            InlineSpan::Italic(s) => {
+                if s.is_empty() {
+                    continue;
+                }
+                text.push_str(&s);
+                runs.push(TextRun {
+                    len: s.len(),
+                    font: italic_font.clone(),
+                    color: base_color.into(),
                     background_color: None,
                     underline: None,
                     strikethrough: None,
@@ -466,7 +544,7 @@ pub struct ThreadPane {
     pub folded_approvals: Vec<FoldedApprovalRecord>,
     cursor_blink: CursorBlink,
     list_state: ListState,
-    approvals_scroll_handle: ScrollHandle,
+    pub(crate) approvals_scroll_handle: ScrollHandle,
     unread_message_id: Option<String>,
     composer_bounds: Option<Bounds<Pixels>>,
     composer_caret_pos: Option<Point<Pixels>>,
@@ -523,6 +601,7 @@ pub struct ThreadPane {
     pub on_refresh_models: Option<Arc<dyn Fn(String) + Send + Sync>>,
     pub on_open_image_preview: Option<OpenImagePreviewHandler>,
     pub on_open_loopback_url: Option<OpenLoopbackUrlHandler>,
+    pub(crate) streaming_md_cache: Arc<Mutex<StreamingMarkdownCache>>,
     pub layout_probe: Option<crate::bots_pane::LayoutProbe>,
 }
 
@@ -635,6 +714,7 @@ impl ThreadPane {
             on_refresh_models: None,
             on_open_image_preview: None,
             on_open_loopback_url: None,
+            streaming_md_cache: Arc::new(Mutex::new(StreamingMarkdownCache::default())),
             layout_probe: None,
         }
     }
@@ -1018,6 +1098,9 @@ impl ThreadPane {
         self.items.clear();
         self.pending_approvals.clear();
         self.folded_approvals.clear();
+        if let Ok(mut cache) = self.streaming_md_cache.lock() {
+            cache.clear();
+        }
         self.reset_transcript_search();
         self.list_state.reset(0);
         self.selected_item_id = None;
@@ -2365,43 +2448,72 @@ impl gpui::Element for ComposerInputHook {
     }
 }
 
+fn parse_fence_open(trimmed: &str) -> Option<(char, usize, &str)> {
+    let first = trimmed.chars().next()?;
+    if first != '`' && first != '~' {
+        return None;
+    }
+    let len = trimmed.bytes().take_while(|&b| b == first as u8).count();
+    if len < 3 {
+        return None;
+    }
+    let rest = &trimmed[len..];
+    if first == '`' && rest.contains('`') {
+        return None;
+    }
+    Some((first, len, rest))
+}
+
+fn is_fence_close(trimmed: &str, fence_char: char, min_len: usize) -> bool {
+    let len = trimmed
+        .bytes()
+        .take_while(|&b| b == fence_char as u8)
+        .count();
+    len >= min_len && trimmed[len..].trim().is_empty()
+}
+
 pub(crate) fn parse_message_blocks(text: &str) -> Vec<MessageBlock> {
     let mut blocks = Vec::new();
     let mut prose_lines: Vec<&str> = Vec::new();
     let mut code_lines: Vec<&str> = Vec::new();
-    let mut in_code = false;
+    let mut in_fence: Option<(char, usize)> = None;
     let mut code_lang: Option<String> = None;
 
     for raw_line in text.split('\n') {
         let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
         let trimmed = line.trim_start();
-        if let Some(rest) = trimmed.strip_prefix("```") {
-            if !in_code {
-                flush_prose(&mut prose_lines, &mut blocks);
-                in_code = true;
-                let lang = rest.trim();
-                code_lang = if lang.is_empty() {
-                    None
+        match in_fence {
+            None => {
+                if let Some((fc, flen, rest)) = parse_fence_open(trimmed) {
+                    flush_prose(&mut prose_lines, &mut blocks);
+                    in_fence = Some((fc, flen));
+                    let lang = rest.trim();
+                    code_lang = if lang.is_empty() {
+                        None
+                    } else {
+                        Some(lang.to_string())
+                    };
                 } else {
-                    Some(lang.to_string())
-                };
-            } else {
-                blocks.push(MessageBlock::Code {
-                    lang: code_lang.take(),
-                    content: code_lines.join("\n"),
-                    closed: true,
-                });
-                code_lines.clear();
-                in_code = false;
+                    prose_lines.push(line);
+                }
             }
-        } else if in_code {
-            code_lines.push(line);
-        } else {
-            prose_lines.push(line);
+            Some((fc, flen)) => {
+                if is_fence_close(trimmed, fc, flen) {
+                    blocks.push(MessageBlock::Code {
+                        lang: code_lang.take(),
+                        content: code_lines.join("\n"),
+                        closed: true,
+                    });
+                    code_lines.clear();
+                    in_fence = None;
+                } else {
+                    code_lines.push(line);
+                }
+            }
         }
     }
 
-    if in_code {
+    if in_fence.is_some() {
         blocks.push(MessageBlock::Code {
             lang: code_lang.take(),
             content: code_lines.join("\n"),
@@ -2412,6 +2524,269 @@ pub(crate) fn parse_message_blocks(text: &str) -> Vec<MessageBlock> {
     }
 
     blocks
+}
+
+pub(crate) fn split_streaming_markdown_head_tail(text: &str) -> (&str, &str) {
+    let bytes = text.as_bytes();
+    let mut in_fence: Option<(char, usize)> = None;
+    let mut last_stable_byte = 0usize;
+    let mut line_start = 0usize;
+
+    while line_start < bytes.len() {
+        let rel_nl = bytes[line_start..].iter().position(|&b| b == b'\n');
+        let (line_end_no_nl, line_end_with_nl, ends_with_nl) = match rel_nl {
+            Some(off) => (line_start + off, line_start + off + 1, true),
+            None => (bytes.len(), bytes.len(), false),
+        };
+        let raw_line = &text[line_start..line_end_no_nl];
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        let trimmed = line.trim_start();
+
+        match in_fence {
+            None => {
+                if let Some((fc, flen, _)) = parse_fence_open(trimmed) {
+                    if line_start > last_stable_byte {
+                        last_stable_byte = line_start;
+                    }
+                    in_fence = Some((fc, flen));
+                } else if line.is_empty() && ends_with_nl {
+                    last_stable_byte = line_end_with_nl;
+                }
+            }
+            Some((fc, flen)) => {
+                if is_fence_close(trimmed, fc, flen) && ends_with_nl {
+                    last_stable_byte = line_end_with_nl;
+                    in_fence = None;
+                }
+            }
+        }
+
+        line_start = line_end_with_nl;
+    }
+
+    (&text[..last_stable_byte], &text[last_stable_byte..])
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StreamingEmphKind {
+    Bold,
+    Italic,
+}
+
+pub(crate) fn stabilize_streaming_markdown_tail(tail: &str) -> (String, bool) {
+    let bytes = tail.as_bytes();
+    let mut in_fence: Option<(char, usize)> = None;
+    let mut last_closed_fence_end = 0usize;
+    let mut line_start = 0usize;
+
+    while line_start < bytes.len() {
+        let rel_nl = bytes[line_start..].iter().position(|&b| b == b'\n');
+        let (line_end_no_nl, line_end_with_nl) = match rel_nl {
+            Some(off) => (line_start + off, line_start + off + 1),
+            None => (bytes.len(), bytes.len()),
+        };
+        let raw_line = &tail[line_start..line_end_no_nl];
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        let trimmed = line.trim_start();
+
+        match in_fence {
+            None => {
+                if let Some((fc, flen, _)) = parse_fence_open(trimmed) {
+                    in_fence = Some((fc, flen));
+                }
+            }
+            Some((fc, flen)) => {
+                if is_fence_close(trimmed, fc, flen) {
+                    in_fence = None;
+                    last_closed_fence_end = line_end_with_nl;
+                }
+            }
+        }
+
+        line_start = line_end_with_nl;
+    }
+
+    if let Some((fc, flen)) = in_fence {
+        let mut out = String::with_capacity(tail.len() + flen + 1);
+        out.push_str(tail);
+        if !tail.ends_with('\n') {
+            out.push('\n');
+        }
+        for _ in 0..flen {
+            out.push(fc);
+        }
+        return (out, true);
+    }
+
+    let prose = &tail[last_closed_fence_end..];
+    let mut in_code: Option<(usize, bool)> = None;
+    let mut emph_stack: Vec<(StreamingEmphKind, bool)> = Vec::new();
+    let mut idx = 0usize;
+    let pbytes = prose.as_bytes();
+    let mut prev_ws = true;
+
+    while idx < pbytes.len() {
+        if let Some((tick_len, has_content)) = in_code {
+            if pbytes[idx] == b'`' {
+                let run_len = pbytes[idx..].iter().take_while(|&&b| b == b'`').count();
+                if run_len == tick_len && has_content {
+                    in_code = None;
+                    idx += run_len;
+                    prev_ws = false;
+                    continue;
+                }
+                in_code = Some((tick_len, true));
+                idx += run_len;
+                prev_ws = false;
+                continue;
+            }
+            in_code = Some((tick_len, true));
+            let ch_len = prose[idx..].chars().next().map(char::len_utf8).unwrap_or(1);
+            prev_ws = prose[idx..idx + ch_len].chars().all(char::is_whitespace);
+            idx += ch_len;
+            continue;
+        }
+
+        if pbytes[idx] == b'`' {
+            let run_len = pbytes[idx..].iter().take_while(|&&b| b == b'`').count();
+            in_code = Some((run_len, false));
+            for (_, has_content) in &mut emph_stack {
+                *has_content = true;
+            }
+            idx += run_len;
+            prev_ws = false;
+            continue;
+        }
+
+        if prose[idx..].starts_with("**") {
+            if let Some(pos) = emph_stack
+                .iter()
+                .rposition(|(kind, _)| *kind == StreamingEmphKind::Bold)
+            {
+                if emph_stack[pos].1 {
+                    emph_stack.truncate(pos);
+                }
+            } else {
+                emph_stack.push((StreamingEmphKind::Bold, false));
+            }
+            idx += 2;
+            prev_ws = false;
+            continue;
+        }
+
+        if pbytes[idx] == b'*' {
+            if let Some(pos) = emph_stack
+                .iter()
+                .rposition(|(kind, _)| *kind == StreamingEmphKind::Italic)
+            {
+                if emph_stack[pos].1 && !prev_ws {
+                    emph_stack.truncate(pos);
+                }
+            } else {
+                let next_non_ws = prose[idx + 1..]
+                    .chars()
+                    .next()
+                    .is_some_and(|ch| !ch.is_whitespace());
+                if next_non_ws {
+                    emph_stack.push((StreamingEmphKind::Italic, false));
+                }
+            }
+            idx += 1;
+            prev_ws = false;
+            continue;
+        }
+
+        let ch = prose[idx..].chars().next().unwrap_or(' ');
+        let ch_len = ch.len_utf8();
+        for (_, has_content) in &mut emph_stack {
+            *has_content = true;
+        }
+        prev_ws = ch.is_whitespace();
+        idx += ch_len;
+    }
+
+    let mut out = String::with_capacity(tail.len() + 8);
+    out.push_str(tail);
+    if let Some((tick_len, true)) = in_code {
+        for _ in 0..tick_len {
+            out.push('`');
+        }
+    }
+    while let Some((kind, has_content)) = emph_stack.pop() {
+        if has_content {
+            match kind {
+                StreamingEmphKind::Bold => out.push_str("**"),
+                StreamingEmphKind::Italic => out.push('*'),
+            }
+        }
+    }
+    (out, false)
+}
+
+#[derive(Debug, Clone)]
+struct CachedStreamingHead {
+    head: String,
+    blocks: Vec<MessageBlock>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct StreamingMarkdownCache {
+    entries: HashMap<String, CachedStreamingHead>,
+    pub(crate) head_reparse_count: usize,
+    pub(crate) head_cache_hits: usize,
+}
+
+impl StreamingMarkdownCache {
+    pub(crate) fn parse_streaming_blocks(
+        &mut self,
+        msg_key: &str,
+        text: &str,
+    ) -> Vec<MessageBlock> {
+        let (head, tail) = split_streaming_markdown_head_tail(text);
+        let mut blocks = if head.is_empty() {
+            Vec::new()
+        } else if let Some(entry) = self.entries.get(msg_key)
+            && entry.head == head
+        {
+            self.head_cache_hits += 1;
+            entry.blocks.clone()
+        } else {
+            let parsed = parse_message_blocks(head);
+            self.head_reparse_count += 1;
+            if self.entries.len() >= 64 && !self.entries.contains_key(msg_key) {
+                self.entries.clear();
+            }
+            self.entries.insert(
+                msg_key.to_string(),
+                CachedStreamingHead {
+                    head: head.to_string(),
+                    blocks: parsed.clone(),
+                },
+            );
+            parsed
+        };
+
+        if !tail.is_empty() {
+            let (stabilized_tail, had_unclosed_fence) = stabilize_streaming_markdown_tail(tail);
+            let mut tail_blocks = parse_message_blocks(&stabilized_tail);
+            if had_unclosed_fence
+                && let Some(MessageBlock::Code { closed, .. }) = tail_blocks.last_mut()
+            {
+                *closed = false;
+            }
+            blocks.extend(tail_blocks);
+        }
+        blocks
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.entries.clear();
+    }
+}
+
+pub(crate) fn parse_streaming_message_blocks(text: &str) -> Vec<MessageBlock> {
+    let mut cache = StreamingMarkdownCache::default();
+    cache.parse_streaming_blocks("stateless", text)
 }
 
 fn flush_prose(prose_lines: &mut Vec<&str>, blocks: &mut Vec<MessageBlock>) {
@@ -2835,6 +3210,7 @@ impl Render for ThreadPane {
                         mention_candidates,
                         on_open_image_preview,
                         on_open_loopback_url,
+                        streaming_md_cache,
                     ) = {
                         let pane = pane_entity.read(cx);
                         let pair = pane.visible_item_at(visible_ix);
@@ -2873,6 +3249,7 @@ impl Render for ThreadPane {
                             pane.mention_candidates.clone(),
                             pane.on_open_image_preview.clone(),
                             pane.on_open_loopback_url.clone(),
+                            pane.streaming_md_cache.clone(),
                         )
                     };
                     let Some(item) = item_opt else {
@@ -2911,6 +3288,7 @@ impl Render for ThreadPane {
                         has_later_user_message,
                         &mention_candidates,
                         &media_callbacks,
+                        &streaming_md_cache,
                         evidence_row,
                     );
                     if show_unread {
@@ -3426,7 +3804,11 @@ impl Render for ThreadPane {
                                         .truncate()
                                         .child(item.title.clone()),
                                 ),
-                        );
+                        )
+                        .child(render_approval_reason_callout(
+                            palette,
+                            explain_inbox_approval_reason_ko(&item.kind, &item.title, &item.body),
+                        ));
                     if !item.body.trim().is_empty() {
                         card = card.child(
                             div()
@@ -3787,6 +4169,7 @@ fn render_thread_item(
     has_later_user_message: bool,
     mention_candidates: &[BotMentionCandidate],
     media_callbacks: &ThreadMediaCallbacks,
+    streaming_md_cache: &Arc<Mutex<StreamingMarkdownCache>>,
     evidence_row: Option<Div>,
 ) -> AnyElement {
     match item.role_kind {
@@ -3815,6 +4198,7 @@ fn render_thread_item(
             can_submit_a2ui,
             has_later_user_message,
             media_callbacks,
+            streaming_md_cache,
             evidence_row,
         ),
         ThreadRoleKind::HookSummary => div().into_any_element(),
@@ -4014,10 +4398,18 @@ fn render_assistant_message(
     can_submit_a2ui: bool,
     has_later_user_message: bool,
     media_callbacks: &ThreadMediaCallbacks,
+    streaming_md_cache: &Arc<Mutex<StreamingMarkdownCache>>,
     evidence_row: Option<Div>,
 ) -> AnyElement {
     let is_streaming_item = item.meta.as_deref() == Some("작성 중…");
-    let blocks = parse_message_blocks(&item.body);
+    let blocks = if is_streaming_item {
+        streaming_md_cache
+            .lock()
+            .map(|mut cache| cache.parse_streaming_blocks(&item.id, &item.body))
+            .unwrap_or_else(|_| parse_streaming_message_blocks(&item.body))
+    } else {
+        parse_message_blocks(&item.body)
+    };
     let mut content = div()
         .w_full()
         .min_w_0()
@@ -4809,6 +5201,12 @@ fn render_other_row(
                         });
                     })
                     .child(header)
+                    .when(is_approval, |d| {
+                        d.child(render_approval_reason_callout(
+                            palette,
+                            explain_inbox_approval_reason_ko("approval", &item.badge, &item.body),
+                        ))
+                    })
                     .child(
                         div()
                             .w_full()
@@ -5344,6 +5742,96 @@ mod tests {
             assert!(runs.iter().any(|r| r.font.weight == FontWeight::BOLD));
             assert!(runs.iter().any(|r| r.background_color.is_some()));
         }
+    }
+    #[test]
+    fn streaming_markdown_splits_head_tail_stabilizes_unclosed_delimiters_and_caches_head() {
+        let multi = "첫 문단입니다.\n\n```rust\nfn done() {}\n```\n진행 중인 **굵은 `코드";
+        let (head, tail) = split_streaming_markdown_head_tail(multi);
+        assert_eq!(head, "첫 문단입니다.\n\n```rust\nfn done() {}\n```\n");
+        assert_eq!(tail, "진행 중인 **굵은 `코드");
+
+        let (stabilized_tail, had_unclosed_fence) = stabilize_streaming_markdown_tail(tail);
+        assert!(!had_unclosed_fence);
+        assert_eq!(stabilized_tail, "진행 중인 **굵은 `코드`**");
+
+        let unclosed_inline_tick = stabilize_streaming_markdown_tail("확인 중 `cargo test");
+        assert!(!unclosed_inline_tick.1);
+        assert_eq!(unclosed_inline_tick.0, "확인 중 `cargo test`");
+        assert_eq!(
+            parse_inline_markdown(&unclosed_inline_tick.0),
+            vec![
+                InlineSpan::Plain("확인 중 ".to_string()),
+                InlineSpan::Code("cargo test".to_string()),
+            ]
+        );
+
+        let unclosed_bold = stabilize_streaming_markdown_tail("중요: **강조 진행");
+        assert_eq!(unclosed_bold.0, "중요: **강조 진행**");
+        assert_eq!(
+            parse_inline_markdown(&unclosed_bold.0),
+            vec![
+                InlineSpan::Plain("중요: ".to_string()),
+                InlineSpan::Bold("강조 진행".to_string()),
+            ]
+        );
+
+        let unclosed_italic = stabilize_streaming_markdown_tail("참고: *기울임 진행");
+        assert_eq!(unclosed_italic.0, "참고: *기울임 진행*");
+        assert_eq!(
+            parse_inline_markdown(&unclosed_italic.0),
+            vec![
+                InlineSpan::Plain("참고: ".to_string()),
+                InlineSpan::Italic("기울임 진행".to_string()),
+            ]
+        );
+
+        let list_bullet = stabilize_streaming_markdown_tail("* 목록 항목");
+        assert_eq!(list_bullet.0, "* 목록 항목");
+        assert_eq!(
+            parse_inline_markdown(&list_bullet.0),
+            vec![InlineSpan::Plain("* 목록 항목".to_string())]
+        );
+
+        let bare_marker = stabilize_streaming_markdown_tail("입력 중 **");
+        assert_eq!(bare_marker.0, "입력 중 **");
+
+        let unclosed_fence_tail = "완료 문단\n\n```ts\nconst x = 1; // **keep";
+        let (fence_head, fence_tail) = split_streaming_markdown_head_tail(unclosed_fence_tail);
+        assert_eq!(fence_head, "완료 문단\n\n");
+        assert_eq!(fence_tail, "```ts\nconst x = 1; // **keep");
+        let (stabilized_fence, is_fence_unclosed) = stabilize_streaming_markdown_tail(fence_tail);
+        assert!(is_fence_unclosed);
+        assert_eq!(stabilized_fence, "```ts\nconst x = 1; // **keep\n```");
+        let streamed_blocks = parse_streaming_message_blocks(unclosed_fence_tail);
+        assert_eq!(
+            streamed_blocks,
+            vec![
+                MessageBlock::Prose("완료 문단".to_string()),
+                MessageBlock::Code {
+                    lang: Some("ts".to_string()),
+                    content: "const x = 1; // **keep".to_string(),
+                    closed: false,
+                },
+            ]
+        );
+
+        let mut cache = StreamingMarkdownCache::default();
+        let step1 = "고정 문단\n\n```rust\nfn ok() {}\n```\n작성 중 **토큰1";
+        let step2 = "고정 문단\n\n```rust\nfn ok() {}\n```\n작성 중 **토큰1 토큰2";
+        let step3 = "고정 문단\n\n```rust\nfn ok() {}\n```\n작성 중 **토큰1 토큰2** `cmd";
+        let b1 = cache.parse_streaming_blocks("msg-1", step1);
+        let b2 = cache.parse_streaming_blocks("msg-1", step2);
+        let b3 = cache.parse_streaming_blocks("msg-1", step3);
+        assert_eq!(cache.head_reparse_count, 1);
+        assert_eq!(cache.head_cache_hits, 2);
+        assert_eq!(&b1[..2], &b2[..2]);
+        assert_eq!(&b2[..2], &b3[..2]);
+        assert_eq!(
+            b3.last(),
+            Some(&MessageBlock::Prose(
+                "작성 중 **토큰1 토큰2** `cmd`".to_string()
+            ))
+        );
     }
 
     #[test]

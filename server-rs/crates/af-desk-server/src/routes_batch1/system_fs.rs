@@ -1,5 +1,5 @@
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use af_desk_db::DbError;
 use bytes::Bytes;
@@ -21,6 +21,140 @@ use crate::routes_wave0::{json_error_opts, json_response_opts};
 
 const MAX_DIR_ENTRIES: usize = 2_000;
 const MAX_CONFIG_READ_BYTES: u64 = 2 * 1024 * 1024;
+const MAX_SYMLINK_HOPS: usize = 16;
+
+const FORBIDDEN_CONFIG_FILENAMES: &[&str] = &[
+    ".credentials.json",
+    "auth.json",
+    "credentials.json",
+    "oauth_creds.json",
+    "secrets.json",
+    "remote-access.json",
+    ".env",
+    ".netrc",
+    ".npmrc",
+    ".pypirc",
+    "id_rsa",
+    "id_ed25519",
+    "id_ecdsa",
+];
+
+const FORBIDDEN_CONFIG_EXTENSIONS: &[&str] =
+    &[".pem", ".key", ".p12", ".pfx", ".keystore", ".jks"];
+
+const FORBIDDEN_CONFIG_DIR_SEGMENTS: &[&str] = &[".agent-flow", ".ssh", ".aws"];
+
+pub(crate) fn resolve_path_for_guard(path: &Path) -> PathBuf {
+    resolve_path_with_hops(path, 0)
+}
+
+fn resolve_path_with_hops(path: &Path, depth: usize) -> PathBuf {
+    if let Ok(canon) = fs::canonicalize(path) {
+        return canon;
+    }
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("/"))
+            .join(path)
+    };
+    let mut current = PathBuf::new();
+    for comp in abs.components() {
+        match comp {
+            Component::Prefix(p) => current.push(p.as_os_str()),
+            Component::RootDir => current.push(comp.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if let Ok(canon) = fs::canonicalize(&current) {
+                    current = canon;
+                }
+                current.pop();
+            }
+            Component::Normal(seg) => {
+                current.push(seg);
+                if let Ok(canon) = fs::canonicalize(&current) {
+                    current = canon;
+                } else if depth < MAX_SYMLINK_HOPS
+                    && let Ok(meta) = fs::symlink_metadata(&current)
+                    && meta.file_type().is_symlink()
+                    && let Ok(link_target) = fs::read_link(&current)
+                {
+                    let next = if link_target.is_absolute() {
+                        link_target
+                    } else {
+                        current
+                            .parent()
+                            .unwrap_or_else(|| Path::new("/"))
+                            .join(link_target)
+                    };
+                    current = resolve_path_with_hops(&next, depth + 1);
+                }
+            }
+        }
+    }
+    current
+}
+
+pub(crate) fn is_daemon_state_path(resolved: &Path, data_dir: &Path, home: &str) -> bool {
+    let canon_data = resolve_path_for_guard(data_dir);
+    if resolved.starts_with(&canon_data) {
+        return true;
+    }
+    let canon_home_af = resolve_path_for_guard(&PathBuf::from(home).join(".agent-flow"));
+    if resolved.starts_with(&canon_home_af) {
+        return true;
+    }
+    resolved.components().any(|comp| {
+        matches!(
+            comp,
+            Component::Normal(seg) if seg.to_string_lossy().eq_ignore_ascii_case(".agent-flow")
+        )
+    })
+}
+
+pub(crate) fn is_forbidden_config_relative_path(rel: &Path) -> bool {
+    for comp in rel.components() {
+        if let Component::Normal(seg) = comp {
+            let lower = seg.to_string_lossy().to_ascii_lowercase();
+            if FORBIDDEN_CONFIG_DIR_SEGMENTS.contains(&lower.as_str()) {
+                return true;
+            }
+        }
+    }
+    let Some(file_name) = rel.file_name().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    let lower = file_name.to_ascii_lowercase();
+    if FORBIDDEN_CONFIG_FILENAMES.contains(&lower.as_str()) || lower.starts_with(".env.") {
+        return true;
+    }
+    FORBIDDEN_CONFIG_EXTENSIONS
+        .iter()
+        .any(|ext| lower.ends_with(ext))
+}
+
+pub(crate) fn is_forbidden_config_target(
+    base_dir: &Path,
+    normalized_rel: &str,
+    data_dir: &Path,
+    home: &str,
+) -> bool {
+    if is_forbidden_config_relative_path(Path::new(normalized_rel)) {
+        return true;
+    }
+    let resolved_target = resolve_path_for_guard(&base_dir.join(normalized_rel));
+    if is_daemon_state_path(&resolved_target, data_dir, home) {
+        return true;
+    }
+    let canon_base = resolve_path_for_guard(base_dir);
+    if let Ok(canon_rel) = resolved_target.strip_prefix(&canon_base) {
+        return is_forbidden_config_relative_path(canon_rel);
+    }
+    resolved_target
+        .file_name()
+        .is_some_and(|name| is_forbidden_config_relative_path(Path::new(name)))
+}
 
 pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full<Bytes>>> {
     if path == "/execution/backends" {
@@ -146,6 +280,16 @@ fn serve_artifact_file(
             ctx.skip_csp,
         );
     }
+    let normalized_artifact_rel = rel_or_abs.trim_start_matches(['/', '\\']).replace('\\', "/");
+    if is_forbidden_config_relative_path(Path::new(&normalized_artifact_rel)) {
+        return json_error_opts(
+            StatusCode::FORBIDDEN,
+            "forbidden_file",
+            "Reading daemon state or credential files is not allowed",
+            ctx.csp_host,
+            ctx.skip_csp,
+        );
+    }
     let resolved = match resolve_contained_path(ctx.data_dir, rel_or_abs) {
         Ok(p) => p,
         Err((code, msg)) => {
@@ -157,6 +301,18 @@ fn serve_artifact_file(
             return json_error_opts(status, code, &msg, ctx.csp_host, ctx.skip_csp);
         }
     };
+    let canon_data_dir = resolve_path_for_guard(ctx.data_dir);
+    if let Ok(canon_rel) = resolved.strip_prefix(&canon_data_dir)
+        && is_forbidden_config_relative_path(canon_rel)
+    {
+        return json_error_opts(
+            StatusCode::FORBIDDEN,
+            "forbidden_file",
+            "Reading daemon state or credential files is not allowed",
+            ctx.csp_host,
+            ctx.skip_csp,
+        );
+    }
     let Ok(bytes) = fs::read(&resolved) else {
         return json_error_opts(
             StatusCode::NOT_FOUND,
@@ -200,7 +356,17 @@ fn list_fs_directories(
         Some(p) => PathBuf::from(p),
         None => PathBuf::from(&home),
     };
-    let Ok(meta) = fs::metadata(&target) else {
+    let resolved_target = resolve_path_for_guard(&target);
+    if is_daemon_state_path(&resolved_target, ctx.data_dir, &home) {
+        return json_error_opts(
+            StatusCode::FORBIDDEN,
+            "forbidden_path",
+            "Access to daemon state directory is not allowed",
+            ctx.csp_host,
+            ctx.skip_csp,
+        );
+    }
+    let Ok(meta) = fs::metadata(&resolved_target) else {
         return json_error_opts(
             StatusCode::NOT_FOUND,
             "folder_not_found",
@@ -218,11 +384,11 @@ fn list_fs_directories(
             ctx.skip_csp,
         );
     }
-    let Ok(read_dir) = fs::read_dir(&target) else {
+    let Ok(read_dir) = fs::read_dir(&resolved_target) else {
         return json_error_opts(
             StatusCode::FORBIDDEN,
             "folder_unreadable",
-            &format!("Cannot read {}", target.display()),
+            &format!("Cannot read {}", resolved_target.display()),
             ctx.csp_host,
             ctx.skip_csp,
         );
@@ -237,12 +403,18 @@ fn list_fs_directories(
         if !is_dir {
             continue;
         }
+        let resolved_entry = resolve_path_for_guard(&full);
+        if name.eq_ignore_ascii_case(".agent-flow")
+            || is_daemon_state_path(&resolved_entry, ctx.data_dir, &home)
+        {
+            continue;
+        }
         let hidden =
             name.starts_with('.') || name == "$RECYCLE.BIN" || name == "System Volume Information";
         if hidden && !show_hidden {
             continue;
         }
-        let is_git_repo = full.join(".git").exists();
+        let is_git_repo = resolved_entry.join(".git").exists();
         entries.push(json!({
             "name": name,
             "path": full.display().to_string(),
@@ -260,9 +432,9 @@ fn list_fs_directories(
         an.to_lowercase().cmp(&bn.to_lowercase())
     });
 
-    let parent = target.parent().map(|p| p.display().to_string());
+    let parent = resolved_target.parent().map(|p| p.display().to_string());
     let payload = json!({
-        "path": target.display().to_string(),
+        "path": resolved_target.display().to_string(),
         "parent": parent,
         "home": home,
         "roots": [{ "name": "/", "path": "/" }],
@@ -300,9 +472,9 @@ async fn read_config_file(
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "/".to_string());
 
-    let (base_dir, blocked): (PathBuf, &[&str]) = match root_kind {
-        "claude" => (PathBuf::from(home).join(".claude"), &[".credentials.json"]),
-        "codex" => (PathBuf::from(home).join(".codex"), &["auth.json"]),
+    let base_dir: PathBuf = match root_kind {
+        "claude" => PathBuf::from(&home).join(".claude"),
+        "codex" => PathBuf::from(&home).join(".codex"),
         "project" => {
             let Some(pid) = q.get("projectId").filter(|s| !s.is_empty()).cloned() else {
                 return json_error_opts(
@@ -317,7 +489,7 @@ async fn read_config_file(
                 Ok(p) => p,
                 Err(err) => return db_error_response(err, ctx),
             };
-            (PathBuf::from(proj.path), &[])
+            PathBuf::from(proj.path)
         }
         _ => {
             return json_error_opts(
@@ -331,15 +503,11 @@ async fn read_config_file(
     };
 
     let normalized_rel = rel_path.trim_start_matches(['/', '\\']).replace('\\', "/");
-    let file_name = Path::new(&normalized_rel)
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or_default();
-    if blocked.contains(&file_name) {
+    if is_forbidden_config_target(&base_dir, &normalized_rel, ctx.data_dir, &home) {
         return json_error_opts(
             StatusCode::FORBIDDEN,
             "forbidden_file",
-            "Reading credential files is not allowed",
+            "Reading credential or daemon state files is not allowed",
             ctx.csp_host,
             ctx.skip_csp,
         );
@@ -356,6 +524,19 @@ async fn read_config_file(
             return json_error_opts(status, code, &msg, ctx.csp_host, ctx.skip_csp);
         }
     };
+    let canon_base = resolve_path_for_guard(&base_dir);
+    if is_daemon_state_path(&resolved, ctx.data_dir, &home)
+        && !canon_base.starts_with(resolve_path_for_guard(ctx.data_dir))
+        && resolved.strip_prefix(&canon_base).ok().is_none_or(is_forbidden_config_relative_path)
+    {
+        return json_error_opts(
+            StatusCode::FORBIDDEN,
+            "forbidden_file",
+            "Reading credential or daemon state files is not allowed",
+            ctx.csp_host,
+            ctx.skip_csp,
+        );
+    }
 
     if !resolved.exists() {
         return json_response_opts(

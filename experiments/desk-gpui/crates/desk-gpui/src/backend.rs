@@ -463,6 +463,7 @@ pub enum BackendMsg {
     ProviderFailoverToast(u64, ProviderFailoverEvent),
     ProviderLimitReached(u64, ProviderLimitReachedNotice),
     ProviderAccountCreated(u64, Result<(), String>),
+    ProviderAccountProbeStarted(u64, u64, String),
     ProviderAccountActionResult(u64, u64, Result<(), String>),
     AccountLoginCommandLoaded(u64, u64, Result<AccountLoginCommandResponse, String>),
     DismissAccountLoginCommand(u64, u64),
@@ -589,7 +590,9 @@ impl BackendMsg {
             Self::AfCompositionSaved { save, .. } => save.connection != current,
             Self::ProviderAccountsLoaded(generation, ..) | Self::UsageLimitsLoaded(generation, ..)
             | Self::UsageRefreshFinished(generation, ..) | Self::UsageServerLimitsLoaded(generation, ..)
-            | Self::ProviderAccountCreated(generation, _) | Self::ProviderAccountActionResult(generation, ..)
+            | Self::ProviderAccountCreated(generation, _)
+            | Self::ProviderAccountProbeStarted(generation, ..)
+            | Self::ProviderAccountActionResult(generation, ..)
             | Self::ProviderFailoverToast(generation, _) | Self::ProviderLimitReached(generation, _)
             | Self::SettingsDocumentLoaded(generation, _) | Self::OpenAddAccountModal(generation) | Self::CloseAddAccountModal(generation)
             | Self::ServerReady { generation, .. } | Self::SessionModelPatched { connection: generation, .. }
@@ -1929,9 +1932,14 @@ impl BackendController {
             return;
         };
         let tx = self.ui_tx.clone();
+        let _ = tx.try_send(BackendMsg::ProviderAccountProbeStarted(
+            generation,
+            request,
+            account_id.clone(),
+        ));
         self.runtime.spawn(async move {
             let res = client
-                .probe_provider_account(&account_id)
+                .probe_provider_account_manual(&account_id)
                 .await
                 .map(|_| ())
                 .map_err(|e| e.to_string());
@@ -7186,6 +7194,8 @@ mod tests {
         let b = install_desk_client(&backend.client_slot, &backend.realtime_gen, &client);
         backend.delete_provider_account(a, "same-id-on-both-servers".into());
         assert_eq!(backend.quota_requests.action.load(Ordering::Acquire), 0);
+        backend.probe_provider_account(a, "default:agy".into());
+        assert_eq!(backend.quota_requests.action.load(Ordering::Acquire), 0);
         assert!(!backend.refresh_all_provider_usage(a));
         assert!(backend.client_for_view(a).is_none());
         assert!(backend.client_for_view(b).is_some());
@@ -7217,6 +7227,111 @@ mod tests {
         replacement.wait().await;
         drop(first);
         second.wait().await;
+    }
+
+    #[test]
+    fn backend_manual_probe_sends_manual_refresh_and_emits_started_and_result() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let runtime = Arc::new(
+            tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .unwrap(),
+        );
+        let (tx, rx) = async_channel::unbounded();
+        let backend = BackendController::new(Arc::clone(&runtime), tx);
+
+        runtime.block_on(async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+
+            let server = tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 1024];
+                let header_end = loop {
+                    let n = stream.read(&mut chunk).await.unwrap();
+                    assert!(n > 0);
+                    buf.extend_from_slice(&chunk[..n]);
+                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break pos;
+                    }
+                };
+                let headers = String::from_utf8_lossy(&buf[..header_end]).into_owned();
+                let content_len = headers
+                    .lines()
+                    .find_map(|line| {
+                        let (k, v) = line.split_once(':')?;
+                        k.trim()
+                            .eq_ignore_ascii_case("content-length")
+                            .then(|| v.trim().parse::<usize>().ok())
+                            .flatten()
+                    })
+                    .unwrap_or(0);
+                let body_start = header_end + 4;
+                while buf.len() < body_start + content_len {
+                    let n = stream.read(&mut chunk).await.unwrap();
+                    assert!(n > 0);
+                    buf.extend_from_slice(&chunk[..n]);
+                }
+                let body =
+                    String::from_utf8_lossy(&buf[body_start..body_start + content_len]).into_owned();
+                let req_line = headers.lines().next().unwrap_or("");
+                assert_eq!(
+                    req_line,
+                    "POST /api/provider-accounts/default:agy/probe?refresh=manual HTTP/1.1"
+                );
+                let parsed_body: serde_json::Value = serde_json::from_str(&body).unwrap();
+                assert_eq!(parsed_body, serde_json::json!({ "refresh": "manual" }));
+
+                let resp_body = serde_json::json!({
+                    "account": {
+                        "id": "default:agy",
+                        "providerKind": "agy",
+                        "label": "Antigravity (기본)",
+                        "authMode": "subscription_cli",
+                        "profileIsolation": "host_default",
+                        "enabled": true,
+                        "priority": 0,
+                        "createdAt": "2026-12-01T00:00:00Z",
+                        "updatedAt": "2026-12-01T00:00:00Z"
+                    },
+                    "status": {
+                        "accountId": "default:agy",
+                        "authState": "ready"
+                    }
+                })
+                .to_string();
+                let http_resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                    resp_body.len()
+                );
+                stream.write_all(http_resp.as_bytes()).await.unwrap();
+            });
+
+            let client = DeskClient::new(
+                DeskConfig::new(format!("http://{addr}"), "t".repeat(32)).unwrap(),
+            )
+            .unwrap();
+            let gen_id = install_desk_client(&backend.client_slot, &backend.realtime_gen, &client);
+
+            backend.probe_provider_account(gen_id, "default:agy".to_string());
+
+            let first = rx.recv().await.unwrap();
+            assert!(matches!(
+                first,
+                BackendMsg::ProviderAccountProbeStarted(g, 1, ref id) if g == gen_id && id == "default:agy"
+            ));
+            let second = rx.recv().await.unwrap();
+            assert!(matches!(
+                second,
+                BackendMsg::ProviderAccountActionResult(g, 1, Ok(())) if g == gen_id
+            ));
+
+            server.await.unwrap();
+        });
     }
 
     use tokio::net::{TcpListener, TcpStream};

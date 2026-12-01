@@ -11,6 +11,9 @@ use hyper::Response;
 use serde_json::{Value, json};
 use url::Url;
 
+use crate::routes_batch1::system_fs::{
+    is_forbidden_config_relative_path, is_forbidden_config_target, resolve_path_for_guard,
+};
 use crate::routes_batch1::{db_error_response, parse_query_map, resolve_contained_path, run_db};
 use crate::routes_batch2::{
     Batch2Context, IssuedPairCode, PAIR_VERIFICATION_VERSION, PairExchangeError, PairExchangeInput,
@@ -250,9 +253,10 @@ pub async fn handle(
     {
         return Some(revoke_single_device(did, ctx));
     }
-    if matches!(path, "/mobile/biometric-key" | "/mobile/push-token")
-        && matches!(*method, Method::POST | Method::DELETE)
-    {
+    if path == "/mobile/biometric-key" && matches!(*method, Method::POST | Method::DELETE) {
+        return Some(handle_mobile_biometric_key(method, ctx));
+    }
+    if path == "/mobile/push-token" && matches!(*method, Method::POST | Method::DELETE) {
         return Some(json_response_opts(
             StatusCode::OK,
             &json!({ "ok": true }),
@@ -355,19 +359,18 @@ async fn handle_agent_config(
             Method::GET => {
                 let root_name = q.get("root").map(String::as_str).unwrap_or("claude");
                 let rel = q.get("path").map(String::as_str).unwrap_or("CLAUDE.md");
-                if matches!(
-                    Path::new(rel).file_name().and_then(|s| s.to_str()),
-                    Some(".credentials.json" | "auth.json")
-                ) {
+                let normalized_rel = rel.trim_start_matches(['/', '\\']).replace('\\', "/");
+                if is_forbidden_config_relative_path(Path::new(&normalized_rel)) {
                     return Some(json_error_opts(
                         StatusCode::FORBIDDEN,
                         "forbidden_file",
-                        "Credential files cannot be read",
+                        "Credential or daemon state files cannot be read",
                         ctx.csp_host,
                         ctx.skip_csp,
                     ));
                 }
-                let Some(base) = resolve_agent_config_root(root_name, &home, ctx).await else {
+                let Some(base) = resolve_agent_config_root(root_name, &home, None, ctx).await
+                else {
                     return Some(json_error_opts(
                         StatusCode::BAD_REQUEST,
                         "invalid_request",
@@ -376,7 +379,16 @@ async fn handle_agent_config(
                         ctx.skip_csp,
                     ));
                 };
-                match resolve_contained_path(&base, rel) {
+                if is_forbidden_config_target(&base, &normalized_rel, ctx.data_dir, &home) {
+                    return Some(json_error_opts(
+                        StatusCode::FORBIDDEN,
+                        "forbidden_file",
+                        "Credential or daemon state files cannot be read",
+                        ctx.csp_host,
+                        ctx.skip_csp,
+                    ));
+                }
+                match resolve_contained_path(&base, &normalized_rel) {
                     Ok(target) => {
                         let exists = target.is_file();
                         let content = fs::read_to_string(&target).unwrap_or_default();
@@ -413,20 +425,25 @@ async fn handle_agent_config(
                     .get("path")
                     .and_then(Value::as_str)
                     .unwrap_or("CLAUDE.md");
-                if matches!(
-                    Path::new(rel).file_name().and_then(|s| s.to_str()),
-                    Some(".credentials.json" | "auth.json")
-                ) {
+                let normalized_rel = rel.trim_start_matches(['/', '\\']).replace('\\', "/");
+                if is_forbidden_config_relative_path(Path::new(&normalized_rel)) {
                     return Some(json_error_opts(
                         StatusCode::FORBIDDEN,
                         "forbidden_file",
-                        "Credential files cannot be modified",
+                        "Credential or daemon state files cannot be modified",
                         ctx.csp_host,
                         ctx.skip_csp,
                     ));
                 }
                 let content = body.get("content").and_then(Value::as_str).unwrap_or("");
-                let Some(base) = resolve_agent_config_root(root_name, &home, ctx).await else {
+                let body_project_id = body
+                    .get("projectId")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let Some(base) =
+                    resolve_agent_config_root(root_name, &home, body_project_id, ctx).await
+                else {
                     return Some(json_error_opts(
                         StatusCode::BAD_REQUEST,
                         "invalid_request",
@@ -435,8 +452,28 @@ async fn handle_agent_config(
                         ctx.skip_csp,
                     ));
                 };
+                if is_forbidden_config_target(&base, &normalized_rel, ctx.data_dir, &home) {
+                    return Some(json_error_opts(
+                        StatusCode::FORBIDDEN,
+                        "forbidden_file",
+                        "Credential or daemon state files cannot be modified",
+                        ctx.csp_host,
+                        ctx.skip_csp,
+                    ));
+                }
                 let _ = fs::create_dir_all(&base);
-                let Ok(target) = resolve_contained_path(&base, rel) else {
+                let canon_base = resolve_path_for_guard(&base);
+                let resolved_target = resolve_path_for_guard(&base.join(&normalized_rel));
+                if !resolved_target.starts_with(&canon_base) {
+                    return Some(json_error_opts(
+                        StatusCode::BAD_REQUEST,
+                        "invalid_path",
+                        "Path escapes root directory",
+                        ctx.csp_host,
+                        ctx.skip_csp,
+                    ));
+                }
+                let Ok(target) = resolve_contained_path(&base, &normalized_rel) else {
                     return Some(json_error_opts(
                         StatusCode::BAD_REQUEST,
                         "invalid_path",
@@ -462,7 +499,18 @@ async fn handle_agent_config(
             Method::DELETE => {
                 let root_name = q.get("root").map(String::as_str).unwrap_or("claude");
                 let rel = q.get("path").map(String::as_str).unwrap_or("");
-                let Some(base) = resolve_agent_config_root(root_name, &home, ctx).await else {
+                let normalized_rel = rel.trim_start_matches(['/', '\\']).replace('\\', "/");
+                if is_forbidden_config_relative_path(Path::new(&normalized_rel)) {
+                    return Some(json_error_opts(
+                        StatusCode::FORBIDDEN,
+                        "forbidden_file",
+                        "Credential or daemon state files cannot be deleted",
+                        ctx.csp_host,
+                        ctx.skip_csp,
+                    ));
+                }
+                let Some(base) = resolve_agent_config_root(root_name, &home, None, ctx).await
+                else {
                     return Some(json_error_opts(
                         StatusCode::BAD_REQUEST,
                         "invalid_request",
@@ -471,7 +519,16 @@ async fn handle_agent_config(
                         ctx.skip_csp,
                     ));
                 };
-                if let Ok(target) = resolve_contained_path(&base, rel)
+                if is_forbidden_config_target(&base, &normalized_rel, ctx.data_dir, &home) {
+                    return Some(json_error_opts(
+                        StatusCode::FORBIDDEN,
+                        "forbidden_file",
+                        "Credential or daemon state files cannot be deleted",
+                        ctx.csp_host,
+                        ctx.skip_csp,
+                    ));
+                }
+                if let Ok(target) = resolve_contained_path(&base, &normalized_rel)
                     && target.is_file()
                 {
                     let _ = fs::remove_file(&target);
@@ -563,6 +620,7 @@ async fn handle_agent_config(
 async fn resolve_agent_config_root(
     root_name: &str,
     home: &str,
+    body_project_id: Option<&str>,
     ctx: &Batch2Context<'_>,
 ) -> Option<PathBuf> {
     match root_name {
@@ -570,7 +628,9 @@ async fn resolve_agent_config_root(
         "codex" => Some(PathBuf::from(home).join(".codex")),
         "project" => {
             let q = parse_query_map(ctx.raw_query);
-            let pid = q.get("projectId").cloned()?;
+            let pid = body_project_id
+                .map(ToString::to_string)
+                .or_else(|| q.get("projectId").cloned())?;
             let proj = run_db(ctx.db, move |db| db.get_project(&pid)).await.ok()?;
             Some(PathBuf::from(proj.path))
         }
@@ -1137,6 +1197,247 @@ async fn handle_mobile_pair(method: &Method, ctx: &Batch2Context<'_>) -> Option<
     ))
 }
 
+const MAX_BIOMETRIC_PUBLIC_KEY_LEN: usize = 4096;
+
+struct PairingIdentity<'a> {
+    device_id: Option<&'a str>,
+    host_id: &'a str,
+    bound_host: &'a str,
+    device_name: &'a str,
+    platform: Option<&'a str>,
+}
+
+fn device_matches_pairing_identity(record: &Value, id: &PairingIdentity<'_>) -> bool {
+    if let Some(req_did) = id.device_id {
+        return record.get("deviceId").and_then(Value::as_str) == Some(req_did)
+            || record.get("id").and_then(Value::as_str) == Some(req_did);
+    }
+    if record
+        .get("deviceId")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty())
+    {
+        return false;
+    }
+    let Some(rec_label) = record
+        .get("label")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return false;
+    };
+    if !rec_label.eq_ignore_ascii_case(id.device_name.trim()) {
+        return false;
+    }
+    if let (Some(rec_plat), Some(req_plat)) = (
+        record
+            .get("platform")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty()),
+        id.platform.map(str::trim).filter(|s| !s.is_empty()),
+    ) && !rec_plat.eq_ignore_ascii_case(req_plat)
+    {
+        return false;
+    }
+    let host_id_match = record
+        .get("hostId")
+        .and_then(Value::as_str)
+        .is_some_and(|h| h == id.host_id);
+    let bound_host_match = record
+        .get("boundHost")
+        .and_then(Value::as_str)
+        .is_some_and(|bh| hosts_match(bh, id.bound_host));
+    host_id_match || bound_host_match
+}
+
+fn find_conflicting_key_session_ids(
+    net: &Value,
+    id: &PairingIdentity<'_>,
+    incoming_key: Option<&str>,
+) -> Vec<String> {
+    let Some(devices) = net.get("devices").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut conflicting = Vec::new();
+    for record in devices {
+        if !device_matches_pairing_identity(record, id) {
+            continue;
+        }
+        let Some(existing_key) = record
+            .get("biometricPublicKey")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        if incoming_key != Some(existing_key)
+            && let Some(sid) = record
+                .get("id")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+        {
+            conflicting.push(sid.to_string());
+        }
+    }
+    conflicting
+}
+
+fn revoke_conflicting_sessions(
+    session_ids: &[String],
+    ctx: &Batch2Context<'_>,
+) -> Result<Vec<String>, String> {
+    let mut revoked = Vec::with_capacity(session_ids.len());
+    for sid in session_ids {
+        ctx.state.revoke_device_with_persist(sid, || {
+            let mut net = read_network_json_for_update(ctx.data_dir, ctx.port)?;
+            if let Some(arr) = net.get_mut("devices").and_then(Value::as_array_mut) {
+                arr.retain(|d| d.get("id").and_then(Value::as_str) != Some(sid.as_str()));
+            }
+            persist_network_json(ctx.data_dir, &net)
+        })?;
+        revoked.push(sid.clone());
+    }
+    Ok(revoked)
+}
+
+fn pairing_key_changed_response(
+    revoked_ids: &[String],
+    ctx: &Batch2Context<'_>,
+) -> Response<Full<Bytes>> {
+    json_response_opts(
+        StatusCode::CONFLICT,
+        &json!({
+            "error": {
+                "code": "pairing_key_changed",
+                "warning": "host_key_changed",
+                "message": "Registered public key changed for existing host or device; previous credentials were revoked. Re-pair explicitly to trust the new key.",
+                "revokedSessionIds": revoked_ids,
+            }
+        }),
+        ctx.csp_host,
+        ctx.skip_csp,
+    )
+}
+
+fn handle_mobile_biometric_key(method: &Method, ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
+    if *method == Method::DELETE {
+        return json_response_opts(
+            StatusCode::OK,
+            &json!({ "ok": true }),
+            ctx.csp_host,
+            ctx.skip_csp,
+        );
+    }
+    let body = match parse_json_body_or_empty_obj(ctx.body, ctx) {
+        Ok(v) => v,
+        Err(r) => return *r,
+    };
+    let device_id = body
+        .get("deviceId")
+        .or_else(|| body.get("sessionId"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let public_key = body
+        .get("biometricPublicKey")
+        .or_else(|| body.get("publicKey"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+
+    if let Some(ref key) = public_key
+        && key.len() > MAX_BIOMETRIC_PUBLIC_KEY_LEN
+    {
+        return json_error_opts(
+            StatusCode::BAD_REQUEST,
+            "invalid_biometric_key",
+            "Biometric public key exceeds maximum length.",
+            ctx.csp_host,
+            ctx.skip_csp,
+        );
+    }
+
+    if let (Some(did), Some(key)) = (device_id, public_key) {
+        let check_res = ctx.state.with_remote_access_lock(|| -> Result<Vec<String>, String> {
+            let mut net = read_network_json_for_update(ctx.data_dir, ctx.port)?;
+            let mut conflicting = Vec::new();
+            let mut updated = false;
+            if let Some(devices) = net.get_mut("devices").and_then(Value::as_array_mut) {
+                for record in devices.iter_mut() {
+                    let matches = record.get("deviceId").and_then(Value::as_str)
+                        == Some(did.as_str())
+                        || record.get("id").and_then(Value::as_str) == Some(did.as_str());
+                    if !matches {
+                        continue;
+                    }
+                    let existing_key = record
+                        .get("biometricPublicKey")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    match existing_key {
+                        Some(existing) if existing != key.as_str() => {
+                            if let Some(sid) = record.get("id").and_then(Value::as_str) {
+                                conflicting.push(sid.to_string());
+                            }
+                        }
+                        Some(_) => {}
+                        None => {
+                            if let Some(obj) = record.as_object_mut() {
+                                obj.insert("biometricPublicKey".to_string(), json!(key));
+                                obj.insert("biometricKeyRegistered".to_string(), json!(true));
+                                updated = true;
+                            }
+                        }
+                    }
+                }
+            }
+            if updated && conflicting.is_empty() {
+                persist_network_json(ctx.data_dir, &net)?;
+            }
+            Ok(conflicting)
+        });
+        let conflicting = match check_res {
+            Ok(list) => list,
+            Err(err) => {
+                return json_error_opts(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "storage_write_failed",
+                    &err,
+                    ctx.csp_host,
+                    ctx.skip_csp,
+                );
+            }
+        };
+        if !conflicting.is_empty() {
+            match revoke_conflicting_sessions(&conflicting, ctx) {
+                Ok(revoked) => return pairing_key_changed_response(&revoked, ctx),
+                Err(err) => {
+                    return json_error_opts(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "storage_write_failed",
+                        &err,
+                        ctx.csp_host,
+                        ctx.skip_csp,
+                    );
+                }
+            }
+        }
+    }
+
+    json_response_opts(
+        StatusCode::OK,
+        &json!({ "ok": true }),
+        ctx.csp_host,
+        ctx.skip_csp,
+    )
+}
+
 async fn handle_pair_exchange(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
     let body = match parse_json_body(ctx.body, ctx) {
         Ok(v) => v,
@@ -1176,6 +1477,12 @@ async fn handle_pair_exchange(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> 
         );
     }
 
+    let device_id = body
+        .get("deviceId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
     let device_name = body
         .get("deviceName")
         .or_else(|| body.get("deviceLabel"))
@@ -1192,6 +1499,12 @@ async fn handle_pair_exchange(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> 
         .map(ToString::to_string);
     let env = body
         .get("env")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let requested_host_id = body
+        .get("hostId")
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -1224,6 +1537,17 @@ async fn handle_pair_exchange(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> 
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToString::to_string);
+    if let Some(ref key) = biometric_public_key
+        && key.len() > MAX_BIOMETRIC_PUBLIC_KEY_LEN
+    {
+        return json_error_opts(
+            StatusCode::BAD_REQUEST,
+            "invalid_biometric_key",
+            "Biometric public key exceeds maximum length.",
+            ctx.csp_host,
+            ctx.skip_csp,
+        );
+    }
 
     let grant_bound_host = ctx.state.peek_pair_code_bound_host(&code);
     let is_remote_grant = grant_bound_host
@@ -1257,6 +1581,70 @@ async fn handle_pair_exchange(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> 
         }
     }
 
+    let Some(valid_grant_host) = grant_bound_host else {
+        return json_error_opts(
+            StatusCode::UNAUTHORIZED,
+            "invalid_pair_code",
+            "Invalid or expired pairing code.",
+            ctx.csp_host,
+            ctx.skip_csp,
+        );
+    };
+    let server_env_id = resolve_environment_id(Some(ctx.data_dir), "");
+    if let Some(ref req_env) = env
+        && req_env != &server_env_id
+    {
+        return json_error_opts(
+            StatusCode::UNAUTHORIZED,
+            "invalid_pair_code",
+            "Invalid or expired pairing code.",
+            ctx.csp_host,
+            ctx.skip_csp,
+        );
+    }
+    if let Some(ref req_host) = host
+        && !hosts_match(&valid_grant_host, req_host)
+    {
+        return json_error_opts(
+            StatusCode::UNAUTHORIZED,
+            "invalid_pair_code",
+            "Invalid or expired pairing code.",
+            ctx.csp_host,
+            ctx.skip_csp,
+        );
+    }
+
+    let effective_host_id = requested_host_id
+        .as_deref()
+        .or(env.as_deref())
+        .unwrap_or(server_env_id.as_str())
+        .to_string();
+    let conflicting_ids = ctx.state.with_remote_access_lock(|| {
+        let net = read_network_json(ctx.data_dir, ctx.port);
+        let identity = PairingIdentity {
+            device_id: device_id.as_deref(),
+            host_id: &effective_host_id,
+            bound_host: &valid_grant_host,
+            device_name: &device_name,
+            platform: platform.as_deref(),
+        };
+        find_conflicting_key_session_ids(&net, &identity, biometric_public_key.as_deref())
+    });
+    if !conflicting_ids.is_empty() {
+        return match revoke_conflicting_sessions(&conflicting_ids, ctx) {
+            Ok(revoked) => pairing_key_changed_response(&revoked, ctx),
+            Err(err) => json_error_opts(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "storage_write_failed",
+                &err,
+                ctx.csp_host,
+                ctx.skip_csp,
+            ),
+        };
+    }
+
+    let device_id_for_persist = device_id.clone();
+    let host_id_for_persist = effective_host_id.clone();
     let output = match ctx.state.exchange_pair_code_with_persist(
         PairExchangeInput {
             code,
@@ -1274,8 +1662,15 @@ async fn handle_pair_exchange(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> 
             {
                 obj.insert("devices".to_string(), json!([]));
             }
+            let mut persisted_record = device_record.clone();
+            if let Some(obj) = persisted_record.as_object_mut() {
+                obj.insert("hostId".to_string(), json!(host_id_for_persist));
+                if let Some(ref did) = device_id_for_persist {
+                    obj.insert("deviceId".to_string(), json!(did));
+                }
+            }
             if let Some(arr) = net.get_mut("devices").and_then(Value::as_array_mut) {
-                arr.push(device_record.clone());
+                arr.push(persisted_record);
             }
             persist_network_json(ctx.data_dir, &net)
         },

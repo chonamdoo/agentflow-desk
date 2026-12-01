@@ -5,7 +5,7 @@ use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use desk_protocol::{McpPreviewServer, McpPreviewStatus, ProjectRemoveBlocker};
+use desk_protocol::{BotApprovalCard, McpPreviewServer, McpPreviewStatus, ProjectRemoveBlocker};
 use gpui::{
     AnyElement, App, Bounds, Corner, Div, FontWeight, Hsla, InteractiveElement, IntoElement,
     MouseButton, ParentElement, Pixels, ScrollHandle, Stateful, Styled, Window, anchored, deferred,
@@ -1502,6 +1502,218 @@ pub fn render_bot_model_badge(label: &str, palette: &'static ThemePalette) -> Di
         .text_color(fg)
         .child(label.to_string())
 }
+
+pub fn format_remote_device_name(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return "모바일 기기".to_string();
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if !lower.contains("mozilla/") && !lower.contains("applewebkit") && trimmed.len() <= 48 {
+        return trimmed.to_string();
+    }
+    let device = if lower.contains("iphone") {
+        "iPhone"
+    } else if lower.contains("ipad") {
+        "iPad"
+    } else if lower.contains("android") {
+        if lower.contains("mobile") {
+            "Android 스마트폰"
+        } else {
+            "Android 태블릿"
+        }
+    } else if lower.contains("mac os") {
+        "Mac"
+    } else if lower.contains("windows") {
+        "Windows"
+    } else if lower.contains("linux") {
+        "Linux"
+    } else {
+        "기기"
+    };
+    let browser = if lower.contains("edg/") {
+        Some("Edge")
+    } else if lower.contains("firefox") || lower.contains("fxios") {
+        Some("Firefox")
+    } else if lower.contains("chrome") || lower.contains("crios") {
+        Some("Chrome")
+    } else if lower.contains("safari") {
+        Some("Safari")
+    } else {
+        None
+    };
+    match browser {
+        Some(b) => format!("{device} · {b}"),
+        None => device.to_string(),
+    }
+}
+
+pub fn device_scope_pill_spec(scope: Option<&str>) -> (&'static str, &'static str, StatusTone) {
+    match scope.map(str::trim).unwrap_or("") {
+        "mobile:readonly" | "readonly" | "read_only" => ("○", "읽기 전용", StatusTone::Idle),
+        "qa:node" => ("●", "QA 노드", StatusTone::Done),
+        "desktop:attach" => ("●", "데스크톱 연결", StatusTone::Running),
+        _ => ("●", "표준 제어", StatusTone::Running),
+    }
+}
+
+pub fn device_scope_summary_ko(scope: Option<&str>) -> &'static str {
+    match scope.map(str::trim).unwrap_or("") {
+        "mobile:readonly" | "readonly" | "read_only" => {
+            "화면 조회만 가능하고 승인이나 실행은 막혀 있습니다."
+        }
+        "qa:node" => "QA 검증 작업만 실행할 수 있습니다.",
+        "desktop:attach" => "원격 데스크톱 연결 권한이 허용되어 있습니다.",
+        _ => "화면 조회와 승인·원격 제어를 할 수 있습니다.",
+    }
+}
+
+pub fn render_device_scope_pill(palette: &'static ThemePalette, scope: Option<&str>) -> Div {
+    let (glyph, label, tone) = device_scope_pill_spec(scope);
+    status_pill(palette, glyph, label, tone)
+}
+
+pub fn explain_inbox_approval_reason_ko(kind: &str, title: &str, body: &str) -> String {
+    let kind_norm = kind.trim().to_ascii_lowercase();
+    if kind_norm == "spec_approval" {
+        return "작업 계획과 변경 범위를 확정하기 전에 사람 확인이 필요합니다.".to_string();
+    }
+    if kind_norm == "question" {
+        return "작업을 이어가기 전에 선택이나 답변이 필요합니다.".to_string();
+    }
+    let combined = format!("{title}\n{body}").to_ascii_lowercase();
+    if combined.contains("outside the workspace") || combined.contains("작업 폴더 밖") {
+        return "작업 폴더 밖 파일을 변경하는 작업이라 실행 전 확인이 필요합니다.".to_string();
+    }
+    if combined.contains("git push")
+        || combined.contains("--force")
+        || combined.contains("rm -rf")
+        || combined.contains("영구 삭제")
+        || combined.contains("delete")
+        || combined.contains("drop table")
+    {
+        return "되돌리기 어려운 삭제나 외부 반영 작업이라 실행 전 확인이 필요합니다.".to_string();
+    }
+    if combined.contains("webhook")
+        || combined.contains("email")
+        || combined.contains("slack")
+        || combined.contains("telegram")
+        || combined.contains("discord")
+        || combined.contains("외부 전송")
+        || combined.contains("external send")
+        || combined.contains("network access")
+    {
+        return "외부 서비스나 채널로 요청을 보내는 작업이라 실행 전 확인이 필요합니다."
+            .to_string();
+    }
+    if combined.contains("supervised mode") || combined.contains("승인 확인 모드") {
+        return "승인 확인 모드가 켜져 있어 파일 수정이나 명령 실행 전 확인이 필요합니다."
+            .to_string();
+    }
+    if combined.contains("bash")
+        || combined.contains("shell")
+        || combined.contains("exec")
+        || combined.contains("command")
+        || body.lines().any(|line| line.trim_start().starts_with('$'))
+    {
+        return "시스템 명령을 실행하면 파일이나 환경이 바뀔 수 있어 확인이 필요합니다."
+            .to_string();
+    }
+    if combined.contains("diff --git")
+        || combined.contains("@@ ")
+        || combined.contains("write")
+        || combined.contains("edit")
+        || combined.contains("patch")
+        || combined.contains("파일 수정")
+    {
+        return "파일을 수정하는 작업이라 변경 내용을 확인한 뒤 진행해야 합니다.".to_string();
+    }
+    "에이전트가 다음 작업을 계속 진행하려면 권한 승인이 필요합니다.".to_string()
+}
+
+pub fn explain_bot_approval_reason_ko(card: &BotApprovalCard) -> String {
+    if card.send_preview.is_some() {
+        return "외부 채널로 메시지를 보내면 되돌릴 수 없어 발송 전 확인이 필요합니다.".to_string();
+    }
+    if card
+        .descriptor
+        .amount_label
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty())
+    {
+        return "비용이나 결제가 발생할 수 있는 작업이라 실행 전 확인이 필요합니다.".to_string();
+    }
+    if card.kind.trim().eq_ignore_ascii_case("question") {
+        return "봇이 다음 단계를 결정하려면 확인 답변이 필요합니다.".to_string();
+    }
+    let tool_and_target = format!(
+        "{} {} {}",
+        card.descriptor.tool,
+        card.descriptor.target,
+        card.bot_explanation.as_deref().unwrap_or("")
+    )
+    .to_ascii_lowercase();
+    if tool_and_target.contains("dispatch")
+        || tool_and_target.contains("delegate")
+        || tool_and_target.contains("workflow")
+        || tool_and_target.contains("coding")
+    {
+        return "봇이 코딩이나 하위 작업을 위임하기 전에 실행 범위 확인이 필요합니다.".to_string();
+    }
+    if tool_and_target.contains("http")
+        || tool_and_target.contains("email")
+        || tool_and_target.contains("mail")
+        || tool_and_target.contains("slack")
+        || tool_and_target.contains("telegram")
+        || tool_and_target.contains("discord")
+        || tool_and_target.contains("webhook")
+        || tool_and_target.contains("send")
+    {
+        return "봇이 외부 서비스나 채널로 요청을 보내기 전에 확인이 필요합니다.".to_string();
+    }
+    if tool_and_target.contains("bash")
+        || tool_and_target.contains("shell")
+        || tool_and_target.contains("exec")
+        || tool_and_target.contains("write")
+        || tool_and_target.contains("edit")
+        || tool_and_target.contains("delete")
+    {
+        return "봇이 파일 변경이나 명령을 실행하기 전에 영향 범위 확인이 필요합니다.".to_string();
+    }
+    "봇이 외부 영향이 있는 작업을 실행하기 전에 사람 확인이 필요합니다.".to_string()
+}
+
+pub fn render_approval_reason_callout(
+    palette: &'static ThemePalette,
+    reason: impl Into<String>,
+) -> Div {
+    let reason_text = reason.into();
+    div()
+        .w_full()
+        .min_w_0()
+        .px(px(10.0))
+        .py(px(8.0))
+        .rounded(px(radius::MD))
+        .bg(palette.tint_bg(palette.needs))
+        .border_1()
+        .border_color(palette.tint_border(palette.needs))
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .gap(px(8.0))
+        .child(status_pill(palette, "●", "요청 사유", StatusTone::Needs))
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(140.0))
+                .max_w_full()
+                .text_size(px(11.5))
+                .line_height(px(17.5))
+                .text_color(rgb(palette.fg))
+                .child(reason_text),
+        )
+}
+
 
 #[cfg(test)]
 mod tests {

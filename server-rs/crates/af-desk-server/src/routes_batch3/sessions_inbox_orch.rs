@@ -1,4 +1,5 @@
-use std::path::Path;
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use af_desk_db::write_sessions::normalize_session_provider_id;
@@ -11,6 +12,7 @@ use http::{Method, StatusCode};
 use http_body_util::Full;
 use hyper::Response;
 use serde_json::{Value, json};
+use tokio::process::Command;
 
 use crate::routes_batch1::{db_error_response, parse_query_map, run_db};
 use crate::routes_batch3::Batch3Context;
@@ -81,7 +83,9 @@ async fn dispatch_session_turn_action(
     let sid_c = sid.clone();
     let (val, spawn_info) = run_db(ctx.db, move |db| {
         let val = db.append_session_turn_with_model(&sid_c, &act, &body, selection.as_ref())?;
-        if !matches!(act.as_str(), "interrupt" | "stop" | "compact")
+        let is_duplicate = val.get("duplicate").and_then(Value::as_bool) == Some(true);
+        if !is_duplicate
+            && !matches!(act.as_str(), "interrupt" | "stop" | "compact")
             && let Some(prompt) = extract_prompt_text(&body)
         {
             let session = db.get_session(&sid_c)?;
@@ -102,7 +106,9 @@ async fn dispatch_session_turn_action(
     })
     .await?;
 
-    sync_db_events_and_notify(ctx.db, ctx.realtime).await;
+    if val.get("duplicate").and_then(Value::as_bool) != Some(true) {
+        sync_db_events_and_notify(ctx.db, ctx.realtime).await;
+    }
     if let Some((session, thread_id, turn_id, prompt)) = spawn_info {
         spawn_session_turn(SpawnTurnParams {
             db: Arc::clone(ctx.db),
@@ -224,17 +230,19 @@ pub async fn handle(
                         .unwrap_or_default()
                         .to_string();
                     sync_db_events_and_notify(ctx.db, ctx.realtime).await;
-                    spawn_session_turn(SpawnTurnParams {
-                        db: Arc::clone(ctx.db),
-                        state: Arc::clone(ctx.state),
-                        realtime: Arc::clone(ctx.realtime),
-                        data_dir: ctx.data_dir.to_path_buf(),
-                        session: session.clone(),
-                        thread_id,
-                        turn_id,
-                        prompt,
-                        is_queued_recovery: false,
-                    });
+                    if turn_val.get("duplicate").and_then(Value::as_bool) != Some(true) {
+                        spawn_session_turn(SpawnTurnParams {
+                            db: Arc::clone(ctx.db),
+                            state: Arc::clone(ctx.state),
+                            realtime: Arc::clone(ctx.realtime),
+                            data_dir: ctx.data_dir.to_path_buf(),
+                            session: session.clone(),
+                            thread_id,
+                            turn_id,
+                            prompt,
+                            is_queued_recovery: false,
+                        });
+                    }
                 }
                 Err(err) => return Some(db_error_response(err, &b1)),
             }
@@ -439,27 +447,76 @@ pub async fn handle(
                     cancel_active_turn(ctx.state, &sid);
                 }
                 let sid_c = sid.clone();
-                let res = run_db(ctx.db, move |db| db.set_session_archived(&sid_c, archive)).await;
-                if res.is_ok() {
-                    sync_db_events_and_notify(ctx.db, ctx.realtime).await;
-                }
-                return Some(match res {
-                    Ok((session, seq)) => json_response_opts(
-                        StatusCode::OK,
-                        &json!({
-                            "session": session,
-                            "worktree": {
-                                "status": "none",
-                                "message": null,
-                                "unpushed": null
-                            },
-                            "seq": seq
-                        }),
-                        ctx.csp_host,
-                        ctx.skip_csp,
-                    ),
-                    Err(err) => db_error_response(err, &b1),
-                });
+                let res = run_db(ctx.db, move |db| {
+                    let (session, seq) = db.set_session_archived(&sid_c, archive)?;
+                    let approved_repo = session
+                        .project_id
+                        .as_deref()
+                        .and_then(|pid| db.get_project(pid).ok())
+                        .map(|project| PathBuf::from(project.path));
+                    let shared_worktree = session
+                        .worktree_path
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(|p| db.has_other_live_session_in_worktree(&sid_c, p))
+                        .transpose()?
+                        .unwrap_or(false);
+                    Ok((session, seq, approved_repo, shared_worktree))
+                })
+                .await;
+                let (mut session, seq, approved_repo, shared_worktree) = match res {
+                    Ok(tuple) => tuple,
+                    Err(err) => return Some(db_error_response(err, &b1)),
+                };
+                let worktree_result = if archive
+                    && session.worktree_removed_at.is_none()
+                    && let Some(wt_path) = session
+                        .worktree_path
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                {
+                    if shared_worktree {
+                        WorktreeRemovalOutcome {
+                            status: "kept_changes",
+                            message: Some(
+                                "Another active session is using this worktree, so it was kept"
+                                    .to_string(),
+                            ),
+                        }
+                    } else {
+                        let outcome = remove_session_worktree_safely(
+                            approved_repo.as_deref(),
+                            Path::new(wt_path),
+                        )
+                        .await;
+                        if outcome.status == "removed" {
+                            let sid_mark = sid.clone();
+                            if let Ok(updated) = run_db(ctx.db, move |db| {
+                                db.mark_session_worktree_removed(&sid_mark)
+                            })
+                            .await
+                            {
+                                session = updated;
+                            }
+                        }
+                        outcome
+                    }
+                } else {
+                    WorktreeRemovalOutcome::none()
+                };
+                sync_db_events_and_notify(ctx.db, ctx.realtime).await;
+                return Some(json_response_opts(
+                    StatusCode::OK,
+                    &json!({
+                        "session": session,
+                        "worktree": worktree_result.to_json(),
+                        "seq": seq
+                    }),
+                    ctx.csp_host,
+                    ctx.skip_csp,
+                ));
             }
         }
         return None;
@@ -562,11 +619,21 @@ async fn handle_queue(
             .get("sender")
             .and_then(Value::as_str)
             .map(ToString::to_string);
-        let input = body.get("input").cloned().unwrap_or(body);
+        let top_client_message_id = body
+            .get("clientMessageId")
+            .or_else(|| body.get("client_message_id"))
+            .cloned();
+        let mut input = body.get("input").cloned().unwrap_or(body);
+        if let (Some(cmid), Some(obj)) = (top_client_message_id, input.as_object_mut()) {
+            obj.entry("clientMessageId".to_string()).or_insert(cmid);
+        }
         let res = run_db(ctx.db, move |db| {
             db.enqueue_session_message(&sid, &input, sender.as_deref())
         })
         .await;
+        if res.is_ok() {
+            sync_db_events_and_notify(ctx.db, ctx.realtime).await;
+        }
         return Some(match res {
             Ok((created, messages)) => json_response_opts(
                 StatusCode::CREATED,
@@ -586,6 +653,9 @@ async fn handle_queue(
             db.delete_or_send_queued_message(&sid, &mid_owned, true)
         })
         .await;
+        if res.is_ok() {
+            sync_db_events_and_notify(ctx.db, ctx.realtime).await;
+        }
         return Some(match res {
             Ok((popped, messages)) => json_response_opts(
                 StatusCode::OK,
@@ -608,6 +678,9 @@ async fn handle_queue(
                 db.update_queued_message(&sid, &mid_owned, &input)
             })
             .await;
+            if res.is_ok() {
+                sync_db_events_and_notify(ctx.db, ctx.realtime).await;
+            }
             return Some(match res {
                 Ok(messages) => json_response_opts(
                     StatusCode::OK,
@@ -623,6 +696,9 @@ async fn handle_queue(
                 db.delete_or_send_queued_message(&sid, &mid_owned, false)
             })
             .await;
+            if res.is_ok() {
+                sync_db_events_and_notify(ctx.db, ctx.realtime).await;
+            }
             return Some(match res {
                 Ok((_, messages)) => json_response_opts(
                     StatusCode::OK,
@@ -918,4 +994,287 @@ async fn handle_conflicts(
         }
     }
     None
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct WorktreeRemovalOutcome {
+    pub(crate) status: &'static str,
+    pub(crate) message: Option<String>,
+}
+
+impl WorktreeRemovalOutcome {
+    pub(crate) fn none() -> Self {
+        Self {
+            status: "none",
+            message: None,
+        }
+    }
+
+    pub(crate) fn to_json(&self) -> Value {
+        json!({
+            "status": self.status,
+            "message": self.message,
+            "unpushed": Value::Null,
+        })
+    }
+}
+
+async fn resolve_git_path(dir: &Path, flag: &str) -> Option<PathBuf> {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["rev-parse", flag])
+        .output()
+        .await
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let raw = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if raw.is_empty() {
+        return None;
+    }
+    let candidate = PathBuf::from(&raw);
+    let resolved = if candidate.is_absolute() {
+        candidate
+    } else {
+        dir.join(candidate)
+    };
+    fs::canonicalize(resolved).ok()
+}
+
+/// Safely removes a linked git worktree belonging to `approved_repo_root` after verifying it has no uncommitted or untracked files.
+pub(crate) async fn remove_session_worktree_safely(
+    approved_repo_root: Option<&Path>,
+    worktree_path: &Path,
+) -> WorktreeRemovalOutcome {
+    if !worktree_path.exists() {
+        return WorktreeRemovalOutcome::none();
+    }
+    let Some(repo_root) = approved_repo_root.filter(|p| p.is_dir()) else {
+        return WorktreeRemovalOutcome {
+            status: "skipped_external",
+            message: Some("Skipped teardown for worktree without an approved project repository".to_string()),
+        };
+    };
+    let (Ok(canon_repo), Ok(canon_wt)) = (fs::canonicalize(repo_root), fs::canonicalize(worktree_path))
+    else {
+        return WorktreeRemovalOutcome {
+            status: "skipped_external",
+            message: Some("Skipped teardown because repository or worktree path could not be resolved".to_string()),
+        };
+    };
+    if canon_wt == canon_repo {
+        return WorktreeRemovalOutcome {
+            status: "skipped_external",
+            message: Some("Skipped teardown because worktree path points to the main repository root".to_string()),
+        };
+    }
+    let git_entry = canon_wt.join(".git");
+    let is_linked_gitfile = fs::symlink_metadata(&git_entry)
+        .map(|meta| meta.file_type().is_file())
+        .unwrap_or(false);
+    if !is_linked_gitfile {
+        return WorktreeRemovalOutcome {
+            status: "skipped_external",
+            message: Some("Skipped teardown because target is not a linked git worktree".to_string()),
+        };
+    }
+    let (Some(repo_common), Some(wt_common), Some(wt_toplevel)) = (
+        resolve_git_path(&canon_repo, "--git-common-dir").await,
+        resolve_git_path(&canon_wt, "--git-common-dir").await,
+        resolve_git_path(&canon_wt, "--show-toplevel").await,
+    ) else {
+        return WorktreeRemovalOutcome {
+            status: "skipped_external",
+            message: Some("Skipped teardown because git common directory could not be verified".to_string()),
+        };
+    };
+    if repo_common != wt_common || wt_toplevel != canon_wt {
+        return WorktreeRemovalOutcome {
+            status: "skipped_external",
+            message: Some("Skipped teardown because worktree belongs to an unapproved external repository".to_string()),
+        };
+    }
+
+    let porcelain = Command::new("git")
+        .arg("-C")
+        .arg(&canon_wt)
+        .args(["status", "--porcelain", "--untracked-files=all"])
+        .output()
+        .await;
+    match porcelain {
+        Ok(out) if out.status.success() => {
+            if !String::from_utf8_lossy(&out.stdout).trim().is_empty() {
+                return WorktreeRemovalOutcome {
+                    status: "kept_changes",
+                    message: Some("The worktree has uncommitted or untracked changes, so it was kept".to_string()),
+                };
+            }
+        }
+        _ => {
+            return WorktreeRemovalOutcome {
+                status: "kept_changes",
+                message: Some("Could not confirm clean git status before removal, so the worktree was kept".to_string()),
+            };
+        }
+    }
+
+    let remove_out = Command::new("git")
+        .arg("-C")
+        .arg(&canon_repo)
+        .arg("worktree")
+        .arg("remove")
+        .arg("--")
+        .arg(&canon_wt)
+        .output()
+        .await;
+    match remove_out {
+        Ok(out) if out.status.success() => WorktreeRemovalOutcome {
+            status: "removed",
+            message: None,
+        },
+        Ok(out) => {
+            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            let msg = if stderr.is_empty() {
+                "Failed to remove git worktree".to_string()
+            } else {
+                stderr
+            };
+            WorktreeRemovalOutcome {
+                status: "failed",
+                message: Some(msg),
+            }
+        }
+        Err(err) => WorktreeRemovalOutcome {
+            status: "failed",
+            message: Some(format!("Failed to execute git worktree remove: {err}")),
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::path::{Path, PathBuf};
+    use std::process::Command as StdCommand;
+
+    use super::remove_session_worktree_safely;
+
+    fn run_git_sync(dir: &Path, args: &[&str]) {
+        let out = StdCommand::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "Test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.com")
+            .env("GIT_COMMITTER_NAME", "Test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.com")
+            .output()
+            .expect("spawn git");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    fn init_temp_git_repo(root: &Path, name: &str) -> PathBuf {
+        let repo = root.join(name);
+        fs::create_dir_all(&repo).expect("create repo dir");
+        run_git_sync(&repo, &["init"]);
+        fs::write(repo.join("README.md"), "initial\n").expect("write readme");
+        run_git_sync(&repo, &["add", "README.md"]);
+        run_git_sync(&repo, &["commit", "-m", "init"]);
+        repo
+    }
+
+    #[tokio::test]
+    async fn worktree_removal_protects_dirty_untracked_and_external_repos_and_removes_clean() {
+        let root = std::env::temp_dir().join(format!("af-wt-safe-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&root).expect("temp root");
+        let approved = init_temp_git_repo(&root, "approved-repo");
+        let external = init_temp_git_repo(&root, "external-repo");
+
+        let wt_dirty = root.join("wt-dirty");
+        run_git_sync(
+            &approved,
+            &["worktree", "add", "-b", "branch-dirty", wt_dirty.to_str().unwrap()],
+        );
+        fs::write(wt_dirty.join("README.md"), "modified uncommitted\n").expect("modify tracked");
+        let dirty_outcome = remove_session_worktree_safely(Some(&approved), &wt_dirty).await;
+        assert_eq!(dirty_outcome.status, "kept_changes");
+        assert!(wt_dirty.exists());
+        assert_eq!(
+            fs::read_to_string(wt_dirty.join("README.md")).expect("read kept tracked"),
+            "modified uncommitted\n"
+        );
+
+        let wt_untracked = root.join("wt-untracked");
+        run_git_sync(
+            &approved,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "branch-untracked",
+                wt_untracked.to_str().unwrap(),
+            ],
+        );
+        fs::write(wt_untracked.join("unsaved.txt"), "important draft\n").expect("write untracked");
+        let untracked_outcome =
+            remove_session_worktree_safely(Some(&approved), &wt_untracked).await;
+        assert_eq!(untracked_outcome.status, "kept_changes");
+        assert!(wt_untracked.join("unsaved.txt").exists());
+
+        let wt_external = root.join("wt-external");
+        run_git_sync(
+            &external,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "branch-ext",
+                wt_external.to_str().unwrap(),
+            ],
+        );
+        let ext_outcome = remove_session_worktree_safely(Some(&approved), &wt_external).await;
+        assert_eq!(ext_outcome.status, "skipped_external");
+        assert!(wt_external.exists());
+
+        let main_outcome = remove_session_worktree_safely(Some(&approved), &approved).await;
+        assert_eq!(main_outcome.status, "skipped_external");
+        assert!(approved.exists());
+
+        let no_repo_outcome = remove_session_worktree_safely(None, &wt_external).await;
+        assert_eq!(no_repo_outcome.status, "skipped_external");
+        assert!(wt_external.exists());
+
+        let standalone_outcome = remove_session_worktree_safely(Some(&approved), &external).await;
+        assert_eq!(standalone_outcome.status, "skipped_external");
+        assert!(external.exists());
+
+        let wt_staged = root.join("wt-staged");
+        run_git_sync(
+            &approved,
+            &["worktree", "add", "-b", "branch-staged", wt_staged.to_str().unwrap()],
+        );
+        fs::write(wt_staged.join("staged.txt"), "staged work\n").expect("write staged");
+        run_git_sync(&wt_staged, &["add", "staged.txt"]);
+        let staged_outcome = remove_session_worktree_safely(Some(&approved), &wt_staged).await;
+        assert_eq!(staged_outcome.status, "kept_changes");
+        assert!(wt_staged.join("staged.txt").exists());
+
+        let wt_clean = root.join("wt-clean");
+        run_git_sync(
+            &approved,
+            &["worktree", "add", "-b", "branch-clean", wt_clean.to_str().unwrap()],
+        );
+        let clean_outcome = remove_session_worktree_safely(Some(&approved), &wt_clean).await;
+        assert_eq!(clean_outcome.status, "removed");
+        assert!(!wt_clean.exists());
+
+        let _ = fs::remove_dir_all(&root);
+    }
 }

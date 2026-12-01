@@ -981,6 +981,10 @@ impl DeskClient {
                 for item in &list.accounts {
                     if item.account.enabled
                         && item.account.archived_at.is_none()
+                        && !crate::provider_accounts::is_manual_refresh_only_provider(
+                            &item.account.provider_kind,
+                            &item.account.id,
+                        )
                         && self.probe_provider_account(&item.account.id).await.is_ok()
                     {
                         probed_any = true;
@@ -1616,6 +1620,133 @@ mod tests {
 
         let fallback = client.probe_all_provider_accounts().await.unwrap();
         assert!(fallback.accounts.is_empty());
+
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn probe_all_provider_accounts_fallback_skips_agy_manual_only_accounts() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let list_payload = json!({
+                "accounts": [
+                    {
+                        "account": {
+                            "id": "default:agy",
+                            "providerKind": "agy",
+                            "label": "Antigravity (기본)",
+                            "authMode": "subscription_cli",
+                            "profileIsolation": "host_default",
+                            "enabled": true,
+                            "priority": 0,
+                            "createdAt": "2026-12-01T00:00:00Z",
+                            "updatedAt": "2026-12-01T00:00:00Z"
+                        },
+                        "status": {
+                            "accountId": "default:agy",
+                            "authState": "ready"
+                        }
+                    },
+                    {
+                        "account": {
+                            "id": "default:codex",
+                            "providerKind": "codex",
+                            "label": "Codex (기본)",
+                            "authMode": "subscription_cli",
+                            "profileIsolation": "host_default",
+                            "enabled": true,
+                            "priority": 1,
+                            "createdAt": "2026-12-01T00:00:00Z",
+                            "updatedAt": "2026-12-01T00:00:00Z"
+                        },
+                        "status": {
+                            "accountId": "default:codex",
+                            "authState": "ready"
+                        }
+                    }
+                ],
+                "hostKind": "local_mac",
+                "isBOff": false
+            })
+            .to_string();
+
+            let (mut s1, _) = listener.accept().await.unwrap();
+            let mut b1 = vec![0u8; 4096];
+            let n1 = s1.read(&mut b1).await.unwrap();
+            assert!(
+                String::from_utf8_lossy(&b1[..n1])
+                    .starts_with("POST /api/provider-accounts/probe-all HTTP/1.1")
+            );
+            s1.write_all(
+                b"HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\nConnection: close\r\n\r\nnot found",
+            )
+            .await
+            .unwrap();
+
+            let (mut s2, _) = listener.accept().await.unwrap();
+            let mut b2 = vec![0u8; 4096];
+            let n2 = s2.read(&mut b2).await.unwrap();
+            assert!(
+                String::from_utf8_lossy(&b2[..n2])
+                    .starts_with("GET /api/provider-accounts HTTP/1.1")
+            );
+            let resp2 = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{list_payload}",
+                list_payload.len()
+            );
+            s2.write_all(resp2.as_bytes()).await.unwrap();
+
+            let (mut s3, _) = listener.accept().await.unwrap();
+            let mut b3 = vec![0u8; 4096];
+            let n3 = s3.read(&mut b3).await.unwrap();
+            let req3 = String::from_utf8_lossy(&b3[..n3]).into_owned();
+            assert!(
+                req3.starts_with("POST /api/provider-accounts/default:codex/probe HTTP/1.1"),
+                "only codex should be probed, got: {req3}"
+            );
+            let codex_resp = json!({
+                "account": {
+                    "id": "default:codex",
+                    "providerKind": "codex",
+                    "label": "Codex (기본)",
+                    "authMode": "subscription_cli",
+                    "profileIsolation": "host_default",
+                    "enabled": true,
+                    "priority": 1,
+                    "createdAt": "2026-12-01T00:00:00Z",
+                    "updatedAt": "2026-12-01T00:00:00Z"
+                },
+                "status": {
+                    "accountId": "default:codex",
+                    "authState": "ready"
+                }
+            })
+            .to_string();
+            let resp3 = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{codex_resp}",
+                codex_resp.len()
+            );
+            s3.write_all(resp3.as_bytes()).await.unwrap();
+
+            let (mut s4, _) = listener.accept().await.unwrap();
+            let mut b4 = vec![0u8; 4096];
+            let n4 = s4.read(&mut b4).await.unwrap();
+            assert!(
+                String::from_utf8_lossy(&b4[..n4])
+                    .starts_with("GET /api/provider-accounts HTTP/1.1")
+            );
+            s4.write_all(resp2.as_bytes()).await.unwrap();
+        });
+
+        let cfg = DeskConfig::new(format!("http://{addr}"), "test-token").unwrap();
+        let client = DeskClient::new(cfg).unwrap();
+        let res = client.probe_all_provider_accounts().await.unwrap();
+        assert_eq!(res.accounts.len(), 2);
 
         server.await.unwrap();
     }

@@ -1478,15 +1478,16 @@ fn with_close_header(mut resp: Response<BoxBody>) -> Response<BoxBody> {
 }
 
 fn finalize_local_response(resp: Response<Full<Bytes>>, is_head: bool) -> Response<BoxBody> {
+    let guarded = crate::auth::enforce_cors_credentials_guard(resp);
     if is_head {
-        empty_boxed_response(resp)
+        empty_boxed_response(guarded)
     } else {
-        boxed_response(resp)
+        boxed_response(guarded)
     }
 }
 
 fn ws_rejected_response(resp: Response<BoxBody>, is_head: bool) -> Response<BoxBody> {
-    let mut out = empty_boxed_response(resp);
+    let mut out = empty_boxed_response(crate::auth::enforce_cors_credentials_guard(resp));
     if is_head {
         out.headers_mut()
             .insert(CONTENT_LENGTH, HeaderValue::from_static("0"));
@@ -2020,7 +2021,8 @@ async fn dispatch_and_apply_lifecycle(
 ) -> Result<Response<BoxBody>, std::io::Error> {
     let is_resume_call = args.is_resume_call;
     let is_shutdown_call = args.is_shutdown_call;
-    let resp = dispatch_authenticated(args, state).await?;
+    let resp =
+        crate::auth::enforce_cors_credentials_guard(dispatch_authenticated(args, state).await?);
     let status_is_ok = resp.status() == StatusCode::OK;
     let resume_succeeded = is_resume_call && status_is_ok;
     let shutdown_triggered = resume_succeeded || (is_shutdown_call && status_is_ok);
