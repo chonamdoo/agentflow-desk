@@ -62,6 +62,7 @@ mod judge_rules;
 mod kit;
 mod leader_ff;
 mod lifecycle;
+mod lint_gate;
 mod live;
 mod managed;
 mod merge;

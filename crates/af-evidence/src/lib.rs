@@ -15,6 +15,7 @@
 //! - [`spec`]: `evidence.spec` for `test` and `symbol` verifiers.
 //! - [`test_first`]: the RED/GREEN binding of `evidence.test_first`.
 //! - [`contract`]: the refactor contract of `evidence.contract`.
+//! - [`lint`]: the kit-provided lint gates over the added lines of the run diff.
 //! - [`glob`] and [`write_scope`]: `write_scope_violation{paths[]}`.
 //! - [`judge`][]: `verification_target_changed{paths[]}`.
 
@@ -27,6 +28,7 @@ pub mod gate;
 pub mod glob;
 pub mod judge;
 pub mod junit;
+pub mod lint;
 pub mod relativize;
 pub mod spec;
 pub mod test_first;

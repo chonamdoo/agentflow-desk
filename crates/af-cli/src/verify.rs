@@ -589,12 +589,46 @@ pub(crate) struct Gate {
     /// `network: required` (§9 G-P8; omitted or `none` = false).
     network_required: bool,
     mode: GateMode,
+    builtin: Option<Builtin>,
+}
+
+struct Builtin {
+    spec: af_evidence::lint::Spec,
+    params: Value,
 }
 
 impl Gate {
     fn display_id(&self) -> &str {
         gate_display_id(&self.id, self.mode == GateMode::Observe)
     }
+}
+
+fn lint_gates(profile: &Value, observe_enabled: bool) -> Vec<Gate> {
+    af_core::lint::KINDS
+        .into_iter()
+        .filter_map(|kind| {
+            let params = profile["lint"].get(kind)?;
+            let spec = af_evidence::lint::Spec::from_json(kind, params)?;
+            let mode = match params.get("mode").and_then(Value::as_str) {
+                Some("observe") if observe_enabled => GateMode::Observe,
+                _ => GateMode::Enforce,
+            };
+            Some(Gate {
+                id: af_core::lint::gate_id(kind),
+                argv: Vec::new(),
+                required: gate_is_required(params, observe_enabled),
+                phase: af_decl::profile::DEFAULT_PHASE.to_owned(),
+                execution: "local".to_owned(),
+                timeout_s: DEFAULT_TIMEOUT_S,
+                network_required: false,
+                mode,
+                builtin: Some(Builtin {
+                    spec,
+                    params: params.clone(),
+                }),
+            })
+        })
+        .collect()
 }
 
 pub(crate) struct StackProfile {
@@ -728,7 +762,7 @@ pub(crate) fn stack_profile(dir: &RunDir, pin: &StackPin) -> Option<StackProfile
     };
     let uses_mode = resolved.uses_gate_mode;
     let observe_enabled = !crate::seams::disabled("observe_mode");
-    let gates = p["gates"]
+    let mut gates: Vec<Gate> = p["gates"]
         .as_array()
         .map(|a| {
             a.iter()
@@ -746,11 +780,13 @@ pub(crate) fn stack_profile(dir: &RunDir, pin: &StackPin) -> Option<StackProfile
                         timeout_s: g["timeout_s"].as_u64().unwrap_or(DEFAULT_TIMEOUT_S),
                         network_required: g["network"].as_str() == Some("required"),
                         mode,
+                        builtin: None,
                     }
                 })
                 .collect()
         })
         .unwrap_or_default();
+    gates.extend(lint_gates(p, observe_enabled));
     let gradle = match p["provision"]["gradle"].as_object() {
         None => None,
         Some(g) => {
@@ -797,11 +833,14 @@ pub fn gate_lines(dir: &RunDir, records: &[Record]) -> Vec<String> {
             continue;
         };
         for gate in &profile.gates {
+            let what = match &gate.builtin {
+                Some(builtin) => format!("kit built-in {}", builtin.spec.kind.name()),
+                None => format!("`{}`", gate.argv.join(" ")),
+            };
             out.push(format!(
-                "{}: {} `{}`{}",
+                "{}: {} {what}{}",
                 pin.id,
                 gate.display_id(),
-                gate.argv.join(" "),
                 if gate.required { "" } else { " (optional)" }
             ));
         }
@@ -2003,7 +2042,12 @@ fn gate_may_use_jvm(gate: &Gate, checkout: &Path, root: &str) -> bool {
 }
 
 fn uses_enforce_setup(stack: &StackProfile) -> bool {
-    stack.gates.is_empty() || stack.gates.iter().any(|g| g.mode == GateMode::Enforce)
+    needs_setup(&stack.gates)
+}
+
+fn needs_setup(gates: &[Gate]) -> bool {
+    let mut commands = gates.iter().filter(|g| g.builtin.is_none()).peekable();
+    commands.peek().is_none() || commands.any(|g| g.mode == GateMode::Enforce)
 }
 
 #[derive(Clone)]
@@ -2744,6 +2788,55 @@ struct Ctx<'a> {
     /// This stack's verify-time isolation probe (`None`: not probed).
     net_probe: Option<bool>,
     observe_tree: Option<ObserveTree<'a>>,
+    lint: LintInput<'a>,
+}
+
+#[derive(Clone, Copy)]
+struct LintInput<'a> {
+    ctl: &'a Ctl,
+    sha: &'a str,
+    base: Option<&'a str>,
+}
+
+fn run_builtin(
+    sb: &Sandbox<'_>,
+    stack: &StackProfile,
+    input: &LintInput<'_>,
+    g: &Gate,
+    builtin: &Builtin,
+) -> GateRun {
+    let effective_required = g.mode != GateMode::Observe && g.required;
+    let root = rel_of(&stack.pin.root);
+    let mut receipt = json!({
+        "id": g.display_id(), "argv": [], "required": effective_required, "phase": g.phase,
+        "execution": g.execution, "cwd": root, "junit_source": null,
+        "exit_code": null, "signal": null, "timed_out": false, "tests": null, "cases": [],
+        "stdout": "", "stderr": "", "network": "none", "network_effective": null,
+    });
+    let verdict = if sb.preflight_gate_live() {
+        let source = crate::lint_gate::Source {
+            ctl: input.ctl,
+            leader: sb.leader,
+            sha: input.sha,
+            base: input.base,
+            checkout: &sb.layout.checkout,
+        };
+        let verdict = crate::lint_gate::judge(&source, &builtin.spec, &builtin.params, &root);
+        if let Some(fields) = receipt.as_object_mut() {
+            fields.extend(verdict.detail);
+        }
+        (verdict.outcome, verdict.reason)
+    } else {
+        (Outcome::Unavailable, "run_not_live")
+    };
+    receipt["outcome"] = json!(verdict.0.name());
+    receipt["reason"] = json!(verdict.1);
+    GateRun {
+        receipt,
+        required: effective_required,
+        outcome: verdict.0,
+        mode: g.mode,
+    }
 }
 
 impl Ctx<'_> {
@@ -2833,6 +2926,9 @@ fn read_junit_file(path: &Path, mode: GateMode) -> JunitFile {
 }
 
 fn run_gate(cx: &Ctx<'_>, prov: &mut Provisioned, g: &Gate, index: usize) -> GateRun {
+    if let Some(builtin) = &g.builtin {
+        return run_builtin(cx.sb, cx.stack, &cx.lint, g, builtin);
+    }
     if let Some(changed) = cx.observed_checkout_change(g) {
         return changed;
     }
@@ -3322,8 +3418,11 @@ fn run_stack(
     let has_observe = !observe_gates.is_empty();
     // The verify-time isolation probe (§32.x feat/1b-network-gates): once
     // per stack of a `none_enforced` run that has a `none` gate.
-    let mut net_probe = (job.enforced && enforce_gates.iter().any(|(_, g)| !g.network_required))
-        .then(af_sandbox::network::probe);
+    let mut net_probe = (job.enforced
+        && enforce_gates
+            .iter()
+            .any(|(_, g)| !g.network_required && g.builtin.is_none()))
+    .then(af_sandbox::network::probe);
     let cx = Ctx {
         sb: &sb,
         stack,
@@ -3337,6 +3436,11 @@ fn run_stack(
         enforced: job.enforced,
         net_probe: net_probe.as_ref().map(Result::is_ok),
         observe_tree: None,
+        lint: LintInput {
+            ctl: job.ctl,
+            sha: job.sha,
+            base: job.base.as_deref(),
+        },
     };
     let run_observations = |out: &mut Vec<(usize, GateRun)>| {
         for &(i, g) in &observe_gates {
@@ -3399,7 +3503,9 @@ fn run_stack(
         if crate::seams::disabled("disposable_checkout") && has_observe {
             if net_probe.is_none()
                 && job.enforced
-                && observe_gates.iter().any(|(_, g)| !g.network_required)
+                && observe_gates
+                    .iter()
+                    .any(|(_, g)| !g.network_required && g.builtin.is_none())
             {
                 net_probe = Some(af_sandbox::network::probe());
             }
@@ -3416,6 +3522,7 @@ fn run_stack(
                 enforced: cx.enforced,
                 net_probe: net_probe.as_ref().map(Result::is_ok),
                 observe_tree: None,
+                lint: cx.lint,
             };
             for (i, g) in observe_gates {
                 if af_sandbox::interrupted() || sb.has_refused() {
@@ -3763,6 +3870,14 @@ fn run_observe_gate(
     g: &Gate,
     index: usize,
 ) -> GateRun {
+    if let Some(builtin) = &g.builtin {
+        let input = LintInput {
+            ctl: job.ctl,
+            sha: job.sha,
+            base: job.base.as_deref(),
+        };
+        return run_builtin(group, stack, &input, g, builtin);
+    }
     let disp_base = group
         .layout
         .base
@@ -3903,6 +4018,11 @@ fn run_observe_gate(
                 sha: job.sha,
                 expected_tree: &job.expected_tree,
             }),
+            lint: LintInput {
+                ctl: job.ctl,
+                sha: job.sha,
+                base: job.base.as_deref(),
+            },
         };
         let mut r = run_gate(&cx, &mut prov, g, index);
         if let Some((msg, code)) = sb.take_refused() {
@@ -7992,7 +8112,58 @@ mod k30_r4_tests {
             timeout_s: 60,
             network_required: false,
             mode,
+            builtin: None,
         }
+    }
+
+    #[test]
+    fn lint_gates_follow_the_declaration_in_kind_order_with_their_modes() {
+        let none = json!({"gates": []});
+        assert!(lint_gates(&none, true).is_empty());
+        let profile = json!({"lint": {
+            "secret-scan": {"required": true, "exclude": []},
+            "diff-check": {"required": true, "exclude": [], "mode": "observe",
+                           "rules": ["crlf"]},
+            "size-limits": {"required": false, "exclude": [], "max_line_length": 80},
+        }});
+        let gates = lint_gates(&profile, true);
+        let shown: Vec<(&str, GateMode, bool)> = gates
+            .iter()
+            .map(|g| (g.id.as_str(), g.mode, g.required))
+            .collect();
+        assert_eq!(
+            shown,
+            vec![
+                ("lint.diff-check", GateMode::Observe, false),
+                ("lint.size-limits", GateMode::Enforce, false),
+                ("lint.secret-scan", GateMode::Enforce, true),
+            ]
+        );
+        assert!(
+            gates
+                .iter()
+                .all(|g| g.argv.is_empty() && g.builtin.is_some())
+        );
+        let disabled = lint_gates(&profile, false);
+        assert!(disabled.iter().all(|g| g.mode == GateMode::Enforce));
+    }
+
+    #[test]
+    fn built_in_gates_never_count_toward_the_enforce_setup_decision() {
+        let lint = |mode: &str| {
+            lint_gates(
+                &json!({"lint": {"secret-scan": {"required": true, "exclude": [], "mode": mode}}}),
+                true,
+            )
+        };
+        let only_lint = lint("enforce");
+        assert!(needs_setup(&only_lint));
+        let mut observe_command = vec![test_gate("e2e", &["pytest"], GateMode::Observe)];
+        observe_command.extend(lint("enforce"));
+        assert!(!needs_setup(&observe_command));
+        let mut enforce_command = vec![test_gate("unit", &["pytest"], GateMode::Enforce)];
+        enforce_command.extend(lint("observe"));
+        assert!(needs_setup(&enforce_command));
     }
 
     fn write_exec(path: &Path, content: &[u8]) {

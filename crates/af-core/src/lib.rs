@@ -17,6 +17,7 @@ pub mod decisions;
 pub mod detect;
 pub mod graph;
 pub mod ledger;
+pub mod lint;
 pub mod next;
 pub mod paths;
 pub mod policy;
