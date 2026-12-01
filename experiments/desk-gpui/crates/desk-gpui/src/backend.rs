@@ -13,7 +13,7 @@ use desk_protocol::{
     AbortTarget, AccountLoginCommandResponse, AdvanceRoomRequest, AfAbortOutcome,
     AfCheckCompositionResponse, AfCompositionListResponse, AfProjectRemoveOutcome,
     AfSaveCompositionOutcome, AfSaveCompositionRequest, AfStartRunOutcome, AfStartRunRequest,
-    AfState, ApprovalDecider, ApprovalDecision, AutomationItemRecord,
+    AfState, AgentConfigSyncCliResponse, ApprovalDecider, ApprovalDecision, AutomationItemRecord,
     BotApprovalCard, BotBrowserScreenshotEvent, BotBrowserStepEvent, BotBrowserWallEvent,
     BotBundlePreviewRequest, BotCapability, BotCapabilityInput, BotChannelBinding,
     BotChannelBindingMode, BotChatMessage, BotImportPreviewResponse, BotIntegrationRecord,
@@ -537,6 +537,10 @@ pub enum BackendMsg {
         result: Result<TailscalePairResponse, String>,
     },
     NetworkDeviceRevoked(Result<(String, NetworkStateBundle), String>),
+    AgentConfigCliSynced {
+        project_id: Option<String>,
+        result: Result<AgentConfigSyncCliResponse, String>,
+    },
     SettingsDocumentLoaded(u64, Result<Box<SettingsDocument>, String>),
     ProjectSettingsPatched(Result<ProjectPatchResult, String>),
     SecretsLoaded(Result<SecretsListResponse, String>),
@@ -5241,6 +5245,31 @@ impl BackendController {
         });
     }
 
+    /// Manually syncs the unified `INSTRUCTIONS.md` to installed external CLI files.
+    pub fn sync_agent_config_to_cli(
+        &self,
+        project_id: Option<String>,
+        targets: Option<Vec<String>>,
+    ) {
+        let client = self.client_slot.lock().expect("client").clone();
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let res = match client {
+                Some(client) => client
+                    .sync_agent_config_to_cli(project_id.as_deref(), targets.as_deref())
+                    .await
+                    .map_err(|err| err.to_string()),
+                None => Err("실행 중인 AgentFlow 서버에 연결되어 있지 않습니다.".to_string()),
+            };
+            let _ = tx
+                .send(BackendMsg::AgentConfigCliSynced {
+                    project_id,
+                    result: res,
+                })
+                .await;
+        });
+    }
+
     pub fn shutdown(&self) {
         {
             let mut slot = self.client_slot.lock().expect("client slot");
@@ -8908,5 +8937,34 @@ Idle: 2
         backend.clear_bot_patch_state("bot-1");
         assert!(backend.should_apply_bot_model_snapshot("bot-1", t0));
         assert!(backend.should_apply_bot_metadata_snapshot("bot-1", t0));
+    }
+
+    #[test]
+    fn sync_agent_config_to_cli_without_client_never_drops_on_full_bounded_channel() {
+        let rt = Arc::new(
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("rt"),
+        );
+        let (tx, rx) = async_channel::bounded(1);
+        tx.try_send(BackendMsg::HeartbeatAck).expect("fill channel");
+        let backend = BackendController::new(rt.clone(), tx);
+
+        backend.sync_agent_config_to_cli(Some("proj-1".to_string()), None);
+
+        let first = rt.block_on(rx.recv()).expect("first msg");
+        assert!(matches!(first, BackendMsg::HeartbeatAck));
+        let second = rt
+            .block_on(async { tokio::time::timeout(Duration::from_secs(2), rx.recv()).await })
+            .expect("second msg timeout")
+            .expect("second msg");
+        match second {
+            BackendMsg::AgentConfigCliSynced { project_id, result } => {
+                assert_eq!(project_id.as_deref(), Some("proj-1"));
+                assert!(result.is_err());
+            }
+            _ => panic!("expected AgentConfigCliSynced"),
+        }
     }
 }

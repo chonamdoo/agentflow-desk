@@ -23,6 +23,7 @@ use serde_json::{Value, json};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
 use tokio::task::JoinSet;
 
+use crate::agent_instructions::load_effective_instructions;
 use crate::agy_account::resolve_user_home_dir;
 use crate::agy_routing::{RoutingCall, RoutingToolset};
 use crate::model_discovery::subscription_env_removals;
@@ -32,10 +33,11 @@ use crate::routes_batch4::{Batch4State, sync_db_events_and_notify};
 use crate::session_runner::{
     CliInvocation, CliProgressSignal, CliTurnError, CliTurnInvocationInput, CliUsageSnapshot,
     InvocationTrace, MAX_HANDOFF_TURNS, ProviderCli, ProviderCliOutput, ToolProfile,
-    UsagePersistenceTarget, UsageSnapshotSink, build_cli_turn_invocation, emit_turn_progress,
-    format_conversation_handoff, format_utc_date_instruction, is_agy_provider,
-    isolated_subscription_env_removals, merge_activity_events, persist_usage_snapshot,
-    push_activity_event, resolve_agy_env_for_session, resolve_isolated_profile_env,
+    TurnPermissionPolicy, UsagePersistenceTarget, UsageSnapshotSink, build_cli_turn_invocation,
+    combine_role_and_shared_instructions, emit_turn_progress, format_conversation_handoff,
+    format_utc_date_instruction, is_agy_provider, isolated_subscription_env_removals,
+    merge_activity_events, persist_usage_snapshot, push_activity_event,
+    resolve_agy_env_for_session, resolve_isolated_profile_env,
 };
 
 /// Default maximum number of concurrent bot CLI executions allowed across the server.
@@ -696,6 +698,7 @@ struct BotCliTurn {
     agy_env: Option<BTreeMap<String, String>>,
     context: Option<String>,
     instructions: Option<String>,
+    shared_instructions: Option<String>,
     skill_events: Vec<Value>,
     tool_profile: ToolProfile,
     trace: InvocationTrace,
@@ -748,6 +751,7 @@ fn build_bot_pass_invocation_with_input(input: &CliTurnInvocationInput<'_>) -> C
         role_prompt: input.role_prompt,
         handoff_context: input.handoff_context,
         tool_profile: effective_profile,
+        permission_policy: TurnPermissionPolicy::ReadOnly,
     });
     match input.provider.trim().to_ascii_lowercase().as_str() {
         "codex" => {
@@ -786,6 +790,7 @@ pub fn build_bot_pass_invocation(
         role_prompt: Some(role_prompt),
         handoff_context,
         tool_profile,
+        permission_policy: TurnPermissionPolicy::ReadOnly,
     })
 }
 
@@ -1011,6 +1016,8 @@ impl BotCliTurn {
         } else {
             None
         };
+        let project_dir = (spec.cwd != runtime.data_dir.as_path()).then_some(spec.cwd);
+        let shared_instructions = load_effective_instructions(&runtime.data_dir, project_dir);
         Ok(Self {
             db: Arc::clone(&runtime.db),
             cli,
@@ -1023,6 +1030,7 @@ impl BotCliTurn {
             agy_env,
             context: spec.context,
             instructions: spec.instructions,
+            shared_instructions,
             skill_events: spec.skill_events,
             tool_profile: tool_profile_for_bot(spec.bot),
             trace: spec.trace,
@@ -1195,6 +1203,7 @@ impl BotCliTurn {
             role_prompt: Some(&role_prompt),
             handoff_context: self.context.as_deref(),
             tool_profile,
+            permission_policy: TurnPermissionPolicy::ReadOnly,
         })
         .with_trace(&self.trace);
         if let (Some(plan), Some(slots)) = (invocation.acp_turn.as_mut(), roster) {
@@ -1524,7 +1533,11 @@ async fn run_delegated_bot_turn(
 
     if !is_deep_drill_bot(mentioned_bot) {
         let instructions = cli.instructions.as_deref().unwrap_or_default();
-        let role_prompt = format!("{identity}\n\n{instructions}");
+        let role_prompt = combine_role_and_shared_instructions(
+            Some(format!("{identity}\n\n{instructions}")),
+            cli.shared_instructions.clone(),
+        )
+        .unwrap_or_default();
         let single_label = bot_progress_label(&display_name, "single");
         emit_bot_progress(
             runtime,
@@ -1570,8 +1583,14 @@ async fn run_delegated_bot_turn(
         &pass1_label,
         CliProgressSignal::PHASE_START,
     );
-    let rewrite_prompt =
-        build_deep_drill_pass1_role_prompt(&identity, cli.instructions.as_deref());
+    let rewrite_prompt = combine_role_and_shared_instructions(
+        Some(build_deep_drill_pass1_role_prompt(
+            &identity,
+            cli.instructions.as_deref(),
+        )),
+        cli.shared_instructions.clone(),
+    )
+    .unwrap_or_default();
     let pass1_turn_id = format!("{delegated_turn_base}:pass1");
     let (raw_analysis, pass1_events) = cli
         .run_cancellable_pass_with_profile(
@@ -1611,7 +1630,11 @@ async fn run_delegated_bot_turn(
         &pass2_label,
         CliProgressSignal::PHASE_START,
     );
-    let pass2_role_prompt = build_deep_drill_pass2_role_prompt(&identity);
+    let pass2_role_prompt = combine_role_and_shared_instructions(
+        Some(build_deep_drill_pass2_role_prompt(&identity)),
+        cli.shared_instructions.clone(),
+    )
+    .unwrap_or_default();
     let pass2_turn_id = format!("{delegated_turn_base}:pass2");
     let (raw_result, pass2_events) = cli
         .run_cancellable_pass(
@@ -2792,8 +2815,15 @@ async fn run_single_subagent_task(
         .or_else(|| turn.bot["role"].as_str())
         .unwrap_or("assistant");
     let identity = build_bot_identity_prompt(&display_name, role_name);
+    let cwd = turn_cwd(runtime, turn);
+    let project_dir = (cwd != runtime.data_dir).then_some(cwd.as_path());
+    let shared_instructions = load_effective_instructions(&runtime.data_dir, project_dir);
     let instructions = base_instructions.as_deref().unwrap_or_default();
-    let role_prompt = format!("{identity}\n\n{instructions}\n\n{SUBAGENT_EXECUTION_BOUNDARY}");
+    let role_prompt = combine_role_and_shared_instructions(
+        Some(format!("{identity}\n\n{instructions}\n\n{SUBAGENT_EXECUTION_BOUNDARY}")),
+        shared_instructions,
+    )
+    .unwrap_or_default();
     let sub_thread_id = format!("{}:subagent:{task_seq}:{}", turn.conversation_id, sub_trace.invocation_id);
     let sub_turn_id = format!("{}:subagent:{task_seq}:{}", turn.base_turn_id(), sub_trace.invocation_id);
     let heartbeat_interval = runtime.state.progress_heartbeat_interval();
@@ -3289,7 +3319,11 @@ async fn run_bot_passes(
     let identity = build_bot_identity_prompt(&display_name, role);
     if !turn.is_deep_drill() {
         let instructions = cli.instructions.as_deref().unwrap_or_default();
-        let base_role_prompt = format!("{identity}\n\n{instructions}");
+        let base_role_prompt = combine_role_and_shared_instructions(
+            Some(format!("{identity}\n\n{instructions}")),
+            cli.shared_instructions.clone(),
+        )
+        .unwrap_or_default();
         let single_label = bot_progress_label(&display_name, "single");
         emit_bot_progress(
             runtime,
@@ -3351,8 +3385,14 @@ async fn run_bot_passes(
         &pass1_label,
         CliProgressSignal::PHASE_START,
     );
-    let rewrite_prompt =
-        build_deep_drill_pass1_role_prompt(&identity, cli.instructions.as_deref());
+    let rewrite_prompt = combine_role_and_shared_instructions(
+        Some(build_deep_drill_pass1_role_prompt(
+            &identity,
+            cli.instructions.as_deref(),
+        )),
+        cli.shared_instructions.clone(),
+    )
+    .unwrap_or_default();
     let pass1_turn_id = format!("{}:pass1", turn.base_turn_id());
     let pass1_out = run_pass_with_failover(
         runtime,
@@ -3392,7 +3432,11 @@ async fn run_bot_passes(
         &pass2_label,
         CliProgressSignal::PHASE_START,
     );
-    let base_pass2_role_prompt = build_deep_drill_pass2_role_prompt(&identity);
+    let base_pass2_role_prompt = combine_role_and_shared_instructions(
+        Some(build_deep_drill_pass2_role_prompt(&identity)),
+        cli.shared_instructions.clone(),
+    )
+    .unwrap_or_default();
     let pass2_turn_id = format!("{}:pass2", turn.base_turn_id());
     let pass2_out = run_pass_with_failover(
         runtime,
@@ -4754,6 +4798,7 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
             role_prompt: Some("role"),
             handoff_context: None,
             tool_profile: ToolProfile::NoTools,
+            permission_policy: TurnPermissionPolicy::ReadOnly,
         });
         assert!(
             codex
@@ -4771,6 +4816,7 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
             role_prompt: Some("role"),
             handoff_context: None,
             tool_profile: ToolProfile::NoTools,
+            permission_policy: TurnPermissionPolicy::ReadOnly,
         });
         assert!(claude.args.windows(2).any(|w| w == ["--effort", "high"]));
         let agy = build_bot_pass_invocation_with_input(&CliTurnInvocationInput {
@@ -4783,6 +4829,7 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
             role_prompt: Some("role"),
             handoff_context: None,
             tool_profile: ToolProfile::NoTools,
+            permission_policy: TurnPermissionPolicy::ReadOnly,
         });
         let agy_plan = agy.acp_turn.expect("agy runs over ACP");
         assert_eq!(agy_plan.effort.as_deref(), Some("medium"));
@@ -5488,5 +5535,93 @@ done
 
         drop(db);
         fs::remove_dir_all(dir).expect("cleanup");
+    }
+
+    #[tokio::test]
+    async fn bot_cli_turn_loads_shared_instructions_without_modifying_bot_db_instructions() {
+        let root = std::env::temp_dir().join(format!("bot-shared-inst-{}", uuid::Uuid::new_v4()));
+        let data_dir = root.join("data");
+        let project_dir = root.join("proj");
+        fs::create_dir_all(&data_dir).expect("data dir");
+        fs::create_dir_all(project_dir.join(".agent-flow")).expect("project af dir");
+        fs::write(
+            crate::agent_instructions::global_instructions_path(&data_dir),
+            "Bot global rule.",
+        )
+        .expect("write global instructions");
+        fs::write(
+            crate::agent_instructions::project_instructions_path(&project_dir),
+            "Bot project rule.",
+        )
+        .expect("write project instructions");
+
+        let migrations =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../app/apps/server/drizzle");
+        let db = Arc::new(DeskDb::open(&data_dir.join("desk.sqlite"), Some(&migrations)).expect("db"));
+        let bot = db
+            .create_bot(&json!({
+                "displayName": "Helper",
+                "role": "assistant",
+                "providerBinding": { "provider": "claude" }
+            }))
+            .expect("create bot");
+        let bot_id = bot["botId"].as_str().expect("botId").to_string();
+        let state = Arc::new(Batch3State::default());
+        let realtime = Arc::new(Batch4State::default());
+        let runtime = BotChatRuntime {
+            db: Arc::clone(&db),
+            state,
+            realtime,
+            data_dir: data_dir.clone(),
+        };
+        let trace = InvocationTrace::root();
+
+        let direct_cli = BotCliTurn::resolve_for_bot(
+            &runtime,
+            &bot,
+            &data_dir,
+            None,
+            trace.clone(),
+            &BotChatOrigin::Direct,
+            None,
+        )
+        .await
+        .expect("resolve direct bot cli");
+        assert_eq!(
+            direct_cli.shared_instructions.as_deref(),
+            Some("[Global Instructions]\nBot global rule.")
+        );
+
+        let project_cli = BotCliTurn::resolve_for_bot(
+            &runtime,
+            &bot,
+            &project_dir,
+            None,
+            trace,
+            &BotChatOrigin::Session {
+                session_id: "s1".to_string(),
+                project_id: None,
+                thread_id: "t1".to_string(),
+                turn_id: "tr1".to_string(),
+                cwd: project_dir.clone(),
+                context: None,
+                parent_invocation_id: "inv-parent".to_string(),
+            },
+            None,
+        )
+        .await
+        .expect("resolve project bot cli");
+        assert_eq!(
+            project_cli.shared_instructions.as_deref(),
+            Some("[Global Instructions]\nBot global rule.\n\n[Project Instructions]\nBot project rule.")
+        );
+        assert!(
+            db.get_bot_instructions_md(&bot_id)
+                .expect("db bot instructions")
+                .is_none_or(|s| !s.contains("Bot global rule"))
+        );
+
+        drop(db);
+        let _ = fs::remove_dir_all(&root);
     }
 }

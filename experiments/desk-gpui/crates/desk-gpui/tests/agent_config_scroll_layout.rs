@@ -62,9 +62,22 @@ fn make_lines(count: usize, with_long_line_16: bool) -> String {
 fn sample_files() -> Vec<AgentConfigFileDescriptor> {
     vec![
         AgentConfigFileDescriptor {
+            root: "agentflow".to_string(),
+            path: "INSTRUCTIONS.md".to_string(),
+            exists: true,
+            role: Some("primary".to_string()),
+            provider: Some("all".to_string()),
+            scope: Some("project".to_string()),
+            kind: Some("instructions".to_string()),
+            name: Some("INSTRUCTIONS.md".to_string()),
+            absolute_path: Some("/workspace/agentflow-desk/.agent-flow/INSTRUCTIONS.md".to_string()),
+            ..Default::default()
+        },
+        AgentConfigFileDescriptor {
             root: "claude".to_string(),
             path: "CLAUDE.md".to_string(),
             exists: true,
+            role: Some("legacy".to_string()),
             provider: Some("claude".to_string()),
             scope: Some("user".to_string()),
             kind: Some("memory".to_string()),
@@ -75,6 +88,7 @@ fn sample_files() -> Vec<AgentConfigFileDescriptor> {
             root: "codex".to_string(),
             path: "AGENTS.md".to_string(),
             exists: true,
+            role: Some("legacy".to_string()),
             provider: Some("codex".to_string()),
             scope: Some("user".to_string()),
             kind: Some("memory".to_string()),
@@ -85,6 +99,7 @@ fn sample_files() -> Vec<AgentConfigFileDescriptor> {
             root: "project".to_string(),
             path: "rules/korean_layout_guidelines_extremely_long_unspaced_file_name_for_wrap_verification_0123456789.md".to_string(),
             exists: false,
+            role: None,
             provider: Some("claude".to_string()),
             scope: Some("project".to_string()),
             kind: Some("rule".to_string()),
@@ -204,14 +219,43 @@ fn sample_loaded_populated() -> LoadedSessionAgentConfig {
             }
         ]),
         files: vec![
-            serde_json::json!({ "path": "~/.claude/CLAUDE.md" }),
-            serde_json::json!({ "path": ".claude/rules/korean_ui_guidelines_very_long_unspaced_file_identifier_0123456789.md" }),
+            serde_json::json!({
+                "root": "agentflow",
+                "path": "INSTRUCTIONS.md",
+                "role": "primary",
+                "scope": "project",
+                "provider": "all",
+                "exists": true,
+                "absolutePath": "/workspace/agentflow-desk/.agent-flow/INSTRUCTIONS.md"
+            }),
+            serde_json::json!({
+                "root": "claude",
+                "path": ".claude/rules/korean_ui_guidelines_very_long_unspaced_file_identifier_0123456789.md",
+                "role": "legacy",
+                "scope": "project",
+                "provider": "claude",
+                "exists": true
+            }),
         ],
         hooks: vec![
-            serde_json::json!({ "event": "PreToolUse_long_unspaced_hook_identifier_0123456789" }),
+            serde_json::json!({
+                "event": "PreToolUse_long_unspaced_hook_identifier_0123456789",
+                "matcher": "Bash|Edit|Write",
+                "provider": "claude",
+                "scope": "project",
+                "command": "sh tools/lint-diff.sh --staged",
+                "enabled": true
+            }),
         ],
         skills: vec![
-            serde_json::json!({ "name": "write-for-work-extremely-long-unspaced-skill-name-0123456789" }),
+            serde_json::json!({
+                "name": "write-for-work-extremely-long-unspaced-skill-name-0123456789",
+                "provider": "agentflow",
+                "visibility": "켜짐",
+                "scope": "project",
+                "path": "skills/write-for-work/SKILL.md",
+                "enabled": true
+            }),
         ],
     }
 }
@@ -458,6 +502,7 @@ fn verify_audit_matrix(
                                 exists: true,
                                 content: content.clone(),
                                 sha256: "abc12345".to_string(),
+                                ..Default::default()
                             }),
                             mcp_servers: sample_mcp_servers(),
                             hooks: sample_hooks(),
@@ -577,7 +622,15 @@ fn verify_audit_matrix(
                 let (outer, children, probed) =
                     measure_body_children(window, cx, pane, palette, pane_w, pane_h);
                 let req_tags: &[&str] = match tab {
-                    AgentConfigTab::Files => &["body-header", "files-toolbar", "files-split"],
+                    AgentConfigTab::Files => &[
+                        "body-header",
+                        "files-list-hdr",
+                        "files-row-hdr",
+                        "files-legacy-hdr",
+                        "files-legacy-actions",
+                        "files-toolbar",
+                        "files-split",
+                    ],
                     AgentConfigTab::Mcp => &["body-header", "mcp-hdr", "mcp-card", "mcp-card-hdr"],
                     AgentConfigTab::Loaded => &["body-header", "loaded-pills", "small-input"],
                     AgentConfigTab::Hooks => &["body-header", "hooks-card", "hooks-card-hdr"],
@@ -608,6 +661,180 @@ fn verify_audit_matrix(
                     );
                 }
 
+                if tab == AgentConfigTab::Files {
+                    pane.update(cx, |p, cx| {
+                        p.set_snapshot_data(
+                            AgentConfigSnapshotData {
+                                files: sample_files(),
+                                loaded_file: Some(AgentConfigFileContent {
+                                    root: "agentflow".to_string(),
+                                    path: "INSTRUCTIONS.md".to_string(),
+                                    exists: true,
+                                    content: make_lines(12, false),
+                                    sha256: "prim1".to_string(),
+                                    ..Default::default()
+                                }),
+                                mcp_servers: sample_mcp_servers(),
+                                hooks: sample_hooks(),
+                                skills: sample_skills(),
+                                loaded_session: Some(sample_loaded_populated()),
+                            },
+                            cx,
+                        );
+                        p.apply_cli_sync_result(
+                            None,
+                            Ok(desk_protocol::AgentConfigSyncCliResponse {
+                                ok: true,
+                                outcomes: vec![
+                                    desk_protocol::CliSyncTargetOutcome {
+                                        root: "claude".to_string(),
+                                        path: "CLAUDE.md".to_string(),
+                                        status: "synced".to_string(),
+                                        reason: None,
+                                        backup_path: Some("/tmp/.claude/CLAUDE.md.bak-123".to_string()),
+                                    },
+                                    desk_protocol::CliSyncTargetOutcome {
+                                        root: "codex".to_string(),
+                                        path: "AGENTS.md".to_string(),
+                                        status: "skipped".to_string(),
+                                        reason: Some("미설치".to_string()),
+                                        backup_path: None,
+                                    },
+                                ],
+                            }),
+                            cx,
+                        );
+                    });
+                    let (sync_outer, sync_children, sync_probed) =
+                        measure_body_children(window, cx, pane, palette, pane_w, pane_h);
+                    check_body_geometry(
+                        &format!("tab[{vp_name}][{theme_name}][FilesPrimarySyncBanner]"),
+                        pane_w,
+                        sync_outer,
+                        &sync_children,
+                        &sync_probed,
+                        &[
+                            "body-header",
+                            "status-banner",
+                            "files-list-hdr",
+                            "files-legacy-hdr",
+                            "files-legacy-actions",
+                            "files-toolbar",
+                            "files-split",
+                        ],
+                        failures,
+                    );
+                    if theme_name == "dark" {
+                        let max_probe_r = sync_probed
+                            .iter()
+                            .map(|(_, b)| f32::from(b.right()))
+                            .fold(0.0f32, f32::max);
+                        println!(
+                            "PROBE tab=FilesPrimarySyncBanner pane={pane_w:.0}x{pane_h:.0} count={} max_right={max_probe_r:.1}/{pane_w:.0}",
+                            sync_probed.len()
+                        );
+                    }
+                    pane.update(cx, |p, cx| {
+                        p.apply_cli_sync_result(
+                            None,
+                            Ok(desk_protocol::AgentConfigSyncCliResponse {
+                                ok: true,
+                                outcomes: vec![],
+                            }),
+                            cx,
+                        );
+                        let mut default_files = sample_files();
+                        if let Some(first) = default_files.first_mut() {
+                            first.exists = false;
+                            first.is_default = Some(true);
+                        }
+                        p.set_snapshot_data(
+                            AgentConfigSnapshotData {
+                                files: default_files,
+                                loaded_file: Some(AgentConfigFileContent {
+                                    root: "agentflow".to_string(),
+                                    path: "INSTRUCTIONS.md".to_string(),
+                                    exists: false,
+                                    is_default: true,
+                                    content: make_lines(18, false),
+                                    sha256: "default18".to_string(),
+                                }),
+                                mcp_servers: sample_mcp_servers(),
+                                hooks: sample_hooks(),
+                                skills: sample_skills(),
+                                loaded_session: Some(sample_loaded_populated()),
+                            },
+                            cx,
+                        );
+                    });
+                    let (def_outer, def_children, def_probed) =
+                        measure_body_children(window, cx, pane, palette, pane_w, pane_h);
+                    check_body_geometry(
+                        &format!("tab[{vp_name}][{theme_name}][FilesDefaultBuiltIn]"),
+                        pane_w,
+                        def_outer,
+                        &def_children,
+                        &def_probed,
+                        &[
+                            "body-header",
+                            "status-banner",
+                            "files-list-hdr",
+                            "files-row-hdr",
+                            "files-legacy-hdr",
+                            "files-legacy-actions",
+                            "files-toolbar",
+                            "files-split",
+                        ],
+                        failures,
+                    );
+                    if theme_name == "dark" {
+                        let max_probe_r = def_probed
+                            .iter()
+                            .map(|(_, b)| f32::from(b.right()))
+                            .fold(0.0f32, f32::max);
+                        println!(
+                            "PROBE tab=FilesDefaultBuiltIn pane={pane_w:.0}x{pane_h:.0} count={} max_right={max_probe_r:.1}/{pane_w:.0}",
+                            def_probed.len()
+                        );
+                    }
+                    pane.update(cx, |p, cx| {
+                        p.pending_cli_sync_confirm = true;
+                        cx.notify();
+                    });
+                    let (cfm_outer, cfm_children, cfm_probed) =
+                        measure_body_children(window, cx, pane, palette, pane_w, pane_h);
+                    check_body_geometry(
+                        &format!("tab[{vp_name}][{theme_name}][FilesSyncConfirm]"),
+                        pane_w,
+                        cfm_outer,
+                        &cfm_children,
+                        &cfm_probed,
+                        &[
+                            "body-header",
+                            "cli-sync-confirm-banner",
+                            "status-banner",
+                            "files-list-hdr",
+                            "files-toolbar",
+                            "files-split",
+                        ],
+                        failures,
+                    );
+                    if theme_name == "dark" {
+                        let max_probe_r = cfm_probed
+                            .iter()
+                            .map(|(_, b)| f32::from(b.right()))
+                            .fold(0.0f32, f32::max);
+                        println!(
+                            "PROBE tab=FilesSyncConfirm pane={pane_w:.0}x{pane_h:.0} count={} max_right={max_probe_r:.1}/{pane_w:.0}",
+                            cfm_probed.len()
+                        );
+                    }
+                    pane.update(cx, |p, cx| {
+                        p.pending_cli_sync_confirm = false;
+                        cx.notify();
+                    });
+                }
+
                 if tab == AgentConfigTab::Loaded {
                     pane.update(cx, |p, cx| {
                         p.set_snapshot_data(
@@ -635,6 +862,9 @@ fn verify_audit_matrix(
                             "loaded-pills",
                             "loaded-summary-hdr",
                             "loaded-mcp-hdr",
+                            "loaded-files-hdr",
+                            "loaded-hooks-hdr",
+                            "loaded-skills-hdr",
                             "loaded-extra-chips",
                         ],
                         failures,
@@ -724,6 +954,7 @@ fn verify_interactive_scroll_and_input(
                         exists: true,
                         content: short_content.clone(),
                         sha256: "short1".to_string(),
+                        ..Default::default()
                     }),
                     ..Default::default()
                 },
@@ -789,6 +1020,7 @@ fn verify_interactive_scroll_and_input(
                         exists: true,
                         content: make_lines(60, true),
                         sha256: "long60".to_string(),
+                        ..Default::default()
                     }),
                     ..Default::default()
                 },
@@ -837,6 +1069,7 @@ fn verify_interactive_scroll_and_input(
                             "매우긴가로줄_0123456789_ABCDEFGHIJKLMNOPQRSTUVWXYZ_abcdefghijklmnopqrstuvwxyz_끝"
                         ),
                         sha256: "wide5".to_string(),
+                        ..Default::default()
                     }),
                     ..Default::default()
                 },
@@ -891,6 +1124,7 @@ fn verify_interactive_scroll_and_input(
                         exists: true,
                         content: make_lines(60, true),
                         sha256: "long60".to_string(),
+                        ..Default::default()
                     }),
                     ..Default::default()
                 },
@@ -1063,6 +1297,7 @@ fn verify_interactive_scroll_and_input(
                         exists: true,
                         content: make_lines(5, false),
                         sha256: "agents5".to_string(),
+                        ..Default::default()
                     }),
                     ..Default::default()
                 },
@@ -1091,6 +1326,7 @@ fn verify_interactive_scroll_and_input(
                         exists: true,
                         content: "한글abc\r\n둘째줄\r\n셋째줄".to_string(),
                         sha256: "crlf1".to_string(),
+                        ..Default::default()
                     }),
                     ..Default::default()
                 },

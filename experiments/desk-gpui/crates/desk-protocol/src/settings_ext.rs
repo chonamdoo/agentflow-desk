@@ -22,7 +22,7 @@ fn default_language() -> String {
 }
 
 fn default_autonomy() -> String {
-    "supervised".to_string()
+    "auto".to_string()
 }
 
 fn default_auto() -> String {
@@ -1518,6 +1518,7 @@ mod tests {
         });
         let parsed = SettingsDocument::from_snapshot_value(&server_rs_default);
         assert_eq!(parsed.effective_language(), "ko");
+        assert_eq!(parsed.autonomy.default, "auto");
         assert_eq!(parsed.providers.disabled, vec!["cursor"]);
         assert_eq!(parsed.providers.role_defaults("orchestrator").provider, "codex");
         assert!(parsed.factory.enabled);

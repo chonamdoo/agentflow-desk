@@ -15,12 +15,13 @@ use crate::agy_routing::{
     is_routing_tool_call,
 };
 use crate::session_runner::{
-    CliInvocation, CliProgressSignal, CliTurnError, CliUsageSnapshot, MAX_CLI_STDERR_BYTES,
-    MAX_CLI_STDOUT_BYTES, MIN_PROGRESS_HEARTBEAT_INTERVAL, ParsedCliOutput, ProcessGroupGuard,
-    FileEvidenceSink, ProviderCliOutput, ToolProfile, UsageSnapshotSink, append_capped_chunk,
-    finalize_capped_stream_bytes, format_auth_required_message, format_usage_limit_message,
-    pgid_reap_grace_duration, push_activity_event, reap_child_process_group, summarize_tool_input,
-    text_indicates_auth_error, text_indicates_rate_limit, turn_timeout_duration,
+    CliInvocation, CliProgressSignal, CliTurnError, CliUsageSnapshot, FileEvidenceSink,
+    MAX_CLI_STDERR_BYTES, MAX_CLI_STDOUT_BYTES, MIN_PROGRESS_HEARTBEAT_INTERVAL, ParsedCliOutput,
+    ProcessGroupGuard, ProviderCliOutput, ToolProfile, TurnPermissionPolicy, UsageSnapshotSink,
+    append_capped_chunk, finalize_capped_stream_bytes, format_auth_required_message,
+    format_usage_limit_message, pgid_reap_grace_duration, push_activity_event,
+    reap_child_process_group, summarize_tool_input, text_indicates_auth_error,
+    text_indicates_rate_limit, turn_timeout_duration,
 };
 
 /// Arguments that start the agy agent as an ACP v1 stdio JSON-RPC server with one process per session.
@@ -66,6 +67,7 @@ const MODEL_PLACEHOLDER_PREFIX: &str = "MODEL_PLACEHOLDER_";
 const READ_ONLY_TOOL_KINDS: [&str; 4] = ["read", "search", "think", "fetch"];
 const INTERACTION_TOOL_PREFIX: &str = "interaction_";
 const ALLOW_ONCE_OR_REJECT_ONCE: [&str; 2] = ["allow_once", "reject_once"];
+const ALLOW_ANY_OR_REJECT: [&str; 3] = ["allow_once", "allow_always", "reject_once"];
 const REJECT_ONCE_ONLY: [&str; 1] = ["reject_once"];
 const MAX_EXECUTOR_ERROR_TAIL_BYTES: usize = 16 * 1024;
 const MAX_DIAGNOSTICS: usize = 32;
@@ -101,6 +103,7 @@ pub struct AcpTurnPlan {
     pub model: Option<String>,
     pub effort: Option<String>,
     pub tool_profile: ToolProfile,
+    pub permission_policy: TurnPermissionPolicy,
     pub routing: Option<RoutingToolset>,
 }
 
@@ -117,6 +120,9 @@ pub fn build_agy_acp_invocation(
     if matches!(
         plan.tool_profile,
         ToolProfile::NoTools | ToolProfile::ReadOnlyExplorer
+    ) || matches!(
+        plan.permission_policy,
+        TurnPermissionPolicy::ReadOnly | TurnPermissionPolicy::UnattendedReject
     ) {
         args.push(SANDBOX_ARG.to_string());
     }
@@ -655,7 +661,19 @@ fn is_interaction_tool_call(tool_call: &Value) -> bool {
         || kind.eq_ignore_ascii_case("interaction")
 }
 
-fn permission_outcome(profile: ToolProfile, params: &Value) -> Value {
+fn default_policy_for_profile(profile: ToolProfile) -> TurnPermissionPolicy {
+    match profile {
+        ToolProfile::NoTools => TurnPermissionPolicy::UnattendedReject,
+        ToolProfile::ReadOnlyExplorer => TurnPermissionPolicy::ReadOnly,
+        ToolProfile::WriteWorker => TurnPermissionPolicy::WorkspaceAutoEdit,
+    }
+}
+
+fn permission_outcome_for_policy(
+    profile: ToolProfile,
+    policy: TurnPermissionPolicy,
+    params: &Value,
+) -> Value {
     let tool_call = params.get("toolCall").unwrap_or(&Value::Null);
     let kind = tool_call
         .get("kind")
@@ -666,19 +684,39 @@ fn permission_outcome(profile: ToolProfile, params: &Value) -> Value {
         .get("toolCallId")
         .and_then(Value::as_str)
         .is_some_and(|id| !id.trim().is_empty());
-    let kinds: &[&str] = match profile {
-        ToolProfile::NoTools => &REJECT_ONCE_ONLY,
-        ToolProfile::ReadOnlyExplorer
-            if !is_interaction && has_tool_call_id && READ_ONLY_TOOL_KINDS.contains(&kind) =>
-        {
+    if profile == ToolProfile::NoTools || policy == TurnPermissionPolicy::UnattendedReject {
+        return select_permission(params, &REJECT_ONCE_ONLY);
+    }
+    if profile == ToolProfile::ReadOnlyExplorer || policy == TurnPermissionPolicy::ReadOnly {
+        let kinds: &[&str] =
+            if !is_interaction && has_tool_call_id && READ_ONLY_TOOL_KINDS.contains(&kind) {
+                &ALLOW_ONCE_OR_REJECT_ONCE
+            } else {
+                &REJECT_ONCE_ONLY
+            };
+        return select_permission(params, kinds);
+    }
+    if is_interaction {
+        return json!({ "outcome": "cancelled" });
+    }
+    if !has_tool_call_id {
+        return select_permission(params, &REJECT_ONCE_ONLY);
+    }
+    let kinds: &[&str] = match policy {
+        TurnPermissionPolicy::FullBypass => &ALLOW_ANY_OR_REJECT,
+        TurnPermissionPolicy::WorkspaceAutoEdit | TurnPermissionPolicy::Supervised => {
             &ALLOW_ONCE_OR_REJECT_ONCE
         }
-        ToolProfile::ReadOnlyExplorer => &REJECT_ONCE_ONLY,
-        ToolProfile::WriteWorker if is_interaction => return json!({ "outcome": "cancelled" }),
-        ToolProfile::WriteWorker if !has_tool_call_id => &REJECT_ONCE_ONLY,
-        ToolProfile::WriteWorker => &ALLOW_ONCE_OR_REJECT_ONCE,
+        TurnPermissionPolicy::ReadOnly | TurnPermissionPolicy::UnattendedReject => {
+            &REJECT_ONCE_ONLY
+        }
     };
     select_permission(params, kinds)
+}
+
+#[cfg(test)]
+fn permission_outcome(profile: ToolProfile, params: &Value) -> Value {
+    permission_outcome_for_policy(profile, default_policy_for_profile(profile), params)
 }
 
 fn starts_with_executor_error_label(after_warning: &str) -> bool {
@@ -990,6 +1028,7 @@ impl RoutingAttachment {
 
 struct TurnState<F> {
     tool_profile: ToolProfile,
+    permission_policy: TurnPermissionPolicy,
     routing: Option<RoutingAttachment>,
     session_id: Option<String>,
     resumed_session: bool,
@@ -1026,6 +1065,7 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
         let effective = heartbeat_interval.max(MIN_PROGRESS_HEARTBEAT_INTERVAL);
         Self {
             tool_profile,
+            permission_policy: default_policy_for_profile(tool_profile),
             routing: None,
             session_id: None,
             resumed_session: false,
@@ -1171,7 +1211,7 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
                 } else if self.is_routing_permission(params) {
                     select_permission(params, &ALLOW_ONCE_OR_REJECT_ONCE)
                 } else {
-                    permission_outcome(self.tool_profile, params)
+                    permission_outcome_for_policy(self.tool_profile, self.permission_policy, params)
                 };
                 json!({
                     "jsonrpc": "2.0",
@@ -1871,7 +1911,12 @@ fn ensure_active_model_not_placeholder<F>(state: &TurnState<F>) -> Result<(), Ac
 }
 
 fn ensure_read_only_mode_confirmed<F>(state: &TurnState<F>) -> Result<(), AcpFailure> {
-    if state.tool_profile == ToolProfile::WriteWorker {
+    if state.tool_profile == ToolProfile::WriteWorker
+        && !matches!(
+            state.permission_policy,
+            TurnPermissionPolicy::ReadOnly | TurnPermissionPolicy::UnattendedReject
+        )
+    {
         return Ok(());
     }
     if state.active_mode.as_deref() == Some(PLAN_MODE_ID) {
@@ -1893,7 +1938,12 @@ where
     R: AsyncRead + Unpin,
     F: FnMut(CliProgressSignal),
 {
-    if state.tool_profile == ToolProfile::WriteWorker {
+    if state.tool_profile == ToolProfile::WriteWorker
+        && !matches!(
+            state.permission_policy,
+            TurnPermissionPolicy::ReadOnly | TurnPermissionPolicy::UnattendedReject
+        )
+    {
         return Ok(());
     }
     let offers_plan_option = config_option_values(&opened.setup, MODE_CONFIG_ID)
@@ -2254,6 +2304,7 @@ where
         request.heartbeat_interval,
         on_progress,
     );
+    state.permission_policy = request.plan.permission_policy;
     state.file_sink = request.file_sink;
     state.routing = routing_server.as_ref().map(RoutingAttachment::new);
     let mut conn = AcpConnection::new(stdin, stdout, request.heartbeat_interval);
@@ -2335,6 +2386,7 @@ mod tests {
             model: None,
             effort: None,
             tool_profile: profile,
+            permission_policy: default_policy_for_profile(profile),
             routing: None,
         }
     }
@@ -2880,6 +2932,7 @@ mod tests {
             model: Some("gemini-4-neon-high".to_string()),
             effort: None,
             tool_profile: ToolProfile::ReadOnlyExplorer,
+            permission_policy: TurnPermissionPolicy::ReadOnly,
             routing: None,
         };
         let stop = drive_turn(&mut conn, &mut state, &turn_plan, "/tmp/work")
@@ -5124,5 +5177,104 @@ done
         assert!(bounded.chars().count() <= MAX_ACP_ERROR_CHARS);
 
         std::fs::remove_dir_all(dir).expect("cleanup");
+    }
+
+    #[test]
+    fn full_bypass_allows_all_valid_tools_while_preserving_inactive_session_and_invalid_guards() {
+        let only_always = json!({
+            "sessionId": "acp-full-1",
+            "toolCall": { "toolCallId": "edit-1", "kind": "edit" },
+            "options": [{ "optionId": "always", "kind": "allow_always" }]
+        });
+        assert_eq!(
+            permission_outcome_for_policy(
+                ToolProfile::WriteWorker,
+                TurnPermissionPolicy::WorkspaceAutoEdit,
+                &only_always
+            ),
+            json!({ "outcome": "cancelled" })
+        );
+        assert_eq!(
+            permission_outcome_for_policy(
+                ToolProfile::WriteWorker,
+                TurnPermissionPolicy::FullBypass,
+                &only_always
+            ),
+            json!({ "outcome": "selected", "optionId": "always" })
+        );
+        assert_eq!(
+            permission_outcome_for_policy(
+                ToolProfile::ReadOnlyExplorer,
+                TurnPermissionPolicy::FullBypass,
+                &only_always
+            ),
+            json!({ "outcome": "cancelled" })
+        );
+
+        let missing_id = json!({
+            "sessionId": "acp-full-1",
+            "toolCall": { "toolCallId": "   ", "kind": "execute" },
+            "options": [
+                { "optionId": "allow-1", "kind": "allow_once" },
+                { "optionId": "reject-1", "kind": "reject_once" }
+            ]
+        });
+        assert_eq!(
+            permission_outcome_for_policy(
+                ToolProfile::WriteWorker,
+                TurnPermissionPolicy::FullBypass,
+                &missing_id
+            ),
+            json!({ "outcome": "selected", "optionId": "reject-1" })
+        );
+
+        let mut state = TurnState::new(
+            ToolProfile::WriteWorker,
+            UsageSnapshotSink::default(),
+            Duration::from_secs(10),
+            |_| {},
+        );
+        state.permission_policy = TurnPermissionPolicy::FullBypass;
+        state.session_id = Some("acp-full-1".to_string());
+        let valid_req = json!({
+            "sessionId": "acp-full-1",
+            "toolCall": { "toolCallId": "exec-1", "kind": "execute" },
+            "options": [
+                { "optionId": "allow-1", "kind": "allow_once" },
+                { "optionId": "reject-1", "kind": "reject_once" }
+            ]
+        });
+        let inactive_rep: Value =
+            serde_json::from_str(&state.answer_request(&json!(1), "session/request_permission", &valid_req))
+                .unwrap();
+        assert_eq!(
+            inactive_rep["result"]["outcome"],
+            json!({ "outcome": "selected", "optionId": "reject-1" })
+        );
+
+        state.capture_updates = true;
+        let foreign_req = json!({
+            "sessionId": "wrong-session",
+            "toolCall": { "toolCallId": "exec-2", "kind": "execute" },
+            "options": [
+                { "optionId": "allow-1", "kind": "allow_once" },
+                { "optionId": "reject-1", "kind": "reject_once" }
+            ]
+        });
+        let foreign_rep: Value =
+            serde_json::from_str(&state.answer_request(&json!(2), "session/request_permission", &foreign_req))
+                .unwrap();
+        assert_eq!(
+            foreign_rep["result"]["outcome"],
+            json!({ "outcome": "selected", "optionId": "reject-1" })
+        );
+
+        let active_rep: Value =
+            serde_json::from_str(&state.answer_request(&json!(3), "session/request_permission", &valid_req))
+                .unwrap();
+        assert_eq!(
+            active_rep["result"]["outcome"],
+            json!({ "outcome": "selected", "optionId": "allow-1" })
+        );
     }
 }

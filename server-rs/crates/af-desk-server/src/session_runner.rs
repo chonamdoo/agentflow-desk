@@ -10,7 +10,7 @@ use af_desk_db::validation::truncate_utf8_chars;
 use af_desk_db::write_usage::CodexCumulativeContext;
 use af_desk_db::{
     DbError, DeskDb, RecordRateLimitWindowInput, RecordTurnUsageInput, SessionRecord,
-    normalize_provider_id,
+    normalize_autonomy_level, normalize_provider_id, read_settings_json,
 };
 use af_redact::redact_sensitive_text_untruncated;
 use serde_json::{Value, json};
@@ -18,6 +18,7 @@ use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 use tokio::sync::oneshot;
 
+use crate::agent_instructions::{load_effective_instructions, project_instructions_path};
 use crate::agy_account::{resolve_agy_account_env, resolve_user_home_dir};
 use crate::agy_acp::{AcpTurnPlan, AcpTurnRequest, build_agy_acp_invocation, run_agy_acp_turn};
 use crate::bot_chat_runner::{
@@ -61,6 +62,113 @@ pub enum ToolProfile {
     WriteWorker,
 }
 
+/// Explicit per-turn permission policy enforced across provider CLIs and AGY ACP.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TurnPermissionPolicy {
+    ReadOnly,
+    UnattendedReject,
+    Supervised,
+    #[default]
+    WorkspaceAutoEdit,
+    FullBypass,
+}
+
+/// Resolves the effective workspace autonomy level following `session explicit -> project.autonomy -> project.autonomy_mode -> settings.autonomy.default -> "auto"`, protecting unattended sessions from inheriting elevated autonomy.
+pub fn resolve_effective_session_autonomy(
+    session: &SessionRecord,
+    project_autonomy: Option<&str>,
+    project_autonomy_mode: Option<&str>,
+    settings_autonomy_default: Option<&str>,
+) -> String {
+    if is_unattended_session(session) {
+        return session.autonomy.clone();
+    }
+    if session
+        .start_meta
+        .as_ref()
+        .and_then(|meta| meta.get("autonomyExplicit"))
+        .and_then(Value::as_bool)
+        == Some(true)
+    {
+        return session.autonomy.clone();
+    }
+    normalize_autonomy_level(project_autonomy)
+        .or_else(|| normalize_autonomy_level(project_autonomy_mode))
+        .or_else(|| normalize_autonomy_level(settings_autonomy_default))
+        .or_else(|| normalize_autonomy_level(Some(&session.autonomy)))
+        .unwrap_or("auto")
+        .to_string()
+}
+
+/// Resolves the effective per-turn permission policy from session role, unattended status, and an explicit effective autonomy level.
+pub fn resolve_turn_permission_policy_with_effective(
+    session: &SessionRecord,
+    tool_profile: ToolProfile,
+    effective_autonomy: &str,
+) -> TurnPermissionPolicy {
+    match tool_profile {
+        ToolProfile::ReadOnlyExplorer => TurnPermissionPolicy::ReadOnly,
+        ToolProfile::NoTools => TurnPermissionPolicy::UnattendedReject,
+        ToolProfile::WriteWorker => {
+            if is_unattended_session(session) && !effective_autonomy.eq_ignore_ascii_case("full") {
+                return TurnPermissionPolicy::UnattendedReject;
+            }
+            if session.plan_mode {
+                return TurnPermissionPolicy::ReadOnly;
+            }
+            match effective_autonomy.trim().to_ascii_lowercase().as_str() {
+                "full" => TurnPermissionPolicy::FullBypass,
+                "supervised" => TurnPermissionPolicy::Supervised,
+                "read_only" | "readonly" | "read-only" => TurnPermissionPolicy::ReadOnly,
+                _ => TurnPermissionPolicy::WorkspaceAutoEdit,
+            }
+        }
+    }
+}
+
+/// Resolves the effective per-turn permission policy from session role, unattended status, and stored session autonomy.
+pub fn resolve_turn_permission_policy(
+    session: &SessionRecord,
+    tool_profile: ToolProfile,
+) -> TurnPermissionPolicy {
+    resolve_turn_permission_policy_with_effective(session, tool_profile, &session.autonomy)
+}
+
+fn effective_permission_policy(
+    tool_profile: ToolProfile,
+    requested: TurnPermissionPolicy,
+) -> TurnPermissionPolicy {
+    match tool_profile {
+        ToolProfile::ReadOnlyExplorer => TurnPermissionPolicy::ReadOnly,
+        ToolProfile::NoTools => {
+            if requested == TurnPermissionPolicy::ReadOnly {
+                TurnPermissionPolicy::ReadOnly
+            } else {
+                TurnPermissionPolicy::UnattendedReject
+            }
+        }
+        ToolProfile::WriteWorker => requested,
+    }
+}
+
+fn effective_tool_profile_for_policy(
+    tool_profile: ToolProfile,
+    policy: TurnPermissionPolicy,
+) -> ToolProfile {
+    match policy {
+        TurnPermissionPolicy::UnattendedReject => ToolProfile::NoTools,
+        TurnPermissionPolicy::ReadOnly => match tool_profile {
+            ToolProfile::NoTools => ToolProfile::NoTools,
+            ToolProfile::ReadOnlyExplorer | ToolProfile::WriteWorker => {
+                ToolProfile::ReadOnlyExplorer
+            }
+        },
+        TurnPermissionPolicy::Supervised
+        | TurnPermissionPolicy::WorkspaceAutoEdit
+        | TurnPermissionPolicy::FullBypass => tool_profile,
+    }
+}
+
 /// Resolves the structural tool profile for a session role.
 pub fn tool_profile_for_session_role(role: &str) -> ToolProfile {
     match role.trim().to_ascii_lowercase().as_str() {
@@ -91,10 +199,13 @@ pub(crate) fn is_unattended_session(session: &SessionRecord) -> bool {
         && !kind.eq_ignore_ascii_case("user")
 }
 
-/// Resolves the effective tool profile for a session, clamping unattended non-`full` sessions so unexpected permissions are rejected immediately.
-pub fn effective_session_tool_profile(session: &SessionRecord) -> ToolProfile {
+/// Resolves the effective tool profile using an explicitly resolved effective autonomy level.
+pub fn effective_session_tool_profile_with_autonomy(
+    session: &SessionRecord,
+    effective_autonomy: &str,
+) -> ToolProfile {
     let base = tool_profile_for_session_role(&session.role);
-    if is_unattended_session(session) && !session.autonomy.eq_ignore_ascii_case("full") {
+    if is_unattended_session(session) && !effective_autonomy.eq_ignore_ascii_case("full") {
         match base {
             ToolProfile::WriteWorker => ToolProfile::NoTools,
             other => other,
@@ -102,6 +213,11 @@ pub fn effective_session_tool_profile(session: &SessionRecord) -> ToolProfile {
     } else {
         base
     }
+}
+
+/// Resolves the effective tool profile for a session, clamping unattended non-`full` sessions so unexpected permissions are rejected immediately.
+pub fn effective_session_tool_profile(session: &SessionRecord) -> ToolProfile {
+    effective_session_tool_profile_with_autonomy(session, &session.autonomy)
 }
 
 pub(crate) fn apply_unattended_cli_guards(
@@ -472,6 +588,7 @@ pub struct CliTurnInvocationInput<'a> {
     pub role_prompt: Option<&'a str>,
     pub handoff_context: Option<&'a str>,
     pub tool_profile: ToolProfile,
+    pub permission_policy: TurnPermissionPolicy,
 }
 
 fn format_registered_projects(projects: &[(String, String)]) -> String {
@@ -750,6 +867,21 @@ fn session_needs_role_prompt(provider: &str, resume_token: Option<&str>) -> bool
     }
 }
 
+pub(crate) fn combine_role_and_shared_instructions(
+    role_prompt: Option<String>,
+    shared_instructions: Option<String>,
+) -> Option<String> {
+    match (
+        role_prompt.filter(|s| !s.trim().is_empty()),
+        shared_instructions.filter(|s| !s.trim().is_empty()),
+    ) {
+        (Some(role), Some(inst)) => Some(format!("{role}\n\n{inst}")),
+        (Some(role), None) => Some(role),
+        (None, Some(inst)) => Some(inst),
+        (None, None) => None,
+    }
+}
+
 /// Builds the CLI argument vector and environment overrides for a single provider turn without a role system prompt.
 pub fn build_cli_invocation(
     provider: &str,
@@ -769,6 +901,7 @@ pub fn build_cli_invocation(
         role_prompt: None,
         handoff_context: None,
         tool_profile: ToolProfile::WriteWorker,
+        permission_policy: TurnPermissionPolicy::Supervised,
     })
 }
 
@@ -783,6 +916,23 @@ fn append_claude_tool_profile_args(args: &mut Vec<String>, profile: ToolProfile)
             args.push("Read,Grep,Glob".to_string());
         }
         ToolProfile::WriteWorker => {}
+    }
+}
+
+fn append_claude_permission_args(args: &mut Vec<String>, policy: TurnPermissionPolicy) {
+    match policy {
+        TurnPermissionPolicy::WorkspaceAutoEdit => {
+            args.push("--permission-mode".to_string());
+            args.push("acceptEdits".to_string());
+        }
+        TurnPermissionPolicy::FullBypass => {
+            args.push("--dangerously-skip-permissions".to_string());
+        }
+        TurnPermissionPolicy::UnattendedReject => {
+            args.push("--permission-mode".to_string());
+            args.push("dontAsk".to_string());
+        }
+        TurnPermissionPolicy::ReadOnly | TurnPermissionPolicy::Supervised => {}
     }
 }
 
@@ -802,6 +952,25 @@ fn append_codex_tool_profile_args(
             }
         }
         ToolProfile::WriteWorker => {}
+    }
+}
+
+fn append_codex_permission_args(args: &mut Vec<String>, policy: TurnPermissionPolicy) {
+    match policy {
+        TurnPermissionPolicy::WorkspaceAutoEdit => {
+            args.push("-c".to_string());
+            args.push("sandbox_mode=\"workspace-write\"".to_string());
+            args.push("-c".to_string());
+            args.push("approval_policy=\"never\"".to_string());
+        }
+        TurnPermissionPolicy::FullBypass => {
+            args.push("--dangerously-bypass-approvals-and-sandbox".to_string());
+        }
+        TurnPermissionPolicy::UnattendedReject => {
+            args.push("-c".to_string());
+            args.push("approval_policy=\"never\"".to_string());
+        }
+        TurnPermissionPolicy::ReadOnly | TurnPermissionPolicy::Supervised => {}
     }
 }
 
@@ -842,6 +1011,9 @@ pub fn build_cli_turn_invocation(input: &CliTurnInvocationInput<'_>) -> CliInvoc
         .filter(|context| !context.is_empty());
     let handoff_context = available_handoff.filter(|_| input.resume_token.is_none());
     let prefixed_role_prompt = clean_role_prompt.filter(|_| clean_resume.is_none());
+    let effective_policy = effective_permission_policy(input.tool_profile, input.permission_policy);
+    let effective_profile =
+        effective_tool_profile_for_policy(input.tool_profile, effective_policy);
 
     match input.provider.trim().to_ascii_lowercase().as_str() {
         "claude" | "claude-code" => {
@@ -871,7 +1043,8 @@ pub fn build_cli_turn_invocation(input: &CliTurnInvocationInput<'_>) -> CliInvoc
                 args.push("--effort".to_string());
                 args.push(e.to_string());
             }
-            append_claude_tool_profile_args(&mut args, input.tool_profile);
+            append_claude_tool_profile_args(&mut args, effective_profile);
+            append_claude_permission_args(&mut args, effective_policy);
         }
         "codex" => {
             args.push("exec".to_string());
@@ -897,7 +1070,8 @@ pub fn build_cli_turn_invocation(input: &CliTurnInvocationInput<'_>) -> CliInvoc
                     args.push(format!("model_reasoning_effort={norm_effort}"));
                 }
             }
-            append_codex_tool_profile_args(&mut args, input.tool_profile, clean_resume.is_some());
+            append_codex_tool_profile_args(&mut args, effective_profile, clean_resume.is_some());
+            append_codex_permission_args(&mut args, effective_policy);
             args.push(format_cli_prompt(
                 input.prompt,
                 prefixed_role_prompt,
@@ -914,7 +1088,8 @@ pub fn build_cli_turn_invocation(input: &CliTurnInvocationInput<'_>) -> CliInvoc
                     resume_session_id: clean_resume.map(str::to_string),
                     model: clean_model.map(str::to_string),
                     effort: clean_effort.map(str::to_string),
-                    tool_profile: input.tool_profile,
+                    tool_profile: effective_profile,
+                    permission_policy: effective_policy,
                     routing: None,
                 },
                 input.agy_env,
@@ -937,7 +1112,7 @@ pub fn build_cli_turn_invocation(input: &CliTurnInvocationInput<'_>) -> CliInvoc
                 args.push("--model".to_string());
                 args.push(m.to_string());
             }
-            append_gemini_tool_profile_args(&mut args, input.tool_profile);
+            append_gemini_tool_profile_args(&mut args, effective_profile);
         }
         "cursor" => {
             args.push("-p".to_string());
@@ -956,7 +1131,7 @@ pub fn build_cli_turn_invocation(input: &CliTurnInvocationInput<'_>) -> CliInvoc
                 args.push("--model".to_string());
                 args.push(m.to_string());
             }
-            append_cursor_tool_profile_args(&mut args, input.tool_profile);
+            append_cursor_tool_profile_args(&mut args, effective_profile);
         }
         _ => {
             args.push("-p".to_string());
@@ -4218,8 +4393,66 @@ pub(crate) async fn resolve_agy_env_for_session(
     resolve_agy_account_env(data_dir, home_dir, env_agy_home.as_deref(), matched.as_ref()).env
 }
 
+async fn resolve_session_project_metadata(
+    db: &Arc<DeskDb>,
+    data_dir: &Path,
+    project_id: Option<&str>,
+    cwd: &str,
+) -> (Option<String>, Option<PathBuf>) {
+    let trimmed_cwd = cwd.trim();
+    let cwd_fallback = (!trimmed_cwd.is_empty() && Path::new(trimmed_cwd) != data_dir)
+        .then(|| PathBuf::from(trimmed_cwd));
+    let Some(pid) = project_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+    else {
+        return (None, cwd_fallback);
+    };
+    let Ok(project) = run_db(db, move |d| d.get_project(&pid)).await else {
+        return (None, cwd_fallback);
+    };
+    let proj_path = PathBuf::from(&project.path);
+    let effective_dir = if project_instructions_path(&proj_path).is_file() {
+        Some(proj_path)
+    } else if let Some(ref cwd_dir) = cwd_fallback
+        && project_instructions_path(cwd_dir).is_file()
+    {
+        Some(cwd_dir.clone())
+    } else {
+        Some(proj_path)
+    };
+    (Some(project.name), effective_dir)
+}
+
+async fn load_effective_session_autonomy(
+    db: &Arc<DeskDb>,
+    data_dir: &Path,
+    session: &SessionRecord,
+) -> String {
+    let project = match session.project_id.as_deref() {
+        Some(pid) => {
+            let pid = pid.to_string();
+            run_db(db, move |db| db.get_project(&pid)).await.ok()
+        }
+        None => None,
+    };
+    let settings = read_settings_json(data_dir);
+    let settings_autonomy = settings
+        .get("autonomy")
+        .and_then(|a| a.get("default"))
+        .and_then(Value::as_str);
+    resolve_effective_session_autonomy(
+        session,
+        project.as_ref().and_then(|p| p.autonomy.as_deref()),
+        project.as_ref().map(|p| p.autonomy_mode.as_str()),
+        settings_autonomy,
+    )
+}
+
 async fn resolve_role_prompt_for_session(
     db: &Arc<DeskDb>,
+    data_dir: &Path,
     session: &SessionRecord,
     cwd: &str,
 ) -> Option<String> {
@@ -4228,28 +4461,22 @@ async fn resolve_role_prompt_for_session(
     {
         return None;
     }
-    match session.role.trim().to_ascii_lowercase().as_str() {
+    let (role_prompt, project_dir) = match session.role.trim().to_ascii_lowercase().as_str() {
         "pm" => {
-            let project_name = if let Some(pid) = session
-                .project_id
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(ToString::to_string)
-            {
-                run_db(db, move |d| d.get_project(&pid))
-                    .await
-                    .ok()
-                    .map(|p| p.name)
-            } else {
-                None
-            };
-            build_role_system_prompt(&RolePromptContext {
+            let (project_name, project_dir) = resolve_session_project_metadata(
+                db,
+                data_dir,
+                session.project_id.as_deref(),
+                cwd,
+            )
+            .await;
+            let prompt = build_role_system_prompt(&RolePromptContext {
                 role: "pm",
                 project_name: project_name.as_deref(),
                 cwd,
                 projects: &[],
-            })
+            });
+            (prompt, project_dir)
         }
         "orchestrator" => {
             let projects: Vec<(String, String)> = run_db(db, |d| d.list_projects(false))
@@ -4258,15 +4485,27 @@ async fn resolve_role_prompt_for_session(
                 .into_iter()
                 .map(|p| (p.name, p.path))
                 .collect();
-            build_role_system_prompt(&RolePromptContext {
+            let prompt = build_role_system_prompt(&RolePromptContext {
                 role: "orchestrator",
                 project_name: None,
                 cwd,
                 projects: &projects,
-            })
+            });
+            (prompt, None)
         }
-        _ => None,
-    }
+        _ => {
+            let (_, project_dir) = resolve_session_project_metadata(
+                db,
+                data_dir,
+                session.project_id.as_deref(),
+                cwd,
+            )
+            .await;
+            (None, project_dir)
+        }
+    };
+    let shared_instructions = load_effective_instructions(data_dir, project_dir.as_deref());
+    combine_role_and_shared_instructions(role_prompt, shared_instructions)
 }
 
 async fn resolve_handoff_context_for_session(
@@ -5163,7 +5402,8 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
             }
         };
 
-        let role_prompt = resolve_role_prompt_for_session(&db, &session, preferred_cwd).await;
+        let role_prompt =
+            resolve_role_prompt_for_session(&db, &data_dir, &session, preferred_cwd).await;
         let handoff_context =
             match resolve_handoff_context_for_session(&db, &session, &turn_id).await {
                 Ok(context) => context,
@@ -5188,9 +5428,16 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
                 }
             };
 
-        let tool_profile = effective_session_tool_profile(&session);
+        let effective_autonomy = load_effective_session_autonomy(&db, &data_dir, &session).await;
+        let tool_profile =
+            effective_session_tool_profile_with_autonomy(&session, &effective_autonomy);
+        let permission_policy = resolve_turn_permission_policy_with_effective(
+            &session,
+            tool_profile,
+            &effective_autonomy,
+        );
         let unattended_non_full =
-            is_unattended_session(&session) && !session.autonomy.eq_ignore_ascii_case("full");
+            is_unattended_session(&session) && !effective_autonomy.eq_ignore_ascii_case("full");
         let mut invocation = build_cli_turn_invocation(&CliTurnInvocationInput {
             provider: &session.provider,
             prompt: &prompt,
@@ -5201,6 +5448,7 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
             role_prompt: role_prompt.as_deref(),
             handoff_context: handoff_context.as_deref(),
             tool_profile,
+            permission_policy,
         })
         .with_trace(&trace);
         apply_unattended_cli_guards(&session.provider, &mut invocation, unattended_non_full);
@@ -5352,8 +5600,9 @@ mod tests {
     use super::{
         CLAUDE_SESSION_ISOLATION_ARGS, CODEX_SESSION_ISOLATION_ARGS, CliInvocation,
         CliTurnInvocationInput, InvocationTrace, RolePromptContext, ToolProfile,
-        build_cli_invocation, build_cli_turn_invocation, build_conversation_handoff_context,
-        build_role_system_prompt, classify_cli_turn_error, current_utc_date_instruction,
+        TurnPermissionPolicy, build_cli_invocation, build_cli_turn_invocation,
+        build_conversation_handoff_context, build_role_system_prompt, classify_cli_turn_error,
+        current_utc_date_instruction, resolve_turn_permission_policy,
         resolve_workflow_step_invocation, session_needs_role_prompt,
     };
     use crate::agy_acp::{AGY_ACP_ARGS, AcpTurnPlan};
@@ -5449,6 +5698,7 @@ mod tests {
                 role_prompt: Some("role instructions"),
                 handoff_context: Some(handoff),
                 tool_profile: ToolProfile::WriteWorker,
+                permission_policy: TurnPermissionPolicy::WorkspaceAutoEdit,
             };
             let fresh = build_cli_turn_invocation(&input);
             let prompts = invocation_prompts(&fresh);
@@ -5793,6 +6043,7 @@ mod tests {
             role_prompt: Some(&rp),
             handoff_context: None,
             tool_profile: ToolProfile::WriteWorker,
+            permission_policy: TurnPermissionPolicy::Supervised,
         });
         assert_eq!(
             claude_fresh.args,
@@ -5813,6 +6064,7 @@ mod tests {
             role_prompt: Some(&rp),
             handoff_context: None,
             tool_profile: ToolProfile::WriteWorker,
+            permission_policy: TurnPermissionPolicy::Supervised,
         });
         assert_eq!(
             claude_resume.args,
@@ -5842,6 +6094,7 @@ mod tests {
             role_prompt: Some(&rp),
             handoff_context: None,
             tool_profile: ToolProfile::WriteWorker,
+            permission_policy: TurnPermissionPolicy::Supervised,
         });
         assert_eq!(
             codex_fresh.args,
@@ -5862,6 +6115,7 @@ mod tests {
             role_prompt: Some(&rp),
             handoff_context: None,
             tool_profile: ToolProfile::WriteWorker,
+            permission_policy: TurnPermissionPolicy::Supervised,
         });
         assert_eq!(
             codex_resume.args,
@@ -5882,6 +6136,7 @@ mod tests {
             role_prompt: Some(&rp),
             handoff_context: None,
             tool_profile: ToolProfile::WriteWorker,
+            permission_policy: TurnPermissionPolicy::WorkspaceAutoEdit,
         });
         let agy_fresh_plan = acp_plan(&agy_fresh);
         assert_eq!(agy_fresh_plan.prompt, expected_prefixed);
@@ -5898,6 +6153,7 @@ mod tests {
             role_prompt: Some(&rp),
             handoff_context: None,
             tool_profile: ToolProfile::WriteWorker,
+            permission_policy: TurnPermissionPolicy::WorkspaceAutoEdit,
         });
         let agy_resume_plan = acp_plan(&agy_resume);
         assert_eq!(agy_resume_plan.prompt, "후속 질문");
@@ -5917,6 +6173,7 @@ mod tests {
             role_prompt: Some("   "),
             handoff_context: None,
             tool_profile: ToolProfile::WriteWorker,
+            permission_policy: TurnPermissionPolicy::WorkspaceAutoEdit,
         });
         assert!(!claude_blank_role
             .args
@@ -6302,6 +6559,7 @@ done
             role_prompt: None,
             handoff_context: Some("[Previous Conversation Handoff]\nUser: 처음 질문"),
             tool_profile: ToolProfile::WriteWorker,
+            permission_policy: TurnPermissionPolicy::WorkspaceAutoEdit,
         });
         let signals = Arc::new(Mutex::new(Vec::new()));
         let signal_sink = Arc::clone(&signals);
@@ -6541,6 +6799,7 @@ done
             role_prompt: None,
             handoff_context: None,
             tool_profile: ToolProfile::NoTools,
+            permission_policy: TurnPermissionPolicy::UnattendedReject,
         });
         assert!(claude_no.args.windows(2).any(|w| w == ["--tools", ""]));
 
@@ -6554,6 +6813,7 @@ done
             role_prompt: None,
             handoff_context: None,
             tool_profile: ToolProfile::ReadOnlyExplorer,
+            permission_policy: TurnPermissionPolicy::ReadOnly,
         });
         assert!(
             claude_ro
@@ -6572,6 +6832,7 @@ done
             role_prompt: None,
             handoff_context: None,
             tool_profile: ToolProfile::WriteWorker,
+            permission_policy: TurnPermissionPolicy::WorkspaceAutoEdit,
         });
         assert!(!claude_write.args.iter().any(|arg| arg == "--tools"));
 
@@ -6585,6 +6846,7 @@ done
             role_prompt: None,
             handoff_context: None,
             tool_profile: ToolProfile::ReadOnlyExplorer,
+            permission_policy: TurnPermissionPolicy::ReadOnly,
         });
         assert!(
             codex_ro_fresh
@@ -6603,6 +6865,7 @@ done
             role_prompt: None,
             handoff_context: None,
             tool_profile: ToolProfile::ReadOnlyExplorer,
+            permission_policy: TurnPermissionPolicy::ReadOnly,
         });
         assert!(!codex_ro_resume.args.iter().any(|arg| arg == "--sandbox"));
         assert!(
@@ -6622,6 +6885,7 @@ done
             role_prompt: None,
             handoff_context: None,
             tool_profile: ToolProfile::ReadOnlyExplorer,
+            permission_policy: TurnPermissionPolicy::ReadOnly,
         });
         assert_eq!(acp_plan(&agy_ro).tool_profile, ToolProfile::ReadOnlyExplorer);
         assert!(agy_ro.args.iter().any(|arg| arg == "--sandbox"));
@@ -6959,7 +7223,7 @@ done
         })
         .expect("set resume token");
         let record = db.get_session(&sid).expect("get session");
-        let role_prompt = super::resolve_role_prompt_for_session(&db, &record, &record.cwd)
+        let role_prompt = super::resolve_role_prompt_for_session(&db, &dir, &record, &record.cwd)
             .await
             .expect("agy resume must still compute role_prompt for fallback_prompt");
         assert!(role_prompt.contains("AgentFlow Project Manager (PM)"));
@@ -6975,6 +7239,7 @@ done
             role_prompt: Some(&role_prompt),
             handoff_context: Some("[Previous Conversation Handoff]\nUser: 이전"),
             tool_profile: ToolProfile::WriteWorker,
+            permission_policy: TurnPermissionPolicy::WorkspaceAutoEdit,
         });
         let plan = acp_plan(&inv);
         assert_eq!(plan.prompt, "계속");
@@ -7267,6 +7532,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
             role_prompt: Some(role),
             handoff_context: None,
             tool_profile: ToolProfile::NoTools,
+            permission_policy: TurnPermissionPolicy::UnattendedReject,
         });
         assert!(gemini.args.windows(2).any(|w| w == ["--output-format", "json"]));
         assert!(gemini.args.windows(2).any(|w| w == ["--approval-mode", "plan"]));
@@ -7283,6 +7549,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
             role_prompt: Some(role),
             handoff_context: None,
             tool_profile: ToolProfile::ReadOnlyExplorer,
+            permission_policy: TurnPermissionPolicy::ReadOnly,
         });
         assert!(cursor.args.windows(2).any(|w| w == ["--output-format", "json"]));
         assert!(cursor.args.windows(2).any(|w| w == ["--mode", "plan"]));
@@ -7523,6 +7790,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
             role_prompt: None,
             handoff_context: None,
             tool_profile: ToolProfile::WriteWorker,
+            permission_policy: TurnPermissionPolicy::WorkspaceAutoEdit,
         });
         gem_inv.env_remove.extend(gem_remove);
         assert!(gem_inv.env_remove.contains(&"GEMINI_API_KEY".to_string()));
@@ -7708,6 +7976,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
                     role_prompt: Some("role text"),
                     handoff_context: None,
                     tool_profile: profile,
+                    permission_policy: TurnPermissionPolicy::WorkspaceAutoEdit,
                 });
                 assert!(inv.args.iter().any(|a| a == "--strict-mcp-config"));
                 assert!(
@@ -8008,5 +8277,667 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
 
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn permission_policy_matrix_covers_read_only_unattended_supervised_auto_and_full_across_providers()
+    {
+        let dir = std::env::temp_dir().join(format!("af-perm-matrix-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let migrations =
+            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../app/apps/server/drizzle");
+        let db = af_desk_db::DeskDb::open(&dir.join("desk.sqlite"), Some(&migrations)).expect("db");
+
+        let (ro_sess, _) = db
+            .create_session(&json!({
+                "provider": "claude",
+                "role": "orchestrator",
+                "autonomy": "full",
+                "cwd": dir.display().to_string()
+            }))
+            .expect("ro session");
+        let ro_profile = super::effective_session_tool_profile(&ro_sess);
+        assert_eq!(ro_profile, ToolProfile::ReadOnlyExplorer);
+        assert_eq!(
+            resolve_turn_permission_policy(&ro_sess, ro_profile),
+            TurnPermissionPolicy::ReadOnly
+        );
+
+        let (unattended_sess, _) = db
+            .create_session(&json!({
+                "provider": "codex",
+                "role": "worker",
+                "startedBy": "schedule",
+                "autonomy": "auto",
+                "cwd": dir.display().to_string()
+            }))
+            .expect("unattended session");
+        let unattended_profile = super::effective_session_tool_profile(&unattended_sess);
+        assert_eq!(unattended_profile, ToolProfile::NoTools);
+        assert_eq!(
+            resolve_turn_permission_policy(&unattended_sess, unattended_profile),
+            TurnPermissionPolicy::UnattendedReject
+        );
+
+        let (supervised_sess, _) = db
+            .create_session(&json!({
+                "provider": "claude",
+                "role": "pm",
+                "autonomy": "supervised",
+                "cwd": dir.display().to_string()
+            }))
+            .expect("supervised session");
+        assert_eq!(
+            resolve_turn_permission_policy(&supervised_sess, ToolProfile::WriteWorker),
+            TurnPermissionPolicy::Supervised
+        );
+
+        let (auto_sess, _) = db
+            .create_session(&json!({
+                "provider": "codex",
+                "role": "pm",
+                "autonomy": "auto",
+                "cwd": dir.display().to_string()
+            }))
+            .expect("auto session");
+        assert_eq!(
+            resolve_turn_permission_policy(&auto_sess, ToolProfile::WriteWorker),
+            TurnPermissionPolicy::WorkspaceAutoEdit
+        );
+
+        let (full_sess, _) = db
+            .create_session(&json!({
+                "provider": "claude",
+                "role": "pm",
+                "autonomy": "full",
+                "cwd": dir.display().to_string()
+            }))
+            .expect("full session");
+        assert_eq!(
+            resolve_turn_permission_policy(&full_sess, ToolProfile::WriteWorker),
+            TurnPermissionPolicy::FullBypass
+        );
+
+        let claude_auto = build_cli_turn_invocation(&CliTurnInvocationInput {
+            provider: "claude",
+            prompt: "edit",
+            resume_token: None,
+            model: None,
+            effort: None,
+            agy_env: None,
+            role_prompt: None,
+            handoff_context: None,
+            tool_profile: ToolProfile::WriteWorker,
+            permission_policy: TurnPermissionPolicy::WorkspaceAutoEdit,
+        });
+        assert!(claude_auto.args.windows(2).any(|w| w == ["--permission-mode", "acceptEdits"]));
+        assert!(!claude_auto.args.iter().any(|a| a == "--dangerously-skip-permissions"));
+
+        let claude_full = build_cli_turn_invocation(&CliTurnInvocationInput {
+            provider: "claude",
+            prompt: "edit",
+            resume_token: None,
+            model: None,
+            effort: None,
+            agy_env: None,
+            role_prompt: None,
+            handoff_context: None,
+            tool_profile: ToolProfile::WriteWorker,
+            permission_policy: TurnPermissionPolicy::FullBypass,
+        });
+        assert!(claude_full.args.iter().any(|a| a == "--dangerously-skip-permissions"));
+
+        let claude_sup = build_cli_turn_invocation(&CliTurnInvocationInput {
+            provider: "claude",
+            prompt: "edit",
+            resume_token: None,
+            model: None,
+            effort: None,
+            agy_env: None,
+            role_prompt: None,
+            handoff_context: None,
+            tool_profile: ToolProfile::WriteWorker,
+            permission_policy: TurnPermissionPolicy::Supervised,
+        });
+        assert!(!claude_sup.args.iter().any(|a| a == "--permission-mode" || a == "--dangerously-skip-permissions"));
+
+        let codex_auto = build_cli_turn_invocation(&CliTurnInvocationInput {
+            provider: "codex",
+            prompt: "edit",
+            resume_token: None,
+            model: None,
+            effort: None,
+            agy_env: None,
+            role_prompt: None,
+            handoff_context: None,
+            tool_profile: ToolProfile::WriteWorker,
+            permission_policy: TurnPermissionPolicy::WorkspaceAutoEdit,
+        });
+        assert!(codex_auto.args.windows(2).any(|w| w == ["-c", "sandbox_mode=\"workspace-write\""]));
+        assert!(codex_auto.args.windows(2).any(|w| w == ["-c", "approval_policy=\"never\""]));
+        assert!(!codex_auto.args.iter().any(|a| a == "--full-auto"));
+        assert_eq!(codex_auto.args.last().map(String::as_str), Some("edit"));
+
+        let codex_full = build_cli_turn_invocation(&CliTurnInvocationInput {
+            provider: "codex",
+            prompt: "edit",
+            resume_token: Some("th-1"),
+            model: None,
+            effort: None,
+            agy_env: None,
+            role_prompt: None,
+            handoff_context: None,
+            tool_profile: ToolProfile::WriteWorker,
+            permission_policy: TurnPermissionPolicy::FullBypass,
+        });
+        assert!(codex_full.args.iter().any(|a| a == "--dangerously-bypass-approvals-and-sandbox"));
+        assert_eq!(codex_full.args.last().map(String::as_str), Some("edit"));
+
+        let agy_full = build_cli_turn_invocation(&CliTurnInvocationInput {
+            provider: "agy",
+            prompt: "edit",
+            resume_token: None,
+            model: None,
+            effort: None,
+            agy_env: None,
+            role_prompt: None,
+            handoff_context: None,
+            tool_profile: ToolProfile::WriteWorker,
+            permission_policy: TurnPermissionPolicy::FullBypass,
+        });
+        assert_eq!(acp_plan(&agy_full).permission_policy, TurnPermissionPolicy::FullBypass);
+        assert!(!agy_full.args.iter().any(|a| a == "--sandbox"));
+
+        let agy_ro_clamped = build_cli_turn_invocation(&CliTurnInvocationInput {
+            provider: "agy",
+            prompt: "inspect",
+            resume_token: None,
+            model: None,
+            effort: None,
+            agy_env: None,
+            role_prompt: None,
+            handoff_context: None,
+            tool_profile: ToolProfile::ReadOnlyExplorer,
+            permission_policy: TurnPermissionPolicy::FullBypass,
+        });
+        assert_eq!(acp_plan(&agy_ro_clamped).permission_policy, TurnPermissionPolicy::ReadOnly);
+        assert!(agy_ro_clamped.args.iter().any(|a| a == "--sandbox"));
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn resolve_role_prompt_for_session_injects_unified_instructions_without_mutating_db() {
+        let root = std::env::temp_dir().join(format!("af-session-inst-{}", uuid::Uuid::new_v4()));
+        let data_dir = root.join("data");
+        let project_dir = root.join("proj");
+        std::fs::create_dir_all(&data_dir).expect("data dir");
+        std::fs::create_dir_all(project_dir.join(".agent-flow")).expect("project af dir");
+        std::fs::write(
+            crate::agent_instructions::global_instructions_path(&data_dir),
+            "Always run clippy before finishing.",
+        )
+        .expect("write global instructions");
+        std::fs::write(
+            crate::agent_instructions::project_instructions_path(&project_dir),
+            "Keep changes strictly within project scope.",
+        )
+        .expect("write project instructions");
+
+        let migrations =
+            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../app/apps/server/drizzle");
+        let db = std::sync::Arc::new(
+            af_desk_db::DeskDb::open(&data_dir.join("desk.sqlite"), Some(&migrations)).expect("db"),
+        );
+        let (proj, _) = db
+            .create_project(&json!({
+                "name": "UnifiedProj",
+                "path": project_dir.display().to_string(),
+            }))
+            .expect("create project");
+        let (worker_sess, _) = db
+            .create_session(&json!({
+                "projectId": proj.id,
+                "provider": "claude",
+                "role": "worker",
+                "cwd": project_dir.display().to_string(),
+            }))
+            .expect("create worker session");
+        let turn = db
+            .append_session_turn_message(&worker_sess.id, "messages", &json!({ "text": "Fix bug" }))
+            .expect("append user message");
+        let turn_id = turn["turnId"].as_str().expect("turn id").to_string();
+
+        let resolved = super::resolve_role_prompt_for_session(
+            &db,
+            &data_dir,
+            &worker_sess,
+            &worker_sess.cwd,
+        )
+        .await
+        .expect("unified instructions injected for worker");
+        assert!(resolved.contains("[Global Instructions]\nAlways run clippy before finishing."));
+        assert!(resolved.contains("[Project Instructions]\nKeep changes strictly within project scope."));
+
+        let claude_inv = build_cli_turn_invocation(&CliTurnInvocationInput {
+            provider: "claude",
+            prompt: "Fix bug",
+            resume_token: None,
+            model: None,
+            effort: None,
+            agy_env: None,
+            role_prompt: Some(&resolved),
+            handoff_context: None,
+            tool_profile: ToolProfile::WriteWorker,
+            permission_policy: TurnPermissionPolicy::WorkspaceAutoEdit,
+        });
+        assert!(
+            claude_inv
+                .args
+                .windows(2)
+                .any(|w| w[0] == "--append-system-prompt" && w[1].contains("Always run clippy"))
+        );
+
+        let codex_inv = build_cli_turn_invocation(&CliTurnInvocationInput {
+            provider: "codex",
+            prompt: "Fix bug",
+            resume_token: None,
+            model: None,
+            effort: None,
+            agy_env: None,
+            role_prompt: Some(&resolved),
+            handoff_context: None,
+            tool_profile: ToolProfile::WriteWorker,
+            permission_policy: TurnPermissionPolicy::WorkspaceAutoEdit,
+        });
+        assert!(
+            codex_inv
+                .args
+                .last()
+                .expect("prompt")
+                .contains("[Project Instructions]\nKeep changes strictly within project scope.")
+        );
+
+        let agy_inv = build_cli_turn_invocation(&CliTurnInvocationInput {
+            provider: "agy",
+            prompt: "Fix bug",
+            resume_token: None,
+            model: None,
+            effort: None,
+            agy_env: None,
+            role_prompt: Some(&resolved),
+            handoff_context: None,
+            tool_profile: ToolProfile::WriteWorker,
+            permission_policy: TurnPermissionPolicy::WorkspaceAutoEdit,
+        });
+        assert!(acp_plan(&agy_inv).prompt.contains("[Global Instructions]"));
+
+        let items = db.list_items(&worker_sess.id).expect("list items");
+        let user_item = items
+            .iter()
+            .find(|item| item.turn_id == turn_id)
+            .expect("stored user item");
+        assert_eq!(user_item.item["input"]["text"], "Fix bug");
+        assert!(
+            !user_item.item.to_string().contains("Global Instructions"),
+            "DB user prompt must remain unmodified"
+        );
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn option1_effective_autonomy_priority_chain_and_unattended_protection() {
+        let root = std::env::temp_dir().join(format!("af-option1-chain-{}", uuid::Uuid::new_v4()));
+        let data_dir = root.join("data");
+        let project_dir = root.join("project");
+        std::fs::create_dir_all(&data_dir).expect("mkdir data");
+        std::fs::create_dir_all(&project_dir).expect("mkdir project");
+        let migrations =
+            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../app/apps/server/drizzle");
+        let db = std::sync::Arc::new(
+            af_desk_db::DeskDb::open(&data_dir.join("agentflow.db"), Some(&migrations))
+                .expect("open db"),
+        );
+
+        let (proj, _) = db
+            .create_project(&json!({
+                "path": project_dir.display().to_string(),
+                "name": "Option1Chain",
+            }))
+            .expect("create project");
+        assert_eq!(proj.autonomy, None);
+        assert_eq!(proj.autonomy_mode, "assisted");
+
+        let human_omitted = db
+            .create_session(&json!({
+                "projectId": proj.id,
+                "provider": "claude",
+                "role": "pm",
+                "cwd": project_dir.display().to_string(),
+            }))
+            .expect("create omitted human session")
+            .0;
+        assert_eq!(human_omitted.autonomy, "auto");
+
+        let eff1 = super::load_effective_session_autonomy(&db, &data_dir, &human_omitted).await;
+        assert_eq!(eff1, "auto");
+        let tp1 = super::effective_session_tool_profile_with_autonomy(&human_omitted, &eff1);
+        let pol1 = super::resolve_turn_permission_policy_with_effective(&human_omitted, tp1, &eff1);
+        assert_eq!(pol1, TurnPermissionPolicy::WorkspaceAutoEdit);
+        let claude_default = build_cli_turn_invocation(&CliTurnInvocationInput {
+            provider: "claude",
+            prompt: "hi",
+            resume_token: None,
+            model: None,
+            effort: None,
+            agy_env: None,
+            role_prompt: None,
+            handoff_context: None,
+            tool_profile: tp1,
+            permission_policy: pol1,
+        });
+        assert!(
+            claude_default
+                .args
+                .windows(2)
+                .any(|w| w == ["--permission-mode", "acceptEdits"])
+        );
+        let codex_default = build_cli_turn_invocation(&CliTurnInvocationInput {
+            provider: "codex",
+            prompt: "hi",
+            resume_token: None,
+            model: None,
+            effort: None,
+            agy_env: None,
+            role_prompt: None,
+            handoff_context: None,
+            tool_profile: tp1,
+            permission_policy: pol1,
+        });
+        assert!(
+            codex_default
+                .args
+                .windows(2)
+                .any(|w| w == ["-c", r#"sandbox_mode="workspace-write""#])
+        );
+
+        db.patch_settings_json(&data_dir, &json!({ "autonomy": { "default": "full" } }))
+            .expect("patch global full");
+        let eff2 = super::load_effective_session_autonomy(&db, &data_dir, &human_omitted).await;
+        assert_eq!(eff2, "full");
+        let tp2 = super::effective_session_tool_profile_with_autonomy(&human_omitted, &eff2);
+        let pol2 = super::resolve_turn_permission_policy_with_effective(&human_omitted, tp2, &eff2);
+        assert_eq!(pol2, TurnPermissionPolicy::FullBypass);
+        let claude_full = build_cli_turn_invocation(&CliTurnInvocationInput {
+            provider: "claude",
+            prompt: "hi",
+            resume_token: None,
+            model: None,
+            effort: None,
+            agy_env: None,
+            role_prompt: None,
+            handoff_context: None,
+            tool_profile: tp2,
+            permission_policy: pol2,
+        });
+        assert!(
+            claude_full
+                .args
+                .contains(&"--dangerously-skip-permissions".to_string())
+        );
+        let codex_full = build_cli_turn_invocation(&CliTurnInvocationInput {
+            provider: "codex",
+            prompt: "hi",
+            resume_token: None,
+            model: None,
+            effort: None,
+            agy_env: None,
+            role_prompt: None,
+            handoff_context: None,
+            tool_profile: tp2,
+            permission_policy: pol2,
+        });
+        assert!(
+            codex_full
+                .args
+                .contains(&"--dangerously-bypass-approvals-and-sandbox".to_string())
+        );
+        let agy_full = build_cli_turn_invocation(&CliTurnInvocationInput {
+            provider: "agy",
+            prompt: "hi",
+            resume_token: None,
+            model: None,
+            effort: None,
+            agy_env: None,
+            role_prompt: None,
+            handoff_context: None,
+            tool_profile: tp2,
+            permission_policy: pol2,
+        });
+        assert_eq!(
+            acp_plan(&agy_full).permission_policy,
+            TurnPermissionPolicy::FullBypass
+        );
+
+        db.update_project(&proj.id, &json!({ "autonomy": "supervised" }))
+            .expect("project autonomy supervised");
+        let eff3a = super::load_effective_session_autonomy(&db, &data_dir, &human_omitted).await;
+        assert_eq!(eff3a, "supervised");
+        let pol3a = super::resolve_turn_permission_policy_with_effective(
+            &human_omitted,
+            super::effective_session_tool_profile_with_autonomy(&human_omitted, &eff3a),
+            &eff3a,
+        );
+        assert_eq!(pol3a, TurnPermissionPolicy::Supervised);
+
+        db.update_project(
+            &proj.id,
+            &json!({ "autonomy": null, "autonomyMode": "supervised" }),
+        )
+        .expect("project autonomyMode fallback");
+        let eff3b = super::load_effective_session_autonomy(&db, &data_dir, &human_omitted).await;
+        assert_eq!(eff3b, "supervised");
+
+        db.update_project(&proj.id, &json!({ "autonomy": "full" }))
+            .expect("project autonomy full");
+        let (explicit_sess, _) = db
+            .update_session(&human_omitted.id, &json!({ "autonomy": "supervised" }))
+            .expect("explicit session supervised");
+        assert_eq!(
+            explicit_sess
+                .start_meta
+                .as_ref()
+                .and_then(|m| m.get("autonomyExplicit"))
+                .and_then(serde_json::Value::as_bool),
+            Some(true)
+        );
+        let eff4 = super::load_effective_session_autonomy(&db, &data_dir, &explicit_sess).await;
+        assert_eq!(eff4, "supervised");
+        let pol4 = super::resolve_turn_permission_policy_with_effective(
+            &explicit_sess,
+            super::effective_session_tool_profile_with_autonomy(&explicit_sess, &eff4),
+            &eff4,
+        );
+        assert_eq!(pol4, TurnPermissionPolicy::Supervised);
+
+        for started_by in [
+            json!({ "kind": "cron" }),
+            json!({ "kind": "github" }),
+            json!({ "kind": "automation" }),
+        ] {
+            let unattended = db
+                .create_session(&json!({
+                    "projectId": proj.id,
+                    "provider": "claude",
+                    "role": "worker",
+                    "startedBy": started_by,
+                    "cwd": project_dir.display().to_string(),
+                }))
+                .expect("create unattended")
+                .0;
+            assert_eq!(unattended.autonomy, "supervised");
+            let eff5 = super::load_effective_session_autonomy(&db, &data_dir, &unattended).await;
+            assert_eq!(eff5, "supervised");
+            let tp5 = super::effective_session_tool_profile_with_autonomy(&unattended, &eff5);
+            assert_eq!(tp5, ToolProfile::NoTools);
+            assert_eq!(
+                super::resolve_turn_permission_policy_with_effective(&unattended, tp5, &eff5),
+                TurnPermissionPolicy::UnattendedReject
+            );
+        }
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn option1_read_only_autonomy_enforces_readonly_across_settings_project_and_fork() {
+        let root = std::env::temp_dir().join(format!("af-option1-ro-{}", uuid::Uuid::new_v4()));
+        let data_dir = root.join("data");
+        let project_dir = root.join("project");
+        std::fs::create_dir_all(&data_dir).expect("mkdir data");
+        std::fs::create_dir_all(&project_dir).expect("mkdir project");
+        let migrations =
+            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../app/apps/server/drizzle");
+        let db = std::sync::Arc::new(
+            af_desk_db::DeskDb::open(&data_dir.join("agentflow.db"), Some(&migrations))
+                .expect("open db"),
+        );
+
+        let (proj, _) = db
+            .create_project(&json!({
+                "path": project_dir.display().to_string(),
+                "name": "ReadOnlyProj",
+            }))
+            .expect("create project");
+        let resolved_body = af_desk_db::resolve_session_body_with_enabled_provider(
+            &db,
+            &data_dir,
+            "pm",
+            Some(&proj.id),
+            None,
+            &json!({
+                "projectId": proj.id,
+                "provider": "claude",
+                "cwd": project_dir.display().to_string()
+            }),
+        )
+        .expect("resolve human session");
+        let (human_sess, _) = db.create_session(&resolved_body).expect("create human session");
+        let (forked_sess, _) = db
+            .fork_session(&human_sess.id, &json!({}))
+            .expect("fork inherited session");
+
+        db.patch_settings_json(&data_dir, &json!({ "autonomy": { "default": "read_only" } }))
+            .expect("patch global read_only");
+        for sess in [&human_sess, &forked_sess] {
+            let eff = super::load_effective_session_autonomy(&db, &data_dir, sess).await;
+            assert_eq!(eff, "read_only");
+            let tp = super::effective_session_tool_profile_with_autonomy(sess, &eff);
+            let pol = super::resolve_turn_permission_policy_with_effective(sess, tp, &eff);
+            assert_eq!(pol, TurnPermissionPolicy::ReadOnly);
+            let claude_inv = build_cli_turn_invocation(&CliTurnInvocationInput {
+                provider: "claude",
+                prompt: "inspect",
+                resume_token: None,
+                model: None,
+                effort: None,
+                agy_env: None,
+                role_prompt: None,
+                handoff_context: None,
+                tool_profile: tp,
+                permission_policy: pol,
+            });
+            assert!(
+                claude_inv
+                    .args
+                    .windows(2)
+                    .any(|w| w == ["--tools", "Read,Grep,Glob"])
+            );
+            let codex_inv = build_cli_turn_invocation(&CliTurnInvocationInput {
+                provider: "codex",
+                prompt: "inspect",
+                resume_token: None,
+                model: None,
+                effort: None,
+                agy_env: None,
+                role_prompt: None,
+                handoff_context: None,
+                tool_profile: tp,
+                permission_policy: pol,
+            });
+            assert!(
+                codex_inv
+                    .args
+                    .windows(2)
+                    .any(|w| w == ["--sandbox", "read-only"])
+            );
+        }
+
+        assert_eq!(forked_sess.project_id.as_deref(), Some(proj.id.as_str()));
+        db.patch_settings_json(&data_dir, &json!({ "autonomy": { "default": "full" } }))
+            .expect("patch global full");
+        let updated_proj = db
+            .update_project(&proj.id, &json!({ "autonomy": "read_only" }))
+            .expect("set project autonomy read_only");
+        assert_eq!(updated_proj.autonomy.as_deref(), Some("read_only"));
+        let eff_proj_ro =
+            super::load_effective_session_autonomy(&db, &data_dir, &forked_sess).await;
+        assert_eq!(eff_proj_ro, "read_only");
+        assert_eq!(
+            super::resolve_turn_permission_policy_with_effective(
+                &forked_sess,
+                super::effective_session_tool_profile_with_autonomy(&forked_sess, &eff_proj_ro),
+                &eff_proj_ro,
+            ),
+            TurnPermissionPolicy::ReadOnly
+        );
+
+        let (explicit_sess, _) = db
+            .create_session(&json!({
+                "projectId": proj.id,
+                "provider": "claude",
+                "autonomy": "supervised",
+                "cwd": project_dir.display().to_string(),
+            }))
+            .expect("create explicit session");
+        let (forked_explicit, _) = db
+            .fork_session(&explicit_sess.id, &json!({}))
+            .expect("fork explicit session");
+        db.update_project(&proj.id, &json!({ "autonomy": "full" }))
+            .expect("set project autonomy full");
+        assert_eq!(
+            super::load_effective_session_autonomy(&db, &data_dir, &forked_explicit).await,
+            "supervised"
+        );
+
+        let (unattended_sess, _) = db
+            .create_session(&json!({
+                "projectId": proj.id,
+                "provider": "claude",
+                "startedBy": { "kind": "cron" },
+                "cwd": project_dir.display().to_string(),
+            }))
+            .expect("create unattended session");
+        let eff_unattended =
+            super::load_effective_session_autonomy(&db, &data_dir, &unattended_sess).await;
+        assert_eq!(eff_unattended, "supervised");
+        let tp_unattended =
+            super::effective_session_tool_profile_with_autonomy(&unattended_sess, &eff_unattended);
+        assert_eq!(tp_unattended, ToolProfile::NoTools);
+        assert_eq!(
+            super::resolve_turn_permission_policy_with_effective(
+                &unattended_sess,
+                tp_unattended,
+                &eff_unattended,
+            ),
+            TurnPermissionPolicy::UnattendedReject
+        );
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -383,6 +383,33 @@ impl DeskDb {
                         params![val.as_str(), now, pid],
                     )?;
                 }
+                if let Some(val) = patch_clone.get("autonomy") {
+                    let normalized = if val.is_null() {
+                        None
+                    } else if let Some(raw) = val.as_str() {
+                        let Some(valid) = crate::settings::normalize_autonomy_level(Some(raw))
+                        else {
+                            return Err(DbError::InvalidInput {
+                                code: "invalid_autonomy",
+                                message:
+                                    "Field 'autonomy' must be 'read_only', 'supervised', 'auto', 'full', or null"
+                                        .to_string(),
+                            });
+                        };
+                        Some(valid)
+                    } else {
+                        return Err(DbError::InvalidInput {
+                            code: "invalid_autonomy",
+                            message:
+                                "Field 'autonomy' must be 'read_only', 'supervised', 'auto', 'full', or null"
+                                    .to_string(),
+                        });
+                    };
+                    tx.execute(
+                        "UPDATE projects SET autonomy = ?1, updated_at = ?2 WHERE id = ?3",
+                        params![normalized, now, pid],
+                    )?;
+                }
                 if let Some(val) = patch_clone.get("autonomyMode").and_then(Value::as_str) {
                     tx.execute(
                         "UPDATE projects SET autonomy_mode = ?1, updated_at = ?2 WHERE id = ?3",

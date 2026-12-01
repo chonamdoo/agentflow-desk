@@ -2322,10 +2322,14 @@ impl DeskApp {
         let agent_cfg_client_slot = client_slot.clone();
         let agent_cfg_runtime = backend.runtime.clone();
         let agent_cfg_back_tx = backend.ui_tx.clone();
+        let agent_cfg_sync_backend = backend.clone();
         let agent_config_pane = cx.new(|cx| {
             let mut pane = AgentConfigPane::new(cx);
             pane.set_on_back_to_settings(Arc::new(move |_, _| {
                 let _ = agent_cfg_back_tx.try_send(BackendMsg::NavigateSettings);
+            }));
+            pane.set_on_sync_cli(Arc::new(move |project_id| {
+                agent_cfg_sync_backend.sync_agent_config_to_cli(project_id, None);
             }));
             pane.set_backend_context(agent_cfg_client_slot, agent_cfg_runtime, cx);
             pane
@@ -5467,6 +5471,12 @@ impl DeskApp {
                         }),
                         cx,
                     );
+                });
+                cx.notify();
+            }
+            BackendMsg::AgentConfigCliSynced { project_id, result } => {
+                self.agent_config_pane.update(cx, |pane, cx| {
+                    pane.apply_cli_sync_result(project_id.as_deref(), result, cx);
                 });
                 cx.notify();
             }

@@ -170,15 +170,29 @@ fn build_issue_session_input(
     if let Some(model) = body.get("model").and_then(Value::as_str) {
         map.insert("model".to_string(), Value::String(model.to_string()));
     }
-    map.insert(
-        "autonomy".to_string(),
-        Value::String(
-            body.get("autonomy")
-                .and_then(Value::as_str)
-                .unwrap_or("supervised")
-                .to_string(),
-        ),
-    );
+    let unattended = map
+        .get("startedBy")
+        .is_some_and(crate::settings::is_unattended_started_by)
+        || body
+            .get("automationRunId")
+            .or_else(|| body.get("automation_run_id"))
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty());
+    let explicit_flag = body
+        .get("startMeta")
+        .and_then(|m| m.get("autonomyExplicit"))
+        .and_then(Value::as_bool);
+    let autonomy = if unattended && explicit_flag != Some(true) {
+        "supervised".to_string()
+    } else {
+        crate::settings::normalize_autonomy_level(body.get("autonomy").and_then(Value::as_str))
+            .unwrap_or(if unattended { "supervised" } else { "auto" })
+            .to_string()
+    };
+    map.insert("autonomy".to_string(), Value::String(autonomy));
+    if let Some(meta) = body.get("startMeta").filter(|v| !v.is_null()) {
+        map.insert("startMeta".to_string(), meta.clone());
+    }
     map.insert("status".to_string(), Value::String(status.to_string()));
     if let Some(cwd) = body.get("cwd").and_then(Value::as_str) {
         map.insert("cwd".to_string(), Value::String(cwd.to_string()));

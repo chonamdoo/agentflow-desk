@@ -1,6 +1,6 @@
-use std::fs;
-use std::io::ErrorKind;
-use std::path::{Path, PathBuf};
+use std::fs::{self, OpenOptions};
+use std::io::{ErrorKind, Write};
+use std::path::{Component, Path, PathBuf};
 
 use af_desk_db::write::{sha256_lower_hex, write_json_atomic};
 use bytes::Bytes;
@@ -10,7 +10,16 @@ use http_body_util::Full;
 use hyper::Response;
 use serde_json::{Value, json};
 use url::Url;
+use uuid::Uuid;
 
+use crate::agent_instructions::{
+    AGENTFLOW_INSTRUCTIONS_FILENAME, AgentInstructionsError, DEFAULT_AGENTFLOW_INSTRUCTIONS_MD,
+    compute_unified_diff, discover_agent_config_files, discover_hooks_readonly,
+    discover_loaded_session_config, discover_skills_readonly, global_instructions_path,
+    load_global_instructions_for_cli_sync, project_instructions_path,
+    sync_instructions_to_installed_clis,
+};
+use crate::agy_account::resolve_user_home_dir;
 use crate::routes_batch1::system_fs::{
     is_forbidden_config_relative_path, is_forbidden_config_target, resolve_path_for_guard,
 };
@@ -272,21 +281,57 @@ pub async fn handle(
     if let Some(sid) = path
         .strip_prefix("/sessions/")
         .and_then(|r| r.strip_suffix("/agent-config/loaded"))
+        && !sid.is_empty()
+        && !sid.contains('/')
         && *method == Method::GET
     {
         let id = sid.to_string();
-        let res = run_db(ctx.db, move |db| db.get_session(&id)).await;
+        let data_dir_for_db = ctx.data_dir.to_path_buf();
+        let res = run_db(ctx.db, move |db| {
+            let session = db.get_session(&id)?;
+            let project = match session
+                .project_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(pid) => db.get_project(pid).ok(),
+                None => None,
+            };
+            let has_session_mcp = match &session.mcp_servers {
+                Some(Value::Array(arr)) => !arr.is_empty(),
+                Some(Value::Object(map)) => !map.is_empty(),
+                _ => false,
+            };
+            let effective_mcp = if has_session_mcp {
+                session.mcp_servers.clone().unwrap_or_else(|| json!([]))
+            } else {
+                let preview = db
+                    .preview_mcp_servers(
+                        &data_dir_for_db,
+                        session.project_id.as_deref(),
+                        None,
+                    )
+                    .unwrap_or_default();
+                Value::Array(preview)
+            };
+            Ok((session, project, effective_mcp))
+        })
+        .await;
         return Some(match res {
-            Ok(s) => json_response_opts(
-                StatusCode::OK,
-                &json!({
-                    "sessionId": s.id,
-                    "provider": s.provider,
-                    "mcpServers": s.mcp_servers.unwrap_or(json!([])),
-                }),
-                ctx.csp_host,
-                ctx.skip_csp,
-            ),
+            Ok((s, project, effective_mcp)) => {
+                let home = resolve_user_home_dir(ctx.data_dir);
+                let project_dir = project.map(|p| PathBuf::from(p.path));
+                let payload = discover_loaded_session_config(
+                    ctx.data_dir,
+                    &home,
+                    project_dir.as_deref(),
+                    &s.id,
+                    &s.provider,
+                    effective_mcp,
+                );
+                json_response_opts(StatusCode::OK, &payload, ctx.csp_host, ctx.skip_csp)
+            }
             Err(err) => db_error_response(err, &b1),
         });
     }
@@ -324,31 +369,91 @@ pub async fn handle(
     None
 }
 
+const MAX_AGENT_CONFIG_BYTES: usize = 2 * 1024 * 1024;
+type ConfigRouteError = (StatusCode, &'static str, String);
+
+struct LoadedConfigText {
+    content: String,
+    sha256: String,
+}
+
+struct ResolvedAgentConfigTarget {
+    root_name: String,
+    rel_display: String,
+    normalized_rel: String,
+    target_path: PathBuf,
+    allow_create_parent: bool,
+    is_global_agentflow: bool,
+}
+
+struct AgentConfigBaseline {
+    exists: bool,
+    is_default: bool,
+    content: String,
+    sha256: String,
+}
+
+fn read_agent_config_baseline(
+    resolved: &ResolvedAgentConfigTarget,
+) -> Result<AgentConfigBaseline, ConfigRouteError> {
+    match read_agent_config_file_text(&resolved.target_path)? {
+        Some(loaded) => Ok(AgentConfigBaseline {
+            exists: true,
+            is_default: false,
+            content: loaded.content,
+            sha256: loaded.sha256,
+        }),
+        None if resolved.is_global_agentflow => {
+            let content = DEFAULT_AGENTFLOW_INSTRUCTIONS_MD.to_string();
+            let sha256 = sha256_lower_hex(content.as_bytes());
+            Ok(AgentConfigBaseline {
+                exists: false,
+                is_default: true,
+                content,
+                sha256,
+            })
+        }
+        None => Ok(AgentConfigBaseline {
+            exists: false,
+            is_default: false,
+            content: String::new(),
+            sha256: sha256_lower_hex(b""),
+        }),
+    }
+}
+
 async fn handle_agent_config(
     method: &Method,
     path: &str,
     ctx: &Batch2Context<'_>,
 ) -> Option<Response<Full<Bytes>>> {
-    let home = std::env::var("HOME")
-        .ok()
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| ctx.data_dir.display().to_string());
+    let home_path = resolve_user_home_dir(ctx.data_dir);
+    let home = home_path.display().to_string();
     let q = parse_query_map(ctx.raw_query);
 
     if path == "/agent-config/files" && *method == Method::GET {
-        let mut files = Vec::new();
-        for (root_name, rel) in [("claude", "CLAUDE.md"), ("codex", "AGENTS.md")] {
-            let base = PathBuf::from(&home).join(format!(".{root_name}"));
-            let p = base.join(rel);
-            files.push(json!({
-                "root": root_name,
-                "path": rel,
-                "exists": p.exists(),
-            }));
-        }
+        let query_pid = q
+            .get("projectId")
+            .map(String::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let resolved_proj = match resolve_optional_project_dir(query_pid, ctx).await {
+            Ok(p) => p,
+            Err(resp) => return Some(resp),
+        };
+        let (pid_opt, proj_dir_opt) = match resolved_proj {
+            Some((pid, dir)) => (Some(pid), Some(dir)),
+            None => (None, None),
+        };
+        let payload = discover_agent_config_files(
+            ctx.data_dir,
+            &home_path,
+            proj_dir_opt.as_deref(),
+            pid_opt.as_deref(),
+        );
         return Some(json_response_opts(
             StatusCode::OK,
-            &json!({ "files": files }),
+            &payload,
             ctx.csp_host,
             ctx.skip_csp,
         ));
@@ -359,55 +464,41 @@ async fn handle_agent_config(
             Method::GET => {
                 let root_name = q.get("root").map(String::as_str).unwrap_or("claude");
                 let rel = q.get("path").map(String::as_str).unwrap_or("CLAUDE.md");
-                let normalized_rel = rel.trim_start_matches(['/', '\\']).replace('\\', "/");
-                if is_forbidden_config_relative_path(Path::new(&normalized_rel)) {
-                    return Some(json_error_opts(
-                        StatusCode::FORBIDDEN,
-                        "forbidden_file",
-                        "Credential or daemon state files cannot be read",
-                        ctx.csp_host,
-                        ctx.skip_csp,
-                    ));
-                }
-                let Some(base) = resolve_agent_config_root(root_name, &home, None, ctx).await
-                else {
-                    return Some(json_error_opts(
-                        StatusCode::BAD_REQUEST,
-                        "invalid_request",
-                        "Invalid root",
-                        ctx.csp_host,
-                        ctx.skip_csp,
-                    ));
+                let query_pid = q
+                    .get("projectId")
+                    .map(String::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let resolved = match resolve_agent_config_file_target(
+                    root_name,
+                    rel,
+                    query_pid,
+                    &home,
+                    ctx,
+                    "Credential or daemon state files cannot be read",
+                )
+                .await
+                {
+                    Ok(t) => t,
+                    Err(resp) => return Some(resp),
                 };
-                if is_forbidden_config_target(&base, &normalized_rel, ctx.data_dir, &home) {
-                    return Some(json_error_opts(
-                        StatusCode::FORBIDDEN,
-                        "forbidden_file",
-                        "Credential or daemon state files cannot be read",
+                match read_agent_config_baseline(&resolved) {
+                    Ok(baseline) => Some(json_response_opts(
+                        StatusCode::OK,
+                        &json!({
+                            "root": resolved.root_name,
+                            "path": resolved.rel_display,
+                            "absolutePath": resolved.target_path.display().to_string(),
+                            "exists": baseline.exists,
+                            "isDefault": baseline.is_default,
+                            "content": baseline.content,
+                            "sha256": baseline.sha256,
+                        }),
                         ctx.csp_host,
                         ctx.skip_csp,
-                    ));
-                }
-                match resolve_contained_path(&base, &normalized_rel) {
-                    Ok(target) => {
-                        let exists = target.is_file();
-                        let content = fs::read_to_string(&target).unwrap_or_default();
-                        let sha = sha256_lower_hex(content.as_bytes());
-                        Some(json_response_opts(
-                            StatusCode::OK,
-                            &json!({
-                                "root": root_name,
-                                "path": rel,
-                                "exists": exists,
-                                "content": content,
-                                "sha256": sha,
-                            }),
-                            ctx.csp_host,
-                            ctx.skip_csp,
-                        ))
-                    }
-                    Err((code, msg)) => Some(json_error_opts(
-                        StatusCode::BAD_REQUEST,
+                    )),
+                    Err((status, code, msg)) => Some(json_error_opts(
+                        status,
                         code,
                         &msg,
                         ctx.csp_host,
@@ -425,67 +516,120 @@ async fn handle_agent_config(
                     .get("path")
                     .and_then(Value::as_str)
                     .unwrap_or("CLAUDE.md");
-                let normalized_rel = rel.trim_start_matches(['/', '\\']).replace('\\', "/");
-                if is_forbidden_config_relative_path(Path::new(&normalized_rel)) {
+                let content = match body.get("content") {
+                    None => "",
+                    Some(Value::String(s)) => s.as_str(),
+                    Some(_) => {
+                        return Some(json_error_opts(
+                            StatusCode::BAD_REQUEST,
+                            "invalid_request",
+                            "Field `content` must be a string",
+                            ctx.csp_host,
+                            ctx.skip_csp,
+                        ));
+                    }
+                };
+                if content.len() > MAX_AGENT_CONFIG_BYTES {
                     return Some(json_error_opts(
-                        StatusCode::FORBIDDEN,
-                        "forbidden_file",
-                        "Credential or daemon state files cannot be modified",
+                        StatusCode::PAYLOAD_TOO_LARGE,
+                        "file_too_large",
+                        "Content exceeds 2 MiB write limit",
                         ctx.csp_host,
                         ctx.skip_csp,
                     ));
                 }
-                let content = body.get("content").and_then(Value::as_str).unwrap_or("");
                 let body_project_id = body
                     .get("projectId")
                     .and_then(Value::as_str)
                     .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| {
+                        q.get("projectId")
+                            .map(String::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                    });
+                let expected_sha256 = body
+                    .get("expectedSha256")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
                     .filter(|s| !s.is_empty());
-                let Some(base) =
-                    resolve_agent_config_root(root_name, &home, body_project_id, ctx).await
-                else {
-                    return Some(json_error_opts(
-                        StatusCode::BAD_REQUEST,
-                        "invalid_request",
-                        "Invalid root",
-                        ctx.csp_host,
-                        ctx.skip_csp,
-                    ));
+
+                let resolved = match resolve_agent_config_file_target(
+                    root_name,
+                    rel,
+                    body_project_id,
+                    &home,
+                    ctx,
+                    "Credential or daemon state files cannot be modified",
+                )
+                .await
+                {
+                    Ok(t) => t,
+                    Err(resp) => return Some(resp),
                 };
-                if is_forbidden_config_target(&base, &normalized_rel, ctx.data_dir, &home) {
+
+                if *method == Method::POST && resolved.target_path.exists() {
                     return Some(json_error_opts(
-                        StatusCode::FORBIDDEN,
-                        "forbidden_file",
-                        "Credential or daemon state files cannot be modified",
+                        StatusCode::CONFLICT,
+                        "file_exists",
+                        "File already exists",
                         ctx.csp_host,
                         ctx.skip_csp,
                     ));
                 }
-                let _ = fs::create_dir_all(&base);
-                let canon_base = resolve_path_for_guard(&base);
-                let resolved_target = resolve_path_for_guard(&base.join(&normalized_rel));
-                if !resolved_target.starts_with(&canon_base) {
+
+                if *method == Method::PUT
+                    && let Some(expected) = expected_sha256
+                {
+                    let baseline = match read_agent_config_baseline(&resolved) {
+                        Ok(b) => b,
+                        Err((status, code, msg)) => {
+                            return Some(json_error_opts(
+                                status,
+                                code,
+                                &msg,
+                                ctx.csp_host,
+                                ctx.skip_csp,
+                            ));
+                        }
+                    };
+                    let empty_sha = sha256_lower_hex(b"");
+                    let matches = expected.eq_ignore_ascii_case(&baseline.sha256)
+                        || (baseline.is_default && expected.eq_ignore_ascii_case(&empty_sha));
+                    if !matches {
+                        return Some(json_error_opts(
+                            StatusCode::CONFLICT,
+                            "file_changed",
+                            "File changed on disk since it was loaded",
+                            ctx.csp_host,
+                            ctx.skip_csp,
+                        ));
+                    }
+                }
+
+                if resolved.allow_create_parent
+                    && let Some(parent) = resolved.target_path.parent()
+                    && let Err(err) = ensure_non_symlink_dir(parent)
+                {
                     return Some(json_error_opts(
                         StatusCode::BAD_REQUEST,
                         "invalid_path",
-                        "Path escapes root directory",
+                        &err,
                         ctx.csp_host,
                         ctx.skip_csp,
                     ));
                 }
-                let Ok(target) = resolve_contained_path(&base, &normalized_rel) else {
+                if let Err(err) = write_regular_file_atomic(&resolved.target_path, content.as_bytes())
+                {
                     return Some(json_error_opts(
-                        StatusCode::BAD_REQUEST,
-                        "invalid_path",
-                        "Invalid path",
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "storage_write_failed",
+                        &err,
                         ctx.csp_host,
                         ctx.skip_csp,
                     ));
-                };
-                if let Some(p) = target.parent() {
-                    let _ = fs::create_dir_all(p);
                 }
-                let _ = fs::write(&target, content.as_bytes());
                 Some(json_response_opts(
                     StatusCode::OK,
                     &json!({
@@ -499,43 +643,51 @@ async fn handle_agent_config(
             Method::DELETE => {
                 let root_name = q.get("root").map(String::as_str).unwrap_or("claude");
                 let rel = q.get("path").map(String::as_str).unwrap_or("");
-                let normalized_rel = rel.trim_start_matches(['/', '\\']).replace('\\', "/");
-                if is_forbidden_config_relative_path(Path::new(&normalized_rel)) {
-                    return Some(json_error_opts(
-                        StatusCode::FORBIDDEN,
-                        "forbidden_file",
-                        "Credential or daemon state files cannot be deleted",
-                        ctx.csp_host,
-                        ctx.skip_csp,
-                    ));
-                }
-                let Some(base) = resolve_agent_config_root(root_name, &home, None, ctx).await
-                else {
-                    return Some(json_error_opts(
-                        StatusCode::BAD_REQUEST,
-                        "invalid_request",
-                        "Invalid root",
-                        ctx.csp_host,
-                        ctx.skip_csp,
-                    ));
-                };
-                if is_forbidden_config_target(&base, &normalized_rel, ctx.data_dir, &home) {
-                    return Some(json_error_opts(
-                        StatusCode::FORBIDDEN,
-                        "forbidden_file",
-                        "Credential or daemon state files cannot be deleted",
-                        ctx.csp_host,
-                        ctx.skip_csp,
-                    ));
-                }
-                if let Ok(target) = resolve_contained_path(&base, &normalized_rel)
-                    && target.is_file()
+                let query_pid = q
+                    .get("projectId")
+                    .map(String::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let resolved = match resolve_agent_config_file_target(
+                    root_name,
+                    rel,
+                    query_pid,
+                    &home,
+                    ctx,
+                    "Credential or daemon state files cannot be deleted",
+                )
+                .await
                 {
-                    let _ = fs::remove_file(&target);
+                    Ok(t) => t,
+                    Err(resp) => return Some(resp),
+                };
+                let mut deleted = false;
+                if let Ok(meta) = fs::symlink_metadata(&resolved.target_path) {
+                    if meta.file_type().is_symlink() {
+                        return Some(json_error_opts(
+                            StatusCode::BAD_REQUEST,
+                            "invalid_path",
+                            "Symlinked file cannot be deleted",
+                            ctx.csp_host,
+                            ctx.skip_csp,
+                        ));
+                    }
+                    if meta.is_file() {
+                        if let Err(err) = fs::remove_file(&resolved.target_path) {
+                            return Some(json_error_opts(
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                "storage_write_failed",
+                                &err.to_string(),
+                                ctx.csp_host,
+                                ctx.skip_csp,
+                            ));
+                        }
+                        deleted = true;
+                    }
                 }
                 Some(json_response_opts(
                     StatusCode::OK,
-                    &json!({ "ok": true }),
+                    &json!({ "ok": true, "deleted": deleted }),
                     ctx.csp_host,
                     ctx.skip_csp,
                 ))
@@ -544,8 +696,189 @@ async fn handle_agent_config(
         };
     }
 
+    if path == "/agent-config/sync-cli" && *method == Method::POST {
+        let body = match parse_json_body_or_empty_obj(ctx.body, ctx) {
+            Ok(v) => v,
+            Err(r) => return Some(*r),
+        };
+        let targets: Option<Vec<String>> = match body.get("targets") {
+            None | Some(Value::Null) => None,
+            Some(Value::Array(items)) => {
+                let mut parsed = Vec::with_capacity(items.len());
+                for item in items {
+                    let Some(s) = item.as_str() else {
+                        return Some(json_error_opts(
+                            StatusCode::BAD_REQUEST,
+                            "invalid_request",
+                            "Field `targets` must contain only strings",
+                            ctx.csp_host,
+                            ctx.skip_csp,
+                        ));
+                    };
+                    parsed.push(s.to_string());
+                }
+                Some(parsed)
+            }
+            Some(_) => {
+                return Some(json_error_opts(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request",
+                    "Field `targets` must be an array of strings",
+                    ctx.csp_host,
+                    ctx.skip_csp,
+                ));
+            }
+        };
+
+        let global_content = match load_global_instructions_for_cli_sync(ctx.data_dir) {
+            Ok(text) => text,
+            Err(err) => {
+                let (status, code) = match &err {
+                    AgentInstructionsError::SymlinkRejected(_)
+                    | AgentInstructionsError::NotRegularFile(_) => {
+                        (StatusCode::BAD_REQUEST, "invalid_path")
+                    }
+                    AgentInstructionsError::TooLarge(_) => {
+                        (StatusCode::PAYLOAD_TOO_LARGE, "file_too_large")
+                    }
+                    AgentInstructionsError::InvalidUtf8(_) => {
+                        (StatusCode::BAD_REQUEST, "invalid_encoding")
+                    }
+                    AgentInstructionsError::Io(_) => {
+                        (StatusCode::INTERNAL_SERVER_ERROR, "file_read_failed")
+                    }
+                };
+                return Some(json_error_opts(
+                    status,
+                    code,
+                    &err.to_string(),
+                    ctx.csp_host,
+                    ctx.skip_csp,
+                ));
+            }
+        };
+        if global_content.trim().is_empty() {
+            return Some(json_error_opts(
+                StatusCode::BAD_REQUEST,
+                "instructions_not_found",
+                "Global INSTRUCTIONS.md is empty",
+                ctx.csp_host,
+                ctx.skip_csp,
+            ));
+        }
+
+        let outcomes =
+            sync_instructions_to_installed_clis(&global_content, &home_path, targets.as_deref());
+        let ok = !outcomes.iter().any(|o| o.status == "error");
+        return Some(json_response_opts(
+            StatusCode::OK,
+            &json!({ "ok": ok, "outcomes": outcomes }),
+            ctx.csp_host,
+            ctx.skip_csp,
+        ));
+    }
+
+    if path == "/agent-config/diff" {
+        if *method == Method::GET {
+            return Some(json_response_opts(
+                StatusCode::OK,
+                &json!({ "ok": true, "diff": "", "changed": false, "items": [] }),
+                ctx.csp_host,
+                ctx.skip_csp,
+            ));
+        }
+        if *method == Method::POST {
+            let body = match parse_json_body(ctx.body, ctx) {
+                Ok(v) => v,
+                Err(r) => return Some(*r),
+            };
+            let root_name = body.get("root").and_then(Value::as_str).unwrap_or("claude");
+            let rel = body
+                .get("path")
+                .and_then(Value::as_str)
+                .unwrap_or("CLAUDE.md");
+            let content = match body.get("content") {
+                None => "",
+                Some(Value::String(s)) => s.as_str(),
+                Some(_) => {
+                    return Some(json_error_opts(
+                        StatusCode::BAD_REQUEST,
+                        "invalid_request",
+                        "Field `content` must be a string",
+                        ctx.csp_host,
+                        ctx.skip_csp,
+                    ));
+                }
+            };
+            let body_project_id = body
+                .get("projectId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    q.get("projectId")
+                        .map(String::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                });
+            let resolved = match resolve_agent_config_file_target(
+                root_name,
+                rel,
+                body_project_id,
+                &home,
+                ctx,
+                "Credential or daemon state files cannot be accessed",
+            )
+            .await
+            {
+                Ok(t) => t,
+                Err(resp) => return Some(resp),
+            };
+            let baseline = match read_agent_config_baseline(&resolved) {
+                Ok(b) => b,
+                Err((status, code, msg)) => {
+                    return Some(json_error_opts(
+                        status,
+                        code,
+                        &msg,
+                        ctx.csp_host,
+                        ctx.skip_csp,
+                    ));
+                }
+            };
+            let diff = compute_unified_diff(&baseline.content, content, &resolved.normalized_rel);
+            let (additions, deletions) = count_diff_lines(&diff);
+            let changed = !diff.is_empty();
+            return Some(json_response_opts(
+                StatusCode::OK,
+                &json!({
+                    "ok": true,
+                    "diff": diff,
+                    "patch": diff,
+                    "changed": changed,
+                    "exists": baseline.exists,
+                    "isDefault": baseline.is_default,
+                    "absolutePath": resolved.target_path.display().to_string(),
+                    "additions": additions,
+                    "deletions": deletions,
+                }),
+                ctx.csp_host,
+                ctx.skip_csp,
+            ));
+        }
+    }
+
     if path == "/agent-config/mcp" {
         let store_path = ctx.data_dir.join("agent-config-mcp.json");
+        if is_symlink_path_flag(&store_path) {
+            return Some(json_error_opts(
+                StatusCode::BAD_REQUEST,
+                "invalid_path",
+                "Symlinked MCP config file is not allowed",
+                ctx.csp_host,
+                ctx.skip_csp,
+            ));
+        }
         return match *method {
             Method::GET => {
                 let raw = fs::read_to_string(&store_path).ok();
@@ -564,7 +897,15 @@ async fn handle_agent_config(
                     Ok(v) => v,
                     Err(r) => return Some(*r),
                 };
-                let _ = write_json_atomic(&store_path, &body);
+                if let Err(err) = write_json_atomic(&store_path, &body) {
+                    return Some(json_error_opts(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "storage_write_failed",
+                        &err.to_string(),
+                        ctx.csp_host,
+                        ctx.skip_csp,
+                    ));
+                }
                 Some(json_response_opts(
                     StatusCode::OK,
                     &body,
@@ -585,57 +926,965 @@ async fn handle_agent_config(
         };
     }
 
+    if path == "/agent-config/mcp/diff" && *method == Method::POST {
+        let body = match parse_json_body(ctx.body, ctx) {
+            Ok(v) => v,
+            Err(r) => return Some(*r),
+        };
+        let store_path = ctx.data_dir.join("agent-config-mcp.json");
+        let (exists, old_val) = match read_stored_mcp_json(&store_path) {
+            Ok(res) => res,
+            Err((status, code, msg)) => {
+                return Some(json_error_opts(
+                    status,
+                    code,
+                    &msg,
+                    ctx.csp_host,
+                    ctx.skip_csp,
+                ));
+            }
+        };
+        let next_val = match build_mcp_diff_candidate(&old_val, &body) {
+            Ok(v) => v,
+            Err(msg) => {
+                return Some(json_error_opts(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request",
+                    &msg,
+                    ctx.csp_host,
+                    ctx.skip_csp,
+                ));
+            }
+        };
+        let diff = if old_val == next_val {
+            String::new()
+        } else {
+            let old_text = if exists {
+                pretty_json_with_newline(&old_val)
+            } else {
+                String::new()
+            };
+            let new_text = pretty_json_with_newline(&next_val);
+            compute_unified_diff(&old_text, &new_text, "agent-config-mcp.json")
+        };
+        let (additions, deletions) = count_diff_lines(&diff);
+        let changed = !diff.is_empty();
+        return Some(json_response_opts(
+            StatusCode::OK,
+            &json!({
+                "ok": true,
+                "diff": diff,
+                "patch": diff,
+                "changed": changed,
+                "exists": exists,
+                "absolutePath": store_path.display().to_string(),
+                "additions": additions,
+                "deletions": deletions,
+            }),
+            ctx.csp_host,
+            ctx.skip_csp,
+        ));
+    }
+
+    if path == "/agent-config/mcp/test" && *method == Method::POST {
+        let body = match parse_json_body(ctx.body, ctx) {
+            Ok(v) => v,
+            Err(r) => return Some(*r),
+        };
+        let store_path = ctx.data_dir.join("agent-config-mcp.json");
+        return Some(handle_mcp_config_test(&store_path, &body, ctx));
+    }
+
+    if path == "/agent-config/hooks" && *method == Method::GET {
+        let query_pid = q
+            .get("projectId")
+            .map(String::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let resolved_proj = match resolve_optional_project_dir(query_pid, ctx).await {
+            Ok(p) => p,
+            Err(resp) => return Some(resp),
+        };
+        let proj_dir = resolved_proj.map(|(_, d)| d);
+        let items = discover_hooks_readonly(&home_path, proj_dir.as_deref());
+        return Some(json_response_opts(
+            StatusCode::OK,
+            &json!({ "items": items }),
+            ctx.csp_host,
+            ctx.skip_csp,
+        ));
+    }
+
+    if path == "/agent-config/skills" && *method == Method::GET {
+        let query_pid = q
+            .get("projectId")
+            .map(String::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let resolved_proj = match resolve_optional_project_dir(query_pid, ctx).await {
+            Ok(p) => p,
+            Err(resp) => return Some(resp),
+        };
+        let proj_dir = resolved_proj.map(|(_, d)| d);
+        let items = discover_skills_readonly(ctx.data_dir, proj_dir.as_deref());
+        return Some(json_response_opts(
+            StatusCode::OK,
+            &json!({ "items": items }),
+            ctx.csp_host,
+            ctx.skip_csp,
+        ));
+    }
+
     if matches!(
         path,
-        "/agent-config/diff"
-            | "/agent-config/mcp/diff"
-            | "/agent-config/mcp/test"
-            | "/agent-config/hooks/diff"
+        "/agent-config/hooks/diff"
             | "/agent-config/hooks"
             | "/agent-config/skills/diff"
             | "/agent-config/skills"
-    ) {
-        if *method == Method::GET {
-            return Some(json_response_opts(
-                StatusCode::OK,
-                &json!({ "items": [] }),
-                ctx.csp_host,
-                ctx.skip_csp,
-            ));
-        }
-        if *method == Method::POST {
-            let body = parse_json_body_or_empty_obj(ctx.body, ctx).ok()?;
-            return Some(json_response_opts(
-                StatusCode::OK,
-                &json!({ "ok": true, "diff": "", "result": body }),
-                ctx.csp_host,
-                ctx.skip_csp,
-            ));
-        }
+    ) && *method == Method::POST
+    {
+        return Some(json_error_opts(
+            StatusCode::NOT_IMPLEMENTED,
+            "read_only_config",
+            "Hooks and skills are read-only in this host",
+            ctx.csp_host,
+            ctx.skip_csp,
+        ));
     }
 
     None
 }
 
-async fn resolve_agent_config_root(
-    root_name: &str,
-    home: &str,
-    body_project_id: Option<&str>,
+async fn resolve_optional_project_dir(
+    project_id: Option<&str>,
     ctx: &Batch2Context<'_>,
-) -> Option<PathBuf> {
-    match root_name {
-        "claude" => Some(PathBuf::from(home).join(".claude")),
-        "codex" => Some(PathBuf::from(home).join(".codex")),
-        "project" => {
-            let q = parse_query_map(ctx.raw_query);
-            let pid = body_project_id
-                .map(ToString::to_string)
-                .or_else(|| q.get("projectId").cloned())?;
-            let proj = run_db(ctx.db, move |db| db.get_project(&pid)).await.ok()?;
-            Some(PathBuf::from(proj.path))
-        }
-        _ => None,
+) -> Result<Option<(String, PathBuf)>, Response<Full<Bytes>>> {
+    let Some(pid) = project_id.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    let b1 = ctx.as_batch1();
+    let pid_owned = pid.to_string();
+    match run_db(ctx.db, move |db| db.get_project(&pid_owned)).await {
+        Ok(proj) => Ok(Some((proj.id, PathBuf::from(proj.path)))),
+        Err(err) => Err(db_error_response(err, &b1)),
     }
+}
+
+async fn resolve_agent_config_file_target(
+    root_name: &str,
+    rel: &str,
+    project_id: Option<&str>,
+    home: &str,
+    ctx: &Batch2Context<'_>,
+    forbidden_msg: &str,
+) -> Result<ResolvedAgentConfigTarget, Response<Full<Bytes>>> {
+    let normalized_rel = rel.trim_start_matches(['/', '\\']).replace('\\', "/");
+    if normalized_rel.is_empty() || normalized_rel == "." || normalized_rel.contains('\0') {
+        return Err(json_error_opts(
+            StatusCode::BAD_REQUEST,
+            "invalid_path",
+            "Invalid path",
+            ctx.csp_host,
+            ctx.skip_csp,
+        ));
+    }
+    if is_forbidden_config_relative_path(Path::new(&normalized_rel)) {
+        return Err(json_error_opts(
+            StatusCode::FORBIDDEN,
+            "forbidden_file",
+            forbidden_msg,
+            ctx.csp_host,
+            ctx.skip_csp,
+        ));
+    }
+
+    if root_name == "agentflow" {
+        if normalized_rel != AGENTFLOW_INSTRUCTIONS_FILENAME {
+            return Err(json_error_opts(
+                StatusCode::BAD_REQUEST,
+                "invalid_path",
+                "Only INSTRUCTIONS.md is accessible under agentflow root",
+                ctx.csp_host,
+                ctx.skip_csp,
+            ));
+        }
+        let resolved_proj = resolve_optional_project_dir(project_id, ctx).await?;
+        let is_global_agentflow = resolved_proj.is_none();
+        let target = if let Some((_, proj_dir)) = resolved_proj {
+            if is_symlink_path_flag(&proj_dir) {
+                return Err(json_error_opts(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_path",
+                    "Project directory cannot be a symlink",
+                    ctx.csp_host,
+                    ctx.skip_csp,
+                ));
+            }
+            let af_dir = proj_dir.join(".agent-flow");
+            if let Ok(meta) = fs::symlink_metadata(&af_dir) {
+                if meta.file_type().is_symlink() {
+                    let resolved_sym = resolve_path_for_guard(&af_dir.join(&normalized_rel));
+                    if is_forbidden_resolved_target(&resolved_sym, ctx.data_dir) {
+                        return Err(json_error_opts(
+                            StatusCode::FORBIDDEN,
+                            "forbidden_file",
+                            forbidden_msg,
+                            ctx.csp_host,
+                            ctx.skip_csp,
+                        ));
+                    }
+                    return Err(json_error_opts(
+                        StatusCode::BAD_REQUEST,
+                        "invalid_path",
+                        "Symlinked .agent-flow directory is not allowed",
+                        ctx.csp_host,
+                        ctx.skip_csp,
+                    ));
+                }
+                if !meta.is_dir() {
+                    return Err(json_error_opts(
+                        StatusCode::BAD_REQUEST,
+                        "invalid_path",
+                        ".agent-flow path is not a directory",
+                        ctx.csp_host,
+                        ctx.skip_csp,
+                    ));
+                }
+                let canon_proj = resolve_path_for_guard(&proj_dir);
+                let canon_af = resolve_path_for_guard(&af_dir);
+                if !canon_af.starts_with(&canon_proj) {
+                    return Err(json_error_opts(
+                        StatusCode::BAD_REQUEST,
+                        "invalid_path",
+                        "Path escapes project directory",
+                        ctx.csp_host,
+                        ctx.skip_csp,
+                    ));
+                }
+            }
+            project_instructions_path(&proj_dir)
+        } else {
+            if is_symlink_path_flag(ctx.data_dir) {
+                return Err(json_error_opts(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_path",
+                    "Data directory cannot be a symlink",
+                    ctx.csp_host,
+                    ctx.skip_csp,
+                ));
+            }
+            global_instructions_path(ctx.data_dir)
+        };
+
+        if let Ok(meta) = fs::symlink_metadata(&target) {
+            if meta.file_type().is_symlink() {
+                let resolved_sym = resolve_path_for_guard(&target);
+                if is_forbidden_resolved_target(&resolved_sym, ctx.data_dir) {
+                    return Err(json_error_opts(
+                        StatusCode::FORBIDDEN,
+                        "forbidden_file",
+                        forbidden_msg,
+                        ctx.csp_host,
+                        ctx.skip_csp,
+                    ));
+                }
+                return Err(json_error_opts(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_path",
+                    "Symlinked instructions file is not allowed",
+                    ctx.csp_host,
+                    ctx.skip_csp,
+                ));
+            }
+            if meta.is_dir() {
+                return Err(json_error_opts(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_path",
+                    "Target instructions path is a directory",
+                    ctx.csp_host,
+                    ctx.skip_csp,
+                ));
+            }
+        }
+        let parent_dir = target.parent().unwrap_or(ctx.data_dir);
+        let canon_parent = resolve_path_for_guard(parent_dir);
+        let resolved_target = resolve_path_for_guard(&target);
+        if resolved_target != canon_parent.join(AGENTFLOW_INSTRUCTIONS_FILENAME) {
+            return Err(json_error_opts(
+                StatusCode::BAD_REQUEST,
+                "invalid_path",
+                "Path escapes instructions directory",
+                ctx.csp_host,
+                ctx.skip_csp,
+            ));
+        }
+
+        return Ok(ResolvedAgentConfigTarget {
+            root_name: root_name.to_string(),
+            rel_display: rel.to_string(),
+            normalized_rel,
+            target_path: target,
+            allow_create_parent: true,
+            is_global_agentflow,
+        });
+    }
+
+    let base = match root_name {
+        "claude" => PathBuf::from(home).join(".claude"),
+        "codex" => PathBuf::from(home).join(".codex"),
+        "project" => {
+            let Some((_, proj_dir)) = resolve_optional_project_dir(project_id, ctx).await? else {
+                return Err(json_error_opts(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request",
+                    "Invalid root",
+                    ctx.csp_host,
+                    ctx.skip_csp,
+                ));
+            };
+            proj_dir
+        }
+        _ => {
+            return Err(json_error_opts(
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+                "Invalid root",
+                ctx.csp_host,
+                ctx.skip_csp,
+            ));
+        }
+    };
+
+    if is_forbidden_config_target(&base, &normalized_rel, ctx.data_dir, home) {
+        return Err(json_error_opts(
+            StatusCode::FORBIDDEN,
+            "forbidden_file",
+            forbidden_msg,
+            ctx.csp_host,
+            ctx.skip_csp,
+        ));
+    }
+
+    for comp in Path::new(&normalized_rel).components() {
+        if matches!(
+            comp,
+            Component::ParentDir | Component::RootDir | Component::Prefix(_)
+        ) {
+            return Err(json_error_opts(
+                StatusCode::BAD_REQUEST,
+                "invalid_path",
+                "Path escapes root directory",
+                ctx.csp_host,
+                ctx.skip_csp,
+            ));
+        }
+    }
+
+    if let Err(msg) = ensure_no_symlink_components_under(&base, &normalized_rel) {
+        return Err(json_error_opts(
+            StatusCode::BAD_REQUEST,
+            "invalid_path",
+            &msg,
+            ctx.csp_host,
+            ctx.skip_csp,
+        ));
+    }
+
+    let canon_base = resolve_path_for_guard(&base);
+    let resolved_target = resolve_path_for_guard(&base.join(&normalized_rel));
+    if !resolved_target.starts_with(&canon_base) {
+        return Err(json_error_opts(
+            StatusCode::BAD_REQUEST,
+            "invalid_path",
+            "Path escapes root directory",
+            ctx.csp_host,
+            ctx.skip_csp,
+        ));
+    }
+
+    let target_path = if base.exists() {
+        if let Err((code, msg)) = resolve_contained_path(&base, &normalized_rel) {
+            return Err(json_error_opts(
+                StatusCode::BAD_REQUEST,
+                code,
+                &msg,
+                ctx.csp_host,
+                ctx.skip_csp,
+            ));
+        }
+        base.join(&normalized_rel)
+    } else if matches!(root_name, "claude" | "codex") {
+        base.join(&normalized_rel)
+    } else {
+        return Err(json_error_opts(
+            StatusCode::BAD_REQUEST,
+            "folder_not_found",
+            &format!("Folder not found: {}", base.display()),
+            ctx.csp_host,
+            ctx.skip_csp,
+        ));
+    };
+
+    if is_symlink_path_flag(&target_path) {
+        return Err(json_error_opts(
+            StatusCode::BAD_REQUEST,
+            "invalid_path",
+            "Symlinked target file is not allowed",
+            ctx.csp_host,
+            ctx.skip_csp,
+        ));
+    }
+
+    Ok(ResolvedAgentConfigTarget {
+        root_name: root_name.to_string(),
+        rel_display: rel.to_string(),
+        normalized_rel,
+        target_path,
+        allow_create_parent: true,
+        is_global_agentflow: false,
+    })
+}
+
+fn ensure_no_symlink_components_under(base: &Path, rel: &str) -> Result<(), String> {
+    match fs::symlink_metadata(base) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err("Symlinked root directory is not allowed".to_string());
+        }
+        Ok(_) => {}
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err.to_string()),
+    }
+    let mut cursor = base.to_path_buf();
+    for comp in Path::new(rel).components() {
+        if let Component::Normal(seg) = comp {
+            cursor.push(seg);
+            match fs::symlink_metadata(&cursor) {
+                Ok(meta) if meta.file_type().is_symlink() => {
+                    return Err("Symlinked path component is not allowed".to_string());
+                }
+                Ok(_) => {}
+                Err(err) if err.kind() == ErrorKind::NotFound => break,
+                Err(err) => return Err(err.to_string()),
+            }
+        }
+    }
+    Ok(())
+}
+
+fn is_symlink_path_flag(path: &Path) -> bool {
+    fs::symlink_metadata(path)
+        .map(|meta| meta.file_type().is_symlink())
+        .unwrap_or(false)
+}
+
+fn is_forbidden_resolved_target(resolved: &Path, data_dir: &Path) -> bool {
+    let canon_data = resolve_path_for_guard(data_dir);
+    if resolved.starts_with(&canon_data)
+        && resolved != canon_data.join(AGENTFLOW_INSTRUCTIONS_FILENAME)
+    {
+        return true;
+    }
+    resolved
+        .file_name()
+        .is_some_and(|name| is_forbidden_config_relative_path(Path::new(name)))
+}
+
+fn ensure_non_symlink_dir(dir: &Path) -> Result<(), String> {
+    if let Ok(meta) = fs::symlink_metadata(dir) {
+        if meta.file_type().is_symlink() {
+            return Err(format!("Refusing symlinked directory: {}", dir.display()));
+        }
+        if !meta.is_dir() {
+            return Err(format!("Path is not a directory: {}", dir.display()));
+        }
+        return Ok(());
+    }
+    fs::create_dir_all(dir).map_err(|err| err.to_string())
+}
+
+fn read_agent_config_file_text(
+    path: &Path,
+) -> Result<Option<LoadedConfigText>, ConfigRouteError> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(err) => {
+            return Err((
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "file_read_failed",
+                err.to_string(),
+            ));
+        }
+    };
+    if meta.file_type().is_symlink() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "invalid_path",
+            "Symlinked file cannot be read".to_string(),
+        ));
+    }
+    if !meta.is_file() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "invalid_path",
+            "Target path is not a regular file".to_string(),
+        ));
+    }
+    if meta.len() > MAX_AGENT_CONFIG_BYTES as u64 {
+        return Err((
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "file_too_large",
+            "File exceeds 2 MiB read limit".to_string(),
+        ));
+    }
+    let bytes = fs::read(path).map_err(|err| {
+        (
+            StatusCode::FORBIDDEN,
+            "file_unreadable",
+            format!("Cannot read file: {err}"),
+        )
+    })?;
+    let sha256 = sha256_lower_hex(&bytes);
+    let content = String::from_utf8(bytes).map_err(|_| {
+        (
+            StatusCode::BAD_REQUEST,
+            "invalid_encoding",
+            "File is not valid UTF-8".to_string(),
+        )
+    })?;
+    Ok(Some(LoadedConfigText { content, sha256 }))
+}
+
+fn write_regular_file_atomic(target: &Path, bytes: &[u8]) -> Result<(), String> {
+    let parent = target
+        .parent()
+        .ok_or_else(|| "Target path has no parent directory".to_string())?;
+    ensure_non_symlink_dir(parent)?;
+    if let Ok(meta) = fs::symlink_metadata(target) {
+        if meta.file_type().is_symlink() {
+            return Err("Refusing to overwrite symlinked file".to_string());
+        }
+        if meta.is_dir() {
+            return Err("Target path is a directory".to_string());
+        }
+    }
+    let tmp_path = parent.join(format!(
+        ".af-cfg-{}-{}.tmp",
+        std::process::id(),
+        Uuid::new_v4()
+    ));
+    let write_res = (|| -> Result<(), std::io::Error> {
+        let mut f = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err.to_string());
+    }
+    if is_symlink_path_flag(target) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err("Refusing to overwrite symlinked file".to_string());
+    }
+    if let Err(err) = fs::rename(&tmp_path, target) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err.to_string());
+    }
+    Ok(())
+}
+
+fn count_diff_lines(diff: &str) -> (u64, u64) {
+    let mut additions = 0u64;
+    let mut deletions = 0u64;
+    for line in diff.lines() {
+        if line.starts_with('+') && !line.starts_with("+++ ") {
+            additions += 1;
+        } else if line.starts_with('-') && !line.starts_with("--- ") {
+            deletions += 1;
+        }
+    }
+    (additions, deletions)
+}
+
+fn pretty_json_with_newline(val: &Value) -> String {
+    match serde_json::to_string_pretty(val) {
+        Ok(s) => format!("{s}\n"),
+        Err(_) => String::new(),
+    }
+}
+
+fn read_stored_mcp_json(
+    store_path: &Path,
+) -> Result<(bool, Value), ConfigRouteError> {
+    match read_agent_config_file_text(store_path)? {
+        None => Ok((false, json!({ "servers": {} }))),
+        Some(loaded) => {
+            let val: Value = serde_json::from_str(&loaded.content).map_err(|err| {
+                (
+                    StatusCode::BAD_REQUEST,
+                    "invalid_stored_mcp_json",
+                    format!("Stored agent-config-mcp.json is invalid JSON: {err}"),
+                )
+            })?;
+            Ok((true, val))
+        }
+    }
+}
+
+fn build_mcp_diff_candidate(old_val: &Value, body: &Value) -> Result<Value, String> {
+    let Some(body_obj) = body.as_object() else {
+        return Err("Expected a JSON object for MCP diff request".to_string());
+    };
+    if body_obj.contains_key("servers") {
+        let Some(servers) = body_obj.get("servers") else {
+            return Err("Missing `servers` field".to_string());
+        };
+        if !servers.is_object() {
+            return Err("Field `servers` must be a JSON object".to_string());
+        }
+        return Ok(body.clone());
+    }
+    let Some(name) = body_obj
+        .get("name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Err("Expected `servers` object or non-empty `name` in MCP diff request".to_string());
+    };
+    let mut next_val = old_val.clone();
+    if !next_val.is_object() {
+        next_val = json!({ "servers": {} });
+    }
+    let root_obj = next_val
+        .as_object_mut()
+        .ok_or_else(|| "MCP config root must be an object".to_string())?;
+    if !root_obj.get("servers").is_some_and(Value::is_object) {
+        root_obj.insert("servers".to_string(), json!({}));
+    }
+    let servers_map = root_obj
+        .get_mut("servers")
+        .and_then(Value::as_object_mut)
+        .ok_or_else(|| "MCP servers map must be an object".to_string())?;
+    match body_obj.get("spec") {
+        Some(spec) if !spec.is_null() => {
+            if !spec.is_object() {
+                return Err("Field `spec` must be a JSON object".to_string());
+            }
+            servers_map.insert(name.to_string(), spec.clone());
+        }
+        _ => {
+            servers_map.remove(name);
+        }
+    }
+    Ok(next_val)
+}
+
+fn handle_mcp_config_test(
+    store_path: &Path,
+    body: &Value,
+    ctx: &Batch2Context<'_>,
+) -> Response<Full<Bytes>> {
+    let Some(body_obj) = body.as_object() else {
+        return json_error_opts(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "Expected a JSON object for MCP test request",
+            ctx.csp_host,
+            ctx.skip_csp,
+        );
+    };
+    let name = body_obj
+        .get("name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let inline_spec = if let Some(spec) = body_obj.get("spec") {
+        if !spec.is_object() {
+            return json_error_opts(
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+                "Field `spec` must be a JSON object",
+                ctx.csp_host,
+                ctx.skip_csp,
+            );
+        }
+        Some(spec.clone())
+    } else if body_obj.contains_key("command")
+        || body_obj.contains_key("url")
+        || body_obj.contains_key("type")
+        || body_obj.contains_key("transport")
+    {
+        Some(body.clone())
+    } else {
+        None
+    };
+
+    let spec_val = match inline_spec {
+        Some(spec) => spec,
+        None => {
+            let Some(srv_name) = name else {
+                return json_response_opts(
+                    StatusCode::OK,
+                    &json!({
+                        "ok": false,
+                        "valid": false,
+                        "durationMs": 0,
+                        "stage": "config_validation",
+                        "error": "Missing MCP server `name` or `spec`",
+                        "errors": ["Missing MCP server `name` or `spec`"],
+                        "timedOut": false,
+                    }),
+                    ctx.csp_host,
+                    ctx.skip_csp,
+                );
+            };
+            let (_, stored) = match read_stored_mcp_json(store_path) {
+                Ok(res) => res,
+                Err((status, code, msg)) => {
+                    return json_error_opts(status, code, &msg, ctx.csp_host, ctx.skip_csp);
+                }
+            };
+            let Some(found) = stored
+                .get("servers")
+                .and_then(Value::as_object)
+                .and_then(|map| map.get(srv_name))
+                .cloned()
+            else {
+                return json_error_opts(
+                    StatusCode::NOT_FOUND,
+                    "server_not_found",
+                    &format!("No MCP server named `{srv_name}`"),
+                    ctx.csp_host,
+                    ctx.skip_csp,
+                );
+            };
+            found
+        }
+    };
+
+    let (transport, errors) = validate_mcp_server_spec(&spec_val);
+    if errors.is_empty() {
+        json_response_opts(
+            StatusCode::OK,
+            &json!({
+                "ok": true,
+                "valid": true,
+                "durationMs": 0,
+                "transport": transport,
+                "server": {
+                    "name": name.unwrap_or("mcp-server"),
+                    "version": "config-valid",
+                    "title": Value::Null,
+                },
+                "protocolVersion": Value::Null,
+                "toolCount": 0,
+                "morePages": false,
+                "tools": [],
+                "errors": [],
+            }),
+            ctx.csp_host,
+            ctx.skip_csp,
+        )
+    } else {
+        let first_error = errors
+            .first()
+            .cloned()
+            .unwrap_or_else(|| "Invalid MCP configuration".to_string());
+        json_response_opts(
+            StatusCode::OK,
+            &json!({
+                "ok": false,
+                "valid": false,
+                "durationMs": 0,
+                "transport": transport,
+                "stage": "config_validation",
+                "error": first_error,
+                "errors": errors,
+                "timedOut": false,
+            }),
+            ctx.csp_host,
+            ctx.skip_csp,
+        )
+    }
+}
+
+fn validate_mcp_server_spec(spec: &Value) -> (String, Vec<String>) {
+    let mut errors = Vec::new();
+    let Some(obj) = spec.as_object() else {
+        errors.push("MCP server spec must be a JSON object".to_string());
+        return ("unknown".to_string(), errors);
+    };
+
+    if let Some(enabled) = obj.get("enabled")
+        && !enabled.is_null()
+        && !enabled.is_boolean()
+    {
+        errors.push("Field `enabled` must be a boolean".to_string());
+    }
+
+    let raw_transport = obj
+        .get("type")
+        .or_else(|| obj.get("transport"))
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase());
+
+    let effective_transport = match raw_transport.as_deref() {
+        Some(t) => t.to_string(),
+        None => {
+            if obj
+                .get("url")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty())
+            {
+                "http".to_string()
+            } else if obj
+                .get("command")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty())
+            {
+                "stdio".to_string()
+            } else {
+                errors.push("Missing `type`/`transport`, `command`, or `url`".to_string());
+                return ("unknown".to_string(), errors);
+            }
+        }
+    };
+
+    match effective_transport.as_str() {
+        "stdio" => {
+            match obj.get("command").and_then(Value::as_str) {
+                Some(cmd) if !cmd.trim().is_empty() => {
+                    if cmd.contains('\0') || cmd.contains('\r') || cmd.contains('\n') {
+                        errors.push("`command` contains invalid control characters".to_string());
+                    }
+                }
+                _ => errors.push("stdio MCP server requires a non-empty `command`".to_string()),
+            }
+            if let Some(args_val) = obj.get("args")
+                && !args_val.is_null()
+            {
+                match args_val.as_array() {
+                    Some(arr) => {
+                        for (idx, item) in arr.iter().enumerate() {
+                            match item.as_str() {
+                                Some(s) if !s.contains('\0') => {}
+                                Some(_) => errors.push(format!(
+                                    "`args[{idx}]` contains a NUL byte"
+                                )),
+                                None => errors.push(format!(
+                                    "`args[{idx}]` must be a string"
+                                )),
+                            }
+                        }
+                    }
+                    None => errors.push("Field `args` must be an array of strings".to_string()),
+                }
+            }
+            if let Some(env_val) = obj.get("env")
+                && !env_val.is_null()
+            {
+                match env_val.as_object() {
+                    Some(map) => {
+                        for (k, v) in map {
+                            if k.is_empty() || k.contains('\0') || k.contains('=') {
+                                errors.push(format!("Invalid `env` variable name `{k}`"));
+                            }
+                            match v.as_str() {
+                                Some(s) if !s.contains('\0') => {}
+                                Some(_) => errors.push(format!(
+                                    "`env.{k}` contains a NUL byte"
+                                )),
+                                None => errors.push(format!(
+                                    "`env.{k}` must be a string"
+                                )),
+                            }
+                        }
+                    }
+                    None => errors.push("Field `env` must be a string map".to_string()),
+                }
+            }
+            if let Some(cwd_val) = obj.get("cwd")
+                && !cwd_val.is_null()
+            {
+                match cwd_val.as_str() {
+                    Some(s)
+                        if !s.trim().is_empty()
+                            && !s.contains('\0')
+                            && !s.contains('\r')
+                            && !s.contains('\n') => {}
+                    _ => errors.push("Field `cwd` must be a valid non-empty path string".to_string()),
+                }
+            }
+        }
+        "http" | "https" | "sse" | "streamable-http" | "streamable_http" => {
+            match obj.get("url").and_then(Value::as_str) {
+                Some(raw_url) if !raw_url.trim().is_empty() => {
+                    let trimmed = raw_url.trim();
+                    if trimmed.contains('\0') || trimmed.contains('\r') || trimmed.contains('\n') {
+                        errors.push("`url` contains invalid control characters".to_string());
+                    } else {
+                        match Url::parse(trimmed) {
+                            Ok(parsed) => {
+                                if !matches!(parsed.scheme(), "http" | "https") {
+                                    errors.push(
+                                        "MCP `url` scheme must be `http` or `https`".to_string(),
+                                    );
+                                }
+                                if parsed.host_str().is_none_or(str::is_empty) {
+                                    errors.push("MCP `url` must include a host".to_string());
+                                }
+                            }
+                            Err(err) => {
+                                errors.push(format!("Invalid MCP `url`: {err}"));
+                            }
+                        }
+                    }
+                }
+                _ => errors.push(format!(
+                    "{effective_transport} MCP server requires a non-empty `url`"
+                )),
+            }
+            if let Some(headers_val) = obj.get("headers")
+                && !headers_val.is_null()
+            {
+                match headers_val.as_object() {
+                    Some(map) => {
+                        for (k, v) in map {
+                            if k.trim().is_empty()
+                                || k.contains('\0')
+                                || k.contains('\r')
+                                || k.contains('\n')
+                                || k.contains(':')
+                            {
+                                errors.push(format!("Invalid HTTP header name `{k}`"));
+                            }
+                            match v.as_str() {
+                                Some(s)
+                                    if !s.contains('\0') && !s.contains('\r') && !s.contains('\n') =>
+                                {}
+                                Some(_) => errors.push(format!(
+                                    "Header `{k}` value contains invalid control characters"
+                                )),
+                                None => errors.push(format!("Header `{k}` value must be a string")),
+                            }
+                        }
+                    }
+                    None => errors.push("Field `headers` must be a string map".to_string()),
+                }
+            }
+        }
+        other => {
+            errors.push(format!("Unsupported MCP transport `{other}`"));
+        }
+    }
+
+    (effective_transport, errors)
 }
 
 async fn handle_mcp_marketplace(

@@ -281,7 +281,7 @@ async fn post_session_with_initial_text_creates_per_chat_pm_runs_fake_cli_and_re
     let fake_cli = root.join("fake-claude");
     let script = format!(
         "#!/bin/sh\n\
-         echo \"$@\" >> \"{}\"\n\
+         printf '%s\\n' \"$(printf '%s ' \"$@\" | tr '\\n' ' ')\" >> \"{}\"\n\
          case \"$*\" in\n\
            *--resume*)\n\
              echo '{{\"result\":\"후속 응답 완료\",\"session_id\":\"claude-sess-42\"}}'\n\
@@ -1001,7 +1001,7 @@ async fn ws_receives_turn_lifecycle_events_and_resume_recovery_runs_last_user_pr
     let fake_cli = root.join("fake-claude");
     let script = format!(
         "#!/bin/sh\n\
-         echo \"$@\" >> \"{}\"\n\
+         printf '%s\\n' \"$(printf '%s ' \"$@\" | tr '\\n' ' ')\" >> \"{}\"\n\
          echo '{{\"result\":\"복구 완료\",\"session_id\":\"rec-tok-1\"}}'\n",
         calls_log.display()
     );

@@ -1,0 +1,1535 @@
+use std::collections::{BTreeSet, HashSet};
+use std::fs::{self, OpenOptions};
+use std::io::{ErrorKind, Write};
+use std::path::{Path, PathBuf};
+
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use thiserror::Error;
+use uuid::Uuid;
+
+/// Canonical filename for unified AgentFlow agent instructions.
+pub const AGENTFLOW_INSTRUCTIONS_FILENAME: &str = "INSTRUCTIONS.md";
+
+/// Built-in default unified instructions (10 core review checks and 8 design/coding principles).
+pub const DEFAULT_AGENTFLOW_INSTRUCTIONS_MD: &str = r#"# AgentFlow 기본 공통 지침
+
+## 기본 점검 기준 (10항목)
+
+1. **코드 일관성**: 기존 프로젝트의 구조, 명명 규칙, 작성 방식을 따른다.
+2. **분량 조절**: 함수·메서드·변경 규모를 이해하고 검증하기 쉬운 크기로 유지한다. 무조건 짧게만 나누지 않는다.
+3. **회귀 방지**: 수정으로 기존 기능이 망가지지 않도록 관련 테스트를 실행한다. 버그 수정 시 재현 테스트를 추가한다.
+4. **보안성**: 입력값, 권한, 민감정보 노출, 비밀키 관리를 확인한다.
+5. **기능 정확도**: 정상 동작뿐 아니라 경계값, 실패 상황, 동시 실행에서도 요구사항을 충족하는지 확인한다.
+6. **작업 범위**: 요청한 변경에 집중하고, 관련 없는 리팩터링은 섞지 않는다.
+7. **코드 품질**: 읽기 쉽고, 테스트하기 쉽고, 의도가 명확한 코드를 작성한다.
+8. **유지보수성**: 변경의 영향 범위를 작게 유지하고 불필요한 의존성과 복잡성을 줄인다.
+9. **중복 코드**: 같은 규칙이나 로직이 반복되는지 확인하되, 겉모양만 비슷한 코드를 억지로 합치지 않는다.
+10. **코드를 더 의심하라**: 기존 코드나 AI가 만든 코드를 정답으로 가정하지 않는다. 가정, 예외, 상태 변화를 테스트와 근거로 검증한다.
+
+## 8가지 설계·작성 원칙 (1~8)
+
+1. **단일 책임 원칙(SRP)**: 함수나 모듈이 하나의 책임에만 집중하도록 구성한다("코드를 변경해야 하는 이유가 하나인가?").
+2. **부수 효과 최소화**: 결과를 반환하는 것 외에 외부 상태를 몰래 바꾸지 않고, 필요한 I/O나 상태 변경은 경계를 명확히 드러낸다.
+3. **중복 배제 원칙(DRY)**: 같은 지식이나 비즈니스 규칙을 여러 곳에 흩어 놓지 않고 한 곳에서 관리한다.
+4. **매개변수 최소화**: 매개변수가 많아지면 책임을 점검하고 의미상 관련 있는 값들을 구조체·객체로 묶는다.
+5. **빠른 실패 원칙(Fail-Fast)**: 잘못된 입력이나 상태를 발견하면 가능한 한 빨리 처리를 중단하고 원인을 명확히 알린다.
+6. **가드 절(Guard Clauses)**: 함수 앞부분에서 예외·처리 불가능 조건을 먼저 걸러내 중첩 조건문을 줄이고 정상 흐름을 읽기 쉽게 만든다.
+7. **단일 추상화 수준 원칙(SLAP)**: 한 함수 안에서는 비슷한 추상화 수준의 작업만 다루고 저수준 세부 구현을 뒤섞지 않는다.
+8. **수신 객체 명시(Explicit Receivers)**: 어떤 객체의 함수·속성을 사용하는지 명확히 드러내 스코프 혼동과 암묵적 참조를 피한다."#;
+
+const MAX_INSTRUCTIONS_BYTES: u64 = 2 * 1024 * 1024;
+const MAX_DIFF_DP_CELLS: usize = 4_000_000;
+const DIFF_CONTEXT_LINES: usize = 3;
+
+/// Errors returned when loading global instructions for manual CLI synchronization.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum AgentInstructionsError {
+    #[error("Refusing to read symlinked instructions path: {0}")]
+    SymlinkRejected(String),
+    #[error("Instructions path is not a regular file: {0}")]
+    NotRegularFile(String),
+    #[error("Instructions file exceeds size limit: {0}")]
+    TooLarge(String),
+    #[error("Instructions file is not valid UTF-8: {0}")]
+    InvalidUtf8(String),
+    #[error("Failed to read instructions file: {0}")]
+    Io(String),
+}
+
+/// Per-target result of manually syncing unified instructions to an installed provider CLI.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CliSyncTargetOutcome {
+    pub root: String,
+    pub path: String,
+    pub status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(rename = "backupPath", skip_serializing_if = "Option::is_none")]
+    pub backup_path: Option<String>,
+}
+
+/// Returns the global AgentFlow instructions path (`<data_dir>/INSTRUCTIONS.md`).
+pub fn global_instructions_path(data_dir: &Path) -> PathBuf {
+    data_dir.join(AGENTFLOW_INSTRUCTIONS_FILENAME)
+}
+
+/// Returns the project-scoped AgentFlow instructions path (`<project_dir>/.agent-flow/INSTRUCTIONS.md`).
+pub fn project_instructions_path(project_dir: &Path) -> PathBuf {
+    project_dir
+        .join(".agent-flow")
+        .join(AGENTFLOW_INSTRUCTIONS_FILENAME)
+}
+
+fn is_symlink_path(path: &Path) -> Result<bool, std::io::Error> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => Ok(meta.file_type().is_symlink()),
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(err),
+    }
+}
+
+fn is_regular_non_symlink_file(path: &Path) -> bool {
+    fs::symlink_metadata(path)
+        .map(|meta| !meta.file_type().is_symlink() && meta.is_file())
+        .unwrap_or(false)
+}
+
+fn modified_at_iso(path: &Path) -> Option<String> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return None;
+    }
+    let modified = meta.modified().ok()?;
+    let dt: DateTime<Utc> = modified.into();
+    Some(dt.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
+}
+
+enum GuardedReadOutcome {
+    Present(String),
+    NotFound,
+    Rejected,
+}
+
+fn read_regular_utf8_guarded_outcome(
+    path: &Path,
+    guard_parent: Option<&Path>,
+) -> GuardedReadOutcome {
+    if let Some(parent) = guard_parent {
+        match is_symlink_path(parent) {
+            Ok(true) | Err(_) => return GuardedReadOutcome::Rejected,
+            Ok(false) => {}
+        }
+    }
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == ErrorKind::NotFound => return GuardedReadOutcome::NotFound,
+        Err(_) => return GuardedReadOutcome::Rejected,
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > MAX_INSTRUCTIONS_BYTES {
+        return GuardedReadOutcome::Rejected;
+    }
+    match fs::read(path).ok().and_then(|bytes| String::from_utf8(bytes).ok()) {
+        Some(text) => GuardedReadOutcome::Present(text),
+        None => GuardedReadOutcome::Rejected,
+    }
+}
+
+fn read_regular_utf8_guarded(path: &Path, guard_parent: Option<&Path>) -> Option<String> {
+    match read_regular_utf8_guarded_outcome(path, guard_parent) {
+        GuardedReadOutcome::Present(text) => Some(text),
+        GuardedReadOutcome::NotFound | GuardedReadOutcome::Rejected => None,
+    }
+}
+
+/// Loads only the global `INSTRUCTIONS.md` verbatim for manual CLI synchronization, or `DEFAULT_AGENTFLOW_INSTRUCTIONS_MD` when absent.
+pub fn load_global_instructions_for_cli_sync(
+    data_dir: &Path,
+) -> Result<String, AgentInstructionsError> {
+    match fs::symlink_metadata(data_dir) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(AgentInstructionsError::SymlinkRejected(
+                data_dir.display().to_string(),
+            ));
+        }
+        Ok(meta) if !meta.is_dir() => {
+            return Err(AgentInstructionsError::NotRegularFile(
+                data_dir.display().to_string(),
+            ));
+        }
+        Ok(_) => {}
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            return Ok(DEFAULT_AGENTFLOW_INSTRUCTIONS_MD.to_string());
+        }
+        Err(err) => return Err(AgentInstructionsError::Io(err.to_string())),
+    }
+    let global_path = global_instructions_path(data_dir);
+    let meta = match fs::symlink_metadata(&global_path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            return Ok(DEFAULT_AGENTFLOW_INSTRUCTIONS_MD.to_string());
+        }
+        Err(err) => return Err(AgentInstructionsError::Io(err.to_string())),
+    };
+    if meta.file_type().is_symlink() {
+        return Err(AgentInstructionsError::SymlinkRejected(
+            global_path.display().to_string(),
+        ));
+    }
+    if !meta.is_file() {
+        return Err(AgentInstructionsError::NotRegularFile(
+            global_path.display().to_string(),
+        ));
+    }
+    if meta.len() > MAX_INSTRUCTIONS_BYTES {
+        return Err(AgentInstructionsError::TooLarge(
+            global_path.display().to_string(),
+        ));
+    }
+    let bytes = fs::read(&global_path).map_err(|err| AgentInstructionsError::Io(err.to_string()))?;
+    String::from_utf8(bytes)
+        .map_err(|_| AgentInstructionsError::InvalidUtf8(global_path.display().to_string()))
+}
+
+/// Loads global and optional project `INSTRUCTIONS.md`, falling back to `DEFAULT_AGENTFLOW_INSTRUCTIONS_MD` when global file is absent and rejecting symlinks.
+pub fn load_effective_instructions(data_dir: &Path, project_dir: Option<&Path>) -> Option<String> {
+    let mut sections = Vec::new();
+    let global_path = global_instructions_path(data_dir);
+    match read_regular_utf8_guarded_outcome(&global_path, Some(data_dir)) {
+        GuardedReadOutcome::Present(raw) => {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                sections.push(format!("[Global Instructions]\n{trimmed}"));
+            }
+        }
+        GuardedReadOutcome::NotFound => {
+            sections.push(format!(
+                "[Global Instructions]\n{}",
+                DEFAULT_AGENTFLOW_INSTRUCTIONS_MD.trim()
+            ));
+        }
+        GuardedReadOutcome::Rejected => {}
+    }
+    if let Some(proj_dir) = project_dir
+        && !is_symlink_path(proj_dir).unwrap_or(true)
+    {
+        let af_dir = proj_dir.join(".agent-flow");
+        let project_path = project_instructions_path(proj_dir);
+        if let Some(raw) = read_regular_utf8_guarded(&project_path, Some(&af_dir)) {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                sections.push(format!("[Project Instructions]\n{trimmed}"));
+            }
+        }
+    }
+    if sections.is_empty() {
+        None
+    } else {
+        Some(sections.join("\n\n"))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DiffOp {
+    Equal(usize, usize),
+    Delete(usize),
+    Insert(usize),
+}
+
+fn split_diff_lines(text: &str) -> Vec<&str> {
+    if text.is_empty() {
+        return Vec::new();
+    }
+    let mut lines: Vec<&str> = text.split('\n').collect();
+    if text.ends_with('\n') {
+        lines.pop();
+    }
+    lines
+}
+
+fn compute_diff_ops(old_lines: &[&str], new_lines: &[&str]) -> Vec<DiffOp> {
+    let mut prefix = 0usize;
+    while prefix < old_lines.len()
+        && prefix < new_lines.len()
+        && old_lines[prefix] == new_lines[prefix]
+    {
+        prefix += 1;
+    }
+    let mut suffix = 0usize;
+    while prefix + suffix < old_lines.len()
+        && prefix + suffix < new_lines.len()
+        && old_lines[old_lines.len() - 1 - suffix] == new_lines[new_lines.len() - 1 - suffix]
+    {
+        suffix += 1;
+    }
+
+    let old_mid_end = old_lines.len() - suffix;
+    let new_mid_end = new_lines.len() - suffix;
+    let mid_old = &old_lines[prefix..old_mid_end];
+    let mid_new = &new_lines[prefix..new_mid_end];
+
+    let mut ops = Vec::with_capacity(old_lines.len() + new_lines.len());
+    for idx in 0..prefix {
+        ops.push(DiffOp::Equal(idx, idx));
+    }
+
+    let cells = mid_old.len().saturating_mul(mid_new.len());
+    if mid_old.is_empty() {
+        for j in prefix..new_mid_end {
+            ops.push(DiffOp::Insert(j));
+        }
+    } else if mid_new.is_empty() {
+        for i in prefix..old_mid_end {
+            ops.push(DiffOp::Delete(i));
+        }
+    } else if cells > MAX_DIFF_DP_CELLS {
+        for i in prefix..old_mid_end {
+            ops.push(DiffOp::Delete(i));
+        }
+        for j in prefix..new_mid_end {
+            ops.push(DiffOp::Insert(j));
+        }
+    } else {
+        let rows = mid_old.len() + 1;
+        let cols = mid_new.len() + 1;
+        let mut dp = vec![0u32; rows * cols];
+        for i in (0..mid_old.len()).rev() {
+            for j in (0..mid_new.len()).rev() {
+                dp[i * cols + j] = if mid_old[i] == mid_new[j] {
+                    dp[(i + 1) * cols + (j + 1)] + 1
+                } else {
+                    dp[(i + 1) * cols + j].max(dp[i * cols + (j + 1)])
+                };
+            }
+        }
+        let mut i = 0usize;
+        let mut j = 0usize;
+        while i < mid_old.len() && j < mid_new.len() {
+            if mid_old[i] == mid_new[j] {
+                ops.push(DiffOp::Equal(prefix + i, prefix + j));
+                i += 1;
+                j += 1;
+            } else if dp[(i + 1) * cols + j] >= dp[i * cols + (j + 1)] {
+                ops.push(DiffOp::Delete(prefix + i));
+                i += 1;
+            } else {
+                ops.push(DiffOp::Insert(prefix + j));
+                j += 1;
+            }
+        }
+        while i < mid_old.len() {
+            ops.push(DiffOp::Delete(prefix + i));
+            i += 1;
+        }
+        while j < mid_new.len() {
+            ops.push(DiffOp::Insert(prefix + j));
+            j += 1;
+        }
+    }
+
+    for k in 0..suffix {
+        ops.push(DiffOp::Equal(old_mid_end + k, new_mid_end + k));
+    }
+    ops
+}
+
+fn format_hunk_range(start_zero: usize, count: usize) -> String {
+    if count == 0 {
+        format!("{start_zero},0")
+    } else if count == 1 {
+        format!("{}", start_zero + 1)
+    } else {
+        format!("{},{count}", start_zero + 1)
+    }
+}
+
+/// Computes a line-by-line unified diff between `old` and `new`, returning an empty string when identical.
+pub fn compute_unified_diff(old: &str, new: &str, label: &str) -> String {
+    if old == new {
+        return String::new();
+    }
+    let clean_label = label
+        .trim()
+        .trim_start_matches(['/', '\\'])
+        .replace(['\r', '\n'], "");
+    let header_label = if clean_label.is_empty() {
+        AGENTFLOW_INSTRUCTIONS_FILENAME
+    } else {
+        clean_label.as_str()
+    };
+    let old_lines = split_diff_lines(old);
+    let new_lines = split_diff_lines(new);
+    let ops = compute_diff_ops(&old_lines, &new_lines);
+
+    let changed_indices: Vec<usize> = ops
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, op)| (!matches!(op, DiffOp::Equal(_, _))).then_some(idx))
+        .collect();
+    if changed_indices.is_empty() {
+        return format!(
+            "--- a/{header_label}\n+++ b/{header_label}\n@@ -1,0 +1,0 @@\n"
+        );
+    }
+
+    let mut hunks: Vec<(usize, usize)> = Vec::new();
+    for idx in changed_indices {
+        let start = idx.saturating_sub(DIFF_CONTEXT_LINES);
+        let end = (idx + DIFF_CONTEXT_LINES + 1).min(ops.len());
+        if let Some(last) = hunks.last_mut()
+            && start <= last.1
+        {
+            last.1 = last.1.max(end);
+            continue;
+        }
+        hunks.push((start, end));
+    }
+
+    let mut out = format!("--- a/{header_label}\n+++ b/{header_label}\n");
+    for (start, end) in hunks {
+        let slice = &ops[start..end];
+        let mut old_start = None;
+        let mut new_start = None;
+        let mut old_count = 0usize;
+        let mut new_count = 0usize;
+        for op in slice {
+            match *op {
+                DiffOp::Equal(o, n) => {
+                    old_start.get_or_insert(o);
+                    new_start.get_or_insert(n);
+                    old_count += 1;
+                    new_count += 1;
+                }
+                DiffOp::Delete(o) => {
+                    old_start.get_or_insert(o);
+                    old_count += 1;
+                }
+                DiffOp::Insert(n) => {
+                    new_start.get_or_insert(n);
+                    new_count += 1;
+                }
+            }
+        }
+        let old_anchor = old_start.unwrap_or_else(|| {
+            ops[..start]
+                .iter()
+                .rev()
+                .find_map(|op| match *op {
+                    DiffOp::Equal(o, _) | DiffOp::Delete(o) => Some(o + 1),
+                    DiffOp::Insert(_) => None,
+                })
+                .unwrap_or(0)
+        });
+        let new_anchor = new_start.unwrap_or_else(|| {
+            ops[..start]
+                .iter()
+                .rev()
+                .find_map(|op| match *op {
+                    DiffOp::Equal(_, n) | DiffOp::Insert(n) => Some(n + 1),
+                    DiffOp::Delete(_) => None,
+                })
+                .unwrap_or(0)
+        });
+        out.push_str(&format!(
+            "@@ -{} +{} @@\n",
+            format_hunk_range(old_anchor, old_count),
+            format_hunk_range(new_anchor, new_count)
+        ));
+        for op in slice {
+            match *op {
+                DiffOp::Equal(o, _) => {
+                    out.push(' ');
+                    out.push_str(old_lines[o]);
+                    out.push('\n');
+                }
+                DiffOp::Delete(o) => {
+                    out.push('-');
+                    out.push_str(old_lines[o]);
+                    out.push('\n');
+                }
+                DiffOp::Insert(n) => {
+                    out.push('+');
+                    out.push_str(new_lines[n]);
+                    out.push('\n');
+                }
+            }
+        }
+    }
+    out
+}
+
+fn normalize_sync_target_name(raw: &str) -> String {
+    let lower = raw.trim().to_ascii_lowercase();
+    match lower.as_str() {
+        "claude-code" => "claude".to_string(),
+        "antigravity" => "agy".to_string(),
+        _ => lower,
+    }
+}
+
+fn cli_sync_spec(home: &Path, target: &str) -> Option<(&'static str, PathBuf, &'static str)> {
+    match target {
+        "claude" => Some(("claude", home.join(".claude"), "CLAUDE.md")),
+        "codex" => Some(("codex", home.join(".codex"), "AGENTS.md")),
+        "agy" => Some(("agy", home.join(".gemini"), "GEMINI.md")),
+        _ => None,
+    }
+}
+
+fn atomic_write_regular_file(parent_dir: &Path, target_file: &Path, bytes: &[u8]) -> Result<(), String> {
+    let tmp_name = format!(".agentflow-sync-{}-{}.tmp", std::process::id(), Uuid::new_v4());
+    let tmp_path = parent_dir.join(tmp_name);
+    let write_res = (|| -> Result<(), std::io::Error> {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err.to_string());
+    }
+    if let Err(err) = fs::rename(&tmp_path, target_file) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err.to_string());
+    }
+    Ok(())
+}
+
+fn outcome_with_status(
+    root: &str,
+    path: &str,
+    status: &str,
+    reason: Option<String>,
+    backup_path: Option<String>,
+) -> CliSyncTargetOutcome {
+    CliSyncTargetOutcome {
+        root: root.to_string(),
+        path: path.to_string(),
+        status: status.to_string(),
+        reason,
+        backup_path,
+    }
+}
+
+fn resolve_backup_file_path(parent_dir: &Path, rel_path: &str) -> Result<PathBuf, String> {
+    let unix_ms = Utc::now().timestamp_millis().max(0);
+    for attempt in 0u32..16 {
+        let name = if attempt == 0 {
+            format!("{rel_path}.bak-{unix_ms}")
+        } else {
+            format!("{rel_path}.bak-{unix_ms}-{attempt}")
+        };
+        let candidate = parent_dir.join(name);
+        match fs::symlink_metadata(&candidate) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err("Refusing to write backup to symlinked path".to_string());
+            }
+            Ok(_) => continue,
+            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(candidate),
+            Err(err) => return Err(err.to_string()),
+        }
+    }
+    Err("Failed to allocate unique backup filename".to_string())
+}
+
+fn sync_single_cli_target(content: &str, home: &Path, target: &str) -> CliSyncTargetOutcome {
+    let Some((root, parent_dir, rel_path)) = cli_sync_spec(home, target) else {
+        return outcome_with_status(
+            target,
+            "",
+            "error",
+            Some(format!("Unsupported CLI target: {target}")),
+            None,
+        );
+    };
+
+    let parent_meta = match fs::symlink_metadata(&parent_dir) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            return outcome_with_status(
+                root,
+                rel_path,
+                "skipped",
+                Some("CLI configuration directory is not installed".to_string()),
+                None,
+            );
+        }
+        Err(err) => {
+            return outcome_with_status(root, rel_path, "error", Some(err.to_string()), None);
+        }
+    };
+
+    if parent_meta.file_type().is_symlink() {
+        return outcome_with_status(
+            root,
+            rel_path,
+            "error",
+            Some("Refusing to write into symlinked CLI directory".to_string()),
+            None,
+        );
+    }
+    if !parent_meta.is_dir() {
+        return outcome_with_status(
+            root,
+            rel_path,
+            "error",
+            Some("CLI configuration path is not a directory".to_string()),
+            None,
+        );
+    }
+
+    let target_file = parent_dir.join(rel_path);
+    let existing_bytes = match fs::symlink_metadata(&target_file) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return outcome_with_status(
+                root,
+                rel_path,
+                "error",
+                Some("Refusing to overwrite symlinked CLI instructions file".to_string()),
+                None,
+            );
+        }
+        Ok(meta) if meta.is_dir() => {
+            return outcome_with_status(
+                root,
+                rel_path,
+                "error",
+                Some("Target instructions path is a directory".to_string()),
+                None,
+            );
+        }
+        Ok(meta) if !meta.is_file() => {
+            return outcome_with_status(
+                root,
+                rel_path,
+                "error",
+                Some("Target instructions path is not a regular file".to_string()),
+                None,
+            );
+        }
+        Ok(meta) if meta.len() > MAX_INSTRUCTIONS_BYTES => {
+            return outcome_with_status(
+                root,
+                rel_path,
+                "error",
+                Some(format!(
+                    "Target instructions file exceeds {} bytes limit",
+                    MAX_INSTRUCTIONS_BYTES
+                )),
+                None,
+            );
+        }
+        Ok(_) => match fs::read(&target_file) {
+            Ok(bytes) => Some(bytes),
+            Err(err) => {
+                return outcome_with_status(root, rel_path, "error", Some(err.to_string()), None);
+            }
+        },
+        Err(err) if err.kind() == ErrorKind::NotFound => None,
+        Err(err) => {
+            return outcome_with_status(root, rel_path, "error", Some(err.to_string()), None);
+        }
+    };
+
+    if let Some(ref prev) = existing_bytes
+        && prev.as_slice() == content.as_bytes()
+    {
+        return outcome_with_status(root, rel_path, "unchanged", None, None);
+    }
+
+    let backup_path = if let Some(ref prev) = existing_bytes {
+        let backup_dest = match resolve_backup_file_path(&parent_dir, rel_path) {
+            Ok(path) => path,
+            Err(err) => return outcome_with_status(root, rel_path, "error", Some(err), None),
+        };
+        if let Err(err) = atomic_write_regular_file(&parent_dir, &backup_dest, prev) {
+            return outcome_with_status(root, rel_path, "error", Some(err), None);
+        }
+        Some(backup_dest.display().to_string())
+    } else {
+        None
+    };
+
+    match atomic_write_regular_file(&parent_dir, &target_file, content.as_bytes()) {
+        Ok(()) => outcome_with_status(root, rel_path, "synced", None, backup_path),
+        Err(err) => outcome_with_status(root, rel_path, "error", Some(err), backup_path),
+    }
+}
+
+/// Explicitly and manually syncs unified instructions content to installed provider CLI files, rejecting symlinks.
+pub fn sync_instructions_to_installed_clis(
+    content: &str,
+    home: &Path,
+    targets: Option<&[String]>,
+) -> Vec<CliSyncTargetOutcome> {
+    let default_targets = ["claude", "codex", "agy"];
+    let resolved_targets: Vec<String> = match targets {
+        None => default_targets.iter().map(|s| (*s).to_string()).collect(),
+        Some(list) => {
+            let mut seen = HashSet::new();
+            let mut ordered = Vec::new();
+            for item in list {
+                let norm = normalize_sync_target_name(item);
+                if !norm.is_empty() && seen.insert(norm.clone()) {
+                    ordered.push(norm);
+                }
+            }
+            ordered
+        }
+    };
+    resolved_targets
+        .iter()
+        .map(|target| sync_single_cli_target(content, home, target))
+        .collect()
+}
+
+fn claude_project_slug(project_dir: &Path) -> String {
+    let raw = project_dir.to_string_lossy();
+    let slug: String = raw
+        .chars()
+        .map(|ch| if ch.is_ascii_alphanumeric() { ch } else { '-' })
+        .collect();
+    if slug.is_empty() {
+        "-".to_string()
+    } else {
+        slug
+    }
+}
+
+fn resolve_auto_memory_dir(home: &Path, project_dir: Option<&Path>) -> Option<String> {
+    let proj_dir = project_dir?;
+    let claude_dir = home.join(".claude");
+    let settings_path = claude_dir.join("settings.json");
+    if let Some(raw) = read_regular_utf8_guarded(&settings_path, Some(&claude_dir))
+        && let Ok(Value::Object(map)) = serde_json::from_str::<Value>(&raw)
+        && let Some(custom) = map.get("autoMemoryDirectory").and_then(Value::as_str)
+    {
+        let trimmed = custom.trim();
+        if !trimmed.is_empty() && trimmed != "/" && trimmed != "~" {
+            let resolved = if let Some(rest) = trimmed.strip_prefix("~/") {
+                home.join(rest)
+            } else {
+                PathBuf::from(trimmed)
+            };
+            if resolved.is_absolute() {
+                return Some(resolved.display().to_string());
+            }
+        }
+    }
+    Some(
+        home.join(".claude")
+            .join("projects")
+            .join(claude_project_slug(proj_dir))
+            .join("memory")
+            .display()
+            .to_string(),
+    )
+}
+
+struct ConfigFileEntrySpec<'a> {
+    root: &'a str,
+    rel_path: &'a str,
+    role: &'a str,
+    provider: &'a str,
+    scope: &'a str,
+    kind: &'a str,
+    name: &'a str,
+    description: &'a str,
+    full_path: &'a Path,
+    project_id: Option<&'a str>,
+    is_default: bool,
+}
+
+fn build_config_file_entry(spec: ConfigFileEntrySpec<'_>) -> Value {
+    let exists = is_regular_non_symlink_file(spec.full_path);
+    let modified_at = if exists {
+        modified_at_iso(spec.full_path)
+    } else {
+        None
+    };
+    json!({
+        "root": spec.root,
+        "path": spec.rel_path,
+        "role": spec.role,
+        "provider": spec.provider,
+        "scope": spec.scope,
+        "kind": spec.kind,
+        "name": spec.name,
+        "description": spec.description,
+        "exists": exists,
+        "isDefault": spec.is_default,
+        "absolutePath": spec.full_path.display().to_string(),
+        "projectId": spec.project_id,
+        "modifiedAt": modified_at,
+    })
+}
+
+/// Discovers the primary unified `INSTRUCTIONS.md` file, secondary legacy CLI files, and `autoMemoryDir`.
+pub fn discover_agent_config_files(
+    data_dir: &Path,
+    home: &Path,
+    project_dir: Option<&Path>,
+    project_id: Option<&str>,
+) -> Value {
+    let mut files = Vec::new();
+    let clean_pid = project_id.map(str::trim).filter(|s| !s.is_empty());
+
+    if let Some(proj_dir) = project_dir {
+        let primary_path = project_instructions_path(proj_dir);
+        files.push(build_config_file_entry(ConfigFileEntrySpec {
+            root: "agentflow",
+            rel_path: AGENTFLOW_INSTRUCTIONS_FILENAME,
+            role: "primary",
+            provider: "all",
+            scope: "project",
+            kind: "instructions",
+            name: AGENTFLOW_INSTRUCTIONS_FILENAME,
+            description: "프로젝트 공통 지침 (Claude · Codex · AGY 자동 적용)",
+            full_path: &primary_path,
+            project_id: clean_pid,
+            is_default: false,
+        }));
+        files.push(build_config_file_entry(ConfigFileEntrySpec {
+            root: "project",
+            rel_path: "CLAUDE.md",
+            role: "legacy",
+            provider: "claude",
+            scope: "project",
+            kind: "memory",
+            name: "CLAUDE.md",
+            description: "프로젝트 기존 Claude 지침 (참고 · 가져오기)",
+            full_path: &proj_dir.join("CLAUDE.md"),
+            project_id: clean_pid,
+            is_default: false,
+        }));
+        files.push(build_config_file_entry(ConfigFileEntrySpec {
+            root: "project",
+            rel_path: "AGENTS.md",
+            role: "legacy",
+            provider: "codex",
+            scope: "project",
+            kind: "memory",
+            name: "AGENTS.md",
+            description: "프로젝트 기존 Codex 지침 (참고 · 가져오기)",
+            full_path: &proj_dir.join("AGENTS.md"),
+            project_id: clean_pid,
+            is_default: false,
+        }));
+    } else {
+        let primary_path = global_instructions_path(data_dir);
+        let global_missing_on_disk = !is_regular_non_symlink_file(&primary_path)
+            && !is_symlink_path(&primary_path).unwrap_or(true);
+        let description = if global_missing_on_disk {
+            "기본 내장 공통 지침 적용 중 · 저장하면 사용자 지침으로 덮어씁니다 (Claude · Codex · AGY)"
+        } else {
+            "전역 공통 지침 (Claude · Codex · AGY 자동 적용)"
+        };
+        files.push(build_config_file_entry(ConfigFileEntrySpec {
+            root: "agentflow",
+            rel_path: AGENTFLOW_INSTRUCTIONS_FILENAME,
+            role: "primary",
+            provider: "all",
+            scope: "user",
+            kind: "instructions",
+            name: AGENTFLOW_INSTRUCTIONS_FILENAME,
+            description,
+            full_path: &primary_path,
+            project_id: None,
+            is_default: global_missing_on_disk,
+        }));
+    }
+
+    files.push(build_config_file_entry(ConfigFileEntrySpec {
+        root: "claude",
+        rel_path: "CLAUDE.md",
+        role: "legacy",
+        provider: "claude",
+        scope: "user",
+        kind: "memory",
+        name: "CLAUDE.md",
+        description: "사용자 Claude 지침 (참고 · 가져오기)",
+        full_path: &home.join(".claude").join("CLAUDE.md"),
+        project_id: None,
+        is_default: false,
+    }));
+    files.push(build_config_file_entry(ConfigFileEntrySpec {
+        root: "codex",
+        rel_path: "AGENTS.md",
+        role: "legacy",
+        provider: "codex",
+        scope: "user",
+        kind: "memory",
+        name: "AGENTS.md",
+        description: "사용자 Codex 지침 (참고 · 가져오기)",
+        full_path: &home.join(".codex").join("AGENTS.md"),
+        project_id: None,
+        is_default: false,
+    }));
+
+    let auto_memory_dir = resolve_auto_memory_dir(home, project_dir);
+    json!({
+        "files": files,
+        "autoMemoryDir": auto_memory_dir,
+    })
+}
+
+fn push_hooks_from_settings_file(
+    path: &Path,
+    guard_dir: &Path,
+    scope: &str,
+    out: &mut Vec<Value>,
+) {
+    let Some(raw) = read_regular_utf8_guarded(path, Some(guard_dir)) else {
+        return;
+    };
+    let Ok(Value::Object(root)) = serde_json::from_str::<Value>(&raw) else {
+        return;
+    };
+    let Some(Value::Object(hooks_map)) = root.get("hooks") else {
+        return;
+    };
+    let file_str = path.display().to_string();
+    for (event, entries) in hooks_map {
+        let Some(groups) = entries.as_array() else {
+            continue;
+        };
+        for group in groups {
+            let matcher = group
+                .get("matcher")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+            let group_enabled = group.get("enabled").and_then(Value::as_bool).unwrap_or(true);
+            if let Some(nested) = group.get("hooks").and_then(Value::as_array) {
+                for hook in nested {
+                    let command = hook
+                        .get("command")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToString::to_string);
+                    let enabled = hook
+                        .get("enabled")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(group_enabled);
+                    out.push(json!({
+                        "provider": "claude",
+                        "scope": scope,
+                        "event": event,
+                        "matcher": matcher,
+                        "command": command,
+                        "file": file_str,
+                        "enabled": enabled,
+                    }));
+                }
+            } else {
+                let command = group
+                    .get("command")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string);
+                out.push(json!({
+                    "provider": "claude",
+                    "scope": scope,
+                    "event": event,
+                    "matcher": matcher,
+                    "command": command,
+                    "file": file_str,
+                    "enabled": group_enabled,
+                }));
+            }
+        }
+    }
+}
+
+/// Discovers read-only hooks configured in user and optional project Claude settings files.
+pub fn discover_hooks_readonly(home: &Path, project_dir: Option<&Path>) -> Vec<Value> {
+    let mut hooks = Vec::new();
+    let user_claude = home.join(".claude");
+    push_hooks_from_settings_file(
+        &user_claude.join("settings.json"),
+        &user_claude,
+        "user",
+        &mut hooks,
+    );
+    if let Some(proj_dir) = project_dir {
+        let proj_claude = proj_dir.join(".claude");
+        push_hooks_from_settings_file(
+            &proj_claude.join("settings.json"),
+            &proj_claude,
+            "project",
+            &mut hooks,
+        );
+        push_hooks_from_settings_file(
+            &proj_claude.join("settings.local.json"),
+            &proj_claude,
+            "local",
+            &mut hooks,
+        );
+    }
+    hooks
+}
+
+fn collect_skill_dir_entries(
+    skills_dir: &Path,
+    provider: &str,
+    visibility: &str,
+    seen: &mut BTreeSet<(String, String, String)>,
+    out: &mut Vec<Value>,
+) {
+    if is_symlink_path(skills_dir).unwrap_or(true) {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(skills_dir) else {
+        return;
+    };
+    let mut paths: Vec<PathBuf> = entries.flatten().map(|entry| entry.path()).collect();
+    paths.sort();
+    for entry_path in paths {
+        if is_symlink_path(&entry_path).unwrap_or(true) {
+            continue;
+        }
+        let Ok(meta) = fs::symlink_metadata(&entry_path) else {
+            continue;
+        };
+        let Some(file_name) = entry_path.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if file_name.starts_with('.') {
+            continue;
+        }
+        if meta.is_dir() {
+            let skill_md = entry_path.join("SKILL.md");
+            let manifest_yaml = entry_path.join("manifest.yaml");
+            let entry_file = if is_regular_non_symlink_file(&skill_md) {
+                skill_md
+            } else if is_regular_non_symlink_file(&manifest_yaml) {
+                manifest_yaml
+            } else {
+                continue;
+            };
+            let key = (
+                file_name.to_string(),
+                provider.to_string(),
+                visibility.to_string(),
+            );
+            if seen.insert(key) {
+                out.push(json!({
+                    "name": file_name,
+                    "provider": provider,
+                    "enabled": true,
+                    "visibility": visibility,
+                    "path": entry_file.display().to_string(),
+                }));
+            }
+        } else if meta.is_file()
+            && file_name.ends_with(".md")
+            && let Some(stem) = file_name.strip_suffix(".md")
+            && !stem.is_empty()
+        {
+            let key = (
+                stem.to_string(),
+                provider.to_string(),
+                visibility.to_string(),
+            );
+            if seen.insert(key) {
+                out.push(json!({
+                    "name": stem,
+                    "provider": provider,
+                    "enabled": true,
+                    "visibility": visibility,
+                    "path": entry_path.display().to_string(),
+                }));
+            }
+        }
+    }
+}
+
+fn collect_cached_release_skills(
+    cache_root: &Path,
+    seen: &mut BTreeSet<(String, String, String)>,
+    out: &mut Vec<Value>,
+) {
+    if is_symlink_path(cache_root).unwrap_or(true) {
+        return;
+    }
+    let releases_dir = cache_root.join("releases");
+    if !is_symlink_path(&releases_dir).unwrap_or(true)
+        && let Ok(names) = fs::read_dir(&releases_dir)
+    {
+        let mut skill_dirs: Vec<PathBuf> = names.flatten().map(|entry| entry.path()).collect();
+        skill_dirs.sort();
+        for skill_dir in skill_dirs {
+            if is_symlink_path(&skill_dir).unwrap_or(true) || !skill_dir.is_dir() {
+                continue;
+            }
+            let Some(skill_name) = skill_dir.file_name().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if skill_name.starts_with('.') {
+                continue;
+            }
+            let Ok(versions) = fs::read_dir(&skill_dir) else {
+                continue;
+            };
+            let mut version_paths: Vec<PathBuf> =
+                versions.flatten().map(|entry| entry.path()).collect();
+            version_paths.sort();
+            if let Some(latest) = version_paths
+                .into_iter()
+                .rev()
+                .find(|p| !is_symlink_path(p).unwrap_or(true))
+            {
+                let key = (
+                    skill_name.to_string(),
+                    "agentflow".to_string(),
+                    "managed".to_string(),
+                );
+                if seen.insert(key) {
+                    out.push(json!({
+                        "name": skill_name,
+                        "provider": "agentflow",
+                        "enabled": true,
+                        "visibility": "managed",
+                        "path": latest.display().to_string(),
+                    }));
+                }
+            }
+        }
+    }
+    collect_skill_dir_entries(cache_root, "agentflow", "managed", seen, out);
+}
+
+/// Discovers read-only skills from AgentFlow skill cache and optional project skill directories.
+pub fn discover_skills_readonly(data_dir: &Path, project_dir: Option<&Path>) -> Vec<Value> {
+    let mut seen = BTreeSet::new();
+    let mut skills = Vec::new();
+    collect_cached_release_skills(&data_dir.join("skills-cache"), &mut seen, &mut skills);
+    collect_skill_dir_entries(&data_dir.join("skills"), "agentflow", "user", &mut seen, &mut skills);
+    if let Some(proj_dir) = project_dir {
+        let af_dir = proj_dir.join(".agent-flow");
+        if !is_symlink_path(&af_dir).unwrap_or(true) {
+            collect_skill_dir_entries(
+                &af_dir.join("skills"),
+                "agentflow",
+                "project",
+                &mut seen,
+                &mut skills,
+            );
+        }
+        let claude_dir = proj_dir.join(".claude");
+        if !is_symlink_path(&claude_dir).unwrap_or(true) {
+            collect_skill_dir_entries(
+                &claude_dir.join("skills"),
+                "claude",
+                "project",
+                &mut seen,
+                &mut skills,
+            );
+        }
+    }
+    skills
+}
+
+fn normalize_provider_filter(provider: &str) -> String {
+    let lower = provider.trim().to_ascii_lowercase();
+    match lower.as_str() {
+        "claude-code" => "claude".to_string(),
+        "antigravity" => "agy".to_string(),
+        _ => lower,
+    }
+}
+
+/// Builds the actual loaded configuration snapshot (`files`, `hooks`, `skills`, `mcpServers`) for a session.
+pub fn discover_loaded_session_config(
+    data_dir: &Path,
+    home: &Path,
+    project_dir: Option<&Path>,
+    session_id: &str,
+    provider: &str,
+    mcp_servers: Value,
+) -> Value {
+    let norm_provider = normalize_provider_filter(provider);
+    let mut files = Vec::new();
+
+    let global_path = global_instructions_path(data_dir);
+    let global_on_disk = is_regular_non_symlink_file(&global_path);
+    let global_default_active = !global_on_disk && !is_symlink_path(&global_path).unwrap_or(true);
+    if global_on_disk || global_default_active {
+        let (name, description) = if global_on_disk {
+            (AGENTFLOW_INSTRUCTIONS_FILENAME, "전역 공통 지침 (자동 주입)")
+        } else {
+            (
+                "INSTRUCTIONS.md (기본 내장)",
+                "기본 점검 기준 10항목 · 8가지 설계·작성 원칙 (자동 주입)",
+            )
+        };
+        files.push(build_config_file_entry(ConfigFileEntrySpec {
+            root: "agentflow",
+            rel_path: AGENTFLOW_INSTRUCTIONS_FILENAME,
+            role: "primary",
+            provider: "all",
+            scope: "user",
+            kind: "instructions",
+            name,
+            description,
+            full_path: &global_path,
+            project_id: None,
+            is_default: global_default_active,
+        }));
+    }
+
+    let discovered = discover_agent_config_files(data_dir, home, project_dir, None);
+    if let Some(entries) = discovered.get("files").and_then(Value::as_array) {
+        for entry in entries {
+            if entry.get("exists").and_then(Value::as_bool) != Some(true) {
+                continue;
+            }
+            let entry_provider = entry
+                .get("provider")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let entry_scope = entry.get("scope").and_then(Value::as_str).unwrap_or_default();
+            let entry_root = entry.get("root").and_then(Value::as_str).unwrap_or_default();
+            if entry_root == "agentflow" && entry_scope == "user" {
+                continue;
+            }
+            if entry_provider == "all" || entry_provider == norm_provider {
+                files.push(entry.clone());
+            }
+        }
+    }
+
+    if norm_provider == "agy" {
+        let gemini_md = home.join(".gemini").join("GEMINI.md");
+        if is_regular_non_symlink_file(&gemini_md) {
+            files.push(build_config_file_entry(ConfigFileEntrySpec {
+                root: "agy",
+                rel_path: "GEMINI.md",
+                role: "legacy",
+                provider: "agy",
+                scope: "user",
+                kind: "memory",
+                name: "GEMINI.md",
+                description: "사용자 AGY 지침",
+                full_path: &gemini_md,
+                project_id: None,
+                is_default: false,
+            }));
+        }
+    }
+
+    let hooks: Vec<Value> = discover_hooks_readonly(home, project_dir)
+        .into_iter()
+        .filter(|item| {
+            let hp = item
+                .get("provider")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            hp == "all" || hp == norm_provider
+        })
+        .collect();
+
+    let skills: Vec<Value> = discover_skills_readonly(data_dir, project_dir)
+        .into_iter()
+        .filter(|item| {
+            let sp = item
+                .get("provider")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            sp == "agentflow" || sp == "all" || sp == norm_provider
+        })
+        .collect();
+
+    json!({
+        "sessionId": session_id,
+        "provider": provider,
+        "mcpServers": mcp_servers,
+        "files": files,
+        "hooks": hooks,
+        "skills": skills,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_dir(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("af-inst-{label}-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).expect("create temp dir");
+        dir
+    }
+
+    #[test]
+    fn load_effective_instructions_uses_default_when_missing_and_overrides_when_saved() {
+        let root = temp_dir("combine");
+        let data_dir = root.join("data");
+        let project_dir = root.join("project");
+        fs::create_dir_all(&data_dir).unwrap();
+        fs::create_dir_all(project_dir.join(".agent-flow")).unwrap();
+
+        let default_only = load_effective_instructions(&data_dir, Some(&project_dir))
+            .expect("default global instructions");
+        assert!(default_only.starts_with("[Global Instructions]\n"));
+        assert!(default_only.contains("기본 점검 기준 (10항목)"));
+        assert!(default_only.contains("8가지 설계·작성 원칙 (1~8)"));
+
+        fs::write(project_instructions_path(&project_dir), "Run unit tests first.").unwrap();
+        let default_plus_project = load_effective_instructions(&data_dir, Some(&project_dir))
+            .expect("default global plus project");
+        assert!(default_plus_project.contains("기본 점검 기준 (10항목)"));
+        assert!(default_plus_project.contains("[Project Instructions]\nRun unit tests first."));
+
+        fs::write(global_instructions_path(&data_dir), "  Use concise Korean.  \n").unwrap();
+        assert_eq!(
+            load_effective_instructions(&data_dir, Some(&project_dir)),
+            Some("[Global Instructions]\nUse concise Korean.\n\n[Project Instructions]\nRun unit tests first.".to_string())
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn discover_reports_is_default_until_global_instructions_exist_on_disk() {
+        let root = temp_dir("default-discover");
+        let data_dir = root.join("data");
+        let home = root.join("home");
+        fs::create_dir_all(&data_dir).unwrap();
+        fs::create_dir_all(&home).unwrap();
+
+        let files_before = discover_agent_config_files(&data_dir, &home, None, None);
+        assert_eq!(files_before["files"][0]["root"], "agentflow");
+        assert_eq!(files_before["files"][0]["exists"], false);
+        assert_eq!(files_before["files"][0]["isDefault"], true);
+
+        let loaded_before = discover_loaded_session_config(
+            &data_dir,
+            &home,
+            None,
+            "s-default",
+            "codex",
+            json!([]),
+        );
+        let loaded_files = loaded_before["files"].as_array().unwrap();
+        assert_eq!(loaded_files.len(), 1);
+        assert_eq!(loaded_files[0]["role"], "primary");
+        assert_eq!(loaded_files[0]["isDefault"], true);
+        assert_eq!(loaded_files[0]["exists"], false);
+
+        fs::write(global_instructions_path(&data_dir), "Custom global").unwrap();
+        let files_after = discover_agent_config_files(&data_dir, &home, None, None);
+        assert_eq!(files_after["files"][0]["exists"], true);
+        assert_eq!(files_after["files"][0]["isDefault"], false);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn load_effective_instructions_rejects_symlinked_files_and_dirs() {
+        use std::os::unix::fs::symlink;
+
+        let root = temp_dir("symlink-read");
+        let data_dir = root.join("data");
+        let project_dir = root.join("project");
+        let outside = root.join("secret.txt");
+        fs::create_dir_all(&data_dir).unwrap();
+        fs::create_dir_all(project_dir.join(".agent-flow")).unwrap();
+        fs::write(&outside, "SECRET_TOKEN=1234").unwrap();
+
+        symlink(&outside, global_instructions_path(&data_dir)).unwrap();
+        symlink(&outside, project_instructions_path(&project_dir)).unwrap();
+
+        assert_eq!(load_effective_instructions(&data_dir, Some(&project_dir)), None);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn compute_unified_diff_handles_identical_and_changed_lines() {
+        assert_eq!(compute_unified_diff("a\nb\n", "a\nb\n", "INSTRUCTIONS.md"), "");
+        let diff = compute_unified_diff("alpha\nbeta\ngamma\n", "alpha\nbeta2\ngamma\ndelta\n", "INSTRUCTIONS.md");
+        assert!(diff.contains("--- a/INSTRUCTIONS.md"));
+        assert!(diff.contains("+++ b/INSTRUCTIONS.md"));
+        assert!(diff.contains("-beta"));
+        assert!(diff.contains("+beta2"));
+        assert!(diff.contains("+delta"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sync_instructions_to_installed_clis_writes_installed_skips_missing_and_rejects_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let root = temp_dir("sync");
+        let home = root.join("home");
+        let outside = root.join("outside.md");
+        fs::create_dir_all(home.join(".claude")).unwrap();
+        fs::create_dir_all(home.join(".codex")).unwrap();
+        fs::write(&outside, "keep-untouched").unwrap();
+        symlink(&outside, home.join(".codex").join("AGENTS.md")).unwrap();
+
+        let outcomes = sync_instructions_to_installed_clis("Follow ADR-0012.", &home, None);
+        assert_eq!(outcomes.len(), 3);
+
+        let claude = outcomes.iter().find(|o| o.root == "claude").unwrap();
+        assert_eq!(claude.status, "synced");
+        assert_eq!(
+            fs::read_to_string(home.join(".claude").join("CLAUDE.md")).unwrap(),
+            "Follow ADR-0012."
+        );
+
+        let codex = outcomes.iter().find(|o| o.root == "codex").unwrap();
+        assert_eq!(codex.status, "error");
+        assert_eq!(fs::read_to_string(&outside).unwrap(), "keep-untouched");
+
+        let agy = outcomes.iter().find(|o| o.root == "agy").unwrap();
+        assert_eq!(agy.status, "skipped");
+        assert!(!home.join(".gemini").exists());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn discover_loaded_session_config_populates_files_hooks_and_skills() {
+        let root = temp_dir("loaded");
+        let data_dir = root.join("data");
+        let home = root.join("home");
+        let project_dir = root.join("proj");
+        fs::create_dir_all(&data_dir).unwrap();
+        fs::create_dir_all(home.join(".claude")).unwrap();
+        fs::create_dir_all(project_dir.join(".agent-flow").join("skills").join("lint-check")).unwrap();
+        fs::create_dir_all(data_dir.join("skills-cache").join("releases").join("release-audit").join("1.0.0")).unwrap();
+
+        fs::write(global_instructions_path(&data_dir), "Global rule").unwrap();
+        fs::write(project_instructions_path(&project_dir), "Project rule").unwrap();
+        fs::write(
+            home.join(".claude").join("settings.json"),
+            r#"{"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":"echo ok"}]}]}}"#,
+        )
+        .unwrap();
+        fs::write(
+            project_dir.join(".agent-flow").join("skills").join("lint-check").join("SKILL.md"),
+            "# lint-check",
+        )
+        .unwrap();
+
+        let files_resp = discover_agent_config_files(&data_dir, &home, Some(&project_dir), Some("p1"));
+        let files = files_resp["files"].as_array().unwrap();
+        assert_eq!(files[0]["root"], "agentflow");
+        assert_eq!(files[0]["path"], "INSTRUCTIONS.md");
+        assert_eq!(files[0]["role"], "primary");
+        assert_eq!(files[0]["provider"], "all");
+        assert_eq!(files[0]["scope"], "project");
+        assert_eq!(files[0]["exists"], true);
+        assert!(files_resp["autoMemoryDir"].as_str().unwrap().contains("memory"));
+
+        let loaded = discover_loaded_session_config(
+            &data_dir,
+            &home,
+            Some(&project_dir),
+            "sess-1",
+            "claude",
+            json!([]),
+        );
+        assert!(loaded["files"].as_array().unwrap().len() >= 2);
+        assert_eq!(loaded["hooks"].as_array().unwrap().len(), 1);
+        assert_eq!(loaded["skills"].as_array().unwrap().len(), 2);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn load_global_instructions_for_cli_sync_returns_verbatim_or_default_and_blocks_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let root = temp_dir("global-cli-sync");
+        let data_dir = root.join("data");
+        let project_dir = root.join("proj");
+        fs::create_dir_all(&data_dir).unwrap();
+        fs::create_dir_all(project_dir.join(".agent-flow")).unwrap();
+        fs::write(project_instructions_path(&project_dir), "Secret project rule").unwrap();
+
+        let default_sync = load_global_instructions_for_cli_sync(&data_dir).unwrap();
+        assert_eq!(default_sync, DEFAULT_AGENTFLOW_INSTRUCTIONS_MD);
+        assert!(!default_sync.contains("[Global Instructions]"));
+        assert!(!default_sync.contains("Secret project rule"));
+
+        fs::write(global_instructions_path(&data_dir), "Global raw text\n").unwrap();
+        let raw_sync = load_global_instructions_for_cli_sync(&data_dir).unwrap();
+        assert_eq!(raw_sync, "Global raw text\n");
+        assert!(!raw_sync.contains("[Global Instructions]"));
+
+        let outside = root.join("secret.txt");
+        fs::write(&outside, "secret").unwrap();
+        fs::remove_file(global_instructions_path(&data_dir)).unwrap();
+        symlink(&outside, global_instructions_path(&data_dir)).unwrap();
+        let err = load_global_instructions_for_cli_sync(&data_dir).unwrap_err();
+        assert!(matches!(err, AgentInstructionsError::SymlinkRejected(_)));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn sync_instructions_creates_bak_backup_on_diff_and_marks_unchanged_when_identical() {
+        let root = temp_dir("sync-backup");
+        let home = root.join("home");
+        let claude_dir = home.join(".claude");
+        fs::create_dir_all(&claude_dir).unwrap();
+        let claude_md = claude_dir.join("CLAUDE.md");
+        fs::write(&claude_md, "Original user Claude instructions").unwrap();
+
+        let first = sync_instructions_to_installed_clis(
+            "Updated global instructions",
+            &home,
+            Some(&["claude".to_string()]),
+        );
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].status, "synced");
+        let backup = first[0].backup_path.as_ref().expect("backup path created");
+        assert!(backup.contains("CLAUDE.md.bak-"));
+        assert_eq!(fs::read_to_string(backup).unwrap(), "Original user Claude instructions");
+        assert_eq!(fs::read_to_string(&claude_md).unwrap(), "Updated global instructions");
+
+        let second = sync_instructions_to_installed_clis(
+            "Updated global instructions",
+            &home,
+            Some(&["claude".to_string()]),
+        );
+        assert_eq!(second.len(), 1);
+        assert_eq!(second[0].status, "unchanged");
+        assert_eq!(second[0].backup_path, None);
+
+        let oversized_file = fs::OpenOptions::new()
+            .write(true)
+            .truncate(true)
+            .open(&claude_md)
+            .unwrap();
+        oversized_file.set_len(MAX_INSTRUCTIONS_BYTES + 1).unwrap();
+        let oversized = sync_instructions_to_installed_clis(
+            "Updated global instructions",
+            &home,
+            Some(&["claude".to_string()]),
+        );
+        assert_eq!(oversized.len(), 1);
+        assert_eq!(oversized[0].status, "error");
+        assert!(
+            oversized[0]
+                .reason
+                .as_deref()
+                .is_some_and(|r| r.contains("exceeds"))
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+}

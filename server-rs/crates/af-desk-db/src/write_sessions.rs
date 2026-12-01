@@ -111,6 +111,7 @@ struct MutableSessionRow {
     progress: Option<String>,
     plan_mode: bool,
     archived_at: Option<String>,
+    start_meta: Option<String>,
 }
 
 fn ensure_session_mutable(
@@ -119,7 +120,7 @@ fn ensure_session_mutable(
 ) -> Result<MutableSessionRow, DbError> {
     let mut stmt = conn.prepare(
         "SELECT role, root_thread_id, title, status, provider, account_id, model, effort, \
-         autonomy, progress, plan_mode, archived_at FROM sessions WHERE id = ?1 LIMIT 1",
+         autonomy, progress, plan_mode, archived_at, start_meta FROM sessions WHERE id = ?1 LIMIT 1",
     )?;
     let row = stmt
         .query_row([session_id], |r| {
@@ -136,6 +137,7 @@ fn ensure_session_mutable(
                 progress: r.get(9)?,
                 plan_mode: r.get::<_, i64>(10)? != 0,
                 archived_at: r.get(11)?,
+                start_meta: r.get(12)?,
             })
         })
         .optional()?;
@@ -473,11 +475,27 @@ pub(crate) fn create_session_on_conn(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToString::to_string);
-    let autonomy = input
-        .get("autonomy")
-        .and_then(Value::as_str)
-        .unwrap_or("supervised")
-        .to_string();
+    let unattended = crate::settings::is_unattended_session_input(input);
+    let explicit_autonomy =
+        crate::settings::normalize_autonomy_level(input.get("autonomy").and_then(Value::as_str));
+    let fallback_autonomy = if unattended { "supervised" } else { "auto" };
+    let autonomy = explicit_autonomy.unwrap_or(fallback_autonomy).to_string();
+    let raw_start_meta = input.get("startMeta").or_else(|| input.get("start_meta"));
+    let incoming_explicit = raw_start_meta
+        .and_then(|m| m.get("autonomyExplicit"))
+        .and_then(Value::as_bool);
+    let start_meta_val = if incoming_explicit.is_none() && explicit_autonomy.is_some() {
+        Some(crate::settings::with_autonomy_explicit_meta(
+            raw_start_meta,
+            true,
+        ))
+    } else {
+        raw_start_meta.filter(|v| !v.is_null()).cloned()
+    };
+    let start_meta_json = start_meta_val
+        .as_ref()
+        .map(serde_json::to_string)
+        .transpose()?;
     let status = input
         .get("status")
         .and_then(Value::as_str)
@@ -521,8 +539,8 @@ pub(crate) fn create_session_on_conn(
     tx.execute(
         "INSERT INTO sessions (id, project_id, role, parent_session_id, started_by, \
          purpose, work_key, scope, title, provider, model, effort, autonomy, status, \
-         cwd, root_thread_id, created_at, updated_at, plan_mode, forked_from, account_id, issue) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?17, ?18, ?19, ?20, ?21)",
+         cwd, root_thread_id, created_at, updated_at, plan_mode, forked_from, account_id, issue, start_meta) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?17, ?18, ?19, ?20, ?21, ?22)",
         params![
             id,
             project_id,
@@ -544,7 +562,8 @@ pub(crate) fn create_session_on_conn(
             i64::from(plan_mode),
             forked_from,
             account_id,
-            issue_json
+            issue_json,
+            start_meta_json
         ],
     )?;
     tx.execute(
@@ -639,11 +658,23 @@ impl DeskDb {
                     current.effort,
                     None,
                 )?;
-                let autonomy = patch_clone
-                    .get("autonomy")
-                    .and_then(Value::as_str)
+                let patched_autonomy = crate::settings::normalize_autonomy_level(
+                    patch_clone.get("autonomy").and_then(Value::as_str),
+                );
+                let autonomy = patched_autonomy
                     .map(ToString::to_string)
                     .unwrap_or(current.autonomy);
+                let start_meta = if patched_autonomy.is_some() {
+                    let existing = current
+                        .start_meta
+                        .as_deref()
+                        .and_then(|raw| serde_json::from_str::<Value>(raw).ok());
+                    Some(serde_json::to_string(
+                        &crate::settings::with_autonomy_explicit_meta(existing.as_ref(), true),
+                    )?)
+                } else {
+                    current.start_meta
+                };
                 let progress = patch_clone
                     .get("progress")
                     .and_then(Value::as_str)
@@ -657,7 +688,7 @@ impl DeskDb {
                     "UPDATE sessions SET title = ?2, status = ?3, provider = ?4, account_id = ?5, \
                      model = ?6, effort = ?7, autonomy = ?8, progress = ?9, plan_mode = ?10, \
                      resume_token = CASE WHEN ?11 != 0 THEN NULL ELSE resume_token END, \
-                     updated_at = ?12 WHERE id = ?1",
+                     start_meta = ?12, updated_at = ?13 WHERE id = ?1",
                     params![
                         sid,
                         title,
@@ -670,6 +701,7 @@ impl DeskDb {
                         progress,
                         i64::from(plan_mode),
                         i64::from(provider_changed),
+                        start_meta,
                         now
                     ],
                 )?;
@@ -1710,6 +1742,31 @@ impl DeskDb {
             .and_then(Value::as_str)
             .map(ToString::to_string)
             .or_else(|| source.title.clone().map(|t| format!("{t} (fork)")));
+        let body_autonomy =
+            crate::settings::normalize_autonomy_level(body.get("autonomy").and_then(Value::as_str));
+        let raw_body_meta = body.get("startMeta").or_else(|| body.get("start_meta"));
+        let body_explicit_flag = raw_body_meta
+            .and_then(|m| m.get("autonomyExplicit"))
+            .and_then(Value::as_bool);
+        let source_explicit = source
+            .start_meta
+            .as_ref()
+            .and_then(|m| m.get("autonomyExplicit"))
+            .and_then(Value::as_bool)
+            == Some(true);
+        let (autonomy, autonomy_explicit) =
+            if let Some(explicit) = body_autonomy.filter(|_| body_explicit_flag != Some(false)) {
+                (explicit.to_string(), true)
+            } else if source_explicit {
+                (source.autonomy.clone(), true)
+            } else {
+                (
+                    body_autonomy.unwrap_or(source.autonomy.as_str()).to_string(),
+                    false,
+                )
+            };
+        let start_meta =
+            crate::settings::with_autonomy_explicit_meta(raw_body_meta, autonomy_explicit);
         let input = json!({
             "projectId": source.project_id,
             "role": source.role,
@@ -1721,7 +1778,8 @@ impl DeskDb {
             "provider": body.get("provider").and_then(Value::as_str).unwrap_or(&source.provider),
             "model": body.get("model").and_then(Value::as_str).or(source.model.as_deref()),
             "effort": source.effort,
-            "autonomy": source.autonomy,
+            "autonomy": autonomy,
+            "startMeta": start_meta,
             "status": "idle",
             "cwd": source.cwd,
             "forkedFrom": source_id,
@@ -3175,5 +3233,88 @@ mod tests {
 
         let after_without_queue = db.get_session(&sess_without_queue.id).expect("load idle");
         assert_eq!(after_without_queue.status, "idle");
+    }
+
+    #[test]
+    fn fork_session_preserves_inheritance_unless_source_or_request_is_explicit() {
+        let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("open db");
+        let (proj, _) = db
+            .create_project(&json!({ "name": "ForkProj", "path": "/tmp/fork-proj" }))
+            .expect("create project");
+
+        let (inherited_src, _) = db
+            .create_session(&json!({
+                "projectId": proj.id,
+                "provider": "claude",
+                "autonomy": "auto",
+                "startMeta": { "autonomyExplicit": false },
+                "cwd": "/tmp/fork-proj"
+            }))
+            .expect("create inherited source");
+        let (forked_inherited, _) = db
+            .fork_session(&inherited_src.id, &json!({}))
+            .expect("fork inherited source");
+        assert_eq!(forked_inherited.autonomy, "auto");
+        assert_eq!(
+            forked_inherited
+                .start_meta
+                .as_ref()
+                .and_then(|m| m.get("autonomyExplicit"))
+                .and_then(serde_json::Value::as_bool),
+            Some(false)
+        );
+
+        let (forked_resolved_override, _) = db
+            .fork_session(
+                &inherited_src.id,
+                &json!({ "autonomy": "read_only", "startMeta": { "autonomyExplicit": false } }),
+            )
+            .expect("fork inherited source with resolved read_only");
+        assert_eq!(forked_resolved_override.autonomy, "read_only");
+        assert_eq!(
+            forked_resolved_override
+                .start_meta
+                .as_ref()
+                .and_then(|m| m.get("autonomyExplicit"))
+                .and_then(serde_json::Value::as_bool),
+            Some(false)
+        );
+
+        let (forked_explicit_req, _) = db
+            .fork_session(&inherited_src.id, &json!({ "autonomy": "supervised" }))
+            .expect("fork with explicit request autonomy");
+        assert_eq!(forked_explicit_req.autonomy, "supervised");
+        assert_eq!(
+            forked_explicit_req
+                .start_meta
+                .as_ref()
+                .and_then(|m| m.get("autonomyExplicit"))
+                .and_then(serde_json::Value::as_bool),
+            Some(true)
+        );
+
+        let (explicit_src, _) = db
+            .create_session(&json!({
+                "projectId": proj.id,
+                "provider": "codex",
+                "autonomy": "read_only",
+                "cwd": "/tmp/fork-proj"
+            }))
+            .expect("create explicit source");
+        let (forked_from_explicit, _) = db
+            .fork_session(
+                &explicit_src.id,
+                &json!({ "autonomy": "full", "startMeta": { "autonomyExplicit": false } }),
+            )
+            .expect("fork explicit source preserves source autonomy");
+        assert_eq!(forked_from_explicit.autonomy, "read_only");
+        assert_eq!(
+            forked_from_explicit
+                .start_meta
+                .as_ref()
+                .and_then(|m| m.get("autonomyExplicit"))
+                .and_then(serde_json::Value::as_bool),
+            Some(true)
+        );
     }
 }

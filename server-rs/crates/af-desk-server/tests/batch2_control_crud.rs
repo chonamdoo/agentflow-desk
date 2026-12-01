@@ -855,3 +855,164 @@ async fn batch2_af_project_remove_reconciles_pending_cleanup_and_archives_by_pat
     state.release_lock();
     let _ = fs::remove_dir_all(&root);
 }
+
+#[tokio::test]
+async fn patch_project_autonomy_validates_and_drives_session_creation_inheritance() {
+    let root = temp_dir("proj-autonomy");
+    let data_dir = root.join("data");
+    let lock_dir = root.join("lock");
+    let repo_dir = root.join("repo");
+    fs::create_dir_all(&data_dir).expect("mkdir data");
+    fs::create_dir_all(repo_dir.join(".git")).expect("mkdir git");
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let port = listener.local_addr().expect("addr").port();
+    let cfg = Config {
+        host: "127.0.0.1".to_string(),
+        port,
+        token: TEST_TOKEN.to_string(),
+        version: "0.7.10-b2-autonomy".to_string(),
+        host_mode: HostMode::Normal,
+        headless_host: true,
+        instance_id: "inst-b2-autonomy".to_string(),
+        legacy_upstream: None,
+        shadow_log: None,
+        allowed_origins: Vec::new(),
+        resume_cmd: None,
+        lock_home: lock_dir,
+        data_dir: Some(data_dir.clone()),
+        web_dir: None,
+        migrations_dir: Some(migrations_dir()),
+    };
+    let state = Arc::new(
+        ServerState::from_config(cfg, port, None)
+            .await
+            .expect("from_config"),
+    );
+    let signals = ShutdownSignals::register().expect("signals");
+    let srv_state = Arc::clone(&state);
+    let srv_task = tokio::spawn(async move {
+        let _ = serve_with_signals(listener, srv_state, signals).await;
+    });
+
+    let (st, created_proj) = send_req(
+        port,
+        "POST",
+        "/api/projects",
+        Some(&json!({ "path": repo_dir.display().to_string(), "name": "AutonomyProj" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let pid = created_proj["project"]["id"]
+        .as_str()
+        .expect("pid")
+        .to_string();
+    assert_eq!(created_proj["project"]["autonomy"], Value::Null);
+    assert_eq!(created_proj["project"]["autonomyMode"], "assisted");
+
+    let (st, bad_patch) = send_req(
+        port,
+        "PATCH",
+        &format!("/api/projects/{pid}"),
+        Some(&json!({ "autonomy": "assisted" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    assert_eq!(bad_patch["error"]["code"], "invalid_autonomy");
+
+    let (st, sess_default) = send_req(
+        port,
+        "POST",
+        "/api/sessions",
+        Some(&json!({ "projectId": pid, "provider": "codex" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    assert_eq!(sess_default["session"]["autonomy"], "auto");
+
+    let (st, patched_sup) = send_req(
+        port,
+        "PATCH",
+        &format!("/api/projects/{pid}"),
+        Some(&json!({ "autonomy": "supervised" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(patched_sup["autonomy"], "supervised");
+
+    let (st, sess_sup) = send_req(
+        port,
+        "POST",
+        "/api/sessions",
+        Some(&json!({ "projectId": pid, "provider": "codex" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    assert_eq!(sess_sup["session"]["autonomy"], "supervised");
+
+    let (st, patched_full) = send_req(
+        port,
+        "PATCH",
+        &format!("/api/projects/{pid}"),
+        Some(&json!({ "autonomy": "full" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(patched_full["autonomy"], "full");
+
+    let (st, sess_full) = send_req(
+        port,
+        "POST",
+        "/api/sessions",
+        Some(&json!({ "projectId": pid, "provider": "claude" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    assert_eq!(sess_full["session"]["autonomy"], "full");
+
+    let (st, patched_ro) = send_req(
+        port,
+        "PATCH",
+        &format!("/api/projects/{pid}"),
+        Some(&json!({ "autonomy": "read_only" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(patched_ro["autonomy"], "read_only");
+
+    let (st, sess_ro) = send_req(
+        port,
+        "POST",
+        "/api/sessions",
+        Some(&json!({ "projectId": pid, "provider": "codex" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    assert_eq!(sess_ro["session"]["autonomy"], "read_only");
+
+    let (st, patched_null) = send_req(
+        port,
+        "PATCH",
+        &format!("/api/projects/{pid}"),
+        Some(&json!({ "autonomy": null })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(patched_null["autonomy"], Value::Null);
+
+    let (st, sess_reset) = send_req(
+        port,
+        "POST",
+        "/api/sessions",
+        Some(&json!({ "projectId": pid, "provider": "claude" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    assert_eq!(sess_reset["session"]["autonomy"], "auto");
+
+    srv_task.abort();
+    state.release_lock();
+    let _ = fs::remove_dir_all(&root);
+}
