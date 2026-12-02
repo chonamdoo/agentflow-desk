@@ -26,6 +26,7 @@ struct UnifiedComposerModelConfig {
 
 struct UnifiedChatComposer: View {
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.scenePhase) private var scenePhase
     @StateObject private var voiceController = ComposerVoiceController()
     @Binding var text: String
     let placeholder: String
@@ -103,7 +104,7 @@ struct UnifiedChatComposer: View {
                     .onChange(of: text) { _, updated in
                         voiceController.handleManualEdit(updatedText: updated)
                     }
-                    .environment(\.isEnabled, !isInputDisabled)
+                    .composerDisabled(isInputDisabled)
                     .font(AgentFlowFont.body)
                     .foregroundStyle(palette.fg)
                     .padding(.horizontal, AgentFlowSpace.u1)
@@ -146,7 +147,7 @@ struct UnifiedChatComposer: View {
                                 currentModel: modelConfig.currentModel,
                                 selection: modelConfig.selection
                             )
-                            .environment(\.isEnabled, !modelConfig.isDisabled)
+                            .composerDisabled(modelConfig.isDisabled)
                         } else {
                             ComposerModelChipLabel(
                                 title: modelConfig.selection.wrappedValue?.label
@@ -162,7 +163,7 @@ struct UnifiedChatComposer: View {
 
                     HStack(spacing: AgentFlowSpace.u1) {
                         VoiceMicButton(
-                            isListening: voiceController.state.isListening,
+                            isListening: voiceController.state.isActive,
                             isDisabled: isInputDisabled || isSending,
                             identifier: voiceButtonIdentifier,
                             onTap: {
@@ -193,7 +194,7 @@ struct UnifiedChatComposer: View {
                                 .contentShape(Circle())
                         }
                         .buttonStyle(TactilePillButtonStyle())
-                        .environment(\.isEnabled, canSend)
+                        .composerDisabled(!canSend)
                         .accessibilityLabel("보내기")
                         .accessibilityIdentifier(sendButtonIdentifier)
                     }
@@ -211,6 +212,11 @@ struct UnifiedChatComposer: View {
         .padding(.horizontal, AgentFlowSpace.u4)
         .padding(.top, AgentFlowSpace.u1)
         .padding(.bottom, AgentFlowSpace.u2)
+        .onChange(of: scenePhase) { _, newPhase in
+            if newPhase != .active {
+                voiceController.stopListening()
+            }
+        }
         .onDisappear {
             voiceController.stopListening()
         }

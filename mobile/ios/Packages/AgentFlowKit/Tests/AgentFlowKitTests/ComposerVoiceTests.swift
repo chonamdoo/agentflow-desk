@@ -80,38 +80,51 @@ final class ComposerVoiceTests: XCTestCase {
         }
     }
 
-    func testComposerVoiceStateDerivedProperties() {
+    func testComposerVoiceStateDerivedPropertiesIncludeStarting() {
         let idle = ComposerVoiceState.idle()
         XCTAssertFalse(idle.isListening)
+        XCTAssertFalse(idle.isActive)
         XCTAssertNil(idle.bannerMessage)
         XCTAssertFalse(idle.canOpenSettings)
         XCTAssertFalse(idle.isErrorTone)
 
+        let starting = ComposerVoiceState.starting
+        XCTAssertFalse(starting.isListening)
+        XCTAssertTrue(starting.isActive)
+        XCTAssertNil(starting.bannerMessage)
+        XCTAssertFalse(starting.canOpenSettings)
+        XCTAssertFalse(starting.isErrorTone)
+
         let idleNotice = ComposerVoiceState.idle(notice: "음성이 들리지 않았어요.")
         XCTAssertFalse(idleNotice.isListening)
+        XCTAssertFalse(idleNotice.isActive)
         XCTAssertEqual(idleNotice.bannerMessage, "음성이 들리지 않았어요.")
         XCTAssertFalse(idleNotice.canOpenSettings)
         XCTAssertFalse(idleNotice.isErrorTone)
 
         let listening = ComposerVoiceState.listening(partialText: "테스트")
         XCTAssertTrue(listening.isListening)
+        XCTAssertTrue(listening.isActive)
         XCTAssertNil(listening.bannerMessage)
         XCTAssertFalse(listening.canOpenSettings)
 
         let denied = ComposerVoiceState.permissionDenied(message: "권한이 꺼져 있어요.", canOpenSettings: true)
         XCTAssertFalse(denied.isListening)
+        XCTAssertFalse(denied.isActive)
         XCTAssertEqual(denied.bannerMessage, "권한이 꺼져 있어요.")
         XCTAssertTrue(denied.canOpenSettings)
         XCTAssertTrue(denied.isErrorTone)
 
         let unavailable = ComposerVoiceState.unavailable(message: "사용할 수 없어요.")
         XCTAssertFalse(unavailable.isListening)
+        XCTAssertFalse(unavailable.isActive)
         XCTAssertEqual(unavailable.bannerMessage, "사용할 수 없어요.")
         XCTAssertFalse(unavailable.canOpenSettings)
         XCTAssertFalse(unavailable.isErrorTone)
 
         let error = ComposerVoiceState.error(message: "문제가 생겼어요.")
         XCTAssertFalse(error.isListening)
+        XCTAssertFalse(error.isActive)
         XCTAssertEqual(error.bannerMessage, "문제가 생겼어요.")
         XCTAssertFalse(error.canOpenSettings)
         XCTAssertTrue(error.isErrorTone)
@@ -126,30 +139,76 @@ final class ComposerVoiceTests: XCTestCase {
         XCTAssertFalse(VoiceAudioFormatGuard.isValid(sampleRate: .infinity, channelCount: 1))
     }
 
-    @MainActor
-    func testVoiceUiViewsConstructCleanly() {
-        let micIdle = VoiceMicButton(
-            isListening: false,
-            isDisabled: false,
-            identifier: "composer-voice-mic",
-            onTap: {}
-        )
-        let micActive = VoiceMicButton(
-            isListening: true,
-            isDisabled: false,
-            identifier: "composer-voice-mic",
-            onTap: {}
-        )
-        let strip = VoiceListeningStrip(onStop: {})
-        let banner = VoiceStatusBanner(
-            state: .permissionDenied(message: "마이크 권한이 꺼져 있어요.", canOpenSettings: true),
-            onOpenSettings: {},
-            onDismiss: {}
-        )
+    func testVoiceSessionGateEnforcesGenerationIsolationSequenceOrderAndManualEditDetection() {
+        var gate = VoiceSessionGate()
+        let firstGen = gate.beginSession(baseText: "기존")
+        XCTAssertTrue(gate.isCurrent(generation: firstGen))
 
-        XCTAssertNotNil(micIdle.body)
-        XCTAssertNotNil(micActive.body)
-        XCTAssertNotNil(strip.body)
-        XCTAssertNotNil(banner.body)
+        let firstPartial = gate.acceptTranscript(
+            spoken: "하나",
+            isFinal: false,
+            sequence: 2,
+            generation: firstGen
+        )
+        XCTAssertEqual(firstPartial?.mergedText, "기존 하나")
+        XCTAssertFalse(gate.shouldCancelForManualEdit(updatedText: "기존 하나", isActive: true))
+        XCTAssertTrue(gate.shouldCancelForManualEdit(updatedText: "기존 하나 직접 수정", isActive: true))
+        XCTAssertFalse(gate.shouldCancelForManualEdit(updatedText: "기존 하나 직접 수정", isActive: false))
+
+        let outOfOrderPartial = gate.acceptTranscript(
+            spoken: "이전 결과",
+            isFinal: false,
+            sequence: 1,
+            generation: firstGen
+        )
+        XCTAssertNil(outOfOrderPartial)
+
+        let finalResult = gate.acceptTranscript(
+            spoken: "하나 둘",
+            isFinal: true,
+            sequence: 3,
+            generation: firstGen
+        )
+        XCTAssertEqual(finalResult?.mergedText, "기존 하나 둘")
+        XCTAssertEqual(finalResult?.isFinal, true)
+        XCTAssertFalse(gate.isCurrent(generation: firstGen))
+
+        let staleAfterFinal = gate.acceptTranscript(
+            spoken: "늦은 콜백",
+            isFinal: false,
+            sequence: 4,
+            generation: firstGen
+        )
+        XCTAssertNil(staleAfterFinal)
+
+        let secondGen = gate.beginSession(baseText: "새 세션")
+        XCTAssertNotEqual(firstGen, secondGen)
+        _ = gate.invalidate()
+        XCTAssertFalse(gate.isCurrent(generation: secondGen))
+        XCTAssertNil(
+            gate.acceptTranscript(
+                spoken: "중지 후 도착",
+                isFinal: false,
+                sequence: 1,
+                generation: secondGen
+            )
+        )
+    }
+
+    @MainActor
+    func testVoiceControllerDismissAndStopLifecycleTransitions() {
+        let controller = ComposerVoiceController()
+        XCTAssertEqual(controller.state, .idle())
+
+        var editedValues: [String] = []
+        controller.toggleListening(currentText: "안녕") { editedValues.append($0) }
+        XCTAssertEqual(controller.state, .unavailable(message: "이 기기에서는 음성 인식을 사용할 수 없어요."))
+        XCTAssertTrue(editedValues.isEmpty)
+
+        controller.dismissBanner()
+        XCTAssertEqual(controller.state, .idle())
+
+        controller.stopListening()
+        XCTAssertEqual(controller.state, .idle())
     }
 }

@@ -306,6 +306,7 @@ public struct EditRoomMembersSheetView: View {
 /// `@bot` mention composer, follow-up messaging after `COMPLETED`, member editing, and stop control.
 public struct RoomDetailView: View {
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.scenePhase) private var scenePhase
     private let roomId: String
     private let initialRoomName: String
     private let store: RoomDetailStore
@@ -725,7 +726,7 @@ public struct RoomDetailView: View {
                 .accessibilityIdentifier("room-composer-field")
 
                 VoiceMicButton(
-                    isListening: voiceController.state.isListening,
+                    isListening: voiceController.state.isActive,
                     isDisabled: !canMutate || !(room?.canSendMessage ?? true) || store.state.isSending,
                     identifier: "room-composer-voice-mic",
                     onTap: {
@@ -759,6 +760,11 @@ public struct RoomDetailView: View {
         .background(palette.s2, ignoresSafeAreaEdges: .bottom)
         .overlay(alignment: .top) {
             Rectangle().fill(palette.line2).frame(height: 0.5)
+        }
+        .onChange(of: scenePhase) { _, newPhase in
+            if newPhase != .active {
+                voiceController.stopListening()
+            }
         }
         .onDisappear {
             voiceController.stopListening()

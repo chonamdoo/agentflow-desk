@@ -1,8 +1,12 @@
 package com.agentflow.mobile
 
+import android.app.Activity
 import android.os.Build
 import android.speech.SpeechRecognizer
+import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateOf
 import com.agentflow.mobile.ui.components.AndroidSpeechBackend
+import com.agentflow.mobile.ui.components.VoiceInputController
 import com.agentflow.mobile.ui.components.VoiceInputState
 import com.agentflow.mobile.ui.components.bannerMessage
 import com.agentflow.mobile.ui.components.canOpenSettings
@@ -100,23 +104,40 @@ class VoiceInputHelpersTest {
     }
 
     @Test
-    fun resolvePermissionDeniedStateTracksPermanentDenialAndOffersSettings() {
-        val firstDenial = resolvePermissionDeniedState(
-            shouldShowRationale = true,
-            hasRequestedBefore = true,
+    fun resolvePermissionDeniedStateDistinguishesDismissalFirstDenialAndPermanentDenial() {
+        val firstDismissedWithoutRationale = resolvePermissionDeniedState(
+            shouldShowRationaleBefore = false,
+            shouldShowRationaleAfter = false,
+            hadPriorDenial = false,
         )
-        assertFalse(firstDenial.isPermanentDenial)
-        assertTrue(firstDenial.canOpenSettings)
-        assertTrue(firstDenial.isErrorTone)
-        assertTrue(firstDenial.message.contains("마이크 권한"))
+        assertFalse(firstDismissedWithoutRationale.isPermanentDenial)
+        assertTrue(firstDismissedWithoutRationale.canOpenSettings)
 
-        val permanentDenial = resolvePermissionDeniedState(
-            shouldShowRationale = false,
-            hasRequestedBefore = true,
+        val firstExplicitDenial = resolvePermissionDeniedState(
+            shouldShowRationaleBefore = false,
+            shouldShowRationaleAfter = true,
+            hadPriorDenial = false,
         )
-        assertTrue(permanentDenial.isPermanentDenial)
-        assertTrue(permanentDenial.canOpenSettings)
-        assertTrue(permanentDenial.message.contains("설정"))
+        assertFalse(firstExplicitDenial.isPermanentDenial)
+        assertTrue(firstExplicitDenial.canOpenSettings)
+        assertTrue(firstExplicitDenial.isErrorTone)
+        assertTrue(firstExplicitDenial.message.contains("마이크 권한"))
+
+        val permanentAfterPriorDenial = resolvePermissionDeniedState(
+            shouldShowRationaleBefore = true,
+            shouldShowRationaleAfter = false,
+            hadPriorDenial = true,
+        )
+        assertTrue(permanentAfterPriorDenial.isPermanentDenial)
+        assertTrue(permanentAfterPriorDenial.canOpenSettings)
+        assertTrue(permanentAfterPriorDenial.message.contains("설정"))
+
+        val permanentDetectedViaPriorDenialState = resolvePermissionDeniedState(
+            shouldShowRationaleBefore = false,
+            shouldShowRationaleAfter = false,
+            hadPriorDenial = true,
+        )
+        assertTrue(permanentDetectedViaPriorDenialState.isPermanentDenial)
     }
 
     @Test
@@ -148,15 +169,84 @@ class VoiceInputHelpersTest {
     }
 
     @Test
-    fun voiceInputStatePropertiesReflectIdleAndListening() {
-        val idle = VoiceInputState.Idle()
-        assertFalse(idle.isListening)
-        assertNull(idle.bannerMessage)
-        assertFalse(idle.canOpenSettings)
+    fun controllerTracksPriorDenialAndIgnoresLateIntentResultAfterStop() {
+        var currentText = "기존 입력"
+        val emitted = mutableListOf<String>()
+        var requestedPermission: String? = null
+        var rationaleValue = false
+        val savedBaseText = mutableStateOf("")
+        val savedPriorDenial = mutableStateOf(false)
+        val savedPendingIntentToken = mutableLongStateOf(0L)
 
-        val listening = VoiceInputState.Listening(partialText = "테스트")
-        assertTrue(listening.isListening)
-        assertNull(listening.bannerMessage)
-        assertFalse(listening.canOpenSettings)
+        val controller = VoiceInputController(
+            context = null,
+            readCurrentText = { currentText },
+            emitText = {
+                currentText = it
+                emitted += it
+            },
+            launchPermissionRequest = { requestedPermission = it },
+            launchSpeechIntent = {},
+            savedBaseText = savedBaseText,
+            savedPriorDenial = savedPriorDenial,
+            savedPendingIntentToken = savedPendingIntentToken,
+            checkRecordPermission = { false },
+            readShouldShowRationale = { rationaleValue },
+        )
+
+        controller.toggleListening()
+        assertEquals(android.Manifest.permission.RECORD_AUDIO, requestedPermission)
+
+        rationaleValue = true
+        controller.onPermissionResult(granted = false)
+        val firstDenied = controller.state as VoiceInputState.PermissionDenied
+        assertFalse(firstDenied.isPermanentDenial)
+        assertTrue(savedPriorDenial.value)
+
+        controller.toggleListening()
+        rationaleValue = false
+        controller.onPermissionResult(granted = false)
+        val secondDenied = controller.state as VoiceInputState.PermissionDenied
+        assertTrue(secondDenied.isPermanentDenial)
+
+        controller.dismissBanner()
+        assertEquals(VoiceInputState.Idle(), controller.state)
+
+        val token = controller.beginIntentFallbackForTesting("기존 입력")
+        assertTrue(token > 0L)
+        assertTrue(controller.state.isListening)
+
+        controller.stopListening()
+        assertEquals(VoiceInputState.Idle(), controller.state)
+        assertEquals(0L, savedPendingIntentToken.longValue)
+
+        controller.onSpeechIntentSpoken(resultCode = Activity.RESULT_OK, spoken = "늦게 도착한 음성")
+        assertTrue(emitted.isEmpty())
+        assertEquals("기존 입력", currentText)
+
+        controller.beginIntentFallbackForTesting("기존 입력")
+        controller.onSpeechIntentSpoken(resultCode = Activity.RESULT_OK, spoken = "정상 음성")
+        assertEquals(listOf("기존 입력 정상 음성"), emitted)
+        assertEquals(VoiceInputState.Idle(), controller.state)
+    }
+
+    @Test
+    fun controllerCancelsListeningOnManualEditWithoutLosingStateIntegrity() {
+        val controller = VoiceInputController(
+            context = null,
+            readCurrentText = { "초기" },
+            emitText = {},
+            launchPermissionRequest = {},
+            launchSpeechIntent = {},
+        )
+        controller.beginIntentFallbackForTesting("초기")
+        assertTrue(controller.state.isListening)
+
+        controller.dismissBanner()
+        assertTrue(controller.state.isListening)
+
+        controller.cancelForManualEdit()
+        assertFalse(controller.state.isListening)
+        assertNull(controller.state.bannerMessage)
     }
 }
