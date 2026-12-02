@@ -1254,6 +1254,26 @@ printf '%s\n' '{"result":"Fixture bot reply"}'
     assert_eq!(st, StatusCode::BAD_REQUEST);
     assert_eq!(qa_missing_sha["error"]["code"], "artifact_unverified");
 
+    let (st, qa_wrong_sha) = http_req(
+        port,
+        token,
+        Method::POST,
+        "/api/qa-evidence",
+        Some(json!({
+            "projectId": proj.id,
+            "layer": "release_build",
+            "artifacts": [{
+                "artifactId": "wrong-sha",
+                "mimeType": "image/png",
+                "relativePath": "shots/after.png",
+                "sha256": "0".repeat(64)
+            }]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    assert_eq!(qa_wrong_sha["error"]["code"], "artifact_unverified");
+
     let (st, qa_wrong_size) = http_req(
         port,
         token,
@@ -1378,6 +1398,19 @@ printf '%s\n' '{"result":"Fixture bot reply"}'
     .await;
     assert_eq!(st, StatusCode::NOT_FOUND);
     assert_eq!(missing_err["error"]["code"], "image_not_found");
+
+    fs::write(qa_root.join("shots/after.png"), b"\x89PNG\r\n\x1a\ntampered-bytes")
+        .expect("tamper png on disk");
+    let (st, tampered_err) = http_req(
+        port,
+        token,
+        Method::GET,
+        &format!("/api/qa-evidence/{qa_id}/image?artifactId=shot-after"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+    assert_eq!(tampered_err["error"]["code"], "artifact_unverified");
 
     let (st, _) = http_req(
         port,
