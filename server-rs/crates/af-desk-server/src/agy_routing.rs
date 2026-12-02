@@ -212,6 +212,21 @@ impl RoutingToolset {
     }
 }
 
+/// Returns the canonical MCP server catalog entry for all per-turn routing tools.
+pub fn routing_mcp_catalog_entry() -> Value {
+    let subagents = RoutingToolset::Subagents { slot_count: 1 }.tool_definition();
+    let room = RoutingToolset::Room(RoomRouteSpec {
+        handoff_targets: vec!["member".to_string()],
+        allow_complete: true,
+        allow_summary: true,
+    })
+    .tool_definition();
+    json!({
+        "server": ROUTING_SERVER_NAME,
+        "tools": [subagents, room],
+    })
+}
+
 fn reject_unknown_keys(args: &Map<String, Value>, allowed: &[&str]) -> Result<(), String> {
     match args.keys().find(|key| !allowed.contains(&key.as_str())) {
         Some(key) => Err(format!("unknown argument `{key}`")),
