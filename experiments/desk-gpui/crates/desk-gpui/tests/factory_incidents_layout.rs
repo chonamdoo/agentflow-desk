@@ -443,11 +443,116 @@ fn run_checks(window: &mut Window, cx: &mut App) -> Vec<String> {
             "long Korean Vision line did not soft-wrap taller at narrow width: narrow={narrow_ed_h:.1} wide={wide_ed_h:.1}"
         ));
     }
-    let hit_idx = pane.update(cx, |p, cx| {
-        p.character_index_for_point(point(px(40.0), px(24.0)), window, cx)
+    pane.update(cx, |p, cx| {
+        p.seed_fixtures(None, None, "", None);
+        p.open_vision_editor(window, cx);
     });
-    if hit_idx.is_none() {
-        failures.push("character_index_for_point returned None for active Vision editor".to_string());
+    let empty_hit_div = pane.update(cx, |p, cx| {
+        p.render_vision_tab(window, ThemePalette::for_mode(ThemeMode::Dark), cx)
+    });
+    let _ = measure_direct_children(empty_hit_div, 720.0, window, cx);
+    let empty_origin = pane
+        .update(cx, |p, cx| p.bounds_for_range(0..0, Bounds::default(), window, cx))
+        .expect("empty vision caret bounds")
+        .origin;
+    let empty_hit = pane.update(cx, |p, cx| {
+        p.character_index_for_point(
+            point(empty_origin.x + px(40.0), empty_origin.y + px(4.0)),
+            window,
+            cx,
+        )
+    });
+    if empty_hit != Some(0) {
+        failures.push(format!(
+            "empty Vision character_index_for_point expected Some(0), got {empty_hit:?}"
+        ));
+    }
+
+    let korean_multiline = "가나다라\n마바";
+    pane.update(cx, |p, cx| {
+        p.seed_fixtures(None, None, korean_multiline, None);
+        p.open_vision_editor(window, cx);
+        p.replace_text_in_range(Some(0..0), "", window, cx);
+    });
+    let ko_hit_div = pane.update(cx, |p, cx| {
+        p.render_vision_tab(window, ThemePalette::for_mode(ThemeMode::Dark), cx)
+    });
+    let _ = measure_direct_children(ko_hit_div, 720.0, window, cx);
+    let ko_origin = pane
+        .update(cx, |p, cx| p.bounds_for_range(0..0, Bounds::default(), window, cx))
+        .expect("korean vision caret bounds")
+        .origin;
+    let ko_start = pane.update(cx, |p, cx| {
+        p.character_index_for_point(point(ko_origin.x, ko_origin.y + px(4.0)), window, cx)
+    });
+    let ko_line1_end = pane.update(cx, |p, cx| {
+        p.character_index_for_point(
+            point(ko_origin.x + px(400.0), ko_origin.y + px(4.0)),
+            window,
+            cx,
+        )
+    });
+    let ko_line2_end = pane.update(cx, |p, cx| {
+        p.character_index_for_point(
+            point(ko_origin.x + px(400.0), ko_origin.y + px(24.0)),
+            window,
+            cx,
+        )
+    });
+    if ko_start != Some(0) {
+        failures.push(format!(
+            "Korean Vision start click expected Some(0), got {ko_start:?}"
+        ));
+    }
+    if ko_line1_end != Some(4) {
+        failures.push(format!(
+            "Korean Vision line1 end expected Some(4) UTF-16 (not 12 UTF-8 / 0), got {ko_line1_end:?}"
+        ));
+    }
+    if ko_line2_end != Some(7) {
+        failures.push(format!(
+            "Korean Vision line2 end expected Some(7) UTF-16 (not 19 UTF-8), got {ko_line2_end:?}"
+        ));
+    }
+
+    let trailing_nl = "가\n";
+    pane.update(cx, |p, cx| {
+        p.seed_fixtures(None, None, trailing_nl, None);
+        p.open_vision_editor(window, cx);
+        p.replace_text_in_range(Some(0..0), "", window, cx);
+    });
+    let nl_hit_div = pane.update(cx, |p, cx| {
+        p.render_vision_tab(window, ThemePalette::for_mode(ThemeMode::Dark), cx)
+    });
+    let _ = measure_direct_children(nl_hit_div, 720.0, window, cx);
+    let nl_origin = pane
+        .update(cx, |p, cx| p.bounds_for_range(0..0, Bounds::default(), window, cx))
+        .expect("trailing newline caret bounds")
+        .origin;
+    let nl_line1_end = pane.update(cx, |p, cx| {
+        p.character_index_for_point(
+            point(nl_origin.x + px(200.0), nl_origin.y + px(4.0)),
+            window,
+            cx,
+        )
+    });
+    let nl_trailing_hit = pane.update(cx, |p, cx| {
+        p.character_index_for_point(
+            point(nl_origin.x + px(4.0), nl_origin.y + px(24.0)),
+            window,
+            cx,
+        )
+    });
+    if nl_line1_end != Some(1) {
+        failures.push(format!(
+            "trailing-newline line1 end expected Some(1) UTF-16, got {nl_line1_end:?}"
+        ));
+    }
+    if nl_trailing_hit != Some(trailing_nl.encode_utf16().count()) {
+        failures.push(format!(
+            "trailing-newline empty second line click expected Some({}), got {nl_trailing_hit:?}",
+            trailing_nl.encode_utf16().count()
+        ));
     }
 
     for theme in [ThemeMode::Dark, ThemeMode::Light] {

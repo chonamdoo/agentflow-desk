@@ -220,7 +220,10 @@ pub fn format_factory_error(raw: &str) -> FactoryBannerError {
         .split_once(':')
         .is_some_and(|(prefix, _)| {
             let p = prefix.trim();
-            !p.is_empty() && p.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b' ' | b'_' | b'-'))
+            !p.is_empty()
+                && p.bytes().any(|b| b.is_ascii_alphabetic())
+                && p.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b' ' | b'_' | b'-'))
         });
     let looks_raw_protocol = lower.contains("http")
         || lower.contains("status")
@@ -242,7 +245,6 @@ pub fn format_factory_error(raw: &str) -> FactoryBannerError {
     }
 }
 
-/// Preserves existing Vision text and appends only missing required sections (or fills the starter template when empty).
 pub fn merge_vision_starter_template(existing: &str) -> (String, usize) {
     if existing.trim().is_empty() {
         return (VISION_STARTER_TEMPLATE.to_string(), 5);
@@ -272,7 +274,6 @@ pub fn merge_vision_starter_template(existing: &str) -> (String, usize) {
     (merged, added)
 }
 
-/// Moves a UTF-8 byte cursor vertically by `delta_lines` across `\n`-delimited lines, preserving character column.
 pub fn move_cursor_vertical(text: &str, cursor_utf8: usize, delta_lines: isize) -> usize {
     if text.is_empty() || delta_lines == 0 {
         return floor_char_boundary(text, cursor_utf8);
@@ -3400,13 +3401,15 @@ impl gpui::Element for FiFieldHook {
         let marked = self.marked.clone();
         let layout_id = window.request_measured_layout(style, move |known, available, window, _| {
             let width = match known.width {
-                Some(w) => w,
+                Some(w) => w.max(px(120.0)),
                 None => match available.width {
-                    AvailableSpace::Definite(w) => w,
-                    AvailableSpace::MinContent | AvailableSpace::MaxContent => px(720.0),
+                    AvailableSpace::Definite(w) => w.max(px(120.0)),
+                    AvailableSpace::MinContent => {
+                        return size(px(0.0), px(VISION_MIN_CONTENT_HEIGHT_PX));
+                    }
+                    AvailableSpace::MaxContent => px(720.0),
                 },
-            }
-            .max(px(120.0));
+            };
             let font = if is_empty {
                 gpui::font(type_scale::FONT_SANS)
             } else {
@@ -3776,6 +3779,10 @@ mod tests {
         let plain_ko = super::format_factory_error("활성 프로젝트를 먼저 선택해 주세요.");
         assert_eq!(plain_ko.kind, super::FactoryErrorKind::General);
         assert_eq!(plain_ko.message, "활성 프로젝트를 먼저 선택해 주세요.");
+
+        let timestamp_ko = super::format_factory_error("14:00 이후 다시 시도해 주세요.");
+        assert_eq!(timestamp_ko.kind, super::FactoryErrorKind::General);
+        assert_eq!(timestamp_ko.message, "14:00 이후 다시 시도해 주세요.");
     }
 
     #[test]
