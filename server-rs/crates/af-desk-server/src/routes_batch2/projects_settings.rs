@@ -68,7 +68,9 @@ pub async fn handle(
             if let Some(parent) = target_dir.parent() {
                 let _ = fs::create_dir_all(parent);
             }
-            let out = Command::new("git")
+            let mut git_cmd = Command::new("git");
+            crate::publish_credential::strip_publish_credential_env(&mut git_cmd);
+            let out = git_cmd
                 .args(["clone", "--", url, &target_dir.display().to_string()])
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())

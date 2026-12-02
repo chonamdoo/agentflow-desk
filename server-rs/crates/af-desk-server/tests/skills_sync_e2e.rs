@@ -236,6 +236,7 @@ impl Env {
             ),
             version: "0.0.0-test".to_string(),
             instance_id: "skills-sync-e2e".to_string(),
+            attach_port: None,
             headless_host: false,
             host_mode: HostMode::Normal,
             resume_cmd: None,

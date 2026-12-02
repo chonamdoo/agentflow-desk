@@ -153,6 +153,7 @@ async fn start_test_server(
         token: TEST_TOKEN.to_string(),
         version: "0.7.10-sec".to_string(),
         host_mode: HostMode::Normal,
+        attach_port: None,
         headless_host: true,
         instance_id: format!("inst-{label}"),
         legacy_upstream: None,

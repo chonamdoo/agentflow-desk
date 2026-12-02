@@ -97,6 +97,7 @@ async fn spawn_test_server(root: &Path, isolate_setup_path: Option<PathBuf>) -> 
         migrations_dir: Some(migrations_dir()),
         version: "0.2.0-conformance".to_string(),
         instance_id: format!("conformance-{}", TEMP_SEQ.fetch_add(1, Ordering::Relaxed)),
+        attach_port: None,
         headless_host: true,
         host_mode: HostMode::Normal,
         resume_cmd: None,

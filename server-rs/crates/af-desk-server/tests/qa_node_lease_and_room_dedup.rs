@@ -108,6 +108,7 @@ async fn spawn_test_server(label: &str) -> (PathBuf, u16, Arc<ServerState>, toki
         token: TEST_TOKEN.to_string(),
         version: "0.7.10-qa-core".to_string(),
         host_mode: HostMode::Normal,
+        attach_port: None,
         headless_host: true,
         instance_id: "inst-qa-core".to_string(),
         legacy_upstream: None,

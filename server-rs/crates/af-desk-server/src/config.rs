@@ -7,12 +7,15 @@ use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 pub const DEFAULT_HOST: &str = "127.0.0.1";
+pub const DEFAULT_ATTACH_PORT: u16 = 4327;
 pub const DEFAULT_VERSION: &str = "0.7.10";
 pub const TOKEN_ENV_VAR: &str = "AFDESK_TOKEN";
+pub const ATTACH_PORT_ENV_VAR: &str = "AFDESK_ATTACH_PORT";
+pub const SSH_ATTACH_PORT_ENV_VAR: &str = "AFDESK_SSH_ATTACH_PORT";
 pub const DEFAULT_HOST_MODE_FILE: &str = "/run/afdesk/mode";
 pub const HOST_MODE_FILE_ENV_VAR: &str = "AFDESK_HOST_MODE_FILE";
 pub const HEADLESS_HOST_ENV_VAR: &str = "AFDESK_HEADLESS_HOST";
@@ -23,11 +26,14 @@ pub const LEGACY_HOME_ENV_VAR: &str = "AFDESK_LEGACY_HOME";
 pub const DATA_DIR_ENV_VAR: &str = "AFDESK_DATA_DIR";
 pub const WEB_DIR_ENV_VAR: &str = "AFDESK_WEB_DIR";
 pub const MIGRATIONS_DIR_ENV_VAR: &str = "AFDESK_MIGRATIONS_DIR";
+pub use crate::publish_credential::{
+    AFDESK_DATA_VOLUME_ROOT_ENV, CODEDEN_GIT_CREDENTIAL_FILE_ENV,
+};
 pub const MIN_TOKEN_CHARS: usize = 32;
 
 static INSTANCE_SEQ: AtomicU64 = AtomicU64::new(1);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum HostMode {
     Normal,
@@ -65,6 +71,7 @@ impl FromStr for HostMode {
 pub struct Config {
     pub host: String,
     pub port: u16,
+    pub attach_port: Option<u16>,
     pub token: String,
     pub version: String,
     pub host_mode: HostMode,
@@ -138,6 +145,7 @@ impl Config {
 
         let mut host = DEFAULT_HOST.to_string();
         let mut port: Option<u16> = None;
+        let mut cli_attach_port: Option<u16> = None;
         let mut token_file: Option<PathBuf> = None;
         let mut version = DEFAULT_VERSION.to_string();
         let mut explicit_host_mode: Option<HostMode> = None;
@@ -164,6 +172,13 @@ impl Config {
                         .parse::<u16>()
                         .map_err(|_| ConfigError::InvalidPort(raw))?;
                     port = Some(parsed);
+                }
+                "--attach-port" => {
+                    let raw = next_value(&mut iter, &arg)?;
+                    let parsed = raw
+                        .parse::<u16>()
+                        .map_err(|_| ConfigError::InvalidPort(raw))?;
+                    cli_attach_port = Some(parsed);
                 }
                 "--token-file" => token_file = Some(PathBuf::from(next_value(&mut iter, &arg)?)),
                 "--version" => version = next_value(&mut iter, &arg)?,
@@ -204,6 +219,19 @@ impl Config {
                 .and_then(|v| parse_env_bool_flag(&v))
                 .unwrap_or(false);
         let port = port.ok_or(ConfigError::MissingRequired("--port"))?;
+        let env_attach_port = std::env::var(ATTACH_PORT_ENV_VAR)
+            .ok()
+            .filter(|v| !trim_ecma_whitespace(v).is_empty())
+            .or_else(|| {
+                std::env::var(SSH_ATTACH_PORT_ENV_VAR)
+                    .ok()
+                    .filter(|v| !trim_ecma_whitespace(v).is_empty())
+            });
+        let attach_port = Some(resolve_attach_port(
+            cli_attach_port,
+            env_attach_port.as_deref(),
+            port,
+        )?);
         let token = resolve_token(token_file.as_deref(), home.as_deref())?;
         let host_mode = resolve_startup_host_mode(
             headless_host,
@@ -252,6 +280,7 @@ impl Config {
         Ok(Self {
             host,
             port,
+            attach_port,
             token,
             version,
             host_mode,
@@ -267,6 +296,30 @@ impl Config {
             migrations_dir: resolved_migrations_dir,
         })
     }
+
+    pub fn effective_attach_port(&self) -> u16 {
+        resolve_attach_port(self.attach_port, None, self.port).unwrap_or(DEFAULT_ATTACH_PORT)
+    }
+}
+
+pub fn resolve_attach_port(
+    cli_port: Option<u16>,
+    env_val: Option<&str>,
+    main_port: u16,
+) -> Result<u16, ConfigError> {
+    if let Some(p) = cli_port {
+        return Ok(p);
+    }
+    if let Some(raw) = env_val.map(trim_ecma_whitespace).filter(|s| !s.is_empty()) {
+        return raw
+            .parse::<u16>()
+            .map_err(|_| ConfigError::InvalidPort(raw.to_string()));
+    }
+    Ok(if main_port == 0 {
+        0
+    } else {
+        DEFAULT_ATTACH_PORT
+    })
 }
 
 fn resolve_optional_path(cli: Option<PathBuf>, env_var: &str) -> Option<PathBuf> {
@@ -347,7 +400,9 @@ pub fn parse_dscl_nfs_home(stdout: &str) -> Option<PathBuf> {
 #[cfg(unix)]
 fn run_command_stdout(bins: &[&str], args: &[&str]) -> Option<String> {
     for bin in bins {
-        match Command::new(bin)
+        let mut cmd = Command::new(bin);
+        crate::publish_credential::strip_publish_credential_std_env(&mut cmd);
+        match cmd
             .args(args)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())

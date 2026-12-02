@@ -5,7 +5,8 @@ use std::path::{Component, Path, PathBuf};
 use af_desk_db::write::{sha256_lower_hex, write_json_atomic};
 use bytes::Bytes;
 use chrono::{SecondsFormat, Utc};
-use http::{Method, StatusCode};
+use http::header::{CACHE_CONTROL, RETRY_AFTER, SET_COOKIE};
+use http::{HeaderValue, Method, StatusCode};
 use http_body_util::Full;
 use hyper::Response;
 use serde_json::{Value, json};
@@ -20,7 +21,9 @@ use crate::agent_instructions::{
     sync_instructions_to_installed_clis,
 };
 use crate::agy_account::resolve_user_home_dir;
+use crate::auth::IngressMode;
 use crate::providers::SupportedProvider;
+use crate::ssh_attach::DeviceExchangeInput;
 use crate::routes_batch1::system_fs::{
     is_forbidden_config_relative_path, is_forbidden_config_target, resolve_path_for_guard,
 };
@@ -44,7 +47,16 @@ pub async fn handle(
     if path == "/network" {
         return match *method {
             Method::GET => {
-                let net = sanitize_network_response(read_network_json(ctx.data_dir, ctx.port));
+                let mut net = sanitize_network_response(read_network_json(ctx.data_dir, ctx.port));
+                if let Some(ssh_attach) = ctx.ssh_attach {
+                    let current_id = ctx.attach_session.map(|s| s.session_id.as_str());
+                    let attach_devices = ssh_attach.list_active_device_records(current_id);
+                    if !attach_devices.is_empty()
+                        && let Some(arr) = net.get_mut("devices").and_then(Value::as_array_mut)
+                    {
+                        arr.extend(attach_devices);
+                    }
+                }
                 Some(json_response_opts(
                     StatusCode::OK,
                     &net,
@@ -189,6 +201,9 @@ pub async fn handle(
                 ctx.skip_csp,
             ));
         }
+        if let Some(ssh_attach) = ctx.ssh_attach {
+            ssh_attach.revoke_all_sessions();
+        }
         return Some(json_response_opts(
             StatusCode::OK,
             &json!({ "ok": true }),
@@ -211,6 +226,14 @@ pub async fn handle(
                 "remote": true,
                 "mode": "tailscale",
                 "networkEnabled": true,
+            })
+        } else if ctx.attach_session.is_some() {
+            json!({
+                "authenticated": true,
+                "signedIn": true,
+                "remote": true,
+                "mode": "ssh-attach",
+                "scope": "desktop:attach",
             })
         } else {
             json!({ "authenticated": true, "mode": "loopback" })
@@ -236,11 +259,16 @@ pub async fn handle(
     if path == "/auth/pair/exchange" && *method == Method::POST {
         return Some(handle_pair_exchange(ctx).await);
     }
-    if matches!(
-        path,
-        "/auth/sign-in" | "/auth/device/issue" | "/auth/device/exchange" | "/auth/sign-out"
-    ) && *method == Method::POST
-    {
+    if path == "/auth/device/issue" && *method == Method::POST {
+        return Some(handle_device_issue(ctx));
+    }
+    if path == "/auth/device/exchange" && *method == Method::POST {
+        return Some(handle_device_exchange(ctx));
+    }
+    if path == "/auth/sign-out" && *method == Method::POST {
+        return Some(handle_sign_out(ctx));
+    }
+    if path == "/auth/sign-in" && *method == Method::POST {
         return Some(json_response_opts(
             StatusCode::OK,
             &json!({ "ok": true }),
@@ -3051,7 +3079,7 @@ fn revoke_single_device(did: &str, ctx: &Batch2Context<'_>) -> Response<Full<Byt
         }
         persist_network_json(ctx.data_dir, &net)
     });
-    let revoked = match revoke_res {
+    let mobile_revoked = match revoke_res {
         Ok(revoked) => revoked,
         Err(err) => {
             return json_error_opts(
@@ -3063,12 +3091,221 @@ fn revoke_single_device(did: &str, ctx: &Batch2Context<'_>) -> Response<Full<Byt
             );
         }
     };
+    let attach_revoked = ctx
+        .ssh_attach
+        .is_some_and(|manager| manager.revoke_session(did));
+    let revoked = mobile_revoked || attach_revoked;
     json_response_opts(
         StatusCode::OK,
         &json!({ "ok": true, "revoked": revoked, "id": did }),
         ctx.csp_host,
         ctx.skip_csp,
     )
+}
+
+fn with_no_store(mut resp: Response<Full<Bytes>>) -> Response<Full<Bytes>> {
+    resp.headers_mut()
+        .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    resp
+}
+
+fn handle_device_issue(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
+    if !matches!(ctx.ingress_mode, IngressMode::Local) {
+        return with_no_store(json_error_opts(
+            StatusCode::FORBIDDEN,
+            "local_ingress_required",
+            "Device code issuance is restricted to the local ingress.",
+            ctx.csp_host,
+            ctx.skip_csp,
+        ));
+    }
+    let Some(manager) = ctx.ssh_attach else {
+        return with_no_store(json_response_opts(
+            StatusCode::NOT_FOUND,
+            &json!({ "error": "feature_disabled", "feature": "headlessHost" }),
+            ctx.csp_host,
+            ctx.skip_csp,
+        ));
+    };
+    if !manager.feature_enabled() {
+        return with_no_store(json_response_opts(
+            StatusCode::NOT_FOUND,
+            &json!({ "error": "feature_disabled", "feature": "headlessHost" }),
+            ctx.csp_host,
+            ctx.skip_csp,
+        ));
+    }
+    let body = match parse_json_body_or_empty_obj(ctx.body, ctx) {
+        Ok(v) => v,
+        Err(r) => return with_no_store(*r),
+    };
+    if let Some(scope) = body.get("scope").and_then(Value::as_str)
+        && scope != "desktop:attach"
+    {
+        return with_no_store(json_error_opts(
+            StatusCode::BAD_REQUEST,
+            "invalid_scope",
+            "Device code scope must be desktop:attach.",
+            ctx.csp_host,
+            ctx.skip_csp,
+        ));
+    }
+    let label = body
+        .get("label")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let ttl_secs = match body.get("ttlSeconds") {
+        None | Some(Value::Null) => None,
+        Some(val) => match val.as_u64() {
+            Some(secs) => Some(secs),
+            None => {
+                return with_no_store(json_error_opts(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_ttl",
+                    "ttlSeconds must be an integer between 1 and 600.",
+                    ctx.csp_host,
+                    ctx.skip_csp,
+                ));
+            }
+        },
+    };
+    match manager.issue_code(ctx.host_state.current_mode(), label, ttl_secs) {
+        Ok(resp) => with_no_store(json_response_opts(
+            StatusCode::OK,
+            &resp,
+            ctx.csp_host,
+            ctx.skip_csp,
+        )),
+        Err(err) => with_no_store(json_error_opts(
+            err.status,
+            err.code,
+            &err.message,
+            ctx.csp_host,
+            ctx.skip_csp,
+        )),
+    }
+}
+
+fn handle_device_exchange(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
+    if !matches!(ctx.ingress_mode, IngressMode::SshAttach { .. }) {
+        return with_no_store(json_error_opts(
+            StatusCode::FORBIDDEN,
+            "ssh_attach_ingress_required",
+            "Device code exchange is only accepted on the ssh-attach ingress.",
+            ctx.csp_host,
+            ctx.skip_csp,
+        ));
+    }
+    let Some(manager) = ctx.ssh_attach else {
+        return with_no_store(json_response_opts(
+            StatusCode::NOT_FOUND,
+            &json!({ "error": "feature_disabled", "feature": "headlessHost" }),
+            ctx.csp_host,
+            ctx.skip_csp,
+        ));
+    };
+    let body = match parse_json_body(ctx.body, ctx) {
+        Ok(v) => v,
+        Err(r) => return with_no_store(*r),
+    };
+    let Some(code) = body
+        .get("code")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return with_no_store(json_error_opts(
+            StatusCode::UNAUTHORIZED,
+            "invalid_device_code",
+            "Invalid or expired desktop attach code.",
+            ctx.csp_host,
+            ctx.skip_csp,
+        ));
+    };
+    let device_label = body
+        .get("deviceLabel")
+        .or_else(|| body.get("label"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let instance_id = body
+        .get("instanceId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let peer_key_owned = ctx.peer_ip.map(|ip| ip.to_string());
+    match manager.exchange_code(DeviceExchangeInput {
+        code,
+        device_label,
+        instance_id,
+        origin: ctx.origin,
+        peer_key: peer_key_owned.as_deref(),
+    }) {
+        Ok(success) => {
+            let mut resp = with_no_store(json_response_opts(
+                StatusCode::OK,
+                &success.response,
+                ctx.csp_host,
+                ctx.skip_csp,
+            ));
+            if let Ok(cookie_val) = HeaderValue::from_str(&success.set_cookie) {
+                resp.headers_mut().append(SET_COOKIE, cookie_val);
+            }
+            resp
+        }
+        Err(err) => {
+            let mut resp = with_no_store(json_error_opts(
+                err.status,
+                err.code,
+                &err.message,
+                ctx.csp_host,
+                ctx.skip_csp,
+            ));
+            if let Some(retry_after) = err.retry_after_secs
+                && let Ok(val) = HeaderValue::from_str(&retry_after.to_string())
+            {
+                resp.headers_mut().insert(RETRY_AFTER, val);
+            }
+            resp
+        }
+    }
+}
+
+fn handle_sign_out(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
+    let mut resp = with_no_store(json_response_opts(
+        StatusCode::OK,
+        &json!({ "ok": true }),
+        ctx.csp_host,
+        ctx.skip_csp,
+    ));
+    if let Some(session) = ctx.attach_session
+        && let Some(manager) = ctx.ssh_attach
+    {
+        manager.revoke_session(&session.session_id);
+        if let Some(clear_cookie) = manager.format_clear_cookie()
+            && let Ok(val) = HeaderValue::from_str(&clear_cookie)
+        {
+            resp.headers_mut().append(SET_COOKIE, val);
+        }
+        return resp;
+    }
+    if ctx.tailscale_ingress_host.is_some()
+        && let Some(bearer) = ctx.bearer_token
+        && let Some(verified) = ctx.state.verify_cds_token(bearer)
+    {
+        let sid = verified.session_id;
+        let _ = ctx.state.revoke_device_with_persist(&sid, || {
+            let mut net = read_network_json_for_update(ctx.data_dir, ctx.port)?;
+            if let Some(arr) = net.get_mut("devices").and_then(Value::as_array_mut) {
+                arr.retain(|d| d.get("id").and_then(Value::as_str) != Some(sid.as_str()));
+            }
+            persist_network_json(ctx.data_dir, &net)
+        });
+    }
+    resp
 }
 
 fn is_allowed_network_put_key(key: &str) -> bool {

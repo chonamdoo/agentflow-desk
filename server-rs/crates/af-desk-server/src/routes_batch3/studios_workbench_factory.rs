@@ -843,8 +843,9 @@ fn handle_voice(
 }
 
 async fn run_git(workdir: &Path, args: &[&str]) -> Result<std::process::Output, String> {
-    Command::new("git")
-        .args(args)
+    let mut cmd = Command::new("git");
+    crate::publish_credential::strip_publish_credential_env(&mut cmd);
+    cmd.args(args)
         .current_dir(workdir)
         .stdin(Stdio::null())
         .output()

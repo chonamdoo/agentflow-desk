@@ -46,6 +46,7 @@ impl AfCliApplier {
             timeout_override: None,
             kill_grace_override: None,
             state_root_override: None,
+            publish_credential: None,
         });
         match self.runtime.block_on(call) {
             Ok(done) => Ok(AfOutcome {

@@ -892,6 +892,7 @@ async fn run_decl_check_on_file(
     let af_bin = resolve_af_binary_for_compositions(data_dir, project_root)
         .map_err(|err| (StatusCode::BAD_GATEWAY, err.code, err.message))?;
     let mut cmd = Command::new(&af_bin);
+    crate::publish_credential::strip_publish_credential_env(&mut cmd);
     cmd.args(["decl", "check", "composition"])
         .arg(file_path)
         .current_dir(project_root)

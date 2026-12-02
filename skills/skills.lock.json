@@ -38,6 +38,3017 @@
           "revoked": false
         }
       ]
+    },
+    {
+      "id": "agent-flow-concise-output",
+      "tier": "desk",
+      "releases": [
+        {
+          "version": "1.0.0",
+          "source": {
+            "path": "skills/desk/agent-flow-concise-output/1.0.0",
+            "baseCommit": "cee331a36de06aeb98afdaed1ff3b623c95285dd"
+          },
+          "files": [
+            {
+              "relPath": "SKILL.md",
+              "sha256": "78085eb17c78ab70ac8154cab4c430a83cd83a6f6c94611ad00f186fb043c636",
+              "bytes": 1134
+            },
+            {
+              "relPath": "references/concise-output.md",
+              "sha256": "d7a7fac508e4b21f037fc483e6e9649f13ec78af318004e31b9aefeb9e038d3d",
+              "bytes": 1674
+            }
+          ],
+          "tree": {
+            "algo": "desk-tree-v1",
+            "sha256": "f38e117b23d9d61e11995c1c155066dcea6fce18449822f8cf1d8914757da56d"
+          },
+          "body": {
+            "algo": "desk-body-v1",
+            "sha256": "db6456aee5abeab613c535a892a5b7b65d37395fb78b3f149a5b28dd03ff1903",
+            "bytes": 820
+          },
+          "toolPolicy": [],
+          "license": "MIT",
+          "provenance": {
+            "origin": "agentflow-desk",
+            "upstream": "agentFlow@b421c977"
+          },
+          "revoked": false
+        }
+      ]
+    },
+    {
+      "id": "agents-md-improver",
+      "tier": "desk",
+      "releases": [
+        {
+          "version": "1.0.0",
+          "source": {
+            "path": "skills/desk/agents-md-improver/1.0.0",
+            "baseCommit": "cee331a36de06aeb98afdaed1ff3b623c95285dd"
+          },
+          "files": [
+            {
+              "relPath": "SKILL.md",
+              "sha256": "07d8539ac42ccf00b38d375475c06c02a1768d01fbad0813cad8766f915fc1f9",
+              "bytes": 3321
+            },
+            {
+              "relPath": "references/quality-criteria.md",
+              "sha256": "61754c7c4c30627d83574fb4680ef1d3428108c2a12597a899ad986ec97f951d",
+              "bytes": 2732
+            },
+            {
+              "relPath": "references/templates.md",
+              "sha256": "2822c056c7ad800dc800c2fd6b312394c98c27e89400714b4fecd5b0e9a9d160",
+              "bytes": 2742
+            },
+            {
+              "relPath": "references/update-guidelines.md",
+              "sha256": "c9fb6d4b45c0c461e1c4e0a2773f097047c7dfad702e2e53a18de9c124c4757c",
+              "bytes": 2468
+            }
+          ],
+          "tree": {
+            "algo": "desk-tree-v1",
+            "sha256": "d58f8780defbefae14cf790196f4969678f4017524510d0a1431d131a3432b2a"
+          },
+          "body": {
+            "algo": "desk-body-v1",
+            "sha256": "d13031c97708a13d55fb46f6e4b7eb4f7c65c2b06bfbd819f80af9f53a03906f",
+            "bytes": 3039
+          },
+          "toolPolicy": [],
+          "license": "MIT",
+          "provenance": {
+            "origin": "agentflow-desk",
+            "upstream": "agentFlow@b421c977"
+          },
+          "revoked": false
+        }
+      ]
+    },
+    {
+      "id": "android-appshell-error-handling",
+      "tier": "desk",
+      "releases": [
+        {
+          "version": "1.0.0",
+          "source": {
+            "path": "skills/desk/android-appshell-error-handling/1.0.0",
+            "baseCommit": "cee331a36de06aeb98afdaed1ff3b623c95285dd"
+          },
+          "files": [
+            {
+              "relPath": "SKILL.md",
+              "sha256": "a4e7f3648248d0107e82520614608dbb2d9dbe16e0c7bf457569ba85ac609c95",
+              "bytes": 4514
+            }
+          ],
+          "tree": {
+            "algo": "desk-tree-v1",
+            "sha256": "757b2db99efea5604321895851ea74e37453803c0ed2d2d156d217f30e6451c5"
+          },
+          "body": {
+            "algo": "desk-body-v1",
+            "sha256": "d6b18497ec1b9279fbea5dd6e795c28ef3a2e67ade787e9ea1aa260ee343009a",
+            "bytes": 4210
+          },
+          "toolPolicy": [],
+          "license": "MIT",
+          "provenance": {
+            "origin": "agentflow-desk",
+            "upstream": "agentFlow@b421c977"
+          },
+          "revoked": false
+        }
+      ]
+    },
+    {
+      "id": "android-clean-architecture",
+      "tier": "desk",
+      "releases": [
+        {
+          "version": "1.0.0",
+          "source": {
+            "path": "skills/desk/android-clean-architecture/1.0.0",
+            "baseCommit": "cee331a36de06aeb98afdaed1ff3b623c95285dd"
+          },
+          "files": [
+            {
+              "relPath": "SKILL.md",
+              "sha256": "3d71b09e6a0159ccb65698f9e16742ccd3773a8579ddecaa10daa04e7204e5a5",
+              "bytes": 4393
+            }
+          ],
+          "tree": {
+            "algo": "desk-tree-v1",
+            "sha256": "4f880a1f5d9fb4f0b8dca817568807dd93f7e249cdc55fde159920b39cf42b6c"
+          },
+          "body": {
+            "algo": "desk-body-v1",
+            "sha256": "9fc39ca0f703166d5cf7f7ea10c0df080a07aac01f1a22beaf458b5772510fe5",
+            "bytes": 4089
+          },
+          "toolPolicy": [],
+          "license": "MIT",
+          "provenance": {
+            "origin": "agentflow-desk",
+            "upstream": "agentFlow@b421c977"
+          },
+          "revoked": false
+        }
+      ]
+    },
+    {
+      "id": "android-clean-presentation-architecture",
+      "tier": "desk",
+      "releases": [
+        {
+          "version": "1.0.0",
+          "source": {
+            "path": "skills/desk/android-clean-presentation-architecture/1.0.0",
+            "baseCommit": "cee331a36de06aeb98afdaed1ff3b623c95285dd"
+          },
+          "files": [
+            {
+              "relPath": "SKILL.md",
+              "sha256": "0ac4837854c0c71c8aea53d98a926ca018af7bba2811774471d54f838a7c4e8a",
+              "bytes": 19432
+            }
+          ],
+          "tree": {
+            "algo": "desk-tree-v1",
+            "sha256": "2ff34077b26743d94ae6201e5fcc553410d881afbcc8efdd9a25d2681920c42f"
+          },
+          "body": {
+            "algo": "desk-body-v1",
+            "sha256": "edde8f51c60db9e7da8bcc52a5bd585d9389960ca7fb324c92e0de0c71eebf6e",
+            "bytes": 19121
+          },
+          "toolPolicy": [],
+          "license": "MIT",
+          "provenance": {
+            "origin": "agentflow-desk",
+            "upstream": "agentFlow@b421c977"
+          },
+          "revoked": false
+        }
+      ]
+    },
+    {
+      "id": "android-code-review",
+      "tier": "desk",
+      "releases": [
+        {
+          "version": "1.0.0",
+          "source": {
+            "path": "skills/desk/android-code-review/1.0.0",
+            "baseCommit": "cee331a36de06aeb98afdaed1ff3b623c95285dd"
+          },
+          "files": [
+            {
+              "relPath": "SKILL.md",
+              "sha256": "23651f7448fa251b98dad29c75e1cb7d6dc8a4af9d85965c03c281e3f978aa65",
+              "bytes": 4934
+            }
+          ],
+          "tree": {
+            "algo": "desk-tree-v1",
+            "sha256": "795568136c04c19533c3acf4128b36717fc6b4a2c43aa04a42125b3cec9e85ff"
+          },
+          "body": {
+            "algo": "desk-body-v1",
+            "sha256": "55e15d10586d89cbd0b5782e1df2f641153d03c5876b724b1eaeeb1bfde1a036",
+            "bytes": 4632
+          },
+          "toolPolicy": [],
+          "license": "MIT",
+          "provenance": {
+            "origin": "agentflow-desk",
+            "upstream": "agentFlow@b421c977"
+          },
+          "revoked": false
+        }
+      ]
+    },
+    {
+      "id": "android-debugging",
+      "tier": "desk",
+      "releases": [
+        {
+          "version": "1.0.0",
+          "source": {
+            "path": "skills/desk/android-debugging/1.0.0",
+            "baseCommit": "cee331a36de06aeb98afdaed1ff3b623c95285dd"
+          },
+          "files": [
+            {
+              "relPath": "SKILL.md",
+              "sha256": "f7b7316e66fdcc675659f9b0d78f0b8dced877b461e4552fd0e919fe6ef526a0",
+              "bytes": 3028
+            }
+          ],
+          "tree": {
+            "algo": "desk-tree-v1",
+            "sha256": "c6cd850fe3c94bedb6139b11de66a5e29917ba135ec838da9ccb667545182e50"
+          },
+          "body": {
+            "algo": "desk-body-v1",
+            "sha256": "885a90c879e20a6e0bff5e8ac55a1ef21c1cea66aef842bbd48314947a7866f2",
+            "bytes": 2750
+          },
+          "toolPolicy": [],
+          "license": "MIT",
+          "provenance": {
+            "origin": "agentflow-desk",
+            "upstream": "agentFlow@b421c977"
+          },
+          "revoked": false
+        }
+      ]
+    },
+    {
+      "id": "android-guides",
+      "tier": "desk",
+      "releases": [
+        {
+          "version": "1.0.0",
+          "source": {
+            "path": "skills/desk/android-guides/1.0.0",
+            "baseCommit": "cee331a36de06aeb98afdaed1ff3b623c95285dd"
+          },
+          "files": [
+            {
+              "relPath": "SKILL.md",
+              "sha256": "11b4f29e5e794b9430faa2486f38d22e2bed61b8a4123e9f4adbdcfd33fbcecd",
+              "bytes": 2472
+            },
+            {
+              "relPath": "references/architecture-rules-guide.md",
+              "sha256": "74fc520ec23b081f221be6f60215b567a73f775c789121e0927f1fb72d3f3196",
+              "bytes": 2379
+            },
+            {
+              "relPath": "references/code-review-checklist.md",
+              "sha256": "13c5f3c975966d6e6bb4ed8a9f6e707efd655c1de2bf89913846a35e9d24f4f9",
+              "bytes": 1040
+            },
+            {
+              "relPath": "references/compose-performance-guide.md",
+              "sha256": "43bdef40fd9798a590090ab82be10f8557dc44156da965bf1ce786742ce2568a",
+              "bytes": 800
+            },
+            {
+              "relPath": "references/compose-ui-guide.md",
+              "sha256": "45fa8d88a9a2427f800ff4b2ee788e1a990d8e6045ae72cbdbc9cb50628f59d6",
+              "bytes": 770
+            },
+            {
+              "relPath": "references/data-layer-guide.md",
+              "sha256": "81c5fc8970db09ffd424c14bd227f410a79e7340b79c58e1160e8faf40b5573d",
+              "bytes": 796
+            },
+            {
+              "relPath": "references/di-hilt-guide.md",
+              "sha256": "fe5fcdff9ff97343473b178a1400084f3e704ca63e5b370a0ec9bc1a0dc15d4e",
+              "bytes": 684
+            },
+            {
+              "relPath": "references/error-handling-guide.md",
+              "sha256": "99dae041e0c5208c4cea6d3d515d2e0bd71e911fac16edd32ae379c16ac4c25e",
+              "bytes": 1036
+            },
+            {
+              "relPath": "references/gradle-build-performance-guide.md",
+              "sha256": "df1db34f7c703d277b3009d683e91a8a4d89d48e7a80b3f529ad87a304ee1677",
+              "bytes": 773
+            },
+            {
+              "relPath": "references/kotlin-concurrency-guide.md",
+              "sha256": "8ff50e8e639551b779252bb236fc7e0d32a2a23fb3cbde85d0daa32a3e0ee1f4",
+              "bytes": 827
+            },
+            {
+              "relPath": "references/module-creation-guide.md",
+              "sha256": "028d536920f557a868f547033b21508937cf7addc025a0c9c6b00a34611e08e2",
+              "bytes": 1001
+            },
+            {
+              "relPath": "references/mvi-feature-guide.md",
+              "sha256": "2a7e8e8657b5afcf7fa6510aec1759de4d91df57a74cedbf63d7e513f9e45ebd",
+              "bytes": 1225
+            },
+            {
+              "relPath": "references/testing-guide.md",
+              "sha256": "ef459b44251c5f3a2a32a6a34a6bc105b6e97ddee89083c029a36dead1597901",
+              "bytes": 634
+            }
+          ],
+          "tree": {
+            "algo": "desk-tree-v1",
+            "sha256": "59c557ccddcd6e105bda7b8d25f6b8454c683e34973639f84238737e2e370f56"
+          },
+          "body": {
+            "algo": "desk-body-v1",
+            "sha256": "54468c6c0e00f95eaef6bbbe34243f541b260ee5a0edab4378d17356491d040b",
+            "bytes": 2190
+          },
+          "toolPolicy": [],
+          "license": "MIT",
+          "provenance": {
+            "origin": "agentflow-desk",
+            "upstream": "agentFlow@b421c977"
+          },
+          "revoked": false
+        }
+      ]
+    },
+    {
+      "id": "android-module-creator",
+      "tier": "desk",
+      "releases": [
+        {
+          "version": "1.0.0",
+          "source": {
+            "path": "skills/desk/android-module-creator/1.0.0",
+            "baseCommit": "cee331a36de06aeb98afdaed1ff3b623c95285dd"
+          },
+          "files": [
+            {
+              "relPath": "SKILL.md",
+              "sha256": "2d01d47259c0501c800669b5933ab6f635c9630b6f64fda55dd5471fefb1a9d4",
+              "bytes": 3285
+            }
+          ],
+          "tree": {
+            "algo": "desk-tree-v1",
+            "sha256": "b9f196a931711362273115d9473191e5c44dbaf01289bafcc1544d67aeafb34e"
+          },
+          "body": {
+            "algo": "desk-body-v1",
+            "sha256": "180a485c7d23d9ef52dd80dc100bb1cd8b8b32f000a1560ff24ea5f8432851ad",
+            "bytes": 2981
+          },
+          "toolPolicy": [],
+          "license": "MIT",
+          "provenance": {
+            "origin": "agentflow-desk",
+            "upstream": "agentFlow@b421c977"
+          },
+          "revoked": false
+        }
+      ]
+    },
+    {
+      "id": "android-sdui-architecture",
+      "tier": "desk",
+      "releases": [
+        {
+          "version": "1.0.0",
+          "source": {
+            "path": "skills/desk/android-sdui-architecture/1.0.0",
+            "baseCommit": "cee331a36de06aeb98afdaed1ff3b623c95285dd"
+          },
+          "files": [
+            {
+              "relPath": "SKILL.md",
+              "sha256": "808594897ffc45fb2cddef2df5009f7c5498fd03e8692052c223818334819db7",
+              "bytes": 5749
+            },
+            {
+              "relPath": "references/bff-contract-guide.md",
+              "sha256": "b0f4421877cf8cffaf6184cb95acbb23979b9520cbb562877d8291a81dbcbe46",
+              "bytes": 3694
+            },
+            {
+              "relPath": "references/design-token-guide.md",
+              "sha256": "1aa817084b7394df4e3c145f600bb371d00abf4a2175259da229150f6509192c",
+              "bytes": 2004
+            },
+            {
+              "relPath": "references/hybrid-boundary-guide.md",
+              "sha256": "ca396dfe4dd98fa6b97107c4b0658d3c08b83d244eec106a97195992ac39bc7c",
+              "bytes": 3743
+            },
+            {
+              "relPath": "references/json-schema-guide.md",
+              "sha256": "170578ce69699bfe5abe6f35b4c815c6eb72b458eb9f9b2531ab87d43cdad34a",
+              "bytes": 5653
+            },
+            {
+              "relPath": "references/offline-ssot-data-guide.md",
+              "sha256": "1d5643cb825e60d4a076a35f68d393cde25b8559d11ba582b3a8d84a63740a24",
+              "bytes": 5310
+            },
+            {
+              "relPath": "references/renderer-action-guide.md",
+              "sha256": "4f36175478dc29c0d6b6af48b409cce6b02069aeff9765955a20c808293653d8",
+              "bytes": 7417
+            },
+            {
+              "relPath": "references/sdui-review-checklist.md",
+              "sha256": "6b96dddf556bc39ca9e38209a6f51f05cdefe7d30a6c0bea95e2164935fbed59",
+              "bytes": 7746
+            },
+            {
+              "relPath": "references/ui-node-model-guide.md",
+              "sha256": "71f44076c27100cb638ac1dcc000abb3581c426f4030a05c4c436a7392ee019b",
+              "bytes": 3977
+            }
+          ],
+          "tree": {
+            "algo": "desk-tree-v1",
+            "sha256": "1840996fc3efe8a6a4d3d7e9100b0202b4d4781e689a964423f5e3231e88d9df"
+          },
+          "body": {
+            "algo": "desk-body-v1",
+            "sha256": "f3451b6561449d926894cdaf230b4881d65049e11f3c95b7fef2331ff885bba7",
+            "bytes": 5435
+          },
+          "toolPolicy": [],
+          "license": "MIT",
+          "provenance": {
+            "origin": "agentflow-desk",
+            "upstream": "agentFlow@b421c977"
+          },
+          "revoked": false
+        }
+      ]
+    },
+    {
+      "id": "app-shell-error-contract",
+      "tier": "desk",
+      "releases": [
+        {
+          "version": "1.0.0",
+          "source": {
+            "path": "skills/desk/app-shell-error-contract/1.0.0",
+            "baseCommit": "cee331a36de06aeb98afdaed1ff3b623c95285dd"
+          },
+          "files": [
+            {
+              "relPath": "SKILL.md",
+              "sha256": "0338fcebae7b71338954980f49d18ad88b6ab8dc441d91559b898951fb88fef3",
+              "bytes": 4602
+            }
+          ],
+          "tree": {
+            "algo": "desk-tree-v1",
+            "sha256": "846fb102c1af7ac4dcec733d30ff564f5560417ec6bbea974fba3bd7852b9991"
+          },
+          "body": {
+            "algo": "desk-body-v1",
+            "sha256": "8dfb7834c5fdd1da6242e26f9d7f11379a76c988a8bf715a09ae861671e1722f",
+            "bytes": 4298
+          },
+          "toolPolicy": [],
+          "license": "MIT",
+          "provenance": {
+            "origin": "agentflow-desk",
+            "upstream": "agentFlow@b421c977"
+          },
+          "revoked": false
+        }
+      ]
+    },
+    {
+      "id": "backend-api-contract",
+      "tier": "desk",
+      "releases": [
+        {
+          "version": "1.0.0",
+          "source": {
+            "path": "skills/desk/backend-api-contract/1.0.0",
+            "baseCommit": "cee331a36de06aeb98afdaed1ff3b623c95285dd"
+          },
+          "files": [
+            {
+              "relPath": "SKILL.md",
+              "sha256": "e0613a2aafa963622bb761c2901d5437c68e31fac34e19e86fad127b7d2d20a9",
+              "bytes": 8045
+            }
+          ],
+          "tree": {
+            "algo": "desk-tree-v1",
+            "sha256": "c8fdcdc948858314a996c6b12ee6e2fb26f9d1520eb16a00b1d62e958bccbca0"
+          },
+          "body": {
+            "algo": "desk-body-v1",
+            "sha256": "989c1c185cbc0d5769d30a1d77c26d6d1cb25208cddb78a08010352a10dd1752",
+            "bytes": 7743
+          },
+          "toolPolicy": [],
+          "license": "MIT",
+          "provenance": {
+            "origin": "agentflow-desk",
+            "upstream": "agentFlow@b421c977"
+          },
+          "revoked": false
+        }
+      ]
+    },
+    {
+      "id": "clean-architecture-core",
+      "tier": "desk",
+      "releases": [
+        {
+          "version": "1.0.0",
+          "source": {
+            "path": "skills/desk/clean-architecture-core/1.0.0",
+            "baseCommit": "cee331a36de06aeb98afdaed1ff3b623c95285dd"
+          },
+          "files": [
+            {
+              "relPath": "SKILL.md",
+              "sha256": "3ffa47288eb637d4352f71b8ee190306fb869394a3557471890703939c242853",
+              "bytes": 12891
+            }
+          ],
+          "tree": {
+            "algo": "desk-tree-v1",
+            "sha256": "2770470daf9c8e0a123217975e45c118660f913d07754d54fcf298c70ba5760e"
+          },
+          "body": {
+            "algo": "desk-body-v1",
+            "sha256": "1ac7560fa8c18ebda3fc3e6ca2308c97a0372844f077f31f6753de83387c3882",
+            "bytes": 12589
+          },
+          "toolPolicy": [],
+          "license": "MIT",
+          "provenance": {
+            "origin": "agentflow-desk",
+            "upstream": "agentFlow@b421c977"
+          },
+          "revoked": false
+        }
+      ]
+    },
+    {
+      "id": "code-generation-discipline",
+      "tier": "desk",
+      "releases": [
+        {
+          "version": "1.0.0",
+          "source": {
+            "path": "skills/desk/code-generation-discipline/1.0.0",
+            "baseCommit": "cee331a36de06aeb98afdaed1ff3b623c95285dd"
+          },
+          "files": [
+            {
+              "relPath": "SKILL.md",
+              "sha256": "183322979c13f5bf9f5423f4873d7d82583fb31ef96bafbd24a67e43ab533d11",
+              "bytes": 16538
+            }
+          ],
+          "tree": {
+            "algo": "desk-tree-v1",
+            "sha256": "916778580599720e7d5731e144df4c961696316ff4e63e67e91cfd0cb1250b10"
+          },
+          "body": {
+            "algo": "desk-body-v1",
+            "sha256": "4e9fb33559cc04bf5d1c17904038f2a01f7bec6f35a0371dd15789fe74419ab8",
+            "bytes": 16250
+          },
+          "toolPolicy": [],
+          "license": "MIT",
+          "provenance": {
+            "origin": "agentflow-desk",
+            "upstream": "agentFlow@b421c977"
+          },
+          "revoked": false
+        }
+      ]
+    },
+    {
+      "id": "code-review",
+      "tier": "desk",
+      "releases": [
+        {
+          "version": "1.0.0",
+          "source": {
+            "path": "skills/desk/code-review/1.0.0",
+            "baseCommit": "cee331a36de06aeb98afdaed1ff3b623c95285dd"
+          },
+          "files": [
+            {
+              "relPath": "SKILL.md",
+              "sha256": "a34f98ba68882e6d959ede1af5e857cedb246a16aeeafafa983533f528e28b92",
+              "bytes": 9759
+            }
+          ],
+          "tree": {
+            "algo": "desk-tree-v1",
+            "sha256": "394ac99adcb28b535620c753d194ef2df49d1f2dda6c12e95a958312e2ce8891"
+          },
+          "body": {
+            "algo": "desk-body-v1",
+            "sha256": "d6bb324c5bf996dd3c366c36c881bccf988758f67b99a13c504f5f86611003dd",
+            "bytes": 9510
+          },
+          "toolPolicy": [],
+          "license": "MIT",
+          "provenance": {
+            "origin": "agentflow-desk",
+            "upstream": "agentFlow@b421c977"
+          },
+          "revoked": false
+        }
+      ]
+    },
+    {
+      "id": "codebase-design",
+      "tier": "desk",
+      "releases": [
+        {
+          "version": "1.0.0",
+          "source": {
+            "path": "skills/desk/codebase-design/1.0.0",
+            "baseCommit": "cee331a36de06aeb98afdaed1ff3b623c95285dd"
+          },
+          "files": [
+            {
+              "relPath": "SKILL.md",
+              "sha256": "f2e60a7ee8941aa00849b52fb30080b51fc2a39f4ffe52e2c15f96073f18c09e",
+              "bytes": 6922
+            },
+            {
+              "relPath": "references/DEEPENING.md",
+              "sha256": "98cc0f4387ad3bfdad3af812085c86ab9adbb16579129f0a171e411d6c7a6db4",
+              "bytes": 3099
+            },
+            {
+              "relPath": "references/DESIGN-IT-TWICE.md",
+              "sha256": "944aabe1fe621e5e92021ec588f9e417f189f26aa85cc995858e4b8ab07eaa14",
+              "bytes": 2954
+            }
+          ],
+          "tree": {
+            "algo": "desk-tree-v1",
+            "sha256": "87d3d563ac472fd31700985bb86723060f3382269a6d74e2d626d520d6e12370"
+          },
+          "body": {
+            "algo": "desk-body-v1",
+            "sha256": "07191435d15f4c96765658f263b2257f9d636b245e305e3ee4741d889fc52aaf",
+            "bytes": 6658
+          },
+          "toolPolicy": [],
+          "license": "MIT",
+          "provenance": {
+            "origin": "agentflow-desk",
+            "upstream": "agentFlow@b421c977"
+          },
+          "revoked": false
+        }
+      ]
+    },
+    {
+      "id": "comment-authoring-discipline",
+      "tier": "desk",
+      "releases": [
+        {
+          "version": "1.0.0",
+          "source": {
+            "path": "skills/desk/comment-authoring-discipline/1.0.0",
+            "baseCommit": "cee331a36de06aeb98afdaed1ff3b623c95285dd"
+          },
+          "files": [
+            {
+              "relPath": "SKILL.md",
+              "sha256": "459027c76d4c1fc1694027c17c2a1e2ed8c4d4cc844e4e92dc07c0b67f902013",
+              "bytes": 5401
+            }
+          ],
+          "tree": {
+            "algo": "desk-tree-v1",
+            "sha256": "ddb5d4577164ba66bc3a3546380936acc43d61dd37fea8cace2ac16ce1e3dc91"
+          },
+          "body": {
+            "algo": "desk-body-v1",
+            "sha256": "16b3c666e776d3a18462757d560b67d35a71a702de05c544949c4f24879ce863",
+            "bytes": 5109
+          },
+          "toolPolicy": [],
+          "license": "MIT",
+          "provenance": {
+            "origin": "agentflow-desk",
+            "upstream": "agentFlow@b421c977"
+          },
+          "revoked": false
+        }
+      ]
+    },
+    {
+      "id": "dart-development-guide",
+      "tier": "desk",
+      "releases": [
+        {
+          "version": "1.0.0",
+          "source": {
+            "path": "skills/desk/dart-development-guide/1.0.0",
+            "baseCommit": "cee331a36de06aeb98afdaed1ff3b623c95285dd"
+          },
+          "files": [
+            {
+              "relPath": "SKILL.md",
+              "sha256": "71353909d6ca800e4dbabfd9686fb5847a922cdd65e909b408c572818f116b37",
+              "bytes": 4154
+            }
+          ],
+          "tree": {
+            "algo": "desk-tree-v1",
+            "sha256": "a563a509582741bb9a92325a3d0d9456ace0366eda9d49d28c7232c12bc02a56"
+          },
+          "body": {
+            "algo": "desk-body-v1",
+            "sha256": "d9c187a2feb332163c8476f50ef66ac54b0333e82be6df49d67eb37bd9e0158b",
+            "bytes": 3882
+          },
+          "toolPolicy": [],
+          "license": "MIT",
+          "provenance": {
+            "origin": "agentflow-desk",
+            "upstream": "agentFlow@b421c977"
+          },
+          "revoked": false
+        }
+      ]
+    },
+    {
+      "id": "datadog-rum-sourcemaps",
+      "tier": "desk",
+      "releases": [
+        {
+          "version": "1.0.0",
+          "source": {
+            "path": "skills/desk/datadog-rum-sourcemaps/1.0.0",
+            "baseCommit": "cee331a36de06aeb98afdaed1ff3b623c95285dd"
+          },
+          "files": [
+            {
+              "relPath": "SKILL.md",
+              "sha256": "1a5bf86c5c2a7b19543e130714c4848b84ebdf613a99fed2717fc09ebd1fa68a",
+              "bytes": 8718
+            },
+            {
+              "relPath": "references/upload-and-matching.md",
+              "sha256": "3bf90bbe74b2461a98efd7aebe9fa560ec48a2dfd2a0a919410cceef36ad0e5d",
+              "bytes": 7799
+            }
+          ],
+          "tree": {
+            "algo": "desk-tree-v1",
+            "sha256": "8bfa31e6113029d4e622274ba07578428853420cb38a7e7273adb57402426327"
+          },
+          "body": {
+            "algo": "desk-body-v1",
+            "sha256": "f41a1f346b0f964a9d1bf244469f915dc080bbfa6cfc736494ccbc07c947aedb",
+            "bytes": 8422
+          },
+          "toolPolicy": [],
+          "license": "MIT",
+          "provenance": {
+            "origin": "agentflow-desk",
+            "upstream": "agentFlow@b421c977"
+          },
+          "revoked": false
+        }
+      ]
+    },
+    {
+      "id": "ddd-architecture",
+      "tier": "desk",
+      "releases": [
+        {
+          "version": "1.0.0",
+          "source": {
+            "path": "skills/desk/ddd-architecture/1.0.0",
+            "baseCommit": "cee331a36de06aeb98afdaed1ff3b623c95285dd"
+          },
+          "files": [
+            {
+              "relPath": "SKILL.md",
+              "sha256": "a0ad4e3d706db98e34f28f08931778a520ff5fae9f835f3c6f3bd88a28ca6e81",
+              "bytes": 3402
+            }
+          ],
+          "tree": {
+            "algo": "desk-tree-v1",
+            "sha256": "1dbf0e24996b864e5409447064a250da91ef042fbf16d7ae4461c68bfcfda41b"
+          },
+          "body": {
+            "algo": "desk-body-v1",
+            "sha256": "1af7b0b75c4b84a70d425302b7c9620d5591bb04d7563e6cdb041acac60a32bb",
+            "bytes": 3105
+          },
+          "toolPolicy": [],
+          "license": "MIT",
+          "provenance": {
+            "origin": "agentflow-desk",
+            "upstream": "agentFlow@b421c977"
+          },
+          "revoked": false
+        }
+      ]
+    },
+    {
+      "id": "diagnosing-bugs",
+      "tier": "desk",
+      "releases": [
+        {
+          "version": "1.0.0",
+          "source": {
+            "path": "skills/desk/diagnosing-bugs/1.0.0",
+            "baseCommit": "cee331a36de06aeb98afdaed1ff3b623c95285dd"
+          },
+          "files": [
+            {
+              "relPath": "SKILL.md",
+              "sha256": "d83ac8dc50e073a27e8a07f702eb165079ee833d11cbabbe1311ad16242b02ff",
+              "bytes": 8573
+            },
+            {
+              "relPath": "scripts/hitl-loop.template.sh",
+              "sha256": "ce431494c1b5386eb7294a73338f6c5e4331c783fb6f2f5c0322e8a717a03db4",
+              "bytes": 1324
+            }
+          ],
+          "tree": {
+            "algo": "desk-tree-v1",
+            "sha256": "f7afa2f2ed66255eb35f0148cee5518da085d46363deb2aa9ddb3702edb1c55e"
+          },
+          "body": {
+            "algo": "desk-body-v1",
+            "sha256": "be1c484d11d26c97ce9ee9869a843a737ed02095eb1503a608ee2a87e4f95344",
+            "bytes": 8328
+          },
+          "toolPolicy": [],
+          "license": "MIT",
+          "provenance": {
+            "origin": "agentflow-desk",
+            "upstream": "agentFlow@b421c977"
+          },
+          "revoked": false
+        }
+      ]
+    },
+    {
+      "id": "domain-modeling",
+      "tier": "desk",
+      "releases": [
+        {
+          "version": "1.0.0",
+          "source": {
+            "path": "skills/desk/domain-modeling/1.0.0",
+            "baseCommit": "cee331a36de06aeb98afdaed1ff3b623c95285dd"
+          },
+          "files": [
+            {
+              "relPath": "SKILL.md",
+              "sha256": "6890c187c53d85e7a8ab9a1f5eb2e9dcb3f1b708aae27f8efd7af31f3c214c41",
+              "bytes": 3612
+            },
+            {
+              "relPath": "references/ADR-FORMAT.md",
+              "sha256": "35a5eb9d396bbe1a4ee7958bc6e14ecc6d909dcfca8bff7132e0739639bdfb22",
+              "bytes": 2471
+            },
+            {
+              "relPath": "references/GLOSSARY-FORMAT.md",
+              "sha256": "87eb014bcaf6947ac7da648b5057908f6ad4330a8a58e05728e1131c07436aec",
+              "bytes": 2195
+            }
+          ],
+          "tree": {
+            "algo": "desk-tree-v1",
+            "sha256": "755659f130bf5841bac471ec449e11f12857bea7300831e6966d4e986ee4f514"
+          },
+          "body": {
+            "algo": "desk-body-v1",
+            "sha256": "8ade61bc7d04f3f8fffcb395fa36696a6ffc052c3379b897cf44d6997ba05168",
+            "bytes": 3347
+          },
+          "toolPolicy": [],
+          "license": "MIT",
+          "provenance": {
+            "origin": "agentflow-desk",
+            "upstream": "agentFlow@b421c977"
+          },
+          "revoked": false
+        }
+      ]
+    },
+    {
+      "id": "flutter-clean-architecture",
+      "tier": "desk",
+      "releases": [
+        {
+          "version": "1.0.0",
+          "source": {
+            "path": "skills/desk/flutter-clean-architecture/1.0.0",
+            "baseCommit": "cee331a36de06aeb98afdaed1ff3b623c95285dd"
+          },
+          "files": [
+            {
+              "relPath": "SKILL.md",
+              "sha256": "ac30d78fa588bb365dd7d4c7ee96829f14744cc97414523d7136fe062d816458",
+              "bytes": 3258
+            }
+          ],
+          "tree": {
+            "algo": "desk-tree-v1",
+            "sha256": "ae22fbed51a15464d1e1fa9dc5260360af81858902105256599b761a5b289137"
+          },
+          "body": {
+            "algo": "desk-body-v1",
+            "sha256": "efe96313b7b3307a8f9a7c4741b9d549e7f7337e9c6f2b2e08fb4fc428cc2a4d",
+            "bytes": 2971
+          },
+          "toolPolicy": [],
+          "license": "MIT",
+          "provenance": {
+            "origin": "agentflow-desk",
+            "upstream": "agentFlow@b421c977"
+          },
+          "revoked": false
+        }
+      ]
+    },
+    {
+      "id": "flutter-clean-presentation-architecture",
+      "tier": "desk",
+      "releases": [
+        {
+          "version": "1.0.0",
+          "source": {
+            "path": "skills/desk/flutter-clean-presentation-architecture/1.0.0",
+            "baseCommit": "cee331a36de06aeb98afdaed1ff3b623c95285dd"
+          },
+          "files": [
+            {
+              "relPath": "SKILL.md",
+              "sha256": "c57d794733e81dfaf984908f888d7c88375b8fef7ee54ec18451615dbbffb9da",
+              "bytes": 11227
+            }
+          ],
+          "tree": {
+            "algo": "desk-tree-v1",
+            "sha256": "103165e9a10690e4adb56795367d50b00c7333a8e6944b80267aa4c0beef46c6"
+          },
+          "body": {
+            "algo": "desk-body-v1",
+            "sha256": "8ad8c06de3ae80369664f5c8a982a722d186a644b1da34a4cf0ec329604a3392",
+            "bytes": 10911
+          },
+          "toolPolicy": [],
+          "license": "MIT",
+          "provenance": {
+            "origin": "agentflow-desk",
+            "upstream": "agentFlow@b421c977"
+          },
+          "revoked": false
+        }
+      ]
+    },
+    {
+      "id": "flutter-development-guide",
+      "tier": "desk",
+      "releases": [
+        {
+          "version": "1.0.0",
+          "source": {
+            "path": "skills/desk/flutter-development-guide/1.0.0",
+            "baseCommit": "cee331a36de06aeb98afdaed1ff3b623c95285dd"
+          },
+          "files": [
+            {
+              "relPath": "SKILL.md",
+              "sha256": "0a885c5d3e3e047c902d04161a27b4890cb036113b9fce45c172b6e21db0ae94",
+              "bytes": 10885
+            }
+          ],
+          "tree": {
+            "algo": "desk-tree-v1",
+            "sha256": "8a4bee52144a602af7708112398dd465bdab6f3056ef7731988893d05a0a2409"
+          },
+          "body": {
+            "algo": "desk-body-v1",
+            "sha256": "c3f9d5d0ecc35e459507919dcc62a37ef5a6513baad802398b3ac36e18388776",
+            "bytes": 10571
+          },
+          "toolPolicy": [],
+          "license": "MIT",
+          "provenance": {
+            "origin": "agentflow-desk",
+            "upstream": "agentFlow@b421c977"
+          },
+          "revoked": false
+        }
+      ]
+    },
+    {
+      "id": "ga4-ecommerce-events",
+      "tier": "desk",
+      "releases": [
+        {
+          "version": "1.0.0",
+          "source": {
+            "path": "skills/desk/ga4-ecommerce-events/1.0.0",
+            "baseCommit": "cee331a36de06aeb98afdaed1ff3b623c95285dd"
+          },
+          "files": [
+            {
+              "relPath": "SKILL.md",
+              "sha256": "bbc25c331ab6399fda2552658305445a2bd48b59f44d10e1fb1de270282425fa",
+              "bytes": 8486
+            },
+            {
+              "relPath": "references/transport-and-consent.md",
+              "sha256": "bf2a5aaafd01f68fdf967ba912361a048e029fbd0f436f80d0966dd29110f5ae",
+              "bytes": 5603
+            }
+          ],
+          "tree": {
+            "algo": "desk-tree-v1",
+            "sha256": "4cf5806306c2b60cc6c88c7433f2fdcf59da49471851053c006dd65a9b38a216"
+          },
+          "body": {
+            "algo": "desk-body-v1",
+            "sha256": "e821b57f42321990b075d21227ced4fe3d4ef2d9addf62d86b87ffe3f61e9052",
+            "bytes": 8193
+          },
+          "toolPolicy": [],
+          "license": "MIT",
+          "provenance": {
+            "origin": "agentflow-desk",
+            "upstream": "agentFlow@b421c977"
+          },
+          "revoked": false
+        }
+      ]
+    },
+    {
+      "id": "grilling",
+      "tier": "desk",
+      "releases": [
+        {
+          "version": "1.0.0",
+          "source": {
+            "path": "skills/desk/grilling/1.0.0",
+            "baseCommit": "cee331a36de06aeb98afdaed1ff3b623c95285dd"
+          },
+          "files": [
+            {
+              "relPath": "SKILL.md",
+              "sha256": "4b6aaeb3dfef55c7115845289f30680c7c447e4faccdb167345fdfe3c07c026b",
+              "bytes": 2431
+            }
+          ],
+          "tree": {
+            "algo": "desk-tree-v1",
+            "sha256": "c430f457b15fd1ae711eaebc7a11aed3d0ae4e961562b6ef7b1d3def7f0bc6ef"
+          },
+          "body": {
+            "algo": "desk-body-v1",
+            "sha256": "0b89edabe48dcdad753b489f40966fd323192dbb1f586ec9844f86a89c5436a0",
+            "bytes": 2163
+          },
+          "toolPolicy": [],
+          "license": "MIT",
+          "provenance": {
+            "origin": "agentflow-desk",
+            "upstream": "agentFlow@b421c977"
+          },
+          "revoked": false
+        }
+      ]
+    },
+    {
+      "id": "ios-app-shell-error-handling",
+      "tier": "desk",
+      "releases": [
+        {
+          "version": "1.0.0",
+          "source": {
+            "path": "skills/desk/ios-app-shell-error-handling/1.0.0",
+            "baseCommit": "cee331a36de06aeb98afdaed1ff3b623c95285dd"
+          },
+          "files": [
+            {
+              "relPath": "SKILL.md",
+              "sha256": "4ffe75746035ad199a4249271c3d1302cd4b6004285144b5decc77c1ea6afc98",
+              "bytes": 4001
+            }
+          ],
+          "tree": {
+            "algo": "desk-tree-v1",
+            "sha256": "09aea1b551554d38ef9b21d07e7d136729c31259143976ecc33abd28cb6e285c"
+          },
+          "body": {
+            "algo": "desk-body-v1",
+            "sha256": "562872144ae7c6576c218f98f7bd053ea1ece390112a51b118364a19c800cf29",
+            "bytes": 3690
+          },
+          "toolPolicy": [],
+          "license": "MIT",
+          "provenance": {
+            "origin": "agentflow-desk",
+            "upstream": "agentFlow@b421c977"
+          },
+          "revoked": false
+        }
+      ]
+    },
+    {
+      "id": "ios-clean-architecture",
+      "tier": "desk",
+      "releases": [
+        {
+          "version": "1.0.0",
+          "source": {
+            "path": "skills/desk/ios-clean-architecture/1.0.0",
+            "baseCommit": "cee331a36de06aeb98afdaed1ff3b623c95285dd"
+          },
+          "files": [
+            {
+              "relPath": "SKILL.md",
+              "sha256": "764e324b32f20fca04781b44a5fa657d4cde81441238f3d15d4d81261e49adbe",
+              "bytes": 1947
+            }
+          ],
+          "tree": {
+            "algo": "desk-tree-v1",
+            "sha256": "00ca371560e5a645cab0eac49adcaef35fd0b30ee6ebfdd9964807bb5c30328a"
+          },
+          "body": {
+            "algo": "desk-body-v1",
+            "sha256": "a770274e51d172230a36cca8259bc0d83d1fa39a1ca58f9f52232015dedb62fc",
+            "bytes": 1668
+          },
+          "toolPolicy": [],
+          "license": "MIT",
+          "provenance": {
+            "origin": "agentflow-desk",
+            "upstream": "agentFlow@b421c977"
+          },
+          "revoked": false
+        }
+      ]
+    },
+    {
+      "id": "ios-clean-presentation-architecture",
+      "tier": "desk",
+      "releases": [
+        {
+          "version": "1.0.0",
+          "source": {
+            "path": "skills/desk/ios-clean-presentation-architecture/1.0.0",
+            "baseCommit": "cee331a36de06aeb98afdaed1ff3b623c95285dd"
+          },
+          "files": [
+            {
+              "relPath": "SKILL.md",
+              "sha256": "4592dfcd27582a4a04f7cd1b27252a2bea5405db04a6a8b8c5a7b3d9173be1d6",
+              "bytes": 13301
+            }
+          ],
+          "tree": {
+            "algo": "desk-tree-v1",
+            "sha256": "c4d959b1913da37567e2f26cedad4bc48114fbd9102cef2c06eccc1b6bbfea5a"
+          },
+          "body": {
+            "algo": "desk-body-v1",
+            "sha256": "5e8b6ad4fd1f5822d6ea6eed72308a36321a1fe6de7101cfabd782cde1510207",
+            "bytes": 13029
+          },
+          "toolPolicy": [],
+          "license": "MIT",
+          "provenance": {
+            "origin": "agentflow-desk",
+            "upstream": "agentFlow@b421c977"
+          },
+          "revoked": false
+        }
+      ]
+    },
+    {
+      "id": "kotlin-backend-development-guide",
+      "tier": "desk",
+      "releases": [
+        {
+          "version": "1.0.0",
+          "source": {
+            "path": "skills/desk/kotlin-backend-development-guide/1.0.0",
+            "baseCommit": "cee331a36de06aeb98afdaed1ff3b623c95285dd"
+          },
+          "files": [
+            {
+              "relPath": "SKILL.md",
+              "sha256": "f7e590f9a73881485fc13805a1e648b2492c9ac691c9ef9a556bb723522e17cb",
+              "bytes": 6125
+            },
+            {
+              "relPath": "references/api-security.md",
+              "sha256": "49cb367e7ce8a04822739f915d3f99c94c5e5b949ee937ae1966fb96cf0fafaf",
+              "bytes": 3386
+            },
+            {
+              "relPath": "references/java-kotlin-interop.md",
+              "sha256": "0418fab8f0acb4c0904d8dbb6d576ade47e9fc69107b172d65f4f8432a5917cd",
+              "bytes": 9815
+            },
+            {
+              "relPath": "references/persistence-recovery.md",
+              "sha256": "a25dc392e3298620c26c7f830e4ee514a0c3fa552333f0bab96b491a6dc4de67",
+              "bytes": 3872
+            },
+            {
+              "relPath": "references/runtime-operations.md",
+              "sha256": "fea9e7a40182d18ea405f94b008aa3ef44bc308220a84494bf9020adeee85cac",
+              "bytes": 3289
+            }
+          ],
+          "tree": {
+            "algo": "desk-tree-v1",
+            "sha256": "38cfb07b9dc9468f8a7519ced3591ed1d45d26751f49ad909c9947e462ad66b1"
+          },
+          "body": {
+            "algo": "desk-body-v1",
+            "sha256": "413c427693382712defaa2e52196dc126ebdd11fd0fa12a6b3dd02f600d26d05",
+            "bytes": 5820
+          },
+          "toolPolicy": [],
+          "license": "MIT",
+          "provenance": {
+            "origin": "agentflow-desk",
+            "upstream": "agentFlow@b421c977"
+          },
+          "revoked": false
+        }
+      ]
+    },
+    {
+      "id": "kotlin-backend-hexagonal-architecture",
+      "tier": "desk",
+      "releases": [
+        {
+          "version": "1.0.0",
+          "source": {
+            "path": "skills/desk/kotlin-backend-hexagonal-architecture/1.0.0",
+            "baseCommit": "cee331a36de06aeb98afdaed1ff3b623c95285dd"
+          },
+          "files": [
+            {
+              "relPath": "SKILL.md",
+              "sha256": "6dca8430b64dcb38b6a714e5e4018353077f4055b8079d441af5403e46834a1a",
+              "bytes": 13937
+            }
+          ],
+          "tree": {
+            "algo": "desk-tree-v1",
+            "sha256": "a68bdc968aa19acfc7e25474e9eceb756e5161b27706df95cd077759f7ac3649"
+          },
+          "body": {
+            "algo": "desk-body-v1",
+            "sha256": "ffc3ac4170606f63aa116e8153fd8c7a2ad323ce3742572c1f466fbfc4818baa",
+            "bytes": 13613
+          },
+          "toolPolicy": [],
+          "license": "MIT",
+          "provenance": {
+            "origin": "agentflow-desk",
+            "upstream": "agentFlow@b421c977"
+          },
+          "revoked": false
+        }
+      ]
+    },
+    {
+      "id": "ktor-development-guide",
+      "tier": "desk",
+      "releases": [
+        {
+          "version": "1.0.0",
+          "source": {
+            "path": "skills/desk/ktor-development-guide/1.0.0",
+            "baseCommit": "cee331a36de06aeb98afdaed1ff3b623c95285dd"
+          },
+          "files": [
+            {
+              "relPath": "SKILL.md",
+              "sha256": "0c2763d81c2aeb10b3a78dad36b50c392d18875c882a5120058b159f5fec9f65",
+              "bytes": 6261
+            },
+            {
+              "relPath": "references/data-lifecycle.md",
+              "sha256": "2fcbdac3138ae6afe0f86739895d0d4a2ecaeee6c83a6af4824202e32625734f",
+              "bytes": 3348
+            },
+            {
+              "relPath": "references/server-plugins.md",
+              "sha256": "8efcb0c946b20eac7327a4ad1130370e92ca4ccfe5217191f693b380a7cc3e65",
+              "bytes": 2752
+            }
+          ],
+          "tree": {
+            "algo": "desk-tree-v1",
+            "sha256": "a31fdb04f49c90b8f53fb2b712457139ce63dc5032d32bb64e1ee52f23ca69ff"
+          },
+          "body": {
+            "algo": "desk-body-v1",
+            "sha256": "892b455e927719242450148a39a95a0fb33e882b3996f37578566559cc928048",
+            "bytes": 5959
+          },
+          "toolPolicy": [],
+          "license": "MIT",
+          "provenance": {
+            "origin": "agentflow-desk",
+            "upstream": "agentFlow@b421c977"
+          },
+          "revoked": false
+        }
+      ]
+    },
+    {
+      "id": "llm-tool-development",
+      "tier": "desk",
+      "releases": [
+        {
+          "version": "1.0.0",
+          "source": {
+            "path": "skills/desk/llm-tool-development/1.0.0",
+            "baseCommit": "cee331a36de06aeb98afdaed1ff3b623c95285dd"
+          },
+          "files": [
+            {
+              "relPath": "SKILL.md",
+              "sha256": "ad4ad2f26671ba23f35603f3ba226dfbef00d2b7faac66d6023d4e26986bde0b",
+              "bytes": 9718
+            },
+            {
+              "relPath": "references/anthropic.md",
+              "sha256": "b1eae1b34d4c8df2081a91ffcc3136acdf2f604453a4d5eb777a3ef25fbd304b",
+              "bytes": 3270
+            },
+            {
+              "relPath": "references/mcp.md",
+              "sha256": "9e64fb6685c83f5c0abe14882d455b2828f404008224bce0ae6e8d84ec9662b2",
+              "bytes": 4312
+            },
+            {
+              "relPath": "references/openai.md",
+              "sha256": "9c8faa8adc98fed1fc81fd4c78bf847884c6390acf3425ef3948ad77d58f3cff",
+              "bytes": 3916
+            }
+          ],
+          "tree": {
+            "algo": "desk-tree-v1",
+            "sha256": "26cca488907ce2315362c8fdf386be54c14aba106e9d8a85434155a91c26fa0d"
+          },
+          "body": {
+            "algo": "desk-body-v1",
+            "sha256": "2d55b967daa0d0882671af09a95ae13d23e18af9afbc0e2166e3747b14a3134d",
+            "bytes": 9422
+          },
+          "toolPolicy": [],
+          "license": "MIT",
+          "provenance": {
+            "origin": "agentflow-desk",
+            "upstream": "agentFlow@b421c977"
+          },
+          "revoked": false
+        }
+      ]
+    },
+    {
+      "id": "nextjs-api-routing",
+      "tier": "desk",
+      "releases": [
+        {
+          "version": "1.0.0",
+          "source": {
+            "path": "skills/desk/nextjs-api-routing/1.0.0",
+            "baseCommit": "cee331a36de06aeb98afdaed1ff3b623c95285dd"
+          },
+          "files": [
+            {
+              "relPath": "SKILL.md",
+              "sha256": "081a4a189db7043d8fb033b2c0fdecde35c200108ae2f571654206b2b2db46a0",
+              "bytes": 13783
+            },
+            {
+              "relPath": "references/mock-contracts.md",
+              "sha256": "b0e8730de5709e8355a2c29088635523c43d50b1b3799a70cfd63b50838d939e",
+              "bytes": 10706
+            }
+          ],
+          "tree": {
+            "algo": "desk-tree-v1",
+            "sha256": "3de0c0899b8017c6fdfda5d4b1c8390894a5d86ee6ff013d0baf55f4926b8434"
+          },
+          "body": {
+            "algo": "desk-body-v1",
+            "sha256": "3972c859b0622b97b559f910ce02923b60c2d11a002373d55f84d88497c48f76",
+            "bytes": 13486
+          },
+          "toolPolicy": [],
+          "license": "MIT",
+          "provenance": {
+            "origin": "agentflow-desk",
+            "upstream": "agentFlow@b421c977"
+          },
+          "revoked": false
+        }
+      ]
+    },
+    {
+      "id": "nextjs-auth-session",
+      "tier": "desk",
+      "releases": [
+        {
+          "version": "1.0.0",
+          "source": {
+            "path": "skills/desk/nextjs-auth-session/1.0.0",
+            "baseCommit": "cee331a36de06aeb98afdaed1ff3b623c95285dd"
+          },
+          "files": [
+            {
+              "relPath": "SKILL.md",
+              "sha256": "67c92c66c0b0f8e46e214d57abd4ca38482a93ddb942abb8a1476ab3ec8a896c",
+              "bytes": 10565
+            },
+            {
+              "relPath": "references/framework-boundaries.md",
+              "sha256": "e56148943a75533293f87ee9d98484c072f1cbabeec1fb28172371b7ea0a2044",
+              "bytes": 6412
+            }
+          ],
+          "tree": {
+            "algo": "desk-tree-v1",
+            "sha256": "f139b467d711e7fa9a0f715d3a094811449461eddbe612f85e1383898f68af2c"
+          },
+          "body": {
+            "algo": "desk-body-v1",
+            "sha256": "097618a8c238f233046ddef737662c72ad418976d74b74efcae8905a04d8884b",
+            "bytes": 10280
+          },
+          "toolPolicy": [],
+          "license": "MIT",
+          "provenance": {
+            "origin": "agentflow-desk",
+            "upstream": "agentFlow@b421c977"
+          },
+          "revoked": false
+        }
+      ]
+    },
+    {
+      "id": "plan-reviewer",
+      "tier": "desk",
+      "releases": [
+        {
+          "version": "1.0.0",
+          "source": {
+            "path": "skills/desk/plan-reviewer/1.0.0",
+            "baseCommit": "cee331a36de06aeb98afdaed1ff3b623c95285dd"
+          },
+          "files": [
+            {
+              "relPath": "SKILL.md",
+              "sha256": "061b558d5671adfdc06a698d94c093c8090880ae9992e2fab7dbd53d2f164a06",
+              "bytes": 868
+            }
+          ],
+          "tree": {
+            "algo": "desk-tree-v1",
+            "sha256": "11a15e46d2f777cf05b87e8c36c9078b2b31e693732e2729302cdbceef86e1c9"
+          },
+          "body": {
+            "algo": "desk-body-v1",
+            "sha256": "4a5b6b266d2231be1bbe036b683ad3091dcb6d1d70d3b933429a3f97c3e024b4",
+            "bytes": 579
+          },
+          "toolPolicy": [],
+          "license": "MIT",
+          "provenance": {
+            "origin": "agentflow-desk",
+            "upstream": "agentFlow@b421c977"
+          },
+          "revoked": false
+        }
+      ]
+    },
+    {
+      "id": "product-brief",
+      "tier": "desk",
+      "releases": [
+        {
+          "version": "1.0.0",
+          "source": {
+            "path": "skills/desk/product-brief/1.0.0",
+            "baseCommit": "cee331a36de06aeb98afdaed1ff3b623c95285dd"
+          },
+          "files": [
+            {
+              "relPath": "SKILL.md",
+              "sha256": "90fa1449c1038bfe62362be79cc645488f208dec3ba086089747b4298b63e52c",
+              "bytes": 980
+            }
+          ],
+          "tree": {
+            "algo": "desk-tree-v1",
+            "sha256": "12b8669c14cf2becd676a81ad9ee7893a1da84fd1ad8b2ff315f793e7cdb225b"
+          },
+          "body": {
+            "algo": "desk-body-v1",
+            "sha256": "1408b8f1cc5aaf05801946c7e488e91f2d1fcce685ba69479f9ea1817866f994",
+            "bytes": 692
+          },
+          "toolPolicy": [],
+          "license": "MIT",
+          "provenance": {
+            "origin": "agentflow-desk",
+            "upstream": "agentFlow@b421c977"
+          },
+          "revoked": false
+        }
+      ]
+    },
+    {
+      "id": "push-watch",
+      "tier": "desk",
+      "releases": [
+        {
+          "version": "1.0.0",
+          "source": {
+            "path": "skills/desk/push-watch/1.0.0",
+            "baseCommit": "cee331a36de06aeb98afdaed1ff3b623c95285dd"
+          },
+          "files": [
+            {
+              "relPath": "SKILL.md",
+              "sha256": "4ded96a34ce14f78847372f7b411c200cbd392c632b8d9267d2e6174e6d284bf",
+              "bytes": 6955
+            }
+          ],
+          "tree": {
+            "algo": "desk-tree-v1",
+            "sha256": "02589ec04836b8a86402b94665a3c992767aaedf2043f3710f419d7b85374246"
+          },
+          "body": {
+            "algo": "desk-body-v1",
+            "sha256": "e33eff30047c9aeac6bc6f5edcb7d116b721b5d27337c50b19a2cbbe7f2ee0cb",
+            "bytes": 6668
+          },
+          "toolPolicy": [],
+          "license": "MIT",
+          "provenance": {
+            "origin": "agentflow-desk",
+            "upstream": "agentFlow@b421c977"
+          },
+          "revoked": false
+        }
+      ]
+    },
+    {
+      "id": "python-api-clean-architecture",
+      "tier": "desk",
+      "releases": [
+        {
+          "version": "1.0.0",
+          "source": {
+            "path": "skills/desk/python-api-clean-architecture/1.0.0",
+            "baseCommit": "cee331a36de06aeb98afdaed1ff3b623c95285dd"
+          },
+          "files": [
+            {
+              "relPath": "SKILL.md",
+              "sha256": "56c0a158bba2fe11117ef5b9c530aa602122ea1036b5e076714e551e1483fe2b",
+              "bytes": 1908
+            }
+          ],
+          "tree": {
+            "algo": "desk-tree-v1",
+            "sha256": "4a0d9f146be0ef2f697cc302a39c304e65fd5087b43a9c762ba0d240c3d939c0"
+          },
+          "body": {
+            "algo": "desk-body-v1",
+            "sha256": "d8cbc5210175f3461c55ed2c36878e7692aa22386c5c197daa0378558d5f8ce9",
+            "bytes": 1611
+          },
+          "toolPolicy": [],
+          "license": "MIT",
+          "provenance": {
+            "origin": "agentflow-desk",
+            "upstream": "agentFlow@b421c977"
+          },
+          "revoked": false
+        }
+      ]
+    },
+    {
+      "id": "python-development-guide",
+      "tier": "desk",
+      "releases": [
+        {
+          "version": "1.0.0",
+          "source": {
+            "path": "skills/desk/python-development-guide/1.0.0",
+            "baseCommit": "cee331a36de06aeb98afdaed1ff3b623c95285dd"
+          },
+          "files": [
+            {
+              "relPath": "SKILL.md",
+              "sha256": "8fabee744c8fbb04dfdfaa9b2613c0f516a88d44b8652fac1541d4f655a00ca2",
+              "bytes": 1931
+            }
+          ],
+          "tree": {
+            "algo": "desk-tree-v1",
+            "sha256": "23d6f18d7c94d82889b00d8ae907a0ba2aef063b7dc59211cb5d076c662d0e24"
+          },
+          "body": {
+            "algo": "desk-body-v1",
+            "sha256": "ed5f9ff6319748181aa2b29fd9906554c049d2455a2af60798f32afc1cbfb11f",
+            "bytes": 1651
+          },
+          "toolPolicy": [],
+          "license": "MIT",
+          "provenance": {
+            "origin": "agentflow-desk",
+            "upstream": "agentFlow@b421c977"
+          },
+          "revoked": false
+        }
+      ]
+    },
+    {
+      "id": "qa",
+      "tier": "desk",
+      "releases": [
+        {
+          "version": "1.0.0",
+          "source": {
+            "path": "skills/desk/qa/1.0.0",
+            "baseCommit": "cee331a36de06aeb98afdaed1ff3b623c95285dd"
+          },
+          "files": [
+            {
+              "relPath": "SKILL.md",
+              "sha256": "228dba3a043f3a4b93e370954f1224cb25337b65afa813cf43caf21a4aeadaa9",
+              "bytes": 4038
+            },
+            {
+              "relPath": "references/app.md",
+              "sha256": "e0859b2a363a60f414d3996a6c0bfc1a3b3d37096188066afb75820fdfdf4860",
+              "bytes": 676
+            },
+            {
+              "relPath": "references/backend.md",
+              "sha256": "55df3c3bea03c4b3b6b1802f7178063d1e18de7fc074f652d222a93f4a40aee3",
+              "bytes": 637
+            },
+            {
+              "relPath": "references/evidence.md",
+              "sha256": "5eb3790cdce8724823e79162cc7d93d366546a9687f976ebcb17fdfdeda37641",
+              "bytes": 488
+            },
+            {
+              "relPath": "references/exploratory.md",
+              "sha256": "e94e9287179180000bfa58e6e37bf6579c01e9e0e021b22e420c41900bd95586",
+              "bytes": 510
+            },
+            {
+              "relPath": "references/sources.md",
+              "sha256": "c6b77fb924e10a5b841ac4b411d9ede5144bd5e011a23cb9559d6091e7a9c447",
+              "bytes": 1861
+            },
+            {
+              "relPath": "references/web.md",
+              "sha256": "0ad81d48217aee7ccd241ef72d566a80ded2ee272800c5e7b78793029098f607",
+              "bytes": 820
+            }
+          ],
+          "tree": {
+            "algo": "desk-tree-v1",
+            "sha256": "d4e2b019729964543afc511fa0519daff72157439d76660260a620454921ffa0"
+          },
+          "body": {
+            "algo": "desk-body-v1",
+            "sha256": "f6bea176a60bf7f096c05068cec206ddd3161f112de057b03b0cd5f2c925f43f",
+            "bytes": 3763
+          },
+          "toolPolicy": [],
+          "license": "MIT",
+          "provenance": {
+            "origin": "agentflow-desk",
+            "upstream": "agentFlow@b421c977"
+          },
+          "revoked": false
+        }
+      ]
+    },
+    {
+      "id": "react-app-shell-error-handling",
+      "tier": "desk",
+      "releases": [
+        {
+          "version": "1.0.0",
+          "source": {
+            "path": "skills/desk/react-app-shell-error-handling/1.0.0",
+            "baseCommit": "cee331a36de06aeb98afdaed1ff3b623c95285dd"
+          },
+          "files": [
+            {
+              "relPath": "SKILL.md",
+              "sha256": "85dfb1bb47deddf5cedf841fe604359bb4bf9f0b826cb6cb8fea9ef14d59915a",
+              "bytes": 5217
+            }
+          ],
+          "tree": {
+            "algo": "desk-tree-v1",
+            "sha256": "8ab6740285352c367ea332a0baa624e33fd40211c168cb42964a4bd8d5616d88"
+          },
+          "body": {
+            "algo": "desk-body-v1",
+            "sha256": "773d5b3aa4d0c30963e57d0d501dd9fcf201635bfb01d4cdde6eaa54f7ca94ab",
+            "bytes": 4900
+          },
+          "toolPolicy": [],
+          "license": "MIT",
+          "provenance": {
+            "origin": "agentflow-desk",
+            "upstream": "agentFlow@b421c977"
+          },
+          "revoked": false
+        }
+      ]
+    },
+    {
+      "id": "react-clean-architecture",
+      "tier": "desk",
+      "releases": [
+        {
+          "version": "1.0.0",
+          "source": {
+            "path": "skills/desk/react-clean-architecture/1.0.0",
+            "baseCommit": "cee331a36de06aeb98afdaed1ff3b623c95285dd"
+          },
+          "files": [
+            {
+              "relPath": "SKILL.md",
+              "sha256": "8989a0741e4ce18e9b15efd8343a5e8098f32b7996eea4a6f2fd5130ae49a2d0",
+              "bytes": 2272
+            }
+          ],
+          "tree": {
+            "algo": "desk-tree-v1",
+            "sha256": "a9a37923c65ef1381ecbc0a801635fc82fbbd82b2a18e108a329b5949958040d"
+          },
+          "body": {
+            "algo": "desk-body-v1",
+            "sha256": "dee6c676d99e716df064eff73f6808b8ba03bb8e15e0a5b821b15fed8007f282",
+            "bytes": 1986
+          },
+          "toolPolicy": [],
+          "license": "MIT",
+          "provenance": {
+            "origin": "agentflow-desk",
+            "upstream": "agentFlow@b421c977"
+          },
+          "revoked": false
+        }
+      ]
+    },
+    {
+      "id": "react-clean-presentation-architecture",
+      "tier": "desk",
+      "releases": [
+        {
+          "version": "1.0.0",
+          "source": {
+            "path": "skills/desk/react-clean-presentation-architecture/1.0.0",
+            "baseCommit": "cee331a36de06aeb98afdaed1ff3b623c95285dd"
+          },
+          "files": [
+            {
+              "relPath": "SKILL.md",
+              "sha256": "5f5c78b308a3b3e10479baf4ac1aecea04350b6598f5229e419b51db1961acc2",
+              "bytes": 12866
+            }
+          ],
+          "tree": {
+            "algo": "desk-tree-v1",
+            "sha256": "7d65c387f82f801d31ef811f0a901fdae688606cd3d6be3b83e4a4741994fe90"
+          },
+          "body": {
+            "algo": "desk-body-v1",
+            "sha256": "a8ce6efc3d4bd37f8c9f3c9f0c32ddb838c141bfab00817f9f3ed857e1791e00",
+            "bytes": 12581
+          },
+          "toolPolicy": [],
+          "license": "MIT",
+          "provenance": {
+            "origin": "agentflow-desk",
+            "upstream": "agentFlow@b421c977"
+          },
+          "revoked": false
+        }
+      ]
+    },
+    {
+      "id": "react-development-guide",
+      "tier": "desk",
+      "releases": [
+        {
+          "version": "1.0.0",
+          "source": {
+            "path": "skills/desk/react-development-guide/1.0.0",
+            "baseCommit": "cee331a36de06aeb98afdaed1ff3b623c95285dd"
+          },
+          "files": [
+            {
+              "relPath": "SKILL.md",
+              "sha256": "73cb65f06c0c6534441f106136b3589591a255a0bd1214abda4440cebe11c5a4",
+              "bytes": 8204
+            }
+          ],
+          "tree": {
+            "algo": "desk-tree-v1",
+            "sha256": "6dcba63583681302f464de0b0401be0dd2facb9cbb4fb3179ce18df0fc083bef"
+          },
+          "body": {
+            "algo": "desk-body-v1",
+            "sha256": "4e0c0fdaf6f233a003cf467faf12b9065968cc1bbb4c9aa8ca90739d44f8b83d",
+            "bytes": 7903
+          },
+          "toolPolicy": [],
+          "license": "MIT",
+          "provenance": {
+            "origin": "agentflow-desk",
+            "upstream": "agentFlow@b421c977"
+          },
+          "revoked": false
+        }
+      ]
+    },
+    {
+      "id": "react-fsd-architecture",
+      "tier": "desk",
+      "releases": [
+        {
+          "version": "1.0.0",
+          "source": {
+            "path": "skills/desk/react-fsd-architecture/1.0.0",
+            "baseCommit": "cee331a36de06aeb98afdaed1ff3b623c95285dd"
+          },
+          "files": [
+            {
+              "relPath": "SKILL.md",
+              "sha256": "c4a426b8fc73de7a568ca1887f18f0819f8d5e1d450bbf67e203227490456c3e",
+              "bytes": 8947
+            }
+          ],
+          "tree": {
+            "algo": "desk-tree-v1",
+            "sha256": "3c260b56fef2c36166debae68b3e2e85d17c61bbe26eae3b06b98acf22a39f94"
+          },
+          "body": {
+            "algo": "desk-body-v1",
+            "sha256": "932c4ad1901f118be43bb390364d3426099dda17261263e7c03b8a39c34dcd13",
+            "bytes": 8644
+          },
+          "toolPolicy": [],
+          "license": "MIT",
+          "provenance": {
+            "origin": "agentflow-desk",
+            "upstream": "agentFlow@b421c977"
+          },
+          "revoked": false
+        }
+      ]
+    },
+    {
+      "id": "react-hook-form-zod",
+      "tier": "desk",
+      "releases": [
+        {
+          "version": "1.0.0",
+          "source": {
+            "path": "skills/desk/react-hook-form-zod/1.0.0",
+            "baseCommit": "cee331a36de06aeb98afdaed1ff3b623c95285dd"
+          },
+          "files": [
+            {
+              "relPath": "SKILL.md",
+              "sha256": "f6f43921fb460aea30fca417444590566d0d755a0035b17b264c3b27b6025614",
+              "bytes": 6137
+            },
+            {
+              "relPath": "references/lifecycle.md",
+              "sha256": "2d27f2884552978567f0e03e9006c9b79fd7dc154127eaa3e9de0b01bd94fb9f",
+              "bytes": 5393
+            },
+            {
+              "relPath": "references/schema-and-adapters.md",
+              "sha256": "b71282b3007851600687a8cdd7b536f51cbbc65a4444a22abb9a719486e1c3ca",
+              "bytes": 5568
+            },
+            {
+              "relPath": "references/subscriptions.md",
+              "sha256": "fa62ddf1b7268e36008b8b069f3e76e9a4c87d1813090a96e70458121c1db9e5",
+              "bytes": 4732
+            }
+          ],
+          "tree": {
+            "algo": "desk-tree-v1",
+            "sha256": "b0b5607e5395796000e746e6006b6eda61787e7684846fe5cc9275e6e687a7e7"
+          },
+          "body": {
+            "algo": "desk-body-v1",
+            "sha256": "2f4403805cf667cd2c870c6f8b32ba6fecad95ecb0e9f349cfe2939b5ed1228e",
+            "bytes": 5837
+          },
+          "toolPolicy": [],
+          "license": "MIT",
+          "provenance": {
+            "origin": "agentflow-desk",
+            "upstream": "agentFlow@b421c977"
+          },
+          "revoked": false
+        }
+      ]
+    },
+    {
+      "id": "react-native-app-shell-error-handling",
+      "tier": "desk",
+      "releases": [
+        {
+          "version": "1.0.0",
+          "source": {
+            "path": "skills/desk/react-native-app-shell-error-handling/1.0.0",
+            "baseCommit": "cee331a36de06aeb98afdaed1ff3b623c95285dd"
+          },
+          "files": [
+            {
+              "relPath": "SKILL.md",
+              "sha256": "8e35d9cab775629a5a42b67c03d6f95711a24a3dd9dba0136875f05d051693db",
+              "bytes": 4134
+            }
+          ],
+          "tree": {
+            "algo": "desk-tree-v1",
+            "sha256": "6a6ea8ed833d0122a7e1349d464c4cd5a64c5cfab8bfe7b10b38d33a1ea5e6f2"
+          },
+          "body": {
+            "algo": "desk-body-v1",
+            "sha256": "d03c3e7a45fd050b2ced96d21aa92db680fd2ab566a257dcbff54bdc23ace9a3",
+            "bytes": 3809
+          },
+          "toolPolicy": [],
+          "license": "MIT",
+          "provenance": {
+            "origin": "agentflow-desk",
+            "upstream": "agentFlow@b421c977"
+          },
+          "revoked": false
+        }
+      ]
+    },
+    {
+      "id": "react-native-clean-architecture",
+      "tier": "desk",
+      "releases": [
+        {
+          "version": "1.0.0",
+          "source": {
+            "path": "skills/desk/react-native-clean-architecture/1.0.0",
+            "baseCommit": "cee331a36de06aeb98afdaed1ff3b623c95285dd"
+          },
+          "files": [
+            {
+              "relPath": "SKILL.md",
+              "sha256": "e64f828e62dfc3f9c8a48a3e06364c0b10f77708dfca32554762879e8b2a4387",
+              "bytes": 3398
+            }
+          ],
+          "tree": {
+            "algo": "desk-tree-v1",
+            "sha256": "13b28063c9fc37cb9a569f3b9024f571dd2b0e346d257b57f8b241db75c23770"
+          },
+          "body": {
+            "algo": "desk-body-v1",
+            "sha256": "50e2e3b17a1f9b1a5859327f655ec218315e994a15562cbeac05d950754e44fe",
+            "bytes": 3104
+          },
+          "toolPolicy": [],
+          "license": "MIT",
+          "provenance": {
+            "origin": "agentflow-desk",
+            "upstream": "agentFlow@b421c977"
+          },
+          "revoked": false
+        }
+      ]
+    },
+    {
+      "id": "react-native-clean-presentation-architecture",
+      "tier": "desk",
+      "releases": [
+        {
+          "version": "1.0.0",
+          "source": {
+            "path": "skills/desk/react-native-clean-presentation-architecture/1.0.0",
+            "baseCommit": "cee331a36de06aeb98afdaed1ff3b623c95285dd"
+          },
+          "files": [
+            {
+              "relPath": "SKILL.md",
+              "sha256": "dc8261387965e8be177d324f2f0a90888da0b2b515ec556ef35a869d8468cfed",
+              "bytes": 13326
+            }
+          ],
+          "tree": {
+            "algo": "desk-tree-v1",
+            "sha256": "c37c780a2e0efb1637d948419df2ed585e0f8455664fc21c845bae9536397a1c"
+          },
+          "body": {
+            "algo": "desk-body-v1",
+            "sha256": "e06dae7f267dfdb945c48f6c1fcd31ebc4e5b557a1e08f86ab64e4cd0e0d4fdc",
+            "bytes": 12998
+          },
+          "toolPolicy": [],
+          "license": "MIT",
+          "provenance": {
+            "origin": "agentflow-desk",
+            "upstream": "agentFlow@b421c977"
+          },
+          "revoked": false
+        }
+      ]
+    },
+    {
+      "id": "react-native-development-guide",
+      "tier": "desk",
+      "releases": [
+        {
+          "version": "1.0.0",
+          "source": {
+            "path": "skills/desk/react-native-development-guide/1.0.0",
+            "baseCommit": "cee331a36de06aeb98afdaed1ff3b623c95285dd"
+          },
+          "files": [
+            {
+              "relPath": "SKILL.md",
+              "sha256": "b7c4dbca3f7af377cffa12e960863faffb1330d8e527c34af91743d4f5c93d4c",
+              "bytes": 4002
+            }
+          ],
+          "tree": {
+            "algo": "desk-tree-v1",
+            "sha256": "66d504534d0f05f8feba00335c74b068319ac65950c3643854877a4f6d9325d2"
+          },
+          "body": {
+            "algo": "desk-body-v1",
+            "sha256": "a21a44c6218dd17895e08a382150460f4942e78fc1bce41bcbd7ed619f31da53",
+            "bytes": 3689
+          },
+          "toolPolicy": [],
+          "license": "MIT",
+          "provenance": {
+            "origin": "agentflow-desk",
+            "upstream": "agentFlow@b421c977"
+          },
+          "revoked": false
+        }
+      ]
+    },
+    {
+      "id": "react-native-feature-architecture",
+      "tier": "desk",
+      "releases": [
+        {
+          "version": "1.0.0",
+          "source": {
+            "path": "skills/desk/react-native-feature-architecture/1.0.0",
+            "baseCommit": "cee331a36de06aeb98afdaed1ff3b623c95285dd"
+          },
+          "files": [
+            {
+              "relPath": "SKILL.md",
+              "sha256": "efc56aa6837ac935c43e0247c195b244eb93d94c1737d6dc05c17fd01b831e50",
+              "bytes": 6367
+            }
+          ],
+          "tree": {
+            "algo": "desk-tree-v1",
+            "sha256": "c3e3e14fd9aece98b71c20c1efd4239937f25ab8d21cb96bcbefa64d624e33af"
+          },
+          "body": {
+            "algo": "desk-body-v1",
+            "sha256": "9be2676e135e9b816b87eabc6245879c05d10fc2da13503de6982ed98757cb31",
+            "bytes": 6059
+          },
+          "toolPolicy": [],
+          "license": "MIT",
+          "provenance": {
+            "origin": "agentflow-desk",
+            "upstream": "agentFlow@b421c977"
+          },
+          "revoked": false
+        }
+      ]
+    },
+    {
+      "id": "react-native-operational-adoption",
+      "tier": "desk",
+      "releases": [
+        {
+          "version": "1.0.0",
+          "source": {
+            "path": "skills/desk/react-native-operational-adoption/1.0.0",
+            "baseCommit": "cee331a36de06aeb98afdaed1ff3b623c95285dd"
+          },
+          "files": [
+            {
+              "relPath": "SKILL.md",
+              "sha256": "62534967e68f4413031b222544baf1aeee8cdeffa13ba689eba2b3afa58c1eaa",
+              "bytes": 10328
+            },
+            {
+              "relPath": "references/react-native-operational-patterns.md",
+              "sha256": "f41e4b36099460be5e4b70f8b548031df7f7807b25798f97ba78a0c60639957d",
+              "bytes": 4554
+            }
+          ],
+          "tree": {
+            "algo": "desk-tree-v1",
+            "sha256": "3b281df596b957e0d507ba351cc9e00288b9ff274b2f862ba1c542d7a86add69"
+          },
+          "body": {
+            "algo": "desk-body-v1",
+            "sha256": "8512d0f312507e586f5b3aeeebea3917e330e1f3da57a8fb91b5b661365fe468",
+            "bytes": 10003
+          },
+          "toolPolicy": [],
+          "license": "MIT",
+          "provenance": {
+            "origin": "agentflow-desk",
+            "upstream": "agentFlow@b421c977"
+          },
+          "revoked": false
+        }
+      ]
+    },
+    {
+      "id": "react-runtime-i18n",
+      "tier": "desk",
+      "releases": [
+        {
+          "version": "1.0.0",
+          "source": {
+            "path": "skills/desk/react-runtime-i18n/1.0.0",
+            "baseCommit": "cee331a36de06aeb98afdaed1ff3b623c95285dd"
+          },
+          "files": [
+            {
+              "relPath": "SKILL.md",
+              "sha256": "c12114a2b9633d314010d91a5d2e88ce3917cb6ab13b4dc5661983074820e739",
+              "bytes": 10473
+            },
+            {
+              "relPath": "references/next-intl-environments-and-messages.md",
+              "sha256": "bc27ce0105b4762f264cec050bc7da5a28faec9e23b3aac6dcb475c06857e5d8",
+              "bytes": 5316
+            }
+          ],
+          "tree": {
+            "algo": "desk-tree-v1",
+            "sha256": "e3f5842923f714f36776b3acd97fb66daee2ef62402682b225c6f3321a4a276d"
+          },
+          "body": {
+            "algo": "desk-body-v1",
+            "sha256": "496e14f47320c8a47d8789500fdf844a96d7fc96c5911abeaa12b4d3fabcbd73",
+            "bytes": 10167
+          },
+          "toolPolicy": [],
+          "license": "MIT",
+          "provenance": {
+            "origin": "agentflow-desk",
+            "upstream": "agentFlow@b421c977"
+          },
+          "revoked": false
+        }
+      ]
+    },
+    {
+      "id": "react-scroll-restoration",
+      "tier": "desk",
+      "releases": [
+        {
+          "version": "1.0.0",
+          "source": {
+            "path": "skills/desk/react-scroll-restoration/1.0.0",
+            "baseCommit": "cee331a36de06aeb98afdaed1ff3b623c95285dd"
+          },
+          "files": [
+            {
+              "relPath": "SKILL.md",
+              "sha256": "9d53f07efb94c1358eec4f4783f521f339d4ee5be7bbf3fbd3a21a6a4c702b1e",
+              "bytes": 8936
+            },
+            {
+              "relPath": "references/virtualized-and-delayed-layout.md",
+              "sha256": "556c1581f475508433fcb5fad70feef5a9e87eca7cd6eb52e2b1e4eb9ccf8059",
+              "bytes": 4544
+            }
+          ],
+          "tree": {
+            "algo": "desk-tree-v1",
+            "sha256": "80fa6392c2355be385076435c5cc78e18a14a845e1b5b0bb9823924a920a55cc"
+          },
+          "body": {
+            "algo": "desk-body-v1",
+            "sha256": "b389ae97d973c8525d672c753557821307b08f5896b06b7d996f989b608d5e5f",
+            "bytes": 8630
+          },
+          "toolPolicy": [],
+          "license": "MIT",
+          "provenance": {
+            "origin": "agentflow-desk",
+            "upstream": "agentFlow@b421c977"
+          },
+          "revoked": false
+        }
+      ]
+    },
+    {
+      "id": "react-storybook",
+      "tier": "desk",
+      "releases": [
+        {
+          "version": "1.0.0",
+          "source": {
+            "path": "skills/desk/react-storybook/1.0.0",
+            "baseCommit": "cee331a36de06aeb98afdaed1ff3b623c95285dd"
+          },
+          "files": [
+            {
+              "relPath": "SKILL.md",
+              "sha256": "a75b8a509dc3613fffe26653e9f218461c0708082980d77720bb874258f23093",
+              "bytes": 4938
+            },
+            {
+              "relPath": "references/interaction-and-test-details.md",
+              "sha256": "23807433e8f6f9464e612053aebbcf4410eecc63b6edd4430940ee1b233b2893",
+              "bytes": 4320
+            },
+            {
+              "relPath": "references/version-integration.md",
+              "sha256": "298c8e0156750c7d6e6576cbb40bacf54e5e10c38edc34d402b8fa98f655b32e",
+              "bytes": 2401
+            }
+          ],
+          "tree": {
+            "algo": "desk-tree-v1",
+            "sha256": "3ffd9c3e13dc4afadec37de8a5a7613f69b7d16d0aac1696fd2d96376c83e5b5"
+          },
+          "body": {
+            "algo": "desk-body-v1",
+            "sha256": "7f1a0c6f06b87c87fd6161067b90b565ee691a5204783a729c3c4f1846d1717e",
+            "bytes": 4640
+          },
+          "toolPolicy": [],
+          "license": "MIT",
+          "provenance": {
+            "origin": "agentflow-desk",
+            "upstream": "agentFlow@b421c977"
+          },
+          "revoked": false
+        }
+      ]
+    },
+    {
+      "id": "react-tailwind-v4",
+      "tier": "desk",
+      "releases": [
+        {
+          "version": "1.0.0",
+          "source": {
+            "path": "skills/desk/react-tailwind-v4/1.0.0",
+            "baseCommit": "cee331a36de06aeb98afdaed1ff3b623c95285dd"
+          },
+          "files": [
+            {
+              "relPath": "SKILL.md",
+              "sha256": "cc158dd81e8f4e40ba0c25f8dbf927ea6314e14056ba4ddd83782caa02f39363",
+              "bytes": 5676
+            }
+          ],
+          "tree": {
+            "algo": "desk-tree-v1",
+            "sha256": "a11d1010163c8b53d12bd63f0f8fbbce712b24a4244bb29a1b719892faabd708"
+          },
+          "body": {
+            "algo": "desk-body-v1",
+            "sha256": "c43ddbd9d518e84ff6b28bf767db8564f0bed2f0b859c1e5f9249450339c6d79",
+            "bytes": 5378
+          },
+          "toolPolicy": [],
+          "license": "MIT",
+          "provenance": {
+            "origin": "agentflow-desk",
+            "upstream": "agentFlow@b421c977"
+          },
+          "revoked": false
+        }
+      ]
+    },
+    {
+      "id": "react-tanstack-form",
+      "tier": "desk",
+      "releases": [
+        {
+          "version": "1.0.0",
+          "source": {
+            "path": "skills/desk/react-tanstack-form/1.0.0",
+            "baseCommit": "cee331a36de06aeb98afdaed1ff3b623c95285dd"
+          },
+          "files": [
+            {
+              "relPath": "SKILL.md",
+              "sha256": "c13ae87c00e757d0a002caffec665378378307f55e2656f96180dd399b4dff69",
+              "bytes": 5489
+            },
+            {
+              "relPath": "references/composition-arrays-and-wizards.md",
+              "sha256": "60cc92bf39992f3dc5f009b9f1a708f5731f11507b4663fdb128779f584cae7d",
+              "bytes": 6344
+            },
+            {
+              "relPath": "references/examples-and-provenance.md",
+              "sha256": "8df8cce45c38953a974bbe30443f47699fc24e230bb953b2b0af6907efdb5533",
+              "bytes": 10007
+            },
+            {
+              "relPath": "references/lifecycle-and-subscriptions.md",
+              "sha256": "3ff34dcd2c832327b50a15bca24915274187d81de71ee99cdd327b7e92f5d241",
+              "bytes": 5830
+            },
+            {
+              "relPath": "references/ssr.md",
+              "sha256": "97ab959c11408c90c6897faae0b09185d993b07fc566a97593454ccad46b76cc",
+              "bytes": 5418
+            },
+            {
+              "relPath": "references/validation-and-submission.md",
+              "sha256": "68f0a57f09c9bdf772becaf334e834d538b26c22689336cb36922ddfbeadec7b",
+              "bytes": 7074
+            }
+          ],
+          "tree": {
+            "algo": "desk-tree-v1",
+            "sha256": "9983c9c79952c09139c226de380a1277b403196290d59bcb7e82a37903fec1f4"
+          },
+          "body": {
+            "algo": "desk-body-v1",
+            "sha256": "ac9441636b3872ec1094a1b59e41607d25e8397df5764c659920b5fac9203cb1",
+            "bytes": 5195
+          },
+          "toolPolicy": [],
+          "license": "MIT",
+          "provenance": {
+            "origin": "agentflow-desk",
+            "upstream": "agentFlow@b421c977"
+          },
+          "revoked": false
+        }
+      ]
+    },
+    {
+      "id": "react-tanstack-query",
+      "tier": "desk",
+      "releases": [
+        {
+          "version": "1.0.0",
+          "source": {
+            "path": "skills/desk/react-tanstack-query/1.0.0",
+            "baseCommit": "cee331a36de06aeb98afdaed1ff3b623c95285dd"
+          },
+          "files": [
+            {
+              "relPath": "SKILL.md",
+              "sha256": "bb56342059f675bc2572d42e04bfd3a3ddf40f761aee93347222aeb82d75c283",
+              "bytes": 14282
+            },
+            {
+              "relPath": "references/zustand-state.md",
+              "sha256": "d325203422127e5a83a3aada629f62dd85e3a9eda7d7e27388ba50265ed3a023",
+              "bytes": 11083
+            }
+          ],
+          "tree": {
+            "algo": "desk-tree-v1",
+            "sha256": "f7f3dca6e201dfe59c09b89d39714a579a56afbcbb07b854e76092bb161f2b59"
+          },
+          "body": {
+            "algo": "desk-body-v1",
+            "sha256": "c240e60f8175ee1f90207e25fc2ec97f7716186ec8f45ab87e0f9a1b02e2058d",
+            "bytes": 13984
+          },
+          "toolPolicy": [],
+          "license": "MIT",
+          "provenance": {
+            "origin": "agentflow-desk",
+            "upstream": "agentFlow@b421c977"
+          },
+          "revoked": false
+        }
+      ]
+    },
+    {
+      "id": "react-web-seo",
+      "tier": "desk",
+      "releases": [
+        {
+          "version": "1.0.0",
+          "source": {
+            "path": "skills/desk/react-web-seo/1.0.0",
+            "baseCommit": "cee331a36de06aeb98afdaed1ff3b623c95285dd"
+          },
+          "files": [
+            {
+              "relPath": "SKILL.md",
+              "sha256": "bdb8bd59d4722431545aea3b49a89310b9712a48bdccec9e4df217598ace50e7",
+              "bytes": 7270
+            },
+            {
+              "relPath": "references/cache-and-personalization.md",
+              "sha256": "684dbebaa1bb1247cfc39f072f8c78a3c5efc239b6f47f5b1c4ac3bcc5c454c0",
+              "bytes": 3725
+            },
+            {
+              "relPath": "references/next-and-bots.md",
+              "sha256": "b5fa0f7d788a5abc10fad56abb68385dd3ceb3e8dfc74c447ffcfd2f53627a7d",
+              "bytes": 3750
+            }
+          ],
+          "tree": {
+            "algo": "desk-tree-v1",
+            "sha256": "0f61a12bc1d0be0a78ca873c9e151ed109037460cdccefaa7ae10910c316605c"
+          },
+          "body": {
+            "algo": "desk-body-v1",
+            "sha256": "88adc8bcc69f2e712ae7ddb34b42dc72171390163887ac6b11cadea665f5dab6",
+            "bytes": 6970
+          },
+          "toolPolicy": [],
+          "license": "MIT",
+          "provenance": {
+            "origin": "agentflow-desk",
+            "upstream": "agentFlow@b421c977"
+          },
+          "revoked": false
+        }
+      ]
+    },
+    {
+      "id": "react-zod-validation",
+      "tier": "desk",
+      "releases": [
+        {
+          "version": "1.0.0",
+          "source": {
+            "path": "skills/desk/react-zod-validation/1.0.0",
+            "baseCommit": "cee331a36de06aeb98afdaed1ff3b623c95285dd"
+          },
+          "files": [
+            {
+              "relPath": "SKILL.md",
+              "sha256": "2acc28a475bf9fbb8cf9ed16a57bc03a86369f1eb1691bbaefe2e52c98da9bb5",
+              "bytes": 4989
+            }
+          ],
+          "tree": {
+            "algo": "desk-tree-v1",
+            "sha256": "0548dfddf7f3a1ffbb079a1dd6ae7ab9a12890678b0d1006391d086b5920c662"
+          },
+          "body": {
+            "algo": "desk-body-v1",
+            "sha256": "c12ed343f96b405b18c0111e0dc4fedd3b23a8bfde16c65c66111e4a2ac0b4cb",
+            "bytes": 4686
+          },
+          "toolPolicy": [],
+          "license": "MIT",
+          "provenance": {
+            "origin": "agentflow-desk",
+            "upstream": "agentFlow@b421c977"
+          },
+          "revoked": false
+        }
+      ]
+    },
+    {
+      "id": "resolving-merge-conflicts",
+      "tier": "desk",
+      "releases": [
+        {
+          "version": "1.0.0",
+          "source": {
+            "path": "skills/desk/resolving-merge-conflicts/1.0.0",
+            "baseCommit": "cee331a36de06aeb98afdaed1ff3b623c95285dd"
+          },
+          "files": [
+            {
+              "relPath": "SKILL.md",
+              "sha256": "f1d7b05bc463b8f64c667ddde7975534073d69466c50376091d827bbf399e6de",
+              "bytes": 1224
+            }
+          ],
+          "tree": {
+            "algo": "desk-tree-v1",
+            "sha256": "4e7c8be8af02345c66e38307154a222524a9059159a17a62042079df8e96e4af"
+          },
+          "body": {
+            "algo": "desk-body-v1",
+            "sha256": "58c05e07aeb276f12b0625baca585af0bb0326e0b121053d65c6648243a02a90",
+            "bytes": 933
+          },
+          "toolPolicy": [],
+          "license": "MIT",
+          "provenance": {
+            "origin": "agentflow-desk",
+            "upstream": "agentFlow@b421c977"
+          },
+          "revoked": false
+        }
+      ]
+    },
+    {
+      "id": "security-audit",
+      "tier": "desk",
+      "releases": [
+        {
+          "version": "1.0.0",
+          "source": {
+            "path": "skills/desk/security-audit/1.0.0",
+            "baseCommit": "cee331a36de06aeb98afdaed1ff3b623c95285dd"
+          },
+          "files": [
+            {
+              "relPath": "SKILL.md",
+              "sha256": "c5d3b9536399acfab4191e8d5cdf4514ebaa74562b7b4bbe7362c23e6fa7a981",
+              "bytes": 22342
+            },
+            {
+              "relPath": "references/AI-AND-LLM.md",
+              "sha256": "29a26fc202274a786c02fa273f581edae58d69a9811864fb76ad354192afdab3",
+              "bytes": 10623
+            },
+            {
+              "relPath": "references/ATTACK-CLASSES.md",
+              "sha256": "cbb5220d3ea2abe65406e65c20257385e54c432d42f4c4286f9f2a342f6ae840",
+              "bytes": 15714
+            },
+            {
+              "relPath": "references/CLIENT-SIDE.md",
+              "sha256": "613f6b98f86083e045525c5b60154ffdab122bac35f1e05eb17488e6e453370c",
+              "bytes": 8594
+            },
+            {
+              "relPath": "references/CLOUD-AND-DEPLOYMENT.md",
+              "sha256": "3c80f3088be22345e07b057c056d6ed99fe2b0304f794398964f7ccd5a496ca3",
+              "bytes": 8291
+            },
+            {
+              "relPath": "references/DATA-ISOLATION-AND-LIFECYCLE.md",
+              "sha256": "307dcb3e24d292715c4a041190e7bb135646a37eb6187619ae01d000a634a4ad",
+              "bytes": 7798
+            },
+            {
+              "relPath": "references/DESKTOP-MOBILE-AND-LOCAL-IPC.md",
+              "sha256": "f76ca9567ede58d9f1e3be0215abe34b82487074fa8792e571b03d9e8897a497",
+              "bytes": 8746
+            },
+            {
+              "relPath": "references/HUNTING.md",
+              "sha256": "d2f12e79c07c5681e145d0c204ddc2d961e8c30eaef0858da6ea867e4441884f",
+              "bytes": 22476
+            },
+            {
+              "relPath": "references/MEMORY-SAFETY-AND-BINARY.md",
+              "sha256": "7c8b0dccfb35315cca2455509674d49632b2fe37e1f3aac16c1a496a7e9924a7",
+              "bytes": 10513
+            },
+            {
+              "relPath": "references/PROTOCOLS-RPC-AND-MESSAGING.md",
+              "sha256": "8b73816fa5b3697c9c40977f0c836b40f01d6e81929ff2720fe83ce089e9a619",
+              "bytes": 7483
+            },
+            {
+              "relPath": "references/RECONNAISSANCE.md",
+              "sha256": "02ca887aca84de8ae137f1891bd2f0a54f28d3fa6da92a27f54734382b3381a2",
+              "bytes": 15902
+            },
+            {
+              "relPath": "references/RESOURCE-EXHAUSTION-AND-AVAILABILITY.md",
+              "sha256": "4326fab5c92a0b4c420a70196254040105cd794026562130b59bf1a6db3e4baa",
+              "bytes": 7476
+            },
+            {
+              "relPath": "references/SUPPLY-CHAIN-AND-RELEASE.md",
+              "sha256": "f372e919940e335468ba1ae09f99026c3986a345f7fe26f8068f132e199f52a5",
+              "bytes": 7258
+            },
+            {
+              "relPath": "references/VALIDATION-AND-REPORTING.md",
+              "sha256": "421e87c76a464740a0d6f87e52e5b102b8bde309dfd5f23fa4aaacd630f00644",
+              "bytes": 17865
+            },
+            {
+              "relPath": "references/WEB-PROTOCOL-AND-AUTH.md",
+              "sha256": "4f3066dffa23c5635859187be9b96c32f2aff29a688186b91ff0c63e47d62b5c",
+              "bytes": 12300
+            },
+            {
+              "relPath": "references/report-schema.json",
+              "sha256": "6575c9de4a62255699ea052ebf9a49ebfb373a32891bcd89af6f55cc84b35519",
+              "bytes": 14494
+            },
+            {
+              "relPath": "scripts/validate-coverage-ledger.cjs",
+              "sha256": "5c82b42d15a86d33a25bf8c3814cdf4cc549c12d7a5be8b93d26c7662cb654c3",
+              "bytes": 34305
+            },
+            {
+              "relPath": "scripts/validate-findings.cjs",
+              "sha256": "34553e782043957aa291a56f8de27ee9de0adc928456ee2d80a47ffcafc712b1",
+              "bytes": 29434
+            }
+          ],
+          "tree": {
+            "algo": "desk-tree-v1",
+            "sha256": "bcaab55b02a3c5179bbadb5fcc5e6f251934ab2edf523834f52dcb747ed18e42"
+          },
+          "body": {
+            "algo": "desk-body-v1",
+            "sha256": "5f5dccfb4bcfab3301dccf573d52f2de0d8d3e350a3bae7154cc95960f57ed45",
+            "bytes": 22059
+          },
+          "toolPolicy": [],
+          "license": "MIT",
+          "provenance": {
+            "origin": "agentflow-desk",
+            "upstream": "agentFlow@b421c977"
+          },
+          "revoked": false
+        }
+      ]
+    },
+    {
+      "id": "solid-architecture-review",
+      "tier": "desk",
+      "releases": [
+        {
+          "version": "1.0.0",
+          "source": {
+            "path": "skills/desk/solid-architecture-review/1.0.0",
+            "baseCommit": "cee331a36de06aeb98afdaed1ff3b623c95285dd"
+          },
+          "files": [
+            {
+              "relPath": "SKILL.md",
+              "sha256": "d7b45e10d6d7e31f052e526b9e2f97fd2c6c627f0129252cf41dc346004adbf1",
+              "bytes": 2834
+            }
+          ],
+          "tree": {
+            "algo": "desk-tree-v1",
+            "sha256": "d48a6d4ee1a02772ff4e49a0b9f8413cd2c31965037e8653fa80c840466a5f3c"
+          },
+          "body": {
+            "algo": "desk-body-v1",
+            "sha256": "12deae9d78200f3971d69bf095b54747369c3a5cd73b122adcec8a2b98d8b173",
+            "bytes": 2523
+          },
+          "toolPolicy": [],
+          "license": "MIT",
+          "provenance": {
+            "origin": "agentflow-desk",
+            "upstream": "agentFlow@b421c977"
+          },
+          "revoked": false
+        }
+      ]
+    },
+    {
+      "id": "spring-boot-development-guide",
+      "tier": "desk",
+      "releases": [
+        {
+          "version": "1.0.0",
+          "source": {
+            "path": "skills/desk/spring-boot-development-guide/1.0.0",
+            "baseCommit": "cee331a36de06aeb98afdaed1ff3b623c95285dd"
+          },
+          "files": [
+            {
+              "relPath": "SKILL.md",
+              "sha256": "c80a667b911f7ec9f865a7a6215ffc5d000d0709221b0932ae3acca404f58735",
+              "bytes": 7482
+            },
+            {
+              "relPath": "references/operations.md",
+              "sha256": "55ac904c0bb30e222d0345c8bce0175838574d1a5de4e2951debf48a2c3ecaaf",
+              "bytes": 2789
+            },
+            {
+              "relPath": "references/reactive-data.md",
+              "sha256": "90179f6b5308cbf5e09018594248799062f8abc3ab032bcc2f68010f80411a45",
+              "bytes": 2709
+            },
+            {
+              "relPath": "references/transactions-jpa.md",
+              "sha256": "9f5ab543ce9a874a9a57dc7f527436046aa8e5ef3267c744cb7418a6329ef5ab",
+              "bytes": 4802
+            },
+            {
+              "relPath": "references/web-security.md",
+              "sha256": "660d70737f39c2428143cb43035e58349e410771b092667ca3f0e28428c1843a",
+              "bytes": 2950
+            }
+          ],
+          "tree": {
+            "algo": "desk-tree-v1",
+            "sha256": "a3b91ec1a3b857affe751cde0978cbab7313b34593407562257eba571d6d20d7"
+          },
+          "body": {
+            "algo": "desk-body-v1",
+            "sha256": "e995a2e7a551b0571dc82e49fad8852e99a493c13bbe2b1c242c8903360ead35",
+            "bytes": 7175
+          },
+          "toolPolicy": [],
+          "license": "MIT",
+          "provenance": {
+            "origin": "agentflow-desk",
+            "upstream": "agentFlow@b421c977"
+          },
+          "revoked": false
+        }
+      ]
+    },
+    {
+      "id": "tdd",
+      "tier": "desk",
+      "releases": [
+        {
+          "version": "1.0.0",
+          "source": {
+            "path": "skills/desk/tdd/1.0.0",
+            "baseCommit": "cee331a36de06aeb98afdaed1ff3b623c95285dd"
+          },
+          "files": [
+            {
+              "relPath": "SKILL.md",
+              "sha256": "9a95d08077b9c06f036e8d28d151fc561bd609b8d3b31d2ddde9243378b1487d",
+              "bytes": 3655
+            },
+            {
+              "relPath": "references/mocking.md",
+              "sha256": "dce9e1a632c73680e80d83ea90a0bf1c2aea8d159ab96b9e5342d8ae6dc66e9c",
+              "bytes": 1694
+            },
+            {
+              "relPath": "references/tests.md",
+              "sha256": "e3dd9dfeab2d12011cb6871e8db4b1e3e886ee435838889bc8187f805fa28406",
+              "bytes": 2455
+            }
+          ],
+          "tree": {
+            "algo": "desk-tree-v1",
+            "sha256": "cb20b534857c07c2977fcc4ad6ce17ecbc594858155ddb399505e9612b6abbe6"
+          },
+          "body": {
+            "algo": "desk-body-v1",
+            "sha256": "e650257e1e81080dc72afbe8096f42ac01b4cb108d3e1fde3b95315b82896190",
+            "bytes": 3424
+          },
+          "toolPolicy": [],
+          "license": "MIT",
+          "provenance": {
+            "origin": "agentflow-desk",
+            "upstream": "agentFlow@b421c977"
+          },
+          "revoked": false
+        }
+      ]
+    },
+    {
+      "id": "to-prd",
+      "tier": "desk",
+      "releases": [
+        {
+          "version": "1.0.0",
+          "source": {
+            "path": "skills/desk/to-prd/1.0.0",
+            "baseCommit": "cee331a36de06aeb98afdaed1ff3b623c95285dd"
+          },
+          "files": [
+            {
+              "relPath": "SKILL.md",
+              "sha256": "a863c92ce2d3380a259dd6c5c5ddd95616e508b32876ca10030955589562f84e",
+              "bytes": 3921
+            }
+          ],
+          "tree": {
+            "algo": "desk-tree-v1",
+            "sha256": "a9d364649808028659e0bf30d95315d668faf2f0bd68188fa4322f4bf506eb99"
+          },
+          "body": {
+            "algo": "desk-body-v1",
+            "sha256": "a6899d8e19bf2e04313c61c8ee2682a1902e267c1f1856ed9007b65e3440952b",
+            "bytes": 3670
+          },
+          "toolPolicy": [],
+          "license": "MIT",
+          "provenance": {
+            "origin": "agentflow-desk",
+            "upstream": "agentFlow@b421c977"
+          },
+          "revoked": false
+        }
+      ]
+    },
+    {
+      "id": "typescript-development-guide",
+      "tier": "desk",
+      "releases": [
+        {
+          "version": "1.0.0",
+          "source": {
+            "path": "skills/desk/typescript-development-guide/1.0.0",
+            "baseCommit": "cee331a36de06aeb98afdaed1ff3b623c95285dd"
+          },
+          "files": [
+            {
+              "relPath": "SKILL.md",
+              "sha256": "1ba050a692df1cf3785e0d760b20776305ed6e3abe5e92d5843a8b36600c6e81",
+              "bytes": 2028
+            }
+          ],
+          "tree": {
+            "algo": "desk-tree-v1",
+            "sha256": "4cb5178439bdecfdaf8b3a9ca16fae944940d2d7df3737b641e1290358c4d300"
+          },
+          "body": {
+            "algo": "desk-body-v1",
+            "sha256": "26908736c4f55fb8c9c54769415bc7b9d1e983e0af7ea1ea8411958c91e627f3",
+            "bytes": 1749
+          },
+          "toolPolicy": [],
+          "license": "MIT",
+          "provenance": {
+            "origin": "agentflow-desk",
+            "upstream": "agentFlow@b421c977"
+          },
+          "revoked": false
+        }
+      ]
+    },
+    {
+      "id": "webview-json-rpc-bridge",
+      "tier": "desk",
+      "releases": [
+        {
+          "version": "1.0.0",
+          "source": {
+            "path": "skills/desk/webview-json-rpc-bridge/1.0.0",
+            "baseCommit": "cee331a36de06aeb98afdaed1ff3b623c95285dd"
+          },
+          "files": [
+            {
+              "relPath": "SKILL.md",
+              "sha256": "ebcac584c05c938efe7968ede21f3858a1d9342da548e2705d188b8a5325bc0e",
+              "bytes": 11691
+            },
+            {
+              "relPath": "references/host-transports.md",
+              "sha256": "c5b90a8ea0111ea1b1a4360ac5ce1e01560f9223e40f1f74b255a83475561584",
+              "bytes": 6537
+            }
+          ],
+          "tree": {
+            "algo": "desk-tree-v1",
+            "sha256": "46ef96dcada0b6aaa6076e719074e57d1da2a8b7b46d5c3aa5db71e05bb1a24d"
+          },
+          "body": {
+            "algo": "desk-body-v1",
+            "sha256": "13e36382b709dbbe7d029e8cc60e4e5802f24e0ca890cffb9da0cca6f4b2f9c8",
+            "bytes": 11389
+          },
+          "toolPolicy": [],
+          "license": "MIT",
+          "provenance": {
+            "origin": "agentflow-desk",
+            "upstream": "agentFlow@b421c977"
+          },
+          "revoked": false
+        }
+      ]
+    },
+    {
+      "id": "write-for-work",
+      "tier": "desk",
+      "releases": [
+        {
+          "version": "1.0.0",
+          "source": {
+            "path": "skills/desk/write-for-work/1.0.0",
+            "baseCommit": "cee331a36de06aeb98afdaed1ff3b623c95285dd"
+          },
+          "files": [
+            {
+              "relPath": "SKILL.md",
+              "sha256": "bdce564504dc5055cdda3a1525a14e3da1e7a61928d6bdabd59b977351344f42",
+              "bytes": 10824
+            },
+            {
+              "relPath": "references/modes.md",
+              "sha256": "e419b46b4dad883405a282d25880efff8bf48f7c5adfb0bbbb2590668dd38947",
+              "bytes": 11422
+            },
+            {
+              "relPath": "references/plain-language.md",
+              "sha256": "23d15794b5772f5e29677be46a8a09f762a56cc03684b0bd8b545b55e7e308ef",
+              "bytes": 18300
+            },
+            {
+              "relPath": "references/style-and-integrity.md",
+              "sha256": "4f2f41cd665e53dd328ed53512dc332d0dd33370198d776de9933b2d69b46283",
+              "bytes": 6116
+            }
+          ],
+          "tree": {
+            "algo": "desk-tree-v1",
+            "sha256": "63375b117f334d2e6354a3169241b56877612680b56210d7d8fb3453c4586112"
+          },
+          "body": {
+            "algo": "desk-body-v1",
+            "sha256": "8e0f80e15b63023fbb969abbf0296b310363ad17c7b121864764d53cfc74ede4",
+            "bytes": 10529
+          },
+          "toolPolicy": [],
+          "license": "MIT",
+          "provenance": {
+            "origin": "agentflow-desk",
+            "upstream": "agentFlow@b421c977"
+          },
+          "revoked": false
+        }
+      ]
     }
   ]
 }

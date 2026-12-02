@@ -15,8 +15,46 @@ use crate::routes_batch1::run_db;
 use crate::routes_batch4::{Batch4HttpContext, sync_db_events_and_notify};
 use crate::routes_wave0::json_response_opts;
 
+pub const MCP_SERVER_NAME: &str = "agentflow-desk-mcp";
 const MCP_VERSION_2025: &str = "2025-11-25";
 const MCP_VERSION_2026: &str = "2026-07-28";
+
+/// Returns the canonical `tools/list` payload exposed by `agentflow-desk-mcp`.
+pub fn mcp_tools_list_payload() -> Value {
+    json!({
+        "tools": [
+            { "name": "desk.snapshot", "description": "Read desk head seq and summary" },
+            { "name": "desk.projects.list", "description": "List active projects" },
+            { "name": "desk.sessions.list", "description": "List active sessions" },
+            { "name": "desk.bots.list", "description": "List bots" },
+            { "name": "desk.bots.estop", "description": "Get or toggle emergency stop" },
+            { "name": "desk.inbox.list", "description": "List inbox items" },
+            {
+                "name": "desk.bots.memory.pack",
+                "description": "Build deterministic active memory pack for a bot",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "botId": { "type": "string" },
+                        "tokenCap": { "type": "integer", "minimum": 0 }
+                    },
+                    "required": ["botId"]
+                }
+            },
+            {
+                "name": "desk.bots.skills.list",
+                "description": "List pinned skills metadata for a bot",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "botId": { "type": "string" }
+                    },
+                    "required": ["botId"]
+                }
+            }
+        ]
+    })
+}
 
 fn jsonrpc_err(
     id: Value,
@@ -284,43 +322,7 @@ pub async fn handle(method: &Method, ctx: &Batch4HttpContext<'_>) -> Response<Fu
             )
         }
         "notifications/initialized" | "ping" => jsonrpc_ok(id, json!({}), ctx),
-        "tools/list" => jsonrpc_ok(
-            id,
-            json!({
-                "tools": [
-                    { "name": "desk.snapshot", "description": "Read desk head seq and summary" },
-                    { "name": "desk.projects.list", "description": "List active projects" },
-                    { "name": "desk.sessions.list", "description": "List active sessions" },
-                    { "name": "desk.bots.list", "description": "List bots" },
-                    { "name": "desk.bots.estop", "description": "Get or toggle emergency stop" },
-                    { "name": "desk.inbox.list", "description": "List inbox items" },
-                    {
-                        "name": "desk.bots.memory.pack",
-                        "description": "Build deterministic active memory pack for a bot",
-                        "inputSchema": {
-                            "type": "object",
-                            "properties": {
-                                "botId": { "type": "string" },
-                                "tokenCap": { "type": "integer", "minimum": 0 }
-                            },
-                            "required": ["botId"]
-                        }
-                    },
-                    {
-                        "name": "desk.bots.skills.list",
-                        "description": "List pinned skills metadata for a bot",
-                        "inputSchema": {
-                            "type": "object",
-                            "properties": {
-                                "botId": { "type": "string" }
-                            },
-                            "required": ["botId"]
-                        }
-                    }
-                ]
-            }),
-            ctx,
-        ),
+        "tools/list" => jsonrpc_ok(id, mcp_tools_list_payload(), ctx),
         "tools/call" => handle_tool_call(id, &params, ctx).await,
         _ => jsonrpc_err(
             id,

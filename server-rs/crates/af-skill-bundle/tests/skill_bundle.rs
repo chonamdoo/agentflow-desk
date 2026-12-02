@@ -2,7 +2,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use af_skill_bundle::lock::{
-    SkillLock, parse_skill_lock_str, read_skill_lock_file, verify_lock_against_repo,
+    SkillLock, SkillRelease, SkillReleaseBody, SkillReleaseFile, SkillReleaseProvenance,
+    SkillReleaseSource, SkillReleaseTree, parse_skill_lock_str, read_skill_lock_file,
+    verify_lock_against_repo, verify_release_files,
 };
 use af_skill_bundle::materialize::{ClientTarget, materialize_release, verify_materialized};
 use af_skill_bundle::qa_summary::{
@@ -12,8 +14,8 @@ use af_skill_bundle::qa_summary::{
     render_qa_summary, select_latest_attempts_by_platform,
 };
 use af_skill_bundle::registry::{build_reviewed_registry_with, reviewed_releases};
-#[cfg(unix)]
 use af_skill_bundle::skill_md::parse_desk_skill_md;
+use af_skill_bundle::tree::{compute_desk_tree_v1, sha256_lower_hex};
 use serde_json::Value;
 
 fn repo_root() -> PathBuf {
@@ -49,8 +51,13 @@ fn copy_dir_recursive(src: &Path, dst: &Path) {
 
 #[test]
 fn embedded_reviewed_registry_matches_repo_lock_exactly() {
+    let root = repo_root();
+    let lock = read_skill_lock_file(&root.join("skills/skills.lock.json")).expect("read repo lock");
+    let expected_release_count: usize = lock.skills.iter().map(|s| s.releases.len()).sum();
+
     let releases = reviewed_releases().expect("registry self-verifies");
-    assert_eq!(releases.len(), 1);
+    assert_eq!(releases.len(), expected_release_count);
+    assert!(releases.len() >= 72);
     let qa = &releases[0];
     assert_eq!(qa.id, "qa-summary");
     assert_eq!(qa.release.version, "1.0.0");
@@ -69,9 +76,26 @@ fn embedded_reviewed_registry_matches_repo_lock_exactly() {
     );
     assert_eq!(qa.release.body.bytes, 1305);
 
-    let root = repo_root();
-    let lock = read_skill_lock_file(&root.join("skills/skills.lock.json")).expect("read repo lock");
     verify_lock_against_repo(&root, &lock, Some(&lock)).expect("verify repo lock");
+
+    let store_tmp = temp_dir("store-intake-all");
+    let stage_root = store_tmp.join("staged");
+    let store = af_skill_bundle::store::SkillStore::new(store_tmp.join("store"));
+    for entry in &lock.skills {
+        for rel in &entry.releases {
+            let staged_dir = stage_root.join(&entry.id);
+            copy_dir_recursive(&root.join(&rel.source.path), &staged_dir);
+            store
+                .add_release(&staged_dir, &rel.version, Default::default())
+                .unwrap_or_else(|err| {
+                    panic!(
+                        "desk release {}@{} failed ADR-0010 store publish gate: {err}",
+                        entry.id, rel.version
+                    )
+                });
+        }
+    }
+    let _ = fs::remove_dir_all(&store_tmp);
 }
 
 #[test]
@@ -227,6 +251,317 @@ fn materialize_and_verify_detects_shadow_and_byte_drift() {
     assert_eq!(err_shadow.code(), "skill_shadowed");
 
     let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn multi_file_materialize_prunes_stale_files_and_rejects_symlinks_and_extra_files() {
+    let tmp = temp_dir("materialize-multi");
+    let cwd = tmp.join("workspace");
+    let home = tmp.join("home");
+    fs::create_dir_all(&cwd).expect("cwd");
+    fs::create_dir_all(&home).expect("home");
+
+    let dest =
+        materialize_release(ClientTarget::Codex, &cwd, "tdd", "1.0.0").expect("materialize tdd");
+    assert!(dest.ends_with(".agents/skills/tdd/SKILL.md"));
+    let skill_dir = cwd.join(".agents/skills/tdd");
+    assert!(skill_dir.join("references/mocking.md").is_file());
+    assert!(skill_dir.join("references/tests.md").is_file());
+
+    let report = verify_materialized(
+        ClientTarget::Codex,
+        "1.0.0",
+        &cwd,
+        Some(&home),
+        "tdd",
+        "1.0.0",
+    )
+    .expect("verify materialized tdd");
+    assert_eq!(report.release, "tdd@1.0.0");
+
+    let stale = skill_dir.join("references/extra.md");
+    fs::write(&stale, "undeclared\n").expect("write stale");
+    let err_extra = verify_materialized(
+        ClientTarget::Codex,
+        "1.0.0",
+        &cwd,
+        Some(&home),
+        "tdd",
+        "1.0.0",
+    )
+    .unwrap_err();
+    assert_eq!(err_extra.code(), "unexpected_skill_files");
+
+    let _ = materialize_release(ClientTarget::Codex, &cwd, "tdd", "1.0.0")
+        .expect("re-materialize prunes stale");
+    assert!(!stale.exists());
+    verify_materialized(
+        ClientTarget::Codex,
+        "1.0.0",
+        &cwd,
+        Some(&home),
+        "tdd",
+        "1.0.0",
+    )
+    .expect("verify after prune");
+
+    #[cfg(unix)]
+    {
+        let outside = tmp.join("outside-refs");
+        fs::create_dir_all(&outside).expect("outside");
+        fs::remove_dir_all(skill_dir.join("references")).expect("rm refs");
+        std::os::unix::fs::symlink(&outside, skill_dir.join("references")).expect("symlink refs");
+        assert_eq!(
+            materialize_release(ClientTarget::Codex, &cwd, "tdd", "1.0.0")
+                .unwrap_err()
+                .code(),
+            "symlink_rejected"
+        );
+        assert_eq!(
+            verify_materialized(
+                ClientTarget::Codex,
+                "1.0.0",
+                &cwd,
+                Some(&home),
+                "tdd",
+                "1.0.0"
+            )
+            .unwrap_err()
+            .code(),
+            "symlink_rejected"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn multi_file_lock_and_publish_gate_negative_cases_fail_closed() {
+    let root = repo_root();
+    let lock = read_skill_lock_file(&root.join("skills/skills.lock.json")).expect("lock");
+    let tdd_entry = lock
+        .skills
+        .iter()
+        .find(|s| s.id == "tdd")
+        .expect("tdd in lock")
+        .clone();
+    let tdd_only_lock = SkillLock {
+        schema: 1,
+        skills: vec![tdd_entry.clone()],
+    };
+
+    let tmp_tamper = temp_dir("multi-tamper");
+    copy_dir_recursive(
+        &root.join("skills/desk/tdd/1.0.0"),
+        &tmp_tamper.join("skills/desk/tdd/1.0.0"),
+    );
+    let mocking = tmp_tamper.join("skills/desk/tdd/1.0.0/references/mocking.md");
+    fs::write(&mocking, "tampered\n").expect("tamper companion");
+    assert_eq!(
+        verify_lock_against_repo(&tmp_tamper, &tdd_only_lock, None)
+            .unwrap_err()
+            .code(),
+        "file_digest_mismatch"
+    );
+    let _ = fs::remove_dir_all(&tmp_tamper);
+
+    let tmp_missing = temp_dir("multi-missing");
+    copy_dir_recursive(
+        &root.join("skills/desk/tdd/1.0.0"),
+        &tmp_missing.join("skills/desk/tdd/1.0.0"),
+    );
+    fs::remove_file(tmp_missing.join("skills/desk/tdd/1.0.0/references/mocking.md"))
+        .expect("remove companion");
+    assert_eq!(
+        verify_lock_against_repo(&tmp_missing, &tdd_only_lock, None)
+            .unwrap_err()
+            .code(),
+        "missing_skill_file"
+    );
+    let _ = fs::remove_dir_all(&tmp_missing);
+
+    let tmp_extra = temp_dir("multi-extra");
+    copy_dir_recursive(
+        &root.join("skills/desk/tdd/1.0.0"),
+        &tmp_extra.join("skills/desk/tdd/1.0.0"),
+    );
+    fs::write(
+        tmp_extra.join("skills/desk/tdd/1.0.0/references/undeclared.md"),
+        "extra\n",
+    )
+    .expect("extra");
+    assert_eq!(
+        verify_lock_against_repo(&tmp_extra, &tdd_only_lock, None)
+            .unwrap_err()
+            .code(),
+        "unexpected_skill_files"
+    );
+    let _ = fs::remove_dir_all(&tmp_extra);
+
+    #[cfg(unix)]
+    {
+        let tmp_sym = temp_dir("multi-nested-symlink");
+        copy_dir_recursive(
+            &root.join("skills/desk/tdd/1.0.0"),
+            &tmp_sym.join("skills/desk/tdd/1.0.0"),
+        );
+        let sym_target = tmp_sym.join("skills/desk/tdd/1.0.0/references/mocking.md");
+        fs::remove_file(&sym_target).expect("rm");
+        std::os::unix::fs::symlink(
+            root.join("skills/desk/tdd/1.0.0/references/mocking.md"),
+            &sym_target,
+        )
+        .expect("symlink");
+        assert_eq!(
+            verify_lock_against_repo(&tmp_sym, &tdd_only_lock, None)
+                .unwrap_err()
+                .code(),
+            "symlink_rejected"
+        );
+        let _ = fs::remove_dir_all(&tmp_sym);
+    }
+
+    let tmp_depth = temp_dir("multi-depth");
+    copy_dir_recursive(
+        &root.join("skills/desk/tdd/1.0.0"),
+        &tmp_depth.join("skills/desk/tdd/1.0.0"),
+    );
+    let mut deep = tmp_depth.join("skills/desk/tdd/1.0.0/references");
+    for i in 0..17 {
+        deep = deep.join(format!("d{i}"));
+    }
+    fs::create_dir_all(&deep).expect("deep dirs");
+    fs::write(deep.join("leaf.md"), "deep\n").expect("leaf");
+    assert_eq!(
+        verify_lock_against_repo(&tmp_depth, &tdd_only_lock, None)
+            .unwrap_err()
+            .code(),
+        "nesting_too_deep"
+    );
+    let _ = fs::remove_dir_all(&tmp_depth);
+
+    let mut bad_rel_lock = tdd_only_lock.clone();
+    bad_rel_lock.skills[0].releases[0]
+        .files
+        .push(SkillReleaseFile {
+            rel_path: "references/../escape.md".to_string(),
+            sha256: "a".repeat(64),
+            bytes: 4,
+        });
+    assert_eq!(
+        verify_lock_against_repo(&root, &bad_rel_lock, None)
+            .unwrap_err()
+            .code(),
+        "path_not_allowed"
+    );
+
+    let skill_md = b"---\nname: gate-test\ndescription: Gate test skill.\nlicense: MIT\nmetadata:\n  version: \"1.0.0\"\n---\n\n# Gate Test\n";
+    let bin_companion: &[u8] = b"\x00\x01\x02binary";
+    let skill_sha = sha256_lower_hex(skill_md);
+    let bin_sha = sha256_lower_hex(bin_companion);
+    let bin_tree = compute_desk_tree_v1(&[
+        (
+            "SKILL.md".to_string(),
+            skill_md.len() as u64,
+            skill_sha.clone(),
+        ),
+        (
+            "references/blob.bin".to_string(),
+            bin_companion.len() as u64,
+            bin_sha.clone(),
+        ),
+    ]);
+    let parsed_body = parse_desk_skill_md(skill_md).expect("parse");
+    let bin_release = SkillRelease {
+        version: "1.0.0".to_string(),
+        source: SkillReleaseSource {
+            path: "skills/desk/gate-test/1.0.0".to_string(),
+            base_commit: "a".repeat(40),
+        },
+        files: vec![
+            SkillReleaseFile {
+                rel_path: "SKILL.md".to_string(),
+                sha256: skill_sha,
+                bytes: skill_md.len() as u64,
+            },
+            SkillReleaseFile {
+                rel_path: "references/blob.bin".to_string(),
+                sha256: bin_sha,
+                bytes: bin_companion.len() as u64,
+            },
+        ],
+        tree: SkillReleaseTree {
+            algo: "desk-tree-v1".to_string(),
+            sha256: bin_tree,
+        },
+        body: SkillReleaseBody {
+            algo: "desk-body-v1".to_string(),
+            sha256: parsed_body.body_sha256,
+            bytes: parsed_body.body_bytes as u64,
+        },
+        tool_policy: vec![],
+        license: "MIT".to_string(),
+        provenance: SkillReleaseProvenance {
+            origin: "agentflow-desk".to_string(),
+            upstream: None,
+        },
+        revoked: false,
+    };
+    assert_eq!(
+        verify_release_files(
+            "gate-test",
+            &bin_release,
+            &[
+                ("SKILL.md", skill_md),
+                ("references/blob.bin", bin_companion)
+            ],
+        )
+        .unwrap_err()
+        .code(),
+        "binary_companion_unsupported"
+    );
+
+    let big_body = "x".repeat(33 * 1024);
+    let big_md = format!(
+        "---\nname: big-test\ndescription: Oversized body test.\nlicense: MIT\nmetadata:\n  version: \"1.0.0\"\n---\n\n{big_body}\n"
+    );
+    let big_sha = sha256_lower_hex(big_md.as_bytes());
+    let big_tree =
+        compute_desk_tree_v1(&[("SKILL.md".to_string(), big_md.len() as u64, big_sha.clone())]);
+    let big_release = SkillRelease {
+        version: "1.0.0".to_string(),
+        source: SkillReleaseSource {
+            path: "skills/desk/big-test/1.0.0".to_string(),
+            base_commit: "a".repeat(40),
+        },
+        files: vec![SkillReleaseFile {
+            rel_path: "SKILL.md".to_string(),
+            sha256: big_sha,
+            bytes: big_md.len() as u64,
+        }],
+        tree: SkillReleaseTree {
+            algo: "desk-tree-v1".to_string(),
+            sha256: big_tree,
+        },
+        body: SkillReleaseBody {
+            algo: "desk-body-v1".to_string(),
+            sha256: sha256_lower_hex(big_body.as_bytes()),
+            bytes: big_body.len() as u64,
+        },
+        tool_policy: vec![],
+        license: "MIT".to_string(),
+        provenance: SkillReleaseProvenance {
+            origin: "agentflow-desk".to_string(),
+            upstream: None,
+        },
+        revoked: false,
+    };
+    assert_eq!(
+        verify_release_files("big-test", &big_release, &[("SKILL.md", big_md.as_bytes())])
+            .unwrap_err()
+            .code(),
+        "injected_too_large"
+    );
 }
 
 #[test]

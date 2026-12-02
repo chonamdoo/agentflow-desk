@@ -2,11 +2,15 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use af_skill_bundle::fs_no_follow::{MAX_DESK_SKILL_MD_BYTES, read_regular_file_no_follow};
-use af_skill_bundle::lock::verify_release_bytes;
+use af_skill_bundle::fs_no_follow::{
+    MAX_DESK_SKILL_MD_BYTES, read_desk_skill_dir_tree_no_follow, read_regular_file_no_follow,
+    write_skill_file_no_follow,
+};
+use af_skill_bundle::lock::verify_release_files;
 use af_skill_bundle::registry::{ReviewedRelease, find_reviewed_release, reviewed_releases};
 use af_skill_bundle::skill_md::parse_desk_skill_md;
-use af_skill_bundle::tree::{compute_desk_tree_v1, sha256_lower_hex};
+use af_skill_bundle::store::SKILL_MD;
+use af_skill_bundle::tree::{classify_skill_role, compute_desk_tree_v1, sha256_lower_hex};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 
@@ -111,13 +115,13 @@ fn to_string_set(items: &[String]) -> BTreeSet<&str> {
     items.iter().map(String::as_str).collect()
 }
 
-/// Runs the 5-point release binding verification for a resolved pinned bot skill.
-pub fn verify_desk_release_binding_with(
+/// Runs the 5-point release binding verification for a multi-file resolved pinned bot skill.
+pub fn verify_desk_release_binding_files_with(
     skill_id: &str,
     catalog_version: Option<&str>,
     pinned_tree_sha256: &str,
     catalog_allowed_tools: &[String],
-    disk_raw_bytes: &[u8],
+    disk_files: &[(&str, &[u8])],
     releases: &[ReviewedRelease],
 ) -> Option<SkillReleaseBinding> {
     let candidate = releases.iter().find(|rel| {
@@ -130,18 +134,63 @@ pub fn verify_desk_release_binding_with(
     if to_string_set(catalog_allowed_tools) != to_string_set(&candidate.release.tool_policy) {
         return None;
     }
-    let parsed = verify_release_bytes(&candidate.id, &candidate.release, disk_raw_bytes).ok()?;
+    let parsed = verify_release_files(&candidate.id, &candidate.release, disk_files).ok()?;
+    let skill_md_sha256 = candidate
+        .release
+        .files
+        .iter()
+        .find(|f| f.rel_path == SKILL_MD)?
+        .sha256
+        .clone();
 
     Some(SkillReleaseBinding {
         release_id: format!("desk/{}", candidate.id),
         skill_id: candidate.id.clone(),
         version: candidate.release.version.clone(),
         tree_sha256: candidate.release.tree.sha256.clone(),
-        skill_md_sha256: candidate.release.files[0].sha256.clone(),
+        skill_md_sha256,
         body_sha256: parsed.body_sha256,
         tool_policy: candidate.release.tool_policy.clone(),
         instructions_md: parsed.instructions_md,
     })
+}
+
+/// Runs the 5-point release binding verification for a single-file resolved pinned bot skill.
+pub fn verify_desk_release_binding_with(
+    skill_id: &str,
+    catalog_version: Option<&str>,
+    pinned_tree_sha256: &str,
+    catalog_allowed_tools: &[String],
+    disk_raw_bytes: &[u8],
+    releases: &[ReviewedRelease],
+) -> Option<SkillReleaseBinding> {
+    verify_desk_release_binding_files_with(
+        skill_id,
+        catalog_version,
+        pinned_tree_sha256,
+        catalog_allowed_tools,
+        &[(SKILL_MD, disk_raw_bytes)],
+        releases,
+    )
+}
+
+/// Verifies a multi-file pinned bot skill against the embedded reviewed release registry.
+pub fn verify_desk_release_binding_files(
+    skill_id: &str,
+    catalog_version: Option<&str>,
+    pinned_tree_sha256: &str,
+    catalog_allowed_tools: &[String],
+    disk_files: &[(&str, &[u8])],
+) -> Option<SkillReleaseBinding> {
+    let releases = reviewed_releases().ok()?;
+    verify_desk_release_binding_files_with(
+        skill_id,
+        catalog_version,
+        pinned_tree_sha256,
+        catalog_allowed_tools,
+        disk_files,
+        releases,
+    )
 }
 
 /// Verifies a pinned bot skill against the embedded reviewed release registry.
@@ -152,14 +201,12 @@ pub fn verify_desk_release_binding(
     catalog_allowed_tools: &[String],
     disk_raw_bytes: &[u8],
 ) -> Option<SkillReleaseBinding> {
-    let releases = reviewed_releases().ok()?;
-    verify_desk_release_binding_with(
+    verify_desk_release_binding_files(
         skill_id,
         catalog_version,
         pinned_tree_sha256,
         catalog_allowed_tools,
-        disk_raw_bytes,
-        releases,
+        &[(SKILL_MD, disk_raw_bytes)],
     )
 }
 
@@ -321,17 +368,19 @@ impl DeskDb {
                 ),
             });
         }
-        let parsed = verify_release_bytes(&reviewed.id, &reviewed.release, reviewed.raw_skill_md)
+        let parsed = verify_release_files(&reviewed.id, &reviewed.release, &reviewed.files)
             .map_err(|e| DbError::Conflict {
-            code: "release_verification_failed",
-            message: e.to_string(),
-        })?;
-        let raw_text =
-            std::str::from_utf8(reviewed.raw_skill_md).map_err(|_| DbError::InvalidInput {
-                code: "invalid_skill_markdown",
-                message: "SKILL.md must be UTF-8".to_string(),
+                code: "release_verification_failed",
+                message: e.to_string(),
             })?;
-        inspect_text_clean(raw_text)?;
+        for &(rel_path, bytes) in &reviewed.files {
+            std::str::from_utf8(bytes).map_err(|_| DbError::InvalidInput {
+                code: "invalid_skill_markdown",
+                message: format!("{rel_path} must be UTF-8"),
+            })?;
+        }
+        inspect_text_clean(&parsed.name)?;
+        inspect_text_clean(&parsed.description)?;
 
         let bot = self.get_bot(bot_id)?;
         let bid = bot
@@ -346,23 +395,35 @@ impl DeskDb {
 
         let tmp_dir = skills_root.join(format!(".tmp-{release_id}-{}", new_uuid()));
         fs::create_dir_all(&tmp_dir)?;
-        let tmp_skill = tmp_dir.join("SKILL.md");
-        if let Err(err) = fs::write(&tmp_skill, reviewed.raw_skill_md).and_then(|_| {
-            set_readonly_file(&tmp_skill).map_err(|e| std::io::Error::other(e.to_string()))
-        }) {
-            remove_dir_clean(&tmp_dir);
-            return Err(err.into());
+        for &(rel_path, bytes) in &reviewed.files {
+            let written = write_skill_file_no_follow(&tmp_dir, rel_path, bytes).map_err(|e| {
+                remove_dir_clean(&tmp_dir);
+                DbError::Forbidden {
+                    code: "release_stage_failed",
+                    message: e.to_string(),
+                }
+            })?;
+            if let Err(err) = set_readonly_file(&written) {
+                remove_dir_clean(&tmp_dir);
+                return Err(err);
+            }
         }
 
-        let manifest_json = serde_json::to_string(&json!([
-            {
-                "relPath": "SKILL.md",
-                "role": "skill_md",
-                "sha256": reviewed.release.files[0].sha256,
-                "bytes": reviewed.release.files[0].bytes,
-                "inert": false
-            }
-        ]))?;
+        let manifest_entries: Vec<Value> = reviewed
+            .release
+            .files
+            .iter()
+            .map(|file| {
+                json!({
+                    "relPath": file.rel_path,
+                    "role": classify_skill_role(&file.rel_path),
+                    "sha256": file.sha256,
+                    "bytes": file.bytes,
+                    "inert": false
+                })
+            })
+            .collect();
+        let manifest_json = serde_json::to_string(&manifest_entries)?;
         let triggers_json = serde_json::to_string(&vec![format!("/skill:{release_id}")])?;
         let tools_json = serde_json::to_string(&reviewed.release.tool_policy)?;
         let now = now_millis();
@@ -616,9 +677,15 @@ impl DeskDb {
 
         let _ = matched.git_commit;
         let skill_dir = bots_root.join(&bid).join("skills").join(&matched.skill_id);
-        let raw_bytes =
-            match read_regular_file_no_follow(&skill_dir, "SKILL.md", MAX_DESK_SKILL_MD_BYTES) {
-                Ok(b) => b,
+        let is_reviewed_pin = reviewed_releases().is_ok_and(|releases| {
+            releases.iter().any(|rel| {
+                rel.id == matched.skill_id && rel.release.tree.sha256 == matched.tree_sha256
+            })
+        });
+
+        let (raw_bytes, release_binding) = if is_reviewed_pin {
+            let disk_tree = match read_desk_skill_dir_tree_no_follow(&skill_dir) {
+                Ok(files) => files,
                 Err(af_skill_bundle::SkillBundleError::Io(_)) => {
                     return Err(DbError::Conflict {
                         code: "skill_instructions_unavailable",
@@ -635,16 +702,25 @@ impl DeskDb {
                     });
                 }
             };
-
-        let file_sha = sha256_lower_hex(&raw_bytes);
-        let desk_tree =
-            compute_desk_tree_v1(&[("SKILL.md".to_string(), raw_bytes.len() as u64, file_sha)]);
-        if desk_tree != matched.tree_sha256 {
-            let legacy_matches = matched.skill_id != "qa-summary"
-                && compute_skill_tree_sha256(&skill_dir)
-                    .map(|(legacy_sha, _)| legacy_sha == matched.tree_sha256)
-                    .unwrap_or(false);
-            if !legacy_matches {
+            let Some(skill_md_bytes) = disk_tree
+                .iter()
+                .find(|(path, _)| path == SKILL_MD)
+                .map(|(_, bytes)| bytes.clone())
+            else {
+                return Err(DbError::Conflict {
+                    code: "skill_instructions_unavailable",
+                    message: format!(
+                        "Skill instructions missing on disk for pinned skill '{}'",
+                        matched.skill_id
+                    ),
+                });
+            };
+            let tree_entries: Vec<(String, u64, String)> = disk_tree
+                .iter()
+                .map(|(path, bytes)| (path.clone(), bytes.len() as u64, sha256_lower_hex(bytes)))
+                .collect();
+            let desk_tree = compute_desk_tree_v1(&tree_entries);
+            if desk_tree != matched.tree_sha256 {
                 return Err(DbError::Conflict {
                     code: "skill_pin_mismatch",
                     message: format!(
@@ -653,15 +729,62 @@ impl DeskDb {
                     ),
                 });
             }
-        }
+            let borrowed_files: Vec<(&str, &[u8])> = disk_tree
+                .iter()
+                .map(|(path, bytes)| (path.as_str(), bytes.as_slice()))
+                .collect();
+            let binding = verify_desk_release_binding_files(
+                &matched.skill_id,
+                matched.version.as_deref(),
+                &matched.tree_sha256,
+                &matched.allowed_tools,
+                &borrowed_files,
+            );
+            (skill_md_bytes, binding)
+        } else {
+            let skill_md_bytes =
+                match read_regular_file_no_follow(&skill_dir, SKILL_MD, MAX_DESK_SKILL_MD_BYTES) {
+                    Ok(bytes) => bytes,
+                    Err(af_skill_bundle::SkillBundleError::Io(_)) => {
+                        return Err(DbError::Conflict {
+                            code: "skill_instructions_unavailable",
+                            message: format!(
+                                "Skill instructions missing on disk for pinned skill '{}'",
+                                matched.skill_id
+                            ),
+                        });
+                    }
+                    Err(err) => {
+                        return Err(DbError::Forbidden {
+                            code: "skill_instructions_unavailable",
+                            message: err.to_string(),
+                        });
+                    }
+                };
+            let file_sha = sha256_lower_hex(&skill_md_bytes);
+            let desk_tree = compute_desk_tree_v1(&[(
+                SKILL_MD.to_string(),
+                skill_md_bytes.len() as u64,
+                file_sha,
+            )]);
+            if desk_tree != matched.tree_sha256 {
+                let legacy_matches = matched.skill_id != "qa-summary"
+                    && compute_skill_tree_sha256(&skill_dir)
+                        .map(|(legacy_sha, _)| legacy_sha == matched.tree_sha256)
+                        .unwrap_or(false);
+                if !legacy_matches {
+                    return Err(DbError::Conflict {
+                        code: "skill_pin_mismatch",
+                        message: format!(
+                            "Pinned treeSha256 {} does not match on-disk bytes ({desk_tree})",
+                            matched.tree_sha256
+                        ),
+                    });
+                }
+            }
+            (skill_md_bytes, None)
+        };
 
-        let release_binding = verify_desk_release_binding(
-            &matched.skill_id,
-            matched.version.as_deref(),
-            &matched.tree_sha256,
-            &matched.allowed_tools,
-            &raw_bytes,
-        );
         let instructions_md = if let Some(ref binding) = release_binding {
             binding.instructions_md.clone()
         } else if let Ok(parsed) = parse_desk_skill_md(&raw_bytes) {

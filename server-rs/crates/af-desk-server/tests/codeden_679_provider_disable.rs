@@ -90,6 +90,7 @@ async fn provider_disable_routes_validation_and_session_enforcement() {
         migrations_dir: Some(migrations_dir()),
         version: "0.2.0-test".to_string(),
         instance_id: "679-inst".to_string(),
+        attach_port: None,
         headless_host: false,
         host_mode: HostMode::Normal,
         resume_cmd: None,

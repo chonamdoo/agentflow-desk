@@ -54,6 +54,7 @@ impl Fixture {
                 ),
                 version: "progress-test".to_string(),
                 instance_id: "progress-test".to_string(),
+                attach_port: None,
                 headless_host: false,
                 host_mode: HostMode::Normal,
                 resume_cmd: None,

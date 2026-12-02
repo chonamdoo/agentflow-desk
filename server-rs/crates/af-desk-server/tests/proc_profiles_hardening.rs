@@ -75,6 +75,7 @@ impl Fixture {
                 migrations_dir: Some(migrations_dir()),
                 version: "hardening-test".to_string(),
                 instance_id: "hardening-test".to_string(),
+                attach_port: None,
                 headless_host: false,
                 host_mode: HostMode::Normal,
                 resume_cmd: None,
