@@ -20,8 +20,8 @@ use crate::routes_wave0::{json_error_opts, json_response_opts};
 
 use self::retro_proposals::{
     AttachedLxLesson, ExistingRetroProposalRef, IncidentCohortLinkageInput, RetroProposalContext,
-    RetroProposalError, link_incident_cohort, parse_af_retro_json, parse_af_retro_value,
-    project_retro_proposals, render_experience_markdown,
+    RetroProposalError, derive_verified_ledger_model, link_incident_cohort, parse_af_retro_json,
+    parse_af_retro_value, project_retro_proposals, render_experience_markdown,
 };
 
 fn retro_error_response(
@@ -66,6 +66,7 @@ fn parse_verified_run_models(val: Option<&Value>) -> HashMap<String, Option<Stri
 fn build_projection_context_from_body(
     project_id: String,
     body: &Value,
+    provenance: &'static str,
 ) -> Result<RetroProposalContext, RetroProposalError> {
     let attached_lessons: Vec<AttachedLxLesson> = match body.get("attachedLessons") {
         None | Some(Value::Null) => Vec::new(),
@@ -85,18 +86,31 @@ fn build_projection_context_from_body(
             )
         })?,
     };
+    let is_ledger = provenance == "ledger";
     Ok(RetroProposalContext {
         project_id,
-        model_observed: body
-            .get("modelObserved")
-            .and_then(Value::as_str)
-            .map(ToString::to_string),
+        provenance,
+        model_observed: if is_ledger {
+            body.get("modelObserved")
+                .and_then(Value::as_str)
+                .map(ToString::to_string)
+        } else {
+            None
+        },
         harness_version: body
             .get("harnessVersion")
             .and_then(Value::as_str)
             .map(ToString::to_string),
-        verified_run_models: parse_verified_run_models(body.get("verifiedRunModels")),
-        attached_lessons,
+        verified_run_models: if is_ledger {
+            parse_verified_run_models(body.get("verifiedRunModels"))
+        } else {
+            HashMap::new()
+        },
+        attached_lessons: if is_ledger {
+            attached_lessons
+        } else {
+            Vec::new()
+        },
         existing_proposals,
         min_comparable_runs: body.get("minComparableRuns").and_then(Value::as_u64),
         min_sustained_done_runs_for_subtraction: body
@@ -129,15 +143,52 @@ async fn handle_af_retro_proposals_get(ctx: &Batch2Context<'_>) -> Response<Full
         .get("project")
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
+
     let Some(project_id) = project_id else {
-        return json_error_opts(
-            StatusCode::BAD_REQUEST,
-            "invalid_project_id",
-            "Query parameter 'project' is required",
-            ctx.csp_host,
-            ctx.skip_csp,
-        );
+        let res = invoke_af_with_options(AfInvokeOptions {
+            home_dir: ctx.data_dir,
+            cwd: ctx.data_dir,
+            argv: &["retro".to_string(), "--json".to_string()],
+            kind: AfCallKind::Read,
+            human: false,
+            timeout_override: None,
+            kill_grace_override: None,
+            state_root_override: None,
+        })
+        .await;
+        return match res {
+            Ok(out) => {
+                let parsed: Value =
+                    serde_json::from_str(&out.stdout).unwrap_or(Value::String(out.stdout.clone()));
+                let status = if out.code == Some(0) && !out.timed_out {
+                    StatusCode::OK
+                } else {
+                    StatusCode::BAD_GATEWAY
+                };
+                json_response_opts(
+                    status,
+                    &json!({
+                        "ok": out.code == Some(0) && !out.timed_out,
+                        "code": out.code,
+                        "timedOut": out.timed_out,
+                        "stdout": out.stdout,
+                        "stderr": out.stderr,
+                        "data": parsed,
+                    }),
+                    ctx.csp_host,
+                    ctx.skip_csp,
+                )
+            }
+            Err(err) => json_error_opts(
+                StatusCode::BAD_GATEWAY,
+                err.code,
+                &err.message,
+                ctx.csp_host,
+                ctx.skip_csp,
+            ),
+        };
     };
+
     let pid_lookup = project_id.clone();
     let project = match run_db(ctx.db, move |db| db.get_project(&pid_lookup)).await {
         Ok(proj) => proj,
@@ -194,9 +245,11 @@ async fn handle_af_retro_proposals_get(ctx: &Batch2Context<'_>) -> Response<Full
         Ok(r) => r,
         Err(err) => return retro_error_response(err, ctx.csp_host, ctx.skip_csp),
     };
+    let verified_model = derive_verified_ledger_model(&report);
     let proj_ctx = RetroProposalContext {
         project_id,
-        model_observed: q.get("modelObserved").cloned(),
+        provenance: "ledger",
+        model_observed: verified_model,
         harness_version: q.get("harnessVersion").cloned(),
         min_comparable_runs: parse_optional_u64(q.get("minComparableRuns").map(String::as_str)),
         min_sustained_done_runs_for_subtraction: parse_optional_u64(
@@ -250,7 +303,7 @@ fn handle_af_retro_proposals_post(ctx: &Batch2Context<'_>) -> Response<Full<Byte
         Ok(r) => r,
         Err(err) => return retro_error_response(err, ctx.csp_host, ctx.skip_csp),
     };
-    let proj_ctx = match build_projection_context_from_body(project_id, &body) {
+    let proj_ctx = match build_projection_context_from_body(project_id, &body, "client") {
         Ok(c) => c,
         Err(err) => return retro_error_response(err, ctx.csp_host, ctx.skip_csp),
     };
@@ -291,6 +344,20 @@ fn handle_af_retro_incident_cohort_post(ctx: &Batch2Context<'_>) -> Response<Ful
     }
 }
 
+fn require_self_improvement_enabled(
+    ctx: &Batch3Context<'_>,
+) -> Result<af_desk_db::SelfImprovementSettingsData, Box<Response<Full<Bytes>>>> {
+    let settings = read_self_improvement_settings(&read_settings_json(ctx.data_dir));
+    if !settings.enabled {
+        return Err(Box::new(ctx.err(
+            StatusCode::CONFLICT,
+            "self_improvement_disabled",
+            "Self-improvement is disabled in Settings",
+        )));
+    }
+    Ok(settings)
+}
+
 pub async fn handle_project_route(
     method: &Method,
     trimmed: &str,
@@ -317,11 +384,14 @@ pub async fn handle_project_route(
         let settings = read_self_improvement_settings(&settings_raw);
         let pid_p = pid.clone();
         let pid_l = pid.clone();
-        let proposals = match run_db(ctx.db, move |db| db.list_self_improvement_proposals(&pid_p)).await {
+        let proposals = match run_db(ctx.db, move |db| db.list_self_improvement_proposals(&pid_p))
+            .await
+        {
             Ok(v) => v,
             Err(err) => return Some(db_error_response(err, &b1)),
         };
-        let lessons = match run_db(ctx.db, move |db| db.list_self_improvement_lessons(&pid_l)).await {
+        let lessons = match run_db(ctx.db, move |db| db.list_self_improvement_lessons(&pid_l)).await
+        {
             Ok(v) => v,
             Err(err) => return Some(db_error_response(err, &b1)),
         };
@@ -360,10 +430,11 @@ pub async fn handle_project_route(
     if sub == "/lessons" {
         if matches!(*method, Method::GET | Method::HEAD) {
             let pid_l = pid.clone();
-            let lessons = match run_db(ctx.db, move |db| db.list_self_improvement_lessons(&pid_l)).await {
-                Ok(v) => v,
-                Err(err) => return Some(db_error_response(err, &b1)),
-            };
+            let lessons =
+                match run_db(ctx.db, move |db| db.list_self_improvement_lessons(&pid_l)).await {
+                    Ok(v) => v,
+                    Err(err) => return Some(db_error_response(err, &b1)),
+                };
             return Some(json_response_opts(
                 StatusCode::OK,
                 &json!({ "projectId": pid, "lessons": lessons }),
@@ -372,6 +443,17 @@ pub async fn handle_project_route(
             ));
         }
         if *method == Method::POST {
+            let settings = match require_self_improvement_enabled(ctx) {
+                Ok(s) => s,
+                Err(resp) => return Some(*resp),
+            };
+            if !settings.capture_review_lessons {
+                return Some(ctx.err(
+                    StatusCode::CONFLICT,
+                    "review_lessons_capture_disabled",
+                    "Review lesson capture is disabled in Settings",
+                ));
+            }
             let body = match ctx.parse_json() {
                 Ok(v) => v,
                 Err(r) => return Some(*r),
@@ -421,10 +503,11 @@ pub async fn handle_project_route(
     {
         let pid_d = pid.clone();
         let lid = lesson_id.to_string();
-        let forgotten = match run_db(ctx.db, move |db| db.forget_self_improvement_lesson(&pid_d, &lid)).await {
-            Ok(v) => v,
-            Err(err) => return Some(db_error_response(err, &b1)),
-        };
+        let forgotten =
+            match run_db(ctx.db, move |db| db.forget_self_improvement_lesson(&pid_d, &lid)).await {
+                Ok(v) => v,
+                Err(err) => return Some(db_error_response(err, &b1)),
+            };
         return Some(json_response_opts(
             StatusCode::OK,
             &json!({ "ok": true, "lessonId": lesson_id, "forgotten": forgotten }),
@@ -441,15 +524,10 @@ async fn handle_project_refresh(
     ctx: &Batch3Context<'_>,
 ) -> Response<Full<Bytes>> {
     let b1 = ctx.as_batch1();
-    let settings_raw = read_settings_json(ctx.data_dir);
-    let settings = read_self_improvement_settings(&settings_raw);
-    if !settings.enabled {
-        return ctx.err(
-            StatusCode::CONFLICT,
-            "self_improvement_disabled",
-            "Self-improvement is disabled in Settings",
-        );
-    }
+    let settings = match require_self_improvement_enabled(ctx) {
+        Ok(s) => s,
+        Err(resp) => return *resp,
+    };
     let body = match ctx.parse_json_or_empty() {
         Ok(v) => v,
         Err(r) => return *r,
@@ -460,46 +538,59 @@ async fn handle_project_refresh(
         Err(err) => return db_error_response(err, &b1),
     };
 
-    let report = if let Some(explicit_retro) = body.get("retro").or_else(|| body.get("report")) {
-        match explicit_retro {
-            Value::String(raw) => parse_af_retro_json(raw),
-            other => parse_af_retro_value(other),
-        }
-    } else {
-        let cwd = PathBuf::from(&project.path);
-        let invoked = invoke_af_with_options(AfInvokeOptions {
-            home_dir: ctx.data_dir,
-            cwd: &cwd,
-            argv: &["retro".to_string(), "--json".to_string()],
-            kind: AfCallKind::Read,
-            human: false,
-            timeout_override: None,
-            kill_grace_override: None,
-            state_root_override: None,
-        })
-        .await;
-        match invoked {
-            Ok(out) if out.code == Some(0) && !out.timed_out => parse_af_retro_json(&out.stdout),
-            Ok(out) => {
-                let msg = if !out.stderr.trim().is_empty() {
-                    out.stderr.trim().to_string()
-                } else {
-                    format!("af retro exited {:?}", out.code)
-                };
-                return ctx.err(StatusCode::BAD_GATEWAY, "af_retro_failed", &msg);
-            }
-            Err(err) => return ctx.err(StatusCode::BAD_GATEWAY, err.code, &err.message),
-        }
-    };
+    let (report, provenance) =
+        if let Some(explicit_retro) = body.get("retro").or_else(|| body.get("report")) {
+            let parsed = match explicit_retro {
+                Value::String(raw) => parse_af_retro_json(raw),
+                other => parse_af_retro_value(other),
+            };
+            (parsed, "client")
+        } else {
+            let cwd = PathBuf::from(&project.path);
+            let invoked = invoke_af_with_options(AfInvokeOptions {
+                home_dir: ctx.data_dir,
+                cwd: &cwd,
+                argv: &["retro".to_string(), "--json".to_string()],
+                kind: AfCallKind::Read,
+                human: false,
+                timeout_override: None,
+                kill_grace_override: None,
+                state_root_override: None,
+            })
+            .await;
+            let parsed = match invoked {
+                Ok(out) if out.code == Some(0) && !out.timed_out => {
+                    parse_af_retro_json(&out.stdout)
+                }
+                Ok(out) => {
+                    let msg = if !out.stderr.trim().is_empty() {
+                        out.stderr.trim().to_string()
+                    } else {
+                        format!("af retro exited {:?}", out.code)
+                    };
+                    return ctx.err(StatusCode::BAD_GATEWAY, "af_retro_failed", &msg);
+                }
+                Err(err) => return ctx.err(StatusCode::BAD_GATEWAY, err.code, &err.message),
+            };
+            (parsed, "ledger")
+        };
 
     let report = match report {
         Ok(r) => r,
         Err(err) => return retro_error_response(err, ctx.csp_host, ctx.skip_csp),
     };
-    let proj_ctx = match build_projection_context_from_body(project_id.to_string(), &body) {
+    let mut proj_ctx = match build_projection_context_from_body(
+        project_id.to_string(),
+        &body,
+        provenance,
+    ) {
         Ok(c) => c,
         Err(err) => return retro_error_response(err, ctx.csp_host, ctx.skip_csp),
     };
+    if provenance == "ledger" {
+        proj_ctx.model_observed = derive_verified_ledger_model(&report);
+        proj_ctx.verified_run_models.clear();
+    }
     let projection = match project_retro_proposals(&report, &proj_ctx) {
         Ok(p) => p,
         Err(err) => return retro_error_response(err, ctx.csp_host, ctx.skip_csp),
@@ -520,10 +611,11 @@ async fn handle_project_refresh(
         Err(err) => return db_error_response(err, &b1),
     };
     let pid_lessons = project_id.to_string();
-    let lessons = match run_db(ctx.db, move |db| db.list_self_improvement_lessons(&pid_lessons)).await {
-        Ok(v) => v,
-        Err(err) => return db_error_response(err, &b1),
-    };
+    let lessons =
+        match run_db(ctx.db, move |db| db.list_self_improvement_lessons(&pid_lessons)).await {
+            Ok(v) => v,
+            Err(err) => return db_error_response(err, &b1),
+        };
 
     json_response_opts(
         StatusCode::OK,
@@ -547,6 +639,9 @@ async fn handle_proposal_patch(
     ctx: &Batch3Context<'_>,
 ) -> Response<Full<Bytes>> {
     let b1 = ctx.as_batch1();
+    if let Err(resp) = require_self_improvement_enabled(ctx) {
+        return *resp;
+    }
     let body = match ctx.parse_json() {
         Ok(v) => v,
         Err(r) => return *r,
@@ -621,6 +716,9 @@ async fn handle_proposal_export(
     ctx: &Batch3Context<'_>,
 ) -> Response<Full<Bytes>> {
     let b1 = ctx.as_batch1();
+    if let Err(resp) = require_self_improvement_enabled(ctx) {
+        return *resp;
+    }
     let pid = project_id.to_string();
     let prop_id = proposal_id.to_string();
     let proposal = match run_db(ctx.db, move |db| {

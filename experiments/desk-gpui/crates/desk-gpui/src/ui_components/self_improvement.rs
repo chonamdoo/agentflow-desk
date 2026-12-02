@@ -37,7 +37,7 @@ pub(crate) fn proposal_kind_badge(kind: &str) -> (&'static str, StatusTone) {
     match kind {
         "defect_or_design_change" => ("기반 설계 확인", StatusTone::Needs),
         "gate_first_note" => ("검증 기준 참고", StatusTone::Running),
-        "lx_experience_draft" => ("경험 초안", StatusTone::Done),
+        "lx_experience_draft" => ("경험 초안", StatusTone::Needs),
         "subtract_lx_skill" => ("스킬 정리 제안", StatusTone::Idle),
         _ => ("검토 초안", StatusTone::Idle),
     }
@@ -74,7 +74,7 @@ pub(crate) fn render_self_improvement_settings_card(
         .flex_shrink_0()
         .whitespace_nowrap()
         .px(px(space::S3U))
-        .py(px(6.0))
+        .py(px(space::S2U))
         .rounded(px(radius::MD))
         .bg(if enabled {
             rgb(palette.surface_elevated)
@@ -170,8 +170,8 @@ pub(crate) fn render_self_improvement_settings_card(
             .id("settings-toggle-self-improvement-capture")
             .flex_shrink_0()
             .whitespace_nowrap()
-            .px(px(11.0))
-            .py(px(4.5))
+            .px(px(space::S3U))
+            .py(px(space::S1U))
             .rounded(px(radius::PILL))
             .bg(if capture_review_lessons {
                 palette.tint_bg(palette.done)
@@ -216,7 +216,7 @@ pub(crate) fn render_self_improvement_settings_card(
                             .min_w(px(220.0))
                             .flex()
                             .flex_col()
-                            .gap(px(2.0))
+                            .gap(px(space::S1U))
                             .child(
                                 div()
                                     .flex_shrink_0()
@@ -242,8 +242,8 @@ pub(crate) fn render_self_improvement_settings_card(
         card = card.child(
             div()
                 .w_full()
-                .px(px(10.0))
-                .py(px(7.0))
+                .px(px(space::S3U))
+                .py(px(space::S2U))
                 .rounded(px(radius::MD))
                 .bg(danger_bg)
                 .border_1()
@@ -258,8 +258,10 @@ pub(crate) fn render_self_improvement_settings_card(
 }
 
 pub(crate) type SelfImprovementActionCallback = Rc<dyn Fn(String, &mut Window, &mut App)>;
+pub(crate) type SelfImprovementRefreshCallback = Rc<dyn Fn(&mut Window, &mut App)>;
 
 pub(crate) struct SelfImprovementSectionActions {
+    pub on_refresh: SelfImprovementRefreshCallback,
     pub on_dismiss_proposal: SelfImprovementActionCallback,
     pub on_copy_draft: SelfImprovementActionCallback,
     pub on_forget_lesson: SelfImprovementActionCallback,
@@ -275,6 +277,7 @@ pub(crate) fn render_self_improvement_project_section(
         .iter()
         .filter(|p| p.status != "dismissed")
         .collect();
+    let on_refresh = Rc::clone(&actions.on_refresh);
 
     let mut container = div()
         .w_full()
@@ -296,27 +299,54 @@ pub(crate) fn render_self_improvement_project_section(
                 .gap(px(space::S2U))
                 .child(
                     div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(space::S2U))
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .whitespace_nowrap()
+                                .text_size(px(type_scale::BODY))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(palette.text_primary))
+                                .child("자기 개선 초안 및 교훈"),
+                        )
+                        .child(status_pill(
+                            palette,
+                            "●",
+                            if state.settings.enabled {
+                                "초안 대기"
+                            } else {
+                                "설정 꺼짐"
+                            },
+                            if state.settings.enabled {
+                                StatusTone::Needs
+                            } else {
+                                StatusTone::Idle
+                            },
+                        )),
+                )
+                .child(
+                    div()
+                        .id("si-refresh-proposals")
                         .flex_shrink_0()
                         .whitespace_nowrap()
-                        .text_size(px(type_scale::BODY))
-                        .font_weight(FontWeight::SEMIBOLD)
+                        .cursor_pointer()
+                        .px(px(space::S2U))
+                        .py(px(space::S1U))
+                        .rounded(px(radius::SM))
+                        .bg(rgb(palette.surface_elevated))
+                        .border_1()
+                        .border_color(rgba(palette.border_strong))
+                        .text_size(px(type_scale::XS2))
+                        .font_weight(FontWeight::MEDIUM)
                         .text_color(rgb(palette.text_primary))
-                        .child("자기 개선 초안 및 교훈"),
-                )
-                .child(status_pill(
-                    palette,
-                    "●",
-                    if state.settings.enabled {
-                        "초안 수집 중"
-                    } else {
-                        "설정 꺼짐"
-                    },
-                    if state.settings.enabled {
-                        StatusTone::Done
-                    } else {
-                        StatusTone::Idle
-                    },
-                )),
+                        .on_click(move |_, window, cx| {
+                            on_refresh(window, cx);
+                        })
+                        .child("새로고침"),
+                ),
         );
 
     let mut proposals_col = div().w_full().flex().flex_col().gap(px(space::S2U));
@@ -519,7 +549,7 @@ mod tests {
     use crate::theme::ThemeMode;
 
     #[test]
-    fn self_improvement_setting_badge_uses_green_done_tone_when_enabled() {
+    fn self_improvement_setting_badge_uses_green_done_tone_only_when_enabled() {
         assert_eq!(self_improvement_setting_badge(None), ("설정 미확인", StatusTone::Idle));
         assert_eq!(
             self_improvement_setting_badge(Some(&SelfImprovementSettings {
@@ -537,6 +567,7 @@ mod tests {
             })),
             ("설정 켜짐", StatusTone::Done)
         );
+        assert_ne!(proposal_kind_badge("lx_experience_draft").1, StatusTone::Done);
     }
 
     #[test]
@@ -604,6 +635,7 @@ mod tests {
         assert!(is_proposal_review_held(&state.proposals[0]));
 
         let actions = SelfImprovementSectionActions {
+            on_refresh: Rc::new(|_, _| {}),
             on_dismiss_proposal: Rc::new(|_, _, _| {}),
             on_copy_draft: Rc::new(|_, _, _| {}),
             on_forget_lesson: Rc::new(|_, _, _| {}),

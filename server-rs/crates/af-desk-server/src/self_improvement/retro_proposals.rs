@@ -249,9 +249,10 @@ pub struct ExistingRetroProposalRef {
     pub recurrence_count: Option<u64>,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct RetroProposalContext {
     pub project_id: String,
+    pub provenance: &'static str,
     pub model_observed: Option<String>,
     pub harness_version: Option<String>,
     pub verified_run_models: HashMap<String, Option<String>>,
@@ -259,6 +260,55 @@ pub struct RetroProposalContext {
     pub existing_proposals: Vec<ExistingRetroProposalRef>,
     pub min_comparable_runs: Option<u64>,
     pub min_sustained_done_runs_for_subtraction: Option<u64>,
+}
+
+impl Default for RetroProposalContext {
+    fn default() -> Self {
+        Self {
+            project_id: String::new(),
+            provenance: "ledger",
+            model_observed: None,
+            harness_version: None,
+            verified_run_models: HashMap::new(),
+            attached_lessons: Vec::new(),
+            existing_proposals: Vec::new(),
+            min_comparable_runs: None,
+            min_sustained_done_runs_for_subtraction: None,
+        }
+    }
+}
+
+pub fn derive_verified_ledger_model(report: &AfRetroReport) -> Option<String> {
+    if report.runs.is_empty() || report.cost.model_drift_calls > 0 {
+        return None;
+    }
+    let mut distinct: BTreeSet<String> = BTreeSet::new();
+    for run in &report.runs {
+        let run_model = if let Some(models) = &run.models_observed
+            && !models.is_empty()
+        {
+            let uniq: BTreeSet<String> = models
+                .iter()
+                .filter_map(|m| normalize_model_id(Some(m)))
+                .filter(|m| !m.eq_ignore_ascii_case("unknown"))
+                .collect();
+            if uniq.len() == 1 {
+                uniq.into_iter().next()
+            } else {
+                None
+            }
+        } else {
+            normalize_model_id(run.model_observed.as_deref())
+                .filter(|m| !m.eq_ignore_ascii_case("unknown"))
+        };
+        let observed = run_model?;
+        distinct.insert(observed);
+    }
+    if distinct.len() == 1 {
+        distinct.into_iter().next()
+    } else {
+        None
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -940,7 +990,17 @@ pub fn project_retro_proposals(
         );
     }
 
-    let model_observed = normalize_model_id(ctx.model_observed.as_deref());
+    let is_ledger_provenance = ctx.provenance == "ledger";
+    let provenance_label = if is_ledger_provenance {
+        "ledger"
+    } else {
+        "client"
+    };
+    let model_observed = if is_ledger_provenance {
+        normalize_model_id(ctx.model_observed.as_deref())
+    } else {
+        None
+    };
     let harness_version = normalize_model_id(ctx.harness_version.as_deref());
     let comparable_runs = report.outcomes.done + report.outcomes.aborted;
     let human_interventions = report.outcomes.blocked_events + report.review.limit_reached;
@@ -1009,6 +1069,7 @@ pub fn project_retro_proposals(
             "format": "af-retro-proposals/1",
             "projectId": project_id,
             "sourceFormat": "af-retro/1",
+            "provenance": provenance_label,
             "readOnly": true,
             "llmCallsUsed": 0,
             "runsAnalyzed": report.runs_analyzed,
@@ -1026,7 +1087,7 @@ pub fn project_retro_proposals(
         }));
     }
 
-    let review_status = if model_observed.is_some() {
+    let review_status = if is_ledger_provenance && model_observed.is_some() {
         "pending_human_review"
     } else {
         "inconclusive"
@@ -1109,7 +1170,7 @@ pub fn project_retro_proposals(
                     "mutatesRunInput": false,
                     "mutatesTreatmentDigest": false,
                     "maxAllowedStage": "proposed",
-                    "provenance": "ledger",
+                    "provenance": provenance_label,
                 })
             }
             "J" => {
@@ -1162,7 +1223,7 @@ pub fn project_retro_proposals(
                     "mutatesRunInput": false,
                     "mutatesTreatmentDigest": false,
                     "maxAllowedStage": "proposed",
-                    "provenance": "ledger",
+                    "provenance": provenance_label,
                 })
             }
             _ => {
@@ -1239,14 +1300,15 @@ pub fn project_retro_proposals(
                     "mutatesRunInput": false,
                     "mutatesTreatmentDigest": false,
                     "maxAllowedStage": "proposed",
-                    "provenance": "ledger",
+                    "provenance": provenance_label,
                 })
             }
         };
         proposals.push(proposal);
     }
 
-    if let Some(ref current_model) = model_observed
+    if is_ledger_provenance
+        && let Some(ref current_model) = model_observed
         && !validated_lessons.is_empty()
         && is_clean_post_upgrade_green_streak(
             report,
@@ -1363,6 +1425,7 @@ pub fn project_retro_proposals(
         "format": "af-retro-proposals/1",
         "projectId": project_id,
         "sourceFormat": "af-retro/1",
+        "provenance": provenance_label,
         "readOnly": true,
         "llmCallsUsed": 0,
         "runsAnalyzed": report.runs_analyzed,
@@ -1782,7 +1845,7 @@ mod tests {
                 {
                     "run": "run-1",
                     "composition": "default",
-                    "model_observed": "claude-sonnet-4",
+                    "model_observed": "model-a",
                     "status": "done",
                     "verify_total": 1,
                     "verify_failed": 0,
@@ -1804,7 +1867,7 @@ mod tests {
                 {
                     "run": "run-2",
                     "composition": "default",
-                    "model_observed": "claude-sonnet-4",
+                    "model_observed": "model-a",
                     "status": "done",
                     "verify_total": 1,
                     "verify_failed": 0,
@@ -1859,10 +1922,11 @@ mod tests {
         let report = parse_af_retro_value(&report_val).expect("parse report");
         let ctx = RetroProposalContext {
             project_id: "proj-alpha".to_string(),
-            model_observed: Some("claude-sonnet-4".to_string()),
+            provenance: "ledger",
+            model_observed: Some("model-a".to_string()),
             attached_lessons: vec![AttachedLxLesson {
                 lesson_id: "lx-old-workaround".to_string(),
-                attached_at_model: "claude-sonnet-3-5".to_string(),
+                attached_at_model: "model-b".to_string(),
                 category: "prompt_aid".to_string(),
                 related_codes: vec!["legacy_prompt_bug".to_string()],
             }],
@@ -1959,7 +2023,7 @@ mod tests {
             decision: "approve_draft".to_string(),
             intent: None,
             target_stage: Some("staged".to_string()),
-            model_observed: Some("claude-sonnet-4".to_string()),
+            model_observed: Some("model-a".to_string()),
         });
         assert!(!gated.allowed);
         assert_eq!(gated.code, "stage_locked_before_m7_g7");
@@ -1975,9 +2039,48 @@ mod tests {
             decision: "approve_draft".to_string(),
             intent: None,
             target_stage: Some("proposed".to_string()),
-            model_observed: Some("claude-sonnet-4".to_string()),
+            model_observed: Some("model-a".to_string()),
         });
         assert!(!self_review.allowed);
         assert_eq!(self_review.code, "self_approval_forbidden");
+    }
+
+    #[test]
+    fn client_provenance_forces_inconclusive_and_blocks_subtraction() {
+        let report_val = sample_retro_json(json!([
+            {
+                "code": "skill_budget_trim",
+                "severity": "low",
+                "category": "skills",
+                "targetSurface": "skills",
+                "evidence": "Repeated reads",
+                "action": "Trim instructions"
+            }
+        ]));
+        let report = parse_af_retro_value(&report_val).expect("parse");
+        let projected = project_retro_proposals(
+            &report,
+            &RetroProposalContext {
+                project_id: "proj-alpha".to_string(),
+                provenance: "client",
+                model_observed: Some("model-a".to_string()),
+                attached_lessons: vec![AttachedLxLesson {
+                    lesson_id: "lx-old-workaround".to_string(),
+                    attached_at_model: "model-b".to_string(),
+                    category: "prompt_aid".to_string(),
+                    related_codes: vec!["legacy_prompt_bug".to_string()],
+                }],
+                min_sustained_done_runs_for_subtraction: Some(2),
+                ..Default::default()
+            },
+        )
+        .expect("project client");
+        assert_eq!(projected["provenance"], "client");
+        assert_eq!(projected["modelObserved"], Value::Null);
+        let proposals = projected["proposals"].as_array().expect("proposals");
+        assert_eq!(proposals.len(), 1);
+        assert_eq!(proposals[0]["provenance"], "client");
+        assert_eq!(proposals[0]["reviewStatus"], "inconclusive");
+        assert_eq!(proposals[0]["modelObserved"], Value::Null);
     }
 }

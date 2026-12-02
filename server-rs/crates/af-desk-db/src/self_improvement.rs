@@ -1,6 +1,6 @@
 use af_redact::redact_sensitive_text_untruncated;
 use rusqlite::{Connection, OptionalExtension, params};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::migrate::{DbError, DeskDb};
@@ -8,6 +8,14 @@ use crate::validation::truncate_utf8_chars;
 use crate::write::{append_event_on_conn, new_uuid, now_iso, with_write_tx};
 
 pub const MAX_SELF_IMPROVEMENT_LESSON_CHARS: usize = 300;
+const MAX_PROPOSAL_CUE_CHARS: usize = 300;
+const MAX_PROPOSAL_LESSON_CHARS: usize = 600;
+const MAX_PROPOSAL_REMOVE_WHEN_CHARS: usize = 600;
+const MAX_PROPOSAL_COMMAND_CHARS: usize = 300;
+const MAX_PROPOSAL_EVIDENCE_ENTRY_CHARS: usize = 600;
+const MAX_PROPOSAL_EVIDENCE_ITEMS: usize = 32;
+const MAX_PROPOSAL_PAYLOAD_STRING_CHARS: usize = 1200;
+const MAX_PROPOSAL_PAYLOAD_DEPTH: usize = 8;
 
 const ALLOWED_PROPOSAL_STATUSES: &[&str] = &["draft", "proposed", "dismissed"];
 const PROMOTION_GATED_STAGES: &[&str] = &[
@@ -59,7 +67,7 @@ const SECRET_KEY_NAMES: &[&str] = &[
 pub(crate) fn ensure_self_improvement_schema(conn: &Connection) -> Result<(), DbError> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS self_improvement_proposals (
-            id TEXT PRIMARY KEY,
+            id TEXT NOT NULL,
             project_id TEXT NOT NULL,
             kind TEXT NOT NULL,
             device_class TEXT NOT NULL,
@@ -76,14 +84,77 @@ pub(crate) fn ensure_self_improvement_schema(conn: &Connection) -> Result<(), Db
             payload_json TEXT NOT NULL DEFAULT '{}',
             created_at TEXT NOT NULL,
             updated_at TEXT NOT NULL,
+            PRIMARY KEY (project_id, id),
             CHECK (status IN ('draft', 'proposed', 'dismissed')),
             CHECK (json_valid(evidence_json)),
             CHECK (json_valid(source_run_ids_json)),
             CHECK (json_valid(payload_json))
         );
         CREATE INDEX IF NOT EXISTS idx_self_improvement_proposals_project
-            ON self_improvement_proposals (project_id, updated_at DESC);",
+            ON self_improvement_proposals (project_id, updated_at DESC);
+        CREATE TABLE IF NOT EXISTS self_improvement_lessons (
+            id TEXT PRIMARY KEY,
+            project_id TEXT NOT NULL,
+            key TEXT NOT NULL,
+            lesson TEXT NOT NULL,
+            last_seen_at TEXT NOT NULL,
+            removed_at TEXT
+        );
+        CREATE INDEX IF NOT EXISTS idx_self_improvement_lessons_project_key
+            ON self_improvement_lessons (project_id, key);
+        CREATE INDEX IF NOT EXISTS idx_self_improvement_lessons_project_seen
+            ON self_improvement_lessons (project_id, last_seen_at);",
     )?;
+
+    let existing_sql: Option<String> = conn
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'self_improvement_proposals' LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if let Some(sql) = existing_sql
+        && !sql.contains("PRIMARY KEY (project_id, id)")
+    {
+        conn.execute_batch(
+            "BEGIN IMMEDIATE;
+             CREATE TABLE self_improvement_proposals_v2 (
+                 id TEXT NOT NULL,
+                 project_id TEXT NOT NULL,
+                 kind TEXT NOT NULL,
+                 device_class TEXT NOT NULL,
+                 status TEXT NOT NULL DEFAULT 'proposed',
+                 cue TEXT NOT NULL DEFAULT '',
+                 lesson TEXT NOT NULL DEFAULT '',
+                 evidence_json TEXT NOT NULL DEFAULT '[]',
+                 remove_when TEXT NOT NULL DEFAULT '',
+                 model_observed TEXT,
+                 review_status TEXT NOT NULL DEFAULT 'inconclusive',
+                 target_path TEXT,
+                 suggested_command TEXT,
+                 source_run_ids_json TEXT NOT NULL DEFAULT '[]',
+                 payload_json TEXT NOT NULL DEFAULT '{}',
+                 created_at TEXT NOT NULL,
+                 updated_at TEXT NOT NULL,
+                 PRIMARY KEY (project_id, id),
+                 CHECK (status IN ('draft', 'proposed', 'dismissed')),
+                 CHECK (json_valid(evidence_json)),
+                 CHECK (json_valid(source_run_ids_json)),
+                 CHECK (json_valid(payload_json))
+             );
+             INSERT OR REPLACE INTO self_improvement_proposals_v2
+             SELECT id, project_id, kind, device_class, status, cue, lesson, evidence_json,
+                    remove_when, model_observed, review_status, target_path, suggested_command,
+                    source_run_ids_json, payload_json, created_at, updated_at
+             FROM self_improvement_proposals;
+             DROP TABLE self_improvement_proposals;
+             ALTER TABLE self_improvement_proposals_v2 RENAME TO self_improvement_proposals;
+             CREATE INDEX IF NOT EXISTS idx_self_improvement_proposals_project
+                 ON self_improvement_proposals (project_id, updated_at DESC);
+             COMMIT;",
+        )?;
+    }
+
     Ok(())
 }
 
@@ -163,7 +234,8 @@ fn redact_key_value_token(token: &str) -> Option<String> {
 }
 
 fn looks_like_secret_token(token: &str) -> bool {
-    let stripped = token.trim_matches(|c: char| matches!(c, '"' | '\'' | ',' | ';' | ')' | '(' | '`' | '.'));
+    let stripped =
+        token.trim_matches(|c: char| matches!(c, '"' | '\'' | ',' | ';' | ')' | '(' | '`' | '.'));
     if stripped.len() < 12 {
         return false;
     }
@@ -177,14 +249,42 @@ fn looks_like_secret_token(token: &str) -> bool {
     stripped.starts_with("-----BEGIN")
 }
 
-fn sanitize_and_cap_lesson(raw: &str) -> Result<String, DbError> {
+fn sanitize_bounded_text(raw: &str, max_chars: usize) -> String {
     let cleaned: String = raw
         .chars()
         .filter(|ch| !ch.is_control() || ch.is_whitespace())
         .collect();
     let redacted = redact_lesson_secrets(&cleaned);
     let collapsed = redacted.split_whitespace().collect::<Vec<_>>().join(" ");
-    let capped = truncate_utf8_chars(&collapsed, MAX_SELF_IMPROVEMENT_LESSON_CHARS).trim().to_string();
+    truncate_utf8_chars(&collapsed, max_chars).trim().to_string()
+}
+
+fn sanitize_json_payload(value: &Value, depth: usize) -> Value {
+    if depth >= MAX_PROPOSAL_PAYLOAD_DEPTH {
+        return Value::Null;
+    }
+    match value {
+        Value::String(s) => Value::String(sanitize_bounded_text(s, MAX_PROPOSAL_PAYLOAD_STRING_CHARS)),
+        Value::Array(items) => Value::Array(
+            items
+                .iter()
+                .take(MAX_PROPOSAL_EVIDENCE_ITEMS)
+                .map(|item| sanitize_json_payload(item, depth + 1))
+                .collect(),
+        ),
+        Value::Object(map) => {
+            let mut out = Map::with_capacity(map.len());
+            for (k, v) in map {
+                out.insert(k.clone(), sanitize_json_payload(v, depth + 1));
+            }
+            Value::Object(out)
+        }
+        other => other.clone(),
+    }
+}
+
+fn sanitize_and_cap_lesson(raw: &str) -> Result<String, DbError> {
+    let capped = sanitize_bounded_text(raw, MAX_SELF_IMPROVEMENT_LESSON_CHARS);
     if capped.is_empty() {
         return Err(DbError::InvalidInput {
             code: "invalid_lesson",
@@ -198,13 +298,7 @@ pub fn normalize_lesson_dedup_key(text: &str) -> String {
     let normalized: String = text
         .to_lowercase()
         .chars()
-        .map(|ch| {
-            if ch.is_alphanumeric() {
-                ch
-            } else {
-                ' '
-            }
-        })
+        .map(|ch| if ch.is_alphanumeric() { ch } else { ' ' })
         .collect::<String>()
         .split_whitespace()
         .collect::<Vec<_>>()
@@ -221,11 +315,19 @@ fn normalize_opt_nonempty(raw: Option<&str>) -> Option<String> {
         .map(ToString::to_string)
 }
 
-fn resolve_review_status(model_observed: Option<&str>, requested: Option<&str>) -> String {
-    if normalize_opt_nonempty(model_observed).is_none() {
+fn resolve_review_status(
+    model_observed: Option<&str>,
+    requested: Option<&str>,
+    provenance: Option<&str>,
+) -> String {
+    if provenance != Some("ledger") || normalize_opt_nonempty(model_observed).is_none() {
         return "inconclusive".to_string();
     }
-    match requested.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+    match requested
+        .map(str::trim)
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
         Some("pending_human_review") => "pending_human_review".to_string(),
         Some("reviewed") => "reviewed".to_string(),
         Some("inconclusive") => "inconclusive".to_string(),
@@ -253,9 +355,18 @@ fn decode_proposal_row(row: &rusqlite::Row<'_>) -> Result<Value, rusqlite::Error
     let updated_at: String = row.get(16)?;
 
     let evidence: Value = serde_json::from_str(&evidence_raw).unwrap_or_else(|_| json!([]));
-    let source_run_ids: Value = serde_json::from_str(&source_run_ids_raw).unwrap_or_else(|_| json!([]));
+    let source_run_ids: Value =
+        serde_json::from_str(&source_run_ids_raw).unwrap_or_else(|_| json!([]));
     let payload: Value = serde_json::from_str(&payload_raw).unwrap_or_else(|_| json!({}));
-    let effective_review_status = resolve_review_status(model_observed.as_deref(), Some(&review_status));
+    let provenance = payload
+        .get("provenance")
+        .and_then(Value::as_str)
+        .unwrap_or("client");
+    let effective_review_status = resolve_review_status(
+        model_observed.as_deref(),
+        Some(&review_status),
+        Some(provenance),
+    );
 
     Ok(json!({
         "id": id,
@@ -264,6 +375,7 @@ fn decode_proposal_row(row: &rusqlite::Row<'_>) -> Result<Value, rusqlite::Error
         "deviceClass": device_class,
         "status": status,
         "maxAllowedStage": "proposed",
+        "provenance": provenance,
         "cue": cue,
         "lesson": lesson,
         "evidence": evidence,
@@ -279,24 +391,46 @@ fn decode_proposal_row(row: &rusqlite::Row<'_>) -> Result<Value, rusqlite::Error
     }))
 }
 
-fn extract_evidence_array(proposal: &Value) -> Value {
-    if let Some(arr) = proposal.get("evidenceHistory").and_then(Value::as_array) {
-        return Value::Array(arr.clone());
-    }
-    if let Some(arr) = proposal.get("evidence").and_then(Value::as_array) {
-        return Value::Array(arr.clone());
-    }
-    if let Some(text) = proposal.get("evidence").and_then(Value::as_str)
-        && !text.trim().is_empty()
-    {
-        return json!([text.trim()]);
-    }
-    json!([])
+fn extract_sanitized_evidence_array(proposal: &Value) -> Value {
+    let raw_items: Vec<String> =
+        if let Some(arr) = proposal.get("evidenceHistory").and_then(Value::as_array) {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(|s| sanitize_bounded_text(s, MAX_PROPOSAL_EVIDENCE_ENTRY_CHARS))
+                .filter(|s| !s.is_empty())
+                .take(MAX_PROPOSAL_EVIDENCE_ITEMS)
+                .collect()
+        } else if let Some(arr) = proposal.get("evidence").and_then(Value::as_array) {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(|s| sanitize_bounded_text(s, MAX_PROPOSAL_EVIDENCE_ENTRY_CHARS))
+                .filter(|s| !s.is_empty())
+                .take(MAX_PROPOSAL_EVIDENCE_ITEMS)
+                .collect()
+        } else if let Some(text) = proposal.get("evidence").and_then(Value::as_str) {
+            let clean = sanitize_bounded_text(text, MAX_PROPOSAL_EVIDENCE_ENTRY_CHARS);
+            if clean.is_empty() {
+                Vec::new()
+            } else {
+                vec![clean]
+            }
+        } else {
+            Vec::new()
+        };
+    Value::Array(raw_items.into_iter().map(Value::String).collect())
 }
 
 fn extract_source_run_ids(proposal: &Value) -> Value {
     if let Some(arr) = proposal.get("sourceRunIds").and_then(Value::as_array) {
-        return Value::Array(arr.clone());
+        let items: Vec<Value> = arr
+            .iter()
+            .filter_map(Value::as_str)
+            .map(|s| sanitize_bounded_text(s, 128))
+            .filter(|s| !s.is_empty())
+            .take(64)
+            .map(Value::String)
+            .collect();
+        return Value::Array(items);
     }
     json!([])
 }
@@ -428,8 +562,8 @@ impl DeskDb {
                     let validated_status = validate_proposal_status_or_stage(requested_status)?;
                     let existing_status: Option<String> = tx
                         .query_row(
-                            "SELECT status FROM self_improvement_proposals WHERE id = ?1 AND project_id = ?2",
-                            params![id, pid],
+                            "SELECT status FROM self_improvement_proposals WHERE project_id = ?1 AND id = ?2",
+                            params![pid, id],
                             |r| r.get(0),
                         )
                         .optional()?;
@@ -446,52 +580,76 @@ impl DeskDb {
                         .get("deviceClass")
                         .and_then(Value::as_str)
                         .unwrap_or("unknown");
-                    let cue = proposal
-                        .get("cue")
-                        .or_else(|| proposal.get("triggerCondition"))
-                        .and_then(Value::as_str)
-                        .unwrap_or("");
-                    let lesson = proposal
-                        .get("lesson")
-                        .or_else(|| proposal.get("summarySentence"))
-                        .or_else(|| proposal.get("gateSuggestion"))
-                        .and_then(Value::as_str)
-                        .unwrap_or("");
-                    let remove_when = proposal
-                        .get("removeWhen")
-                        .and_then(Value::as_str)
-                        .unwrap_or("");
-                    let model_observed = normalize_opt_nonempty(
+                    let cue = sanitize_bounded_text(
                         proposal
-                            .get("modelObserved")
-                            .or_else(|| proposal.get("currentModelObserved"))
-                            .or_else(|| {
-                                proposal
-                                    .get("scope")
-                                    .and_then(|s| s.get("modelObserved"))
-                            })
-                            .and_then(Value::as_str),
+                            .get("cue")
+                            .or_else(|| proposal.get("triggerCondition"))
+                            .and_then(Value::as_str)
+                            .unwrap_or(""),
+                        MAX_PROPOSAL_CUE_CHARS,
                     );
+                    let lesson = sanitize_bounded_text(
+                        proposal
+                            .get("lesson")
+                            .or_else(|| proposal.get("summarySentence"))
+                            .or_else(|| proposal.get("gateSuggestion"))
+                            .and_then(Value::as_str)
+                            .unwrap_or(""),
+                        MAX_PROPOSAL_LESSON_CHARS,
+                    );
+                    let remove_when = sanitize_bounded_text(
+                        proposal
+                            .get("removeWhen")
+                            .and_then(Value::as_str)
+                            .unwrap_or(""),
+                        MAX_PROPOSAL_REMOVE_WHEN_CHARS,
+                    );
+                    let provenance = proposal
+                        .get("provenance")
+                        .and_then(Value::as_str)
+                        .unwrap_or("client");
+                    let model_observed = if provenance == "ledger" {
+                        normalize_opt_nonempty(
+                            proposal
+                                .get("modelObserved")
+                                .or_else(|| proposal.get("currentModelObserved"))
+                                .or_else(|| {
+                                    proposal.get("scope").and_then(|s| s.get("modelObserved"))
+                                })
+                                .and_then(Value::as_str),
+                        )
+                        .map(|m| sanitize_bounded_text(&m, 128))
+                        .filter(|m| !m.is_empty())
+                    } else {
+                        None
+                    };
                     let review_status = resolve_review_status(
                         model_observed.as_deref(),
                         proposal.get("reviewStatus").and_then(Value::as_str),
+                        Some(provenance),
                     );
                     let target_path = normalize_opt_nonempty(
                         proposal
                             .get("targetLessonPath")
                             .or_else(|| proposal.get("targetPath"))
                             .and_then(Value::as_str),
-                    );
+                    )
+                    .map(|p| sanitize_bounded_text(&p, 260))
+                    .filter(|p| !p.is_empty());
                     let suggested_command = normalize_opt_nonempty(
                         proposal
                             .get("suggestedHumanCommand")
                             .or_else(|| proposal.get("suggestedCommand"))
                             .and_then(Value::as_str),
-                    );
-                    let evidence_json = serde_json::to_string(&extract_evidence_array(proposal))?;
+                    )
+                    .map(|cmd| sanitize_bounded_text(&cmd, MAX_PROPOSAL_COMMAND_CHARS))
+                    .filter(|cmd| !cmd.is_empty());
+                    let evidence_json =
+                        serde_json::to_string(&extract_sanitized_evidence_array(proposal))?;
                     let source_run_ids_json =
                         serde_json::to_string(&extract_source_run_ids(proposal))?;
-                    let payload_json = serde_json::to_string(proposal)?;
+                    let sanitized_payload = sanitize_json_payload(proposal, 0);
+                    let payload_json = serde_json::to_string(&sanitized_payload)?;
 
                     tx.execute(
                         "INSERT INTO self_improvement_proposals (
@@ -503,7 +661,7 @@ impl DeskDb {
                             ?9, ?10, ?11, ?12,
                             ?13, ?14, ?15, ?16, ?16
                          )
-                         ON CONFLICT(id) DO UPDATE SET
+                         ON CONFLICT(project_id, id) DO UPDATE SET
                             kind = excluded.kind,
                             device_class = excluded.device_class,
                             status = CASE
@@ -577,10 +735,8 @@ impl DeskDb {
             Some(raw) => Some(sanitize_and_cap_lesson(raw)?),
             None => None,
         };
-        let cleaned_remove_when = remove_when.map(|raw| {
-            let clean = redact_lesson_secrets(raw);
-            truncate_utf8_chars(clean.trim(), 600).to_string()
-        });
+        let cleaned_remove_when =
+            remove_when.map(|raw| sanitize_bounded_text(raw, MAX_PROPOSAL_REMOVE_WHEN_CHARS));
         let now = now_iso();
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
@@ -630,7 +786,7 @@ impl DeskDb {
         self.with_conn(|conn| {
             let mut stmt = conn.prepare(
                 "SELECT id, project_id, key, lesson, last_seen_at
-                 FROM factory_lessons
+                 FROM self_improvement_lessons
                  WHERE project_id = ?1 AND removed_at IS NULL
                  ORDER BY last_seen_at DESC, id ASC
                  LIMIT 200",
@@ -665,8 +821,7 @@ impl DeskDb {
         }
         let cleaned_text = sanitize_and_cap_lesson(text)?;
         let cleaned_source = source_ref
-            .map(redact_lesson_secrets)
-            .map(|s| truncate_utf8_chars(s.trim(), 200).to_string())
+            .map(|s| sanitize_bounded_text(s, 200))
             .filter(|s| !s.is_empty());
         let dedup_key = normalize_lesson_dedup_key(&cleaned_text);
         let now = now_iso();
@@ -675,7 +830,7 @@ impl DeskDb {
             with_write_tx(conn, |tx| {
                 let forgotten: Option<String> = tx
                     .query_row(
-                        "SELECT id FROM factory_lessons
+                        "SELECT id FROM self_improvement_lessons
                          WHERE project_id = ?1 AND key = ?2 AND removed_at IS NOT NULL
                          LIMIT 1",
                         params![pid, dedup_key],
@@ -694,7 +849,7 @@ impl DeskDb {
 
                 let existing: Option<(String, String)> = tx
                     .query_row(
-                        "SELECT id, lesson FROM factory_lessons
+                        "SELECT id, lesson FROM self_improvement_lessons
                          WHERE project_id = ?1 AND key = ?2 AND removed_at IS NULL
                          LIMIT 1",
                         params![pid, dedup_key],
@@ -705,7 +860,11 @@ impl DeskDb {
                 if let Some((existing_id, existing_raw)) = existing {
                     let existing_created = serde_json::from_str::<Value>(&existing_raw)
                         .ok()
-                        .and_then(|v| v.get("createdAt").and_then(Value::as_str).map(ToString::to_string))
+                        .and_then(|v| {
+                            v.get("createdAt")
+                                .and_then(Value::as_str)
+                                .map(ToString::to_string)
+                        })
                         .unwrap_or_else(|| now.clone());
                     let payload = json!({
                         "text": cleaned_text,
@@ -714,7 +873,7 @@ impl DeskDb {
                     });
                     let encoded = serde_json::to_string(&payload)?;
                     tx.execute(
-                        "UPDATE factory_lessons SET lesson = ?3, last_seen_at = ?4
+                        "UPDATE self_improvement_lessons SET lesson = ?3, last_seen_at = ?4
                          WHERE id = ?1 AND project_id = ?2",
                         params![existing_id, pid, encoded, now],
                     )?;
@@ -739,7 +898,7 @@ impl DeskDb {
                 });
                 let encoded = serde_json::to_string(&payload)?;
                 tx.execute(
-                    "INSERT INTO factory_lessons (id, project_id, key, lesson, last_seen_at, removed_at)
+                    "INSERT INTO self_improvement_lessons (id, project_id, key, lesson, last_seen_at, removed_at)
                      VALUES (?1, ?2, ?3, ?4, ?5, NULL)",
                     params![id, pid, dedup_key, encoded, now],
                 )?;
@@ -781,7 +940,7 @@ impl DeskDb {
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
                 let changed = tx.execute(
-                    "UPDATE factory_lessons SET removed_at = ?3
+                    "UPDATE self_improvement_lessons SET removed_at = ?3
                      WHERE id = ?1 AND project_id = ?2 AND removed_at IS NULL",
                     params![lid, pid, now],
                 )?;
@@ -822,6 +981,7 @@ mod tests {
                     "kind": "lx_experience_draft",
                     "deviceClass": "B",
                     "proposalStatus": "proposed",
+                    "provenance": "ledger",
                     "cue": "When editing Rust routes",
                     "lesson": "Run clippy with -D warnings",
                     "evidence": "2 rework rounds",
@@ -847,11 +1007,12 @@ mod tests {
                     "kind": "lx_experience_draft",
                     "deviceClass": "B",
                     "proposalStatus": "proposed",
+                    "provenance": "ledger",
                     "cue": "When editing Rust routes",
                     "lesson": "Updated lesson text",
                     "evidence": "3 rework rounds",
                     "removeWhen": "5 clean done runs",
-                    "modelObserved": "claude-sonnet-4"
+                    "modelObserved": "model-a"
                 })],
             )
             .expect("refresh proposals");
@@ -872,7 +1033,92 @@ mod tests {
     }
 
     #[test]
-    fn lessons_redact_secrets_cap_300_chars_dedup_and_never_relearn_forgotten() {
+    fn proposal_composite_pk_isolates_projects_with_same_proposal_id() {
+        let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("open db");
+        db.upsert_self_improvement_proposals(
+            "proj-b",
+            &[json!({
+                "proposalId": "prop_shared_id",
+                "kind": "lx_experience_draft",
+                "deviceClass": "B",
+                "proposalStatus": "proposed",
+                "provenance": "ledger",
+                "cue": "Project B cue",
+                "lesson": "Project B lesson",
+                "evidence": "Project B evidence",
+                "removeWhen": "Project B remove",
+                "modelObserved": "model-b"
+            })],
+        )
+        .expect("seed proj-b");
+
+        db.upsert_self_improvement_proposals(
+            "proj-a",
+            &[json!({
+                "proposalId": "prop_shared_id",
+                "kind": "lx_experience_draft",
+                "deviceClass": "B",
+                "proposalStatus": "proposed",
+                "provenance": "ledger",
+                "cue": "Project A cue",
+                "lesson": "Project A lesson",
+                "evidence": "Project A evidence",
+                "removeWhen": "Project A remove",
+                "modelObserved": "model-a"
+            })],
+        )
+        .expect("seed proj-a");
+
+        let proj_b = db
+            .get_self_improvement_proposal("proj-b", "prop_shared_id")
+            .expect("get proj-b");
+        let proj_a = db
+            .get_self_improvement_proposal("proj-a", "prop_shared_id")
+            .expect("get proj-a");
+        assert_eq!(proj_b["lesson"], "Project B lesson");
+        assert_eq!(proj_b["modelObserved"], "model-b");
+        assert_eq!(proj_a["lesson"], "Project A lesson");
+        assert_eq!(proj_a["modelObserved"], "model-a");
+    }
+
+    #[test]
+    fn proposal_upsert_redacts_secrets_and_bounds_all_text_fields() {
+        let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("open db");
+        let upserted = db
+            .upsert_self_improvement_proposals(
+                "proj-sec",
+                &[json!({
+                    "proposalId": "prop_secret_check",
+                    "kind": "lx_experience_draft",
+                    "deviceClass": "B",
+                    "proposalStatus": "proposed",
+                    "provenance": "ledger",
+                    "cue": "When calling Bearer topSecretToken999999",
+                    "lesson": "Avoid api_key=sk-1234567890abcdef123456 in logs",
+                    "evidence": ["password=mySuperSecret123 leaked"],
+                    "removeWhen": "Once token=ghp_1234567890abcdef123456 is rotated",
+                    "suggestedHumanCommand": "af skill detach lx-test --token=secretValue99999",
+                    "modelObserved": "model-a"
+                })],
+            )
+            .expect("upsert secret proposal");
+        let encoded = serde_json::to_string(&upserted[0]).expect("serialize");
+        for secret in [
+            "topSecretToken999999",
+            "sk-1234567890abcdef123456",
+            "mySuperSecret123",
+            "ghp_1234567890abcdef123456",
+            "secretValue99999",
+        ] {
+            assert!(
+                !encoded.contains(secret),
+                "Persisted proposal must not retain secret '{secret}'"
+            );
+        }
+    }
+
+    #[test]
+    fn lessons_use_dedicated_table_redact_secrets_cap_300_chars_and_never_relearn_forgotten() {
         let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("open db");
 
         let raw_secret = "Use Bearer superSecretToken123456 and api_key=sk-1234567890abcdef123456 with password=myPassWord99 when testing auth";
@@ -884,6 +1130,13 @@ mod tests {
         assert!(!saved_text.contains("sk-1234567890abcdef123456"));
         assert!(!saved_text.contains("myPassWord99"));
         assert!(saved_text.contains("[REDACTED"));
+
+        let factory_count: i64 = db
+            .with_conn(|conn| {
+                Ok(conn.query_row("SELECT COUNT(*) FROM factory_lessons", [], |r| r.get(0))?)
+            })
+            .expect("count factory_lessons");
+        assert_eq!(factory_count, 0);
 
         let long_text = "가".repeat(350);
         let capped = db

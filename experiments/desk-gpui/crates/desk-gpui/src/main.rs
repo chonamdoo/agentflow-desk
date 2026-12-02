@@ -3426,6 +3426,7 @@ impl DeskApp {
         self.show_new_session_modal = false;
         self.new_task_draft_mode = true;
         self.active_project_id = target_pid.clone();
+        self.sync_self_improvement_project_scope();
         self.active_session_id = None;
         *self.session_slot.lock().expect("sid") = None;
         *self.draft_project_slot.lock().expect("draft_project") = target_pid.clone();
@@ -3765,6 +3766,7 @@ impl DeskApp {
     ) {
         let keep_diff_open = self.right_panel.diff_open;
         self.active_project_id = None;
+        self.sync_self_improvement_project_scope();
         self.new_task_draft_mode = false;
         *self.draft_project_slot.lock().expect("draft_project") = None;
         *self.draft_model_slot.lock().expect("draft_model") = None;
@@ -5070,6 +5072,7 @@ impl DeskApp {
                     .and_then(|s| s.project_id.clone())
                 {
                     self.active_project_id = Some(proj_id.clone());
+                    self.sync_self_improvement_project_scope();
                     self.center_mode = CenterMode::Project;
                     self.last_workspace_mode = CenterMode::Project;
                     self.project_tab = ProjectTab::Chat;
@@ -5107,6 +5110,7 @@ impl DeskApp {
                     .expect("project_task")
                     .take();
                 self.active_project_id = Some(project_id.clone());
+                self.sync_self_improvement_project_scope();
                 self.center_mode = CenterMode::Project;
                 self.last_workspace_mode = CenterMode::Project;
                 self.project_tab = ProjectTab::Chat;
@@ -5957,6 +5961,7 @@ impl DeskApp {
                             && self.projects.iter().any(|p| p.id == pid)
                         {
                             self.active_project_id = Some(pid.to_string());
+                            self.sync_self_improvement_project_scope();
                         }
                         if !self.sessions_meta.contains_key(&session_id) {
                             let role = if sub.project_id.is_some() {
@@ -7468,17 +7473,13 @@ impl DeskApp {
                 self.self_improvement_settings_busy = false;
                 match res {
                     Ok(settings) => {
-                        let should_load_project = settings.enabled;
                         self.self_improvement_settings = Some(settings);
                         self.self_improvement_settings_error = None;
-                        if should_load_project
-                            && let Some(pid) = self.active_project_id.clone()
-                        {
-                            self.backend.refresh_self_improvement_project(pid);
-                        }
+                        self.sync_self_improvement_project_scope();
                     }
                     Err(err) => {
                         self.self_improvement_settings = None;
+                        self.self_improvement_project_state = None;
                         self.self_improvement_settings_error = Some(err);
                     }
                 }
@@ -7486,19 +7487,26 @@ impl DeskApp {
             }
             BackendMsg::SelfImprovementProjectLoaded {
                 connection,
+                request,
                 project_id,
                 result: res,
             } => {
-                if connection != self.quota_connection_generation.load(Ordering::Acquire) {
+                if !self
+                    .backend
+                    .accepts_self_improvement_project(connection, request)
+                {
                     return;
                 }
                 if self.active_project_id.as_deref() != Some(project_id.as_str()) {
                     return;
                 }
                 match res {
-                    Ok(state) => {
+                    Ok(state) if state.project_id == project_id => {
                         self.self_improvement_project_state = Some(state);
                         self.self_improvement_settings_error = None;
+                    }
+                    Ok(_) => {
+                        self.self_improvement_project_state = None;
                     }
                     Err(err) => {
                         self.self_improvement_settings_error = Some(err);
@@ -7506,7 +7514,21 @@ impl DeskApp {
                 }
                 cx.notify();
             }
-            BackendMsg::SelfImprovementDraftExported(res) => {
+            BackendMsg::SelfImprovementDraftExported {
+                connection,
+                request,
+                project_id,
+                result: res,
+            } => {
+                if !self
+                    .backend
+                    .accepts_self_improvement_export(connection, request)
+                {
+                    return;
+                }
+                if self.active_project_id.as_deref() != Some(project_id.as_str()) {
+                    return;
+                }
                 match res {
                     Ok(exported) => {
                         let clip = if !exported.markdown.trim().is_empty() {
@@ -8009,6 +8031,7 @@ impl DeskApp {
                         } else {
                             if matched_active_project {
                                 self.active_project_id = None;
+                                self.sync_self_improvement_project_scope();
                                 if self.last_workspace_mode == CenterMode::Project {
                                     self.last_workspace_mode = CenterMode::WorkspaceEmpty;
                                 }
@@ -8879,12 +8902,14 @@ impl DeskApp {
                 self.enter_workspace_empty(session_slot, cx);
             } else {
                 self.active_project_id = None;
+                self.sync_self_improvement_project_scope();
             }
         } else if self.active_project_id.is_none()
             && self.center_mode == CenterMode::Project
             && self.pending_removing_project_id.is_none()
         {
             self.active_project_id = self.projects.first().map(|p| p.id.clone());
+            self.sync_self_improvement_project_scope();
         }
 
         if let Some(active_sid) = self.active_session_id.clone()
@@ -9408,6 +9433,7 @@ impl DeskApp {
         cx: &mut Context<Self>,
     ) {
         self.active_project_id = Some(project_id);
+        self.sync_self_improvement_project_scope();
         self.center_mode = CenterMode::Project;
         self.last_workspace_mode = CenterMode::Project;
         self.project_tab = ProjectTab::TasksPr;
@@ -11520,6 +11546,27 @@ impl DeskApp {
         card
     }
 
+    fn sync_self_improvement_project_scope(&mut self) {
+        let matches_active = match (
+            self.active_project_id.as_deref(),
+            self.self_improvement_project_state.as_ref(),
+        ) {
+            (Some(active), Some(state)) => state.project_id == active,
+            _ => false,
+        };
+        if !matches_active {
+            self.self_improvement_project_state = None;
+        }
+        if self
+            .self_improvement_settings
+            .as_ref()
+            .is_some_and(|s| s.enabled)
+            && let Some(pid) = self.active_project_id.clone()
+        {
+            self.backend.refresh_self_improvement_project(pid);
+        }
+    }
+
     fn render_self_improvement_settings_card(
         &self,
         palette: &'static ThemePalette,
@@ -11570,23 +11617,45 @@ impl DeskApp {
             .child(card);
 
         if enabled
-            && let Some(project_state) = self.self_improvement_project_state.as_ref()
+            && let Some(active_pid) = self.active_project_id.as_deref()
+            && let Some(project_state) = self
+                .self_improvement_project_state
+                .as_ref()
+                .filter(|state| state.project_id == active_pid)
         {
+            let backend_refresh = self.backend.clone();
             let backend_dismiss = self.backend.clone();
             let backend_copy = self.backend.clone();
             let backend_forget = self.backend.clone();
+            let pid_refresh = project_state.project_id.clone();
             let pid_dismiss = project_state.project_id.clone();
             let pid_copy = project_state.project_id.clone();
             let pid_forget = project_state.project_id.clone();
             let actions = crate::ui_components::self_improvement::SelfImprovementSectionActions {
+                on_refresh: std::rc::Rc::new(move |_, _| {
+                    backend_refresh
+                        .refresh_self_improvement_proposals(view_generation, pid_refresh.clone());
+                }),
                 on_dismiss_proposal: std::rc::Rc::new(move |proposal_id, _, _| {
-                    backend_dismiss.dismiss_self_improvement_proposal(pid_dismiss.clone(), proposal_id);
+                    backend_dismiss.dismiss_self_improvement_proposal(
+                        view_generation,
+                        pid_dismiss.clone(),
+                        proposal_id,
+                    );
                 }),
                 on_copy_draft: std::rc::Rc::new(move |proposal_id, _, _| {
-                    backend_copy.export_self_improvement_proposal(pid_copy.clone(), proposal_id);
+                    backend_copy.export_self_improvement_proposal(
+                        view_generation,
+                        pid_copy.clone(),
+                        proposal_id,
+                    );
                 }),
                 on_forget_lesson: std::rc::Rc::new(move |lesson_id, _, _| {
-                    backend_forget.forget_self_improvement_lesson(pid_forget.clone(), lesson_id);
+                    backend_forget.forget_self_improvement_lesson(
+                        view_generation,
+                        pid_forget.clone(),
+                        lesson_id,
+                    );
                 }),
             };
             wrapper = wrapper.child(

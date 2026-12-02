@@ -36,13 +36,7 @@ pub fn read_self_improvement_settings(settings: &Value) -> SelfImprovementSettin
     let capture_review_lessons = section
         .and_then(|obj| obj.get("captureReviewLessons"))
         .and_then(Value::as_bool)
-        .unwrap_or_else(|| {
-            settings
-                .get("factory")
-                .and_then(|factory| factory.get("lessonsAutoInject"))
-                .and_then(Value::as_bool)
-                .unwrap_or(false)
-        });
+        .unwrap_or(false);
     let proposal_mode = section
         .and_then(|obj| obj.get("proposalMode"))
         .and_then(Value::as_str)
@@ -596,26 +590,7 @@ pub fn try_read_settings_json(data_dir: &Path) -> Result<Value, DbError> {
         )
         .into());
     }
-    let legacy_lessons_inject = parsed
-        .get("selfImprovement")
-        .and_then(|s| s.get("captureReviewLessons"))
-        .is_none()
-        .then(|| {
-            parsed
-                .get("factory")
-                .and_then(|f| f.get("lessonsAutoInject"))
-                .and_then(Value::as_bool)
-        })
-        .flatten();
     deep_merge_in_place(&mut base, parsed);
-    if let Some(legacy_capture) = legacy_lessons_inject
-        && let Some(si_obj) = base.get_mut("selfImprovement").and_then(Value::as_object_mut)
-    {
-        si_obj.insert(
-            "captureReviewLessons".to_string(),
-            Value::Bool(legacy_capture),
-        );
-    }
     sync_setup_completion_fields(&mut base, None, false);
     Ok(base)
 }
@@ -1245,7 +1220,7 @@ mod tests {
     }
 
     #[test]
-    fn self_improvement_settings_enforces_draft_only_and_legacy_fallback() {
+    fn self_improvement_settings_enforces_draft_only_and_is_decoupled_from_factory() {
         let dir = temp_dir("self-improvement-settings");
         let db = DeskDb::open(&dir.join("agentflow.db"), Some(&migrations_dir())).expect("open db");
 
@@ -1259,8 +1234,15 @@ mod tests {
             }
         );
 
-        let legacy_raw = json!({ "factory": { "lessonsAutoInject": true } });
-        assert!(read_self_improvement_settings(&legacy_raw).capture_review_lessons);
+        let factory_only = json!({ "factory": { "enabled": true, "lessonsAutoInject": true } });
+        assert_eq!(
+            read_self_improvement_settings(&factory_only),
+            SelfImprovementSettingsData {
+                enabled: false,
+                capture_review_lessons: false,
+                proposal_mode: "draft_only".to_string(),
+            }
+        );
 
         for blocked in ["staged", "local", "team", "auto_promote", "promote"] {
             let err = db

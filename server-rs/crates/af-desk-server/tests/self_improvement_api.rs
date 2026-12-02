@@ -161,7 +161,7 @@ fn sample_retro_report() -> Value {
             {
                 "run": "run-1",
                 "composition": "default",
-                "model_observed": "claude-sonnet-4",
+                "model_observed": "model-a",
                 "status": "done",
                 "verify_total": 1,
                 "verify_failed": 0,
@@ -183,7 +183,7 @@ fn sample_retro_report() -> Value {
             {
                 "run": "run-2",
                 "composition": "default",
-                "model_observed": "claude-sonnet-4",
+                "model_observed": "model-a",
                 "status": "done",
                 "verify_total": 1,
                 "verify_failed": 0,
@@ -225,8 +225,8 @@ fn sample_retro_report() -> Value {
                 "severity": "low",
                 "category": "skills",
                 "targetSurface": "skills",
-                "evidence": "Repeated redundant reads",
-                "action": "Keep skill prompt concise"
+                "evidence": "Repeated reads with Bearer retroSecretToken88888",
+                "action": "Keep skill prompt concise without api_key=sk-1234567890abcdef123456"
             }
         ]
     })
@@ -289,7 +289,54 @@ async fn self_improvement_end_to_end_guards_export_and_lessons() {
     assert_eq!(st_disabled, StatusCode::CONFLICT);
     assert_eq!(disabled_body["error"]["code"], "self_improvement_disabled");
 
-    let (st_enable, enabled_settings) = http_req(
+    let (st_lesson_disabled, lesson_disabled_body) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/projects/{project_id}/self-improvement/lessons"),
+        Some(json!({ "text": "Should fail while disabled" })),
+    )
+    .await;
+    assert_eq!(st_lesson_disabled, StatusCode::CONFLICT);
+    assert_eq!(
+        lesson_disabled_body["error"]["code"],
+        "self_improvement_disabled"
+    );
+
+    let (st_enable_no_capture, enabled_no_capture) = http_req(
+        port,
+        Method::PATCH,
+        "/api/settings",
+        Some(json!({
+            "selfImprovement": {
+                "enabled": true,
+                "captureReviewLessons": false,
+                "proposalMode": "draft_only"
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st_enable_no_capture, StatusCode::OK);
+    assert_eq!(enabled_no_capture["selfImprovement"]["enabled"], true);
+    assert_eq!(
+        enabled_no_capture["selfImprovement"]["captureReviewLessons"],
+        false
+    );
+    assert_eq!(enabled_no_capture["factory"]["enabled"], false);
+
+    let (st_cap_off, cap_off_body) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/projects/{project_id}/self-improvement/lessons"),
+        Some(json!({ "text": "Should fail while captureReviewLessons is false" })),
+    )
+    .await;
+    assert_eq!(st_cap_off, StatusCode::CONFLICT);
+    assert_eq!(
+        cap_off_body["error"]["code"],
+        "review_lessons_capture_disabled"
+    );
+
+    let (st_enable, _) = http_req(
         port,
         Method::PATCH,
         "/api/settings",
@@ -303,8 +350,6 @@ async fn self_improvement_end_to_end_guards_export_and_lessons() {
     )
     .await;
     assert_eq!(st_enable, StatusCode::OK);
-    assert_eq!(enabled_settings["selfImprovement"]["enabled"], true);
-    assert_eq!(enabled_settings["factory"]["enabled"], false);
 
     let (st_refresh, refreshed) = http_req(
         port,
@@ -312,7 +357,14 @@ async fn self_improvement_end_to_end_guards_export_and_lessons() {
         &format!("/api/projects/{project_id}/self-improvement/refresh"),
         Some(json!({
             "retro": sample_retro_report(),
-            "modelObserved": null
+            "modelObserved": "model-a",
+            "attachedLessons": [{
+                "lessonId": "lx-old-workaround",
+                "attachedAtModel": "model-b",
+                "category": "prompt_aid",
+                "relatedCodes": ["legacy_prompt_bug"]
+            }],
+            "minSustainedDoneRunsForSubtraction": 2
         })),
     )
     .await;
@@ -320,10 +372,19 @@ async fn self_improvement_end_to_end_guards_export_and_lessons() {
     assert_eq!(refreshed["g7PromotionBlocked"], true);
     assert_eq!(refreshed["maxAllowedStage"], "proposed");
     assert_eq!(refreshed["projection"]["schemaVersion"], "af-retro-proposals/1");
+    assert_eq!(refreshed["projection"]["provenance"], "client");
+    assert_eq!(refreshed["projection"]["modelObserved"], Value::Null);
     assert_eq!(refreshed["projection"]["llmCallsUsed"], 0);
     let proposals = refreshed["proposals"].as_array().expect("proposals");
     assert_eq!(proposals.len(), 3);
+    assert!(proposals.iter().all(|p| p["kind"] != "subtract_lx_skill"));
+    assert!(proposals.iter().all(|p| p["provenance"] == "client"));
     assert!(proposals.iter().all(|p| p["reviewStatus"] == "inconclusive"));
+    assert!(proposals.iter().all(|p| p["modelObserved"].is_null()));
+
+    let serialized_refreshed = serde_json::to_string(&refreshed["proposals"]).expect("serialize");
+    assert!(!serialized_refreshed.contains("retroSecretToken88888"));
+    assert!(!serialized_refreshed.contains("sk-1234567890abcdef123456"));
 
     let lx_proposal = proposals
         .iter()
@@ -374,6 +435,8 @@ async fn self_improvement_end_to_end_guards_export_and_lessons() {
     assert!(md.contains("- **evidence:**"));
     assert!(md.contains("- **remove_when:**"));
     assert!(md.contains("- **model_observed:** unknown"));
+    assert!(!md.contains("retroSecretToken88888"));
+    assert!(!md.contains("sk-1234567890abcdef123456"));
     assert!(
         !project_dir.join(".agent-flow").exists(),
         "Export must be strictly read-only and never write to disk"
@@ -424,6 +487,51 @@ async fn self_improvement_end_to_end_guards_export_and_lessons() {
     assert!(!saved_text.contains("superSecret99999999"));
     assert!(!saved_text.contains("ghp_1234567890abcdef123456"));
 
+    let (st_disable_again, _) = http_req(
+        port,
+        Method::PATCH,
+        "/api/settings",
+        Some(json!({ "selfImprovement": { "enabled": false } })),
+    )
+    .await;
+    assert_eq!(st_disable_again, StatusCode::OK);
+
+    let (st_patch_disabled, patch_disabled_body) = http_req(
+        port,
+        Method::PATCH,
+        &format!("/api/projects/{project_id}/self-improvement/proposals/{lx_id}"),
+        Some(json!({ "status": "proposed" })),
+    )
+    .await;
+    assert_eq!(st_patch_disabled, StatusCode::CONFLICT);
+    assert_eq!(
+        patch_disabled_body["error"]["code"],
+        "self_improvement_disabled"
+    );
+
+    let (st_export_disabled, export_disabled_body) = http_req(
+        port,
+        Method::GET,
+        &format!("/api/projects/{project_id}/self-improvement/proposals/{lx_id}/export"),
+        None,
+    )
+    .await;
+    assert_eq!(st_export_disabled, StatusCode::CONFLICT);
+    assert_eq!(
+        export_disabled_body["error"]["code"],
+        "self_improvement_disabled"
+    );
+
+    let (st_get_while_disabled, state_while_disabled) = http_req(
+        port,
+        Method::GET,
+        &format!("/api/projects/{project_id}/self-improvement"),
+        None,
+    )
+    .await;
+    assert_eq!(st_get_while_disabled, StatusCode::OK);
+    assert_eq!(state_while_disabled["settings"]["enabled"], false);
+
     let (st_del, del_resp) = http_req(
         port,
         Method::DELETE,
@@ -433,6 +541,17 @@ async fn self_improvement_end_to_end_guards_export_and_lessons() {
     .await;
     assert_eq!(st_del, StatusCode::OK);
     assert_eq!(del_resp["forgotten"], true);
+
+    let (st_reenable, _) = http_req(
+        port,
+        Method::PATCH,
+        "/api/settings",
+        Some(json!({
+            "selfImprovement": { "enabled": true, "captureReviewLessons": true }
+        })),
+    )
+    .await;
+    assert_eq!(st_reenable, StatusCode::OK);
 
     let (st_readd, readd_resp) = http_req(
         port,
@@ -464,12 +583,13 @@ async fn self_improvement_end_to_end_guards_export_and_lessons() {
         Some(json!({
             "projectId": project_id,
             "report": sample_retro_report(),
-            "modelObserved": "claude-sonnet-4"
+            "modelObserved": "model-a"
         })),
     )
     .await;
     assert_eq!(st_af_proj, StatusCode::OK);
     assert_eq!(af_proj["schemaVersion"], "af-retro-proposals/1");
+    assert_eq!(af_proj["provenance"], "client");
     assert_eq!(af_proj["llmCallsUsed"], 0);
     assert_eq!(af_proj["proposals"].as_array().expect("proposals").len(), 3);
 
