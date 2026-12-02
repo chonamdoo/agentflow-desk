@@ -17,7 +17,7 @@ pub const MAX_IN_MEMORY_RECEIPTS: usize = 1024;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SkillInvocationReceipt {
-    #[serde(default = "default_receipt_kind")]
+    #[serde(default)]
     pub kind: String,
     pub method: String,
     pub slug: String,
@@ -28,8 +28,17 @@ pub struct SkillInvocationReceipt {
     pub timestamp: String,
 }
 
-fn default_receipt_kind() -> String {
-    RECEIPT_KIND_LOAD.to_string()
+impl SkillInvocationReceipt {
+    /// Returns the effective receipt kind, treating legacy records without `kind` as `"discovery"` when `method` is `search_skills` and `"load"` otherwise.
+    pub fn effective_kind(&self) -> &str {
+        if !self.kind.is_empty() {
+            self.kind.as_str()
+        } else if self.method == "search_skills" || self.method.ends_with(":search_skills") {
+            RECEIPT_KIND_DISCOVERY
+        } else {
+            RECEIPT_KIND_LOAD
+        }
+    }
 }
 
 /// Thread-safe bounded in-memory and optional symlink-safe JSONL receipt sink for MCP skill telemetry.

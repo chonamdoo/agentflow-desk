@@ -12,7 +12,7 @@ use crate::receipts::{
 };
 #[cfg(feature = "sep2640-beta")]
 use crate::store_native;
-use crate::store_source::StoreSource;
+use crate::store_source::{StoreSource, parse_native_uri};
 
 pub const SERVER_NAME: &str = "desk-skills";
 pub const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -423,32 +423,78 @@ impl SkillsWireState {
     }
 
     fn lookup_canonical_tree_digest(&self, slug: &str, uri: Option<&str>) -> Option<String> {
-        let Source::Embedded(catalog) = &self.source else {
-            return None;
-        };
-        if let Some(u) = uri
-            && let Some(entry) = catalog
-                .get_by_uri(u)
-                .or_else(|| catalog.get_by_native_uri(u))
-        {
-            return Some(entry.tree_digest.clone());
+        match &self.source {
+            Source::Embedded(catalog) => {
+                if let Some(u) = uri
+                    && let Some(entry) = catalog
+                        .get_by_uri(u)
+                        .or_else(|| catalog.get_by_native_uri(u))
+                {
+                    return Some(entry.tree_digest.clone());
+                }
+                catalog
+                    .entries()
+                    .into_iter()
+                    .find(|e| e.id == slug)
+                    .map(|e| e.tree_digest.clone())
+            }
+            Source::Store(store) => {
+                let snapshot = store.snapshot().ok()?;
+                if let Some(u) = uri
+                    && let Some(parsed) = parse_native_uri(u)
+                    && let Ok(skill) = snapshot.retained_skill(parsed.name, parsed.version)
+                {
+                    return Some(skill.tree_digest());
+                }
+                let catalog = snapshot.legacy_catalog();
+                if let Some(u) = uri
+                    && let Some(entry) = catalog
+                        .get_by_uri(u)
+                        .or_else(|| catalog.get_by_native_uri(u))
+                {
+                    return Some(entry.tree_digest.clone());
+                }
+                catalog
+                    .entries()
+                    .into_iter()
+                    .find(|e| e.id == slug)
+                    .map(|e| e.tree_digest.clone())
+            }
         }
-        catalog
-            .entries()
-            .into_iter()
-            .find(|e| e.id == slug)
-            .map(|e| e.tree_digest.clone())
     }
 
     fn lookup_resource_receipt_meta(&self, uri: &str) -> (String, Option<String>) {
-        if let Source::Embedded(catalog) = &self.source {
-            for entry in catalog.entries() {
-                if entry
-                    .files
-                    .iter()
-                    .any(|f| f.uri == uri || f.native_uri == uri)
-                {
-                    return (entry.id.clone(), Some(entry.tree_digest.clone()));
+        match &self.source {
+            Source::Embedded(catalog) => {
+                for entry in catalog.entries() {
+                    if entry
+                        .files
+                        .iter()
+                        .any(|f| f.uri == uri || f.native_uri == uri)
+                    {
+                        return (entry.id.clone(), Some(entry.tree_digest.clone()));
+                    }
+                }
+            }
+            Source::Store(store) => {
+                if let Ok(snapshot) = store.snapshot() {
+                    if let Some(parsed) = parse_native_uri(uri) {
+                        let digest = snapshot
+                            .retained_skill(parsed.name, parsed.version)
+                            .ok()
+                            .map(|skill| skill.tree_digest());
+                        return (parsed.name.to_string(), digest);
+                    }
+                    let catalog = snapshot.legacy_catalog();
+                    for entry in catalog.entries() {
+                        if entry
+                            .files
+                            .iter()
+                            .any(|f| f.uri == uri || f.native_uri == uri)
+                        {
+                            return (entry.id.clone(), Some(entry.tree_digest.clone()));
+                        }
+                    }
                 }
             }
         }

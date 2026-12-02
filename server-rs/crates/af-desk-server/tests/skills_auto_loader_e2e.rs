@@ -832,3 +832,112 @@ async fn post_compaction_and_resume_reset_preserve_auto_skills_and_receipts_acro
         assert_eq!(verified.exit_code, 0, "provider={provider}");
     }
 }
+
+#[tokio::test]
+async fn resumed_skill_set_change_recovers_compact_reminder_and_keeps_receipt_log_bounded() {
+    let env = TempEnv::new("mj1-skill-change-bounded");
+    env.init_kotlin_android_repo();
+    let db = env.open_empty_db();
+    let (proj, _) = db
+        .create_project(&json!({
+            "name": "SkillChangeBounded",
+            "path": env.workspace.display().to_string(),
+        }))
+        .expect("project");
+
+    for provider in ["codex", "agy"] {
+        let (mut session, _) = db
+            .create_session(&json!({
+                "projectId": proj.id,
+                "provider": provider,
+                "role": "worker",
+                "cwd": env.workspace.display().to_string(),
+            }))
+            .expect("session");
+        let receipt_file = session_skill_receipts_path(&env.data_dir, &session.id);
+
+        let t1 = prepare_session_turn_context(
+            &db,
+            &env.data_dir,
+            &session,
+            &session.cwd,
+            "Turn 1 with set A",
+        )
+        .await;
+        assert!(t1.persist_loaded_receipt, "provider={provider} turn 1 must persist");
+        persist_session_skill_receipts(&env.data_dir, &session.id, &t1.loaded_receipt)
+            .expect("persist set A");
+        let size_after_a = fs::metadata(&receipt_file).expect("stat A").len();
+
+        session.resume_token = Some(format!("{provider}-live-tok"));
+        let t2_same = prepare_session_turn_context(
+            &db,
+            &env.data_dir,
+            &session,
+            &session.cwd,
+            "Turn 2 unchanged set A",
+        )
+        .await;
+        assert!(!t2_same.persist_loaded_receipt, "provider={provider} unchanged turn must not re-append");
+        assert!(t2_same.effective_prompt.contains(AUTO_SKILLS_REMINDER_HEADER));
+        persist_session_skill_receipts(&env.data_dir, &session.id, &t2_same.loaded_receipt)
+            .expect("idempotent persist A");
+        assert_eq!(
+            fs::metadata(&receipt_file).expect("stat A2").len(),
+            size_after_a,
+            "provider={provider} unchanged turn must not grow receipt log"
+        );
+
+        session.start_meta = Some(json!({ "pinnedSkills": ["security-audit"] }));
+        let t3_changed = prepare_session_turn_context(
+            &db,
+            &env.data_dir,
+            &session,
+            &session.cwd,
+            "Turn 3 changed to set B",
+        )
+        .await;
+        assert!(
+            t3_changed.effective_prompt.contains(AUTO_SKILLS_SECTION_HEADER),
+            "provider={provider} skill-set change A->B must trigger full re-injection"
+        );
+        assert!(
+            t3_changed.persist_loaded_receipt,
+            "provider={provider} skill-set change A->B must persist new batch"
+        );
+        persist_session_skill_receipts(&env.data_dir, &session.id, &t3_changed.loaded_receipt)
+            .expect("persist set B");
+        let size_after_b = fs::metadata(&receipt_file).expect("stat B").len();
+        assert!(size_after_b > size_after_a);
+
+        for turn_idx in 4..24 {
+            let resumed_b = prepare_session_turn_context(
+                &db,
+                &env.data_dir,
+                &session,
+                &session.cwd,
+                &format!("Turn {turn_idx} unchanged set B"),
+            )
+            .await;
+            assert!(
+                resumed_b.effective_prompt.contains(AUTO_SKILLS_REMINDER_HEADER),
+                "provider={provider} turn {turn_idx} after A->B must recover compact reminder"
+            );
+            assert!(
+                !resumed_b.effective_prompt.contains(AUTO_SKILLS_SECTION_HEADER),
+                "provider={provider} turn {turn_idx} must not fall back to full 24 KiB injection"
+            );
+            assert!(
+                !resumed_b.persist_loaded_receipt,
+                "provider={provider} turn {turn_idx} must not append duplicate receipts"
+            );
+            persist_session_skill_receipts(&env.data_dir, &session.id, &resumed_b.loaded_receipt)
+                .expect("idempotent persist B");
+        }
+        assert_eq!(
+            fs::metadata(&receipt_file).expect("stat B20").len(),
+            size_after_b,
+            "provider={provider} 20 unchanged resumed turns must add 0 bytes to receipt log"
+        );
+    }
+}

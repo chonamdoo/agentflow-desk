@@ -9,6 +9,7 @@ use af_skill_bundle::store::frontmatter::{SkillFrontmatter, parse_skill_frontmat
 use af_skill_bundle::store::paths::{validate_channel_name, validate_skill_name, validate_version};
 use af_skill_bundle::store::signing::ReleaseEnvelope;
 use af_skill_bundle::store::{ChannelState, ReleaseManifest, SKILL_MD, SkillStore};
+use af_skill_bundle::tree::compute_desk_tree_v1;
 
 use crate::catalog::{
     PublishedSkillEntry, PublishedSkillFile, RpcErr, SkillCatalog, canonical_skill_uri,
@@ -77,6 +78,17 @@ impl VerifiedSkill {
     /// Returns true when the file is served as base64 `blob` rather than `text`.
     pub fn is_binary(&self, rel_path: &str) -> bool {
         self.binary_paths.contains(rel_path)
+    }
+
+    /// Computes the canonical `sha256:<desk-tree-v1>` digest of this verified release matching `release.tree.sha256`.
+    pub fn tree_digest(&self) -> String {
+        let entries: Vec<(String, u64, String)> = self
+            .manifest
+            .files
+            .iter()
+            .map(|file| (file.path.clone(), file.size, file.sha256.clone()))
+            .collect();
+        format!("sha256:{}", compute_desk_tree_v1(&entries))
     }
 }
 
@@ -319,6 +331,7 @@ impl StoreSnapshot<'_> {
 }
 
 fn legacy_entry(skill: VerifiedSkill) -> Option<PublishedSkillEntry> {
+    let tree_digest = skill.tree_digest();
     let raw_text = String::from_utf8(skill.skill_md).ok()?;
     let skill_md = skill.manifest.file(SKILL_MD)?;
     let uri = canonical_skill_uri(&skill.name, &skill.version);
@@ -342,7 +355,7 @@ fn legacy_entry(skill: VerifiedSkill) -> Option<PublishedSkillEntry> {
         description: skill.frontmatter.description,
         raw_text,
         byte_len: skill_md.size,
-        tree_digest: digest.clone(),
+        tree_digest,
         digest,
         manifest: skill.frontmatter.fields,
         files,

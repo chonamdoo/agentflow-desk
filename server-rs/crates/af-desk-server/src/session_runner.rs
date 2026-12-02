@@ -2300,6 +2300,7 @@ pub struct PreparedSessionTurnContext {
     pub instructions: TurnInstructions,
     pub effective_prompt: String,
     pub loaded_receipt: Vec<LoadedSkillReceiptEntry>,
+    pub persist_loaded_receipt: bool,
 }
 
 /// Prepares per-turn instructions and prompt reinforcement so stack-matched `slug@sha256` skills survive Turn 1, resumed turns (with compact reminder when unchanged), and mid-task `/compact` across Claude, Codex, and Agy.
@@ -2315,6 +2316,7 @@ pub async fn prepare_session_turn_context(
             instructions: TurnInstructions::empty(),
             effective_prompt: prompt.to_string(),
             loaded_receipt: Vec::new(),
+            persist_loaded_receipt: false,
         };
     };
     let inst_policy = official.descriptor().instructions;
@@ -2383,24 +2385,29 @@ pub async fn prepare_session_turn_context(
             instructions: base_instructions,
             effective_prompt: prompt.to_string(),
             loaded_receipt: Vec::new(),
+            persist_loaded_receipt: false,
         };
     };
+
+    let current_fp = skill_receipt_set_fingerprint(&injection.loaded_receipt);
+    let prior_fp = read_persisted_session_skill_fingerprint(data_dir, &session.id);
+    let fingerprint_changed = prior_fp.as_deref() != Some(current_fp.as_str());
 
     if inst_policy.channel.needs_role_prompt(has_resume) {
         PreparedSessionTurnContext {
             instructions: base_instructions.with_section(&injection.prompt_section),
             effective_prompt: prompt.to_string(),
             loaded_receipt: injection.loaded_receipt,
+            persist_loaded_receipt: fingerprint_changed,
         }
     } else {
-        let current_fp = skill_receipt_set_fingerprint(&injection.loaded_receipt);
-        let prior_fp = read_persisted_session_skill_fingerprint(data_dir, &session.id);
-        let effective_prompt = if turn_requires_full_resumed_skill_reinjection(
+        let needs_full_reinjection = turn_requires_full_resumed_skill_reinjection(
             session,
             prompt,
             &current_fp,
             prior_fp.as_deref(),
-        ) {
+        );
+        let effective_prompt = if needs_full_reinjection {
             format_resumed_turn_prompt_with_auto_skills(prompt, &injection)
         } else {
             format_resumed_turn_skill_reminder(prompt, &injection)
@@ -2409,6 +2416,7 @@ pub async fn prepare_session_turn_context(
             instructions: base_instructions,
             effective_prompt,
             loaded_receipt: injection.loaded_receipt,
+            persist_loaded_receipt: fingerprint_changed,
         }
     }
 }
@@ -3434,7 +3442,7 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
 
         let prepared_turn =
             prepare_session_turn_context(&db, &data_dir, &session, preferred_cwd, &prompt).await;
-        if !prepared_turn.loaded_receipt.is_empty() {
+        if prepared_turn.persist_loaded_receipt && !prepared_turn.loaded_receipt.is_empty() {
             let receipt_dir = data_dir.clone();
             let receipt_sid = session.id.clone();
             let receipts_to_persist = prepared_turn.loaded_receipt.clone();

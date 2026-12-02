@@ -13,8 +13,9 @@ use af_skill_bundle::registry::reviewed_releases;
 use af_skill_bundle::verify::{
     CHECK_DART_NO_IGNORE, CHECK_KOTLIN_CONCURRENCY, CHECK_LOADED_RECEIPT,
     CHECK_NO_HARDCODED_SECRET, CHECK_NO_LINT_SUPPRESSION, CHECK_PYTHON_NO_BARE_EXCEPT,
-    CHECK_TEST_EVIDENCE, CHECK_TS_NO_EXPLICIT_ANY, CheckStatus, LoadedSkillReceiptEntry,
-    VerifyOptions, VerifyVerdict, validate_git_base_ref, verify_diff_text, verify_workspace_diff,
+    CHECK_TEST_EVIDENCE, CHECK_TS_NO_EXPLICIT_ANY, CHECK_UNTRACKED_SCAN_COMPLETE, CheckStatus,
+    LoadedSkillReceiptEntry, VerifyOptions, VerifyVerdict, validate_git_base_ref, verify_diff_text,
+    verify_workspace_diff,
 };
 
 static SEQ: AtomicU64 = AtomicU64::new(0);
@@ -378,7 +379,11 @@ fn verifier_enforces_test_evidence_receipts_and_advisory_honesty() {
             ..VerifyOptions::default()
         },
     );
-    assert_eq!(disabled_test_rule.verdict, VerifyVerdict::Verified);
+    assert_eq!(disabled_test_rule.verdict, VerifyVerdict::AdvisoryOnly);
+    assert!(disabled_test_rule
+        .compliance_checks
+        .iter()
+        .any(|c| c.check_id == CHECK_TEST_EVIDENCE && c.status == CheckStatus::Disabled));
 
     let no_receipts = verify_diff_text(
         "no-receipts",
@@ -618,4 +623,205 @@ fn detector_security_guards_skip_symlinks_deep_dirs_oversized_manifests_and_env_
         stacks.is_empty(),
         "Symlinks, deep trees, oversized manifests, and .env must not produce stacks: {stacks:?}"
     );
+}
+
+#[test]
+fn untracked_non_source_flood_does_not_starve_source_scan_and_oversized_untracked_source_blocks() {
+    let ws = TempWorkspace::new("untracked-flood-oversized");
+    ws.write("Cargo.toml", "[package]\nname = \"demo\"\n");
+    ws.write("src/lib.rs", "pub fn ok() -> i32 { 1 }\n");
+    let run_git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .current_dir(&ws.root)
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "T")
+            .env("GIT_AUTHOR_EMAIL", "t@t")
+            .env("GIT_COMMITTER_NAME", "T")
+            .env("GIT_COMMITTER_EMAIL", "t@t")
+            .output()
+            .expect("git");
+        assert!(out.status.success());
+    };
+    run_git(&["init"]);
+    run_git(&["add", "."]);
+    run_git(&["commit", "-m", "init"]);
+
+    let resolution = resolve_auto_skills(&ws.root, AutoSkillTaskKind::Coding, None, 6).expect("res");
+    let receipts: Vec<LoadedSkillReceiptEntry> = resolution
+        .skills
+        .iter()
+        .map(|s| LoadedSkillReceiptEntry::from_resolved(s, "host_pre_turn_injection"))
+        .collect();
+
+    for idx in 0..270 {
+        ws.write(&format!("assets/item_{idx:03}.json"), "{\"ok\":true}\n");
+    }
+    ws.write(
+        "src/zzz_bad.rs",
+        "#[cfg_attr(all(), allow(dead_code))]\npub fn hidden() {}\n",
+    );
+
+    let flood_report = verify_workspace_diff(
+        &ws.root,
+        AutoSkillTaskKind::Coding,
+        None,
+        None,
+        &VerifyOptions {
+            loaded_receipt: receipts.clone(),
+            ..VerifyOptions::default()
+        },
+    )
+    .expect("verify flood");
+    assert_eq!(flood_report.verdict, VerifyVerdict::Blocked);
+    assert_eq!(flood_report.exit_code, 1);
+    assert!(
+        flood_report
+            .compliance_checks
+            .iter()
+            .any(|c| c.check_id == CHECK_NO_LINT_SUPPRESSION && c.status == CheckStatus::Failed),
+        "270 non-source files must not starve untracked source file scanning: {:?}",
+        flood_report.compliance_checks
+    );
+
+    fs::remove_file(ws.root.join("src/zzz_bad.rs")).expect("remove zzz_bad");
+    let mut huge_rs = String::with_capacity(360 * 1024);
+    for idx in 0..10_000 {
+        huge_rs.push_str(&format!("pub fn f_{idx}() -> usize {{ {idx} }}\n"));
+    }
+    huge_rs.push_str("#![allow(warnings)]\n");
+    assert!(huge_rs.len() > 256 * 1024);
+    ws.write("src/huge.rs", &huge_rs);
+
+    let huge_report = verify_workspace_diff(
+        &ws.root,
+        AutoSkillTaskKind::Coding,
+        None,
+        None,
+        &VerifyOptions {
+            loaded_receipt: receipts,
+            ..VerifyOptions::default()
+        },
+    )
+    .expect("verify oversized untracked");
+    assert_eq!(
+        huge_report.verdict,
+        VerifyVerdict::Blocked,
+        "Oversized untracked source file must fail closed and never return Verified"
+    );
+    assert_eq!(huge_report.exit_code, 1);
+    assert!(
+        huge_report
+            .compliance_checks
+            .iter()
+            .any(|c| c.check_id == CHECK_UNTRACKED_SCAN_COMPLETE && c.status == CheckStatus::Failed),
+        "Expected failed untracked_scan_complete check: {:?}",
+        huge_report.compliance_checks
+    );
+}
+
+#[test]
+fn cfg_attr_whitespace_kotlin_suppress_disabled_verdict_cap_and_octal_git_paths() {
+    let rs_ws = TempWorkspace::new("ma-mc-me-rs");
+    rs_ws.write("Cargo.toml", "[package]\nname = \"rs\"\n");
+    let rs_res = resolve_auto_skills(&rs_ws.root, AutoSkillTaskKind::Coding, None, 6).expect("res");
+    let rs_receipts: Vec<LoadedSkillReceiptEntry> = rs_res
+        .skills
+        .iter()
+        .map(|s| LoadedSkillReceiptEntry::from_resolved(s, "host_pre_turn_injection"))
+        .collect();
+
+    let cfg_attr_expect = verify_diff_text(
+        "cfg-attr-expect",
+        &rs_res,
+        "+++ b/src/lib.rs\n@@ -1,0 +1,2 @@\n+#[ cfg_attr ( not(test) , expect ( dead_code ) ) ]\n+pub fn x() {}\n",
+        &VerifyOptions {
+            loaded_receipt: rs_receipts.clone(),
+            ..VerifyOptions::default()
+        },
+    );
+    assert_eq!(cfg_attr_expect.verdict, VerifyVerdict::Blocked);
+    assert!(cfg_attr_expect
+        .compliance_checks
+        .iter()
+        .any(|c| c.check_id == CHECK_NO_LINT_SUPPRESSION && c.status == CheckStatus::Failed));
+
+    let benign_cfg_attr = verify_diff_text(
+        "benign-cfg-attr",
+        &rs_res,
+        concat!(
+            "+++ b/src/lib.rs\n@@ -1,0 +1,2 @@\n+#[cfg_attr(feature = \"serde\", derive(Serialize))]\n+pub struct Ok;\n",
+            "+++ b/tests/ok_test.rs\n@@ -1,0 +1,2 @@\n+#[test]\n+fn ok() {}\n"
+        ),
+        &VerifyOptions {
+            loaded_receipt: rs_receipts.clone(),
+            ..VerifyOptions::default()
+        },
+    );
+    assert_eq!(benign_cfg_attr.verdict, VerifyVerdict::Verified);
+
+    let mut disabled = BTreeSet::new();
+    disabled.insert(CHECK_NO_LINT_SUPPRESSION.to_string());
+    let disabled_report = verify_diff_text(
+        "disabled-cap",
+        &rs_res,
+        concat!(
+            "+++ b/src/lib.rs\n@@ -1,0 +1,1 @@\n+pub fn clean() {}\n",
+            "+++ b/tests/clean_test.rs\n@@ -1,0 +1,2 @@\n+#[test]\n+fn clean_works() {}\n"
+        ),
+        &VerifyOptions {
+            disabled_checks: disabled,
+            loaded_receipt: rs_receipts.clone(),
+            ..VerifyOptions::default()
+        },
+    );
+    assert_eq!(
+        disabled_report.verdict,
+        VerifyVerdict::AdvisoryOnly,
+        "Disabled checks must cap verdict at AdvisoryOnly, never Verified"
+    );
+
+    let octal_diff = "+++ \"b/src/caf\\303\\251.rs\"\n@@ -1,0 +1,2 @@\n+#[allow(dead_code)]\n+pub fn coffee() {}\n";
+    let octal_report = verify_diff_text(
+        "octal-path",
+        &rs_res,
+        octal_diff,
+        &VerifyOptions {
+            loaded_receipt: rs_receipts,
+            ..VerifyOptions::default()
+        },
+    );
+    assert_eq!(octal_report.verdict, VerifyVerdict::Blocked);
+    let supp = octal_report
+        .compliance_checks
+        .iter()
+        .find(|c| c.check_id == CHECK_NO_LINT_SUPPRESSION)
+        .expect("suppression check");
+    assert!(
+        supp.evidence.iter().any(|e| e.contains("src/café.rs:1")),
+        "Octal git escape must decode to UTF-8 path src/café.rs: {:?}",
+        supp.evidence
+    );
+
+    let kt_ws = TempWorkspace::new("ma-kt-ws");
+    kt_ws.write("app/build.gradle.kts", "plugins { id(\"com.android.application\") }\n");
+    let kt_res = resolve_auto_skills(&kt_ws.root, AutoSkillTaskKind::Coding, None, 6).expect("kt");
+    let kt_receipts: Vec<LoadedSkillReceiptEntry> = kt_res
+        .skills
+        .iter()
+        .map(|s| LoadedSkillReceiptEntry::from_resolved(s, "host_pre_turn_injection"))
+        .collect();
+    let kt_padded = verify_diff_text(
+        "kt-padded-suppress",
+        &kt_res,
+        "+++ b/app/src/main/Foo.kt\n@@ -1,0 +1,2 @@\n+@file : Suppress(\"UNCHECKED_CAST\")\n+fun foo() {}\n",
+        &VerifyOptions {
+            loaded_receipt: kt_receipts,
+            ..VerifyOptions::default()
+        },
+    );
+    assert_eq!(kt_padded.verdict, VerifyVerdict::Blocked);
+    assert!(kt_padded
+        .compliance_checks
+        .iter()
+        .any(|c| c.check_id == CHECK_NO_LINT_SUPPRESSION && c.status == CheckStatus::Failed));
 }

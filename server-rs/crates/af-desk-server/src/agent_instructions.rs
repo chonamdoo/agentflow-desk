@@ -392,37 +392,66 @@ pub fn skill_receipt_set_fingerprint(receipts: &[LoadedSkillReceiptEntry]) -> St
     pins.join("|")
 }
 
-/// Persists host-pinned `LoadedSkillReceiptEntry` rows for a Desk session turn via `O_NOFOLLOW` JSONL append (readable by `desk-skills verify --receipt-log`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PersistedSessionSkillReceiptLine {
+    #[serde(flatten)]
+    receipt: LoadedSkillReceiptEntry,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    batch_fingerprint: Option<String>,
+}
+
+/// Persists host-pinned `LoadedSkillReceiptEntry` rows for a Desk session turn via `O_NOFOLLOW` JSONL append (skipping duplicate writes when the latest persisted batch fingerprint already matches).
 pub fn persist_session_skill_receipts(
     data_dir: &Path,
     session_id: &str,
     receipts: &[LoadedSkillReceiptEntry],
 ) -> Result<PathBuf, String> {
     let path = session_skill_receipts_path(data_dir, session_id);
+    if receipts.is_empty() {
+        return Ok(path);
+    }
+    let batch_fp = skill_receipt_set_fingerprint(receipts);
+    if read_persisted_session_skill_fingerprint(data_dir, session_id).as_deref()
+        == Some(batch_fp.as_str())
+    {
+        return Ok(path);
+    }
     for entry in receipts {
-        let line = serde_json::to_string(entry).map_err(|err| err.to_string())?;
+        let record = PersistedSessionSkillReceiptLine {
+            receipt: entry.clone(),
+            batch_fingerprint: Some(batch_fp.clone()),
+        };
+        let line = serde_json::to_string(&record).map_err(|err| err.to_string())?;
         append_line_no_follow(&path, line.as_bytes()).map_err(|err| err.to_string())?;
     }
     Ok(path)
 }
 
-/// Reads the skill-set fingerprint from previously persisted host receipts for `session_id`, returning `None` when no receipts exist yet.
+/// Reads the skill-set fingerprint of the latest persisted host receipt batch for `session_id`, returning `None` when no receipts exist yet.
 pub fn read_persisted_session_skill_fingerprint(
     data_dir: &Path,
     session_id: &str,
 ) -> Option<String> {
     let path = session_skill_receipts_path(data_dir, session_id);
     let raw = read_utf8_no_follow_ancestors(&path, MAX_SESSION_RECEIPT_LOG_READ_BYTES).ok()?;
-    let mut entries = Vec::new();
-    for line in raw.lines() {
-        if let Ok(entry) = serde_json::from_str::<LoadedSkillReceiptEntry>(line.trim()) {
-            entries.push(entry);
+    let mut legacy_entries = Vec::new();
+    for line in raw.lines().rev() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Ok(parsed) = serde_json::from_str::<PersistedSessionSkillReceiptLine>(trimmed) {
+            if let Some(fp) = parsed.batch_fingerprint.filter(|v| !v.is_empty()) {
+                return Some(fp);
+            }
+            legacy_entries.push(parsed.receipt);
         }
     }
-    if entries.is_empty() {
+    if legacy_entries.is_empty() {
         None
     } else {
-        Some(skill_receipt_set_fingerprint(&entries))
+        Some(skill_receipt_set_fingerprint(&legacy_entries))
     }
 }
 

@@ -29,6 +29,8 @@ pub const CHECK_NO_HARDCODED_SECRET: &str = "no_hardcoded_secret_assignment";
 pub const CHECK_TEST_EVIDENCE: &str = "source_changes_have_test_evidence";
 /// Check ID verifying that host/MCP loaded-skill receipts were recorded and match immutable bundle digests.
 pub const CHECK_LOADED_RECEIPT: &str = "loaded_receipt_present";
+/// Check ID verifying that all untracked workspace source files were scanned without cap truncation or read failures.
+pub const CHECK_UNTRACKED_SCAN_COMPLETE: &str = "untracked_scan_complete";
 
 const MAX_UNTRACKED_FILES: usize = 256;
 const MAX_UNTRACKED_FILE_BYTES: u64 = 256 * 1024;
@@ -166,26 +168,74 @@ fn unquote_git_path(raw: &str) -> String {
     let trimmed = raw.trim();
     let unquoted = if trimmed.starts_with('"') && trimmed.ends_with('"') && trimmed.len() >= 2 {
         let inner = &trimmed[1..trimmed.len() - 1];
-        let mut out = String::with_capacity(inner.len());
-        let mut chars = inner.chars();
-        while let Some(ch) = chars.next() {
-            if ch == '\\' {
-                match chars.next() {
-                    Some('"') => out.push('"'),
-                    Some('\\') => out.push('\\'),
-                    Some('t') => out.push('\t'),
-                    Some('n') => out.push('\n'),
-                    Some(other) => {
-                        out.push('\\');
-                        out.push(other);
+        let bytes = inner.as_bytes();
+        let mut out = Vec::with_capacity(bytes.len());
+        let mut i = 0usize;
+        while i < bytes.len() {
+            if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                i += 1;
+                match bytes[i] {
+                    b'"' => {
+                        out.push(b'"');
+                        i += 1;
                     }
-                    None => out.push('\\'),
+                    b'\\' => {
+                        out.push(b'\\');
+                        i += 1;
+                    }
+                    b't' => {
+                        out.push(b'\t');
+                        i += 1;
+                    }
+                    b'n' => {
+                        out.push(b'\n');
+                        i += 1;
+                    }
+                    b'r' => {
+                        out.push(b'\r');
+                        i += 1;
+                    }
+                    b'b' => {
+                        out.push(0x08);
+                        i += 1;
+                    }
+                    b'f' => {
+                        out.push(0x0c);
+                        i += 1;
+                    }
+                    b'a' => {
+                        out.push(0x07);
+                        i += 1;
+                    }
+                    b'v' => {
+                        out.push(0x0b);
+                        i += 1;
+                    }
+                    b'0'..=b'7' => {
+                        let mut val: u16 = 0;
+                        let mut digits = 0usize;
+                        while i < bytes.len()
+                            && digits < 3
+                            && (b'0'..=b'7').contains(&bytes[i])
+                        {
+                            val = (val << 3) | u16::from(bytes[i] - b'0');
+                            i += 1;
+                            digits += 1;
+                        }
+                        out.push((val & 0xff) as u8);
+                    }
+                    other => {
+                        out.push(b'\\');
+                        out.push(other);
+                        i += 1;
+                    }
                 }
             } else {
-                out.push(ch);
+                out.push(bytes[i]);
+                i += 1;
             }
         }
-        out
+        String::from_utf8_lossy(&out).into_owned()
     } else {
         trimmed.to_string()
     };
@@ -426,6 +476,18 @@ fn find_rust_attr_suppression(code: &str) -> Option<&'static str> {
             return Some(label);
         }
     }
+    for prefix in ["#![cfg_attr(", "#[cfg_attr("] {
+        let mut rest = compact.as_str();
+        while let Some(pos) = rest.find(prefix) {
+            let after = &rest[pos + prefix.len()..];
+            let end = after.find(']').unwrap_or(after.len());
+            let body = &after[..end];
+            if body.contains(",allow(") || body.contains(",expect(") {
+                return Some("#[cfg_attr(..., allow/expect(...))]");
+            }
+            rest = &after[end..];
+        }
+    }
     None
 }
 
@@ -438,12 +500,13 @@ fn find_lint_suppression_in_line(path: &str, content: &str) -> Option<&'static s
         }
         "kt" | "kts" => {
             let (code, _) = split_code_and_comments(content, false);
+            let compact: String = code.chars().filter(|c| !c.is_whitespace()).collect();
             for (needle, label) in [
                 ("@file:Suppress", "@file:Suppress"),
                 ("@SuppressWarnings", "@SuppressWarnings"),
                 ("@Suppress", "@Suppress"),
             ] {
-                if code.contains(needle) {
+                if compact.contains(needle) {
                     return Some(label);
                 }
             }
@@ -945,13 +1008,20 @@ pub fn verify_diff_text(
     let has_missing_tests = compliance_checks
         .iter()
         .any(|c| c.status == CheckStatus::NeedsTestEvidence);
+    let has_disabled_check = compliance_checks
+        .iter()
+        .any(|c| c.status == CheckStatus::Disabled);
     let has_passed_check = compliance_checks
         .iter()
         .any(|c| c.status == CheckStatus::Passed);
 
     let (verdict, exit_code) = if has_failed {
         (VerifyVerdict::Blocked, 1)
-    } else if has_missing_tests || verified_receipts.is_empty() || !has_passed_check {
+    } else if has_missing_tests
+        || has_disabled_check
+        || verified_receipts.is_empty()
+        || !has_passed_check
+    {
         (VerifyVerdict::AdvisoryOnly, 0)
     } else {
         (VerifyVerdict::Verified, 0)
@@ -987,8 +1057,31 @@ pub fn validate_git_base_ref(raw: &str) -> Result<&str, SkillBundleError> {
     Ok(trimmed)
 }
 
-fn collect_untracked_workspace_diffs(workspace_root: &Path) -> String {
-    let Ok(out) = Command::new("git")
+struct UntrackedDiffCollection {
+    synthetic_diff: String,
+    skipped_evidence: Vec<String>,
+}
+
+fn raw_path_looks_like_source_code(raw: &[u8]) -> bool {
+    [
+        b".rs".as_slice(),
+        b".kt",
+        b".kts",
+        b".ts",
+        b".tsx",
+        b".js",
+        b".jsx",
+        b".swift",
+        b".py",
+        b".dart",
+    ]
+    .iter()
+    .any(|ext| raw.ends_with(ext))
+}
+
+fn collect_untracked_workspace_diffs(workspace_root: &Path) -> UntrackedDiffCollection {
+    let mut skipped_evidence = Vec::new();
+    let out = match Command::new("git")
         .current_dir(workspace_root)
         .args([
             "-c",
@@ -999,55 +1092,100 @@ fn collect_untracked_workspace_diffs(workspace_root: &Path) -> String {
             "-z",
         ])
         .output()
-    else {
-        return String::new();
+    {
+        Ok(out) => out,
+        Err(err) => {
+            skipped_evidence.push(format!("git ls-files --others failed: {err}"));
+            return UntrackedDiffCollection {
+                synthetic_diff: String::new(),
+                skipped_evidence,
+            };
+        }
     };
     if !out.status.success() {
-        return String::new();
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        skipped_evidence.push(format!("git ls-files --others exited non-zero: {stderr}"));
+        return UntrackedDiffCollection {
+            synthetic_diff: String::new(),
+            skipped_evidence,
+        };
     }
 
-    let mut rel_paths: Vec<String> = out
-        .stdout
-        .split(|&b| b == 0)
-        .filter(|slice| !slice.is_empty())
-        .filter_map(|slice| std::str::from_utf8(slice).ok())
-        .map(ToString::to_string)
-        .collect();
-    rel_paths.sort();
-
-    let mut synthetic = String::new();
-    for rel in rel_paths.into_iter().take(MAX_UNTRACKED_FILES) {
-        if !is_source_code_path(&rel) {
-            continue;
+    let mut source_paths: Vec<String> = Vec::new();
+    for slice in out.stdout.split(|&b| b == 0).filter(|s| !s.is_empty()) {
+        match std::str::from_utf8(slice) {
+            Ok(rel) => {
+                if is_source_code_path(rel) {
+                    source_paths.push(rel.to_string());
+                }
+            }
+            Err(_) => {
+                if raw_path_looks_like_source_code(slice) {
+                    skipped_evidence.push(format!(
+                        "{}: untracked source path is not valid UTF-8",
+                        String::from_utf8_lossy(slice)
+                    ));
+                }
+            }
         }
-        let Ok(bytes) = read_regular_file_no_follow(workspace_root, &rel, MAX_UNTRACKED_FILE_BYTES)
-        else {
-            continue;
+    }
+    source_paths.sort();
+
+    if source_paths.len() > MAX_UNTRACKED_FILES {
+        skipped_evidence.push(format!(
+            "{} untracked source files exceeded scan cap of {MAX_UNTRACKED_FILES}",
+            source_paths.len()
+        ));
+    }
+
+    let mut synthetic_diff = String::new();
+    for rel in source_paths.into_iter().take(MAX_UNTRACKED_FILES) {
+        let bytes = match read_regular_file_no_follow(
+            workspace_root,
+            &rel,
+            MAX_UNTRACKED_FILE_BYTES,
+        ) {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                skipped_evidence.push(format!(
+                    "{rel}: untracked source file could not be scanned ({err})"
+                ));
+                continue;
+            }
         };
         if bytes.contains(&0) {
+            skipped_evidence.push(format!(
+                "{rel}: untracked source file contains NUL bytes and could not be scanned"
+            ));
             continue;
         }
         let Ok(text) = std::str::from_utf8(&bytes) else {
+            skipped_evidence.push(format!(
+                "{rel}: untracked source file is not valid UTF-8 and could not be scanned"
+            ));
             continue;
         };
         let line_count = text.lines().count();
         if line_count == 0 {
             continue;
         }
-        synthetic.push_str(&format!("+++ b/{rel}\n@@ -0,0 +1,{line_count} @@\n"));
+        synthetic_diff.push_str(&format!("+++ b/{rel}\n@@ -0,0 +1,{line_count} @@\n"));
         for line in text.lines() {
-            synthetic.push('+');
-            synthetic.push_str(line);
-            synthetic.push('\n');
+            synthetic_diff.push('+');
+            synthetic_diff.push_str(line);
+            synthetic_diff.push('\n');
         }
     }
-    synthetic
+    UntrackedDiffCollection {
+        synthetic_diff,
+        skipped_evidence,
+    }
 }
 
 fn collect_workspace_git_diff(
     workspace_root: &Path,
     base_ref: Option<&str>,
-) -> Result<String, SkillBundleError> {
+) -> Result<(String, Vec<String>), SkillBundleError> {
     let validated_base = match base_ref {
         Some(raw) => Some(validate_git_base_ref(raw)?),
         None => None,
@@ -1091,7 +1229,12 @@ fn collect_workspace_git_diff(
         if fallback.status.success() {
             String::from_utf8_lossy(&fallback.stdout).into_owned()
         } else {
-            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            let fallback_stderr = String::from_utf8_lossy(&fallback.stderr).trim().to_string();
+            let stderr = if fallback_stderr.is_empty() {
+                String::from_utf8_lossy(&output.stderr).trim().to_string()
+            } else {
+                fallback_stderr
+            };
             return Err(SkillBundleError::rejected(
                 "git_diff_failed",
                 format!(
@@ -1112,13 +1255,13 @@ fn collect_workspace_git_diff(
     };
 
     let untracked = collect_untracked_workspace_diffs(workspace_root);
-    if !untracked.is_empty() {
+    if !untracked.synthetic_diff.is_empty() {
         if !tracked_diff.is_empty() && !tracked_diff.ends_with('\n') {
             tracked_diff.push('\n');
         }
-        tracked_diff.push_str(&untracked);
+        tracked_diff.push_str(&untracked.synthetic_diff);
     }
-    Ok(tracked_diff)
+    Ok((tracked_diff, untracked.skipped_evidence))
 }
 
 /// Resolves stack-matched skills for `workspace_root` and runs deterministic static checks on its tracked and untracked git diff.
@@ -1141,11 +1284,34 @@ pub fn verify_workspace_diff(
     }
     let max_skills = options.max_skills.unwrap_or(DEFAULT_MAX_AUTO_SKILLS);
     let resolution = resolve_auto_skills(workspace_root, task_kind, query_hint, max_skills)?;
-    let diff_text = collect_workspace_git_diff(workspace_root, base_ref)?;
-    Ok(verify_diff_text(
+    let (diff_text, untracked_skipped) = collect_workspace_git_diff(workspace_root, base_ref)?;
+    let mut report = verify_diff_text(
         &workspace_root.display().to_string(),
         &resolution,
         &diff_text,
         options,
-    ))
+    );
+    if !untracked_skipped.is_empty() {
+        if options.disabled_checks.contains(CHECK_UNTRACKED_SCAN_COMPLETE) {
+            report.compliance_checks.push(SkillComplianceCheck {
+                skill_slug: "workspace-diff".to_string(),
+                check_id: CHECK_UNTRACKED_SCAN_COMPLETE.to_string(),
+                status: CheckStatus::Disabled,
+                evidence: untracked_skipped,
+            });
+            if report.verdict == VerifyVerdict::Verified {
+                report.verdict = VerifyVerdict::AdvisoryOnly;
+            }
+        } else {
+            report.compliance_checks.push(SkillComplianceCheck {
+                skill_slug: "workspace-diff".to_string(),
+                check_id: CHECK_UNTRACKED_SCAN_COMPLETE.to_string(),
+                status: CheckStatus::Failed,
+                evidence: untracked_skipped,
+            });
+            report.verdict = VerifyVerdict::Blocked;
+            report.exit_code = 1;
+        }
+    }
+    Ok(report)
 }

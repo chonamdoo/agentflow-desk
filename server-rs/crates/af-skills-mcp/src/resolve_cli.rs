@@ -89,7 +89,7 @@ fn read_receipt_log_entries(path: &Path) -> Result<Vec<LoadedSkillReceiptEntry>,
             continue;
         }
         if let Ok(parsed) = serde_json::from_str::<SkillInvocationReceipt>(trimmed) {
-            if parsed.kind != RECEIPT_KIND_LOAD {
+            if parsed.effective_kind() != RECEIPT_KIND_LOAD {
                 continue;
             }
             let digest = parsed
