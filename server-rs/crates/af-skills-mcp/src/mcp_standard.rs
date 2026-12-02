@@ -1,9 +1,15 @@
+use std::collections::BTreeMap;
+
+use af_skill_bundle::auto_resolve::{
+    AutoSkillTaskKind, DEFAULT_MAX_AUTO_SKILLS, MAX_AUTO_SKILLS_LIMIT, SkillCandidate,
+    WorkspaceStack, resolve_auto_skills_from_candidates,
+};
 use af_skill_bundle::store::SKILL_MD;
 use serde_json::{Map, Value, json};
 
 use crate::catalog::{
-    PublishedSkillFile, RpcErr, SkillCatalog, parse_optional_cursor, skill_inline_payload_json,
-    skill_summary_json,
+    PublishedSkillEntry, PublishedSkillFile, RpcErr, SkillCatalog, parse_optional_cursor,
+    skill_inline_payload_json, skill_summary_json,
 };
 
 pub const STANDARD_PROTOCOL_VERSIONS: &[&str] =
@@ -193,12 +199,43 @@ pub fn handle_tools_list() -> Value {
                     "additionalProperties": false
                 },
                 "annotations": annotations
+            },
+            {
+                "name": "search_skills",
+                "description": "Search and rank verified embedded skills by tech stacks, task kind, and optional query hint.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "query": {
+                            "type": "string",
+                            "description": "Optional search query or task hint to rank matching skills."
+                        },
+                        "stacks": {
+                            "type": "array",
+                            "items": { "type": "string" },
+                            "description": "Optional detected tech stacks (e.g. rust, kotlin, android, compose, react_native, expo, react_web, next_js, typescript, swift, ios, python, flutter, dart, aws, gradle)."
+                        },
+                        "taskKind": {
+                            "type": "string",
+                            "enum": ["coding", "code_review", "general"],
+                            "description": "Optional workflow task kind controlling default skill ranking (default: coding)."
+                        },
+                        "limit": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "maximum": 20,
+                            "description": "Optional maximum number of matching skills to return (default: 6)."
+                        }
+                    },
+                    "additionalProperties": false
+                },
+                "annotations": annotations
             }
         ]
     })
 }
 
-/// Handles standard MCP `tools/call` for `skills_list` and `skills_get`.
+/// Handles standard MCP `tools/call` for `skills_list`, `skills_get`, and `search_skills`.
 pub fn handle_tools_call(catalog: &SkillCatalog, params: &Value) -> Result<Value, RpcErr> {
     let name = params.get("name").and_then(Value::as_str).ok_or_else(|| {
         (
@@ -221,6 +258,7 @@ pub fn handle_tools_call(catalog: &SkillCatalog, params: &Value) -> Result<Value
     match name {
         "skills_list" => call_skills_list(catalog, args),
         "skills_get" => call_skills_get(catalog, args),
+        "search_skills" => call_search_skills(catalog, args),
         _ => Err((-32602, format!("Unknown tool: {name}"))),
     }
 }
@@ -354,6 +392,144 @@ fn call_skills_get(catalog: &SkillCatalog, args: &Map<String, Value>) -> Result<
     }
 
     wrap_tool_result(skill_inline_payload_json(entry))
+}
+
+fn call_search_skills(catalog: &SkillCatalog, args: &Map<String, Value>) -> Result<Value, RpcErr> {
+    for key in args.keys() {
+        if !matches!(key.as_str(), "query" | "stacks" | "taskKind" | "limit") {
+            return Err((-32602, format!("Unknown argument '{key}'")));
+        }
+    }
+
+    let query = match args.get("query") {
+        None => None,
+        Some(Value::String(s)) => Some(s.trim().to_string()).filter(|s| !s.is_empty()),
+        Some(_) => return Err((-32602, "Argument 'query' must be a string".to_string())),
+    };
+
+    let mut stacks: Vec<WorkspaceStack> = Vec::new();
+    let mut fallback_query_terms: Vec<String> = Vec::new();
+    if let Some(raw_stacks) = args.get("stacks") {
+        let Some(items) = raw_stacks.as_array() else {
+            return Err((
+                -32602,
+                "Argument 'stacks' must be an array of strings".to_string(),
+            ));
+        };
+        for item in items {
+            let Some(text) = item.as_str() else {
+                return Err((
+                    -32602,
+                    "Every entry in 'stacks' must be a string".to_string(),
+                ));
+            };
+            let trimmed = text.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Some(parsed) = WorkspaceStack::parse_loose(trimmed) {
+                stacks.push(parsed);
+            } else {
+                fallback_query_terms.push(trimmed.to_string());
+            }
+        }
+    }
+
+    let task_kind = match args.get("taskKind") {
+        None => AutoSkillTaskKind::Coding,
+        Some(Value::String(raw)) => AutoSkillTaskKind::parse(raw).ok_or_else(|| {
+            (
+                -32602,
+                format!("Invalid 'taskKind' '{raw}': expected coding, code_review, or general"),
+            )
+        })?,
+        Some(_) => return Err((-32602, "Argument 'taskKind' must be a string".to_string())),
+    };
+
+    let limit = match args.get("limit") {
+        None => DEFAULT_MAX_AUTO_SKILLS,
+        Some(val) => {
+            let Some(n) = val.as_u64() else {
+                return Err((
+                    -32602,
+                    format!("Argument 'limit' must be an integer between 1 and {MAX_AUTO_SKILLS_LIMIT}"),
+                ));
+            };
+            let n_usize = usize::try_from(n).unwrap_or(usize::MAX);
+            if n_usize == 0 || n_usize > MAX_AUTO_SKILLS_LIMIT {
+                return Err((
+                    -32602,
+                    format!("Argument 'limit' must be between 1 and {MAX_AUTO_SKILLS_LIMIT}"),
+                ));
+            }
+            n_usize
+        }
+    };
+
+    let combined_query = match (query.as_deref(), fallback_query_terms.is_empty()) {
+        (Some(q), true) => Some(q.to_string()),
+        (Some(q), false) => Some(format!("{q} {}", fallback_query_terms.join(" "))),
+        (None, false) => Some(fallback_query_terms.join(" ")),
+        (None, true) => None,
+    };
+
+    let entries = catalog.entries();
+    let mut entry_by_key: BTreeMap<(&str, &str), &PublishedSkillEntry> = BTreeMap::new();
+    let candidates: Vec<SkillCandidate<'_>> = entries
+        .iter()
+        .map(|entry| {
+            entry_by_key.insert((entry.id.as_str(), entry.version.as_str()), *entry);
+            SkillCandidate {
+                id: entry.id.as_str(),
+                version: entry.version.as_str(),
+                name: entry.name.as_str(),
+                description: entry.description.as_str(),
+                sha256: entry.tree_digest.as_str(),
+                instructions_md: entry.raw_text.as_str(),
+                body_bytes: usize::try_from(entry.byte_len).unwrap_or(entry.raw_text.len()),
+            }
+        })
+        .collect();
+
+    let resolution = resolve_auto_skills_from_candidates(
+        &candidates,
+        &stacks,
+        task_kind,
+        combined_query.as_deref(),
+        limit,
+        0,
+    );
+
+    let skills: Vec<Value> = resolution
+        .skills
+        .iter()
+        .filter_map(|resolved| {
+            let entry = entry_by_key.get(&(resolved.id.as_str(), resolved.version.as_str()))?;
+            Some(json!({
+                "uri": entry.uri,
+                "id": entry.id,
+                "name": entry.name,
+                "version": entry.version,
+                "description": entry.description,
+                "digest": entry.digest,
+                "treeDigest": entry.tree_digest,
+                "pinnedRef": resolved.pinned_ref(),
+                "bytes": entry.byte_len,
+                "score": resolved.score,
+                "reasons": resolved.reasons,
+                "matchedStacks": resolved.matched_stacks,
+            }))
+        })
+        .collect();
+
+    let mut structured = Map::new();
+    structured.insert("taskKind".to_string(), json!(resolution.task_kind));
+    structured.insert("stacks".to_string(), json!(resolution.detected_stacks));
+    if let Some(q) = query {
+        structured.insert("query".to_string(), Value::String(q));
+    }
+    structured.insert("skills".to_string(), Value::Array(skills));
+    wrap_tool_result(Value::Object(structured))
 }
 
 fn wrap_tool_result(structured: Value) -> Result<Value, RpcErr> {

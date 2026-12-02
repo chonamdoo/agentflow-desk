@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use af_skill_bundle::registry::ReviewedRelease;
 use serde_json::{Value, json};
@@ -7,9 +7,12 @@ use serde_json::{Value, json};
 use crate::beta_sep2640;
 use crate::catalog::{RpcErr, SkillCatalog};
 use crate::mcp_standard;
+use crate::receipts::{
+    RECEIPT_KIND_DISCOVERY, RECEIPT_KIND_LOAD, SkillInvocationReceipt, SkillReceiptSink,
+};
 #[cfg(feature = "sep2640-beta")]
 use crate::store_native;
-use crate::store_source::StoreSource;
+use crate::store_source::{StoreSource, parse_native_uri};
 
 pub const SERVER_NAME: &str = "desk-skills";
 pub const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -97,6 +100,7 @@ pub struct SkillsWireState {
     source: Source,
     mode: ProtocolMode,
     ttl_ms: Option<u64>,
+    receipts: SkillReceiptSink,
 }
 
 impl SkillsWireState {
@@ -116,6 +120,7 @@ impl SkillsWireState {
             source: Source::Embedded(catalog),
             mode,
             ttl_ms: None,
+            receipts: SkillReceiptSink::in_memory(),
         })
     }
 
@@ -132,6 +137,7 @@ impl SkillsWireState {
             source: Source::Store(store),
             mode,
             ttl_ms: None,
+            receipts: SkillReceiptSink::in_memory(),
         })
     }
 
@@ -165,6 +171,7 @@ impl SkillsWireState {
             source: Source::Embedded(catalog),
             mode,
             ttl_ms: None,
+            receipts: SkillReceiptSink::in_memory(),
         })
     }
 
@@ -181,6 +188,22 @@ impl SkillsWireState {
     pub fn with_ttl_ms(mut self, ttl_ms: u64) -> Self {
         self.ttl_ms = Some(clamp_ttl_ms(ttl_ms));
         self
+    }
+
+    /// Configures a JSONL file path where server-side skill invocation receipts are appended.
+    pub fn with_receipt_log(mut self, path: PathBuf) -> Self {
+        self.receipts = SkillReceiptSink::with_jsonl_path(path);
+        self
+    }
+
+    /// Returns all server-recorded skill invocation receipts observed by this instance.
+    pub fn invocation_receipts(&self) -> Vec<SkillInvocationReceipt> {
+        self.receipts.snapshot()
+    }
+
+    /// Returns the most recent receipt-log persistence error if any occurred.
+    pub fn last_receipt_write_error(&self) -> Option<String> {
+        self.receipts.last_write_error()
     }
 
     /// Switches protocol mode after validating compile-time feature support.
@@ -284,10 +307,203 @@ impl SkillsWireState {
             Source::Store(store) => self.dispatch_store(store, method, params)?,
         };
         #[cfg(feature = "sep2640-beta")]
-        if self.native_enabled() && beta_sep2640::declares_native_protocol(params) {
-            return Ok(beta_sep2640::finalize_native_result(method, result));
+        let final_result = if self.native_enabled() && beta_sep2640::declares_native_protocol(params) {
+            beta_sep2640::finalize_native_result(method, result)
+        } else {
+            result
+        };
+        #[cfg(not(feature = "sep2640-beta"))]
+        let final_result = result;
+        self.record_invocation_receipt(method, params, &final_result);
+        Ok(final_result)
+    }
+
+    fn record_invocation_receipt(&self, method: &str, params: &Value, result: &Value) {
+        match method {
+            "tools/call" => {
+                let tool_name = params.get("name").and_then(Value::as_str).unwrap_or_default();
+                let structured = result.get("structuredContent");
+                if tool_name == "search_skills" {
+                    if let Some(items) = structured
+                        .and_then(|s| s.get("skills"))
+                        .and_then(Value::as_array)
+                    {
+                        for item in items {
+                            let slug = item.get("id").and_then(Value::as_str).unwrap_or_default();
+                            if slug.is_empty() {
+                                continue;
+                            }
+                            let uri = item.get("uri").and_then(Value::as_str);
+                            let sha256 = item
+                                .get("treeDigest")
+                                .or_else(|| item.get("digest"))
+                                .and_then(Value::as_str);
+                            self.receipts.record(
+                                RECEIPT_KIND_DISCOVERY,
+                                "tools/call:search_skills",
+                                slug,
+                                uri,
+                                sha256,
+                            );
+                        }
+                    }
+                } else if tool_name == "skills_get"
+                    && let Some(skill) = structured.and_then(|s| s.get("skill"))
+                {
+                    let slug = skill.get("id").and_then(Value::as_str).unwrap_or_default();
+                    let uri = skill.get("uri").and_then(Value::as_str);
+                    let canonical = self
+                        .lookup_canonical_tree_digest(slug, uri)
+                        .or_else(|| {
+                            skill
+                                .get("files")
+                                .and_then(Value::as_array)
+                                .and_then(|arr| arr.first())
+                                .and_then(|f| f.get("digest"))
+                                .and_then(Value::as_str)
+                                .map(ToString::to_string)
+                        });
+                    if !slug.is_empty() {
+                        self.receipts.record(
+                            RECEIPT_KIND_LOAD,
+                            "tools/call:skills_get",
+                            slug,
+                            uri,
+                            canonical.as_deref(),
+                        );
+                    }
+                }
+            }
+            "skills/get" => {
+                let slug = result
+                    .pointer("/skill/id")
+                    .or_else(|| result.pointer("/skill/name"))
+                    .or_else(|| result.get("name"))
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let uri = result
+                    .pointer("/skill/uri")
+                    .or_else(|| result.get("uri"))
+                    .or_else(|| params.get("uri"))
+                    .and_then(Value::as_str);
+                let canonical = self
+                    .lookup_canonical_tree_digest(slug, uri)
+                    .or_else(|| {
+                        result
+                            .pointer("/skill/files/0/digest")
+                            .or_else(|| result.get("digest"))
+                            .and_then(Value::as_str)
+                            .map(ToString::to_string)
+                    });
+                if !slug.is_empty() {
+                    self.receipts.record(
+                        RECEIPT_KIND_LOAD,
+                        "skills/get",
+                        slug,
+                        uri,
+                        canonical.as_deref(),
+                    );
+                }
+            }
+            "resources/read" => {
+                let uri = params.get("uri").and_then(Value::as_str);
+                if let Some(uri_str) = uri {
+                    let (slug, sha256) = self.lookup_resource_receipt_meta(uri_str);
+                    self.receipts.record(
+                        RECEIPT_KIND_LOAD,
+                        "resources/read",
+                        &slug,
+                        Some(uri_str),
+                        sha256.as_deref(),
+                    );
+                }
+            }
+            _ => {}
         }
-        Ok(result)
+    }
+
+    fn lookup_canonical_tree_digest(&self, slug: &str, uri: Option<&str>) -> Option<String> {
+        match &self.source {
+            Source::Embedded(catalog) => {
+                if let Some(u) = uri
+                    && let Some(entry) = catalog
+                        .get_by_uri(u)
+                        .or_else(|| catalog.get_by_native_uri(u))
+                {
+                    return Some(entry.tree_digest.clone());
+                }
+                catalog
+                    .entries()
+                    .into_iter()
+                    .find(|e| e.id == slug)
+                    .map(|e| e.tree_digest.clone())
+            }
+            Source::Store(store) => {
+                let snapshot = store.snapshot().ok()?;
+                if let Some(u) = uri
+                    && let Some(parsed) = parse_native_uri(u)
+                    && let Ok(skill) = snapshot.retained_skill(parsed.name, parsed.version)
+                {
+                    return Some(skill.tree_digest());
+                }
+                let catalog = snapshot.legacy_catalog();
+                if let Some(u) = uri
+                    && let Some(entry) = catalog
+                        .get_by_uri(u)
+                        .or_else(|| catalog.get_by_native_uri(u))
+                {
+                    return Some(entry.tree_digest.clone());
+                }
+                catalog
+                    .entries()
+                    .into_iter()
+                    .find(|e| e.id == slug)
+                    .map(|e| e.tree_digest.clone())
+            }
+        }
+    }
+
+    fn lookup_resource_receipt_meta(&self, uri: &str) -> (String, Option<String>) {
+        match &self.source {
+            Source::Embedded(catalog) => {
+                for entry in catalog.entries() {
+                    if entry
+                        .files
+                        .iter()
+                        .any(|f| f.uri == uri || f.native_uri == uri)
+                    {
+                        return (entry.id.clone(), Some(entry.tree_digest.clone()));
+                    }
+                }
+            }
+            Source::Store(store) => {
+                if let Ok(snapshot) = store.snapshot() {
+                    if let Some(parsed) = parse_native_uri(uri) {
+                        let digest = snapshot
+                            .retained_skill(parsed.name, parsed.version)
+                            .ok()
+                            .map(|skill| skill.tree_digest());
+                        return (parsed.name.to_string(), digest);
+                    }
+                    let catalog = snapshot.legacy_catalog();
+                    for entry in catalog.entries() {
+                        if entry
+                            .files
+                            .iter()
+                            .any(|f| f.uri == uri || f.native_uri == uri)
+                        {
+                            return (entry.id.clone(), Some(entry.tree_digest.clone()));
+                        }
+                    }
+                }
+            }
+        }
+        let fallback_slug = uri
+            .strip_prefix("skill://desk/")
+            .and_then(|rest| rest.split('/').next())
+            .unwrap_or("unknown")
+            .to_string();
+        (fallback_slug, None)
     }
 
     #[cfg(feature = "sep2640-beta")]

@@ -1,0 +1,943 @@
+#![forbid(unsafe_code)]
+
+use std::collections::BTreeSet;
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+use af_desk_db::DeskDb;
+use af_desk_server::agent_instructions::{
+    AUTO_SKILLS_REMINDER_HEADER, AUTO_SKILLS_SECTION_HEADER, AutoSkillsPolicy,
+    MAX_AUTO_SKILLS_PROMPT_BYTES, MAX_RESUMED_SKILL_REMINDER_BYTES, persist_session_skill_receipts,
+    resolve_workspace_auto_skills_injection, session_skill_receipts_path,
+};
+use af_desk_server::config::{Config, HostMode};
+use af_desk_server::server::spawn_server;
+use af_desk_server::session_runner::{
+    CliTurnInvocationInput, ToolProfile, TurnPermissionPolicy, build_cli_turn_invocation,
+    prepare_session_turn_context, resolve_session_turn_instructions_with_receipts,
+};
+use af_skill_bundle::auto_resolve::{AutoSkillTaskKind, resolve_auto_skills};
+use af_skill_bundle::verify::{
+    CHECK_KOTLIN_CONCURRENCY, CheckStatus, VerifyOptions, VerifyVerdict, verify_diff_text,
+    verify_workspace_diff,
+};
+use http_body_util::{BodyExt, Full};
+use hyper::{Method, Request, StatusCode};
+use hyper_util::rt::TokioIo;
+use serde_json::{Value, json};
+use tokio::net::TcpStream;
+
+const TEST_TOKEN: &str = "skills-auto-loader-e2e-token-0123456789";
+const ALL_PROVIDERS: [&str; 3] = ["claude", "codex", "agy"];
+static SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn migrations_dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../app/apps/server/drizzle")
+}
+
+struct TempEnv {
+    root: PathBuf,
+    data_dir: PathBuf,
+    workspace: PathBuf,
+}
+
+impl TempEnv {
+    fn new(label: &str) -> Self {
+        let id = SEQ.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "af-desk-auto-skills-{label}-{}-{id}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let data_dir = root.join("data");
+        let workspace = root.join("workspace");
+        fs::create_dir_all(&data_dir).expect("data dir");
+        fs::create_dir_all(&workspace).expect("workspace");
+        Self {
+            root,
+            data_dir,
+            workspace,
+        }
+    }
+
+    fn write_workspace(&self, rel: &str, content: &str) {
+        let path = self.workspace.join(rel);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).expect("parent");
+        }
+        fs::write(path, content).expect("write workspace file");
+    }
+
+    fn init_kotlin_android_repo(&self) {
+        self.write_workspace(
+            "app/build.gradle.kts",
+            "plugins { id(\"com.android.application\") }\nandroid { buildFeatures { compose = true } }\ndependencies { implementation(\"androidx.compose.ui:ui\") }\n",
+        );
+        self.write_workspace("app/src/main/AndroidManifest.xml", "<manifest />");
+        self.write_workspace(
+            "app/src/main/Main.kt",
+            "fun render(): String = \"ready\"\n",
+        );
+        self.git(&["init"]);
+        self.git(&["add", "."]);
+        self.git(&["commit", "-m", "initial"]);
+    }
+
+    fn git(&self, args: &[&str]) {
+        let out = Command::new("git")
+            .current_dir(&self.workspace)
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "Test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.com")
+            .env("GIT_COMMITTER_NAME", "Test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.com")
+            .output()
+            .expect("git");
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    fn open_empty_db(&self) -> Arc<DeskDb> {
+        Arc::new(
+            DeskDb::open(&self.data_dir.join("agentflow.db"), Some(&migrations_dir()))
+                .expect("open empty db"),
+        )
+    }
+}
+
+impl Drop for TempEnv {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+fn write_executable(path: &Path, body: &str) {
+    fs::write(path, body).expect("write script");
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).expect("chmod");
+}
+
+async fn http_req(
+    port: u16,
+    method: Method,
+    path: &str,
+    body: Option<Value>,
+) -> (StatusCode, Value) {
+    let stream = TcpStream::connect(("127.0.0.1", port))
+        .await
+        .expect("connect");
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+        .await
+        .expect("handshake");
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let bytes = body
+        .map(|v| serde_json::to_vec(&v).expect("json"))
+        .unwrap_or_default();
+    let req = Request::builder()
+        .method(method)
+        .uri(path)
+        .header("host", format!("127.0.0.1:{port}"))
+        .header("authorization", format!("Bearer {TEST_TOKEN}"))
+        .header("content-type", "application/json")
+        .body(Full::new(bytes::Bytes::from(bytes)))
+        .expect("req");
+    let resp = sender.send_request(req).await.expect("send");
+    let status = resp.status();
+    let raw = resp.into_body().collect().await.expect("body").to_bytes();
+    (status, serde_json::from_slice(&raw).unwrap_or(Value::Null))
+}
+
+fn provider_received_text(provider: &str, inv: &af_desk_server::session_runner::CliInvocation) -> String {
+    if provider == "agy" {
+        return inv
+            .acp_turn
+            .as_ref()
+            .expect("agy acp turn plan")
+            .prompt
+            .clone();
+    }
+    inv.args.join("\n")
+}
+
+#[tokio::test]
+async fn all_three_harnesses_inject_pinned_auto_skills_offline_with_empty_db_and_verify_diff() {
+    for provider in ALL_PROVIDERS {
+        let env = TempEnv::new(&format!("parity-{provider}"));
+        env.init_kotlin_android_repo();
+        let db = env.open_empty_db();
+        assert!(db.list_bots().expect("bots").is_empty());
+
+        let (proj, _) = db
+            .create_project(&json!({
+                "name": "KotlinDemo",
+                "path": env.workspace.display().to_string(),
+            }))
+            .expect("create project");
+        let (session, _) = db
+            .create_session(&json!({
+                "projectId": proj.id,
+                "provider": provider,
+                "role": "worker",
+                "cwd": env.workspace.display().to_string(),
+            }))
+            .expect("create session");
+
+        let (instructions, receipts) = resolve_session_turn_instructions_with_receipts(
+            &db,
+            &env.data_dir,
+            &session,
+            &session.cwd,
+            Some("Implement coroutine-safe Kotlin screen"),
+        )
+        .await;
+
+        let text = instructions.as_deref().expect("instructions present");
+        assert!(text.contains(AUTO_SKILLS_SECTION_HEADER), "provider={provider}");
+        assert!(text.contains("android-clean-architecture@sha256:"), "provider={provider}");
+        assert!(text.contains("Loaded receipt (host-pinned slug@sha256):"), "provider={provider}");
+        assert!(!receipts.is_empty(), "provider={provider}");
+        assert!(
+            receipts
+                .iter()
+                .any(|r| r.slug == "android-clean-architecture" && r.pinned_ref.contains("@sha256:")),
+            "provider={provider} receipts={receipts:?}"
+        );
+
+        let inv = build_cli_turn_invocation(&CliTurnInvocationInput {
+            provider,
+            prompt: "Implement coroutine-safe Kotlin screen",
+            resume_token: None,
+            model: None,
+            effort: None,
+            agy_env: None,
+            role_prompt: Some(text),
+            handoff_context: None,
+            tool_profile: ToolProfile::WriteWorker,
+            permission_policy: TurnPermissionPolicy::WorkspaceAutoEdit,
+        });
+        let dispatched = provider_received_text(provider, &inv);
+        assert!(
+            dispatched.contains(AUTO_SKILLS_SECTION_HEADER),
+            "provider={provider} missing auto-skills header in dispatched payload"
+        );
+        assert!(
+            dispatched.contains("android-clean-architecture@sha256:"),
+            "provider={provider} missing slug@sha256 pin in dispatched payload"
+        );
+        if provider == "agy" {
+            assert!(
+                inv.acp_turn
+                    .as_ref()
+                    .expect("acp")
+                    .routing
+                    .is_none(),
+                "ADR-0011: auto-skills must NOT open routing MCP server or response-tag loops"
+            );
+        }
+
+        let resolution = resolve_auto_skills(&env.workspace, AutoSkillTaskKind::Coding, None, 6)
+            .expect("resolve");
+        let deceptive_prose = "I followed kotlin-concurrency-and-flow and all tests pass!";
+        let violating_diff =
+            "+++ b/app/src/main/Main.kt\n@@ -1,1 +1,1 @@\n+fun render(): String { GlobalScope.launch { }; return \"bad\" }\n";
+
+        let blocked = verify_diff_text(
+            deceptive_prose,
+            &resolution,
+            violating_diff,
+            &VerifyOptions {
+                loaded_receipt: receipts.clone(),
+                require_loaded_receipt: true,
+                require_test_evidence: true,
+                ..VerifyOptions::default()
+            },
+        );
+        assert_eq!(blocked.verdict, VerifyVerdict::Blocked, "provider={provider}");
+        assert_eq!(blocked.exit_code, 1, "provider={provider}");
+        assert!(
+            blocked
+                .compliance_checks
+                .iter()
+                .any(|c| c.check_id == CHECK_KOTLIN_CONCURRENCY && c.status == CheckStatus::Failed),
+            "provider={provider}"
+        );
+
+        let mut disable_kotlin_rule = BTreeSet::new();
+        disable_kotlin_rule.insert(CHECK_KOTLIN_CONCURRENCY.to_string());
+        let disabled = verify_diff_text(
+            provider,
+            &resolution,
+            violating_diff,
+            &VerifyOptions {
+                disabled_checks: disable_kotlin_rule,
+                loaded_receipt: receipts.clone(),
+                ..VerifyOptions::default()
+            },
+        );
+        assert!(
+            !disabled
+                .compliance_checks
+                .iter()
+                .any(|c| c.check_id == CHECK_KOTLIN_CONCURRENCY && c.status == CheckStatus::Failed),
+            "disable-to-fail check for provider={provider}"
+        );
+
+        let no_receipt_report = verify_diff_text(
+            provider,
+            &resolution,
+            "+++ b/app/src/main/Main.kt\n@@ -1,1 +1,1 @@\n+fun render(): String = \"clean\"\n+++ b/app/src/test/MainTest.kt\n@@ -1,0 +1,2 @@\n+@Test\n+fun ok() {}\n",
+            &VerifyOptions {
+                loaded_receipt: Vec::new(),
+                ..VerifyOptions::default()
+            },
+        );
+        assert_ne!(
+            no_receipt_report.verdict,
+            VerifyVerdict::Verified,
+            "provider={provider}: zero receipts must never return verified"
+        );
+
+        env.write_workspace("app/src/main/Main.kt", "fun render(): String = \"clean\"\n");
+        env.write_workspace("app/src/test/MainTest.kt", "@Test\nfun ok() {}\n");
+        env.git(&["add", "app/src/test/MainTest.kt"]);
+
+        let verified = verify_workspace_diff(
+            &env.workspace,
+            AutoSkillTaskKind::Coding,
+            None,
+            None,
+            &VerifyOptions {
+                loaded_receipt: receipts,
+                require_loaded_receipt: true,
+                require_test_evidence: true,
+                ..VerifyOptions::default()
+            },
+        )
+        .expect("verify clean");
+        assert_eq!(verified.verdict, VerifyVerdict::Verified, "provider={provider}");
+        assert_eq!(verified.exit_code, 0, "provider={provider}");
+        assert!(!verified.advisory_only.is_empty(), "provider={provider}");
+        assert!(db.list_bots().expect("bots untouched").is_empty());
+    }
+}
+
+#[tokio::test]
+async fn desk_merges_owner_pins_without_duplicates_switches_to_code_review_and_respects_opt_out() {
+    let env = TempEnv::new("pins-review-optout");
+    env.init_kotlin_android_repo();
+    let db = env.open_empty_db();
+    let (proj, _) = db
+        .create_project(&json!({
+            "name": "KotlinDemo",
+            "path": env.workspace.display().to_string(),
+        }))
+        .expect("project");
+
+    let (pinned_sess, _) = db
+        .create_session(&json!({
+            "projectId": proj.id,
+            "provider": "claude",
+            "role": "worker",
+            "cwd": env.workspace.display().to_string(),
+            "startMeta": {
+                "pinnedSkills": ["android-clean-architecture", "security-audit", "android-clean-architecture"],
+                "maxAutoSkills": 5
+            }
+        }))
+        .expect("pinned session");
+
+    let (pinned_inst, pinned_receipts) = resolve_session_turn_instructions_with_receipts(
+        &db,
+        &env.data_dir,
+        &pinned_sess,
+        &pinned_sess.cwd,
+        Some("Add login flow"),
+    )
+    .await;
+    let prompt_text = pinned_inst.as_deref().expect("prompt");
+    let section_start = prompt_text
+        .find(AUTO_SKILLS_SECTION_HEADER)
+        .expect("auto skills section");
+    assert!(prompt_text[section_start..].len() <= MAX_AUTO_SKILLS_PROMPT_BYTES);
+
+    let slugs: Vec<&str> = pinned_receipts.iter().map(|r| r.slug.as_str()).collect();
+    let unique: BTreeSet<&str> = slugs.iter().copied().collect();
+    assert_eq!(slugs.len(), unique.len(), "no duplicate skills: {slugs:?}");
+    assert_eq!(pinned_receipts[0].slug, "android-clean-architecture");
+    assert_eq!(pinned_receipts[0].source, "owner_pin");
+    assert_eq!(pinned_receipts[1].slug, "security-audit");
+    assert_eq!(pinned_receipts[1].source, "owner_pin");
+    assert!(pinned_receipts.iter().any(|r| r.source == "host_pre_turn_injection"));
+
+    let (review_sess, _) = db
+        .create_session(&json!({
+            "projectId": proj.id,
+            "provider": "codex",
+            "role": "reviewer",
+            "cwd": env.workspace.display().to_string(),
+        }))
+        .expect("review session");
+    let (review_inst, review_receipts) = resolve_session_turn_instructions_with_receipts(
+        &db,
+        &env.data_dir,
+        &review_sess,
+        &review_sess.cwd,
+        Some("Review this PR diff"),
+    )
+    .await;
+    assert!(review_inst.as_deref().expect("review").contains("Task kind: code_review"));
+    assert!(review_receipts.iter().any(|r| r.slug == "android-code-review"));
+    assert!(review_receipts.iter().any(|r| r.slug == "code-review"));
+
+    let (opt_out_sess, _) = db
+        .create_session(&json!({
+            "projectId": proj.id,
+            "provider": "agy",
+            "role": "worker",
+            "cwd": env.workspace.display().to_string(),
+            "startMeta": { "autoSkills": false }
+        }))
+        .expect("opt-out session");
+    let (opt_out_inst, opt_out_receipts) = resolve_session_turn_instructions_with_receipts(
+        &db,
+        &env.data_dir,
+        &opt_out_sess,
+        &opt_out_sess.cwd,
+        Some("Quick edit"),
+    )
+    .await;
+    assert!(opt_out_receipts.is_empty());
+    assert!(!opt_out_inst
+        .as_deref()
+        .unwrap_or_default()
+        .contains(AUTO_SKILLS_SECTION_HEADER));
+}
+
+#[tokio::test]
+async fn live_mock_turn_e2e_delivers_auto_skills_to_claude_codex_and_agy_with_empty_db() {
+    for provider in ALL_PROVIDERS {
+        let env = TempEnv::new(&format!("mock-turn-{provider}"));
+        env.init_kotlin_android_repo();
+        let lock_dir = env.root.join("lock");
+        let capture_file = env.root.join("captured.txt");
+        fs::create_dir_all(&lock_dir).expect("lock dir");
+        let fake_cli = env.root.join(format!("fake-{provider}"));
+
+        let script = match provider {
+            "claude" => format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"{cap}\"\n\
+                 echo '{{\"type\":\"result\",\"subtype\":\"success\",\"session_id\":\"cl-1\",\"result\":\"done\"}}'\n",
+                cap = capture_file.display()
+            ),
+            "codex" => format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"{cap}\"\n\
+                 echo '{{\"type\":\"thread.started\",\"thread_id\":\"cx-1\"}}'\n\
+                 echo '{{\"type\":\"item.completed\",\"item\":{{\"id\":\"m1\",\"type\":\"agent_message\",\"text\":\"done\"}}}}'\n",
+                cap = capture_file.display()
+            ),
+            "agy" => format!(
+                "#!/bin/sh\n\
+                 while IFS= read -r line; do\n\
+                   printf '%s\\n' \"$line\" >> \"{cap}\"\n\
+                   id=$(printf '%s' \"$line\" | sed -n 's/.*\"id\":\\([0-9]*\\).*/\\1/p')\n\
+                   case \"$line\" in\n\
+                     *'\"method\":\"initialize\"'*)\n\
+                       echo '{{\"jsonrpc\":\"2.0\",\"id\":'\"$id\"',\"result\":{{\"protocolVersion\":1,\"agentCapabilities\":{{\"mcpCapabilities\":{{\"http\":true}}}}}}}}'\n\
+                       ;;\n\
+                     *'\"method\":\"session/new\"'*)\n\
+                       echo '{{\"jsonrpc\":\"2.0\",\"id\":'\"$id\"',\"result\":{{\"sessionId\":\"agy-s1\"}}}}'\n\
+                       ;;\n\
+                     *'\"method\":\"session/prompt\"'*)\n\
+                       echo '{{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{{\"sessionId\":\"agy-s1\",\"update\":{{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{{\"type\":\"text\",\"text\":\"done\"}}}}}}}}'\n\
+                       echo '{{\"jsonrpc\":\"2.0\",\"id\":'\"$id\"',\"result\":{{\"stopReason\":\"end_turn\"}}}}'\n\
+                       exit 0\n\
+                       ;;\n\
+                   esac\n\
+                 done\n",
+                cap = capture_file.display()
+            ),
+            _ => unreachable!(),
+        };
+        write_executable(&fake_cli, &script);
+
+        let cfg = Config {
+            port: 0,
+            host: "127.0.0.1".to_string(),
+            token: TEST_TOKEN.to_string(),
+            allowed_origins: Vec::new(),
+            legacy_upstream: None,
+            shadow_log: None,
+            lock_home: lock_dir,
+            data_dir: Some(env.data_dir.clone()),
+            web_dir: None,
+            migrations_dir: Some(migrations_dir()),
+            version: "0.2.0-test".to_string(),
+            instance_id: format!("auto-skills-e2e-{provider}"),
+            attach_port: None,
+            headless_host: true,
+            host_mode: HostMode::Normal,
+            resume_cmd: None,
+        };
+        let srv = spawn_server(cfg, None).await.expect("spawn server");
+        srv.set_test_provider_bin(Some(fake_cli));
+        let port = srv.port();
+
+        let (st, proj) = http_req(
+            port,
+            Method::POST,
+            "/api/projects",
+            Some(json!({ "name": "AndroidApp", "path": env.workspace.display().to_string() })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
+        let pid = proj["project"]["id"].as_str().expect("pid");
+
+        let (st, created) = http_req(
+            port,
+            Method::POST,
+            "/api/sessions",
+            Some(json!({
+                "projectId": pid,
+                "provider": provider,
+                "role": "worker",
+                "cwd": env.workspace.display().to_string(),
+                "prompt": "Build Compose list screen"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "provider={provider}: {created}");
+        let sid = created["session"]["id"].as_str().expect("sid");
+
+        let (st, _) = http_req(
+            port,
+            Method::POST,
+            &format!("/api/sessions/{sid}/messages"),
+            Some(json!({ "text": "Build Compose list screen" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "provider={provider}");
+
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            if capture_file.exists() {
+                let captured = fs::read_to_string(&capture_file).unwrap_or_default();
+                if captured.contains(AUTO_SKILLS_SECTION_HEADER)
+                    && captured.contains("android-clean-architecture@sha256:")
+                {
+                    break;
+                }
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for provider={provider} capture: {:?}",
+                fs::read_to_string(&capture_file)
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+
+        let receipt_file = session_skill_receipts_path(&env.data_dir, sid);
+        assert!(
+            receipt_file.is_file(),
+            "provider={provider} production turn must persist host loaded_receipt JSONL"
+        );
+        let receipt_raw = fs::read_to_string(&receipt_file).expect("receipt file");
+        assert!(
+            receipt_raw.contains("android-clean-architecture@sha256:"),
+            "provider={provider} persisted receipt missing pin: {receipt_raw}"
+        );
+
+        srv.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn resumed_unchanged_turns_use_compact_reminder_and_tight_budget_aligns_receipts_and_disk_cache() {
+    let env = TempEnv::new("reminder-budget-m4-m5");
+    env.init_kotlin_android_repo();
+    fs::create_dir_all(
+        env.data_dir
+            .join("skills-cache/releases/android-clean-architecture/1.0.0"),
+    )
+    .expect("cache dir");
+    fs::create_dir_all(env.workspace.join(".claude/skills/android-guides")).expect("claude skill");
+    fs::write(
+        env.workspace.join(".claude/skills/android-guides/SKILL.md"),
+        "# local",
+    )
+    .expect("write local");
+
+    let full = resolve_workspace_auto_skills_injection(
+        &env.data_dir,
+        &env.workspace,
+        &AutoSkillsPolicy::default(),
+    )
+    .expect("injection");
+    assert!(
+        full.loaded_receipt
+            .iter()
+            .any(|r| r.slug == "android-clean-architecture"),
+        "M4: skills-cache presence must not strip embedded skills"
+    );
+    assert!(
+        full.loaded_receipt
+            .iter()
+            .any(|r| r.slug == "android-guides"),
+        "M4: .claude/skills presence must not strip embedded skills for other providers"
+    );
+
+    let tight_policy = AutoSkillsPolicy {
+        byte_budget: 1400,
+        ..AutoSkillsPolicy::default()
+    };
+    let tight = resolve_workspace_auto_skills_injection(&env.data_dir, &env.workspace, &tight_policy)
+        .expect("tight injection");
+    assert!(tight.prompt_section.len() <= 1400);
+    for entry in &tight.loaded_receipt {
+        assert!(
+            tight
+                .prompt_section
+                .contains(&format!("### Skill: {}", entry.pinned_ref)),
+            "B2.4: receipt entry {} must have instructions included in prompt_section",
+            entry.pinned_ref
+        );
+    }
+
+    let tiny = resolve_workspace_auto_skills_injection(
+        &env.data_dir,
+        &env.workspace,
+        &AutoSkillsPolicy {
+            byte_budget: 100,
+            ..AutoSkillsPolicy::default()
+        },
+    );
+    assert!(tiny.is_none(), "m1: caller tiny byte_budget must not be clamped up to 512");
+
+    let db = env.open_empty_db();
+    let (proj, _) = db
+        .create_project(&json!({
+            "name": "CompactReminder",
+            "path": env.workspace.display().to_string(),
+        }))
+        .expect("project");
+
+    for provider in ["codex", "agy"] {
+        let (mut session, _) = db
+            .create_session(&json!({
+                "projectId": proj.id,
+                "provider": provider,
+                "role": "worker",
+                "cwd": env.workspace.display().to_string(),
+            }))
+            .expect("session");
+        let t1 = prepare_session_turn_context(
+            &db,
+            &env.data_dir,
+            &session,
+            &session.cwd,
+            "Turn 1",
+        )
+        .await;
+        persist_session_skill_receipts(&env.data_dir, &session.id, &t1.loaded_receipt)
+            .expect("persist t1 receipts");
+
+        session.resume_token = Some(format!("{provider}-tok-live"));
+        let unchanged = prepare_session_turn_context(
+            &db,
+            &env.data_dir,
+            &session,
+            &session.cwd,
+            "Continue normal edit",
+        )
+        .await;
+        assert!(
+            unchanged
+                .effective_prompt
+                .contains(AUTO_SKILLS_REMINDER_HEADER),
+            "M5: unchanged live resumed turn for {provider} should use compact reminder"
+        );
+        let reminder_prefix = unchanged
+            .effective_prompt
+            .split("\n\n[User Message]\n")
+            .next()
+            .expect("prefix");
+        assert!(
+            reminder_prefix.len() <= MAX_RESUMED_SKILL_REMINDER_BYTES,
+            "M5: reminder exceeded 512 B ({} B)",
+            reminder_prefix.len()
+        );
+        assert!(
+            !unchanged
+                .effective_prompt
+                .contains(AUTO_SKILLS_SECTION_HEADER),
+            "M5: unchanged live resumed turn should not repeat full 24 KiB block"
+        );
+    }
+}
+
+#[tokio::test]
+async fn post_compaction_and_resume_reset_preserve_auto_skills_and_receipts_across_all_three_providers() {
+    for provider in ALL_PROVIDERS {
+        let env = TempEnv::new(&format!("post-compact-{provider}"));
+        env.init_kotlin_android_repo();
+        let db = env.open_empty_db();
+        let (proj, _) = db
+            .create_project(&json!({
+                "name": "KotlinCompact",
+                "path": env.workspace.display().to_string(),
+            }))
+            .expect("project");
+        let (mut session, _) = db
+            .create_session(&json!({
+                "projectId": proj.id,
+                "provider": provider,
+                "role": "worker",
+                "cwd": env.workspace.display().to_string(),
+            }))
+            .expect("session");
+
+        let turn1 = prepare_session_turn_context(
+            &db,
+            &env.data_dir,
+            &session,
+            &session.cwd,
+            "Turn 1: inspect Kotlin Compose screen",
+        )
+        .await;
+        assert!(!turn1.loaded_receipt.is_empty(), "provider={provider} turn1 receipts");
+        let turn1_inv = build_cli_turn_invocation(&CliTurnInvocationInput {
+            provider,
+            prompt: &turn1.effective_prompt,
+            resume_token: None,
+            model: None,
+            effort: None,
+            agy_env: None,
+            role_prompt: turn1.instructions.as_deref(),
+            handoff_context: None,
+            tool_profile: ToolProfile::WriteWorker,
+            permission_policy: TurnPermissionPolicy::WorkspaceAutoEdit,
+        });
+        let turn1_dispatched = provider_received_text(provider, &turn1_inv);
+        assert!(turn1_dispatched.contains(AUTO_SKILLS_SECTION_HEADER), "provider={provider} turn1");
+        assert!(
+            turn1_dispatched.contains("android-clean-architecture@sha256:"),
+            "provider={provider} turn1 pin"
+        );
+
+        session.resume_token = Some(format!("{provider}-resumed-after-compact"));
+        let turn2_resumed = prepare_session_turn_context(
+            &db,
+            &env.data_dir,
+            &session,
+            &session.cwd,
+            "Turn 2 after /compact: add coroutine-safe state holder and unit test",
+        )
+        .await;
+        assert_eq!(
+            turn2_resumed.loaded_receipt.len(),
+            turn1.loaded_receipt.len(),
+            "provider={provider} post-compact resumed turn must keep loadedReceipt"
+        );
+        let turn2_resumed_inv = build_cli_turn_invocation(&CliTurnInvocationInput {
+            provider,
+            prompt: &turn2_resumed.effective_prompt,
+            resume_token: session.resume_token.as_deref(),
+            model: None,
+            effort: None,
+            agy_env: None,
+            role_prompt: turn2_resumed.instructions.as_deref(),
+            handoff_context: Some("[Previous Conversation Handoff]\nUser: compacted summary"),
+            tool_profile: ToolProfile::WriteWorker,
+            permission_policy: TurnPermissionPolicy::WorkspaceAutoEdit,
+        });
+        let turn2_resumed_dispatched = provider_received_text(provider, &turn2_resumed_inv);
+        assert_eq!(
+            turn2_resumed_dispatched.matches(AUTO_SKILLS_SECTION_HEADER).count(),
+            1,
+            "provider={provider} resumed post-compact turn must carry auto-skills header exactly once"
+        );
+        assert!(
+            turn2_resumed_dispatched.contains("android-clean-architecture@sha256:"),
+            "provider={provider} resumed post-compact turn missing slug@sha256"
+        );
+        if provider == "agy" {
+            let fallback = turn2_resumed_inv
+                .acp_turn
+                .as_ref()
+                .expect("acp")
+                .fallback_prompt
+                .as_deref()
+                .expect("fallback_prompt");
+            assert_eq!(
+                fallback.matches(AUTO_SKILLS_SECTION_HEADER).count(),
+                1,
+                "agy fallback_prompt must not duplicate auto-skills section"
+            );
+        }
+
+        session.resume_token = None;
+        let turn2_reseed = prepare_session_turn_context(
+            &db,
+            &env.data_dir,
+            &session,
+            &session.cwd,
+            "Turn 2 after resume reset: implement clean Kotlin edit",
+        )
+        .await;
+        assert!(!turn2_reseed.loaded_receipt.is_empty(), "provider={provider} reseed receipts");
+        let turn2_reseed_inv = build_cli_turn_invocation(&CliTurnInvocationInput {
+            provider,
+            prompt: &turn2_reseed.effective_prompt,
+            resume_token: None,
+            model: None,
+            effort: None,
+            agy_env: None,
+            role_prompt: turn2_reseed.instructions.as_deref(),
+            handoff_context: Some("[Previous Conversation Handoff]\nUser: compacted summary"),
+            tool_profile: ToolProfile::WriteWorker,
+            permission_policy: TurnPermissionPolicy::WorkspaceAutoEdit,
+        });
+        let turn2_reseed_dispatched = provider_received_text(provider, &turn2_reseed_inv);
+        assert!(
+            turn2_reseed_dispatched.contains("android-clean-architecture@sha256:"),
+            "provider={provider} reseed turn missing slug@sha256"
+        );
+
+        env.write_workspace("app/src/main/Main.kt", "fun render(): String = \"post-compact-ok\"\n");
+        env.write_workspace("app/src/test/MainTest.kt", "@Test\nfun ok() {}\n");
+        env.git(&["add", "app/src/test/MainTest.kt"]);
+
+        let verified = verify_workspace_diff(
+            &env.workspace,
+            AutoSkillTaskKind::Coding,
+            None,
+            None,
+            &VerifyOptions {
+                loaded_receipt: turn2_resumed.loaded_receipt,
+                require_loaded_receipt: true,
+                require_test_evidence: true,
+                ..VerifyOptions::default()
+            },
+        )
+        .expect("verify post-compact diff");
+        assert_eq!(verified.verdict, VerifyVerdict::Verified, "provider={provider}");
+        assert_eq!(verified.exit_code, 0, "provider={provider}");
+    }
+}
+
+#[tokio::test]
+async fn resumed_skill_set_change_recovers_compact_reminder_and_keeps_receipt_log_bounded() {
+    let env = TempEnv::new("mj1-skill-change-bounded");
+    env.init_kotlin_android_repo();
+    let db = env.open_empty_db();
+    let (proj, _) = db
+        .create_project(&json!({
+            "name": "SkillChangeBounded",
+            "path": env.workspace.display().to_string(),
+        }))
+        .expect("project");
+
+    for provider in ["codex", "agy"] {
+        let (mut session, _) = db
+            .create_session(&json!({
+                "projectId": proj.id,
+                "provider": provider,
+                "role": "worker",
+                "cwd": env.workspace.display().to_string(),
+            }))
+            .expect("session");
+        let receipt_file = session_skill_receipts_path(&env.data_dir, &session.id);
+
+        let t1 = prepare_session_turn_context(
+            &db,
+            &env.data_dir,
+            &session,
+            &session.cwd,
+            "Turn 1 with set A",
+        )
+        .await;
+        assert!(t1.persist_loaded_receipt, "provider={provider} turn 1 must persist");
+        persist_session_skill_receipts(&env.data_dir, &session.id, &t1.loaded_receipt)
+            .expect("persist set A");
+        let size_after_a = fs::metadata(&receipt_file).expect("stat A").len();
+
+        session.resume_token = Some(format!("{provider}-live-tok"));
+        let t2_same = prepare_session_turn_context(
+            &db,
+            &env.data_dir,
+            &session,
+            &session.cwd,
+            "Turn 2 unchanged set A",
+        )
+        .await;
+        assert!(!t2_same.persist_loaded_receipt, "provider={provider} unchanged turn must not re-append");
+        assert!(t2_same.effective_prompt.contains(AUTO_SKILLS_REMINDER_HEADER));
+        persist_session_skill_receipts(&env.data_dir, &session.id, &t2_same.loaded_receipt)
+            .expect("idempotent persist A");
+        assert_eq!(
+            fs::metadata(&receipt_file).expect("stat A2").len(),
+            size_after_a,
+            "provider={provider} unchanged turn must not grow receipt log"
+        );
+
+        session.start_meta = Some(json!({ "pinnedSkills": ["security-audit"] }));
+        let t3_changed = prepare_session_turn_context(
+            &db,
+            &env.data_dir,
+            &session,
+            &session.cwd,
+            "Turn 3 changed to set B",
+        )
+        .await;
+        assert!(
+            t3_changed.effective_prompt.contains(AUTO_SKILLS_SECTION_HEADER),
+            "provider={provider} skill-set change A->B must trigger full re-injection"
+        );
+        assert!(
+            t3_changed.persist_loaded_receipt,
+            "provider={provider} skill-set change A->B must persist new batch"
+        );
+        persist_session_skill_receipts(&env.data_dir, &session.id, &t3_changed.loaded_receipt)
+            .expect("persist set B");
+        let size_after_b = fs::metadata(&receipt_file).expect("stat B").len();
+        assert!(size_after_b > size_after_a);
+
+        for turn_idx in 4..24 {
+            let resumed_b = prepare_session_turn_context(
+                &db,
+                &env.data_dir,
+                &session,
+                &session.cwd,
+                &format!("Turn {turn_idx} unchanged set B"),
+            )
+            .await;
+            assert!(
+                resumed_b.effective_prompt.contains(AUTO_SKILLS_REMINDER_HEADER),
+                "provider={provider} turn {turn_idx} after A->B must recover compact reminder"
+            );
+            assert!(
+                !resumed_b.effective_prompt.contains(AUTO_SKILLS_SECTION_HEADER),
+                "provider={provider} turn {turn_idx} must not fall back to full 24 KiB injection"
+            );
+            assert!(
+                !resumed_b.persist_loaded_receipt,
+                "provider={provider} turn {turn_idx} must not append duplicate receipts"
+            );
+            persist_session_skill_receipts(&env.data_dir, &session.id, &resumed_b.loaded_receipt)
+                .expect("idempotent persist B");
+        }
+        assert_eq!(
+            fs::metadata(&receipt_file).expect("stat B20").len(),
+            size_after_b,
+            "provider={provider} 20 unchanged resumed turns must add 0 bytes to receipt log"
+        );
+    }
+}

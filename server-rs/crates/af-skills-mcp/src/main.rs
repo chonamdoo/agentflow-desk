@@ -7,11 +7,30 @@ use std::process::ExitCode;
 use af_skills_mcp::admin::{AdminError, is_admin_command, run_admin};
 use af_skills_mcp::overlap::{OverlapCliError, is_overlap_command, run_overlap_cli};
 use af_skills_mcp::publish::{parse_cli_args, render_client_config};
+use af_skills_mcp::resolve_cli::{
+    ResolveCliError, is_resolve_or_verify_command, run_resolve_or_verify_cli,
+};
 use af_skills_mcp::transport::serve_stdio;
 use af_skills_mcp::wire::SkillsWireState;
 
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
+    if is_resolve_or_verify_command(&args) {
+        return match run_resolve_or_verify_cli(&args) {
+            Ok(outcome) => {
+                println!("{}", outcome.output);
+                ExitCode::from(outcome.exit_code)
+            }
+            Err(ResolveCliError::Usage(message)) => {
+                eprintln!("{message}");
+                ExitCode::from(2)
+            }
+            Err(ResolveCliError::Failed(message)) => {
+                eprintln!("{message}");
+                ExitCode::from(1)
+            }
+        };
+    }
     if is_overlap_command(&args) {
         return match run_overlap_cli(&args) {
             Ok(outcome) => {
@@ -63,10 +82,16 @@ fn main() -> ExitCode {
         _ => SkillsWireState::from_embedded_with_mode(opts.only_id.as_deref(), opts.mode),
     };
     let wire = match built {
-        Ok(w) => match opts.ttl_ms {
-            Some(ttl_ms) => w.with_ttl_ms(ttl_ms),
-            None => w,
-        },
+        Ok(w) => {
+            let w = match opts.ttl_ms {
+                Some(ttl_ms) => w.with_ttl_ms(ttl_ms),
+                None => w,
+            };
+            match opts.receipt_log {
+                Some(ref path) => w.with_receipt_log(path.clone()),
+                None => w,
+            }
+        }
         Err(err) => {
             eprintln!("{err}");
             return ExitCode::from(1);

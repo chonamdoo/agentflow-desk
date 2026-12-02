@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+pub mod auto_resolve;
 pub mod fs_no_follow;
 pub mod lock;
 pub mod materialize;
@@ -8,6 +9,7 @@ pub mod registry;
 pub mod skill_md;
 pub mod store;
 pub mod tree;
+pub mod verify;
 pub mod yaml_scalar;
 
 use thiserror::Error;

@@ -413,7 +413,7 @@ fn unified_mode_gives_claude_codex_and_agy_identical_verified_skills() {
         .dispatch_request(&json!({"jsonrpc":"2.0","id":3,"method":"tools/list"}))
         .expect("tools/list");
     let tools = tools_list["result"]["tools"].as_array().expect("tools");
-    assert_eq!(tools.len(), 2);
+    assert_eq!(tools.len(), 3);
     for tool in tools {
         assert_eq!(tool["annotations"]["readOnlyHint"], true);
         assert_eq!(tool["annotations"]["destructiveHint"], false);
@@ -422,6 +422,7 @@ fn unified_mode_gives_claude_codex_and_agy_identical_verified_skills() {
     }
     assert_eq!(tools[0]["name"], "skills_list");
     assert_eq!(tools[1]["name"], "skills_get");
+    assert_eq!(tools[2]["name"], "search_skills");
 
     let list_call = wire
         .dispatch_request(&json!({

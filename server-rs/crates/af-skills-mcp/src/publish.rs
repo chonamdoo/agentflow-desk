@@ -32,6 +32,7 @@ pub struct CliOptions {
     pub store: Option<PathBuf>,
     pub channel: Option<String>,
     pub ttl_ms: Option<u64>,
+    pub receipt_log: Option<PathBuf>,
 }
 
 /// Parses and validates embedded `publish.config.json` release entries (`id@version`).
@@ -66,6 +67,7 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliOptions, String> {
     let mut store: Option<PathBuf> = None;
     let mut channel: Option<String> = None;
     let mut ttl_ms: Option<u64> = None;
+    let mut receipt_log: Option<PathBuf> = None;
 
     let mut i = 0usize;
     while i < args.len() {
@@ -156,9 +158,19 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliOptions, String> {
                     format!("--ttl-ms must be a non-negative integer, got '{val}'")
                 })?);
             }
+            "--receipt-log" => {
+                if receipt_log.is_some() {
+                    return Err("Duplicate '--receipt-log' flag".to_string());
+                }
+                let val = next_flag_value(args, &mut i, "--receipt-log")?;
+                receipt_log = Some(
+                    path::absolute(&val)
+                        .map_err(|e| format!("Invalid --receipt-log '{val}': {e}"))?,
+                );
+            }
             other => {
                 return Err(format!(
-                    "Unsupported argument '{other}': allowed flags are --only <id>, --no-beta, --mode <unified|standard|sep2640-only>, --print-config <claude|codex|agy>, --listen-local <loopback-ip:port>, --store <dir> --channel <name>, --ttl-ms <{MIN_TTL_MS}..{MAX_TTL_MS}>"
+                    "Unsupported argument '{other}': allowed flags are --only <id>, --no-beta, --mode <unified|standard|sep2640-only>, --print-config <claude|codex|agy>, --listen-local <loopback-ip:port>, --store <dir> --channel <name>, --ttl-ms <{MIN_TTL_MS}..{MAX_TTL_MS}>, --receipt-log <path>"
                 ));
             }
         }
@@ -197,6 +209,7 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliOptions, String> {
         store,
         channel,
         ttl_ms,
+        receipt_log,
     })
 }
 
@@ -232,6 +245,10 @@ pub fn render_client_config(
     if let Some(ttl_ms) = opts.ttl_ms {
         cli_args.push("--ttl-ms".to_string());
         cli_args.push(ttl_ms.to_string());
+    }
+    if let Some(ref receipt_log) = opts.receipt_log {
+        cli_args.push("--receipt-log".to_string());
+        cli_args.push(receipt_log.to_string_lossy().into_owned());
     }
 
     match target {

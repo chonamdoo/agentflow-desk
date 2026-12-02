@@ -31,6 +31,7 @@ pub struct PublishedSkillEntry {
     pub raw_text: String,
     pub byte_len: u64,
     pub digest: String,
+    pub tree_digest: String,
     pub manifest: Map<String, Value>,
     pub files: Vec<PublishedSkillFile>,
 }
@@ -214,6 +215,7 @@ impl SkillCatalog {
                 raw_text: skill_md.raw_text.clone(),
                 byte_len: skill_md.byte_len,
                 digest: skill_md.digest.clone(),
+                tree_digest: format!("sha256:{}", found.release.tree.sha256),
                 manifest: parsed.raw_frontmatter,
                 files,
             };
@@ -259,6 +261,14 @@ impl SkillCatalog {
     /// Returns ordered canonical URIs in the catalog.
     pub fn uris(&self) -> &[String] {
         &self.ordered_uris
+    }
+
+    /// Returns all published entries in deterministic catalog order.
+    pub fn entries(&self) -> Vec<&PublishedSkillEntry> {
+        self.ordered_uris
+            .iter()
+            .filter_map(|uri| self.allowlist_by_uri.get(uri))
+            .collect()
     }
 
     /// Returns one page of entries and an optional next cursor.

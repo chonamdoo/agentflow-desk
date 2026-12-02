@@ -1,6 +1,6 @@
 use std::fs::{self, File, OpenOptions};
-use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::io::{ErrorKind, Read, Write};
+use std::path::{Component, Path, PathBuf};
 
 use crate::SkillBundleError;
 use crate::store::paths::validate_rel_path;
@@ -483,4 +483,120 @@ pub fn read_opened_regular_no_follow(
         ));
     }
     read_bounded(file, max_bytes, path)
+}
+
+fn is_macos_root_alias(cur: &Path) -> bool {
+    cfg!(target_os = "macos")
+        && matches!(cur.to_str(), Some("/var" | "/tmp" | "/etc"))
+}
+
+fn verify_path_components_no_symlink(path: &Path, create_parents: bool) -> Result<(), SkillBundleError> {
+    let mut cur = PathBuf::new();
+    let components: Vec<Component<'_>> = path.components().collect();
+    if components.is_empty() {
+        return Err(SkillBundleError::rejected(
+            "invalid_path",
+            "Path must not be empty",
+        ));
+    }
+    for (idx, comp) in components.iter().enumerate() {
+        match comp {
+            Component::ParentDir => {
+                return Err(SkillBundleError::rejected(
+                    "path_escape",
+                    format!("Parent traversal '..' rejected in {}", path.display()),
+                ));
+            }
+            other => cur.push(other.as_os_str()),
+        }
+        let is_last = idx + 1 == components.len();
+        if matches!(comp, Component::RootDir | Component::Prefix(_) | Component::CurDir) {
+            continue;
+        }
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    if !is_last && is_macos_root_alias(&cur) {
+                        continue;
+                    }
+                    return Err(SkillBundleError::rejected(
+                        "symlink_rejected",
+                        format!("Symlink rejected at path segment: {}", cur.display()),
+                    ));
+                }
+                if !is_last && !meta.file_type().is_dir() {
+                    return Err(SkillBundleError::rejected(
+                        "not_a_directory",
+                        format!("Ancestor segment is not a directory: {}", cur.display()),
+                    ));
+                }
+                if is_last && !meta.file_type().is_file() {
+                    return Err(SkillBundleError::rejected(
+                        "non_regular_file",
+                        format!("Target is not a regular file: {}", cur.display()),
+                    ));
+                }
+            }
+            Err(err) if err.kind() == ErrorKind::NotFound => {
+                if !is_last && create_parents {
+                    fs::create_dir(&cur)?;
+                } else if !is_last {
+                    return Err(err.into());
+                }
+            }
+            Err(err) => return Err(err.into()),
+        }
+    }
+    Ok(())
+}
+
+/// Appends one UTF-8 line to `path` after verifying no symlink exists in any ancestor or target segment, opening with `O_NOFOLLOW` on Unix.
+pub fn append_line_no_follow(path: &Path, line: &[u8]) -> Result<(), SkillBundleError> {
+    verify_path_components_no_symlink(path, true)?;
+    let mut opts = OpenOptions::new();
+    opts.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let mut file = match opts.open(path) {
+        Ok(file) => file,
+        Err(err) => {
+            #[cfg(unix)]
+            if err.raw_os_error() == Some(libc::ELOOP) {
+                return Err(SkillBundleError::rejected(
+                    "symlink_rejected",
+                    format!("Symlink rejected at target: {}", path.display()),
+                ));
+            }
+            return Err(err.into());
+        }
+    };
+    let meta = file.metadata()?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Err(SkillBundleError::rejected(
+            "non_regular_file",
+            format!("Target is not a regular file: {}", path.display()),
+        ));
+    }
+    file.write_all(line)?;
+    file.write_all(b"\n")?;
+    file.flush()?;
+    Ok(())
+}
+
+/// Reads a UTF-8 regular file after verifying no symlink exists in any ancestor or target segment, enforcing `max_bytes`.
+pub fn read_utf8_no_follow_ancestors(
+    path: &Path,
+    max_bytes: u64,
+) -> Result<String, SkillBundleError> {
+    verify_path_components_no_symlink(path, false)?;
+    let bytes = read_opened_regular_no_follow(path, max_bytes)?;
+    String::from_utf8(bytes).map_err(|_| {
+        SkillBundleError::rejected(
+            "invalid_utf8",
+            format!("File is not valid UTF-8: {}", path.display()),
+        )
+    })
 }
