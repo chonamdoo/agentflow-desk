@@ -64,6 +64,11 @@ import com.agentflow.mobile.core.model.ResumableSession
 import com.agentflow.mobile.core.model.ResumeRecoveryResult
 import com.agentflow.mobile.core.model.RoomMemberDetail
 import com.agentflow.mobile.core.model.RoomMessage
+import com.agentflow.mobile.core.model.RoomOwnerCard
+import com.agentflow.mobile.core.model.RoomOwnerCardKind
+import com.agentflow.mobile.core.model.RoomOwnerCardOption
+import com.agentflow.mobile.core.model.RoomOwnerCardStatus
+import com.agentflow.mobile.core.model.RoomCardActionKind
 import com.agentflow.mobile.core.model.RoomSendResult
 import com.agentflow.mobile.core.model.RoomSummary
 import com.agentflow.mobile.core.model.TemplateConnectorSlot
@@ -127,7 +132,9 @@ import kotlinx.collections.immutable.toImmutableList
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.decodeFromJsonElement
 import kotlinx.serialization.json.jsonPrimitive
@@ -515,6 +522,9 @@ object DeskMappers {
         }
         val resolvedChainStatus = dto.activeChainStatus.trim().takeIf { it.isNotEmpty() }
             ?: deriveChainStatusFromState(dto.state)
+        val resolvedTokenBudget = dto.activeChainTokenBudget ?: dto.chainTokenBudget ?: 0L
+        val resolvedOwnerCards = dto.ownerCards.mapNotNull { mapRoomOwnerCard(it, dto.roomId) }
+            .sortedWith(compareBy<RoomOwnerCard> { it.seqOrder }.thenBy { it.createdAtEpochMs }.thenBy { it.cardId })
         return RoomSummary(
             roomId = dto.roomId,
             name = dto.name.ifBlank { dto.roomId },
@@ -538,8 +548,102 @@ object DeskMappers {
             members = members,
             memberDetails = memberDetails,
             messages = dto.messages.map { mapRoomMessage(it, dto.roomId) },
+            activeChainTokensUsed = (dto.activeChainTokensUsed ?: 0L).coerceAtLeast(0L),
+            activeChainTokenBudget = resolvedTokenBudget.coerceAtLeast(0L),
+            ownerCards = resolvedOwnerCards,
         )
     }
+
+    fun mapRoomOwnerCard(element: JsonElement, fallbackRoomId: String = ""): RoomOwnerCard? {
+        val obj = element as? JsonObject ?: return null
+        val cardId = obj.jsonString("cardId") ?: obj.jsonString("card_id") ?: return null
+        val kindRaw = obj.jsonString("kind")
+        val optionsJsonRaw = obj.jsonString("optionsJson")
+            ?: obj.jsonString("options_json")
+            ?: (obj["options"] as? JsonArray)?.toString()
+        val parsedOptions = parseRoomOwnerCardOptions(optionsJsonRaw, obj["options"] as? JsonArray)
+        val expiresAtRaw = obj.jsonLong("expiresAt") ?: obj.jsonLong("expires_at")
+        val createdAtRaw = obj.jsonLong("createdAt") ?: obj.jsonLong("created_at") ?: 0L
+        return RoomOwnerCard(
+            cardId = cardId,
+            kind = RoomOwnerCardKind.fromWire(kindRaw),
+            roomId = obj.jsonString("roomId") ?: obj.jsonString("room_id") ?: fallbackRoomId,
+            chainId = obj.jsonString("chainId") ?: obj.jsonString("chain_id") ?: "",
+            reason = obj.jsonString("reason") ?: "",
+            botId = (obj.jsonString("botId") ?: obj.jsonString("bot_id"))?.takeIf { it.isNotBlank() },
+            prompt = obj.jsonString("prompt")?.takeIf { it.isNotBlank() },
+            status = RoomOwnerCardStatus.fromWire(obj.jsonString("status")),
+            optionsJson = optionsJsonRaw,
+            options = parsedOptions,
+            expiresAtEpochMs = expiresAtRaw?.takeIf { it > 0L }?.let(::normalizeEpochMs),
+            committedAction = (obj.jsonString("committedAction") ?: obj.jsonString("committed_action"))?.takeIf { it.isNotBlank() },
+            committedRef = (obj.jsonString("committedRef") ?: obj.jsonString("committed_ref"))?.takeIf { it.isNotBlank() },
+            createdAtEpochMs = if (createdAtRaw > 0L) normalizeEpochMs(createdAtRaw) else 0L,
+            seqOrder = (obj.jsonInt("seqOrder") ?: obj.jsonInt("seq_order") ?: 0),
+        )
+    }
+
+    fun parseRoomOwnerCardOptions(
+        optionsJson: String?,
+        directArray: JsonArray? = null,
+    ): List<RoomOwnerCardOption> {
+        val array = directArray ?: run {
+            val raw = optionsJson?.trim().orEmpty()
+            if (raw.isEmpty()) return emptyList()
+            val parsed = runCatching { automationJson.parseToJsonElement(raw) }.getOrNull() ?: return emptyList()
+            when (parsed) {
+                is JsonArray -> parsed
+                is JsonObject -> parsed["options"] as? JsonArray
+                else -> null
+            }
+        } ?: return emptyList()
+
+        return array.mapIndexedNotNull { idx, elem ->
+            val item = elem as? JsonObject ?: return@mapIndexedNotNull null
+            val actionRaw = item.jsonString("actionKind")
+                ?: item.jsonString("action_kind")
+                ?: item.jsonString("action")
+            val actionKind = RoomCardActionKind.fromWire(actionRaw) ?: return@mapIndexedNotNull null
+            val optionId = item.jsonString("optionId")
+                ?: item.jsonString("option_id")
+                ?: item.jsonString("id")
+                ?: "${actionKind.wire}-$idx"
+            val label = (item.jsonString("label") ?: item.jsonString("title"))
+                ?.takeIf { it.isNotBlank() }
+                ?: actionKind.labelKo
+            val paramsObj = item["params"] as? JsonObject
+            val paramsMap = paramsObj?.entries
+                ?.mapNotNull { (k, v) ->
+                    val prim = v as? JsonPrimitive ?: return@mapNotNull null
+                    if (prim is JsonNull) return@mapNotNull null
+                    k to prim.content
+                }
+                ?.toMap()
+                .orEmpty()
+            RoomOwnerCardOption(
+                optionId = optionId,
+                actionKind = actionKind,
+                label = label,
+                description = item.jsonString("description")?.takeIf { it.isNotBlank() },
+                botId = (item.jsonString("botId") ?: item.jsonString("bot_id"))?.takeIf { it.isNotBlank() },
+                params = paramsMap,
+            )
+        }
+    }
+
+    private fun JsonObject.jsonString(key: String): String? {
+        val prim = this[key] as? JsonPrimitive ?: return null
+        if (prim is JsonNull) return null
+        return prim.contentOrNull
+    }
+
+    private fun JsonObject.jsonLong(key: String): Long? {
+        val prim = this[key] as? JsonPrimitive ?: return null
+        if (prim is JsonNull) return null
+        return prim.contentOrNull?.toLongOrNull()
+    }
+
+    private fun JsonObject.jsonInt(key: String): Int? = jsonLong(key)?.toInt()
 
     fun decodeRoomPayload(root: JsonObject): RoomSummary {
         val roomElement = (root["room"] as? JsonObject) ?: root

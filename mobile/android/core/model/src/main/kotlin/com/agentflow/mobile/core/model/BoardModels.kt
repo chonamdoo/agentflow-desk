@@ -123,6 +123,9 @@ data class RoomSummary(
     val members: List<String> = emptyList(),
     val memberDetails: List<RoomMemberDetail> = emptyList(),
     val messages: List<RoomMessage> = emptyList(),
+    val activeChainTokensUsed: Long = 0L,
+    val activeChainTokenBudget: Long = 0L,
+    val ownerCards: List<RoomOwnerCard> = emptyList(),
 ) {
     val effectiveMemberCount: Int
         get() = when {
@@ -150,12 +153,30 @@ data class RoomSummary(
         get() = chainStatus.equals("halted", ignoreCase = true) ||
             state.uppercase() in setOf("HALTED_LOOP", "HALTED_BUDGET", "ESTOPPED", "HALTED", "STOPPED", "PAUSED")
 
+    val isHaltedBudget: Boolean
+        get() = state.equals("HALTED_BUDGET", ignoreCase = true)
+
+    val isHaltedLoop: Boolean
+        get() = state.equals("HALTED_LOOP", ignoreCase = true)
+
     val isArchived: Boolean
         get() = chainStatus.equals("archived", ignoreCase = true) ||
             state.equals("ARCHIVED", ignoreCase = true)
 
     val canSendMessage: Boolean
         get() = !isArchived && !isHalted
+
+    val canResume: Boolean
+        get() = isHalted && !isArchived && !state.equals("ESTOPPED", ignoreCase = true)
+
+    val hasTokenBudget: Boolean
+        get() = activeChainTokenBudget > 0L
+
+    fun pendingOwnerCards(nowMs: Long): List<RoomOwnerCard> =
+        ownerCards.filter { it.isActionable(nowMs) }
+
+    fun pendingAskOwnerCard(nowMs: Long): RoomOwnerCard? =
+        ownerCards.lastOrNull { it.kind == RoomOwnerCardKind.ASK_OWNER && it.isActionable(nowMs) }
 
     val effectiveHopCount: Int
         get() = if (hopCount > 0) hopCount else turnSeq
@@ -175,6 +196,8 @@ data class RoomSummary(
             isAwaitingOwner -> "확인 대기"
             isRunning -> "진행 중"
             isCompleted -> "완료"
+            isHaltedBudget -> "예산 중단"
+            isHaltedLoop -> "반복 중단"
             isHalted -> "멈춤"
             isArchived -> "보관됨"
             else -> "준비됨"

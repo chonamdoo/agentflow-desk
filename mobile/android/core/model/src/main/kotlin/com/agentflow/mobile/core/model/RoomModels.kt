@@ -72,8 +72,130 @@ data class RoomMessage(
     val isFailed: Boolean
         get() = status.equals("failed", ignoreCase = true)
 
+    val isPassSignal: Boolean
+        get() = isAssistant && content.trim().equals("(pass)", ignoreCase = true)
+
     val providerModelBadge: String?
         get() = formatProviderModelBadge(provider, model)
+}
+
+@Serializable
+enum class RoomOwnerCardKind(
+    val wire: String,
+    val labelKo: String,
+) {
+    ASK_OWNER("ask_owner", "확인 요청"),
+    HALTED_LOOP("halted_loop", "반복 중단"),
+    HALTED_BUDGET("halted_budget", "예산 중단"),
+    ACTION_PROPOSAL("action_proposal", "다음 작업 제안"),
+    UNKNOWN("unknown", "그룹 알림");
+
+    companion object {
+        fun fromWire(raw: String?): RoomOwnerCardKind {
+            val normalized = raw?.trim()?.lowercase().orEmpty()
+            return entries.firstOrNull { it.wire == normalized } ?: UNKNOWN
+        }
+    }
+}
+
+@Serializable
+enum class RoomOwnerCardStatus(
+    val wire: String,
+    val labelKo: String,
+) {
+    PENDING("pending", "대기 중"),
+    COMMITTED("committed", "실행됨"),
+    DISMISSED("dismissed", "취소됨"),
+    EXPIRED("expired", "만료됨");
+
+    val isSettled: Boolean
+        get() = this != PENDING
+
+    companion object {
+        fun fromWire(raw: String?): RoomOwnerCardStatus {
+            val normalized = raw?.trim()?.lowercase().orEmpty()
+            return entries.firstOrNull { it.wire == normalized } ?: PENDING
+        }
+    }
+}
+
+@Serializable
+enum class RoomCardActionKind(
+    val wire: String,
+    val labelKo: String,
+) {
+    SAVE_RESEARCH_ARTIFACT("save_research_artifact", "리서치 문서 저장"),
+    GENERATE_WIREFRAME_PREVIEW("generate_wireframe_preview", "와이어프레임 프리뷰 생성"),
+    START_CODING_NEW_BRANCH("start_coding_new_branch", "새 브랜치로 코딩 시작"),
+    CREATE_NEW_PROJECT("create_new_project", "새 프로젝트 만들기"),
+    CONTINUE_WITH_BOT("continue_with_bot", "담당 봇과 이어가기"),
+    DISMISS("dismiss", "닫기");
+
+    companion object {
+        fun fromWire(raw: String?): RoomCardActionKind? {
+            val normalized = raw?.trim()?.lowercase().orEmpty()
+            return entries.firstOrNull { it.wire == normalized }
+        }
+    }
+}
+
+@Serializable
+enum class RoomSendMode(
+    val wire: String,
+    val labelKo: String,
+) {
+    STEER("steer", "진행 중 방향 전달"),
+    STOP_AND_SEND("stop_and_send", "멈추고 새로 보내기");
+
+    companion object {
+        fun fromWire(raw: String?): RoomSendMode? {
+            val normalized = raw?.trim()?.lowercase().orEmpty()
+            return entries.firstOrNull { it.wire == normalized }
+        }
+    }
+}
+
+@Immutable
+@Serializable
+data class RoomOwnerCardOption(
+    val optionId: String,
+    val actionKind: RoomCardActionKind,
+    val label: String,
+    val description: String? = null,
+    val botId: String? = null,
+    val params: Map<String, String> = emptyMap(),
+)
+
+@Immutable
+@Serializable
+data class RoomOwnerCard(
+    val cardId: String,
+    val kind: RoomOwnerCardKind = RoomOwnerCardKind.UNKNOWN,
+    val roomId: String = "",
+    val chainId: String = "",
+    val reason: String = "",
+    val botId: String? = null,
+    val prompt: String? = null,
+    val status: RoomOwnerCardStatus = RoomOwnerCardStatus.PENDING,
+    val optionsJson: String? = null,
+    val options: List<RoomOwnerCardOption> = emptyList(),
+    val expiresAtEpochMs: Long? = null,
+    val committedAction: String? = null,
+    val committedRef: String? = null,
+    val createdAtEpochMs: Long = 0L,
+    val seqOrder: Int = 0,
+) {
+    fun effectiveStatus(nowMs: Long): RoomOwnerCardStatus {
+        if (status != RoomOwnerCardStatus.PENDING) return status
+        val expires = expiresAtEpochMs ?: return RoomOwnerCardStatus.PENDING
+        return if (expires > 0L && nowMs >= expires) {
+            RoomOwnerCardStatus.EXPIRED
+        } else {
+            RoomOwnerCardStatus.PENDING
+        }
+    }
+
+    fun isActionable(nowMs: Long): Boolean = !effectiveStatus(nowMs).isSettled
 }
 
 @Immutable

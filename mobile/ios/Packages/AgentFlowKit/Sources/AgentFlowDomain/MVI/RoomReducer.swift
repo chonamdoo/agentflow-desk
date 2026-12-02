@@ -10,6 +10,8 @@ public struct RoomDetailState: Sendable, Equatable {
     public var sendingAttachmentCount: Int
     public var isStopping: Bool
     public var isUpdatingMembers: Bool
+    public var selectedSendMode: RoomSendMode
+    public var committingCardIds: Set<String>
     public var liveProgress: RoomProgressEvent?
     public var progressStartedAt: Date?
     public var lastProgressAt: Date?
@@ -30,6 +32,8 @@ public struct RoomDetailState: Sendable, Equatable {
         sendingAttachmentCount: Int = 0,
         isStopping: Bool = false,
         isUpdatingMembers: Bool = false,
+        selectedSendMode: RoomSendMode = .steer,
+        committingCardIds: Set<String> = [],
         liveProgress: RoomProgressEvent? = nil,
         progressStartedAt: Date? = nil,
         lastProgressAt: Date? = nil,
@@ -47,6 +51,8 @@ public struct RoomDetailState: Sendable, Equatable {
         self.sendingAttachmentCount = sendingAttachmentCount
         self.isStopping = isStopping
         self.isUpdatingMembers = isUpdatingMembers
+        self.selectedSendMode = selectedSendMode
+        self.committingCardIds = committingCardIds
         self.liveProgress = liveProgress
         self.progressStartedAt = progressStartedAt
         self.lastProgressAt = lastProgressAt
@@ -79,12 +85,24 @@ public enum RoomDetailIntent: Sendable, Equatable {
     case updateAttachments([ChatAttachmentDraft])
     case reportAttachmentError(String)
     case insertMention(token: String)
+    case selectSendMode(RoomSendMode)
     case sendMessage(candidates: [RoomMentionParser.MentionCandidate], now: Date)
+    case resumeRoom(prompt: String?, now: Date)
     case messageSent(RoomSummary)
     case sendFailed(String)
     case stopRoom
+    case stopBot(botId: String)
     case roomStopped(RoomSummary)
     case stopFailed(String)
+    case commitOwnerCard(
+        cardId: String,
+        actionKind: RoomCardActionKind,
+        optionId: String?,
+        params: [String: String]?,
+        now: Date
+    )
+    case ownerCardCommitted(cardId: String, room: RoomSummary)
+    case ownerCardCommitFailed(cardId: String, message: String)
     case updateMembers(name: String?, botIds: [String], mode: String?)
     case roomUpdated(RoomSummary)
     case updateFailed(String)
@@ -95,8 +113,24 @@ public enum RoomDetailIntent: Sendable, Equatable {
 
 public enum RoomDetailEffect: Sendable, Equatable {
     case fetchRoom(roomId: String)
-    case postMessage(roomId: String, content: String, turnSeq: Int?, targetBotId: String?, attachments: [ChatAttachmentDraft] = [])
+    case postMessage(
+        roomId: String,
+        content: String,
+        turnSeq: Int?,
+        targetBotId: String?,
+        attachments: [ChatAttachmentDraft] = [],
+        sendMode: RoomSendMode? = nil,
+        resume: Bool = false
+    )
     case postStop(roomId: String)
+    case postStopBot(roomId: String, botId: String)
+    case postCommitCard(
+        roomId: String,
+        cardId: String,
+        actionKind: RoomCardActionKind,
+        optionId: String?,
+        params: [String: String]?
+    )
     case patchRoom(roomId: String, name: String?, botIds: [String], mode: String?)
 }
 
@@ -169,6 +203,10 @@ public struct RoomDetailReducer: MviReducer {
             next.composerText = RoomMentionParser.applyMention(token: token, to: next.composerText)
             return ReduceResult(state: next)
 
+        case .selectSendMode(let mode):
+            next.selectedSendMode = mode
+            return ReduceResult(state: next)
+
         case .sendMessage(let candidates, let now):
             guard let roomId = next.roomId, !next.isSending else {
                 return ReduceResult(state: next)
@@ -182,6 +220,7 @@ public struct RoomDetailReducer: MviReducer {
             guard !trimmed.isEmpty || !pendingAttachments.isEmpty else { return ReduceResult(state: next) }
             let targetBotId = RoomMentionParser.firstMentionedBotId(in: trimmed, candidates: candidates)
             let turnSeq = next.room?.turnSeq
+            let activeSendMode: RoomSendMode? = (next.room?.isActive == true) ? next.selectedSendMode : nil
             next.composerText = ""
             next.attachments = []
             next.isSending = true
@@ -191,7 +230,50 @@ public struct RoomDetailReducer: MviReducer {
             next.lastProgressAt = now
             return ReduceResult(
                 state: next,
-                effects: [.postMessage(roomId: roomId, content: trimmed, turnSeq: turnSeq, targetBotId: targetBotId, attachments: pendingAttachments)]
+                effects: [
+                    .postMessage(
+                        roomId: roomId,
+                        content: trimmed,
+                        turnSeq: turnSeq,
+                        targetBotId: targetBotId,
+                        attachments: pendingAttachments,
+                        sendMode: activeSendMode,
+                        resume: false
+                    )
+                ]
+            )
+
+        case .resumeRoom(let prompt, let now):
+            guard let roomId = next.roomId, !next.isSending else {
+                return ReduceResult(state: next)
+            }
+            if let room = next.room, !room.canResume {
+                next.errorMessage = "현재 상태에서는 그룹 대화를 재개할 수 없습니다."
+                return ReduceResult(state: next)
+            }
+            let cleanPrompt = prompt?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let composerPrompt = next.composerText.trimmingCharacters(in: .whitespacesAndNewlines)
+            let effectivePrompt = (cleanPrompt?.isEmpty == false ? cleanPrompt! : nil)
+                ?? (composerPrompt.isEmpty ? "계속 진행해 주세요." : composerPrompt)
+            next.composerText = ""
+            next.isSending = true
+            next.sendingAttachmentCount = 0
+            next.errorMessage = nil
+            next.progressStartedAt = now
+            next.lastProgressAt = now
+            return ReduceResult(
+                state: next,
+                effects: [
+                    .postMessage(
+                        roomId: roomId,
+                        content: effectivePrompt,
+                        turnSeq: nil,
+                        targetBotId: nil,
+                        attachments: [],
+                        sendMode: nil,
+                        resume: true
+                    )
+                ]
             )
 
         case .messageSent(let updatedRoom):
@@ -222,6 +304,16 @@ public struct RoomDetailReducer: MviReducer {
             next.errorMessage = nil
             return ReduceResult(state: next, effects: [.postStop(roomId: roomId)])
 
+        case .stopBot(let botId):
+            guard let roomId = next.roomId, !next.isStopping else {
+                return ReduceResult(state: next)
+            }
+            let cleanBotId = botId.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !cleanBotId.isEmpty else { return ReduceResult(state: next) }
+            next.isStopping = true
+            next.errorMessage = nil
+            return ReduceResult(state: next, effects: [.postStopBot(roomId: roomId, botId: cleanBotId)])
+
         case .roomStopped(let updatedRoom):
             next.isStopping = false
             next.room = updatedRoom
@@ -233,6 +325,41 @@ public struct RoomDetailReducer: MviReducer {
 
         case .stopFailed(let message):
             next.isStopping = false
+            next.errorMessage = message
+            return ReduceResult(state: next)
+
+        case .commitOwnerCard(let cardId, let actionKind, let optionId, let params, let now):
+            guard let roomId = next.roomId, !next.committingCardIds.contains(cardId) else {
+                return ReduceResult(state: next)
+            }
+            if let existingCard = next.room?.ownerCards.first(where: { $0.cardId == cardId }),
+               !existingCard.isActionable(at: now)
+            {
+                return ReduceResult(state: next)
+            }
+            next.committingCardIds.insert(cardId)
+            next.errorMessage = nil
+            return ReduceResult(
+                state: next,
+                effects: [
+                    .postCommitCard(
+                        roomId: roomId,
+                        cardId: cardId,
+                        actionKind: actionKind,
+                        optionId: optionId,
+                        params: params
+                    )
+                ]
+            )
+
+        case .ownerCardCommitted(let cardId, let updatedRoom):
+            next.committingCardIds.remove(cardId)
+            next.room = updatedRoom
+            next.errorMessage = nil
+            return ReduceResult(state: next)
+
+        case .ownerCardCommitFailed(let cardId, let message):
+            next.committingCardIds.remove(cardId)
             next.errorMessage = message
             return ReduceResult(state: next)
 

@@ -116,7 +116,24 @@ public protocol BotRepository: Sendable {
         targetBotId: String?,
         attachments: [ChatAttachmentDraft]
     ) async throws -> RoomSummary
+    func sendRoomMessage(
+        roomId: String,
+        content: String,
+        turnSeq: Int?,
+        targetBotId: String?,
+        attachments: [ChatAttachmentDraft],
+        sendMode: RoomSendMode?,
+        resume: Bool
+    ) async throws -> RoomSummary
     func stopRoom(roomId: String) async throws -> RoomSummary
+    func stopRoom(roomId: String, botId: String?) async throws -> RoomSummary
+    func commitRoomCard(
+        roomId: String,
+        cardId: String,
+        actionKind: RoomCardActionKind,
+        optionId: String?,
+        params: [String: String]?
+    ) async throws -> RoomSummary
 }
 
 public extension BotRepository {
@@ -259,8 +276,40 @@ public extension BotRepository {
         throw DomainError.serverRefused(code: "mobile_readonly", message: "보기 전용으로 연결된 기기에서는 그룹 대화에 메시지를 보낼 수 없습니다.")
     }
 
+    func sendRoomMessage(
+        roomId: String,
+        content: String,
+        turnSeq: Int?,
+        targetBotId: String?,
+        attachments: [ChatAttachmentDraft],
+        sendMode: RoomSendMode?,
+        resume: Bool
+    ) async throws -> RoomSummary {
+        try await sendRoomMessage(
+            roomId: roomId,
+            content: content,
+            turnSeq: turnSeq,
+            targetBotId: targetBotId,
+            attachments: attachments
+        )
+    }
+
     func stopRoom(roomId: String) async throws -> RoomSummary {
         throw DomainError.serverRefused(code: "mobile_readonly", message: "보기 전용으로 연결된 기기에서는 그룹 대화를 멈출 수 없습니다.")
+    }
+
+    func stopRoom(roomId: String, botId: String?) async throws -> RoomSummary {
+        try await stopRoom(roomId: roomId)
+    }
+
+    func commitRoomCard(
+        roomId: String,
+        cardId: String,
+        actionKind: RoomCardActionKind,
+        optionId: String?,
+        params: [String: String]?
+    ) async throws -> RoomSummary {
+        throw DomainError.serverRefused(code: "mobile_readonly", message: "보기 전용으로 연결된 기기에서는 카드 작업을 실행할 수 없습니다.")
     }
 }
 

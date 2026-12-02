@@ -284,6 +284,26 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, BotReposito
         targetBotId: String?,
         attachments: [ChatAttachmentDraft]
     ) async throws -> RoomSummary {
+        try await sendRoomMessage(
+            roomId: roomId,
+            content: content,
+            turnSeq: turnSeq,
+            targetBotId: targetBotId,
+            attachments: attachments,
+            sendMode: nil,
+            resume: false
+        )
+    }
+
+    public func sendRoomMessage(
+        roomId: String,
+        content: String,
+        turnSeq: Int?,
+        targetBotId: String?,
+        attachments: [ChatAttachmentDraft],
+        sendMode: RoomSendMode?,
+        resume: Bool
+    ) async throws -> RoomSummary {
         let (profile, token) = try await activeContext()
         if profile.scope == .readonly {
             throw DomainError.serverRefused(code: "mobile_readonly", message: "보기 전용으로 연결된 기기에서는 그룹 대화에 메시지를 보낼 수 없습니다.")
@@ -296,7 +316,9 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, BotReposito
                 content: content,
                 turnSeq: turnSeq,
                 toBotId: targetBotId,
-                attachments: attachments
+                attachments: attachments,
+                sendMode: sendMode?.rawValue,
+                resume: resume ? true : nil
             ),
             bearerToken: token
         )
@@ -304,11 +326,25 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, BotReposito
     }
 
     public func stopRoom(roomId: String) async throws -> RoomSummary {
+        try await stopRoom(roomId: roomId, botId: nil)
+    }
+
+    public func stopRoom(roomId: String, botId: String?) async throws -> RoomSummary {
         let (profile, token) = try await activeContext()
         if profile.scope == .readonly {
             throw DomainError.serverRefused(code: "mobile_readonly", message: "보기 전용으로 연결된 기기에서는 그룹 대화를 멈출 수 없습니다.")
         }
         let encodedRoom = try encodedSegment(roomId, field: "roomId")
+        let cleanBotId = botId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let cleanBotId, !cleanBotId.isEmpty {
+            let dto: RoomEnvelopeDTO = try await apiClient.post(
+                baseURL: profile.baseURL,
+                path: "/api/bots/rooms/\(encodedRoom)/halt",
+                body: StopRoomRequestDTO(botId: cleanBotId),
+                bearerToken: token
+            )
+            return SurfaceMapper.room(dto.room)
+        }
         let dto: RoomEnvelopeDTO = try await apiClient.post(
             baseURL: profile.baseURL,
             path: "/api/bots/rooms/\(encodedRoom)/stop",
@@ -316,6 +352,35 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, BotReposito
             bearerToken: token
         )
         return SurfaceMapper.room(dto.room)
+    }
+
+    public func commitRoomCard(
+        roomId: String,
+        cardId: String,
+        actionKind: RoomCardActionKind,
+        optionId: String?,
+        params: [String: String]?
+    ) async throws -> RoomSummary {
+        let (profile, token) = try await activeContext()
+        if profile.scope == .readonly {
+            throw DomainError.serverRefused(code: "mobile_readonly", message: "보기 전용으로 연결된 기기에서는 카드 작업을 실행할 수 없습니다.")
+        }
+        let encodedRoom = try encodedSegment(roomId, field: "roomId")
+        let encodedCard = try encodedSegment(cardId, field: "cardId")
+        let dto: CommitRoomCardResponseDTO = try await apiClient.post(
+            baseURL: profile.baseURL,
+            path: "/api/bots/rooms/\(encodedRoom)/cards/\(encodedCard)/commit",
+            body: CommitRoomCardRequestDTO(
+                actionKind: actionKind.rawValue,
+                optionId: optionId,
+                params: params
+            ),
+            bearerToken: token
+        )
+        if let room = dto.room {
+            return SurfaceMapper.room(room)
+        }
+        return try await fetchRoomDetail(roomId: roomId)
     }
 
     public func deleteBot(botId: String) async throws {

@@ -66,7 +66,11 @@ public enum UserFacingCopy {
             return "확인 대기"
         case "completed":
             return "완료"
-        case "halted", "halted_loop", "halted_budget", "stopped":
+        case "halted_loop":
+            return "반복 중단"
+        case "halted_budget":
+            return "예산 중단"
+        case "halted", "stopped":
             return "중단됨"
         case "estopped":
             return "전체 멈춤"

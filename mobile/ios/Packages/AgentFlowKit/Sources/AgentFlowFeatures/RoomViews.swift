@@ -372,14 +372,43 @@ public struct RoomDetailView: View {
                 if let room {
                     roomHeaderCard(room, palette: palette)
 
+                    let now = Date()
+                    let hasActiveHaltedCard = room.ownerCards.contains {
+                        ($0.kind == .haltedLoop || $0.kind == .haltedBudget) && $0.isActionable(at: now)
+                    }
                     if let haltReason = room.haltReason, !haltReason.isEmpty {
-                        InlineNotice(
-                            tone: .needs,
-                            icon: "exclamationmark.triangle",
-                            title: "그룹 대화가 중단되었습니다",
-                            detail: haltReason
-                        )
-                        .accessibilityIdentifier("room-halt-reason-banner")
+                        VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
+                            InlineNotice(
+                                tone: .needs,
+                                icon: "exclamationmark.triangle",
+                                title: room.isHaltedBudget ? "토큰 예산 한도로 중단되었습니다" : "그룹 대화가 중단되었습니다",
+                                detail: haltReason
+                            )
+                            .accessibilityIdentifier("room-halt-reason-banner")
+
+                            if room.canResume && !hasActiveHaltedCard && canMutate {
+                                Button {
+                                    guard !state.isSending else { return }
+                                    store.send(.resumeRoom(prompt: nil, now: Date()))
+                                } label: {
+                                    Text(state.isSending ? "재개하는 중…" : "다시 이어서 실행")
+                                        .frame(maxWidth: .infinity)
+                                }
+                                .buttonStyle(AchromaticPrimaryButtonStyle())
+                                .allowsHitTesting(!state.isSending)
+                                .opacity(state.isSending ? 0.55 : 1)
+                                .accessibilityIdentifier("room-resume-button")
+                            }
+                        }
+                    }
+
+                    if !room.ownerCards.isEmpty {
+                        VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
+                            ForEach(room.ownerCards) { card in
+                                ownerCardView(card, room: room, palette: palette, now: now)
+                            }
+                        }
+                        .accessibilityIdentifier("room-owner-cards-section")
                     }
 
                     if let starterPrompt = room.starterPrompt, !starterPrompt.isEmpty {
@@ -549,6 +578,10 @@ public struct RoomDetailView: View {
                     .background(Capsule(style: .continuous).fill(tint.opacity(0.15)))
                     .overlay(Capsule(style: .continuous).strokeBorder(tint.opacity(0.32), lineWidth: 1))
                 Spacer(minLength: 0)
+                if room.hasTokenBudget {
+                    KindTag(Self.tokenBudgetLabel(used: room.activeChainTokensUsed, budget: room.activeChainTokenBudget))
+                        .accessibilityIdentifier("room-token-budget-badge")
+                }
                 Text("단계 \(room.hopCount > 0 ? room.hopCount : room.turnSeq)/\(room.maxHops)")
                     .font(AgentFlowFont.monoXxs)
                     .foregroundStyle(palette.fg3)
@@ -559,6 +592,7 @@ public struct RoomDetailView: View {
                 AgentFlowWrapLayout(spacing: 6) {
                     ForEach(details) { member in
                         let resolvedName = member.displayName ?? botById[member.botId]?.displayName ?? member.botId
+                        let isSpeaking = room.isActive && room.turnOwner == member.botId
                         HStack(spacing: 5) {
                             BotCharacterView(
                                 seed: member.slug ?? botById[member.botId]?.slug ?? member.botId,
@@ -574,11 +608,25 @@ public struct RoomDetailView: View {
                                     .font(AgentFlowFont.monoXxs)
                                     .foregroundStyle(palette.fg3)
                             }
+                            if isSpeaking && canMutate && !store.state.isStopping {
+                                Button {
+                                    store.send(.stopBot(botId: member.botId))
+                                } label: {
+                                    Text("중단")
+                                        .font(AgentFlowFont.xxxs.weight(.semibold))
+                                        .foregroundStyle(palette.failed)
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityIdentifier("room-stop-bot-\(member.botId)")
+                            }
                         }
                         .padding(.horizontal, 8)
                         .padding(.vertical, 4)
                         .background(Capsule(style: .continuous).fill(palette.s2))
-                        .overlay(Capsule(style: .continuous).strokeBorder(palette.line, lineWidth: 1))
+                        .overlay(
+                            Capsule(style: .continuous)
+                                .strokeBorder(isSpeaking ? palette.running : palette.line, lineWidth: 1)
+                        )
                     }
                 }
             }
@@ -634,6 +682,14 @@ public struct RoomDetailView: View {
             let senderName = memberDetail?.displayName ?? matchedBot?.displayName ?? botId
             let providerBadge = message.providerModelBadge ?? memberDetail?.providerModelBadge
 
+            if message.isPassSignal {
+                InlineNotice(
+                    tone: .idle,
+                    icon: "arrow.right.circle",
+                    title: "\(senderName) 차례 넘김",
+                    detail: "추가 의견이 없어 다음 차례로 넘어갔습니다."
+                )
+            } else {
             VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
                 HStack(spacing: AgentFlowSpace.u2) {
                     BotCharacterView(
@@ -693,7 +749,212 @@ public struct RoomDetailView: View {
             .padding(AgentFlowSpace.u3)
             .frame(maxWidth: .infinity, alignment: .leading)
             .agentFlowCard(borderColor: message.isFailed ? palette.failed.opacity(0.45) : nil)
+            }
         }
+    }
+
+    @ViewBuilder
+    private func ownerCardView(
+        _ card: RoomOwnerCard,
+        room: RoomSummary,
+        palette: AgentFlowPalette,
+        now: Date
+    ) -> some View {
+        let isDark = colorScheme == .dark
+        let effectiveStatus = card.effectiveStatus(at: now)
+        let isSettled = effectiveStatus.isSettled
+        let isCommitting = store.state.committingCardIds.contains(card.cardId)
+        let statusTone: StatusTone = {
+            switch effectiveStatus {
+            case .pending: return .needs
+            case .committed: return .done
+            case .dismissed: return .idle
+            case .expired: return .failed
+            }
+        }()
+        let tint = palette.color(for: statusTone)
+        let botName = card.botId.map { id in
+            room.memberDetails.first { $0.botId == id }?.displayName ?? botById[id]?.displayName ?? id
+        }
+        let borderColor: Color? = {
+            if isSettled { return nil }
+            if card.kind == .haltedBudget || card.kind == .haltedLoop {
+                return palette.failed.opacity(0.45)
+            }
+            return palette.needs.opacity(0.45)
+        }()
+
+        VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
+            HStack(spacing: AgentFlowSpace.u2) {
+                Text(card.kind.labelKo)
+                    .font(AgentFlowFont.ui.weight(.semibold))
+                    .foregroundStyle(palette.fg)
+                Text(effectiveStatus.labelKo)
+                    .font(AgentFlowFont.xxxs.weight(.semibold))
+                    .foregroundStyle(palette.badgeTextColor(for: statusTone, isDark: isDark))
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(Capsule(style: .continuous).fill(tint.opacity(0.15)))
+                    .overlay(Capsule(style: .continuous).strokeBorder(tint.opacity(0.32), lineWidth: 1))
+                if let botName {
+                    KindTag(botName)
+                }
+                Spacer(minLength: 0)
+            }
+
+            if let prompt = card.prompt, !prompt.isEmpty {
+                Text(prompt)
+                    .font(AgentFlowFont.body)
+                    .foregroundStyle(palette.fg)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+
+            if !card.reason.isEmpty {
+                Text(card.reason)
+                    .font(AgentFlowFont.xxs)
+                    .foregroundStyle(palette.fg3)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+
+            if isSettled {
+                let parts: [String] = [
+                    effectiveStatus.labelKo,
+                    RoomCardActionKind(wireValue: card.committedAction)?.labelKo,
+                    card.committedRef
+                ].compactMap { $0?.isEmpty == false ? $0 : nil }
+                KindTag(parts.joined(separator: " · "))
+                    .accessibilityIdentifier("room-owner-card-settled-\(card.cardId)")
+            } else if !canMutate {
+                Text("보기 전용 기기에서는 실행하거나 재개할 수 없습니다.")
+                    .font(AgentFlowFont.xxs)
+                    .foregroundStyle(palette.fg3)
+                    .accessibilityIdentifier("room-owner-card-readonly-\(card.cardId)")
+            } else {
+                switch card.kind {
+                case .haltedLoop, .haltedBudget:
+                    Button {
+                        guard !store.state.isSending else { return }
+                        store.send(.resumeRoom(prompt: nil, now: Date()))
+                    } label: {
+                        Text(store.state.isSending ? "재개하는 중…" : "다시 이어서 실행")
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(AchromaticPrimaryButtonStyle())
+                    .allowsHitTesting(!store.state.isSending)
+                    .opacity(store.state.isSending ? 0.55 : 1)
+                    .accessibilityIdentifier("room-owner-card-resume-\(card.cardId)")
+
+                case .actionProposal:
+                    let actionOptions = card.options.filter { $0.actionKind != .dismiss }
+                    VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
+                        ForEach(Array(actionOptions.enumerated()), id: \.element.id) { idx, option in
+                            let canonicalLabel = option.actionKind.labelKo
+                            if idx == 0 {
+                                Button {
+                                    guard !isCommitting else { return }
+                                    store.send(
+                                        .commitOwnerCard(
+                                            cardId: card.cardId,
+                                            actionKind: option.actionKind,
+                                            optionId: option.optionId,
+                                            params: option.params.isEmpty ? nil : option.params,
+                                            now: Date()
+                                        )
+                                    )
+                                } label: {
+                                    Text(isCommitting ? "처리 중…" : canonicalLabel)
+                                        .frame(maxWidth: .infinity)
+                                }
+                                .buttonStyle(AchromaticPrimaryButtonStyle())
+                                .allowsHitTesting(!isCommitting)
+                                .opacity(isCommitting ? 0.55 : 1)
+                                .accessibilityIdentifier("room-owner-card-option-\(card.cardId)-\(option.optionId)")
+                            } else {
+                                Button {
+                                    guard !isCommitting else { return }
+                                    store.send(
+                                        .commitOwnerCard(
+                                            cardId: card.cardId,
+                                            actionKind: option.actionKind,
+                                            optionId: option.optionId,
+                                            params: option.params.isEmpty ? nil : option.params,
+                                            now: Date()
+                                        )
+                                    )
+                                } label: {
+                                    Text(isCommitting ? "처리 중…" : canonicalLabel)
+                                        .font(AgentFlowFont.ui.weight(.semibold))
+                                        .foregroundStyle(palette.fg)
+                                        .frame(maxWidth: .infinity)
+                                        .padding(.vertical, 10)
+                                        .background(RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous).fill(palette.s2))
+                                        .overlay(RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous).strokeBorder(palette.line2, lineWidth: 1))
+                                }
+                                .buttonStyle(TactileCardButtonStyle())
+                                .allowsHitTesting(!isCommitting)
+                                .opacity(isCommitting ? 0.55 : 1)
+                                .accessibilityIdentifier("room-owner-card-option-\(card.cardId)-\(option.optionId)")
+                            }
+                            let secondaryParts: [String] = [
+                                option.label != canonicalLabel ? option.label : nil,
+                                option.description
+                            ].compactMap { value in
+                                let trimmed = value?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                                return trimmed.isEmpty ? nil : trimmed
+                            }
+                            if !secondaryParts.isEmpty {
+                                Text(secondaryParts.joined(separator: " · "))
+                                    .font(AgentFlowFont.xxxs)
+                                    .foregroundStyle(palette.fg3)
+                            }
+                        }
+
+                        Button {
+                            guard !isCommitting else { return }
+                            store.send(
+                                .commitOwnerCard(
+                                    cardId: card.cardId,
+                                    actionKind: .dismiss,
+                                    optionId: nil,
+                                    params: nil,
+                                    now: Date()
+                                )
+                            )
+                        } label: {
+                            Text(isCommitting ? "처리 중…" : "닫기")
+                                .font(AgentFlowFont.xxs.weight(.semibold))
+                                .foregroundStyle(palette.fg3)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 8)
+                        }
+                        .buttonStyle(.plain)
+                        .allowsHitTesting(!isCommitting)
+                        .opacity(isCommitting ? 0.55 : 1)
+                        .accessibilityIdentifier("room-owner-card-dismiss-\(card.cardId)")
+                    }
+
+                case .askOwner:
+                    Text("아래 입력창에 답변을 보내면 대화가 이어집니다.")
+                        .font(AgentFlowFont.xxs)
+                        .foregroundStyle(palette.fg2)
+
+                case .unknown:
+                    EmptyView()
+                }
+            }
+        }
+        .padding(AgentFlowSpace.u3)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .agentFlowCard(borderColor: borderColor)
+        .accessibilityIdentifier("room-owner-card-\(card.cardId)")
+    }
+
+    static func tokenBudgetLabel(used: Int, budget: Int) -> String {
+        let formatter = NumberFormatter()
+        formatter.numberStyle = .decimal
+        let usedText = formatter.string(from: NSNumber(value: max(0, used))) ?? "\(max(0, used))"
+        let budgetText = formatter.string(from: NSNumber(value: max(0, budget))) ?? "\(max(0, budget))"
+        return "토큰 \(usedText) / \(budgetText)"
     }
 
     @ViewBuilder
@@ -707,11 +968,31 @@ public struct RoomDetailView: View {
             RoomMentionParser.matchingCandidates(for: $0, candidates: candidates)
         } ?? candidates
         let canCompose = canMutate && (room?.canSendMessage ?? true)
+        let hasPendingAskOwner = room?.pendingAskOwnerCard(at: Date()) != nil
+        let isRoomRunning = room?.isActive == true
         let canSendNow = canCompose
             && !store.state.isSending
             && (!store.state.composerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !store.state.attachments.isEmpty)
 
         VStack(spacing: 0) {
+            if isRoomRunning && canCompose {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        ForEach(RoomSendMode.allCases, id: \.rawValue) { mode in
+                            FilterChip(
+                                title: mode.labelKo,
+                                isSelected: store.state.selectedSendMode == mode
+                            ) {
+                                store.send(.selectSendMode(mode))
+                            }
+                            .accessibilityIdentifier("room-send-mode-\(mode.rawValue)")
+                        }
+                    }
+                    .padding(.horizontal, AgentFlowSpace.u4)
+                }
+                .padding(.top, AgentFlowSpace.u2)
+            }
+
             if !suggestionList.isEmpty && canCompose {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 6) {
@@ -741,7 +1022,12 @@ public struct RoomDetailView: View {
                     get: { store.state.composerText },
                     set: { store.send(.updateComposer($0)) }
                 ),
-                placeholder: (room?.isCompleted == true) ? "후속 메시지 입력 또는 @봇 호출" : "@봇 호출 또는 메시지 입력",
+                placeholder: Self.composerPlaceholder(
+                    hasPendingAskOwner: hasPendingAskOwner,
+                    isRunning: isRoomRunning,
+                    isCompleted: room?.isCompleted == true,
+                    sendMode: store.state.selectedSendMode
+                ),
                 isSending: store.state.isSending,
                 canSend: canSendNow,
                 isInputDisabled: !canCompose,
@@ -822,6 +1108,23 @@ public struct RoomDetailView: View {
             liveHeartbeatLabel: cardState == .running ? progress.label : nil,
             note: isLate ? .lateSilence(seconds: max(20, Int(silenceSeconds.rounded(.down)))) : nil
         )
+    }
+
+    static func composerPlaceholder(
+        hasPendingAskOwner: Bool,
+        isRunning: Bool,
+        isCompleted: Bool,
+        sendMode: RoomSendMode
+    ) -> String {
+        if hasPendingAskOwner {
+            return "확인이 필요한 질문에 답변하세요…"
+        }
+        if isRunning {
+            return sendMode == .steer
+                ? "진행 중인 대화에 방향 추가 또는 @봇 호출"
+                : "멈추고 새 지시 보내기 또는 @봇 호출"
+        }
+        return isCompleted ? "후속 메시지 입력 또는 @봇 호출" : "@봇 호출 또는 메시지 입력"
     }
 
     static func botMessageBody(_ content: String, palette: AgentFlowPalette) -> MarkdownText {

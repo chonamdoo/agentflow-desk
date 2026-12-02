@@ -277,6 +277,82 @@ public struct RoomMessageDTO: Decodable, Sendable {
     }
 }
 
+public struct RoomOwnerCardDTO: Decodable, Sendable {
+    public let cardId: String
+    public let kind: String?
+    public let roomId: String?
+    public let chainId: String?
+    public let reason: String?
+    public let botId: String?
+    public let prompt: String?
+    public let status: String?
+    public let optionsJson: String?
+    public let options: [JsonValue]?
+    public let expiresAt: FlexibleTimestamp?
+    public let committedAction: String?
+    public let committedRef: String?
+    public let createdAt: FlexibleTimestamp?
+    public let seqOrder: Int?
+
+    private enum CodingKeys: String, CodingKey {
+        case cardId
+        case card_id
+        case kind
+        case roomId
+        case room_id
+        case chainId
+        case chain_id
+        case reason
+        case botId
+        case bot_id
+        case prompt
+        case status
+        case optionsJson
+        case options_json
+        case options
+        case expiresAt
+        case expires_at
+        case committedAction
+        case committed_action
+        case committedRef
+        case committed_ref
+        case createdAt
+        case created_at
+        case seqOrder
+        case seq_order
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.cardId = try container.decodeIfPresent(String.self, forKey: .cardId)
+            ?? container.decodeIfPresent(String.self, forKey: .card_id)
+            ?? ""
+        self.kind = try container.decodeIfPresent(String.self, forKey: .kind)
+        self.roomId = try container.decodeIfPresent(String.self, forKey: .roomId)
+            ?? container.decodeIfPresent(String.self, forKey: .room_id)
+        self.chainId = try container.decodeIfPresent(String.self, forKey: .chainId)
+            ?? container.decodeIfPresent(String.self, forKey: .chain_id)
+        self.reason = try container.decodeIfPresent(String.self, forKey: .reason)
+        self.botId = try container.decodeIfPresent(String.self, forKey: .botId)
+            ?? container.decodeIfPresent(String.self, forKey: .bot_id)
+        self.prompt = try container.decodeIfPresent(String.self, forKey: .prompt)
+        self.status = try container.decodeIfPresent(String.self, forKey: .status)
+        self.optionsJson = try container.decodeIfPresent(String.self, forKey: .optionsJson)
+            ?? container.decodeIfPresent(String.self, forKey: .options_json)
+        self.options = try? container.decodeIfPresent([JsonValue].self, forKey: .options)
+        self.expiresAt = try? container.decodeIfPresent(FlexibleTimestamp.self, forKey: .expiresAt)
+            ?? container.decodeIfPresent(FlexibleTimestamp.self, forKey: .expires_at)
+        self.committedAction = try container.decodeIfPresent(String.self, forKey: .committedAction)
+            ?? container.decodeIfPresent(String.self, forKey: .committed_action)
+        self.committedRef = try container.decodeIfPresent(String.self, forKey: .committedRef)
+            ?? container.decodeIfPresent(String.self, forKey: .committed_ref)
+        self.createdAt = try? container.decodeIfPresent(FlexibleTimestamp.self, forKey: .createdAt)
+            ?? container.decodeIfPresent(FlexibleTimestamp.self, forKey: .created_at)
+        self.seqOrder = try container.decodeIfPresent(Int.self, forKey: .seqOrder)
+            ?? container.decodeIfPresent(Int.self, forKey: .seq_order)
+    }
+}
+
 public struct RoomsResponseDTO: Decodable, Sendable {
     public struct Room: Decodable, Sendable {
         public let roomId: String
@@ -296,12 +372,16 @@ public struct RoomsResponseDTO: Decodable, Sendable {
         public let haltReason: String?
         public let haltedReason: String?
         public let activeChainId: String?
+        public let activeChainTokensUsed: Int?
+        public let activeChainTokenBudget: Int?
+        public let chainTokenBudget: Int?
         public let interruptRequested: Bool?
         public let inRoomHandoff: Bool?
         public let memberCount: Int?
         public let members: [String]?
         public let memberDetails: [RoomMemberDetailDTO]?
         public let messages: [RoomMessageDTO]?
+        public let ownerCards: [RoomOwnerCardDTO]?
 
         private enum CodingKeys: String, CodingKey {
             case roomId
@@ -322,12 +402,16 @@ public struct RoomsResponseDTO: Decodable, Sendable {
             case haltReason
             case haltedReason
             case activeChainId
+            case activeChainTokensUsed
+            case activeChainTokenBudget
+            case chainTokenBudget
             case interruptRequested
             case inRoomHandoff
             case memberCount
             case members
             case memberDetails
             case messages
+            case ownerCards
         }
 
         public init(from decoder: Decoder) throws {
@@ -351,12 +435,16 @@ public struct RoomsResponseDTO: Decodable, Sendable {
             self.haltReason = try container.decodeIfPresent(String.self, forKey: .haltReason)
             self.haltedReason = try container.decodeIfPresent(String.self, forKey: .haltedReason)
             self.activeChainId = try container.decodeIfPresent(String.self, forKey: .activeChainId)
+            self.activeChainTokensUsed = try? container.decodeIfPresent(Int.self, forKey: .activeChainTokensUsed)
+            self.activeChainTokenBudget = try? container.decodeIfPresent(Int.self, forKey: .activeChainTokenBudget)
+            self.chainTokenBudget = try? container.decodeIfPresent(Int.self, forKey: .chainTokenBudget)
             self.interruptRequested = try container.decodeIfPresent(Bool.self, forKey: .interruptRequested)
             self.inRoomHandoff = try container.decodeIfPresent(Bool.self, forKey: .inRoomHandoff)
             self.memberCount = try container.decodeIfPresent(Int.self, forKey: .memberCount)
             self.members = try container.decodeIfPresent([String].self, forKey: .members)
             self.memberDetails = try container.decodeIfPresent([RoomMemberDetailDTO].self, forKey: .memberDetails)
             self.messages = try container.decodeIfPresent([RoomMessageDTO].self, forKey: .messages)
+            self.ownerCards = try? container.decodeIfPresent([RoomOwnerCardDTO].self, forKey: .ownerCards)
         }
     }
 
@@ -440,18 +528,54 @@ public struct SendRoomMessageRequestDTO: Encodable, Sendable {
     public let turnSeq: Int?
     public let toBotId: String?
     public let attachments: [ChatAttachmentUploadDTO]?
+    public let sendMode: String?
+    public let resume: Bool?
 
     public init(
         content: String,
         turnSeq: Int? = nil,
         toBotId: String? = nil,
-        attachments: [ChatAttachmentDraft] = []
+        attachments: [ChatAttachmentDraft] = [],
+        sendMode: String? = nil,
+        resume: Bool? = nil
     ) {
         self.content = content
         self.turnSeq = turnSeq
         self.toBotId = toBotId
         self.attachments = attachments.isEmpty ? nil : attachments.map(ChatAttachmentUploadDTO.init)
+        self.sendMode = sendMode
+        self.resume = resume
     }
+}
+
+public struct StopRoomRequestDTO: Encodable, Sendable {
+    public let reason: String?
+    public let botId: String?
+
+    public init(reason: String? = nil, botId: String? = nil) {
+        self.reason = reason
+        self.botId = botId
+    }
+}
+
+public struct CommitRoomCardRequestDTO: Encodable, Sendable {
+    public let actionKind: String
+    public let optionId: String?
+    public let params: [String: String]?
+
+    public init(
+        actionKind: String,
+        optionId: String? = nil,
+        params: [String: String]? = nil
+    ) {
+        self.actionKind = actionKind
+        self.optionId = optionId
+        self.params = params?.isEmpty == false ? params : nil
+    }
+}
+
+public struct CommitRoomCardResponseDTO: Decodable, Sendable {
+    public let room: RoomsResponseDTO.Room?
 }
 
 public struct QaEvidenceListDTO: Decodable, Sendable {
@@ -753,6 +877,112 @@ enum SurfaceMapper {
         )
     }
 
+    static func roomOwnerCardOption(_ value: JsonValue, index: Int) -> RoomOwnerCardOption? {
+        guard case .object(let map) = value else { return nil }
+        let actionRaw = jsonString(map["actionKind"])
+            ?? jsonString(map["action_kind"])
+            ?? jsonString(map["action"])
+        guard let actionKind = RoomCardActionKind(wireValue: actionRaw) else { return nil }
+        let optionId = jsonString(map["optionId"])
+            ?? jsonString(map["option_id"])
+            ?? jsonString(map["id"])
+            ?? "\(actionKind.rawValue)-\(index)"
+        let rawLabel = jsonString(map["label"]) ?? jsonString(map["title"])
+        let label = rawLabel?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+            ? rawLabel!.trimmingCharacters(in: .whitespacesAndNewlines)
+            : actionKind.labelKo
+        let description = jsonString(map["description"])?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let botId = (jsonString(map["botId"]) ?? jsonString(map["bot_id"]))?.trimmingCharacters(in: .whitespacesAndNewlines)
+        var params: [String: String] = [:]
+        if case .object(let rawParams)? = map["params"] {
+            for (k, v) in rawParams {
+                if let str = jsonScalarString(v) {
+                    params[k] = str
+                }
+            }
+        }
+        return RoomOwnerCardOption(
+            optionId: optionId,
+            actionKind: actionKind,
+            label: label,
+            description: description?.isEmpty == false ? description : nil,
+            botId: botId?.isEmpty == false ? botId : nil,
+            params: params
+        )
+    }
+
+    static func parseRoomOwnerCardOptions(
+        optionsJson: String?,
+        directArray: [JsonValue]?
+    ) -> [RoomOwnerCardOption] {
+        let items: [JsonValue]
+        if let directArray {
+            items = directArray
+        } else if let raw = optionsJson?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !raw.isEmpty,
+                  let data = raw.data(using: .utf8),
+                  let decoded = try? JSONDecoder().decode(JsonValue.self, from: data)
+        {
+            switch decoded {
+            case .array(let arr):
+                items = arr
+            case .object(let obj):
+                if case .array(let arr)? = obj["options"] {
+                    items = arr
+                } else {
+                    items = []
+                }
+            default:
+                items = []
+            }
+        } else {
+            items = []
+        }
+        return items.enumerated().compactMap { idx, item in
+            roomOwnerCardOption(item, index: idx)
+        }
+    }
+
+    private static func jsonString(_ value: JsonValue?) -> String? {
+        guard case .string(let str)? = value else { return nil }
+        return str
+    }
+
+    private static func jsonScalarString(_ value: JsonValue) -> String? {
+        switch value {
+        case .string(let str): return str
+        case .int(let num): return String(num)
+        case .double(let num): return String(num)
+        case .bool(let flag): return flag ? "true" : "false"
+        case .null, .array, .object: return nil
+        }
+    }
+
+    static func roomOwnerCard(_ dto: RoomOwnerCardDTO, fallbackRoomId: String) -> RoomOwnerCard? {
+        let trimmedId = dto.cardId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedId.isEmpty else { return nil }
+        let options = parseRoomOwnerCardOptions(optionsJson: dto.optionsJson, directArray: dto.options)
+        return RoomOwnerCard(
+            cardId: trimmedId,
+            kind: RoomOwnerCardKind(wireValue: dto.kind),
+            roomId: dto.roomId?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+                ? dto.roomId!.trimmingCharacters(in: .whitespacesAndNewlines)
+                : fallbackRoomId,
+            chainId: dto.chainId ?? "",
+            reason: dto.reason ?? "",
+            botId: dto.botId?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false ? dto.botId : nil,
+            prompt: dto.prompt?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false ? dto.prompt : nil,
+            status: RoomOwnerCardStatus(wireValue: dto.status),
+            optionsJson: dto.optionsJson,
+            options: options,
+            expiresAt: dto.expiresAt?.date,
+            committedAction: dto.committedAction?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false ? dto.committedAction : nil,
+            committedRef: dto.committedRef?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false ? dto.committedRef : nil,
+            createdAt: dto.createdAt?.date,
+            seqOrder: dto.seqOrder ?? 0
+        )
+    }
+
     static func room(_ dto: RoomsResponseDTO.Room) -> RoomSummary {
         let memberIds = dto.members ?? (dto.memberDetails ?? []).map(\.botId)
         let details: [RoomMemberDetail]
@@ -766,9 +996,16 @@ enum SurfaceMapper {
             }
         }
         let messages = (dto.messages ?? []).map { roomMessage($0, fallbackRoomId: dto.roomId) }
+        let cards = (dto.ownerCards ?? [])
+            .compactMap { roomOwnerCard($0, fallbackRoomId: dto.roomId) }
+            .sorted { lhs, rhs in
+                if lhs.seqOrder != rhs.seqOrder { return lhs.seqOrder < rhs.seqOrder }
+                return lhs.cardId < rhs.cardId
+            }
         let resolvedCount = dto.memberCount ?? max(memberIds.count, details.count)
         let resolvedHops = dto.hopCount ?? dto.hops ?? 0
         let resolvedHaltReason = dto.haltReason ?? dto.haltedReason
+        let resolvedTokenBudget = dto.activeChainTokenBudget ?? dto.chainTokenBudget ?? 0
         return RoomSummary(
             id: dto.roomId,
             name: dto.name,
@@ -790,7 +1027,10 @@ enum SurfaceMapper {
             inRoomHandoff: dto.inRoomHandoff ?? false,
             members: memberIds,
             memberDetails: details,
-            messages: messages
+            messages: messages,
+            activeChainTokensUsed: dto.activeChainTokensUsed ?? 0,
+            activeChainTokenBudget: resolvedTokenBudget,
+            ownerCards: cards
         )
     }
 }

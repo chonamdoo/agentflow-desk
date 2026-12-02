@@ -49,7 +49,13 @@ interface SidebarBotRoom {
   readonly roomId: string;
   readonly name: string;
   readonly memberCount: number;
-  readonly activeChainStatus: "idle" | "running" | "halted_loop";
+  readonly activeChainStatus:
+    | "idle"
+    | "running"
+    | "completed"
+    | "halted"
+    | "archived"
+    | "halted_loop";
 }
 
 interface SidebarBotsData {

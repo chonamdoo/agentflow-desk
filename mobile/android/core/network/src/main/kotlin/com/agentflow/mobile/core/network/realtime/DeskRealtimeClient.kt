@@ -155,13 +155,17 @@ object DeskRealtimeEventParser {
                 )
             }
 
-            "room.halted", "room.halted_loop" -> {
+            "room.halted", "room.halted_loop", "room.halted_budget" -> {
                 val roomId = payload.optionalString("roomId") ?: return null
+                val defaultState = when (type) {
+                    "room.halted_loop" -> "HALTED_LOOP"
+                    "room.halted_budget" -> "HALTED_BUDGET"
+                    else -> "HALTED"
+                }
                 DeskRealtimeEvent.RoomHalted(
                     roomId = roomId,
                     chainId = payload.optionalString("chainId"),
-                    state = payload.optionalString("state")
-                        ?: if (type == "room.halted_loop") "HALTED_LOOP" else "HALTED",
+                    state = payload.optionalString("state") ?: defaultState,
                     reason = payload.optionalString("haltReason")
                         ?: payload.optionalString("reason")
                         ?: payload.optionalString("haltedReason"),

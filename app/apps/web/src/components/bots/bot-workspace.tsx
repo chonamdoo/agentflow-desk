@@ -212,11 +212,49 @@ export interface BotRosterItem {
   }>;
 }
 
+export type BotRoomChainStatus =
+  | "idle"
+  | "running"
+  | "completed"
+  | "halted"
+  | "archived"
+  | "halted_loop";
+
+export type RoomOwnerCardKind =
+  | "ask_owner"
+  | "halted_loop"
+  | "halted_budget"
+  | "action_proposal";
+
+export type RoomOwnerCardStatus = "pending" | "committed" | "dismissed" | "expired";
+
+export interface RoomOwnerCard {
+  readonly cardId: string;
+  readonly kind: RoomOwnerCardKind | string;
+  readonly roomId: string;
+  readonly chainId: string;
+  readonly reason: string;
+  readonly botId?: string | null;
+  readonly prompt?: string | null;
+  readonly status?: RoomOwnerCardStatus | string | null;
+  readonly optionsJson?: string | null;
+  readonly expiresAt?: number | null;
+  readonly committedAction?: string | null;
+  readonly committedRef?: string | null;
+  readonly createdAt: number;
+  readonly seqOrder: number;
+}
+
 export interface BotRoomSummary {
   roomId: string;
   name: string;
   memberCount: number;
-  activeChainStatus: "idle" | "running" | "halted_loop";
+  activeChainStatus: BotRoomChainStatus;
+  state?: string;
+  activeChainTokensUsed?: number;
+  activeChainTokenBudget?: number;
+  chainTokenBudget?: number;
+  ownerCards?: readonly RoomOwnerCard[];
 }
 
 export interface WorkspaceLinkItem {
@@ -323,9 +361,40 @@ function mapComputerStateToFsm(state: BotRosterItem["computerState"]): BotComput
   return "HANDBACK_VERIFIED";
 }
 
-function mapRoomStatusToFsm(status: BotRoomSummary["activeChainStatus"]): RoomState {
+export function isBudgetHaltedRoom(
+  room: Pick<BotRoomSummary, "activeChainStatus" | "state">,
+): boolean {
+  return room.state?.trim().toUpperCase() === "HALTED_BUDGET";
+}
+
+export function isHaltedRoom(
+  room: Pick<BotRoomSummary, "activeChainStatus" | "state">,
+): boolean {
+  if (room.activeChainStatus === "halted" || room.activeChainStatus === "halted_loop") {
+    return true;
+  }
+  const normalizedState = room.state?.trim().toUpperCase() ?? "";
+  return (
+    normalizedState === "HALTED_LOOP" ||
+    normalizedState === "HALTED_BUDGET" ||
+    normalizedState === "ESTOPPED" ||
+    normalizedState === "HALTED"
+  );
+}
+
+export function mapRoomStatusToFsm(
+  status: BotRoomChainStatus,
+  state?: string,
+): RoomState {
+  const normalizedState = state?.trim().toUpperCase() ?? "";
+  if (normalizedState === "HALTED_BUDGET") return "HALTED_BUDGET";
+  if (normalizedState === "HALTED_LOOP") return "HALTED_LOOP";
+  if (normalizedState === "ESTOPPED") return "ESTOPPED";
+  if (normalizedState === "AWAITING_OWNER") return "AWAITING_OWNER";
+  if (normalizedState === "ROUTING") return "ROUTING";
+  if (normalizedState === "TURN_ACTIVE") return "TURN_ACTIVE";
   if (status === "running") return "TURN_ACTIVE";
-  if (status === "halted_loop") return "HALTED_LOOP";
+  if (status === "halted" || status === "halted_loop") return "HALTED_LOOP";
   return "IDLE";
 }
 
@@ -480,13 +549,73 @@ const WALL_STAGES: ReadonlyArray<{ readonly code: string; readonly label: string
 ];
 
 const ROOM_CHAIN_META: Record<
-  BotRoomSummary["activeChainStatus"],
-  { tone: ToneKey; label: string; glyph: "idle" | "working" | "blocked" }
+  BotRoomChainStatus,
+  { tone: ToneKey; label: string; glyph: "idle" | "working" | "blocked" | "done" }
 > = {
   idle: { tone: "idle", label: "대기", glyph: "idle" },
   running: { tone: "running", label: "대화 중", glyph: "working" },
+  completed: { tone: "done", label: "완료", glyph: "done" },
+  halted: { tone: "taint", label: "중단됨", glyph: "blocked" },
   halted_loop: { tone: "taint", label: "반복 중단", glyph: "blocked" },
+  archived: { tone: "idle", label: "보관됨", glyph: "idle" },
 };
+
+export function resolveRoomChainMeta(
+  room: Pick<BotRoomSummary, "activeChainStatus" | "state">,
+): { tone: ToneKey; label: string; glyph: "idle" | "working" | "blocked" | "done" } {
+  const normalizedState = room.state?.trim().toUpperCase() ?? "";
+  if (normalizedState === "HALTED_BUDGET") {
+    return { tone: "taint", label: "예산 중단", glyph: "blocked" };
+  }
+  if (normalizedState === "HALTED_LOOP") {
+    return { tone: "taint", label: "반복 중단", glyph: "blocked" };
+  }
+  if (normalizedState === "ESTOPPED") {
+    return { tone: "failed", label: "전체 정지", glyph: "blocked" };
+  }
+  if (normalizedState === "AWAITING_OWNER") {
+    return { tone: "needs", label: "확인 필요", glyph: "working" };
+  }
+  return ROOM_CHAIN_META[room.activeChainStatus] ?? ROOM_CHAIN_META.idle;
+}
+
+export function formatOwnerCardKindKo(kind: string): string {
+  switch (kind) {
+    case "ask_owner":
+      return "확인 요청";
+    case "halted_loop":
+      return "반복 중단";
+    case "halted_budget":
+      return "예산 중단";
+    case "action_proposal":
+      return "다음 작업 제안";
+    default:
+      return "그룹 알림";
+  }
+}
+
+export function formatOwnerCardStatusKo(
+  card: Pick<RoomOwnerCard, "status" | "expiresAt">,
+  nowMs: number = Date.now(),
+): { label: string; tone: ToneKey; settled: boolean } {
+  const normalized = card.status?.trim().toLowerCase() ?? "pending";
+  if (normalized === "committed") {
+    return { label: "실행됨", tone: "done", settled: true };
+  }
+  if (normalized === "dismissed") {
+    return { label: "취소됨", tone: "idle", settled: true };
+  }
+  if (normalized === "expired") {
+    return { label: "만료됨", tone: "refusal", settled: true };
+  }
+  if (typeof card.expiresAt === "number" && card.expiresAt > 0) {
+    const expiresMs = card.expiresAt < 10_000_000_000 ? card.expiresAt * 1000 : card.expiresAt;
+    if (nowMs >= expiresMs) {
+      return { label: "만료됨", tone: "refusal", settled: true };
+    }
+  }
+  return { label: "대기 중", tone: "needs", settled: false };
+}
 
 function mapRunStateMeta(state: string): {
   tone: ToneKey;
@@ -2569,25 +2698,39 @@ export function BotWorkspace({
           </section>
         ) : null}
 
-        {selectedView === "room" && activeRoom ? (
+        {selectedView === "room" && activeRoom ? (() => {
+          const activeRoomMeta = resolveRoomChainMeta(activeRoom);
+          const activeRoomHalted = isHaltedRoom(activeRoom);
+          const activeRoomBudgetHalted = isBudgetHaltedRoom(activeRoom);
+          const effectiveTokenBudget =
+            activeRoom.activeChainTokenBudget ?? activeRoom.chainTokenBudget ?? 0;
+          const effectiveTokensUsed = activeRoom.activeChainTokensUsed ?? 0;
+          const roomOwnerCards = activeRoom.ownerCards ?? [];
+          return (
           <section data-testid="room-thread-view" className="flex flex-col gap-3">
             <header className="flex flex-wrap items-center justify-between gap-2 rounded-[12px] border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] p-3.5 shadow-[inset_0_1px_0_var(--hl,oklch(1_0_0/7%))]">
               <div>
                 <h2 className="text-[15.5px] font-semibold text-foreground">{activeRoom.name}</h2>
                 <p className="mt-0.5 text-[11.5px] text-muted-foreground">
-                  참여 봇 {activeRoom.memberCount}명 ·{" "}
-                  {ROOM_CHAIN_META[activeRoom.activeChainStatus].label}
+                  참여 봇 {activeRoom.memberCount}명 · {activeRoomMeta.label}
                 </p>
               </div>
               <div className="flex flex-wrap items-center gap-1.5">
-                <ToneBadge
-                  tone={ROOM_CHAIN_META[activeRoom.activeChainStatus].tone}
-                  glyph={ROOM_CHAIN_META[activeRoom.activeChainStatus].glyph}
-                >
-                  {ROOM_CHAIN_META[activeRoom.activeChainStatus].label}
+                <ToneBadge tone={activeRoomMeta.tone} glyph={activeRoomMeta.glyph}>
+                  {activeRoomMeta.label}
                 </ToneBadge>
+                {effectiveTokenBudget > 0 ? (
+                  <ToneBadge
+                    tone={activeRoomBudgetHalted ? "taint" : "idle"}
+                    glyph={activeRoomBudgetHalted ? "blocked" : "idle"}
+                    testId="room-token-budget-badge"
+                  >
+                    토큰 {effectiveTokensUsed.toLocaleString()} /{" "}
+                    {effectiveTokenBudget.toLocaleString()}
+                  </ToneBadge>
+                ) : null}
                 <ToneBadge tone="taint" glyph="alert" testId="room-taint-indicator">
-                  {activeRoom.activeChainStatus === "halted_loop"
+                  {activeRoomHalted
                     ? "오염 전파 · 권한을 초안까지로 내림"
                     : "오염 0 · 권한 상한 없음"}
                 </ToneBadge>
@@ -2609,7 +2752,8 @@ export function BotWorkspace({
             >
               {ROOM_STATE_ORDER.map((roomState) => {
                 const meta = ROOM_STATES[roomState];
-                const isCurrent = mapRoomStatusToFsm(activeRoom.activeChainStatus) === roomState;
+                const isCurrent =
+                  mapRoomStatusToFsm(activeRoom.activeChainStatus, activeRoom.state) === roomState;
                 return (
                   <span
                     key={roomState}
@@ -2691,19 +2835,72 @@ export function BotWorkspace({
               );
             })()}
 
-            {activeRoom.activeChainStatus === "halted_loop" ? (
+            {activeRoomHalted ? (
               <div style={toneSurfaceStyle("taint")} className="rounded-[12px] p-3.5 text-xs">
                 <p
                   className="flex items-center gap-1.5 font-semibold"
                   style={{ color: TONE_VARS.taint }}
                 >
                   <StatusGlyph kind="alert" className="size-4" />
-                  <span>외부 입력 감지 · 승인 상한 제한됨</span>
+                  <span>
+                    {activeRoomBudgetHalted
+                      ? "토큰 예산 한도 도달 · 대화 일시 중단됨"
+                      : "외부 입력 감지 · 승인 상한 제한됨"}
+                  </span>
                 </p>
                 <p className="mt-1 text-foreground/80">
-                  외부 입력 또는 반복 한계 감지로 그룹 대화가 종료되었습니다. 모든 외부 발송과
-                  프로젝트 작업 맡기기는 실행 전 반드시 확인합니다.
+                  {activeRoomBudgetHalted
+                    ? "체인 토큰 예산 한도에 도달해 그룹 대화가 멈췄습니다. 데스크톱 또는 모바일에서 확인 후 이어갈 수 있습니다."
+                    : "외부 입력 또는 반복 한계 감지로 그룹 대화가 종료되었습니다. 모든 외부 발송과 프로젝트 작업 맡기기는 실행 전 반드시 확인합니다."}
                 </p>
+              </div>
+            ) : null}
+
+            {roomOwnerCards.length > 0 ? (
+              <div
+                data-testid="room-owner-cards"
+                className="flex flex-col gap-2 rounded-[12px] border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] p-3"
+              >
+                <p className="text-[10.5px] font-bold tracking-[0.06em] text-muted-foreground">
+                  확인 및 제안 카드 ({roomOwnerCards.length})
+                </p>
+                <ul className="flex flex-col gap-2">
+                  {roomOwnerCards.map((card) => {
+                    const statusMeta = formatOwnerCardStatusKo(card);
+                    return (
+                      <li
+                        key={card.cardId}
+                        data-testid={`room-owner-card-${card.cardId}`}
+                        data-card-kind={card.kind}
+                        data-card-settled={statusMeta.settled ? "true" : "false"}
+                        className="rounded-[10px] border border-[var(--line,var(--border))] bg-[var(--sunk,var(--panel))] p-2.5 text-xs"
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-1.5">
+                          <span className="font-semibold text-foreground">
+                            {formatOwnerCardKindKo(card.kind)}
+                          </span>
+                          <ToneBadge
+                            tone={statusMeta.tone}
+                            glyph={statusMeta.settled ? "done" : "needs"}
+                          >
+                            {statusMeta.label}
+                          </ToneBadge>
+                        </div>
+                        {card.prompt ? (
+                          <p className="mt-1 text-foreground/90">{card.prompt}</p>
+                        ) : null}
+                        {card.reason ? (
+                          <p className="mt-0.5 text-[11px] text-muted-foreground">{card.reason}</p>
+                        ) : null}
+                        {card.committedRef ? (
+                          <p className="mt-1 font-mono text-[10.5px] text-muted-foreground">
+                            결과 참조: {card.committedRef}
+                          </p>
+                        ) : null}
+                      </li>
+                    );
+                  })}
+                </ul>
               </div>
             ) : null}
 
@@ -2722,8 +2919,7 @@ export function BotWorkspace({
                         {cond.label}
                       </dt>
                       <dd className="font-mono text-foreground">
-                        {cond.id === "duplicate_edge" &&
-                        activeRoom.activeChainStatus === "halted_loop"
+                        {cond.id === "duplicate_edge" && activeRoomHalted
                           ? "종료됨"
                           : cond.limit}
                       </dd>
@@ -2747,9 +2943,7 @@ export function BotWorkspace({
                   <dt className="text-muted-foreground">외부 입력 감시</dt>
                   <dd className="text-foreground">자동 보호</dd>
                   <dt className="text-muted-foreground">상태</dt>
-                  <dd className="text-foreground">
-                    {ROOM_CHAIN_META[activeRoom.activeChainStatus].label}
-                  </dd>
+                  <dd className="text-foreground">{activeRoomMeta.label}</dd>
                 </dl>
               </details>
             </div>
@@ -2782,7 +2976,8 @@ export function BotWorkspace({
               현재 작업을 안전하게 넘깁니다
             </div>
           </section>
-        ) : null}
+          );
+        })() : null}
       </div>
 
       {inspectorOpen && activeBot ? (

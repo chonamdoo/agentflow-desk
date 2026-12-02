@@ -587,11 +587,17 @@ fun AgentFlowAppShell(
                         onRemoveAttachment = roomThreadViewModel::removeAttachment,
                         onAttachmentError = roomThreadViewModel::reportAttachmentError,
                         onInsertMention = roomThreadViewModel::insertMention,
-                        onSendMessage = roomThreadViewModel::sendMessage,
+                        onSendMessage = { roomThreadViewModel.sendMessage() },
+                        onSelectSendMode = roomThreadViewModel::selectSendMode,
+                        onResumeRoom = roomThreadViewModel::resumeRoom,
+                        onCommitOwnerCard = { card, actionKind, optionId, params ->
+                            roomThreadViewModel.commitOwnerCard(card, actionKind, optionId, params)
+                        },
                         onUpdateRoom = { nextName, nextBotIds, nextMode ->
                             roomThreadViewModel.updateRoom(nextName, nextBotIds, nextMode)
                         },
                         onStopRoom = { roomThreadViewModel.stopRoom() },
+                        onStopBot = { botId -> roomThreadViewModel.stopRoom(botId = botId) },
                         onRetry = roomThreadViewModel::refresh,
                         onBack = ::pop,
                     )

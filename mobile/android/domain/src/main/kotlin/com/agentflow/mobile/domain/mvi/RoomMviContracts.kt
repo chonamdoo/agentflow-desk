@@ -4,7 +4,9 @@ import androidx.compose.runtime.Immutable
 import com.agentflow.mobile.core.model.ChatAttachmentDraft
 import com.agentflow.mobile.core.model.DeskRealtimeEvent
 import com.agentflow.mobile.core.model.RoomMessage
+import com.agentflow.mobile.core.model.RoomOwnerCard
 import com.agentflow.mobile.core.model.RoomProgressState
+import com.agentflow.mobile.core.model.RoomSendMode
 import com.agentflow.mobile.core.model.RoomSummary
 import kotlinx.collections.immutable.ImmutableList
 import kotlinx.collections.immutable.ImmutableSet
@@ -25,6 +27,8 @@ data class RoomThreadUiState(
     val isCreating: Boolean = false,
     val composerInput: String = "",
     val attachments: ImmutableList<ChatAttachmentDraft> = persistentListOf(),
+    val selectedSendMode: RoomSendMode = RoomSendMode.STEER,
+    val committingCardIds: ImmutableSet<String> = persistentSetOf(),
     val errorMessage: String? = null,
     val activeProgress: RoomProgressState? = null,
     val awaitingReplySinceMs: Long? = null,
@@ -95,6 +99,43 @@ object RoomThreadReducer {
 
     fun editInput(state: RoomThreadUiState, input: String): RoomThreadUiState =
         state.copy(composerInput = input, errorMessage = null)
+
+    fun selectSendMode(state: RoomThreadUiState, mode: RoomSendMode): RoomThreadUiState =
+        state.copy(selectedSendMode = mode)
+
+    fun canCommitCard(
+        state: RoomThreadUiState,
+        card: RoomOwnerCard,
+        nowEpochMs: Long,
+    ): Boolean {
+        if (card.cardId in state.committingCardIds) return false
+        return card.isActionable(nowEpochMs)
+    }
+
+    fun cardCommitStarted(state: RoomThreadUiState, cardId: String): RoomThreadUiState =
+        state.copy(
+            committingCardIds = (state.committingCardIds + cardId).toImmutableSet(),
+            errorMessage = null,
+        )
+
+    fun cardCommitSucceeded(
+        state: RoomThreadUiState,
+        cardId: String,
+        updatedRoom: RoomSummary,
+    ): RoomThreadUiState =
+        loaded(state, updatedRoom).copy(
+            committingCardIds = (state.committingCardIds - cardId).toImmutableSet(),
+        )
+
+    fun cardCommitFailed(
+        state: RoomThreadUiState,
+        cardId: String,
+        message: String,
+    ): RoomThreadUiState =
+        state.copy(
+            committingCardIds = (state.committingCardIds - cardId).toImmutableSet(),
+            errorMessage = message,
+        )
 
     fun addAttachment(state: RoomThreadUiState, attachment: ChatAttachmentDraft): RoomThreadUiState {
         if (state.attachments.size >= ChatAttachmentDraft.MAX_ATTACHMENTS) {

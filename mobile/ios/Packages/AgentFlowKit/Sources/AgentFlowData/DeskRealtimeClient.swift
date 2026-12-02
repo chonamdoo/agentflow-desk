@@ -168,11 +168,16 @@ public enum DeskRealtimeFrameParser {
                 turnSeq: body.turnSeq,
                 hopCount: body.hopCount ?? body.hops
             )
-        case "room.halted", "room.halted_loop":
+        case "room.halted", "room.halted_loop", "room.halted_budget":
             guard let body = decodePayload(RoomHaltedEventPayload.self, from: payload, decoder: decoder) else {
                 return nil
             }
-            let defaultState = type == "room.halted_loop" ? "HALTED_LOOP" : "HALTED"
+            let defaultState: String
+            switch type {
+            case "room.halted_loop": defaultState = "HALTED_LOOP"
+            case "room.halted_budget": defaultState = "HALTED_BUDGET"
+            default: defaultState = "HALTED"
+            }
             return .roomHalted(
                 roomId: body.roomId,
                 state: body.state ?? defaultState,

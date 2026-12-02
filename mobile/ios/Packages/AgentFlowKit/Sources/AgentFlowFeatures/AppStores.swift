@@ -369,20 +369,22 @@ public final class AppStores {
                         notifyIfUnauthorized(error)
                         dispatch(.loadFailed(Self.errorMessage(error)))
                     }
-                case .postMessage(let roomId, let content, let turnSeq, let targetBotId, let attachments):
+                case .postMessage(let roomId, let content, let turnSeq, let targetBotId, let attachments, let sendMode, let resume):
                     do {
                         let room = try await botRepo.sendRoomMessage(
                             roomId: roomId,
                             content: content,
                             turnSeq: turnSeq,
                             targetBotId: targetBotId,
-                            attachments: attachments
+                            attachments: attachments,
+                            sendMode: sendMode,
+                            resume: resume
                         )
                         dispatch(.messageSent(room))
                         await MainActor.run { botsStore.send(.roomUpserted(room)) }
                     } catch {
                         notifyIfUnauthorized(error)
-                        dispatch(.sendFailed(Self.errorMessage(error)))
+                        dispatch(.sendFailed(Self.roomErrorMessage(error)))
                     }
                 case .postStop(let roomId):
                     do {
@@ -391,7 +393,31 @@ public final class AppStores {
                         await MainActor.run { botsStore.send(.roomUpserted(room)) }
                     } catch {
                         notifyIfUnauthorized(error)
-                        dispatch(.stopFailed(Self.errorMessage(error)))
+                        dispatch(.stopFailed(Self.roomErrorMessage(error)))
+                    }
+                case .postStopBot(let roomId, let botId):
+                    do {
+                        let room = try await botRepo.stopRoom(roomId: roomId, botId: botId)
+                        dispatch(.roomStopped(room))
+                        await MainActor.run { botsStore.send(.roomUpserted(room)) }
+                    } catch {
+                        notifyIfUnauthorized(error)
+                        dispatch(.stopFailed(Self.roomErrorMessage(error)))
+                    }
+                case .postCommitCard(let roomId, let cardId, let actionKind, let optionId, let params):
+                    do {
+                        let room = try await botRepo.commitRoomCard(
+                            roomId: roomId,
+                            cardId: cardId,
+                            actionKind: actionKind,
+                            optionId: optionId,
+                            params: params
+                        )
+                        dispatch(.ownerCardCommitted(cardId: cardId, room: room))
+                        await MainActor.run { botsStore.send(.roomUpserted(room)) }
+                    } catch {
+                        notifyIfUnauthorized(error)
+                        dispatch(.ownerCardCommitFailed(cardId: cardId, message: Self.roomErrorMessage(error)))
                     }
                 case .patchRoom(let roomId, let name, let botIds, let mode):
                     do {
@@ -729,6 +755,26 @@ public final class AppStores {
             return domainError.userFacingMessageKo
         }
         return error.localizedDescription
+    }
+
+    private static func roomErrorMessage(_ error: Error) -> String {
+        if case DomainError.serverRefused(let code, _) = error {
+            switch code {
+            case "card_already_settled":
+                return "이미 처리된 카드입니다."
+            case "card_expired":
+                return "만료된 카드입니다."
+            case "card_not_found":
+                return "해당 카드를 찾을 수 없습니다."
+            case "bot_not_turn_owner":
+                return "현재 응답 중인 봇이 아니어서 멈출 수 없습니다."
+            case "mobile_readonly", "mobile_forbidden", "mobile_scope_denied":
+                return "보기 전용 기기에서는 실행할 수 없습니다."
+            default:
+                break
+            }
+        }
+        return errorMessage(error)
     }
 
     public var isHardwareSecureEnclaveAvailable: Bool {
