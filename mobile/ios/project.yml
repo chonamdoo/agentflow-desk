@@ -33,7 +33,7 @@ targets:
       properties:
         CFBundleDisplayName: AgentFlow
         CFBundleShortVersionString: "1.0.0"
-        CFBundleVersion: "9"
+        CFBundleVersion: "10"
         UISupportedInterfaceOrientations~ipad:
           - UIInterfaceOrientationPortrait
           - UIInterfaceOrientationPortraitUpsideDown

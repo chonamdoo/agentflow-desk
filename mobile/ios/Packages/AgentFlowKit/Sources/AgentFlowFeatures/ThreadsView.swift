@@ -181,38 +181,30 @@ public struct ThreadsView: View {
                         )
                     } else {
                         ForEach(state.rooms) { room in
-                            let roomEntries = WorkingCardMapper.roomEntries(for: room, bots: state.bots)
                             Button {
                                 onOpenRoom?(room)
                             } label: {
-                                if !roomEntries.isEmpty {
-                                    WorkingRoomStackView(
-                                        roomName: room.name,
-                                        entries: roomEntries
-                                    )
-                                } else {
-                                    HStack(spacing: AgentFlowSpace.u3) {
-                                        VStack(alignment: .leading, spacing: 4) {
-                                            Text(room.name)
-                                                .font(AgentFlowFont.ui.weight(.semibold))
-                                                .foregroundStyle(palette.fg)
-                                            Text(room.metaLine)
-                                                .font(AgentFlowFont.xxs)
-                                                .foregroundStyle(palette.fg3)
-                                        }
-                                        Spacer(minLength: 0)
-                                        StatusPill(
-                                            text: UserFacingCopy.roomStateLabelKo(room.state),
-                                            tone: room.statusTone
-                                        )
-                                        Image(systemName: "chevron.right")
-                                            .font(.system(size: 12, weight: .semibold))
-                                            .foregroundStyle(palette.fg4)
+                                HStack(spacing: AgentFlowSpace.u3) {
+                                    VStack(alignment: .leading, spacing: 4) {
+                                        Text(room.name)
+                                            .font(AgentFlowFont.ui.weight(.semibold))
+                                            .foregroundStyle(palette.fg)
+                                        Text(room.metaLine)
+                                            .font(AgentFlowFont.xxs)
+                                            .foregroundStyle(palette.fg3)
                                     }
-                                    .padding(13)
-                                    .frame(maxWidth: .infinity, minHeight: 56, alignment: .leading)
-                                    .agentFlowCard()
+                                    Spacer(minLength: 0)
+                                    StatusPill(
+                                        text: UserFacingCopy.roomStateLabelKo(room.state),
+                                        tone: room.statusTone
+                                    )
+                                    Image(systemName: "chevron.right")
+                                        .font(.system(size: 12, weight: .semibold))
+                                        .foregroundStyle(palette.fg4)
                                 }
+                                .padding(13)
+                                .frame(maxWidth: .infinity, minHeight: 56, alignment: .leading)
+                                .agentFlowCard()
                             }
                             .buttonStyle(TactileCardButtonStyle())
                             .accessibilityIdentifier("threads-room-row-\(room.id)")
@@ -1357,7 +1349,14 @@ public enum WorkingCardMapper {
     ) -> [WorkingCardModel] {
         let normalizedState = room.state.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard normalizedState == "active" || normalizedState == "running" else { return [] }
-        let relevantBots = bots.filter { $0.state == .working || $0.state == .paused || $0.state == .blocked }
+        let candidateBots: [BotSummary]
+        if !room.members.isEmpty {
+            let botsById = Dictionary(uniqueKeysWithValues: bots.map { ($0.id, $0) })
+            candidateBots = room.members.compactMap { botsById[$0] }
+        } else {
+            candidateBots = bots
+        }
+        let relevantBots = candidateBots.filter { $0.state == .working || $0.state == .paused || $0.state == .blocked }
         guard !relevantBots.isEmpty else { return [] }
 
         return relevantBots.map { bot in

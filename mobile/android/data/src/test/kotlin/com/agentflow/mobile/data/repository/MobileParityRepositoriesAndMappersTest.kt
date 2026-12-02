@@ -405,6 +405,45 @@ class MobileParityRepositoriesAndMappersTest {
         assertEquals("도구 · command_execution", mappedRoomMsg.toolEvents[0].badgeLabelKo)
         assertEquals("git diff", mappedRoomMsg.toolEvents[0].detail)
 
+        val roomPayloadWithNullHop = json.parseToJsonElement(
+            """
+            {
+              "room": {
+                "roomId": "room-null-hop",
+                "name": "딥 드릴",
+                "mode": "pipeline",
+                "state": "AWAITING_OWNER",
+                "turnSeq": 2,
+                "maxHops": 6,
+                "members": ["b1", "b2"],
+                "messages": [
+                  {
+                    "msgId": "rmsg-u1",
+                    "roomId": "room-null-hop",
+                    "originClass": "owner",
+                    "bodyText": "새 아이템 고민중",
+                    "hop": null,
+                    "seqOrder": 0,
+                    "status": null,
+                    "turnSeq": 1,
+                    "toolEvents": []
+                  }
+                ]
+              }
+            }
+            """.trimIndent(),
+        ).jsonObject
+        val decodedRoom = DeskMappers.decodeRoomPayload(roomPayloadWithNullHop)
+        assertEquals("awaiting_owner", decodedRoom.chainStatus)
+        assertEquals(false, decodedRoom.isRunning)
+        assertEquals(true, decodedRoom.isAwaitingOwner)
+        assertEquals("확인 대기", decodedRoom.stateLabelKo)
+        assertEquals(2, decodedRoom.effectiveHopCount)
+        assertEquals(1, decodedRoom.messages.size)
+        assertEquals(0, decodedRoom.messages[0].hop)
+        assertEquals("done", decodedRoom.messages[0].status)
+        assertEquals("새 아이템 고민중", decodedRoom.messages[0].content)
+
         val api = object : StubApiService() {
             override suspend fun getBotMessages(
                 botId: String,

@@ -443,7 +443,7 @@ private fun RoomHeaderSection(
             StatusPill(room.stateLabelKo, room.stateTone)
             StatusPill(room.modeLabelKo, tokens.fg2)
             if (room.maxHops > 0) {
-                MonoTag("${room.hopCount}/${room.maxHops}단계")
+                MonoTag("${room.effectiveHopCount}/${room.maxHops}단계")
             }
         }
         if (participants.isNotEmpty()) {

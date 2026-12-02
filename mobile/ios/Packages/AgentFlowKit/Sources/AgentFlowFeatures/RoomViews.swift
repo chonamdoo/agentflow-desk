@@ -509,7 +509,7 @@ public struct RoomDetailView: View {
                     .background(Capsule(style: .continuous).fill(tint.opacity(0.15)))
                     .overlay(Capsule(style: .continuous).strokeBorder(tint.opacity(0.32), lineWidth: 1))
                 Spacer(minLength: 0)
-                Text("단계 \(room.hopCount)/\(room.maxHops)")
+                Text("단계 \(room.hopCount > 0 ? room.hopCount : room.turnSeq)/\(room.maxHops)")
                     .font(AgentFlowFont.monoXxs)
                     .foregroundStyle(palette.fg3)
             }

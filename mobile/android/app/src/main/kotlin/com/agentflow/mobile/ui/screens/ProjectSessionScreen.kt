@@ -143,7 +143,7 @@ fun ProjectSessionScreen(
             items(state.messages.size, key = { state.messages[it].messageId }) { index ->
                 SessionMessageRow(state.messages[index])
             }
-            if (session?.isActiveTurn == true) {
+            if (session?.isActiveTurn == true || !state.liveProgressLabel.isNullOrBlank()) {
                 item(key = "active-turn-indicator") {
                     DsCard {
                         Row(
@@ -156,7 +156,7 @@ fun ProjectSessionScreen(
                                 color = tokens.running,
                             )
                             Text(
-                                "응답을 생성하고 있습니다…",
+                                state.liveProgressLabel?.takeIf { it.isNotBlank() } ?: "응답을 생성하고 있습니다…",
                                 style = MaterialTheme.typography.bodyMedium,
                                 color = tokens.fg2,
                             )

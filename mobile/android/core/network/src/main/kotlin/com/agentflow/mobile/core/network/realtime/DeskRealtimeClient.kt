@@ -36,7 +36,10 @@ import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 
 object DeskRealtimeEventParser {
-    private val json = Json { ignoreUnknownKeys = true }
+    private val json = Json {
+        ignoreUnknownKeys = true
+        coerceInputValues = true
+    }
 
     fun parseFrame(
         rawJson: String,

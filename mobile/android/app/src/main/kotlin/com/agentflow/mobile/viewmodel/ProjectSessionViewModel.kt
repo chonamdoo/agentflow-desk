@@ -5,9 +5,11 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.agentflow.mobile.core.model.ChatAttachmentDraft
 import com.agentflow.mobile.core.model.ChatModelOption
+import com.agentflow.mobile.core.model.DeskRealtimeEvent
 import com.agentflow.mobile.core.model.ProjectSessionDetail
 import com.agentflow.mobile.core.model.ProjectSessionMessage
 import com.agentflow.mobile.core.model.ProjectSessionSummary
+import com.agentflow.mobile.domain.repository.DeskRealtimeRepository
 import com.agentflow.mobile.domain.repository.ProjectSessionRepository
 import dagger.hilt.android.lifecycle.HiltViewModel
 import javax.inject.Inject
@@ -36,20 +38,26 @@ data class ProjectSessionUiState(
     val selectedModel: ChatModelOption? = null,
     val isLoading: Boolean = false,
     val isSending: Boolean = false,
+    val liveProgressLabel: String? = null,
     val errorMessage: String? = null,
 )
 
 @HiltViewModel
 class ProjectSessionViewModel internal constructor(
     private val repository: ProjectSessionRepository,
+    private val realtimeRepository: DeskRealtimeRepository? = null,
     private val activePollIntervalMs: Long = ACTIVE_POLL_INTERVAL_MS,
     private val idlePollIntervalMs: Long = IDLE_POLL_INTERVAL_MS,
     private val maxActivePolls: Int = MAX_ACTIVE_POLLS,
 ) : ViewModel() {
 
     @Inject
-    constructor(repository: ProjectSessionRepository) : this(
+    constructor(
+        repository: ProjectSessionRepository,
+        realtimeRepository: DeskRealtimeRepository,
+    ) : this(
         repository = repository,
+        realtimeRepository = realtimeRepository,
         activePollIntervalMs = ACTIVE_POLL_INTERVAL_MS,
         idlePollIntervalMs = IDLE_POLL_INTERVAL_MS,
         maxActivePolls = MAX_ACTIVE_POLLS,
@@ -63,6 +71,7 @@ class ProjectSessionViewModel internal constructor(
 
     private var loadJob: Job? = null
     private var pollJob: Job? = null
+    private var realtimeJob: Job? = null
     private var visibleSessionId: String? = null
     private var nextSendId: Long = 0L
     private var activeSendId: Long? = null
@@ -85,6 +94,8 @@ class ProjectSessionViewModel internal constructor(
             activeSendId = null
             pollJob?.cancel()
             pollJob = null
+            realtimeJob?.cancel()
+            realtimeJob = null
             ProjectSessionUiState(
                 sessionId = sessionId,
                 projectName = projectName,
@@ -92,6 +103,7 @@ class ProjectSessionViewModel internal constructor(
                 isLoading = true,
             )
         }
+        ensureRealtime(sessionId)
         loadInternal(sessionId)
     }
 
@@ -102,6 +114,8 @@ class ProjectSessionViewModel internal constructor(
         loadJob = null
         pollJob?.cancel()
         pollJob = null
+        realtimeJob?.cancel()
+        realtimeJob = null
     }
 
     fun setVisible(sessionId: String, visible: Boolean) {
@@ -112,10 +126,42 @@ class ProjectSessionViewModel internal constructor(
                 loadJob = null
                 pollJob?.cancel()
                 pollJob = null
+                realtimeJob?.cancel()
+                realtimeJob = null
             }
         } else if (visibleSessionId != sessionId && mutableState.value.sessionId == sessionId) {
             visibleSessionId = sessionId
+            ensureRealtime(sessionId)
             loadInternal(sessionId)
+        }
+    }
+
+    private fun ensureRealtime(sessionId: String) {
+        val rt = realtimeRepository ?: return
+        if (realtimeJob?.isActive == true && visibleSessionId == sessionId) return
+        realtimeJob?.cancel()
+        realtimeJob = viewModelScope.launch {
+            rt.observeEvents().collect { event ->
+                if (visibleSessionId != sessionId || mutableState.value.sessionId != sessionId) return@collect
+                when (event) {
+                    is DeskRealtimeEvent.AgentTurnProgress -> {
+                        if (event.sessionId == sessionId) {
+                            val label = event.label.trim().takeIf { it.isNotEmpty() }
+                            mutableState.value = mutableState.value.copy(
+                                liveProgressLabel = label ?: mutableState.value.liveProgressLabel,
+                            )
+                            ensurePolling(sessionId, forceActive = true)
+                        }
+                    }
+                    is DeskRealtimeEvent.AgentTurnTerminal -> {
+                        if (event.sessionId == sessionId) {
+                            mutableState.value = mutableState.value.copy(liveProgressLabel = null)
+                            loadInternal(sessionId, forcePoll = false)
+                        }
+                    }
+                    else -> Unit
+                }
+            }
         }
     }
 
@@ -218,7 +264,7 @@ class ProjectSessionViewModel internal constructor(
                 .onSuccess { detail ->
                     if (mutableState.value.sessionId != sessionId || visibleSessionId != sessionId) return@onSuccess
                     applyLoadedDetail(detail)
-                    ensurePolling(sessionId, forceActive = forcePoll && detail.session.isActiveTurn)
+                    ensurePolling(sessionId, forceActive = forcePoll || detail.session.isActiveTurn)
                 }
                 .onFailure { error ->
                     if (mutableState.value.sessionId != sessionId || visibleSessionId != sessionId) return@onFailure
@@ -252,6 +298,7 @@ class ProjectSessionViewModel internal constructor(
             session = mergedSession,
             messages = detail.messages,
             isLoading = false,
+            liveProgressLabel = if (mergedSession.isActiveTurn) current.liveProgressLabel else null,
             errorMessage = null,
         )
     }
@@ -303,6 +350,7 @@ class ProjectSessionViewModel internal constructor(
         visibleSessionId = null
         loadJob?.cancel()
         pollJob?.cancel()
+        realtimeJob?.cancel()
         super.onCleared()
     }
 

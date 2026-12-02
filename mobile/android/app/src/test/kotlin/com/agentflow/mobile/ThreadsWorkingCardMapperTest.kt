@@ -182,5 +182,9 @@ class ThreadsWorkingCardMapperTest {
         assertFalse(items[1].isWaiting)
         assertTrue(items[2].isWaiting)
         assertEquals(WorkingStage.WAITING, items[2].stage)
+
+        val scopedRoom = room.copy(members = listOf("b2"))
+        val scopedItems = buildRoomWorkingItems(scopedRoom, bots)
+        assertEquals(listOf("Coder Bridge"), scopedItems.map { it.bot?.displayName })
     }
 }

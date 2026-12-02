@@ -482,22 +482,23 @@ object DeskMappers {
                         !ref.equals("system", ignoreCase = true)
                 }
             }
+        val resolvedTurnSeq = (dto.turnSeq ?: 0).takeIf { it != 0 } ?: (dto.seqOrder ?: 0)
         return RoomMessage(
             messageId = dto.messageId.ifBlank { dto.msgId },
             roomId = dto.roomId.ifBlank { fallbackRoomId },
             senderRole = normalizedRole,
             senderBotId = resolvedBotId,
             content = dto.content.ifBlank { dto.bodyText },
-            hop = dto.hop,
-            turnSeq = if (dto.turnSeq != 0) dto.turnSeq else dto.seqOrder,
+            hop = dto.hop ?: 0,
+            turnSeq = resolvedTurnSeq,
             handoffTo = dto.handoffTo?.takeIf { it.isNotBlank() },
             handoffSummary = dto.handoffSummary?.takeIf { it.isNotBlank() },
-            inRoomHandoff = dto.inRoomHandoff,
+            inRoomHandoff = dto.inRoomHandoff ?: false,
             qaRequestId = dto.qaRequestId?.takeIf { it.isNotBlank() },
             provider = dto.provider?.takeIf { it.isNotBlank() },
             model = dto.model?.takeIf { it.isNotBlank() },
-            status = dto.status.ifBlank { "done" },
-            createdAtEpochMs = normalizeEpochMs(dto.createdAt),
+            status = dto.status?.takeIf { it.isNotBlank() } ?: "done",
+            createdAtEpochMs = normalizeEpochMs(dto.createdAt ?: 0L),
             toolEvents = mapToolActivities(dto.toolEvents, dto.toolCalls),
         )
     }
@@ -559,9 +560,10 @@ object DeskMappers {
     }
 
     fun deriveChainStatusFromState(state: String): String = when (state.trim().uppercase()) {
-        "TURN_ACTIVE", "ROUTING", "AWAITING_OWNER" -> "running"
+        "TURN_ACTIVE", "ROUTING" -> "running"
+        "AWAITING_OWNER" -> "awaiting_owner"
         "COMPLETED" -> "completed"
-        "HALTED_LOOP", "HALTED_BUDGET", "ESTOPPED", "HALTED" -> "halted"
+        "HALTED_LOOP", "HALTED_BUDGET", "ESTOPPED", "HALTED", "STOPPED", "PAUSED" -> "halted"
         "ARCHIVED" -> "archived"
         else -> "idle"
     }
@@ -1023,7 +1025,10 @@ object DeskMappers {
     private fun shortSlashDate(isoDate: String): String =
         runCatching { LocalDate.parse(isoDate).let { "${it.monthValue}/${it.dayOfMonth}" } }.getOrDefault(isoDate)
 
-    private val automationJson = Json { ignoreUnknownKeys = true }
+    private val automationJson = Json {
+        ignoreUnknownKeys = true
+        coerceInputValues = true
+    }
 
     fun mapResumableSession(dto: ResumableSessionDto): ResumableSession = ResumableSession(
         id = dto.id,

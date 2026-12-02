@@ -321,36 +321,27 @@ fun ThreadsScreen(
         items(
             items = rooms,
             key = { "room-" + it.roomId },
-            contentType = { room -> if (room.isRunning) "room-working" else "room-row" },
+            contentType = { "room-row" },
         ) { room ->
-            val roomWorkingItems = remember(room, bots) { buildRoomWorkingItems(room, bots) }
             val onClickRoom = remember(room.roomId, onOpenRoom) { { onOpenRoom(room) } }
-            if (room.isRunning && roomWorkingItems.isNotEmpty()) {
-                WorkingRoomStack(
-                    roomName = room.name,
-                    items = roomWorkingItems,
-                    modifier = Modifier.clickable(role = Role.Button, onClick = onClickRoom),
-                )
-            } else {
-                DsCard(onClick = onClickRoom) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically,
+            DsCard(onClick = onClickRoom) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(
+                        modifier = Modifier.weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(2.dp),
                     ) {
-                        Column(
-                            modifier = Modifier.weight(1f),
-                            verticalArrangement = Arrangement.spacedBy(2.dp),
-                        ) {
-                            Text(room.name, style = MaterialTheme.typography.titleMedium, color = tokens.fg)
-                            Text(
-                                room.detailLine,
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = tokens.fg3,
-                            )
-                        }
-                        StatusPill(room.stateLabelKo, room.stateTone)
+                        Text(room.name, style = MaterialTheme.typography.titleMedium, color = tokens.fg)
+                        Text(
+                            room.detailLine,
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = tokens.fg3,
+                        )
                     }
+                    StatusPill(room.stateLabelKo, room.stateTone)
                 }
             }
         }
@@ -1456,8 +1447,13 @@ internal fun buildRoomWorkingItems(
     bots: List<ThreadBot>,
 ): List<WorkingCardModel> {
     if (room.chainStatus != "running") return emptyList()
-    val targetCount = room.memberCount.coerceAtLeast(1)
-    val participating = bots.take(targetCount)
+    val botsById = bots.associateBy { it.botId }
+    val participating = if (room.members.isNotEmpty()) {
+        room.members.mapNotNull { botsById[it] }
+    } else {
+        bots.take(room.memberCount.coerceAtLeast(1))
+    }
+    if (participating.isEmpty()) return emptyList()
     return participating.mapIndexed { index, bot ->
         val isActive = bot.cardState == CardState.WORKING
         val isDone = bot.cardState == CardState.READY_TO_MERGE || bot.cardState == CardState.MERGED

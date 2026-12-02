@@ -132,9 +132,15 @@ data class RoomSummary(
             else -> 0
         }
 
+    val isAwaitingOwner: Boolean
+        get() = chainStatus.equals("awaiting_owner", ignoreCase = true) ||
+            state.equals("AWAITING_OWNER", ignoreCase = true)
+
     val isRunning: Boolean
-        get() = chainStatus.equals("running", ignoreCase = true) ||
-            state.uppercase() in setOf("TURN_ACTIVE", "ROUTING", "AWAITING_OWNER")
+        get() = !isAwaitingOwner && (
+            chainStatus.equals("running", ignoreCase = true) ||
+                state.uppercase() in setOf("TURN_ACTIVE", "ROUTING", "RUNNING", "ACTIVE")
+            )
 
     val isCompleted: Boolean
         get() = chainStatus.equals("completed", ignoreCase = true) ||
@@ -151,6 +157,9 @@ data class RoomSummary(
     val canSendMessage: Boolean
         get() = !isArchived && !isHalted
 
+    val effectiveHopCount: Int
+        get() = if (hopCount > 0) hopCount else turnSeq
+
     val modeLabelKo: String
         get() = when (mode.trim().lowercase()) {
             "roundtable" -> "자유 토론"
@@ -163,6 +172,7 @@ data class RoomSummary(
 
     val stateLabelKo: String
         get() = when {
+            isAwaitingOwner -> "확인 대기"
             isRunning -> "진행 중"
             isCompleted -> "완료"
             isHalted -> "멈춤"
@@ -180,9 +190,9 @@ data class RoomSummary(
     val detailLine: String
         get() {
             val count = effectiveMemberCount
-            val hopDisplay = if (hopCount > 0) hopCount else turnSeq
             return when {
-                isRunning -> "진행 중 · ${count}명 · ${hopDisplay}/${maxHops}단계"
+                isAwaitingOwner -> "확인 대기 · ${count}명 참여"
+                isRunning -> "진행 중 · ${count}명 · ${effectiveHopCount}/${maxHops}단계"
                 isCompleted -> "완료 · ${count}명 참여"
                 isHalted -> "멈춤 · ${count}명 참여"
                 else -> "${count}명 참여"
