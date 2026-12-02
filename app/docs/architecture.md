@@ -34,7 +34,7 @@ A short tour of how CodeDen is put together. The full, locked design is in [DESI
 ## Data
 
 - **SQLite** through Node's built-in `node:sqlite` and Drizzle, in WAL mode, at `~/.codeden/codeden.db`.
-- **Append-only event log.** Every agent action is an event (`seq`, session, type, payload, time). It's never pruned: it's the audit trail and the replay source.
+- **Bounded event log.** Every agent action is appended as an event (`seq`, session, type, payload, time) for audit and incremental replay. Completed, projected `events` rows in the Desk SQLite database may be pruned in 50-row batches only after persisting `projection_mark` and `session_event_head` (so duplicate-ACK recovery never resets to `0`) while always retaining both the most recent `>= 7 days` AND `>= 10,000 rows`. This bounded retention applies exclusively to the Desk SQLite `events` log; Tier 1 `af` coding ledgers (`ledger.jsonl`, `control.jsonl`, `aborted.json`) remain strictly immutable and are never pruned or mutated (`design/SPEC/CONTRACTS.md` §2, §26.1), and `bot_run_events` hash chains are never partially deleted.
 - **Projections** (projects, sessions, turns, items, inbox, automations and runs, GitHub issues and PRs, the usage ledger, factory items) are written in the same transaction as their event, so they can be rebuilt from the log.
 - **Realtime.** The UI loads a snapshot with the current `seq`, then subscribes to events after it over a WebSocket, and resumes from the last `seq` after a reconnect. Large tool outputs are fetched on demand.
 
