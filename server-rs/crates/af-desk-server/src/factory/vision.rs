@@ -101,20 +101,6 @@ pub fn validate_relative_vision_path(raw: &str) -> Result<PathBuf, VisionError> 
     Ok(normalized)
 }
 
-fn validate_configured_vision_filename(rel: &Path) -> Result<(), VisionError> {
-    let is_vision = rel
-        .file_name()
-        .and_then(|n| n.to_str())
-        .is_some_and(|n| n.eq_ignore_ascii_case("vision.md"));
-    if !is_vision {
-        return Err(VisionError::InvalidVisionPath(format!(
-            "Configured vision path must end with VISION.md: {}",
-            rel_to_unix_string(rel)
-        )));
-    }
-    Ok(())
-}
-
 /// Validates an explicit `PUT /vision` target override, permitting only `.agent-flow/VISION.md` or root `VISION.md` (case-insensitive filename).
 pub fn validate_allowed_vision_override_path(raw: &str) -> Result<PathBuf, VisionError> {
     let normalized = validate_relative_vision_path(raw)?;
@@ -326,7 +312,6 @@ pub fn read_project_vision(
 ) -> Result<VisionDocument, VisionError> {
     let canonical_root = validate_project_root(project_root)?;
     let configured_rel = validate_relative_vision_path(configured_vision_path)?;
-    validate_configured_vision_filename(&configured_rel)?;
 
     if let InspectedFile::Exists(full_path) =
         inspect_contained_target(project_root, &canonical_root, &configured_rel)?
@@ -417,7 +402,6 @@ pub fn write_project_vision(
         explicit_rel
     } else {
         let configured_rel = validate_relative_vision_path(configured_vision_path)?;
-        validate_configured_vision_filename(&configured_rel)?;
         match inspect_contained_target(project_root, &canonical_root, &configured_rel)? {
             InspectedFile::Exists(_) => configured_rel,
             InspectedFile::Missing => {
@@ -435,6 +419,29 @@ pub fn write_project_vision(
     })?;
     let target_path = parent_dir.join(file_name);
 
+    #[cfg(unix)]
+    let existing_mode: Option<u32> = match fs::symlink_metadata(&target_path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(VisionError::SymlinkRejected(
+                    target_path.display().to_string(),
+                ));
+            }
+            if !meta.is_file() {
+                return Err(VisionError::InvalidPath(format!(
+                    "Vision target is not a regular file: {}",
+                    target_path.display()
+                )));
+            }
+            let _ = open_read_no_follow(&target_path)?;
+            use std::os::unix::fs::PermissionsExt;
+            Some(meta.permissions().mode() & 0o777)
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound => None,
+        Err(err) => return Err(VisionError::Io(err.to_string())),
+    };
+
+    #[cfg(not(unix))]
     match fs::symlink_metadata(&target_path) {
         Ok(meta) => {
             if meta.file_type().is_symlink() {
@@ -460,13 +467,18 @@ pub fn write_project_vision(
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
+        options.mode(existing_mode.unwrap_or(0o644));
         options.custom_flags(libc::O_NOFOLLOW);
     }
     let write_res = options
         .open(&tmp_path)
         .and_then(|mut file| {
             file.write_all(content.as_bytes())?;
+            #[cfg(unix)]
+            if let Some(mode) = existing_mode {
+                use std::os::unix::fs::PermissionsExt;
+                file.set_permissions(fs::Permissions::from_mode(mode))?;
+            }
             file.sync_all()
         })
         .map_err(|err| map_open_error(&tmp_path, err));

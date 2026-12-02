@@ -382,7 +382,6 @@ fn normalize_autonomy_level(raw: Option<&str>) -> Option<&'static str> {
 
 fn resolve_project_autonomy(proj: &Project, global_default: &str) -> String {
     normalize_autonomy_level(proj.autonomy.as_deref())
-        .or_else(|| normalize_autonomy_level(Some(proj.autonomy_mode.as_str())))
         .or_else(|| normalize_autonomy_level(Some(global_default)))
         .unwrap_or("auto")
         .to_string()
@@ -4782,8 +4781,11 @@ mod tests {
         assert_eq!(resolve_project_autonomy(&proj, "full"), "full");
         assert_eq!(resolve_project_autonomy(&proj, "unknown"), "auto");
 
-        proj.autonomy_mode = "supervised".to_string();
-        assert_eq!(resolve_project_autonomy(&proj, "auto"), "supervised");
+        proj.autonomy_mode = "full".to_string();
+        assert_eq!(resolve_project_autonomy(&proj, "auto"), "auto");
+
+        proj.autonomy_mode = "dark_factory".to_string();
+        assert_eq!(resolve_project_autonomy(&proj, "read_only"), "read_only");
 
         proj.autonomy = Some("  FULL ".to_string());
         assert_eq!(resolve_project_autonomy(&proj, "auto"), "full");

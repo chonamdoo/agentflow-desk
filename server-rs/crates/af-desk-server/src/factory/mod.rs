@@ -540,26 +540,38 @@ async fn handle_vision_put(project_id: String, ctx: &Batch3Context<'_>) -> Respo
         Ok(proj) => proj,
         Err(err) => return db_error_response(err, &b1),
     };
-    match write_project_vision(
+    let doc = match write_project_vision(
         Path::new(&project.path),
         &project.vision_path,
         override_path,
         content,
     ) {
-        Ok(doc) => json_response_opts(
-            StatusCode::OK,
-            &json!({
-                "ok": true,
-                "projectId": project_id,
-                "path": doc.path,
-                "exists": doc.exists,
-                "vision": doc.vision
-            }),
-            ctx.csp_host,
-            ctx.skip_csp,
-        ),
-        Err(err) => vision_error_response(err, ctx),
+        Ok(doc) => doc,
+        Err(err) => return vision_error_response(err, ctx),
+    };
+    if override_path.is_some() && project.vision_path != doc.path {
+        let pid_update = project_id.clone();
+        let next_path = doc.path.clone();
+        if let Err(err) = run_db(ctx.db, move |db| {
+            db.set_project_vision_path(&pid_update, &next_path)
+        })
+        .await
+        {
+            return db_error_response(err, &b1);
+        }
     }
+    json_response_opts(
+        StatusCode::OK,
+        &json!({
+            "ok": true,
+            "projectId": project_id,
+            "path": doc.path,
+            "exists": doc.exists,
+            "vision": doc.vision
+        }),
+        ctx.csp_host,
+        ctx.skip_csp,
+    )
 }
 
 async fn handle_factory_item_action(

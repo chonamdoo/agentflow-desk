@@ -1,9 +1,28 @@
-use rusqlite::{OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 
 use crate::migrate::{DbError, DeskDb};
+use crate::models::ProjectRecord;
 use crate::read::get_project_on_conn;
 use crate::write::{append_event_on_conn, new_uuid, now_iso, with_write_tx};
+
+/// Migrates legacy session-permission values stored in `projects.autonomy_mode` into `projects.autonomy` and resets `autonomy_mode` to `'assisted'`.
+pub fn migrate_legacy_project_autonomy_mode_on_conn(
+    conn: &Connection,
+) -> Result<usize, rusqlite::Error> {
+    conn.execute(
+        "UPDATE projects
+         SET autonomy = CASE lower(trim(autonomy_mode))
+                 WHEN 'readonly' THEN 'read_only'
+                 WHEN 'read-only' THEN 'read_only'
+                 ELSE lower(trim(autonomy_mode))
+             END,
+             autonomy_mode = 'assisted'
+         WHERE autonomy IS NULL
+           AND lower(trim(autonomy_mode)) IN ('read_only', 'readonly', 'read-only', 'supervised', 'auto', 'full')",
+        [],
+    )
+}
 
 /// Canonical Dark Factory project autonomy modes.
 pub const FACTORY_AUTONOMY_MODES: &[&str] = &[
@@ -346,6 +365,34 @@ impl DeskDb {
         })
     }
 
+    /// Persists a validated relative `vision_path` onto `projects` and emits `project.updated`.
+    pub fn set_project_vision_path(
+        &self,
+        project_id: &str,
+        vision_path: &str,
+    ) -> Result<ProjectRecord, DbError> {
+        let pid = project_id.to_string();
+        let vp = vision_path.trim().to_string();
+        let now = now_iso();
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                let _ = get_project_on_conn(tx, &pid)?;
+                tx.execute(
+                    "UPDATE projects SET vision_path = ?1, updated_at = ?2 WHERE id = ?3",
+                    params![vp, now, pid],
+                )?;
+                let updated = get_project_on_conn(tx, &pid)?;
+                append_event_on_conn(
+                    tx,
+                    None,
+                    "project.updated",
+                    &json!({ "project": updated }),
+                )?;
+                Ok(updated)
+            })
+        })
+    }
+
     pub fn get_factory_project_state(&self, project_id: &str) -> Result<Value, DbError> {
         let pid = project_id.to_string();
         self.with_conn(|conn| {
@@ -388,7 +435,7 @@ impl DeskDb {
             let mut held_stmt = conn.prepare(
                 "SELECT id, stage, work_key, item, created_at, updated_at FROM factory_items \
                  WHERE project_id = ?1 AND (LOWER(stage) = 'held' OR json_extract(item, '$.held') = 1) \
-                 ORDER BY updated_at DESC",
+                 ORDER BY updated_at DESC LIMIT 500",
             )?;
             let raw_held = held_stmt
                 .query_map([&pid], |r| {
@@ -1115,5 +1162,61 @@ mod tests {
         ));
         let state = db.get_factory_project_state(&proj.id).expect("state");
         assert_eq!(state["loop"]["state"], "stopped");
+    }
+
+    #[test]
+    fn migration_moves_legacy_session_permission_from_autonomy_mode_without_fail_open_escalation() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("af-db-autonomy-mig-{nanos}"));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let db_path = dir.join("agentflow.db");
+
+        let proj_id = {
+            let db = DeskDb::open(&db_path, Some(&migrations_dir())).expect("open initial db");
+            db.patch_settings_json(&dir, &json!({ "autonomy": { "default": "full" } }))
+                .expect("set global default full");
+            let (proj, _) = db
+                .create_project(&json!({ "name": "Legacy Restricted", "path": dir.display().to_string() }))
+                .expect("create project");
+            db.with_conn(|conn| {
+                conn.execute(
+                    "UPDATE projects SET autonomy = NULL, autonomy_mode = 'read_only' WHERE id = ?1",
+                    params![proj.id],
+                )
+                .map_err(DbError::from)
+            })
+            .expect("seed legacy read_only in autonomy_mode");
+            proj.id
+        };
+
+        let reopened = DeskDb::open(&db_path, Some(&migrations_dir())).expect("reopen migrated db");
+        let migrated = reopened.get_project(&proj_id).expect("load migrated project");
+        assert_eq!(migrated.autonomy.as_deref(), Some("read_only"));
+        assert_eq!(migrated.autonomy_mode, "assisted");
+
+        let resolved = crate::settings::resolve_session_body_with_enabled_provider(
+            &reopened,
+            &dir,
+            "worker",
+            Some(&proj_id),
+            None,
+            &json!({ "provider": "codex" }),
+        )
+        .expect("resolve session after migration");
+        assert_eq!(resolved["autonomy"], json!("read_only"));
+        drop(reopened);
+
+        let reopened_again =
+            DeskDb::open(&db_path, Some(&migrations_dir())).expect("idempotent second reopen");
+        let again = reopened_again
+            .get_project(&proj_id)
+            .expect("reload after second reopen");
+        assert_eq!(again.autonomy.as_deref(), Some("read_only"));
+        assert_eq!(again.autonomy_mode, "assisted");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

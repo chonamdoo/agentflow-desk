@@ -340,6 +340,49 @@ async fn vision_endpoint_resolves_disk_order_and_blocks_traversal_and_symlinks()
         r#"{"name":"demo"}"#
     );
 
+    let (st, switched_vis) = http_req(
+        port,
+        token,
+        Method::PUT,
+        &format!("/api/projects/{pid}/vision"),
+        Some(json!({ "path": "VISION.md", "vision": "# Root Override Vision" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(switched_vis["path"], "VISION.md");
+    let (st, reread_vis) = http_req(
+        port,
+        token,
+        Method::GET,
+        &format!("/api/projects/{pid}/vision"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(reread_vis["path"], "VISION.md");
+    assert_eq!(reread_vis["vision"], "# Root Override Vision");
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(repo.join("VISION.md"))
+            .expect("stat VISION.md")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_ne!(mode, 0o600, "VISION.md should not be locked to 0600");
+    }
+
+    let (st, _) = http_req(
+        port,
+        token,
+        Method::PUT,
+        &format!("/api/projects/{pid}/vision"),
+        Some(json!({ "path": ".agent-flow/VISION.md", "vision": "# Configured Vision\n- Ship safely" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
     #[cfg(unix)]
     {
         use std::os::unix::fs::symlink;
