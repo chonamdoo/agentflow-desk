@@ -90,6 +90,7 @@ fn test_config(root: &Path, token: &str, host_mode: HostMode) -> Config {
         headless_host: host_mode == HostMode::BootHold,
         host_mode,
         resume_cmd: None,
+        attach_port: None,
     }
 }
 

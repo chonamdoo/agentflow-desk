@@ -94,6 +94,7 @@ fn test_config(data_dir: &Path, lock_dir: &Path) -> Config {
         headless_host: true,
         host_mode: HostMode::Normal,
         resume_cmd: None,
+        attach_port: None,
     }
 }
 
