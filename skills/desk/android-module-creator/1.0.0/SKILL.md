@@ -66,7 +66,7 @@ Rules:
 
 ## References
 
-- [module-creation-guide.md](../android-guides/references/module-creation-guide.md) when deciding module shape, registration, and source-set layout.
-- [gradle-build-performance-guide.md](../android-guides/references/gradle-build-performance-guide.md) when editing Gradle plugins, dependencies, or build gates.
-- [architecture-rules-guide.md](../android-guides/references/architecture-rules-guide.md) when choosing dependency direction and layer ownership.
-- [di-hilt-guide.md](../android-guides/references/di-hilt-guide.md) when adding Hilt modules, bindings, scopes, or injected components.
+- `android-guides` (`references/module-creation-guide.md`) when deciding module shape, registration, and source-set layout.
+- `android-guides` (`references/gradle-build-performance-guide.md`) when editing Gradle plugins, dependencies, or build gates.
+- `android-guides` (`references/architecture-rules-guide.md`) when choosing dependency direction and layer ownership.
+- `android-guides` (`references/di-hilt-guide.md`) when adding Hilt modules, bindings, scopes, or injected components.

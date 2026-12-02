@@ -50,7 +50,7 @@ The app's adopted top-level composition or framework root owns AppShell responsi
 
 ## Shared Error Contract
 
-Read [`app-shell-error-contract`](../app-shell-error-contract/SKILL.md) before the platform rules below. It is the source of truth for classification, queue identity, acknowledgement, retry, and metadata preservation.
+Read `app-shell-error-contract` before the platform rules below. It is the source of truth for classification, queue identity, acknowledgement, retry, and metadata preservation.
 
 ## Development Checklist
 

@@ -56,7 +56,7 @@ Feature routes render feature UI without owning global common-error hosts or roo
 
 ## Shared Error Contract
 
-Read [`app-shell-error-contract`](../app-shell-error-contract/SKILL.md) before the platform rules below. It is the source of truth for classification, queue identity, acknowledgement, retry, and metadata preservation.
+Read `app-shell-error-contract` before the platform rules below. It is the source of truth for classification, queue identity, acknowledgement, retry, and metadata preservation.
 
 ## Development Checklist
 

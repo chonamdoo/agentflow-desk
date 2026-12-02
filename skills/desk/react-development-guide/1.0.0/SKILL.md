@@ -40,7 +40,7 @@ Use this as a secondary checklist after user request, repo instructions, existin
 - React Web Zod parsing, transforms, inferred input/output types, or schema placement: read `react-zod-validation`. An RHF or TanStack Form change also reads its actual form skill; do not add or migrate a form library to satisfy this pointer.
 - React Web Tailwind CSS v4 class, theme token, responsive variant, or shared UI styling changes: read `react-tailwind-v4` only when the project uses Tailwind v4; do not impose it on CSS modules, other styling systems, or React Native.
 - Next.js browser/server API paths, rewrites, upstream environments, BFF forwarding, or mock-to-backend routing: read `nextjs-api-routing`; rendering-only Next.js work does not require network redesign.
-- Zustand store lifetime, SSR hydration, persisted state, account/tenant changes, or draft checkpoints: read [Zustand state](../react-tanstack-query/references/zustand-state.md) directly, including when Query is absent; a browser-wide UI store alone is not a defect.
+- Zustand store lifetime, SSR hydration, persisted state, account/tenant changes, or draft checkpoints: read `react-tanstack-query` (`references/zustand-state.md`) directly, including when Query is absent; a browser-wide UI store alone is not a defect.
 - Public React Web URL indexing, metadata, canonical, JSON-LD, bot responses, or SEO-related cache changes: read `react-web-seo`; internal authenticated UI does not need SEO work by default.
 - Existing React Web Storybook stories/configuration, meaningful state or interaction reproduction, or explicit adoption design: read `react-storybook`; ordinary component work does not require introducing Storybook.
 

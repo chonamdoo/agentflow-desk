@@ -1,6 +1,6 @@
 ---
 name: python-development-guide
-description: "Use when writing, modifying, or reviewing Python files (*.py) or Python project config as a secondary checklist after repo patterns; not for broad rewrites."
+description: "Use for Python (*.py) typing, exceptions, resource cleanup, asyncio, and pyproject.toml standards; skip web framework architecture or unrelated refactors."
 license: MIT
 metadata:
   version: "1.0.0"

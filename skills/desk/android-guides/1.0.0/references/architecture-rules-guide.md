@@ -1,10 +1,10 @@
 # Android Architecture Rules
 
 Before applying this reference, read the required
-[clean-architecture-core](../../clean-architecture-core/SKILL.md) and
-[android-clean-architecture](../../android-clean-architecture/SKILL.md) in full.
+`clean-architecture-core` and
+`android-clean-architecture` in full.
 They own semantic rules and Android mappings. For presentation work, also read
-[android-clean-presentation-architecture](../../android-clean-presentation-architecture/SKILL.md)
+`android-clean-presentation-architecture`
 as required by the core's **Required Application** rule.
 
 ## Layer Ownership

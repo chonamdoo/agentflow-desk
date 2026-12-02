@@ -68,7 +68,7 @@ repeated checks no longer add information. Seek new evidence before another fix.
 
 ## References
 
-- [error-handling-guide.md](../android-guides/references/error-handling-guide.md) when the failure involves user-visible errors, retries, app-wide errors, or failure states.
-- [kotlin-concurrency-guide.md](../android-guides/references/kotlin-concurrency-guide.md) when coroutines, Flow, dispatchers, cancellation, or lifecycle collection may be causal.
-- [compose-performance-guide.md](../android-guides/references/compose-performance-guide.md) when recomposition, stability, lazy lists, or frame-time work may be causal.
-- [testing-guide.md](../android-guides/references/testing-guide.md) when choosing a narrow regression test or verification gate.
+- `android-guides` (`references/error-handling-guide.md`) when the failure involves user-visible errors, retries, app-wide errors, or failure states.
+- `android-guides` (`references/kotlin-concurrency-guide.md`) when coroutines, Flow, dispatchers, cancellation, or lifecycle collection may be causal.
+- `android-guides` (`references/compose-performance-guide.md`) when recomposition, stability, lazy lists, or frame-time work may be causal.
+- `android-guides` (`references/testing-guide.md`) when choosing a narrow regression test or verification gate.

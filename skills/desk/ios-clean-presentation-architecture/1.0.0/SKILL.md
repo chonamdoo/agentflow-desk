@@ -1,6 +1,6 @@
 ---
 name: ios-clean-presentation-architecture
-description: "Use when creating, modifying, or reviewing an iOS Clean Architecture presentation layer with SwiftUI/UIKit state holders, explicit UiState, UiModel mapping, and DI."
+description: "Use for SwiftUI and UIKit presentation screens with Observable ViewModels, typed iOS UiState, Swift DI wiring, and UI model projection."
 license: MIT
 metadata:
   version: "1.0.0"

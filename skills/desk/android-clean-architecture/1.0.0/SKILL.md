@@ -9,7 +9,7 @@ metadata:
 
 # Android Clean Architecture
 
-This is not a standalone Clean Architecture guide. Load [`clean-architecture-core`](../clean-architecture-core/SKILL.md) first; this skill adds Android/Kotlin module, package, DI, and platform-boundary details only.
+This is not a standalone Clean Architecture guide. Load `clean-architecture-core` first; this skill adds Android/Kotlin module, package, DI, and platform-boundary details only.
 
 ## Quick start
 

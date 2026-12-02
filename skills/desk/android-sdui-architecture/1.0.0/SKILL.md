@@ -10,9 +10,9 @@ metadata:
 # Android SDUI Architecture
 
 Server-Driven UI is a contract problem before it is a rendering problem. Load
-[`android-clean-architecture`](../android-clean-architecture/SKILL.md) for module,
+`android-clean-architecture` for module,
 data, and DI boundaries and
-[`android-clean-presentation-architecture`](../android-clean-presentation-architecture/SKILL.md)
+`android-clean-presentation-architecture`
 for the UDF contract its `## Server-Driven Screen Exception` section scopes for
 server-driven screens; this skill adds only the SDUI-specific axes, schema rules,
 and failure modes.

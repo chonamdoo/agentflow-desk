@@ -144,18 +144,18 @@
           "files": [
             {
               "relPath": "SKILL.md",
-              "sha256": "33f279ee80de1d917c6b06fcefd7b6f7676eabc82475d1b91dae152af647ee5d",
-              "bytes": 4554
+              "sha256": "a4e7f3648248d0107e82520614608dbb2d9dbe16e0c7bf457569ba85ac609c95",
+              "bytes": 4514
             }
           ],
           "tree": {
             "algo": "desk-tree-v1",
-            "sha256": "9db696de8c744c843485295c11606579990f3ed17cf198de160fa25f342db0c8"
+            "sha256": "757b2db99efea5604321895851ea74e37453803c0ed2d2d156d217f30e6451c5"
           },
           "body": {
             "algo": "desk-body-v1",
-            "sha256": "88505dc568d2e46c066d48b1b03f4c8ad90dd813d3ff9413f54fd54bc4a386fd",
-            "bytes": 4250
+            "sha256": "d6b18497ec1b9279fbea5dd6e795c28ef3a2e67ade787e9ea1aa260ee343009a",
+            "bytes": 4210
           },
           "toolPolicy": [],
           "license": "MIT",
@@ -180,18 +180,18 @@
           "files": [
             {
               "relPath": "SKILL.md",
-              "sha256": "1b1c12795c4f82925f7ca39fb84039c5e5b3eddaab9529fb8ee7ad05a28b352b",
-              "bytes": 4432
+              "sha256": "3d71b09e6a0159ccb65698f9e16742ccd3773a8579ddecaa10daa04e7204e5a5",
+              "bytes": 4393
             }
           ],
           "tree": {
             "algo": "desk-tree-v1",
-            "sha256": "bcf13d2bf049155ae2a22ef98ef2b4918a143e5ec19b3fef8bdc37a87b54762a"
+            "sha256": "4f880a1f5d9fb4f0b8dca817568807dd93f7e249cdc55fde159920b39cf42b6c"
           },
           "body": {
             "algo": "desk-body-v1",
-            "sha256": "88ae388133786a92bca3c3b0ef8e6d7bea6a2a43623d4e627c85ddd6e3c1c2c4",
-            "bytes": 4128
+            "sha256": "9fc39ca0f703166d5cf7f7ea10c0df080a07aac01f1a22beaf458b5772510fe5",
+            "bytes": 4089
           },
           "toolPolicy": [],
           "license": "MIT",
@@ -252,18 +252,18 @@
           "files": [
             {
               "relPath": "SKILL.md",
-              "sha256": "a9815bf3a7587468d5b77904cf40ecff248609431401e31f532386437a899b41",
-              "bytes": 5163
+              "sha256": "23651f7448fa251b98dad29c75e1cb7d6dc8a4af9d85965c03c281e3f978aa65",
+              "bytes": 4934
             }
           ],
           "tree": {
             "algo": "desk-tree-v1",
-            "sha256": "e8c1373553c46252cdc4682ee45081e67bbc526c36cc48ae312337d9fa5d93fd"
+            "sha256": "795568136c04c19533c3acf4128b36717fc6b4a2c43aa04a42125b3cec9e85ff"
           },
           "body": {
             "algo": "desk-body-v1",
-            "sha256": "867d83d83d581ea4121a0dc526bbfc584e2ef8e7dac24d5f651fc58f47bf736b",
-            "bytes": 4861
+            "sha256": "55e15d10586d89cbd0b5782e1df2f641153d03c5876b724b1eaeeb1bfde1a036",
+            "bytes": 4632
           },
           "toolPolicy": [],
           "license": "MIT",
@@ -288,18 +288,18 @@
           "files": [
             {
               "relPath": "SKILL.md",
-              "sha256": "c5c7bc78d5ecfc71cd377c99db39597d9786cede9da0748cc8015b6c4504f486",
-              "bytes": 3126
+              "sha256": "f7b7316e66fdcc675659f9b0d78f0b8dced877b461e4552fd0e919fe6ef526a0",
+              "bytes": 3028
             }
           ],
           "tree": {
             "algo": "desk-tree-v1",
-            "sha256": "e3261f453ff8af3c4d783d18ddcfcf80ee538f584a4612e6d8f84cad25433718"
+            "sha256": "c6cd850fe3c94bedb6139b11de66a5e29917ba135ec838da9ccb667545182e50"
           },
           "body": {
             "algo": "desk-body-v1",
-            "sha256": "f176d6a77b705e02122996d55d7d810d774061db1832b2f3ca50371732e6255c",
-            "bytes": 2848
+            "sha256": "885a90c879e20a6e0bff5e8ac55a1ef21c1cea66aef842bbd48314947a7866f2",
+            "bytes": 2750
           },
           "toolPolicy": [],
           "license": "MIT",
@@ -329,8 +329,8 @@
             },
             {
               "relPath": "references/architecture-rules-guide.md",
-              "sha256": "a0141e187cbaae4b735461fc6281b677a79aafe9a7f433e874290dc1cc962e5f",
-              "bytes": 2518
+              "sha256": "74fc520ec23b081f221be6f60215b567a73f775c789121e0927f1fb72d3f3196",
+              "bytes": 2379
             },
             {
               "relPath": "references/code-review-checklist.md",
@@ -349,8 +349,8 @@
             },
             {
               "relPath": "references/data-layer-guide.md",
-              "sha256": "008527be536200cdca7b9b209fe54fec519e308791ddaee523391f0cf8a0450d",
-              "bytes": 879
+              "sha256": "81c5fc8970db09ffd424c14bd227f410a79e7340b79c58e1160e8faf40b5573d",
+              "bytes": 796
             },
             {
               "relPath": "references/di-hilt-guide.md",
@@ -390,7 +390,7 @@
           ],
           "tree": {
             "algo": "desk-tree-v1",
-            "sha256": "5baee7769aa1d679d98128947e191371ac4127ea44c7e40a8717d0f62679bf0e"
+            "sha256": "59c557ccddcd6e105bda7b8d25f6b8454c683e34973639f84238737e2e370f56"
           },
           "body": {
             "algo": "desk-body-v1",
@@ -420,18 +420,18 @@
           "files": [
             {
               "relPath": "SKILL.md",
-              "sha256": "d84627f128755b738f6d84c7c0354e1d466e563cf59f023242f566062148bb94",
-              "bytes": 3389
+              "sha256": "2d01d47259c0501c800669b5933ab6f635c9630b6f64fda55dd5471fefb1a9d4",
+              "bytes": 3285
             }
           ],
           "tree": {
             "algo": "desk-tree-v1",
-            "sha256": "b5a6d48a161dcda36f4c5dba9f1e1aa66a95ed17ac414e6ef55ea0ec1504076e"
+            "sha256": "b9f196a931711362273115d9473191e5c44dbaf01289bafcc1544d67aeafb34e"
           },
           "body": {
             "algo": "desk-body-v1",
-            "sha256": "8e5cfe7f0bbac4cf1ec74f4780258cdbd2c385922bc7ba94d5a869a963108d38",
-            "bytes": 3085
+            "sha256": "180a485c7d23d9ef52dd80dc100bb1cd8b8b32f000a1560ff24ea5f8432851ad",
+            "bytes": 2981
           },
           "toolPolicy": [],
           "license": "MIT",
@@ -456,8 +456,8 @@
           "files": [
             {
               "relPath": "SKILL.md",
-              "sha256": "41893042ebd79842629f61d9fd8e25d141b36704c8bcd50a9c7435db4fac3567",
-              "bytes": 5846
+              "sha256": "808594897ffc45fb2cddef2df5009f7c5498fd03e8692052c223818334819db7",
+              "bytes": 5749
             },
             {
               "relPath": "references/bff-contract-guide.md",
@@ -502,12 +502,12 @@
           ],
           "tree": {
             "algo": "desk-tree-v1",
-            "sha256": "4c2b3d3b4be3af9b9961ea1221664f97724ffd14b6dbe014d75f2e7c38a8390c"
+            "sha256": "1840996fc3efe8a6a4d3d7e9100b0202b4d4781e689a964423f5e3231e88d9df"
           },
           "body": {
             "algo": "desk-body-v1",
-            "sha256": "de21bc7d0181e080f07553533ba2347c69b57ce64744c24ed34e975266d67b8f",
-            "bytes": 5532
+            "sha256": "f3451b6561449d926894cdaf230b4881d65049e11f3c95b7fef2331ff885bba7",
+            "bytes": 5435
           },
           "toolPolicy": [],
           "license": "MIT",
@@ -794,13 +794,13 @@
           "files": [
             {
               "relPath": "SKILL.md",
-              "sha256": "aef8cf5fea9020f93137cb32c1825da954d0a4d4216ed56363d6da22f0d44da5",
-              "bytes": 4156
+              "sha256": "71353909d6ca800e4dbabfd9686fb5847a922cdd65e909b408c572818f116b37",
+              "bytes": 4154
             }
           ],
           "tree": {
             "algo": "desk-tree-v1",
-            "sha256": "e682539fda7faf7b17610f7f8c63c7b9174cc5548cc50ec0e82db3ce0e2099ea"
+            "sha256": "a563a509582741bb9a92325a3d0d9456ace0366eda9d49d28c7232c12bc02a56"
           },
           "body": {
             "algo": "desk-body-v1",
@@ -1179,18 +1179,18 @@
           "files": [
             {
               "relPath": "SKILL.md",
-              "sha256": "af9646fb683c03dd02fa07ae9f5bcd562e8a7793730352d8d1d90af444b4dcbd",
-              "bytes": 4041
+              "sha256": "4ffe75746035ad199a4249271c3d1302cd4b6004285144b5decc77c1ea6afc98",
+              "bytes": 4001
             }
           ],
           "tree": {
             "algo": "desk-tree-v1",
-            "sha256": "76aaf4bc6d150bfab9b99ea68638b036a3c6f1b52654f7db43f42924f47655a4"
+            "sha256": "09aea1b551554d38ef9b21d07e7d136729c31259143976ecc33abd28cb6e285c"
           },
           "body": {
             "algo": "desk-body-v1",
-            "sha256": "c7e85b2d7072a2cfc79bc892ec3a0623defcbe62e4c526b33a36e0d17bb16d5f",
-            "bytes": 3730
+            "sha256": "562872144ae7c6576c218f98f7bd053ea1ece390112a51b118364a19c800cf29",
+            "bytes": 3690
           },
           "toolPolicy": [],
           "license": "MIT",
@@ -1251,13 +1251,13 @@
           "files": [
             {
               "relPath": "SKILL.md",
-              "sha256": "8cfec8b06f1b522345ebac7ed72e37e3cd994869056ce14506229af9fef888fe",
-              "bytes": 13330
+              "sha256": "4592dfcd27582a4a04f7cd1b27252a2bea5405db04a6a8b8c5a7b3d9173be1d6",
+              "bytes": 13301
             }
           ],
           "tree": {
             "algo": "desk-tree-v1",
-            "sha256": "f7dc8c51969634c35185a7fa6737465cc079ecce830c811048e70df4b9c20a4b"
+            "sha256": "c4d959b1913da37567e2f26cedad4bc48114fbd9102cef2c06eccc1b6bbfea5a"
           },
           "body": {
             "algo": "desk-body-v1",
@@ -1297,8 +1297,8 @@
             },
             {
               "relPath": "references/java-kotlin-interop.md",
-              "sha256": "66a8916907be8563e826d0ee9218dd6d85b6783f8069c447050f4c98309bfe3f",
-              "bytes": 9966
+              "sha256": "0418fab8f0acb4c0904d8dbb6d576ade47e9fc69107b172d65f4f8432a5917cd",
+              "bytes": 9815
             },
             {
               "relPath": "references/persistence-recovery.md",
@@ -1313,7 +1313,7 @@
           ],
           "tree": {
             "algo": "desk-tree-v1",
-            "sha256": "e5695ece48675723f858055dc29ed7f459a44579a30e2babd1d0af8f88d69115"
+            "sha256": "38cfb07b9dc9468f8a7519ced3591ed1d45d26751f49ad909c9947e462ad66b1"
           },
           "body": {
             "algo": "desk-body-v1",
@@ -1702,13 +1702,13 @@
           "files": [
             {
               "relPath": "SKILL.md",
-              "sha256": "4262c5caa927466c8a19bfd663e6bad64a23fd3dd6a644689c2054c56fd330e6",
-              "bytes": 1933
+              "sha256": "8fabee744c8fbb04dfdfaa9b2613c0f516a88d44b8652fac1541d4f655a00ca2",
+              "bytes": 1931
             }
           ],
           "tree": {
             "algo": "desk-tree-v1",
-            "sha256": "472ec2141a95c98e1c9349c862f9e2b23314b53e8885bd6add4795326a2f9cfa"
+            "sha256": "23d6f18d7c94d82889b00d8ae907a0ba2aef063b7dc59211cb5d076c662d0e24"
           },
           "body": {
             "algo": "desk-body-v1",
@@ -1804,18 +1804,18 @@
           "files": [
             {
               "relPath": "SKILL.md",
-              "sha256": "3dba650032eb4ef4448c017311e050ac25a58846854b636e2c180e1426e18905",
-              "bytes": 5257
+              "sha256": "85dfb1bb47deddf5cedf841fe604359bb4bf9f0b826cb6cb8fea9ef14d59915a",
+              "bytes": 5217
             }
           ],
           "tree": {
             "algo": "desk-tree-v1",
-            "sha256": "772010436f1ee0a08998116a999d88e6672f041e42a73d2763e29186c62f85e3"
+            "sha256": "8ab6740285352c367ea332a0baa624e33fd40211c168cb42964a4bd8d5616d88"
           },
           "body": {
             "algo": "desk-body-v1",
-            "sha256": "e4437c3f50a2d2aa9337646898920b80f8f93372664848caf10e294ee88ff6ac",
-            "bytes": 4940
+            "sha256": "773d5b3aa4d0c30963e57d0d501dd9fcf201635bfb01d4cdde6eaa54f7ca94ab",
+            "bytes": 4900
           },
           "toolPolicy": [],
           "license": "MIT",
@@ -1876,13 +1876,13 @@
           "files": [
             {
               "relPath": "SKILL.md",
-              "sha256": "8c142cf9c4d191e2f70417829040da12c62f21cd542948ee2b42b98c17431348",
-              "bytes": 12884
+              "sha256": "5f5c78b308a3b3e10479baf4ac1aecea04350b6598f5229e419b51db1961acc2",
+              "bytes": 12866
             }
           ],
           "tree": {
             "algo": "desk-tree-v1",
-            "sha256": "a9fa7e920cf33df3c675f2d9da0af636eb035796b828daf98158582462e7d87a"
+            "sha256": "7d65c387f82f801d31ef811f0a901fdae688606cd3d6be3b83e4a4741994fe90"
           },
           "body": {
             "algo": "desk-body-v1",
@@ -1912,18 +1912,18 @@
           "files": [
             {
               "relPath": "SKILL.md",
-              "sha256": "b1d963e4be1f0aecb60827f320efb94246900fd724d52fd152151a4021cdaa35",
-              "bytes": 8218
+              "sha256": "73cb65f06c0c6534441f106136b3589591a255a0bd1214abda4440cebe11c5a4",
+              "bytes": 8204
             }
           ],
           "tree": {
             "algo": "desk-tree-v1",
-            "sha256": "3dd2096e95d7d6ed3c43378b9750d8e2dbf376af16bf7a1c4a1db2cd60fe87b3"
+            "sha256": "6dcba63583681302f464de0b0401be0dd2facb9cbb4fb3179ce18df0fc083bef"
           },
           "body": {
             "algo": "desk-body-v1",
-            "sha256": "39389786163a9cbcc8d7a71fed05e499fce767b6639eb9647db6c3ce354b8e20",
-            "bytes": 7917
+            "sha256": "4e0c0fdaf6f233a003cf467faf12b9065968cc1bbb4c9aa8ca90739d44f8b83d",
+            "bytes": 7903
           },
           "toolPolicy": [],
           "license": "MIT",
@@ -2035,18 +2035,18 @@
           "files": [
             {
               "relPath": "SKILL.md",
-              "sha256": "9ec8517fc4fa1e53fd96da7ee93fc9bdc6e546b3a460eb1b1c14bc438df86bed",
-              "bytes": 4174
+              "sha256": "8e35d9cab775629a5a42b67c03d6f95711a24a3dd9dba0136875f05d051693db",
+              "bytes": 4134
             }
           ],
           "tree": {
             "algo": "desk-tree-v1",
-            "sha256": "8a0be06e33c64f0e35f474d9605d296c9dce14ba7090218c701cec7b11a32a49"
+            "sha256": "6a6ea8ed833d0122a7e1349d464c4cd5a64c5cfab8bfe7b10b38d33a1ea5e6f2"
           },
           "body": {
             "algo": "desk-body-v1",
-            "sha256": "d8023d73f0ffbaa6ac47d9422c84c0afd2ef80841cea6099a5e5917eea3b7565",
-            "bytes": 3849
+            "sha256": "d03c3e7a45fd050b2ced96d21aa92db680fd2ab566a257dcbff54bdc23ace9a3",
+            "bytes": 3809
           },
           "toolPolicy": [],
           "license": "MIT",
@@ -2935,13 +2935,13 @@
           "files": [
             {
               "relPath": "SKILL.md",
-              "sha256": "a412612f3722a5340e7117ccf78de1b26e497c63a9c88e35811965e8474e316c",
-              "bytes": 2038
+              "sha256": "1ba050a692df1cf3785e0d760b20776305ed6e3abe5e92d5843a8b36600c6e81",
+              "bytes": 2028
             }
           ],
           "tree": {
             "algo": "desk-tree-v1",
-            "sha256": "27d3df72ae633c2c512c52db713db0f93ed3731d2a16d717025b22c628f8e925"
+            "sha256": "4cb5178439bdecfdaf8b3a9ca16fae944940d2d7df3737b641e1290358c4d300"
           },
           "body": {
             "algo": "desk-body-v1",

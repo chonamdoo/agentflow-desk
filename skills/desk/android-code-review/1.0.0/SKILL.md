@@ -97,10 +97,10 @@ Approve only when:
 
 ## References
 
-- [code-review-checklist.md](../android-guides/references/code-review-checklist.md) when structuring the Android review.
-- [architecture-rules-guide.md](../android-guides/references/architecture-rules-guide.md) and [clean-architecture-core](../clean-architecture-core/SKILL.md) when Clean-mode dependency direction or layer ownership changed.
-- [compose-performance-guide.md](../android-guides/references/compose-performance-guide.md) when Compose stability, recomposition, lazy lists, or frame-time work changed.
-- [kotlin-concurrency-guide.md](../android-guides/references/kotlin-concurrency-guide.md) when coroutines, Flow, dispatchers, or cancellation changed.
-- [data-layer-guide.md](../android-guides/references/data-layer-guide.md) when repositories, DTO/domain mapping, caching, or source-of-truth behavior changed.
-- [testing-guide.md](../android-guides/references/testing-guide.md) when evaluating Android test coverage and gates.
-- [android-appshell-error-handling](../android-appshell-error-handling/SKILL.md) when app-wide common errors, session expiry, root navigation, dialogs, or snackbars changed.
+- `android-guides` (`references/code-review-checklist.md`) when structuring the Android review.
+- `android-guides` (`references/architecture-rules-guide.md`) and `clean-architecture-core` when Clean-mode dependency direction or layer ownership changed.
+- `android-guides` (`references/compose-performance-guide.md`) when Compose stability, recomposition, lazy lists, or frame-time work changed.
+- `android-guides` (`references/kotlin-concurrency-guide.md`) when coroutines, Flow, dispatchers, or cancellation changed.
+- `android-guides` (`references/data-layer-guide.md`) when repositories, DTO/domain mapping, caching, or source-of-truth behavior changed.
+- `android-guides` (`references/testing-guide.md`) when evaluating Android test coverage and gates.
+- `android-appshell-error-handling` when app-wide common errors, session expiry, root navigation, dialogs, or snackbars changed.

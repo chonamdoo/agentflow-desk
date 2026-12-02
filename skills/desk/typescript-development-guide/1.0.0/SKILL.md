@@ -1,6 +1,6 @@
 ---
 name: typescript-development-guide
-description: "Use when writing, modifying, or reviewing TypeScript/TSX files (*.ts, *.tsx) or TS config as a secondary checklist after repo patterns; not for broad rewrites."
+description: "Use for TypeScript (*.ts, *.tsx) strict compiler flags, type narrowing, discriminated unions, and tsconfig.json checks; skip React UI or CSS styling."
 license: MIT
 metadata:
   version: "1.0.0"

@@ -1,8 +1,8 @@
 # Android Data Layer Notes
 
 Before applying this reference, read the required
-[clean-architecture-core](../../clean-architecture-core/SKILL.md) and
-[android-clean-architecture](../../android-clean-architecture/SKILL.md) in full.
+`clean-architecture-core` and
+`android-clean-architecture` in full.
 Their repository, cache, mapping, error, and Hilt contracts govern these Android
 checks; this reference does not override either contract.
 

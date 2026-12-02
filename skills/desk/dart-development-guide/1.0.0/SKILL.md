@@ -1,6 +1,6 @@
 ---
 name: dart-development-guide
-description: "Use when writing, modifying, or reviewing Dart files (*.dart) or analyzer config as a secondary checklist after repo patterns; not for broad rewrites."
+description: "Use for Dart (*.dart) sound null-safety, async/Stream, pubspec.yaml, and analysis_options.yaml checks; skip Flutter widget layout or non-Dart tasks."
 license: MIT
 metadata:
   version: "1.0.0"

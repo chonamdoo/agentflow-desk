@@ -1,6 +1,6 @@
 ---
 name: react-clean-presentation-architecture
-description: "Use when creating, modifying, or reviewing a React Clean Architecture presentation layer with Context Provider DI, state-holder hooks, uiState, and UiModel mapping."
+description: "Use for React Web and Next.js presentation hooks, Context Provider dependency injection, typed component state machines, and view-model selectors."
 license: MIT
 metadata:
   version: "1.0.0"
