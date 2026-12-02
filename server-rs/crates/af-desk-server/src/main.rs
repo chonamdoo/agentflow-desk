@@ -58,8 +58,8 @@ async fn main() -> ExitCode {
         }
     };
 
-    if let Err(err) = ServerState::start_headless_ingresses(&state).await {
-        eprintln!("af-desk-server: failed to start headless ingresses: {err}");
+    if let Err(err) = ServerState::start_ingresses(&state).await {
+        eprintln!("af-desk-server: failed to start ingresses: {err}");
         state.ssh_attach.shutdown().await;
         state.tailscale_serve.shutdown().await;
         state.release_lock();

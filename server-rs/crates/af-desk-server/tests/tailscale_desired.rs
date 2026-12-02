@@ -473,7 +473,179 @@ async fn disable_clears_desired_and_blocks_auto_restore_and_remote_requests_fail
 }
 
 #[tokio::test]
-async fn non_headless_quarantine_and_adopting_do_not_restore_serve_and_clean_stale_route() {
+async fn local_mac_non_headless_persists_auto_restores_and_disables_without_ssh_attach() {
+    let root = temp_dir("local-mac-restore");
+    let data_dir = root.join("data");
+    let lock_dir = root.join("lock");
+    let state_file = root.join("ts-state.txt");
+    let args_log = root.join("ts-args.log");
+    let stub_bin = write_stateful_stub_tailscale(&root, MAGIC_DNS, &state_file, &args_log);
+
+    let srv1 = spawn_server_with_tailscale_bin(
+        make_config(&data_dir, &lock_dir, false, HostMode::Normal, "local-1"),
+        None,
+        Some(stub_bin.clone()),
+    )
+    .await
+    .expect("spawn local srv1");
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert!(
+        !srv1.tailscale_enabled(),
+        "absent desired file on local Mac must keep serve off"
+    );
+    assert_eq!(srv1.tailscale_ingress_port(), None);
+    assert_eq!(srv1.ssh_attach_port(), None);
+    assert!(
+        !args_log.exists(),
+        "absent desired file must not invoke tailscale CLI on startup"
+    );
+
+    let (ts_port1, mobile_token) = enable_and_pair_mobile(&srv1).await;
+    assert_eq!(srv1.ssh_attach_port(), None);
+    let (issue_st, _) = send_http(
+        srv1.port(),
+        "POST",
+        "/api/auth/device/issue",
+        None,
+        None,
+        Some(TEST_TOKEN),
+        Some(&json!({})),
+    )
+    .await;
+    assert_eq!(issue_st, StatusCode::NOT_FOUND);
+
+    let (snap1_st, _) = send_http(
+        ts_port1,
+        "GET",
+        "/api/snapshot",
+        Some(MAGIC_DNS),
+        Some(MAGIC_ORIGIN),
+        Some(&mobile_token),
+        None,
+    )
+    .await;
+    assert_eq!(snap1_st, StatusCode::OK);
+
+    let desired_path = data_dir.join(TAILSCALE_DESIRED_FILE);
+    assert!(desired_path.exists());
+    let desired_json: Value =
+        serde_json::from_str(&fs::read_to_string(&desired_path).expect("read desired"))
+            .expect("parse desired");
+    assert_eq!(desired_json["desired"].as_bool(), Some(true));
+    assert_eq!(desired_json["servePort"].as_u64(), Some(443));
+
+    srv1.shutdown().await;
+    assert!(
+        !state_file.exists(),
+        "shutdown should tear down live serve route"
+    );
+
+    let srv2 = spawn_server_with_tailscale_bin(
+        make_config(&data_dir, &lock_dir, false, HostMode::Normal, "local-2"),
+        None,
+        Some(stub_bin.clone()),
+    )
+    .await
+    .expect("spawn local srv2");
+    assert_eq!(
+        srv2.ssh_attach_port(),
+        None,
+        "ssh-attach must stay off on local Mac restart"
+    );
+    let ts_port2 = wait_for_tailscale_enabled(&srv2, Duration::from_secs(5)).await;
+    assert_eq!(srv2.ssh_attach_port(), None);
+    let (issue2_st, _) = send_http(
+        srv2.port(),
+        "POST",
+        "/api/auth/device/issue",
+        None,
+        None,
+        Some(TEST_TOKEN),
+        Some(&json!({})),
+    )
+    .await;
+    assert_eq!(issue2_st, StatusCode::NOT_FOUND);
+
+    let (snap2_st, _) = send_http(
+        ts_port2,
+        "GET",
+        "/api/snapshot",
+        Some(MAGIC_DNS),
+        Some(MAGIC_ORIGIN),
+        Some(&mobile_token),
+        None,
+    )
+    .await;
+    assert_eq!(
+        snap2_st,
+        StatusCode::OK,
+        "existing mobile session passes after local Mac restart"
+    );
+
+    let (status_st, status_json) = send_http(
+        srv2.port(),
+        "GET",
+        "/api/network/tailscale",
+        None,
+        None,
+        Some(TEST_TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(status_st, StatusCode::OK);
+    assert_eq!(status_json["enabled"].as_bool(), Some(true));
+    assert_eq!(status_json["pairedDeviceCount"].as_u64(), Some(1));
+    assert_eq!(status_json["state"].as_str(), Some("paired_active"));
+
+    let (dis_st, disabled) = send_http(
+        srv2.port(),
+        "POST",
+        "/api/network/tailscale/disable",
+        None,
+        None,
+        Some(TEST_TOKEN),
+        Some(&json!({})),
+    )
+    .await;
+    assert_eq!(dis_st, StatusCode::OK, "disable: {disabled}");
+    assert_eq!(disabled["enabled"].as_bool(), Some(false));
+    let desired_after_disable: Value =
+        serde_json::from_str(&fs::read_to_string(&desired_path).expect("read desired"))
+            .expect("parse desired");
+    assert_eq!(desired_after_disable["desired"].as_bool(), Some(false));
+
+    srv2.shutdown().await;
+    let _ = fs::remove_file(&args_log);
+
+    let srv3 = spawn_server_with_tailscale_bin(
+        make_config(&data_dir, &lock_dir, false, HostMode::Normal, "local-3"),
+        None,
+        Some(stub_bin),
+    )
+    .await
+    .expect("spawn local srv3");
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert!(
+        !srv3.tailscale_enabled(),
+        "local Mac restart after disable must not restore serve"
+    );
+    assert_eq!(srv3.tailscale_ingress_port(), None);
+    assert_eq!(srv3.ssh_attach_port(), None);
+    assert!(
+        TcpStream::connect(("127.0.0.1", ts_port2)).await.is_err(),
+        "previous tailscale ingress port must remain closed after disable+restart"
+    );
+    assert!(
+        !args_log.exists(),
+        "desired=false must not invoke tailscale CLI on startup"
+    );
+    srv3.shutdown().await;
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn quarantine_and_adopting_do_not_restore_serve_and_clean_stale_route() {
     let root = temp_dir("no-restore-modes");
     let data_dir = root.join("data");
     let lock_dir = root.join("lock");
@@ -489,10 +661,12 @@ async fn non_headless_quarantine_and_adopting_do_not_restore_serve_and_clean_sta
     .expect("write desired");
 
     for (headless, mode, label) in [
-        (false, HostMode::Normal, "non-headless"),
-        (true, HostMode::Quarantine, "quarantine"),
-        (true, HostMode::Adopting, "adopting"),
+        (true, HostMode::Quarantine, "headless-quarantine"),
+        (true, HostMode::Adopting, "headless-adopting"),
+        (false, HostMode::Quarantine, "local-quarantine"),
+        (false, HostMode::Adopting, "local-adopting"),
     ] {
+        let _ = fs::remove_file(&args_log);
         fs::write(&state_file, "443|http://127.0.0.1:49998\n").expect("write stale route");
         fs::write(
             data_dir.join("tailscale-serve-owner.json"),
@@ -514,6 +688,7 @@ async fn non_headless_quarantine_and_adopting_do_not_restore_serve_and_clean_sta
         )
         .await
         .expect("spawn server");
+        tokio::time::sleep(Duration::from_millis(100)).await;
         assert!(!srv.tailscale_enabled(), "{label} must not restore serve");
         assert_eq!(srv.tailscale_ingress_port(), None, "{label} no ts port");
         assert_eq!(srv.ssh_attach_port(), None, "{label} no ssh-attach port");
@@ -521,6 +696,42 @@ async fn non_headless_quarantine_and_adopting_do_not_restore_serve_and_clean_sta
             !state_file.exists(),
             "{label} must clean up stale serve route"
         );
+        let logged = fs::read_to_string(&args_log).unwrap_or_default();
+        assert!(
+            !logged.lines().any(|line| line.starts_with("serve --bg ")),
+            "{label} must never run tailscale serve --bg: {logged}"
+        );
+
+        let (enable_st, enable_err) = send_http(
+            srv.port(),
+            "POST",
+            "/api/network/tailscale/enable",
+            None,
+            None,
+            Some(TEST_TOKEN),
+            Some(&json!({})),
+        )
+        .await;
+        assert_eq!(
+            enable_st,
+            StatusCode::CONFLICT,
+            "{label} enable: {enable_err}"
+        );
+        assert_eq!(
+            enable_err["error"]["code"].as_str(),
+            Some("tailscale_host_mode_blocked"),
+            "{label} error code"
+        );
+        assert!(!srv.tailscale_enabled(), "{label} enable must stay blocked");
+
+        let state = srv.state();
+        let (_cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+        let restored = state
+            .tailscale_serve
+            .restore_desired_serve(Arc::clone(&state), 0, cancel_rx, &[])
+            .await;
+        assert!(!restored, "{label} direct restore must be refused");
+
         srv.shutdown().await;
     }
 
