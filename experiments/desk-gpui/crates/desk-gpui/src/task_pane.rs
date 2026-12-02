@@ -367,13 +367,13 @@ pub fn room_live_status_badge(room: &RoomSidebarItem) -> ProjectLiveBadge {
     let state_upper = room.state.trim().to_ascii_uppercase();
     if state_upper == "HALTED_LOOP" {
         return ProjectLiveBadge {
-            label: "반복 멈춤".to_string(),
+            label: "반복 중단".to_string(),
             tone: StatusTone::Failed,
         };
     }
     if state_upper == "HALTED_BUDGET" {
         return ProjectLiveBadge {
-            label: "한도 멈춤".to_string(),
+            label: "한도 도달로 중단".to_string(),
             tone: StatusTone::Failed,
         };
     }
@@ -383,9 +383,15 @@ pub fn room_live_status_badge(room: &RoomSidebarItem) -> ProjectLiveBadge {
             tone: StatusTone::Failed,
         };
     }
-    if matches!(state_upper.as_str(), "HALTED" | "STOPPED" | "PAUSED") {
+    if state_upper == "PAUSED" {
         return ProjectLiveBadge {
-            label: "멈춤".to_string(),
+            label: "일시정지".to_string(),
+            tone: StatusTone::Failed,
+        };
+    }
+    if matches!(state_upper.as_str(), "HALTED" | "STOPPED") {
+        return ProjectLiveBadge {
+            label: "중단됨".to_string(),
             tone: StatusTone::Failed,
         };
     }
@@ -3589,8 +3595,22 @@ mod tests {
             ..pipe_room.clone()
         };
         assert_eq!(
-            room_live_status_badge(&stopped_room).tone,
-            StatusTone::Failed
+            (
+                room_live_status_badge(&stopped_room).label,
+                room_live_status_badge(&stopped_room).tone
+            ),
+            ("중단됨".to_string(), StatusTone::Failed)
+        );
+        let paused_room = RoomSidebarItem {
+            state: "PAUSED".into(),
+            ..pipe_room.clone()
+        };
+        assert_eq!(
+            (
+                room_live_status_badge(&paused_room).label,
+                room_live_status_badge(&paused_room).tone
+            ),
+            ("일시정지".to_string(), StatusTone::Failed)
         );
 
         let halted_room = RoomSidebarItem {
@@ -3602,15 +3622,18 @@ mod tests {
                 room_live_status_badge(&halted_room).label,
                 room_live_status_badge(&halted_room).tone
             ),
-            ("반복 멈춤".to_string(), StatusTone::Failed)
+            ("반복 중단".to_string(), StatusTone::Failed)
         );
         let budget_room = RoomSidebarItem {
             state: "HALTED_BUDGET".into(),
             ..pipe_room.clone()
         };
         assert_eq!(
-            room_live_status_badge(&budget_room).tone,
-            StatusTone::Failed
+            (
+                room_live_status_badge(&budget_room).label,
+                room_live_status_badge(&budget_room).tone
+            ),
+            ("한도 도달로 중단".to_string(), StatusTone::Failed)
         );
         let estopped_room = RoomSidebarItem {
             state: "ESTOPPED".into(),
