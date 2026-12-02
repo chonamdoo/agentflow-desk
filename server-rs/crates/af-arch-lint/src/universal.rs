@@ -57,6 +57,7 @@ pub fn evaluate_universal_rule_on_diff(
                         fingerprint: format!("secret_file:{rel_path}"),
                         message: format!("secret, certificate, or signing file is forbidden: {name}"),
                         baselined: false,
+                        related_paths: Vec::new(),
                     });
                 }
             }
@@ -75,6 +76,7 @@ pub fn evaluate_universal_rule_on_diff(
                         fingerprint: format!("frozen_path:{rel_path}"),
                         message: format!("modifications inside frozen path are forbidden: {rel_path}"),
                         baselined: false,
+                        related_paths: Vec::new(),
                     });
                 }
             }
@@ -119,6 +121,7 @@ pub fn evaluate_universal_rule_on_tree(
                         fingerprint: format!("secret_file:{rel_path}"),
                         message: format!("secret, certificate, or signing file is forbidden: {name}"),
                         baselined: false,
+                        related_paths: Vec::new(),
                     });
                 }
             }
@@ -131,6 +134,7 @@ pub fn evaluate_universal_rule_on_tree(
                     fingerprint: format!("frozen_path:{rel_path}"),
                     message: format!("file exists under frozen path: {rel_path}"),
                     baselined: false,
+                    related_paths: Vec::new(),
                 });
             }
             RuleKind::DiffTokenRatchet => {
@@ -192,13 +196,9 @@ fn walk_dir(
             }
             walk_dir(root, &path, repo_excludes, rule_excludes, out);
         } else if meta.is_file() && !is_excluded(&rel_str, repo_excludes, rule_excludes) {
-            out.push(rel_path_clean(&rel_str));
+            out.push(normalize_posix_path(&rel_str));
         }
     }
-}
-
-fn rel_path_clean(p: &str) -> String {
-    normalize_posix_path(p)
 }
 
 pub fn is_excluded(rel_path: &str, repo_excludes: &[String], rule_excludes: &[String]) -> bool {
@@ -212,36 +212,48 @@ fn evaluate_diff_token_ratchet_file(
     content: Option<&str>,
     violations: &mut Vec<ArchViolation>,
 ) {
-    let lexed = content.and_then(|src| Language::from_path(rel_path).map(|l| lex_source(l, src)));
+    let lang = Language::from_path(rel_path);
+    let lexed = content.and_then(|src| lang.map(|l| lex_source(l, src)));
+
+    let mut removed_lines_raw: Vec<&str> = Vec::new();
+    for hunk in &file_diff.hunks {
+        for line in &hunk.lines {
+            if let HunkLine::Removed { text } = line {
+                removed_lines_raw.push(text.as_str());
+            }
+        }
+    }
+    let removed_code_no_strings = if removed_lines_raw.is_empty() {
+        String::new()
+    } else {
+        let joined = removed_lines_raw.join("\n");
+        lang.map(|l| lex_source(l, &joined).code_no_strings)
+            .unwrap_or(joined)
+    };
 
     for token in &rule.tokens {
         if token.is_empty() {
             continue;
         }
         let mut added_hits: Vec<usize> = Vec::new();
-        let mut removed_count = 0usize;
 
         for hunk in &file_diff.hunks {
             for line in &hunk.lines {
-                match line {
-                    HunkLine::Added { line_no, text } => {
-                        let searchable = lexed
-                            .as_ref()
-                            .and_then(|lx| lx.line_view(*line_no))
-                            .map(|lv| lv.code_no_strings.as_str())
-                            .unwrap_or(text.as_str());
-                        let count = searchable.matches(token.as_str()).count();
-                        for _ in 0..count {
-                            added_hits.push(*line_no);
-                        }
+                if let HunkLine::Added { line_no, text } = line {
+                    let searchable = lexed
+                        .as_ref()
+                        .and_then(|lx| lx.line_view(*line_no))
+                        .map(|lv| lv.code_no_strings.as_str())
+                        .unwrap_or(text.as_str());
+                    let count = searchable.matches(token.as_str()).count();
+                    for _ in 0..count {
+                        added_hits.push(*line_no);
                     }
-                    HunkLine::Removed { text } => {
-                        removed_count += text.matches(token.as_str()).count();
-                    }
-                    HunkLine::Context { .. } => {}
                 }
             }
         }
+
+        let removed_count = removed_code_no_strings.matches(token.as_str()).count();
 
         if rule.net_delta {
             if added_hits.len() > removed_count {
@@ -263,6 +275,7 @@ fn evaluate_diff_token_ratchet_file(
                         removed_count
                     ),
                     baselined: false,
+                    related_paths: Vec::new(),
                 });
             }
         } else {
@@ -281,6 +294,7 @@ fn evaluate_diff_token_ratchet_file(
                         ),
                         message: format!("added forbidden token '{token}'"),
                         baselined: false,
+                        related_paths: Vec::new(),
                     });
                 }
             }
@@ -314,6 +328,7 @@ fn evaluate_token_scan_full_file(
                         ),
                         message: format!("forbidden token '{token}' found"),
                         baselined: false,
+                        related_paths: Vec::new(),
                     });
                 }
             }
@@ -333,6 +348,7 @@ fn evaluate_token_scan_full_file(
                         ),
                         message: format!("forbidden token '{token}' found"),
                         baselined: false,
+                        related_paths: Vec::new(),
                     });
                 }
             }

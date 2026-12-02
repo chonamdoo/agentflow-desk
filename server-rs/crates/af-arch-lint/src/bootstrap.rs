@@ -5,6 +5,7 @@ use std::process::Command;
 
 use serde::{Deserialize, Serialize};
 
+use crate::adapter::resolve_contained_write_path;
 use crate::baseline::ArchBaseline;
 use crate::glob::normalize_posix_path;
 use crate::schema::{
@@ -62,6 +63,20 @@ pub struct BootstrapOutput {
 }
 
 pub fn build_bootstrap_plan(repo_root: &Path) -> Result<BootstrapOutput, String> {
+    build_bootstrap_plan_with_fixtures_rel(repo_root, ".agent-flow/fixtures")
+}
+
+pub fn build_bootstrap_plan_with_fixtures_rel(
+    repo_root: &Path,
+    raw_fixtures_rel: &str,
+) -> Result<BootstrapOutput, String> {
+    let fixtures_rel = normalize_posix_path(raw_fixtures_rel);
+    if fixtures_rel.is_empty() || fixtures_rel.starts_with('/') || fixtures_rel.contains("..") {
+        return Err(format!(
+            "fixtures dir '{raw_fixtures_rel}' must be a repo-relative path without '..'"
+        ));
+    }
+
     let default_branch = detect_default_branch(repo_root);
     let discovery = discover_repository(repo_root, &default_branch);
     let mut exclude_globs = vec![
@@ -71,12 +86,8 @@ pub fn build_bootstrap_plan(repo_root: &Path) -> Result<BootstrapOutput, String>
         "**/build/**".to_string(),
         "**/dist/**".to_string(),
         "**/.venv/**".to_string(),
-        ".agent-flow/fixtures/**".to_string(),
+        format!("{fixtures_rel}/**"),
     ];
-
-    for gitleaks_path in read_gitleaks_ignore_paths(repo_root) {
-        exclude_globs.push(gitleaks_path);
-    }
     exclude_globs.sort();
     exclude_globs.dedup();
 
@@ -88,12 +99,13 @@ pub fn build_bootstrap_plan(repo_root: &Path) -> Result<BootstrapOutput, String>
     secret_rule.description =
         "Forbid committing private keys, certificates, signing keystores, or raw secret files"
             .to_string();
+    secret_rule.exclude_globs = read_gitleaks_ignore_paths(repo_root);
     secret_rule.origin = "bootstrap".to_string();
     secret_rule.remove_when =
         "Never remove unless replaced by an equivalent pre-receive secret scanner".to_string();
     secret_rule.fixtures = RuleFixtures {
-        positive: ".agent-flow/fixtures/universal-secret-file-hygiene/positive".to_string(),
-        negative: ".agent-flow/fixtures/universal-secret-file-hygiene/negative".to_string(),
+        positive: format!("{fixtures_rel}/universal-secret-file-hygiene/positive"),
+        negative: format!("{fixtures_rel}/universal-secret-file-hygiene/negative"),
     };
 
     let config = ArchRulesConfig {
@@ -121,12 +133,11 @@ pub fn build_bootstrap_plan(repo_root: &Path) -> Result<BootstrapOutput, String>
 
     let fixture_files = vec![
         (
-            ".agent-flow/fixtures/universal-secret-file-hygiene/positive/config.env.example"
-                .to_string(),
+            "universal-secret-file-hygiene/positive/config.env.example".to_string(),
             "APP_ENV=example\n".to_string(),
         ),
         (
-            ".agent-flow/fixtures/universal-secret-file-hygiene/negative/leaked.pem".to_string(),
+            "universal-secret-file-hygiene/negative/leaked.pem".to_string(),
             "FIXTURE_SECRET_FILENAME_ONLY\n".to_string(),
         ),
     ];
@@ -149,36 +160,43 @@ pub fn write_bootstrap_files(
     baseline_out: &Path,
     fixtures_root: &Path,
 ) -> Result<(), String> {
-    if let Some(parent) = config_out.parent() {
+    let safe_config =
+        resolve_contained_write_path(repo_root, config_out).map_err(|e| e.to_string())?;
+    let safe_baseline =
+        resolve_contained_write_path(repo_root, baseline_out).map_err(|e| e.to_string())?;
+    let safe_fixtures =
+        resolve_contained_write_path(repo_root, fixtures_root).map_err(|e| e.to_string())?;
+    let safe_checks = resolve_contained_write_path(repo_root, Path::new(".agent-flow/checks"))
+        .map_err(|e| e.to_string())?;
+
+    if let Some(parent) = safe_config.parent() {
         fs::create_dir_all(parent)
             .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
     }
-    fs::write(config_out, &plan.config_toml)
-        .map_err(|e| format!("failed to write {}: {e}", config_out.display()))?;
+    fs::write(&safe_config, &plan.config_toml)
+        .map_err(|e| format!("failed to write {}: {e}", safe_config.display()))?;
 
-    if let Some(parent) = baseline_out.parent() {
+    if let Some(parent) = safe_baseline.parent() {
         fs::create_dir_all(parent)
             .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
     }
-    fs::write(baseline_out, &plan.baseline_json)
-        .map_err(|e| format!("failed to write {}: {e}", baseline_out.display()))?;
+    fs::write(&safe_baseline, &plan.baseline_json)
+        .map_err(|e| format!("failed to write {}: {e}", safe_baseline.display()))?;
 
-    for (rel_path, content) in &plan.fixture_files {
-        let trimmed = rel_path
-            .strip_prefix(".agent-flow/fixtures/")
-            .unwrap_or(rel_path);
-        let target = fixtures_root.join(trimmed);
-        if let Some(parent) = target.parent() {
+    for (rel_subpath, content) in &plan.fixture_files {
+        let target = safe_fixtures.join(rel_subpath);
+        let safe_target =
+            resolve_contained_write_path(repo_root, &target).map_err(|e| e.to_string())?;
+        if let Some(parent) = safe_target.parent() {
             fs::create_dir_all(parent)
                 .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
         }
-        fs::write(&target, content)
-            .map_err(|e| format!("failed to write {}: {e}", target.display()))?;
+        fs::write(&safe_target, content)
+            .map_err(|e| format!("failed to write {}: {e}", safe_target.display()))?;
     }
 
-    let checks_dir = repo_root.join(".agent-flow/checks");
-    fs::create_dir_all(&checks_dir)
-        .map_err(|e| format!("failed to create {}: {e}", checks_dir.display()))?;
+    fs::create_dir_all(&safe_checks)
+        .map_err(|e| format!("failed to create {}: {e}", safe_checks.display()))?;
 
     Ok(())
 }
@@ -195,58 +213,52 @@ pub fn discover_repository(repo_root: &Path, default_branch: &str) -> RepoDiscov
     let mut maven_manifests = BTreeSet::new();
     let mut existing_configs = BTreeSet::new();
 
-    scan_manifests(
-        repo_root,
-        repo_root,
-        0,
-        4,
-        &mut |rel_path, file_name| {
-            match file_name {
-                "Cargo.toml" => {
-                    rust_manifests.insert(rel_path.to_string());
-                }
-                "settings.gradle.kts" | "settings.gradle" => {
-                    gradle_manifests.insert(rel_path.to_string());
-                }
-                "tsconfig.json" | "package.json" => {
-                    ts_manifests.insert(rel_path.to_string());
-                }
-                "pyproject.toml" => {
-                    python_manifests.insert(rel_path.to_string());
-                }
-                "Package.swift" => {
-                    swift_manifests.insert(rel_path.to_string());
-                }
-                "go.mod" => {
-                    go_manifests.insert(rel_path.to_string());
-                }
-                "pubspec.yaml" => {
-                    dart_manifests.insert(rel_path.to_string());
-                }
-                "pom.xml" => {
-                    maven_manifests.insert(rel_path.to_string());
-                }
-                ".gitleaks.toml"
-                | ".gitleaksignore"
-                | "biome.json"
-                | "detekt.yml"
-                | "ruff.toml"
-                | ".swiftlint.yml"
-                | ".golangci.yml" => {
+    scan_manifests(repo_root, repo_root, 0, 4, &mut |rel_path, file_name| {
+        match file_name {
+            "Cargo.toml" => {
+                rust_manifests.insert(rel_path.to_string());
+            }
+            "settings.gradle.kts" | "settings.gradle" => {
+                gradle_manifests.insert(rel_path.to_string());
+            }
+            "tsconfig.json" | "package.json" => {
+                ts_manifests.insert(rel_path.to_string());
+            }
+            "pyproject.toml" => {
+                python_manifests.insert(rel_path.to_string());
+            }
+            "Package.swift" => {
+                swift_manifests.insert(rel_path.to_string());
+            }
+            "go.mod" => {
+                go_manifests.insert(rel_path.to_string());
+            }
+            "pubspec.yaml" => {
+                dart_manifests.insert(rel_path.to_string());
+            }
+            "pom.xml" => {
+                maven_manifests.insert(rel_path.to_string());
+            }
+            ".gitleaks.toml"
+            | ".gitleaksignore"
+            | "biome.json"
+            | "detekt.yml"
+            | "ruff.toml"
+            | ".swiftlint.yml"
+            | ".golangci.yml" => {
+                existing_configs.insert(rel_path.to_string());
+            }
+            _ => {
+                if file_name.ends_with(".csproj") || file_name.ends_with(".sln") {
+                    dotnet_manifests.insert(rel_path.to_string());
+                } else if file_name.starts_with(".eslintrc")
+                    || file_name.starts_with("eslint.config.")
+                {
                     existing_configs.insert(rel_path.to_string());
                 }
-                _ => {
-                    if file_name.ends_with(".csproj") || file_name.ends_with(".sln") {
-                        dotnet_manifests.insert(rel_path.to_string());
-                    } else if file_name.starts_with(".eslintrc")
-                        || file_name.starts_with("eslint.config.")
-                    {
-                        existing_configs.insert(rel_path.to_string());
-                    }
-                }
             }
-        },
-    );
+        }
+    });
 
     let mut ecosystems = Vec::new();
     push_ecosystem(

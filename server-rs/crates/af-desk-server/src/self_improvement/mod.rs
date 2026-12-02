@@ -5,8 +5,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use af_arch_lint::backtest::{
-    BacktestOptions, DEFAULT_BACKTEST_BUDGET_SEC, DEFAULT_BACKTEST_COMMITS, DismissalStats,
-    run_backtest,
+    BacktestOptions, DEFAULT_BACKTEST_COMMITS, DEFAULT_MAX_PER_COMMIT_DIFF_BYTES,
+    DEFAULT_MAX_TOTAL_DIFF_BYTES, DismissalStats, MAX_BACKTEST_COMMITS, run_backtest,
+    validate_git_branch_ref,
 };
 use af_arch_lint::bootstrap::build_bootstrap_plan;
 use af_arch_lint::schema::validate_config;
@@ -826,19 +827,18 @@ async fn handle_project_arch_proposals(
         Err(r) => return *r,
     };
 
-    let auto_apply_requested = body.get("apply").and_then(Value::as_bool).unwrap_or(false)
-        || body
-            .get("promote")
-            .and_then(Value::as_bool)
-            .unwrap_or(false)
-        || body
-            .get("autoApply")
-            .and_then(Value::as_bool)
-            .unwrap_or(false)
-        || body
-            .get("writeFiles")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
+    let apply_keys = [
+        "apply",
+        "promote",
+        "autoApply",
+        "writeFiles",
+        "auto_apply",
+        "write_files",
+    ];
+    let auto_apply_requested = apply_keys.iter().any(|key| {
+        body.get(*key)
+            .is_some_and(is_non_false_write_request_value)
+    });
     if auto_apply_requested {
         return ctx.err(
             StatusCode::FORBIDDEN,
@@ -846,14 +846,50 @@ async fn handle_project_arch_proposals(
             "Automated CI/rule writes and promotion are blocked by M7/G7; arch-proposals is strictly read-only",
         );
     }
-    if let Some(stage_str) = body
-        .get("stage")
-        .or_else(|| body.get("status"))
-        .and_then(Value::as_str)
-        && let Err(err) = validate_proposal_status_or_stage(stage_str)
-    {
-        return db_error_response(err, &b1);
+    let stage_keys = [
+        "stage",
+        "status",
+        "targetStage",
+        "requestedStage",
+        "target_stage",
+        "requested_stage",
+    ];
+    for key in stage_keys {
+        if let Some(stage_val) = body.get(key)
+            && !stage_val.is_null()
+        {
+            let Some(stage_str) = stage_val.as_str() else {
+                return ctx.err(
+                    StatusCode::FORBIDDEN,
+                    "promotion_gated_by_m7_g7",
+                    "Non-string stage/status mutation is blocked by M7/G7",
+                );
+            };
+            if let Err(err) = validate_proposal_status_or_stage(stage_str) {
+                return db_error_response(err, &b1);
+            }
+        }
     }
+
+    let branch = match body.get("branch") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(raw)) => {
+            if raw.is_empty() {
+                None
+            } else if let Err(err) = validate_git_branch_ref(raw) {
+                return ctx.err(StatusCode::BAD_REQUEST, "invalid_branch", &err);
+            } else {
+                Some(raw.clone())
+            }
+        }
+        Some(_) => {
+            return ctx.err(
+                StatusCode::BAD_REQUEST,
+                "invalid_branch",
+                "branch must be a string",
+            );
+        }
+    };
 
     let pid_lookup = project_id.to_string();
     let project = match run_db(ctx.db, move |db| db.get_project(&pid_lookup)).await {
@@ -864,19 +900,18 @@ async fn handle_project_arch_proposals(
     let max_commits = body
         .get("commits")
         .and_then(Value::as_u64)
-        .map(|n| (n as usize).clamp(1, 500))
+        .map(|n| (n as usize).clamp(1, MAX_BACKTEST_COMMITS))
         .unwrap_or(DEFAULT_BACKTEST_COMMITS);
-    let time_budget_sec = body
-        .get("timeBudgetSec")
+    let max_total_diff_bytes = body
+        .get("maxTotalDiffBytes")
         .and_then(Value::as_u64)
-        .map(|n| n.clamp(1, 30))
-        .unwrap_or(DEFAULT_BACKTEST_BUDGET_SEC);
-    let branch = body
-        .get("branch")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToString::to_string);
+        .map(|n| (n as usize).clamp(4096, DEFAULT_MAX_TOTAL_DIFF_BYTES))
+        .unwrap_or(DEFAULT_MAX_TOTAL_DIFF_BYTES);
+    let max_per_commit_diff_bytes = body
+        .get("maxPerCommitDiffBytes")
+        .and_then(Value::as_u64)
+        .map(|n| (n as usize).clamp(1024, DEFAULT_MAX_PER_COMMIT_DIFF_BYTES))
+        .unwrap_or(DEFAULT_MAX_PER_COMMIT_DIFF_BYTES);
     let dismissal_counts: BTreeMap<String, DismissalStats> = match body.get("dismissals") {
         None | Some(Value::Null) => BTreeMap::new(),
         Some(val) => match serde_json::from_value(val.clone()) {
@@ -919,7 +954,8 @@ async fn handle_project_arch_proposals(
             &BacktestOptions {
                 branch,
                 max_commits,
-                time_budget_sec,
+                max_total_diff_bytes,
+                max_per_commit_diff_bytes,
                 provenance: "git_history",
                 dismissal_counts,
             },
@@ -1011,4 +1047,17 @@ async fn handle_project_arch_proposals(
         ctx.csp_host,
         ctx.skip_csp,
     )
+}
+
+fn is_non_false_write_request_value(val: &Value) -> bool {
+    match val {
+        Value::Null => false,
+        Value::Bool(b) => *b,
+        Value::Number(n) => n.as_i64() != Some(0) && n.as_u64() != Some(0) && n.as_f64() != Some(0.0),
+        Value::String(s) => {
+            let norm = s.trim().to_ascii_lowercase();
+            !norm.is_empty() && norm != "false" && norm != "0" && norm != "no"
+        }
+        Value::Array(_) | Value::Object(_) => true,
+    }
 }

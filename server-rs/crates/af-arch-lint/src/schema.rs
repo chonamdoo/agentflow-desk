@@ -225,6 +225,8 @@ pub struct ArchViolation {
     pub fingerprint: String,
     pub message: String,
     pub baselined: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub related_paths: Vec<String>,
 }
 
 impl fmt::Display for ArchViolation {

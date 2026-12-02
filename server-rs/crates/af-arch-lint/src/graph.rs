@@ -57,6 +57,7 @@ fn evaluate_layer_deny(
                         fingerprint: format!("layer_deny:{src}->{dst}"),
                         message: format!("forbidden dependency edge '{src}' -> '{dst}'"),
                         baselined: false,
+                        related_paths: Vec::new(),
                     });
                 }
             }
@@ -82,6 +83,7 @@ fn evaluate_layer_deny(
                 let chain = reconstruct_path(src, &curr, &parent);
                 let first_hop = chain.get(1).map(String::as_str).unwrap_or(&curr);
                 let (file, line) = edge_location(edge_info, src, first_hop);
+                let related_paths = collect_chain_edge_paths(&chain, false, edge_info);
                 let chain_str = chain.join(" -> ");
                 out.push(ArchViolation {
                     rule_id: rule.id.clone(),
@@ -91,6 +93,7 @@ fn evaluate_layer_deny(
                     fingerprint: format!("layer_deny:{src}->{curr}"),
                     message: format!("forbidden dependency path '{chain_str}'"),
                     baselined: false,
+                    related_paths,
                 });
                 continue;
             }
@@ -115,7 +118,7 @@ fn evaluate_no_cycles(
     adj: &BTreeMap<String, BTreeSet<String>>,
     edge_info: &BTreeMap<(String, String), &GraphEdge>,
 ) -> Vec<ArchViolation> {
-    let sccs = tarjan_scc(adj);
+    let sccs = tarjan_scc_iterative(adj);
     let mut seen_cycles: BTreeSet<String> = BTreeSet::new();
     let mut out = Vec::new();
 
@@ -134,6 +137,7 @@ fn evaluate_no_cycles(
                         fingerprint: fp,
                         message: format!("self-dependency cycle detected: {only} -> {only}"),
                         baselined: false,
+                        related_paths: Vec::new(),
                     });
                 }
             }
@@ -154,6 +158,7 @@ fn evaluate_no_cycles(
             if seen_cycles.insert(fp.clone()) {
                 let second = rotated.get(1).unwrap_or(&rotated[0]);
                 let (file, line) = edge_location(edge_info, &rotated[0], second);
+                let related_paths = collect_chain_edge_paths(&rotated, true, edge_info);
                 out.push(ArchViolation {
                     rule_id: rule.id.clone(),
                     mode: rule.mode,
@@ -162,6 +167,7 @@ fn evaluate_no_cycles(
                     fingerprint: fp,
                     message: format!("dependency cycle detected: {}", chain.replace("->", " -> ")),
                     baselined: false,
+                    related_paths,
                 });
             }
         }
@@ -203,6 +209,7 @@ fn evaluate_allowed_entries(rule: &RuleConfig, payload: &GraphPayload) -> Vec<Ar
                     edge.from, edge.to
                 ),
                 baselined: false,
+                related_paths: Vec::new(),
             });
         }
     }
@@ -210,6 +217,29 @@ fn evaluate_allowed_entries(rule: &RuleConfig, payload: &GraphPayload) -> Vec<Ar
     out.sort();
     out.dedup();
     out
+}
+
+fn collect_chain_edge_paths(
+    nodes: &[String],
+    wrap_cycle: bool,
+    edge_info: &BTreeMap<(String, String), &GraphEdge>,
+) -> Vec<String> {
+    let mut paths = BTreeSet::new();
+    for pair in nodes.windows(2) {
+        let (file, _) = edge_location(edge_info, &pair[0], &pair[1]);
+        if !file.is_empty() {
+            paths.insert(file);
+        }
+    }
+    if wrap_cycle && nodes.len() >= 2 {
+        let last = &nodes[nodes.len() - 1];
+        let first = &nodes[0];
+        let (file, _) = edge_location(edge_info, last, first);
+        if !file.is_empty() {
+            paths.insert(file);
+        }
+    }
+    paths.into_iter().collect()
 }
 
 fn edge_location(
@@ -247,76 +277,94 @@ fn reconstruct_path(
     chain
 }
 
-struct TarjanState<'a> {
-    adj: &'a BTreeMap<String, BTreeSet<String>>,
-    index: usize,
-    indices: BTreeMap<String, usize>,
-    lowlink: BTreeMap<String, usize>,
-    stack: Vec<String>,
-    on_stack: BTreeSet<String>,
-    sccs: Vec<Vec<String>>,
+struct TarjanFrame {
+    node: String,
+    neighbors: Vec<String>,
+    next_idx: usize,
 }
 
-fn tarjan_scc(adj: &BTreeMap<String, BTreeSet<String>>) -> Vec<Vec<String>> {
-    let mut state = TarjanState {
-        adj,
-        index: 0,
-        indices: BTreeMap::new(),
-        lowlink: BTreeMap::new(),
-        stack: Vec::new(),
-        on_stack: BTreeSet::new(),
-        sccs: Vec::new(),
-    };
-    let nodes: Vec<String> = adj.keys().cloned().collect();
-    for node in nodes {
-        if !state.indices.contains_key(&node) {
-            strongconnect(&node, &mut state);
+fn tarjan_scc_iterative(adj: &BTreeMap<String, BTreeSet<String>>) -> Vec<Vec<String>> {
+    let mut index = 0usize;
+    let mut indices: BTreeMap<String, usize> = BTreeMap::new();
+    let mut lowlink: BTreeMap<String, usize> = BTreeMap::new();
+    let mut tarjan_stack: Vec<String> = Vec::new();
+    let mut on_stack: BTreeSet<String> = BTreeSet::new();
+    let mut sccs: Vec<Vec<String>> = Vec::new();
+    let mut call_stack: Vec<TarjanFrame> = Vec::new();
+
+    let all_nodes: Vec<String> = adj.keys().cloned().collect();
+    for start in all_nodes {
+        if indices.contains_key(&start) {
+            continue;
         }
-    }
-    state.sccs.sort();
-    state.sccs
-}
+        indices.insert(start.clone(), index);
+        lowlink.insert(start.clone(), index);
+        index += 1;
+        tarjan_stack.push(start.clone());
+        on_stack.insert(start.clone());
+        let neighbors = adj
+            .get(&start)
+            .map(|s| s.iter().cloned().collect())
+            .unwrap_or_default();
+        call_stack.push(TarjanFrame {
+            node: start,
+            neighbors,
+            next_idx: 0,
+        });
 
-fn strongconnect(v: &str, state: &mut TarjanState<'_>) {
-    let idx = state.index;
-    state.index += 1;
-    state.indices.insert(v.to_string(), idx);
-    state.lowlink.insert(v.to_string(), idx);
-    state.stack.push(v.to_string());
-    state.on_stack.insert(v.to_string());
+        while let Some(frame) = call_stack.last_mut() {
+            if frame.next_idx < frame.neighbors.len() {
+                let w = frame.neighbors[frame.next_idx].clone();
+                let v = frame.node.clone();
+                frame.next_idx += 1;
 
-    let neighbors: Vec<String> = state
-        .adj
-        .get(v)
-        .map(|s| s.iter().cloned().collect())
-        .unwrap_or_default();
-
-    for w in neighbors {
-        if !state.indices.contains_key(&w) {
-            strongconnect(&w, state);
-            let low_v = state.lowlink[v];
-            let low_w = state.lowlink[&w];
-            state.lowlink.insert(v.to_string(), low_v.min(low_w));
-        } else if state.on_stack.contains(&w) {
-            let low_v = state.lowlink[v];
-            let idx_w = state.indices[&w];
-            state.lowlink.insert(v.to_string(), low_v.min(idx_w));
-        }
-    }
-
-    if state.lowlink[v] == state.indices[v] {
-        let mut scc = Vec::new();
-        while let Some(w) = state.stack.pop() {
-            state.on_stack.remove(&w);
-            let done = w == v;
-            scc.push(w);
-            if done {
-                break;
+                if !indices.contains_key(&w) {
+                    indices.insert(w.clone(), index);
+                    lowlink.insert(w.clone(), index);
+                    index += 1;
+                    tarjan_stack.push(w.clone());
+                    on_stack.insert(w.clone());
+                    let w_neighbors = adj
+                        .get(&w)
+                        .map(|s| s.iter().cloned().collect())
+                        .unwrap_or_default();
+                    call_stack.push(TarjanFrame {
+                        node: w,
+                        neighbors: w_neighbors,
+                        next_idx: 0,
+                    });
+                } else if on_stack.contains(&w) {
+                    let low_v = lowlink[&v];
+                    let idx_w = indices[&w];
+                    lowlink.insert(v, low_v.min(idx_w));
+                }
+            } else {
+                let finished = call_stack.pop().expect("frame present");
+                let v = finished.node;
+                if lowlink[&v] == indices[&v] {
+                    let mut scc = Vec::new();
+                    while let Some(w) = tarjan_stack.pop() {
+                        on_stack.remove(&w);
+                        let done = w == v;
+                        scc.push(w);
+                        if done {
+                            break;
+                        }
+                    }
+                    scc.sort();
+                    sccs.push(scc);
+                }
+                if let Some(parent) = call_stack.last() {
+                    let low_parent = lowlink[&parent.node];
+                    let low_child = lowlink[&v];
+                    lowlink.insert(parent.node.clone(), low_parent.min(low_child));
+                }
             }
         }
-        scc.sort();
-        state.sccs.push(scc);
     }
+
+    sccs.sort();
+    sccs
 }
 
 fn find_shortest_cycle_from(

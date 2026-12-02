@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::Read;
 use std::path::Path;
-use std::process::Command;
-use std::time::{Duration, Instant};
+use std::process::{Command, Stdio};
 
 use af_adr_lint::diff::parse_unified_diff;
 use serde::{Deserialize, Serialize};
@@ -11,17 +11,21 @@ use crate::glob::normalize_posix_path;
 use crate::schema::{
     ArchRulesConfig, BACKTEST_SCHEMA_VERSION, RuleConfig, RuleFixtures, RuleKind, RuleMode,
 };
+use crate::toml_io::quote_toml_str;
 use crate::universal::evaluate_universal_rule_on_diff;
 
 pub const DEFAULT_BACKTEST_COMMITS: usize = 100;
-pub const DEFAULT_BACKTEST_BUDGET_SEC: u64 = 10;
+pub const MAX_BACKTEST_COMMITS: usize = 500;
+pub const DEFAULT_MAX_TOTAL_DIFF_BYTES: usize = 16 * 1024 * 1024;
+pub const DEFAULT_MAX_PER_COMMIT_DIFF_BYTES: usize = 2 * 1024 * 1024;
 pub const MAX_FP_RATIO_FOR_PROMOTION: f64 = 0.05;
 
 #[derive(Debug, Clone)]
 pub struct BacktestOptions {
     pub branch: Option<String>,
     pub max_commits: usize,
-    pub time_budget_sec: u64,
+    pub max_total_diff_bytes: usize,
+    pub max_per_commit_diff_bytes: usize,
     pub provenance: &'static str,
     pub dismissal_counts: BTreeMap<String, DismissalStats>,
 }
@@ -31,7 +35,8 @@ impl Default for BacktestOptions {
         Self {
             branch: None,
             max_commits: DEFAULT_BACKTEST_COMMITS,
-            time_budget_sec: DEFAULT_BACKTEST_BUDGET_SEC,
+            max_total_diff_bytes: DEFAULT_MAX_TOTAL_DIFF_BYTES,
+            max_per_commit_diff_bytes: DEFAULT_MAX_PER_COMMIT_DIFF_BYTES,
             provenance: "git_history",
             dismissal_counts: BTreeMap::new(),
         }
@@ -51,6 +56,8 @@ pub struct RuleBacktestSummary {
     pub rule_id: String,
     pub kind: RuleKind,
     pub current_mode: RuleMode,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub skipped_reason: Option<String>,
     pub shadow_hits: usize,
     pub true_positive_hits: usize,
     pub estimated_false_positives: usize,
@@ -95,7 +102,9 @@ pub struct BacktestReport {
     pub branch: String,
     pub commits_requested: usize,
     pub commits_analyzed: usize,
-    pub time_budget_sec: u64,
+    pub max_total_diff_bytes: usize,
+    pub max_per_commit_diff_bytes: usize,
+    pub total_diff_bytes_scanned: usize,
     pub truncated: bool,
     pub llm_calls_used: usize,
     pub provenance: String,
@@ -110,6 +119,29 @@ struct CommitRecord {
     touched_files: BTreeSet<String>,
 }
 
+pub fn validate_git_branch_ref(branch: &str) -> Result<(), String> {
+    if branch.is_empty() {
+        return Err("branch ref must not be empty".to_string());
+    }
+    if branch.starts_with('-') {
+        return Err(format!(
+            "branch ref '{branch}' must not start with '-'"
+        ));
+    }
+    if branch.contains("..") {
+        return Err(format!("branch ref '{branch}' must not contain '..'"));
+    }
+    if branch
+        .chars()
+        .any(|c| c == '\0' || c.is_whitespace() || c.is_control())
+    {
+        return Err(format!(
+            "branch ref '{branch}' contains forbidden whitespace or control characters"
+        ));
+    }
+    Ok(())
+}
+
 pub fn run_backtest(
     repo_root: &Path,
     config: &ArchRulesConfig,
@@ -118,10 +150,16 @@ pub fn run_backtest(
     let branch = options
         .branch
         .clone()
-        .filter(|s| !s.trim().is_empty())
+        .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "HEAD".to_string());
-    let max_commits = options.max_commits.max(1);
-    let commits = list_first_parent_commits(repo_root, &branch, max_commits)?;
+    validate_git_branch_ref(&branch)?;
+
+    let resolved_sha = resolve_verified_commit_sha(repo_root, &branch)?;
+    let max_commits = options.max_commits.clamp(1, MAX_BACKTEST_COMMITS);
+    let max_total_diff_bytes = options.max_total_diff_bytes.max(1);
+    let max_per_commit_diff_bytes = options.max_per_commit_diff_bytes.max(1);
+
+    let commits = list_first_parent_commits(repo_root, &resolved_sha, max_commits)?;
 
     let mut records: Vec<CommitRecord> = Vec::with_capacity(commits.len());
     let mut rule_hits: BTreeMap<String, Vec<(usize, String, BTreeSet<String>)>> = BTreeMap::new();
@@ -131,21 +169,23 @@ pub fn run_backtest(
         }
     }
 
-    let deadline = if options.time_budget_sec > 0 {
-        Some(Instant::now() + Duration::from_secs(options.time_budget_sec))
-    } else {
-        None
-    };
-
+    let mut total_diff_bytes_scanned = 0usize;
     let mut truncated = false;
+
     for (idx, (sha, subject)) in commits.iter().enumerate() {
-        if let Some(limit) = deadline
-            && Instant::now() >= limit
-        {
+        if total_diff_bytes_scanned >= max_total_diff_bytes {
             truncated = true;
             break;
         }
-        let diff_text = load_commit_diff(repo_root, sha)?;
+        let remaining_total = max_total_diff_bytes - total_diff_bytes_scanned;
+        let per_commit_cap = max_per_commit_diff_bytes.min(remaining_total);
+        let (diff_text, commit_truncated) =
+            load_commit_diff_bounded(repo_root, sha, per_commit_cap)?;
+        total_diff_bytes_scanned = total_diff_bytes_scanned.saturating_add(diff_text.len());
+        if commit_truncated {
+            truncated = true;
+        }
+
         let file_diffs = parse_unified_diff(&diff_text);
         let touched: BTreeSet<String> = file_diffs
             .iter()
@@ -153,10 +193,7 @@ pub fn run_backtest(
             .collect();
 
         for rule in &config.rules {
-            if !rule.enabled {
-                continue;
-            }
-            if rule.kind.requires_adapter() {
+            if !rule.enabled || rule.kind.requires_adapter() {
                 continue;
             }
             let hits = evaluate_universal_rule_on_diff(
@@ -190,6 +227,23 @@ pub fn run_backtest(
         if !rule.enabled {
             continue;
         }
+        if rule.kind.requires_adapter() {
+            rule_summaries.push(RuleBacktestSummary {
+                rule_id: rule.id.clone(),
+                kind: rule.kind,
+                current_mode: rule.mode,
+                skipped_reason: Some("adapter_rule_not_replayed".to_string()),
+                shadow_hits: 0,
+                true_positive_hits: 0,
+                estimated_false_positives: 0,
+                fp_ratio: 0.0,
+                dismissal_rate: None,
+                recommended_mode: rule.mode,
+                firing_commits: Vec::new(),
+            });
+            continue;
+        }
+
         let hits = rule_hits.get(&rule.id).cloned().unwrap_or_default();
         let shadow_hits = hits.len();
         let mut true_positive_hits = 0usize;
@@ -262,6 +316,7 @@ pub fn run_backtest(
             rule_id: rule.id.clone(),
             kind: rule.kind,
             current_mode: rule.mode,
+            skipped_reason: None,
             shadow_hits,
             true_positive_hits,
             estimated_false_positives,
@@ -280,7 +335,9 @@ pub fn run_backtest(
         branch,
         commits_requested: max_commits,
         commits_analyzed: records.len(),
-        time_budget_sec: options.time_budget_sec,
+        max_total_diff_bytes,
+        max_per_commit_diff_bytes,
+        total_diff_bytes_scanned,
         truncated,
         llm_calls_used: 0,
         provenance: options.provenance.to_string(),
@@ -318,14 +375,17 @@ fn build_rule_proposal(
 ) -> ArchRuleProposal {
     let id = deterministic_proposal_id("arch_rule_proposal", &rule.id, recommended_mode.as_str());
     let patch = format!(
-        "[[rules]]\nid = \"{}\"\nmode = \"{}\"\n",
-        rule.id,
-        recommended_mode.as_str()
+        "[[rules]]\nid = {}\nmode = {}\n",
+        quote_toml_str(&rule.id),
+        quote_toml_str(recommended_mode.as_str())
     );
     let evidence = vec![
         format!("shadowHits={}", metrics.shadow_hits),
         format!("truePositiveHits={}", metrics.true_positive_hits),
-        format!("estimatedFalsePositives={}", metrics.estimated_false_positives),
+        format!(
+            "estimatedFalsePositives={}",
+            metrics.estimated_false_positives
+        ),
         format!("fpRatio={:.4}", metrics.fp_ratio),
         format!(
             "sampleCommits={}",
@@ -398,7 +458,10 @@ fn build_subtraction_proposal(
     let mut evidence = vec![
         format!("shadowHits={}", metrics.shadow_hits),
         format!("truePositiveHits={}", metrics.true_positive_hits),
-        format!("estimatedFalsePositives={}", metrics.estimated_false_positives),
+        format!(
+            "estimatedFalsePositives={}",
+            metrics.estimated_false_positives
+        ),
         format!("fpRatio={:.4}", metrics.fp_ratio),
     ];
     if let Some(rate) = metrics.dismissal_rate {
@@ -432,7 +495,10 @@ fn build_subtraction_proposal(
             rule.id
         ),
         paired_fixtures: rule.fixtures.clone(),
-        proposed_toml_patch: format!("[[rules]]\nid = \"{}\"\nmode = \"shadow\"\n", rule.id),
+        proposed_toml_patch: format!(
+            "[[rules]]\nid = {}\nmode = \"shadow\"\n",
+            quote_toml_str(&rule.id)
+        ),
         suggested_command: format!(
             "Review noise evidence and manually demote or remove rule '{}' in .agent-flow/arch-rules.toml",
             rule.id
@@ -461,9 +527,38 @@ fn is_fix_or_revert_subject(subject: &str) -> bool {
         || lower.contains("revert \"")
 }
 
+fn resolve_verified_commit_sha(repo_root: &Path, branch: &str) -> Result<String, String> {
+    let spec = format!("{branch}^{{commit}}");
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(repo_root)
+        .args([
+            "-c",
+            "core.quotepath=false",
+            "rev-parse",
+            "--verify",
+            "--end-of-options",
+            &spec,
+        ])
+        .output()
+        .map_err(|e| format!("failed to run git rev-parse: {e}"))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        return Err(format!(
+            "invalid commit ref '{branch}': {}",
+            stderr.trim()
+        ));
+    }
+    let sha = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if sha.len() != 40 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(format!("unexpected resolved commit SHA '{sha}'"));
+    }
+    Ok(sha)
+}
+
 fn list_first_parent_commits(
     repo_root: &Path,
-    branch: &str,
+    verified_sha: &str,
     max_commits: usize,
 ) -> Result<Vec<(String, String)>, String> {
     let out = Command::new("git")
@@ -477,7 +572,8 @@ fn list_first_parent_commits(
             "-n",
             &max_commits.to_string(),
             "--format=%H\t%s",
-            branch,
+            "--end-of-options",
+            verified_sha,
         ])
         .output()
         .map_err(|e| format!("failed to run git rev-list: {e}"))?;
@@ -498,8 +594,12 @@ fn list_first_parent_commits(
     Ok(commits)
 }
 
-fn load_commit_diff(repo_root: &Path, sha: &str) -> Result<String, String> {
-    let out = Command::new("git")
+fn load_commit_diff_bounded(
+    repo_root: &Path,
+    sha: &str,
+    max_bytes: usize,
+) -> Result<(String, bool), String> {
+    let mut child = Command::new("git")
         .arg("-C")
         .arg(repo_root)
         .args([
@@ -512,15 +612,45 @@ fn load_commit_diff(repo_root: &Path, sha: &str) -> Result<String, String> {
             "--unified=3",
             "--no-ext-diff",
             "--no-color",
+            "--end-of-options",
             sha,
         ])
-        .output()
-        .map_err(|e| format!("failed to run git diff-tree for {sha}: {e}"))?;
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        return Err(format!("git diff-tree failed for {sha}: {}", stderr.trim()));
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("failed to spawn git diff-tree for {sha}: {e}"))?;
+
+    let mut buf = Vec::new();
+    if let Some(stdout) = child.stdout.take() {
+        let mut limited = stdout.take((max_bytes + 1) as u64);
+        limited
+            .read_to_end(&mut buf)
+            .map_err(|e| format!("failed to read git diff-tree output for {sha}: {e}"))?;
     }
-    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+
+    let truncated = buf.len() > max_bytes;
+    if truncated {
+        buf.truncate(max_bytes);
+        let _ = child.kill();
+        let _ = child.wait();
+    } else {
+        let status = child
+            .wait()
+            .map_err(|e| format!("failed waiting on git diff-tree for {sha}: {e}"))?;
+        if !status.success() {
+            let mut err_buf = Vec::new();
+            if let Some(mut stderr) = child.stderr.take() {
+                let _ = stderr.read_to_end(&mut err_buf);
+            }
+            return Err(format!(
+                "git diff-tree failed for {sha}: {}",
+                String::from_utf8_lossy(&err_buf).trim()
+            ));
+        }
+    }
+
+    Ok((String::from_utf8_lossy(&buf).into_owned(), truncated))
 }
 
 fn round4(v: f64) -> f64 {

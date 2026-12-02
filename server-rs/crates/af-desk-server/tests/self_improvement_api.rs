@@ -714,15 +714,36 @@ async fn arch_proposals_endpoint_is_readonly_deterministic_zero_llm_and_g7_gated
 
     for blocked_body in [
         json!({ "apply": true }),
+        json!({ "apply": "true" }),
         json!({ "promote": true }),
+        json!({ "promote": 1 }),
         json!({ "autoApply": true }),
+        json!({ "auto_apply": "yes" }),
         json!({ "writeFiles": true }),
+        json!({ "write_files": {} }),
         json!({ "stage": "local" }),
+        json!({ "targetStage": "promote" }),
+        json!({ "requestedStage": "team" }),
     ] {
         let (st, err) = http_req(port, Method::POST, &endpoint, Some(blocked_body)).await;
         assert_eq!(st, StatusCode::FORBIDDEN);
         assert_eq!(err["error"]["code"], "promotion_gated_by_m7_g7");
     }
+
+    let evil_output = repo_dir.join("should-not-exist");
+    let (st_bad_branch, err_bad_branch) = http_req(
+        port,
+        Method::POST,
+        &endpoint,
+        Some(json!({ "branch": format!("--output={}", evil_output.display()) })),
+    )
+    .await;
+    assert_eq!(st_bad_branch, StatusCode::BAD_REQUEST);
+    assert_eq!(err_bad_branch["error"]["code"], "invalid_branch");
+    assert!(
+        !evil_output.exists(),
+        "git option injection must be rejected without creating files"
+    );
 
     let shadow_toml = r#"schema_version = "af-arch-rules/1"
 

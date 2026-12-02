@@ -8,14 +8,15 @@ use std::process::ExitCode;
 
 use af_adr_lint::diff::DiffSource;
 use af_arch_lint::backtest::{
-    BacktestOptions, DEFAULT_BACKTEST_BUDGET_SEC, DEFAULT_BACKTEST_COMMITS, DismissalStats,
-    run_backtest,
+    BacktestOptions, DEFAULT_BACKTEST_COMMITS, DEFAULT_MAX_PER_COMMIT_DIFF_BYTES,
+    DEFAULT_MAX_TOTAL_DIFF_BYTES, DismissalStats, run_backtest,
 };
 use af_arch_lint::baseline::load_baseline;
-use af_arch_lint::bootstrap::{build_bootstrap_plan, write_bootstrap_files};
+use af_arch_lint::bootstrap::{build_bootstrap_plan_with_fixtures_rel, write_bootstrap_files};
 use af_arch_lint::check::{
-    CheckOptions, collect_active_full_violations, resolve_baseline_path, run_check,
+    CheckOptions, collect_active_full_violations, resolve_contained_baseline_path, run_check,
 };
+use af_arch_lint::glob::normalize_posix_path;
 use af_arch_lint::schema::validate_config;
 use af_arch_lint::toml_io::parse_rules_toml;
 use serde_json::json;
@@ -102,7 +103,28 @@ fn cmd_bootstrap(args: &[String]) -> ExitCode {
         }
     }
 
-    let plan = match build_bootstrap_plan(&repo_root) {
+    let fixtures_rel = match &fixtures_dir {
+        Some(dir) if dir.is_absolute() => {
+            let stripped = dir
+                .strip_prefix(&repo_root)
+                .ok()
+                .map(|p| normalize_posix_path(&p.to_string_lossy()))
+                .filter(|s| !s.is_empty());
+            match stripped {
+                Some(s) => s,
+                None => {
+                    eprintln!(
+                        "af-arch-lint bootstrap: --fixtures-dir must reside inside --repo-root"
+                    );
+                    return ExitCode::from(2);
+                }
+            }
+        }
+        Some(dir) => normalize_posix_path(&dir.to_string_lossy()),
+        None => ".agent-flow/fixtures".to_string(),
+    };
+
+    let plan = match build_bootstrap_plan_with_fixtures_rel(&repo_root, &fixtures_rel) {
         Ok(p) => p,
         Err(err) => {
             eprintln!("af-arch-lint bootstrap: {err}");
@@ -113,8 +135,7 @@ fn cmd_bootstrap(args: &[String]) -> ExitCode {
     let config_target = out_path.unwrap_or_else(|| repo_root.join(".agent-flow/arch-rules.toml"));
     let baseline_target =
         baseline_out.unwrap_or_else(|| repo_root.join(".agent-flow/arch-baseline.json"));
-    let fixtures_target =
-        fixtures_dir.unwrap_or_else(|| repo_root.join(".agent-flow/fixtures"));
+    let fixtures_target = fixtures_dir.unwrap_or_else(|| repo_root.join(&fixtures_rel));
 
     if !dry_run
         && let Err(err) = write_bootstrap_files(
@@ -171,6 +192,7 @@ fn cmd_check(args: &[String]) -> ExitCode {
     let mut repo_root = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let mut config_path: Option<PathBuf> = None;
     let mut diff_source: Option<DiffSource> = None;
+    let mut allow_policy_update = false;
     let mut format = "text".to_string();
 
     let mut i = 0usize;
@@ -220,6 +242,10 @@ fn cmd_check(args: &[String]) -> ExitCode {
                 diff_source = Some(DiffSource::DiffFile(PathBuf::from(val)));
                 i += 2;
             }
+            "--allow-policy-update" => {
+                allow_policy_update = true;
+                i += 1;
+            }
             "--format" => {
                 let Some(val) = args.get(i + 1) else {
                     eprintln!("af-arch-lint check: --format requires text or json");
@@ -242,6 +268,7 @@ fn cmd_check(args: &[String]) -> ExitCode {
         repo_root,
         config_path: resolved_config,
         diff_source,
+        allow_policy_update,
     }) {
         Ok(report) => {
             if format == "json" {
@@ -291,7 +318,8 @@ fn cmd_backtest(args: &[String]) -> ExitCode {
     let mut repo_root = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let mut config_path: Option<PathBuf> = None;
     let mut commits = DEFAULT_BACKTEST_COMMITS;
-    let mut time_budget_sec = DEFAULT_BACKTEST_BUDGET_SEC;
+    let mut max_total_diff_bytes = DEFAULT_MAX_TOTAL_DIFF_BYTES;
+    let mut max_per_commit_diff_bytes = DEFAULT_MAX_PER_COMMIT_DIFF_BYTES;
     let mut branch: Option<String> = None;
     let mut dismissals_path: Option<PathBuf> = None;
     let mut format = "json".to_string();
@@ -329,15 +357,35 @@ fn cmd_backtest(args: &[String]) -> ExitCode {
                 };
                 i += 2;
             }
-            "--time-budget-sec" => {
+            "--max-total-diff-bytes" => {
                 let Some(val) = args.get(i + 1) else {
-                    eprintln!("af-arch-lint backtest: --time-budget-sec requires an integer");
+                    eprintln!("af-arch-lint backtest: --max-total-diff-bytes requires an integer");
                     return ExitCode::from(2);
                 };
-                time_budget_sec = match val.parse::<u64>() {
-                    Ok(n) => n,
+                max_total_diff_bytes = match val.parse::<usize>() {
+                    Ok(n) if n > 0 => n,
                     _ => {
-                        eprintln!("af-arch-lint backtest: invalid --time-budget-sec '{val}'");
+                        eprintln!(
+                            "af-arch-lint backtest: invalid --max-total-diff-bytes '{val}'"
+                        );
+                        return ExitCode::from(2);
+                    }
+                };
+                i += 2;
+            }
+            "--max-per-commit-diff-bytes" => {
+                let Some(val) = args.get(i + 1) else {
+                    eprintln!(
+                        "af-arch-lint backtest: --max-per-commit-diff-bytes requires an integer"
+                    );
+                    return ExitCode::from(2);
+                };
+                max_per_commit_diff_bytes = match val.parse::<usize>() {
+                    Ok(n) if n > 0 => n,
+                    _ => {
+                        eprintln!(
+                            "af-arch-lint backtest: invalid --max-per-commit-diff-bytes '{val}'"
+                        );
                         return ExitCode::from(2);
                     }
                 };
@@ -402,7 +450,10 @@ fn cmd_backtest(args: &[String]) -> ExitCode {
         let raw = match fs::read_to_string(&path) {
             Ok(s) => s,
             Err(err) => {
-                eprintln!("af-arch-lint backtest: failed to read {}: {err}", path.display());
+                eprintln!(
+                    "af-arch-lint backtest: failed to read {}: {err}",
+                    path.display()
+                );
                 return ExitCode::from(2);
             }
         };
@@ -420,7 +471,8 @@ fn cmd_backtest(args: &[String]) -> ExitCode {
     let options = BacktestOptions {
         branch,
         max_commits: commits,
-        time_budget_sec,
+        max_total_diff_bytes,
+        max_per_commit_diff_bytes,
         provenance: "git_history",
         dismissal_counts,
     };
@@ -429,9 +481,11 @@ fn cmd_backtest(args: &[String]) -> ExitCode {
         Ok(report) => {
             if format == "text" {
                 println!(
-                    "af-arch-lint backtest: commits={}/{}, truncated={}, llmCallsUsed={}, proposals={}",
+                    "af-arch-lint backtest: commits={}/{}, diffBytes={}/{}, truncated={}, llmCallsUsed={}, proposals={}",
                     report.commits_analyzed,
                     report.commits_requested,
+                    report.total_diff_bytes_scanned,
+                    report.max_total_diff_bytes,
                     report.truncated,
                     report.llm_calls_used,
                     report.proposals.len()
@@ -517,7 +571,13 @@ fn cmd_baseline(args: &[String]) -> ExitCode {
         return ExitCode::from(2);
     }
 
-    let baseline_path = resolve_baseline_path(&repo_root, &config);
+    let baseline_path = match resolve_contained_baseline_path(&repo_root, &config) {
+        Ok(p) => p,
+        Err(err) => {
+            eprintln!("af-arch-lint baseline: {err}");
+            return ExitCode::from(2);
+        }
+    };
     let current = match load_baseline(&baseline_path) {
         Ok(b) => b,
         Err(err) => {
@@ -565,7 +625,7 @@ fn cmd_baseline(args: &[String]) -> ExitCode {
 fn print_usage() {
     eprintln!("Usage:");
     eprintln!("  af-arch-lint bootstrap --repo-root <dir> [--dry-run] [--out <toml>] [--baseline-out <json>] [--fixtures-dir <dir>] [--format text|json]");
-    eprintln!("  af-arch-lint check --repo-root <dir> --config <toml> [--base <ref> | --diff <range> | --staged | --diff-file <path>] [--format text|json]");
-    eprintln!("  af-arch-lint backtest --repo-root <dir> --config <toml> [--commits <N>] [--time-budget-sec <S>] [--branch <ref>] [--dismissals-json <path>] [--format json|text]");
+    eprintln!("  af-arch-lint check --repo-root <dir> --config <toml> [--base <ref> | --diff <range> | --staged | --diff-file <path>] [--allow-policy-update] [--format text|json]");
+    eprintln!("  af-arch-lint backtest --repo-root <dir> --config <toml> [--commits <N>] [--max-total-diff-bytes <B>] [--max-per-commit-diff-bytes <B>] [--branch <ref>] [--dismissals-json <path>] [--format json|text]");
     eprintln!("  af-arch-lint baseline --repo-root <dir> --config <toml> --prune [--dry-run]");
 }

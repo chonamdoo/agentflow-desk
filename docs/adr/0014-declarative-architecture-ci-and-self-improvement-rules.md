@@ -28,9 +28,9 @@ scope: agentflow-desk (server-rs/crates/af-arch-lint, server-rs/crates/af-adr-li
 | --- | --- | --- | --- |
 | 크레이트 경계 | 별도 크레이트 `server-rs/crates/af-arch-lint` (`af-adr-lint`, `serde`, `serde_json`, `sha2`만 의존, 신규 서드파티 0개) | `af-adr-lint`에 병합 | `af-adr-lint`의 외부 의존성 0개 불변식 유지. `Cargo.lock` 신규 서드파티 0개, 릴리스 바이너리 1.3 MB, `env -i` 단독 실행 가능. |
 | 언어별 그래프/린트 분석 | 프로젝트 로컬 어댑터 프로토콜(`af-arch-graph/1`, `af-arch-check/1`) + 언어 중립 코어 평가기 | Desk 내부에 5개 언어 파서 하드코딩 | 모든 언어(Go·Dart·Kotlin·Swift·Rust·TS·Python·.NET 등)에 즉시 확장 가능. 단, 어댑터 품질 보증을 위해 4단계 하드 신뢰 게이트(쌍 픽스처 증명·메타 약화 차단·단조 베이스라인·보안 격리)를 코어에서 강제한다. |
-| AI/프로젝트 생성 어댑터 신뢰성 | **Stage 1 쌍 픽스처 증명(fail-closed `exit 2`)** + **Stage 2 메타 정책 약화 감시** + **경로 격리·심볼릭 링크 차단·환경변수 스크럽·타임아웃** | 어댑터 출력을 검증 없이 신뢰 | 빈 출력(vacuous) 어댑터나 오탐 어댑터가 CI를 통과하는 문제를 `exit 2 (invalid_rule_fixture)`로 기계 차단. |
-| 기존 부채 도입 | **Stage 3 단조 감소 베이스라인 래칫(`.agent-flow/arch-baseline.json`, SHA-256 무결성)** | 기존 저장소 전체를 즉시 `blocking` | 기존 레거시 저장소(`ai_bot_trading` 등)도 도입 당일 기본 브랜치 차단 0건으로 시작하고, 부채가 늘어나면 즉시 차단하며 `baseline --prune`으로만 줄인다. |
-| 자가개선 브리지 | **Stage 4 0-LLM 결정론적 역추적(`N=100`, 10초 예산, `fpRatio <= 0.05`, `max_dismissal_rate = 0.25`)** + `Class J` 읽기 전용 투영(`403 promotion_gated_by_m7_g7`) | LLM 호출 기반 자동 규칙 적용 | `design/SPEC/CONTRACTS.md` (§0, §5.3, §5.4, §18.1) 준수. 0-LLM·바이트 동일 결정론·사용자 저장소 무쓰기(0 disk writes) 보장. |
+| AI/프로젝트 생성 어댑터 신뢰성 | **Stage 1 쌍 픽스처 증명(fail-closed `exit 2`, 픽스처/실검사 동일 환경)** + **Stage 2 메타 정책 약화 감시** + **프로세스 그룹 격리·경로 격리·심볼릭 링크 차단·환경변수 스크럽·타임아웃** | 어댑터 출력을 검증 없이 신뢰 | 빈 출력(vacuous) 어댑터나 오탐 어댑터, 픽스처/실검사 분기(`AF_ARCH_MODE`) 변조를 `exit 2` 또는 `ARCH-META-POLICY-WEAKENED`로 기계 차단. |
+| 기존 부채 도입 | **Stage 3 단조 감소 베이스라인 래칫(`.agent-flow/arch-baseline.json`, SHA-256 무결성 검증 + `meta_guard`의 base git ref 대비 단조성 강제)** | 기존 저장소 전체를 즉시 `blocking` | 기존 레거시 저장소도 도입 당일 기본 브랜치 차단 0건으로 시작하고, 부채가 늘어나거나 `baseline_file` 경로를 바꿔 우회하면 `meta_guard`가 즉시 차단하며 `baseline --prune`으로만 줄인다. |
+| 자가개선 브리지 | **Stage 4 0-LLM 결정론적 역추적(`N=100`, 결정론적 총 16 MiB / 커밋당 2 MiB diff 예산, `fpRatio <= 0.05`, `max_dismissal_rate = 0.25`)** + `Class J` 읽기 전용 투영(`403 promotion_gated_by_m7_g7`) | 월클락 타임아웃 또는 LLM 호출 기반 자동 규칙 적용 | `design/SPEC/CONTRACTS.md` (§0, §5.3, §5.4, §18.1) 준수. CPU 부하와 무관한 100% 바이트 동일 결정론, 0-LLM, 사용자 저장소 무쓰기(0 disk writes) 보장. |
 
 ## 3. 확정 설계
 
@@ -42,49 +42,58 @@ scope: agentflow-desk (server-rs/crates/af-arch-lint, server-rs/crates/af-adr-li
 
 - `[repo]`: `default_branch`, `baseline_file`, `exclude_globs`.
 - `[[rules]]`:
-  - **내장 언어 중립 규칙**: `secret_file_hygiene`, `frozen_path`, `diff_token_ratchet` (`net_delta` 지원, 지원 언어는 렉서 `code_no_strings`로 주석·문자열 오탐 배제).
+  - **내장 언어 중립 규칙**: `secret_file_hygiene`, `frozen_path`, `diff_token_ratchet` (대칭 렉싱 `net_delta` 지원, `.gitleaksignore`는 `secret_file_hygiene` 규칙 범위에만 한정).
   - **프로젝트 로컬 어댑터 규칙**:
-    - `kind = "graph_adapter"`: `.agent-flow/checks/` 내부 실행 파일이 표준 출력으로 `af-arch-graph/1` JSON(`{ schemaVersion, nodes, edges: [{ from, to, file, line }] }`)을 출력하면, 코어의 언어 중립 그래프 엔진(`src/graph.rs`)이 `layer_deny`(직접 + BFS 전이 폐포), `no_cycles`(Tarjan SCC + 사전순 최소 회전 정규 사이클 핑거프린트), `allowed_entries`(퍼블릭 배럴/파사드 우회 차단)를 평가한다.
+    - `kind = "graph_adapter"`: `.agent-flow/checks/` 내부 실행 파일이 표준 출력으로 `af-arch-graph/1` JSON(`{ schemaVersion, nodes, edges: [{ from, to, file, line }] }`)을 출력하면, 코어의 언어 중립 그래프 엔진(`src/graph.rs`)이 `layer_deny`(직접 + BFS 전이 폐포, 경로상 모든 간선 파일 `relatedPaths` 귀속), `no_cycles`(반복형 Tarjan SCC + 사전순 최소 회전 정규 사이클 핑거프린트), `allowed_entries`(퍼블릭 배럴/파사드 우회 차단)를 평가한다.
     - `kind = "check_adapter"`: `.agent-flow/checks/` 내부 실행 파일이 `af-arch-check/1` JSON(`{ schemaVersion, violations: [{ ruleId, path, line, fingerprint, message }] }`)을 출력하면, 코어가 `shadow` / `ratchet_diff` / `blocking` 및 베이스라인 래칫을 동일하게 적용한다.
   - **Fail-Closed 검증 거부**: `graph_adapter`가 아닌 규칙이 그래프 정책 필드를 선언하면 `unsupported_without_graph_adapter`로 즉시 거부한다. 어댑터 규칙은 `fixtures.positive`·`fixtures.negative`와 `.agent-flow/checks/` 격리 경로가 필수다.
 
 ### 3.3 4단계 신뢰 게이트와 실행 보안
 
-1. **Stage 1 — 쌍 픽스처 증명 (`src/fixtures.rs`)**: 활성화된 모든 어댑터 규칙(및 픽스처 선언 규칙)을 매 검사마다 `positive`(위반 0건 필수)와 `negative`(동일 `rule_id` 위반 1건 이상 필수)에 대해 실행한다. 하나라도 어긋나면 `exit 2 (invalid_rule_fixture)`로 즉시 실패한다.
-2. **Stage 2 — 메타 정책 약화 감시 (`src/meta_guard.rs`, `ARCH-META-POLICY-WEAKENED`)**: PR diff에서 규칙 삭제·비활성화, 모드 하향(`blocking -> ratchet_diff|shadow`, `ratchet_diff -> shadow`), `exclude_globs` 확장, `transitive = true -> false` 약화, `.agent-flow/arch-baseline.json` 항목 증가, 픽스처·어댑터 삭제를 감지해 차단한다.
-3. **Stage 3 — 단조 베이스라인 래칫 (`src/baseline.rs`)**: `(ruleId, path, fingerprint)` 정렬 목록 + SHA-256 다이제스트로 무결성을 검증하며 변조 시 `exit 2`로 차단한다. `af-arch-lint baseline --prune`은 해소된 부채만 단조 감소시킨다.
-4. **Stage 4 — 어댑터 실행 격리 (`src/adapter.rs`)**: 실행 경로는 `<repo_root>/.agent-flow/checks/` 하위로 정규화·검증하며 경로 역참조(`..`)와 심볼릭 링크를 전면 거부한다. `env_clear()` 후 최소 안전 환경(`PATH`, `HOME`, `LC_ALL=C`, `LANG=C`, `TZ=UTC`, `AF_ARCH_*`)만 주입해 비밀 환경변수 유출을 차단하고, 타임아웃(기본 15초, 상한 60초)과 출력 상한(stdout 8 MiB, stderr 64 KiB)을 강제한다.
+1. **Stage 1 — 쌍 픽스처 증명 (`src/fixtures.rs`)**: 활성화된 모든 어댑터 규칙(및 픽스처 선언 규칙)을 매 검사마다 `positive`(위반 0건 필수)와 `negative`(동일 `rule_id` 위반 1건 이상 필수)에 대해 실행한다. 픽스처 실행과 실제 검사는 완전히 동일한 환경 변수를 받으며(`AF_ARCH_MODE` 분기 없음), 하나라도 어긋나면 `exit 2 (invalid_rule_fixture)`로 즉시 실패한다.
+2. **Stage 2 — 메타 정책 약화 감시 (`src/meta_guard.rs`, `ARCH-META-POLICY-WEAKENED`)**:
+   - PR diff에서 규칙 삭제·비활성화, 모드 하향, `kind`/`graph_policy`/`command`/`fixtures` 변경, `exclude_globs` 확장, `scope_globs`·`from_modules`·`deny_targets` 축소, `tokens` 삭제, `net_delta: false -> true` 약화, `allowed_entries` 확장, `transitive: true -> false` 약화, `repo.baseline_file` 변경을 전부 차단한다.
+   - `.agent-flow/checks/**` 또는 기준/현재 설정이 참조하는 픽스처 경로의 추가·수정·이름 변경·삭제도 기본 PR 검사에서 `ARCH-META-POLICY-WEAKENED`로 차단하며, 명시적 인간 승인 플래그(`--allow-policy-update`)로만 정책 갱신 PR을 허용한다.
+   - `--config`가 저장소 밖이거나 기준 git 커밋/설정을 해석할 수 없으면 fail-closed(`exit 2`, `config_outside_repo` / `meta_base_unresolved`)로 실패한다.
+3. **Stage 3 — 단조 베이스라인 래칫 (`src/baseline.rs`)**:
+   - `.agent-flow/arch-baseline.json`의 `sha256`은 파일 손상·비정상 편집을 감지하는 무결성 검사이며(암호학적 변조 방지가 아님), 단조성(확장 금지)은 `meta_guard`가 기준 git 커밋의 `baseline_file` 내용과 현재 베이스라인을 항상 직접 대조하여 강제한다(기준 커밋에 베이스라인이 없었는데 비어 있지 않은 베이스라인을 도입한 경우도 확장으로 차단).
+   - `af-arch-lint baseline --prune`은 해소된 부채만 단조 감소시키며 모든 쓰기 경로는 저장소 내부 포함·심볼릭 링크 거부를 거친다.
+4. **Stage 4 — 어댑터 실행 격리 (`src/adapter.rs`)**:
+   - 실행 경로는 `<repo_root>/.agent-flow/checks/` 하위로 정규화·검증하며 경로 역참조(`..`)와 심볼릭 링크를 전면 거부한다.
+   - `env_clear()` 후 최소 안전 환경(`PATH`, `HOME`, `LC_ALL=C`, `LANG=C`, `TZ=UTC`, `AF_ARCH_REPO_ROOT`, `AF_ARCH_TARGET_DIR`, `AF_ARCH_RULE_ID`)만 주입해 비밀 환경변수 유출을 차단한다.
+   - Unix 프로세스 그룹(`process_group(0)`)과 비차단 파이프 타임아웃(`mpsc::recv_timeout`)을 적용해 백그라운드 손자 프로세스가 파이프를 열어 둔 채 타임아웃을 우회하지 못하도록 전체 프로세스 그룹을 회수한다.
 
 ### 3.4 자가개선 브리지 (`POST /api/projects/:id/self-improvement/arch-proposals`)
 
 - `settings.selfImprovement.enabled == false`이면 `409 self_improvement_disabled`를 반환한다.
-- 요청 본문에 `apply: true`, `promote: true`, `autoApply: true`, `writeFiles: true`, 또는 승격 단계(`staged`, `local`, `team`, `promote`, `auto_promote`)가 포함되면 `403 promotion_gated_by_m7_g7`로 즉시 거부한다.
-- 사용자 저장소에는 단 하나의 파일도 쓰지 않으며(0 disk writes), `bootstrap` 발견 매니페스트(`af-arch-discovery/1`)와 `backtest` 결과(`llmCallsUsed: 0`, `fpRatio > 0.05` 시 `shadow` 상한 고정, `max_dismissal_rate = 0.25` 초과 시 `subtract_arch_rule` 제안)를 `Class J` (`deviceClass: "J"`, `applyCandidate: false`, `maxAllowedStage: "proposed"`, `provenance: "git_history"`)로만 DB에 영속화한다.
+- `apply`, `promote`, `autoApply`, `writeFiles`(및 snake_case 별칭)에 `false`/`null`/`0` 외 어떤 값이든 전달되거나, `stage`/`status`/`targetStage`/`requestedStage`에 승격 단계가 포함되면 `403 promotion_gated_by_m7_g7`로 즉시 거부한다.
+- `branch` 인자는 `-` 시작·`..`·공백·제어문자를 `400 invalid_branch`로 차단하고 `git rev-parse --verify --end-of-options <branch>^{commit}`로 확정된 40자리 SHA만 `git rev-list`에 전달한다.
+- 사용자 저장소에는 단 하나의 파일도 쓰지 않으며(0 disk writes), 결정론적 바이트 예산(`maxTotalDiffBytes`, `maxPerCommitDiffBytes`)으로 백테스트를 수행해 `Class J` (`deviceClass: "J"`, `applyCandidate: false`, `maxAllowedStage: "proposed"`, `provenance: "git_history"`, `llmCallsUsed: 0`)로만 DB에 영속화한다. 어댑터 규칙은 백테스트 요약에 `skippedReason: "adapter_rule_not_replayed"`를 명시한다.
 
-## 4. 실측 검증 결과 (미지 저장소 3종 + `agentflow-desk`)
+## 4. 실측 검증 결과 (미지 외부 저장소 3종 + `agentflow-desk`)
 
 릴리스 바이너리(`server-rs/target/release/af-arch-lint`, 1.3 MB, `--offline --locked`)로 4개 실제 저장소를 측정했다.
 
 | 저장소 | 감지 기본 브랜치 | 감지 생태계(매니페스트 수) | 기존 설정 감지 | 초기 베이스라인 | 100커밋 백테스트 (시간 / 결정론) |
 | --- | --- | --- | --- | --- | --- |
-| `chonamdoo/chatbot-be` | `develop` | Gradle(1) | `.gitleaksignore` | 0건 | 51/100커밋, 437 ms, `llmCallsUsed=0`, `cmp -s` 0 |
-| `chonamdoo/kakaobank` | `release/kakaobank-assignment` | Gradle(2) | 없음 | 0건 | 12/100커밋, 148 ms, `llmCallsUsed=0`, `cmp -s` 0 |
-| `chonamdoo/ai_bot_trading` (47 MB) | `main` | Rust(16), Gradle(2), TS/JS(3), Python(2) | `.gitleaks.toml`, `.gitleaksignore`, `web/eslint.config.js` | 9건(기존 픽스처 자동 동결) | 100/100커밋, 989 ms, `llmCallsUsed=0`, `cmp -s` 0 |
+| `external-repo-a` (Gradle/Hexagonal) | `develop` | Gradle(1) | `.gitleaksignore` | 0건 | 51/100커밋, 437 ms, `llmCallsUsed=0`, `cmp -s` 0 |
+| `external-repo-b` (Gradle/Android) | `release/*` | Gradle(2) | 없음 | 0건 | 12/100커밋, 148 ms, `llmCallsUsed=0`, `cmp -s` 0 |
+| `external-repo-c` (Polyglot Rust+Gradle+TS+Python, 47 MB) | `main` | Rust(16), Gradle(2), TS/JS(3), Python(2) | `.gitleaks.toml`, `.gitleaksignore`, `web/eslint.config.js` | 9건(기존 픽스처 자동 동결) | 100/100커밋, 989 ms, `llmCallsUsed=0`, `cmp -s` 0 |
 | `agentflow-desk` | `main` | Rust(16), Gradle(1), TS/JS(13), SwiftPM(1) | `biome.json` 2건 | 0건 | 100/100커밋, 902 ms, `llmCallsUsed=0`, `cmp -s` 0 |
 
 ### 4.1 변이 주입·지연·단독 실행 실측
 
 - **깨끗한 기본 브랜치 + 대조 패치 오탐률**: 4개 저장소 전부 `exit 0`, 차단 0건(0% 오탐).
 - **프로젝트 로컬 어댑터 변이 포착률**: 7/7 = **100% 포착**:
-  - `chatbot-be`: 빈 어댑터 fail-closed **`exit 2`** (`invalid_rule_fixture`), 직접 `:domain -> :adapters` (`exit 1`), 전이 `:domain -> :application -> :adapters` + 사이클 `:domain <-> :application` 동시 포착(`hexagonal-domain-isolation`, `gradle-no-cycles`, `exit 1`), 메타 정책 약화 `blocking -> shadow` (`ARCH-META-POLICY-WEAKENED`, `exit 1`).
-  - `kakaobank`: `:core:ui -> :feature:search` (`exit 1`).
-  - `ai_bot_trading`: TS FSD `shared -> features` (`exit 1`), 비밀 `.pem` 파일 주입 (`exit 1`).
-  - `agentflow-desk`: `af-adr-lint -> af-desk-server` 금지 의존성 (`exit 1`).
-- **PR Diff 지연 (`ai_bot_trading` 47 MB, `HEAD~1..HEAD`)**: **26 ms** (목표 `< 2,000 ms`).
+  - `external-repo-a` (Gradle/Hexagonal): 빈 어댑터 fail-closed **`exit 2`** (`invalid_rule_fixture`), 직접 `:domain -> :adapters` (`exit 1`), 전이 `:domain -> :application -> :adapters` + 사이클 `:domain <-> :application` 동시 포착(`hexagonal-domain-isolation`, `gradle-no-cycles`, `exit 1`), 메타 정책 약화 `blocking -> shadow` (`ARCH-META-POLICY-WEAKENED`, `exit 1`).
+  - `external-repo-b` (Gradle/Android): `:core:ui -> :feature:search` (`exit 1`).
+  - `external-repo-c` (Polyglot): TS FSD `shared -> features` (`exit 1`), 비밀 `.pem` 파일 주입 (`exit 1`).
+  - `agentflow-desk`: `af-adr-lint -> af-desk-server` (`exit 1`).
+- **PR Diff 지연 (`external-repo-c` 47 MB, `HEAD~1..HEAD`)**: **26 ms** (목표 `< 2,000 ms`).
 - **Zero-Desk 단독 실행 (`env -i PATH="/usr/bin:/bin" HOME=/tmp/af-empty-home`)**: **`exit 0`** (`fixtures_verified=3, blocking=0`).
 
 ## 5. 결과 (Consequences)
 
-- **장점**: 어떤 언어·빌드 시스템의 프로젝트라도 에이전트가 프로젝트 로컬 어댑터(`.agent-flow/checks/*`)를 생성해 즉시 연결할 수 있으며, `af-arch-lint`가 쌍 픽스처 증명·메타 약화 차단·단조 베이스라인·보안 격리·0-LLM 백테스트를 단일 바이너리로 일관 강제한다.
+- **장점**: 어떤 언어·빌드 시스템의 프로젝트라도 에이전트가 프로젝트 로컬 어댑터(`.agent-flow/checks/*`)를 생성해 즉시 연결할 수 있으며, `af-arch-lint`가 쌍 픽스처 증명·메타 약화 차단·단조 베이스라인·프로세스 그룹/경로 격리·0-LLM 결정론적 백테스트를 단일 바이너리로 일관 강제한다.
 - **제약**: 프로젝트 로컬 어댑터가 `af-arch-graph/1` 또는 `af-arch-check/1` 계약을 지키지 않거나 쌍 픽스처를 통과하지 못하면 CI가 `exit 2`로 실패하므로, 어댑터 작성 시 반드시 양/음성 픽스처를 함께 작성해야 한다.
 - **보안 경계**: Desk 자가개선 엔드포인트는 `M7/G7` 해제 전까지 `proposed` 이상으로 승격하거나 사용자 저장소에 파일을 쓸 수 없다.

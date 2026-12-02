@@ -1,7 +1,10 @@
 use std::fs;
 use std::io::Read;
+#[cfg(unix)]
+use std::os::unix::process::CommandExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -66,7 +69,6 @@ pub struct AdapterInvocation<'a> {
     pub repo_root: &'a Path,
     pub target_dir: &'a Path,
     pub rule_id: &'a str,
-    pub run_mode: &'a str,
     pub command: &'a [String],
     pub timeout_sec: u64,
 }
@@ -129,7 +131,10 @@ pub fn resolve_contained_path(
     let root_canon = fs::canonicalize(repo_root).map_err(|err| {
         AdapterError::new(
             "invalid_repo_root",
-            format!("failed to canonicalize repo root {}: {err}", repo_root.display()),
+            format!(
+                "failed to canonicalize repo root {}: {err}",
+                repo_root.display()
+            ),
         )
     })?;
 
@@ -187,6 +192,95 @@ pub fn resolve_contained_path(
     }
 
     Ok(target_canon)
+}
+
+pub fn resolve_contained_write_path(
+    repo_root: &Path,
+    target: &Path,
+) -> Result<PathBuf, AdapterError> {
+    let root_canon = fs::canonicalize(repo_root).map_err(|err| {
+        AdapterError::new(
+            "invalid_repo_root",
+            format!(
+                "failed to canonicalize repo root {}: {err}",
+                repo_root.display()
+            ),
+        )
+    })?;
+
+    let rel_buf: PathBuf = if target.is_absolute() {
+        if let Ok(stripped) = target.strip_prefix(&root_canon) {
+            stripped.to_path_buf()
+        } else if let Ok(stripped) = target.strip_prefix(repo_root) {
+            stripped.to_path_buf()
+        } else {
+            return Err(AdapterError::new(
+                "path_not_contained",
+                format!(
+                    "write target '{}' escapes repo root '{}'",
+                    target.display(),
+                    root_canon.display()
+                ),
+            ));
+        }
+    } else {
+        target.to_path_buf()
+    };
+
+    let mut normal_parts = Vec::new();
+    for comp in rel_buf.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::Normal(seg) => normal_parts.push(seg.to_os_string()),
+            _ => {
+                return Err(AdapterError::new(
+                    "path_not_contained",
+                    format!(
+                        "write target '{}' contains forbidden traversal component",
+                        target.display()
+                    ),
+                ));
+            }
+        }
+    }
+
+    if normal_parts.is_empty() {
+        return Err(AdapterError::new(
+            "path_not_contained",
+            "write target must not be the repository root itself",
+        ));
+    }
+
+    let mut cur = root_canon.clone();
+    for seg in &normal_parts {
+        cur.push(seg);
+        if let Ok(meta) = fs::symlink_metadata(&cur) {
+            if meta.file_type().is_symlink() {
+                return Err(AdapterError::new(
+                    "symlink_rejected",
+                    format!("symlink rejected along write path '{}'", cur.display()),
+                ));
+            }
+            let canon = fs::canonicalize(&cur).map_err(|err| {
+                AdapterError::new(
+                    "path_not_contained",
+                    format!("failed to canonicalize '{}': {err}", cur.display()),
+                )
+            })?;
+            if !canon.starts_with(&root_canon) {
+                return Err(AdapterError::new(
+                    "path_not_contained",
+                    format!(
+                        "write path '{}' escapes repo root '{}'",
+                        canon.display(),
+                        root_canon.display()
+                    ),
+                ));
+            }
+        }
+    }
+
+    Ok(cur)
 }
 
 pub fn run_graph_adapter(inv: &AdapterInvocation<'_>) -> Result<GraphPayload, AdapterError> {
@@ -307,6 +401,8 @@ fn run_contained_adapter(inv: &AdapterInvocation<'_>) -> Result<String, AdapterE
     cmd.stdin(Stdio::null());
     cmd.stdout(Stdio::piped());
     cmd.stderr(Stdio::piped());
+    #[cfg(unix)]
+    cmd.process_group(0);
     cmd.env_clear();
 
     let safe_path = std::env::var("PATH")
@@ -324,33 +420,43 @@ fn run_contained_adapter(inv: &AdapterInvocation<'_>) -> Result<String, AdapterE
     cmd.env("TZ", "UTC");
     cmd.env("AF_ARCH_REPO_ROOT", &repo_canon);
     cmd.env("AF_ARCH_TARGET_DIR", &target_canon);
-    cmd.env("AF_ARCH_MODE", inv.run_mode);
     cmd.env("AF_ARCH_RULE_ID", inv.rule_id);
 
     let mut child = cmd.spawn().map_err(|err| {
         AdapterError::new(
             "adapter_spawn_failed",
-            format!("failed to execute adapter '{}': {err}", script_path.display()),
+            format!(
+                "failed to execute adapter '{}': {err}",
+                script_path.display()
+            ),
         )
     })?;
+    let child_pid = child.id();
 
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
 
-    let stdout_handle = thread::spawn(move || read_bounded(stdout_pipe, MAX_ADAPTER_STDOUT_BYTES));
-    let stderr_handle = thread::spawn(move || read_bounded(stderr_pipe, MAX_ADAPTER_STDERR_BYTES));
+    let (stdout_tx, stdout_rx) = mpsc::channel();
+    let (stderr_tx, stderr_rx) = mpsc::channel();
+
+    thread::spawn(move || {
+        let _ = stdout_tx.send(read_bounded(stdout_pipe, MAX_ADAPTER_STDOUT_BYTES));
+    });
+    thread::spawn(move || {
+        let _ = stderr_tx.send(read_bounded(stderr_pipe, MAX_ADAPTER_STDERR_BYTES));
+    });
 
     let timeout = Duration::from_secs(inv.timeout_sec.clamp(1, MAX_ADAPTER_TIMEOUT_SEC));
-    let start = Instant::now();
+    let deadline = Instant::now() + timeout;
+
     let status = loop {
         match child.try_wait() {
             Ok(Some(st)) => break st,
             Ok(None) => {
-                if start.elapsed() >= timeout {
+                if Instant::now() >= deadline {
+                    terminate_process_group(child_pid);
                     let _ = child.kill();
                     let _ = child.wait();
-                    let _ = stdout_handle.join();
-                    let _ = stderr_handle.join();
                     return Err(AdapterError::new(
                         "adapter_timeout",
                         format!(
@@ -363,10 +469,9 @@ fn run_contained_adapter(inv: &AdapterInvocation<'_>) -> Result<String, AdapterE
                 thread::sleep(Duration::from_millis(10));
             }
             Err(err) => {
+                terminate_process_group(child_pid);
                 let _ = child.kill();
                 let _ = child.wait();
-                let _ = stdout_handle.join();
-                let _ = stderr_handle.join();
                 return Err(AdapterError::new(
                     "adapter_wait_failed",
                     format!("failed waiting on adapter '{}': {err}", program_rel),
@@ -375,14 +480,44 @@ fn run_contained_adapter(inv: &AdapterInvocation<'_>) -> Result<String, AdapterE
         }
     };
 
-    let (stdout_bytes, stdout_truncated) = stdout_handle
-        .join()
-        .map_err(|_| AdapterError::new("adapter_io_failed", "stdout reader thread panicked"))?
-        .map_err(|err| AdapterError::new("adapter_io_failed", err))?;
-    let (stderr_bytes, _) = stderr_handle
-        .join()
-        .map_err(|_| AdapterError::new("adapter_io_failed", "stderr reader thread panicked"))?
-        .map_err(|err| AdapterError::new("adapter_io_failed", err))?;
+    let rem_stdout = deadline.saturating_duration_since(Instant::now());
+    let stdout_res = match stdout_rx.recv_timeout(rem_stdout) {
+        Ok(res) => res,
+        Err(_) => {
+            terminate_process_group(child_pid);
+            return Err(AdapterError::new(
+                "adapter_timeout",
+                format!(
+                    "adapter '{}' stdout pipe stayed open past {}s timeout (possible orphan descendant)",
+                    program_rel,
+                    timeout.as_secs()
+                ),
+            ));
+        }
+    };
+
+    let rem_stderr = deadline.saturating_duration_since(Instant::now());
+    let stderr_res = match stderr_rx.recv_timeout(rem_stderr) {
+        Ok(res) => res,
+        Err(_) => {
+            terminate_process_group(child_pid);
+            return Err(AdapterError::new(
+                "adapter_timeout",
+                format!(
+                    "adapter '{}' stderr pipe stayed open past {}s timeout (possible orphan descendant)",
+                    program_rel,
+                    timeout.as_secs()
+                ),
+            ));
+        }
+    };
+
+    terminate_process_group(child_pid);
+
+    let (stdout_bytes, stdout_truncated) =
+        stdout_res.map_err(|err| AdapterError::new("adapter_io_failed", err))?;
+    let (stderr_bytes, _) =
+        stderr_res.map_err(|err| AdapterError::new("adapter_io_failed", err))?;
 
     if stdout_truncated {
         return Err(AdapterError::new(
@@ -415,10 +550,24 @@ fn run_contained_adapter(inv: &AdapterInvocation<'_>) -> Result<String, AdapterE
     })
 }
 
-fn read_bounded<R: Read>(
-    pipe: Option<R>,
-    limit: usize,
-) -> Result<(Vec<u8>, bool), String> {
+fn terminate_process_group(pid: u32) {
+    #[cfg(unix)]
+    {
+        let pgid_arg = format!("-{pid}");
+        let _ = Command::new("/bin/kill")
+            .args(["-KILL", "--", &pgid_arg])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pid;
+    }
+}
+
+fn read_bounded<R: Read>(pipe: Option<R>, limit: usize) -> Result<(Vec<u8>, bool), String> {
     let Some(pipe) = pipe else {
         return Ok((Vec::new(), false));
     };

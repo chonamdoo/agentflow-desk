@@ -2,24 +2,32 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use af_adr_lint::diff::{DiffSource, FileDiff, load_diff_text, load_file_content, parse_unified_diff};
+use af_adr_lint::diff::{
+    DiffSource, FileDiff, load_diff_text, load_file_content, parse_unified_diff,
+};
 use serde::{Deserialize, Serialize};
 
-use crate::adapter::{AdapterInvocation, run_check_adapter, run_graph_adapter};
+use crate::adapter::{
+    AdapterInvocation, resolve_contained_path, resolve_contained_write_path, run_check_adapter,
+    run_graph_adapter,
+};
 use crate::baseline::load_baseline;
 use crate::fixtures::{FixtureVerificationReport, verify_all_rule_fixtures};
 use crate::glob::normalize_posix_path;
 use crate::graph::evaluate_graph_rule;
-use crate::meta_guard::check_meta_policy_weakening;
+use crate::meta_guard::{MetaGuardInput, check_meta_policy_weakening};
 use crate::schema::{ArchRulesConfig, ArchViolation, RuleKind, RuleMode, validate_config};
 use crate::toml_io::parse_rules_toml;
-use crate::universal::{evaluate_universal_rule_on_diff, evaluate_universal_rule_on_tree, is_excluded};
+use crate::universal::{
+    evaluate_universal_rule_on_diff, evaluate_universal_rule_on_tree, is_excluded,
+};
 
 #[derive(Debug, Clone)]
 pub struct CheckOptions {
     pub repo_root: PathBuf,
     pub config_path: PathBuf,
     pub diff_source: Option<DiffSource>,
+    pub allow_policy_update: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -56,18 +64,20 @@ impl std::fmt::Display for CheckFailClosedError {
 }
 
 pub fn run_check(options: &CheckOptions) -> Result<CheckReport, CheckFailClosedError> {
-    let raw_toml = fs::read_to_string(&options.config_path).map_err(|err| {
+    let (config_canon, config_rel) =
+        resolve_contained_config_path(&options.repo_root, &options.config_path)?;
+
+    let raw_toml = fs::read_to_string(&config_canon).map_err(|err| {
         CheckFailClosedError::new(
             "config_read_failed",
-            format!("failed to read {}: {err}", options.config_path.display()),
+            format!("failed to read {}: {err}", config_canon.display()),
         )
     })?;
     let config = parse_rules_toml(&raw_toml)
         .map_err(|err| CheckFailClosedError::new("invalid_config", err))?;
-    validate_config(&config)
-        .map_err(|err| CheckFailClosedError::new(err.code, err.message))?;
+    validate_config(&config).map_err(|err| CheckFailClosedError::new(err.code, err.message))?;
 
-    let baseline_path = resolve_baseline_path(&options.repo_root, &config);
+    let baseline_path = resolve_contained_baseline_path(&options.repo_root, &config)?;
     let baseline = if baseline_path.is_file() {
         Some(
             load_baseline(&baseline_path)
@@ -100,16 +110,16 @@ pub fn run_check(options: &CheckOptions) -> Result<CheckReport, CheckFailClosedE
     let mut all_violations = Vec::new();
 
     if let (Some(source), Some(diffs)) = (&options.diff_source, &file_diffs) {
-        let config_rel = make_rel_path(&options.repo_root, &options.config_path);
-        let meta_violations = check_meta_policy_weakening(
-            &options.repo_root,
-            &config_rel,
-            &config.repo.baseline_file,
-            source,
-            diffs,
-            &config,
-            baseline.as_ref(),
-        );
+        let meta_violations = check_meta_policy_weakening(&MetaGuardInput {
+            repo_root: &options.repo_root,
+            config_rel_path: &config_rel,
+            diff_source: source,
+            file_diffs: diffs,
+            current_config: &config,
+            current_baseline: baseline.as_ref(),
+            allow_policy_update: options.allow_policy_update,
+        })
+        .map_err(|err| CheckFailClosedError::new(err.code, err.message))?;
         all_violations.extend(meta_violations);
     }
 
@@ -206,7 +216,6 @@ fn evaluate_all_rules(
                         repo_root,
                         target_dir: repo_root,
                         rule_id: &rule.id,
-                        run_mode: "check",
                         command: &rule.command,
                         timeout_sec: rule.timeout_sec,
                     })
@@ -220,8 +229,8 @@ fn evaluate_all_rules(
                         continue;
                     }
                     if rule.mode == RuleMode::RatchetDiff
-                        && !diff_added_lines.is_empty()
-                        && !violation_touches_diff(&v, diff_added_lines)
+                        && diff_source.is_some()
+                        && !graph_violation_touches_diff(&v, diff_added_lines)
                     {
                         continue;
                     }
@@ -233,7 +242,6 @@ fn evaluate_all_rules(
                     repo_root,
                     target_dir: repo_root,
                     rule_id: &rule.id,
-                    run_mode: "check",
                     command: &rule.command,
                     timeout_sec: rule.timeout_sec,
                 })
@@ -253,10 +261,11 @@ fn evaluate_all_rules(
                         fingerprint: raw_v.fingerprint,
                         message: raw_v.message,
                         baselined: false,
+                        related_paths: Vec::new(),
                     };
                     if rule.mode == RuleMode::RatchetDiff
-                        && !diff_added_lines.is_empty()
-                        && !violation_touches_diff(&v, diff_added_lines)
+                        && diff_source.is_some()
+                        && !check_violation_touches_diff(&v, diff_added_lines)
                     {
                         continue;
                     }
@@ -282,7 +291,20 @@ fn build_added_lines_map(file_diffs: Option<&[FileDiff]>) -> BTreeMap<String, BT
     map
 }
 
-fn violation_touches_diff(
+fn graph_violation_touches_diff(
+    v: &ArchViolation,
+    added_by_file: &BTreeMap<String, BTreeSet<usize>>,
+) -> bool {
+    let primary = normalize_posix_path(&v.path);
+    if added_by_file.contains_key(&primary) {
+        return true;
+    }
+    v.related_paths
+        .iter()
+        .any(|p| added_by_file.contains_key(&normalize_posix_path(p)))
+}
+
+fn check_violation_touches_diff(
     v: &ArchViolation,
     added_by_file: &BTreeMap<String, BTreeSet<usize>>,
 ) -> bool {
@@ -293,23 +315,59 @@ fn violation_touches_diff(
     lines.is_empty() || lines.contains(&v.line)
 }
 
-pub fn resolve_baseline_path(repo_root: &Path, config: &ArchRulesConfig) -> PathBuf {
-    let candidate = Path::new(&config.repo.baseline_file);
-    if candidate.is_absolute() {
-        candidate.to_path_buf()
-    } else {
-        repo_root.join(candidate)
+pub fn resolve_contained_baseline_path(
+    repo_root: &Path,
+    config: &ArchRulesConfig,
+) -> Result<PathBuf, CheckFailClosedError> {
+    let raw = Path::new(&config.repo.baseline_file);
+    if raw.is_absolute() {
+        return Err(CheckFailClosedError::new(
+            "path_not_contained",
+            format!(
+                "repo.baseline_file '{}' must be repo-relative",
+                config.repo.baseline_file
+            ),
+        ));
     }
+    resolve_contained_write_path(repo_root, raw)
+        .map_err(|err| CheckFailClosedError::new(err.code, err.message))
 }
 
-fn make_rel_path(repo_root: &Path, path: &Path) -> String {
-    if let Ok(rel) = path.strip_prefix(repo_root) {
-        return normalize_posix_path(&rel.to_string_lossy());
-    }
-    if let (Ok(root_c), Ok(path_c)) = (fs::canonicalize(repo_root), fs::canonicalize(path))
-        && let Ok(rel) = path_c.strip_prefix(&root_c)
-    {
-        return normalize_posix_path(&rel.to_string_lossy());
-    }
-    normalize_posix_path(&path.to_string_lossy())
+fn resolve_contained_config_path(
+    repo_root: &Path,
+    config_path: &Path,
+) -> Result<(PathBuf, String), CheckFailClosedError> {
+    let root_canon = fs::canonicalize(repo_root).map_err(|err| {
+        CheckFailClosedError::new(
+            "invalid_repo_root",
+            format!("failed to canonicalize repo root: {err}"),
+        )
+    })?;
+    let rel_str = if config_path.is_absolute() {
+        let stripped = config_path
+            .strip_prefix(&root_canon)
+            .or_else(|_| config_path.strip_prefix(repo_root))
+            .map_err(|_| {
+                CheckFailClosedError::new(
+                    "config_outside_repo",
+                    format!(
+                        "config '{}' must reside inside repo root '{}'",
+                        config_path.display(),
+                        root_canon.display()
+                    ),
+                )
+            })?;
+        normalize_posix_path(&stripped.to_string_lossy())
+    } else {
+        normalize_posix_path(&config_path.to_string_lossy())
+    };
+    let canon = resolve_contained_path(repo_root, &rel_str, None).map_err(|err| {
+        let code = if err.code == "path_not_contained" {
+            "config_outside_repo"
+        } else {
+            err.code
+        };
+        CheckFailClosedError::new(code, err.message)
+    })?;
+    Ok((canon, rel_str))
 }

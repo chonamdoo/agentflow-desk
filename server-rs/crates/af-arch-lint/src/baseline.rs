@@ -124,9 +124,14 @@ pub fn load_baseline(path: &Path) -> Result<ArchBaseline, String> {
 }
 
 pub fn parse_baseline_json(raw: &str) -> Result<ArchBaseline, String> {
-    let baseline: ArchBaseline = serde_json::from_str(raw)
+    let mut baseline: ArchBaseline = serde_json::from_str(raw)
         .map_err(|err| format!("failed to parse baseline JSON: {err}"))?;
     baseline.verify_integrity()?;
+    for entry in &mut baseline.entries {
+        entry.path = normalize_posix_path(&entry.path);
+    }
+    baseline.entries.sort();
+    baseline.entries.dedup();
     Ok(baseline)
 }
 

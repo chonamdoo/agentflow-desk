@@ -161,7 +161,6 @@ fn evaluate_rule_on_fixture(
                 repo_root,
                 target_dir: &target_dir,
                 rule_id: &rule.id,
-                run_mode: "fixture",
                 command: &rule.command,
                 timeout_sec: rule.timeout_sec,
             })
@@ -173,7 +172,6 @@ fn evaluate_rule_on_fixture(
                 repo_root,
                 target_dir: &target_dir,
                 rule_id: &rule.id,
-                run_mode: "fixture",
                 command: &rule.command,
                 timeout_sec: rule.timeout_sec,
             })
@@ -190,11 +188,21 @@ fn evaluate_rule_on_fixture(
                     fingerprint: v.fingerprint,
                     message: v.message,
                     baselined: false,
+                    related_paths: Vec::new(),
                 })
                 .collect();
             Ok(out)
         }
-        RuleKind::SecretFileHygiene | RuleKind::FrozenPath | RuleKind::DiffTokenRatchet => {
+        RuleKind::FrozenPath => {
+            let mut fixture_rule = rule.clone();
+            fixture_rule.exclude_globs.clear();
+            Ok(evaluate_universal_rule_on_tree(
+                &fixture_rule,
+                &[],
+                &target_dir,
+            ))
+        }
+        RuleKind::SecretFileHygiene | RuleKind::DiffTokenRatchet => {
             let mut fixture_rule = rule.clone();
             fixture_rule.exclude_globs.clear();
             if fixture_path.is_file() {
