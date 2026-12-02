@@ -45,7 +45,7 @@ enum class CardState(
     MERGED("머지됨", CardGlyph.MERGE_ARROW, StatusTone.MERGED),
     ABORTING("중단 처리 중", CardGlyph.DASHED_CIRCLE, StatusTone.REFUSAL),
     CANCELLED("취소됨", CardGlyph.CROSS_CIRCLE, StatusTone.IDLE),
-    IDLE("쉬는 중", CardGlyph.SOLID_DOT, StatusTone.IDLE),
+    IDLE("준비됨", CardGlyph.SOLID_DOT, StatusTone.IDLE),
 }
 
 @Serializable
@@ -75,7 +75,7 @@ enum class BotCharacterState(val labelKo: String, val tone: StatusTone) {
     READY_TO_MERGE("머지 준비", StatusTone.DONE),
     CANCELLED("종료됨", StatusTone.IDLE),
     ESTOPPED("전체 봇 멈춤", StatusTone.FAILED),
-    IDLE("쉬는 중", StatusTone.IDLE),
+    IDLE("준비됨", StatusTone.IDLE),
 }
 
 enum class ApprovalMode(val labelKo: String, val descriptionKo: String) {

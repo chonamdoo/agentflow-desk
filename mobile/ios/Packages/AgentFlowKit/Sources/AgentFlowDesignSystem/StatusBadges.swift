@@ -457,6 +457,18 @@ public struct AgentFlowTabBar: View {
     }
 }
 
+public struct SummarizedBotToolActivity: Identifiable, Sendable, Equatable {
+    public let id: String
+    public let activity: BotToolActivity
+    public let count: Int
+
+    public init(activity: BotToolActivity, count: Int) {
+        self.id = "\(activity.kind.rawValue):\(activity.name.lowercased())"
+        self.activity = activity
+        self.count = count
+    }
+}
+
 public struct BotToolActivityStrip: View {
     @Environment(\.colorScheme) private var colorScheme
     private let activities: [BotToolActivity]
@@ -465,20 +477,51 @@ public struct BotToolActivityStrip: View {
         self.activities = activities
     }
 
+    public static func summarize(_ activities: [BotToolActivity]) -> [SummarizedBotToolActivity] {
+        guard !activities.isEmpty else { return [] }
+        var keysWithDetail = Set<String>()
+        for item in activities {
+            let trimmedDetail = item.detail?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if !trimmedDetail.isEmpty {
+                keysWithDetail.insert("\(item.kind.rawValue):\(item.name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())")
+            }
+        }
+        var order: [String] = []
+        var grouped: [String: (BotToolActivity, Int)] = [:]
+        for item in activities {
+            let key = "\(item.kind.rawValue):\(item.name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())"
+            let trimmedDetail = item.detail?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if trimmedDetail.isEmpty && keysWithDetail.contains(key) {
+                continue
+            }
+            if let existing = grouped[key] {
+                grouped[key] = (existing.0, existing.1 + 1)
+            } else {
+                order.append(key)
+                grouped[key] = (item, 1)
+            }
+        }
+        return order.compactMap { key in
+            guard let pair = grouped[key] else { return nil }
+            return SummarizedBotToolActivity(activity: pair.0, count: pair.1)
+        }
+    }
+
     public var body: some View {
-        if !activities.isEmpty {
+        let summarized = Self.summarize(activities)
+        if !summarized.isEmpty {
             let palette = AgentFlowPalette.resolved(for: colorScheme)
             let isDark = colorScheme == .dark
             AgentFlowWrapLayout(spacing: 6) {
-                ForEach(activities) { activity in
-                    let tone = Self.tone(for: activity.kind)
+                ForEach(summarized) { entry in
+                    let tone = Self.tone(for: entry.activity.kind)
                     let tint = palette.color(for: tone)
                     let textColor = palette.badgeTextColor(for: tone, isDark: isDark)
                     HStack(spacing: 4) {
-                        Image(systemName: Self.symbolName(for: activity.kind))
+                        Image(systemName: Self.symbolName(for: entry.activity.kind))
                             .font(.system(size: 10, weight: .semibold))
                             .foregroundStyle(tint)
-                        Text(Self.pillText(for: activity))
+                        Text(Self.pillText(for: entry))
                             .font(AgentFlowFont.monoXxs)
                             .foregroundStyle(textColor)
                             .lineLimit(1)
@@ -509,12 +552,19 @@ public struct BotToolActivityStrip: View {
         }
     }
 
-    private static func pillText(for activity: BotToolActivity) -> String {
-        guard let detail = activity.detail,
-              !detail.isEmpty,
-              detail.caseInsensitiveCompare(activity.name) != .orderedSame else {
-            return activity.displayLabelKo
+    private static func pillText(for entry: SummarizedBotToolActivity) -> String {
+        let base = entry.activity.displayLabelKo
+        if entry.count > 1 {
+            return "\(base) ×\(entry.count)"
         }
-        return "\(activity.displayLabelKo) · \(detail)"
+        if entry.activity.kind == .tool {
+            return base
+        }
+        guard let detail = entry.activity.detail,
+              !detail.isEmpty,
+              detail.caseInsensitiveCompare(entry.activity.name) != .orderedSame else {
+            return base
+        }
+        return "\(base) · \(detail)"
     }
 }

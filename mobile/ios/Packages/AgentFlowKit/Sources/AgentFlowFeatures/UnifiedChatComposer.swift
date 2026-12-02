@@ -37,7 +37,7 @@ struct UnifiedChatComposer: View {
     @State private var showPhotosPicker = false
     @State private var showFileImporter = false
     #if os(iOS)
-    @State private var selectedPhotoItem: PhotosPickerItem?
+    @State private var selectedPhotoItems: [PhotosPickerItem] = []
     #endif
     @Binding var text: String
     let placeholder: String
@@ -318,23 +318,25 @@ struct UnifiedChatComposer: View {
         }
         .photosPicker(
             isPresented: $showPhotosPicker,
-            selection: $selectedPhotoItem,
+            selection: $selectedPhotoItems,
+            maxSelectionCount: max(1, ChatAttachmentDraft.maxAttachments - (attachments?.wrappedValue.count ?? 0)),
             matching: .images
         )
-        .onChange(of: selectedPhotoItem) { _, nextItem in
-            guard let nextItem else { return }
-            selectedPhotoItem = nil
+        .onChange(of: selectedPhotoItems) { _, nextItems in
+            guard !nextItems.isEmpty else { return }
+            let picked = nextItems
+            selectedPhotoItems = []
             Task {
-                await handlePickedPhoto(nextItem)
+                await handlePickedPhotos(picked)
             }
         }
         #endif
         .fileImporter(
             isPresented: $showFileImporter,
             allowedContentTypes: [.image, .pdf, .plainText, .json, .commaSeparatedText],
-            allowsMultipleSelection: false
+            allowsMultipleSelection: true
         ) { result in
-            handleImportedFile(result)
+            handleImportedFiles(result)
         }
     }
 
@@ -344,13 +346,16 @@ struct UnifiedChatComposer: View {
         onSubmit()
     }
 
-    private func appendDraft(_ draft: ChatAttachmentDraft) {
-        guard let attachmentsBinding = attachments else { return }
+    @discardableResult
+    private func appendDraft(_ draft: ChatAttachmentDraft) -> Bool {
+        guard let attachmentsBinding = attachments else { return false }
         switch ChatAttachmentNormalizer.append(draft, to: attachmentsBinding.wrappedValue) {
         case .success(let updated):
             attachmentsBinding.wrappedValue = updated
+            return true
         case .failure(let error):
             onAttachmentError?(error.localizedDescription)
+            return false
         }
     }
 
@@ -370,49 +375,59 @@ struct UnifiedChatComposer: View {
     }
 
     @MainActor
-    private func handlePickedPhoto(_ item: PhotosPickerItem) async {
-        do {
-            guard let data = try await item.loadTransferable(type: Data.self) else {
+    private func handlePickedPhotos(_ items: [PhotosPickerItem]) async {
+        let baseStamp = Int(Date().timeIntervalSince1970)
+        for (idx, item) in items.enumerated() {
+            do {
+                guard let data = try await item.loadTransferable(type: Data.self) else {
+                    onAttachmentError?("선택한 사진을 불러오지 못했습니다.")
+                    continue
+                }
+                let mime = item.supportedContentTypes.first?.preferredMIMEType ?? "image/jpeg"
+                let ext = item.supportedContentTypes.first?.preferredFilenameExtension ?? "jpg"
+                let name = "photo_\(baseStamp)_\(idx + 1).\(ext)"
+                switch ChatAttachmentNormalizer.makeDraft(data: data, fileName: name, mimeType: mime) {
+                case .success(let draft):
+                    if !appendDraft(draft) {
+                        return
+                    }
+                case .failure(let error):
+                    onAttachmentError?(error.localizedDescription)
+                    return
+                }
+            } catch {
                 onAttachmentError?("선택한 사진을 불러오지 못했습니다.")
-                return
             }
-            let mime = item.supportedContentTypes.first?.preferredMIMEType ?? "image/jpeg"
-            let ext = item.supportedContentTypes.first?.preferredFilenameExtension ?? "jpg"
-            let name = "photo_\(Int(Date().timeIntervalSince1970)).\(ext)"
-            switch ChatAttachmentNormalizer.makeDraft(data: data, fileName: name, mimeType: mime) {
-            case .success(let draft):
-                appendDraft(draft)
-            case .failure(let error):
-                onAttachmentError?(error.localizedDescription)
-            }
-        } catch {
-            onAttachmentError?("선택한 사진을 불러오지 못했습니다.")
         }
     }
     #endif
 
-    private func handleImportedFile(_ result: Result<[URL], any Error>) {
+    private func handleImportedFiles(_ result: Result<[URL], any Error>) {
         switch result {
         case .failure:
             onAttachmentError?("파일을 불러오지 못했습니다.")
         case .success(let urls):
-            guard let url = urls.first else { return }
-            let accessed = url.startAccessingSecurityScopedResource()
-            defer {
-                if accessed { url.stopAccessingSecurityScopedResource() }
-            }
-            do {
-                let data = try Data(contentsOf: url)
-                let mime = ChatAttachmentNormalizer.inferMimeType(for: url)
-                let name = url.lastPathComponent.isEmpty ? "file.txt" : url.lastPathComponent
-                switch ChatAttachmentNormalizer.makeDraft(data: data, fileName: name, mimeType: mime) {
-                case .success(let draft):
-                    appendDraft(draft)
-                case .failure(let error):
-                    onAttachmentError?(error.localizedDescription)
+            for url in urls {
+                let accessed = url.startAccessingSecurityScopedResource()
+                defer {
+                    if accessed { url.stopAccessingSecurityScopedResource() }
                 }
-            } catch {
-                onAttachmentError?("선택한 파일을 읽지 못했습니다.")
+                do {
+                    let data = try Data(contentsOf: url)
+                    let mime = ChatAttachmentNormalizer.inferMimeType(for: url)
+                    let name = url.lastPathComponent.isEmpty ? "file.txt" : url.lastPathComponent
+                    switch ChatAttachmentNormalizer.makeDraft(data: data, fileName: name, mimeType: mime) {
+                    case .success(let draft):
+                        if !appendDraft(draft) {
+                            return
+                        }
+                    case .failure(let error):
+                        onAttachmentError?(error.localizedDescription)
+                        return
+                    }
+                } catch {
+                    onAttachmentError?("선택한 파일을 읽지 못했습니다.")
+                }
             }
         }
     }

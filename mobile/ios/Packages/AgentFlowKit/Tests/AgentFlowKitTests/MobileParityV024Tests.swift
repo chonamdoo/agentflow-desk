@@ -949,6 +949,16 @@ final class MobileParityV024Tests: XCTestCase {
             BotToolActivity(kind: .bot, name: "딥 드릴", detail: "협업 분석"),
             BotToolActivity(kind: .tool, name: "web_search", detail: String(repeating: "long-query-", count: 10))
         ]
+        let summarized = BotToolActivityStrip.summarize([
+            BotToolActivity(kind: .tool, name: "Glob", detail: nil),
+            BotToolActivity(kind: .tool, name: "Glob", detail: "docs/*.md"),
+            BotToolActivity(kind: .tool, name: "Glob", detail: "server-rs/**/*.rs"),
+            BotToolActivity(kind: .tool, name: "Read", detail: "README.md"),
+            BotToolActivity(kind: .skill, name: "release-check", detail: "활성 스킬")
+        ])
+        XCTAssertEqual(summarized.map(\.activity.name), ["Glob", "Read", "release-check"])
+        XCTAssertEqual(summarized.map(\.count), [2, 1, 1])
+
         let strip = BotToolActivityStrip(activities: activities)
         let prose = BotProseCard(agentName: "리서처", text: "요약", toolEvents: activities)
         let chatMsg = BotChatMessage(

@@ -223,30 +223,65 @@ fun CopyTextButton(
     }
 }
 
+internal data class SummarizedToolActivity(
+    val activity: BotToolActivity,
+    val count: Int,
+) {
+    val labelKo: String
+        get() = if (count > 1) "${activity.badgeLabelKo} ×$count" else activity.badgeLabelKo
+}
+
+internal fun summarizeToolActivities(activities: List<BotToolActivity>): List<SummarizedToolActivity> {
+    if (activities.isEmpty()) return emptyList()
+    val keysWithDetail = HashSet<Pair<BotToolActivityKind, String>>()
+    for (item in activities) {
+        if (item.detail.isNotBlank()) {
+            keysWithDetail.add(item.kind to item.name.trim().lowercase())
+        }
+    }
+    val orderedKeys = LinkedHashMap<Pair<BotToolActivityKind, String>, Pair<BotToolActivity, Int>>()
+    for (item in activities) {
+        val key = item.kind to item.name.trim().lowercase()
+        if (item.detail.isBlank() && key in keysWithDetail) {
+            continue
+        }
+        val existing = orderedKeys[key]
+        if (existing == null) {
+            orderedKeys[key] = item to 1
+        } else {
+            orderedKeys[key] = existing.first to (existing.second + 1)
+        }
+    }
+    return orderedKeys.values.map { (activity, count) ->
+        SummarizedToolActivity(activity = activity, count = count)
+    }
+}
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun BotToolActivityStrip(
     activities: List<BotToolActivity>,
     modifier: Modifier = Modifier,
 ) {
-    if (activities.isEmpty()) return
+    val summarized = remember(activities) { summarizeToolActivities(activities) }
+    if (summarized.isEmpty()) return
     FlowRow(
         modifier = modifier.fillMaxWidth(),
         horizontalArrangement = Arrangement.spacedBy(6.dp),
         verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
-        activities.forEach { activity ->
-            BotToolActivityPill(activity = activity)
+        summarized.forEach { entry ->
+            BotToolActivityPill(entry = entry)
         }
     }
 }
 
 @Composable
 private fun BotToolActivityPill(
-    activity: BotToolActivity,
+    entry: SummarizedToolActivity,
 ) {
     val tokens = AgentFlowTokens.colors
-    val tone = when (activity.kind) {
+    val tone = when (entry.activity.kind) {
         BotToolActivityKind.SKILL -> StatusTone.DONE
         BotToolActivityKind.BOT -> StatusTone.RUNNING
         BotToolActivityKind.TOOL -> StatusTone.IDLE
@@ -255,7 +290,7 @@ private fun BotToolActivityPill(
     val textColor = tokens.accessibleToneTextColor(tone)
     val pillShape = RoundedCornerShape(AgentFlowRadius.pill)
     Text(
-        text = activity.badgeLabelKo,
+        text = entry.labelKo,
         style = MaterialTheme.typography.labelMedium,
         color = textColor,
         maxLines = 1,

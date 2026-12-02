@@ -41,7 +41,7 @@ public enum CardState: String, CaseIterable, Codable, Sendable, Equatable, Hasha
         case .merged: return "머지됨"
         case .aborting: return "중단 처리 중"
         case .cancelled: return "취소됨"
-        case .idle: return "쉬는 중"
+        case .idle: return "준비됨"
         }
     }
 
@@ -155,7 +155,7 @@ public enum BotCharacterState: String, CaseIterable, Codable, Sendable, Equatabl
         case .readyToMerge: return "머지 준비"
         case .cancelled: return "취소됨"
         case .estopped: return "전체 봇 멈춤"
-        case .idle: return "쉬는 중"
+        case .idle: return "준비됨"
         }
     }
 }

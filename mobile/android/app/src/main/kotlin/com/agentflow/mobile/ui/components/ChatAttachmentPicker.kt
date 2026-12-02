@@ -96,6 +96,28 @@ internal fun rememberChatAttachmentPicker(
         }
     }
 
+    fun importUris(uris: List<Uri>, fallbackName: String, fallbackMime: String) {
+        if (uris.isEmpty()) return
+        val bounded = uris.take(ChatAttachmentDraft.MAX_ATTACHMENTS)
+        scope.launch {
+            for ((idx, uri) in bounded.withIndex()) {
+                val defaultName = if (bounded.size == 1) fallbackName else "${idx + 1}_$fallbackName"
+                val result = withContext(Dispatchers.IO) {
+                    runCatching {
+                        readAttachmentFromUri(context, uri, defaultName, fallbackMime)
+                    }
+                }
+                result.onSuccess(latestOnReady)
+                    .onFailure { err ->
+                        latestOnError(err.message ?: "첨부 파일을 읽지 못했습니다.")
+                    }
+            }
+            if (uris.size > ChatAttachmentDraft.MAX_ATTACHMENTS) {
+                latestOnError("첨부 파일은 최대 ${ChatAttachmentDraft.MAX_ATTACHMENTS}개까지 선택할 수 있습니다.")
+            }
+        }
+    }
+
     val takePictureLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.TakePicture(),
     ) { captured ->
@@ -134,19 +156,15 @@ internal fun rememberChatAttachmentPicker(
     }
 
     val photoPickerLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.PickVisualMedia(),
-    ) { uri ->
-        if (uri != null) {
-            importUri(uri, "photo.jpg", "image/jpeg")
-        }
+        contract = ActivityResultContracts.PickMultipleVisualMedia(ChatAttachmentDraft.MAX_ATTACHMENTS),
+    ) { uris ->
+        importUris(uris, "photo.jpg", "image/jpeg")
     }
 
     val filePickerLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.OpenDocument(),
-    ) { uri ->
-        if (uri != null) {
-            importUri(uri, "file.txt", "text/plain")
-        }
+        contract = ActivityResultContracts.OpenMultipleDocuments(),
+    ) { uris ->
+        importUris(uris, "file.txt", "text/plain")
     }
 
     return remember(context) {
@@ -222,7 +240,7 @@ internal fun ChatAttachmentSheet(
             AttachmentSheetOption(
                 icon = Icons.Rounded.PhotoLibrary,
                 title = "사진 선택",
-                subtitle = "갤러리에서 스크린샷이나 이미지를 불러옵니다",
+                subtitle = "갤러리에서 이미지를 최대 4장까지 함께 선택합니다",
                 onClick = {
                     onDismiss()
                     onPickPhoto()
@@ -231,7 +249,7 @@ internal fun ChatAttachmentSheet(
             AttachmentSheetOption(
                 icon = Icons.Rounded.AttachFile,
                 title = "파일 선택",
-                subtitle = "PDF, 텍스트, Markdown, JSON, CSV 파일 첨부 (최대 8MB)",
+                subtitle = "PDF, 텍스트, Markdown, JSON, CSV 최대 4개 선택 (개당 8MB)",
                 onClick = {
                     onDismiss()
                     onPickFile()
