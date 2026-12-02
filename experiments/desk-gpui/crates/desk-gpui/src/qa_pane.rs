@@ -23,6 +23,27 @@ use crate::theme::{
     primary_action_style, radius, status_pill, transparent,
 };
 
+const LOCAL_QA_SECTION_TITLE: &str = "로컬 바로 점검";
+const LOCAL_QA_SECTION_BADGE: &str = "PR 없이 즉시 실행";
+const LOCAL_QA_PRIMARY_ACTION: &str = "브라우저 · 로컬 기기 점검 열기";
+const LOCAL_QA_SUMMARY: &str = "PR을 만들기 전에도 로컬 웹 브라우저와 연결된 Android·iOS 시뮬레이터에서 바로 화면을 점검할 수 있습니다.";
+const LOCAL_QA_BOT_TITLE: &str = "대화에서 QA 검증 봇에게 맡기기";
+const LOCAL_QA_BOT_GUIDE: &str = "작업 대화나 봇 대화에서 @qa-verifier에게 URL이나 앱 점검을 요청하면 화면 캡처, UI 계층, 전후 비교 증거를 함께 정리해 줍니다. iOS 시뮬레이터는 부팅·앱 실행·화면 캡처만 지원합니다.";
+const REMOTE_PR_SECTION_TITLE: &str = "원격 PR 검증";
+const REMOTE_PR_SECTION_BADGE: &str = "릴리스용 커밋 결속";
+const REMOTE_PR_SECTION_SUMMARY: &str = "원격 QA 노드가 PR 커밋을 받아 빌드·설치·실행하고 6단계 해시 대조 증거를 남깁니다.";
+const QA_EVIDENCE_BOUNDARY_TITLE: &str = "점검 결과는 참고 증거이며 머지·완료 승인을 대신하지 않습니다";
+const QA_EVIDENCE_BOUNDARY_SUBTITLE: &str = "코딩 완료 판정은 AgentFlow 검증 절차에서만 결정됩니다";
+
+pub(crate) fn remote_pr_hint(available_pr_sha: Option<&str>) -> String {
+    match available_pr_sha.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(sha) => format!(
+            "이 작업의 PR 커밋({sha})을 자동으로 사용합니다. 커밋 해시는 직접 입력하지 않습니다."
+        ),
+        None => "아직 PR이 없어 원격 PR 검증 요청은 만들 수 없습니다. 원격 노드가 가져올 커밋이 저장소에 올라간 뒤에 열리며, PR 전 점검은 위의 로컬 바로 점검에서 지금 바로 시작할 수 있습니다.".to_string(),
+    }
+}
+
 #[derive(Clone)]
 pub struct QaPaneCallbacks {
     pub on_open_browser: Arc<dyn Fn() + Send + Sync>,
@@ -145,28 +166,203 @@ impl QaPane {
         latest_attempt_for_platform(&req.attempts, platform)
     }
 
-    fn render_empty_state(&self, palette: &'static ThemePalette) -> Div {
-        let can_create = self.connected
+    pub fn can_create_remote_pr_request(&self) -> bool {
+        self.connected
             && !self.busy
             && self.project_id.is_some()
             && self.active_af_run.is_some()
-            && self.available_pr_sha.is_some();
+            && self.available_pr_sha.is_some()
+    }
+
+    fn render_local_qa_track(&self, palette: &'static ThemePalette) -> Div {
+        let on_open_browser = self.callbacks.on_open_browser.clone();
+        let (action_bg, action_fg) = primary_action_style(palette, true);
+        let (badge_fg, badge_bg, badge_border) = palette.badge_colors(StatusTone::Done);
+
+        div()
+            .relative()
+            .w_full()
+            .flex_shrink_0()
+            .p(px(16.0))
+            .rounded(px(radius::XL))
+            .bg(rgb(palette.s1))
+            .border_1()
+            .border_color(rgba(palette.line))
+            .shadow(palette.lift_1())
+            .flex()
+            .flex_col()
+            .gap(px(10.0))
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(10.0))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .whitespace_nowrap()
+                                    .px(px(7.0))
+                                    .py(px(2.0))
+                                    .rounded(px(radius::PILL))
+                                    .bg(badge_bg)
+                                    .border_1()
+                                    .border_color(badge_border)
+                                    .text_size(px(10.5))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(badge_fg)
+                                    .child("1"),
+                            )
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .whitespace_nowrap()
+                                    .text_size(px(14.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(palette.fg))
+                                    .child(LOCAL_QA_SECTION_TITLE),
+                            )
+                            .child(div().flex_shrink_0().child(status_pill(
+                                palette,
+                                "●",
+                                LOCAL_QA_SECTION_BADGE,
+                                StatusTone::Done,
+                            ))),
+                    )
+                    .child(
+                        div()
+                            .id("qa-open-browser")
+                            .flex_shrink_0()
+                            .whitespace_nowrap()
+                            .px(px(14.0))
+                            .py(px(7.0))
+                            .rounded(px(radius::MD))
+                            .bg(action_bg)
+                            .hover(|s| s.shadow(palette.lift_2()))
+                            .active(|s| s.shadow(palette.lift_1()))
+                            .shadow(palette.lift_1())
+                            .text_color(action_fg)
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .cursor_pointer()
+                            .on_click(move |_, _, _| on_open_browser())
+                            .child(LOCAL_QA_PRIMARY_ACTION),
+                    ),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .text_size(px(12.0))
+                    .text_color(rgb(palette.fg2))
+                    .child(LOCAL_QA_SUMMARY),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .px(px(12.0))
+                    .py(px(9.0))
+                    .rounded(px(radius::LG))
+                    .bg(rgb(palette.sunk))
+                    .border_1()
+                    .border_color(rgba(palette.line))
+                    .flex()
+                    .flex_col()
+                    .gap(px(3.0))
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(palette.fg2))
+                            .child(LOCAL_QA_BOT_TITLE),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(rgb(palette.fg3))
+                            .child(LOCAL_QA_BOT_GUIDE),
+                    ),
+            )
+    }
+
+    fn render_remote_pr_track_header(&self, palette: &'static ThemePalette) -> Div {
+        let (badge_fg, badge_bg, badge_border) = palette.badge_colors(StatusTone::Idle);
+
+        div()
+            .w_full()
+            .flex_shrink_0()
+            .pt(px(4.0))
+            .flex()
+            .flex_col()
+            .gap(px(4.0))
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .whitespace_nowrap()
+                            .px(px(7.0))
+                            .py(px(2.0))
+                            .rounded(px(radius::PILL))
+                            .bg(badge_bg)
+                            .border_1()
+                            .border_color(badge_border)
+                            .text_size(px(10.5))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(badge_fg)
+                            .child("2"),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .whitespace_nowrap()
+                            .text_size(px(13.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(palette.fg))
+                            .child(REMOTE_PR_SECTION_TITLE),
+                    )
+                    .child(div().flex_shrink_0().child(status_pill(
+                        palette,
+                        "◈",
+                        REMOTE_PR_SECTION_BADGE,
+                        StatusTone::Idle,
+                    ))),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .text_size(px(11.5))
+                    .text_color(rgb(palette.fg3))
+                    .child(REMOTE_PR_SECTION_SUMMARY),
+            )
+    }
+
+    fn render_empty_state(&self, palette: &'static ThemePalette) -> Div {
+        let can_create = self.can_create_remote_pr_request();
         let (action_bg, action_fg) = primary_action_style(palette, can_create);
         let on_create = self.callbacks.on_create_request.clone();
         let pid = self.project_id.clone();
         let run = self.active_af_run.clone();
-
-        let pr_hint = match &self.available_pr_sha {
-            Some(sha) => format!("이 run의 PR 커밋({sha})을 자동으로 사용합니다 — 직접 입력하지 않습니다."),
-            None => "PR이 아직 없는 run에는 요청을 만들 수 없습니다. 노드가 가져갈 커밋이 원격에 없기 때문입니다.".to_string(),
-        };
+        let pr_hint = remote_pr_hint(self.available_pr_sha.as_deref());
 
         let mut wrapper = div().w_full().flex().flex_col().gap(px(12.0));
 
         let card = div()
             .relative()
             .w_full()
-            .p(px(28.0))
+            .p(px(24.0))
             .rounded(px(radius::XL))
             .bg(rgb(palette.s1))
             .border_1()
@@ -178,16 +374,16 @@ impl QaPane {
             .gap(px(10.0))
             .child(
                 div()
-                    .text_size(px(15.5))
+                    .text_size(px(15.0))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(rgb(palette.fg))
-                    .child("이 작업에 모바일 QA 요청이 없습니다"),
+                    .child("이 작업의 원격 PR 검증 요청이 없습니다"),
             )
             .child(
                 div()
-                    .text_size(px(12.5))
+                    .text_size(px(12.0))
                     .text_color(rgb(palette.fg3))
-                    .child("후보 빌드를 전용 Android AVD와 iOS Simulator에 올려 고정 테스트를 돌립니다. 통과해도 병합·완료는 승인되지 않습니다."),
+                    .child("PR이 올라오면 전용 Android AVD와 iOS Simulator에 후보 빌드를 올려 고정 테스트를 실행합니다. 통과해도 머지·완료는 승인되지 않습니다."),
             )
             .child(
                 div()
@@ -213,13 +409,13 @@ impl QaPane {
                             on_create(p, r, vec![QaPlatform::Android, QaPlatform::Ios]);
                         }
                     })
-                    .child("+ 모바일 QA 요청 만들기"),
+                    .child("+ 원격 PR 검증 요청 만들기"),
             )
             .child(
                 div()
                     .text_size(px(11.0))
                     .text_color(rgb(palette.fg3))
-                    .child("커밋은 이 작업의 PR에서 자동으로 고릅니다 — 직접 입력하지 않습니다."),
+                    .child("커밋은 이 작업의 PR에서 자동으로 고르며 직접 입력하지 않습니다."),
             );
 
         wrapper = wrapper.child(card);
@@ -779,6 +975,8 @@ impl Render for QaPane {
             .flex()
             .flex_col()
             .gap(px(14.0))
+            .child(self.render_local_qa_track(palette))
+            .child(self.render_remote_pr_track_header(palette))
             .child(node_strip_card);
 
         if let Some(err) = &self.error_message {
@@ -1136,31 +1334,15 @@ impl Render for QaPane {
                         .text_size(px(11.5))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(rgb(palette.fg2))
-                        .child("통과해도 병합·완료는 승인되지 않습니다"),
+                        .child(QA_EVIDENCE_BOUNDARY_TITLE),
                 )
                 .child(
                     div()
                         .text_size(px(11.0))
                         .text_color(rgb(palette.fg4))
-                        .child("코딩 완료 판정은 AgentFlow 검증 절차에서만 결정됩니다"),
+                        .child(QA_EVIDENCE_BOUNDARY_SUBTITLE),
                 ),
         );
-
-        let on_open_browser = self.callbacks.on_open_browser.clone();
-        let (action_bg, action_fg) = primary_action_style(palette, true);
-        let open_browser = div()
-            .id("qa-open-browser")
-            .px_2()
-            .py_1()
-            .mx_3()
-            .my_2()
-            .rounded(px(radius::SM))
-            .bg(action_bg)
-            .text_color(action_fg)
-            .text_size(px(crate::theme::type_scale::UI))
-            .cursor_pointer()
-            .on_click(move |_, _, _| on_open_browser())
-            .child("우측 패널에서 브라우저 QA 열기");
 
         let scroll = crate::ui_components::render_block_scroll_viewport(
             "qa-pane-scroll",
@@ -1176,7 +1358,6 @@ impl Render for QaPane {
             .flex_col()
             .overflow_hidden()
             .bg(rgb(palette.bg))
-            .child(open_browser)
             .child(scroll)
     }
 }
@@ -1267,4 +1448,106 @@ fn render_binding_chain_row(links: &[BindingChainLink], palette: &'static ThemeP
 
 fn short_sha(raw: &str) -> String {
     crate::ui_components::truncate_utf8_chars(raw.trim(), 12).to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn noop_callbacks() -> QaPaneCallbacks {
+        QaPaneCallbacks {
+            on_open_browser: Arc::new(|| {}),
+            on_refresh: Arc::new(|_, _| {}),
+            on_create_request: Arc::new(|_, _, _| {}),
+            on_approve_request: Arc::new(|_, _| {}),
+            on_discard_request: Arc::new(|_| {}),
+            on_cancel_job: Arc::new(|_, _, _| {}),
+            on_rerun_job: Arc::new(|_, _| {}),
+        }
+    }
+
+    #[test]
+    fn qa_pane_two_track_copy_explains_local_qa_without_pr_and_evidence_boundary() {
+        assert_eq!(LOCAL_QA_SECTION_TITLE, "로컬 바로 점검");
+        assert_eq!(LOCAL_QA_SECTION_BADGE, "PR 없이 즉시 실행");
+        assert_eq!(LOCAL_QA_PRIMARY_ACTION, "브라우저 · 로컬 기기 점검 열기");
+        assert!(LOCAL_QA_SUMMARY.contains("Android"));
+        assert!(LOCAL_QA_SUMMARY.contains("iOS"));
+        assert!(LOCAL_QA_BOT_GUIDE.contains("@qa-verifier"));
+        assert!(LOCAL_QA_BOT_GUIDE.contains("부팅·앱 실행·화면 캡처만 지원"));
+
+        let no_pr = remote_pr_hint(None);
+        assert!(no_pr.contains("아직 PR이 없어 원격 PR 검증 요청은 만들 수 없습니다"));
+        assert!(no_pr.contains("로컬 바로 점검"));
+        assert!(!no_pr.contains("run에는"));
+
+        let with_pr = remote_pr_hint(Some("7c1e4d9a"));
+        assert!(with_pr.contains("7c1e4d9a"));
+        assert!(with_pr.contains("직접 입력하지 않습니다"));
+
+        assert!(QA_EVIDENCE_BOUNDARY_TITLE.contains("머지·완료"));
+        assert!(QA_EVIDENCE_BOUNDARY_TITLE.contains("대신하지 않습니다"));
+        assert!(QA_EVIDENCE_BOUNDARY_SUBTITLE.contains("AgentFlow"));
+
+        let forbidden: Vec<String> = [
+            ("e2", "e"),
+            ("mo", "ru"),
+            ("arte", "mis"),
+            ("mae", "stro"),
+            ("or", "ca"),
+            ("open", "bot"),
+            ("gr", "ok"),
+            ("code", "den"),
+            ("open", "design"),
+        ]
+        .into_iter()
+        .map(|(a, b)| format!("{a}{b}"))
+        .collect();
+
+        for copy in [
+            LOCAL_QA_SECTION_TITLE,
+            LOCAL_QA_SECTION_BADGE,
+            LOCAL_QA_PRIMARY_ACTION,
+            LOCAL_QA_SUMMARY,
+            LOCAL_QA_BOT_TITLE,
+            LOCAL_QA_BOT_GUIDE,
+            REMOTE_PR_SECTION_TITLE,
+            REMOTE_PR_SECTION_BADGE,
+            REMOTE_PR_SECTION_SUMMARY,
+            QA_EVIDENCE_BOUNDARY_TITLE,
+            QA_EVIDENCE_BOUNDARY_SUBTITLE,
+            no_pr.as_str(),
+            with_pr.as_str(),
+        ] {
+            let lower = copy.to_ascii_lowercase();
+            for term in &forbidden {
+                assert!(
+                    !lower.contains(term.as_str()),
+                    "forbidden term '{term}' found in copy: {copy}"
+                );
+            }
+            assert!(!copy.contains("상태 뿌리"));
+            assert!(!copy.contains("병합"));
+        }
+    }
+
+    #[test]
+    fn qa_pane_remote_pr_creation_gate_tracks_connection_busy_and_pr_sha() {
+        let mut pane = QaPane::new(noop_callbacks());
+        assert!(!pane.can_create_remote_pr_request());
+
+        pane.project_id = Some("proj-1".to_string());
+        pane.active_af_run = Some("run-1".to_string());
+        assert!(!pane.can_create_remote_pr_request());
+
+        pane.available_pr_sha = Some("abcdef123456".to_string());
+        assert!(pane.can_create_remote_pr_request());
+
+        pane.busy = true;
+        assert!(!pane.can_create_remote_pr_request());
+
+        pane.busy = false;
+        pane.connected = false;
+        assert!(!pane.can_create_remote_pr_request());
+    }
 }

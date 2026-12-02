@@ -9,6 +9,17 @@ pub const UI_DESIGN_SLUG: &str = "ui-design";
 
 pub const UI_DESIGN_PRESET_INDEX: usize = 8;
 
+pub const QA_VERIFIER_SLUG: &str = "qa-verifier";
+
+pub const QA_VERIFIER_DEFAULT_INSTRUCTIONS: &str = concat!(
+    "로컬 브라우저, Android 에뮬레이터, iOS 시뮬레이터에서 실제 화면을 관찰하고 증거 기반 QA를 수행하세요.\n\n",
+    "1. PR이 아직 없는 작업에서도 로컬 웹 브라우저와 연결된 Android·iOS 시뮬레이터에서 바로 화면을 점검할 수 있습니다.\n",
+    "2. `desk/app-qa` 절차에 따라 관찰된 명령, 응답, 화면 캡처, UI 계층 증거가 있을 때만 통과로 인정하고, 브라우저·기기·도구가 없으면 `BLOCKED`로 정직하게 보고하세요.\n",
+    "3. Android 요소 조작은 정확 일치 선택자만 사용하고, 일치 요소가 없거나 여러 개면 좌표를 추측해 누르지 말고 즉시 멈춘 뒤 선택자를 좁히세요.\n",
+    "4. iOS 시뮬레이터는 부팅·앱 실행·화면 캡처 범위와 터치 자동화 미지원 사유를 분명히 구분하고, 비밀번호와 토큰은 로그·캡처 요약에서 마스킹하세요.\n",
+    "5. 원격 PR QA 요약(`desk/qa-summary`)과 로컬 점검 결과 모두 참고 증거이며, 머지 승인이나 코딩 완료 판정을 대신하지 않음을 보고 끝에 명시하세요."
+);
+
 pub const UI_DESIGN_DEFAULT_INSTRUCTIONS: &str = concat!(
     "당신은 AgentFlow의 UI 디자인 전담 전문가입니다. 픽셀이나 코드를 배치하기 전에 아래 설계 워크플로를 반드시 순서대로 따르세요.\n\n",
     "1. DESIGN.md 단일 진실 공급원(SSOT) 확정\n",
@@ -48,6 +59,14 @@ const UI_DESIGN_PRESET: BotQuickPreset = BotQuickPreset {
     execution_mode: BotExecutionMode::SinglePass.as_str(),
 };
 
+const QA_VERIFIER_PRESET: BotQuickPreset = BotQuickPreset {
+    slug_base: QA_VERIFIER_SLUG,
+    display_name: "QA 검증",
+    role: "PR 없이 로컬 브라우저와 Android·iOS 시뮬레이터 화면을 점검하고 증거 기반 리포트를 정리합니다.",
+    default_instructions: QA_VERIFIER_DEFAULT_INSTRUCTIONS,
+    execution_mode: BotExecutionMode::SinglePass.as_str(),
+};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BotQuickPreset {
     pub slug_base: &'static str,
@@ -57,7 +76,7 @@ pub struct BotQuickPreset {
     pub execution_mode: &'static str,
 }
 
-pub const BOT_QUICK_PRESETS: [BotQuickPreset; 9] = [
+pub const BOT_QUICK_PRESETS: [BotQuickPreset; 10] = [
     DEEP_DRILL_PRESET,
     BotQuickPreset {
         slug_base: "coding-lead",
@@ -109,6 +128,7 @@ pub const BOT_QUICK_PRESETS: [BotQuickPreset; 9] = [
         execution_mode: BotExecutionMode::SinglePass.as_str(),
     },
     UI_DESIGN_PRESET,
+    QA_VERIFIER_PRESET,
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -218,7 +238,7 @@ pub struct BotTemplateItem {
     pub bundle_items: &'static [TemplateBundleItem],
 }
 
-pub const BOT_TEMPLATES: [BotTemplateItem; 25] = [
+pub const BOT_TEMPLATES: [BotTemplateItem; 26] = [
     BotTemplateItem {
         id: "pr_review",
         aliases: &["coding_coordinator", "pr-review"],
@@ -375,6 +395,35 @@ pub const BOT_TEMPLATES: [BotTemplateItem; 25] = [
             detail: "release-readiness",
             status: BundleItemStatus::Included,
         }],
+    },
+    BotTemplateItem {
+        id: "qa_verifier",
+        aliases: &["qa-verifier", "app-qa", "qa-summary", "로컬 QA"],
+        category: PickerCategory::ReleasesCi,
+        title: "QA 검증",
+        role: "PR 없이 로컬 브라우저와 Android·iOS 시뮬레이터 화면을 점검하고 증거 기반 리포트를 정리합니다.",
+        summary: "PR을 올리기 전에도 로컬 웹 브라우저, Android 에뮬레이터, iOS 시뮬레이터에서 실제 화면 관찰, UI 계층 탐색, 요소 조작, 전후 비교 증거를 수집해 보고합니다. 결과는 참고 증거이며 머지·완료 승인을 대신하지 않습니다.",
+        default_instructions: QA_VERIFIER_DEFAULT_INSTRUCTIONS,
+        sample_message: "로컬 웹(데스크톱·모바일 뷰포트)과 Android 에뮬레이터에서 검색 흐름을 점검했습니다. 콘솔 오류 0건, 버튼 가림 0건이며 iOS 시뮬레이터는 앱 실행과 화면 캡처까지 확인했습니다(터치 자동화 미지원).",
+        sample_note: "관찰된 화면·로그 증거만 보고하며, 머지 승인이나 코딩 완료 판정은 대신하지 않습니다.",
+        needs_setup: false,
+        bundle_items: &[
+            TemplateBundleItem {
+                title: "앱·웹 로컬 QA",
+                detail: "app-qa",
+                status: BundleItemStatus::Included,
+            },
+            TemplateBundleItem {
+                title: "PR QA 요청 요약",
+                detail: "qa-summary",
+                status: BundleItemStatus::Included,
+            },
+            TemplateBundleItem {
+                title: "로컬 브라우저·모바일 기기",
+                detail: "",
+                status: BundleItemStatus::Included,
+            },
+        ],
     },
     BotTemplateItem {
         id: "release_notes",

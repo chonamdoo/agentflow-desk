@@ -1,19 +1,33 @@
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::env;
 use std::path::PathBuf;
 use std::process::Stdio;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
 use tokio::process::Command;
+use tokio::time::Instant;
 use uuid::Uuid;
 
+use super::diagnostics;
+use super::png_diff::{DEFAULT_PIXEL_THRESHOLD, compare_pngs};
 use super::policy::PNG_MAGIC;
 use super::process::PrivateDirectory;
 use super::{QaError, QaResult};
 
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_INPUT_TEXT_BYTES: usize = 4096;
+const MAX_HIERARCHY_NODES: usize = 512;
+const MAX_MOBILE_BASELINES: usize = 16;
+const MAX_WAIT_TIMEOUT_MS: u64 = 15_000;
+const MIN_WAIT_TIMEOUT_MS: u64 = 100;
+const MIN_POLL_INTERVAL_MS: u64 = 50;
+const MAX_POLL_INTERVAL_MS: u64 = 2_000;
+const MAX_SCROLL_SWIPES: u8 = 10;
+const JANK_FRAME_THRESHOLD_MS: f64 = 16.666_667;
+
+pub(crate) const IOS_TOUCH_BLOCKED_REASON: &str =
+    "iOS 시뮬레이터는 현재 부팅, 앱 실행, 화면 캡처만 지원합니다. 터치와 텍스트 자동 입력은 지원되지 않습니다.";
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub(crate) enum Platform {
@@ -44,13 +58,264 @@ struct Device {
     name: String,
     state: String,
     can_touch: bool,
+    touch_blocked_reason: Option<&'static str>,
 }
 
 impl Device {
     fn json(&self) -> Value {
+        let mut payload = json!({
+            "platform": self.platform.name(),
+            "deviceId": self.id,
+            "name": self.name,
+            "state": self.state,
+            "canTouch": self.can_touch,
+        });
+        if let Some(reason) = self.touch_blocked_reason
+            && let Some(obj) = payload.as_object_mut()
+        {
+            obj.insert(
+                "touchBlockedReason".to_string(),
+                Value::String(reason.to_string()),
+            );
+        }
+        payload
+    }
+}
+
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub(crate) struct UiBounds {
+    pub left: i32,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
+}
+
+impl UiBounds {
+    pub(crate) fn center_x(self) -> i32 {
+        self.left + (self.right - self.left) / 2
+    }
+
+    pub(crate) fn center_y(self) -> i32 {
+        self.top + (self.bottom - self.top) / 2
+    }
+
+    pub(crate) fn is_non_empty(self) -> bool {
+        self.right > self.left && self.bottom > self.top
+    }
+
+    fn json(self) -> Value {
         json!({
-            "platform": self.platform.name(), "deviceId": self.id, "name": self.name,
-            "state": self.state, "canTouch": self.can_touch,
+            "left": self.left,
+            "top": self.top,
+            "right": self.right,
+            "bottom": self.bottom,
+            "centerX": self.center_x(),
+            "centerY": self.center_y(),
+        })
+    }
+}
+
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub(crate) struct UiNode {
+    pub text: String,
+    pub content_desc: String,
+    pub resource_id: String,
+    pub class_name: String,
+    pub package_name: String,
+    pub bounds: UiBounds,
+    pub clickable: bool,
+    pub enabled: bool,
+    pub focused: bool,
+    pub scrollable: bool,
+}
+
+impl UiNode {
+    fn json(&self) -> Value {
+        json!({
+            "text": self.text,
+            "contentDesc": self.content_desc,
+            "resourceId": self.resource_id,
+            "className": self.class_name,
+            "packageName": self.package_name,
+            "bounds": self.bounds.json(),
+            "clickable": self.clickable,
+            "enabled": self.enabled,
+            "focused": self.focused,
+            "scrollable": self.scrollable,
+        })
+    }
+
+    fn signature(&self) -> String {
+        format!(
+            "{}|{}|{}|{}|{}",
+            self.resource_id, self.class_name, self.package_name, self.text, self.content_desc
+        )
+    }
+}
+
+#[derive(Debug, Clone, Default, Eq, PartialEq)]
+pub(crate) struct UiSelector {
+    pub text: Option<String>,
+    pub content_desc: Option<String>,
+    pub resource_id: Option<String>,
+    pub class_name: Option<String>,
+    pub package_name: Option<String>,
+}
+
+impl UiSelector {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.text.is_none()
+            && self.content_desc.is_none()
+            && self.resource_id.is_none()
+            && self.class_name.is_none()
+            && self.package_name.is_none()
+    }
+
+    pub(crate) fn matches(&self, node: &UiNode) -> bool {
+        self.text.as_deref().is_none_or(|v| node.text == v)
+            && self
+                .content_desc
+                .as_deref()
+                .is_none_or(|v| node.content_desc == v)
+            && self
+                .resource_id
+                .as_deref()
+                .is_none_or(|v| node.resource_id == v)
+            && self
+                .class_name
+                .as_deref()
+                .is_none_or(|v| node.class_name == v)
+            && self
+                .package_name
+                .as_deref()
+                .is_none_or(|v| node.package_name == v)
+    }
+}
+
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub(crate) enum ScrollDirection {
+    Up,
+    Down,
+    Left,
+    Right,
+}
+
+impl ScrollDirection {
+    pub(crate) fn parse(raw: &str) -> QaResult<Self> {
+        match raw {
+            "up" => Ok(Self::Up),
+            "down" => Ok(Self::Down),
+            "left" => Ok(Self::Left),
+            "right" => Ok(Self::Right),
+            _ => Err(QaError::invalid("Invalid scroll direction")),
+        }
+    }
+
+    fn swipe_coords(self) -> (i32, i32, i32, i32) {
+        match self {
+            Self::Down => (540, 1500, 540, 500),
+            Self::Up => (540, 500, 540, 1500),
+            Self::Left => (900, 1000, 180, 1000),
+            Self::Right => (180, 1000, 900, 1000),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum ElementAction {
+    Tap {
+        selector: UiSelector,
+    },
+    Input {
+        selector: UiSelector,
+        text: String,
+    },
+    Wait {
+        selector: UiSelector,
+        timeout_ms: u64,
+        poll_interval_ms: u64,
+    },
+    Scroll {
+        selector: UiSelector,
+        direction: ScrollDirection,
+        max_swipes: u8,
+    },
+    LaunchApp {
+        package: String,
+        activity: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct HierarchySnapshot {
+    pub nodes: Vec<UiNode>,
+    pub truncated: bool,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct MobileBaseline {
+    pub captured_at_ms: i64,
+    pub screenshot_png: Vec<u8>,
+    pub nodes: Vec<UiNode>,
+}
+
+#[derive(Default)]
+pub(crate) struct BaselineStore {
+    entries: BTreeMap<String, MobileBaseline>,
+}
+
+impl BaselineStore {
+    pub(crate) fn insert(&mut self, device_id: String, baseline: MobileBaseline) {
+        if !self.entries.contains_key(&device_id) && self.entries.len() >= MAX_MOBILE_BASELINES
+            && let Some(oldest_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.captured_at_ms)
+                .map(|(k, _)| k.clone())
+        {
+            self.entries.remove(&oldest_key);
+        }
+        self.entries.insert(device_id, baseline);
+    }
+
+    pub(crate) fn get(&self, device_id: &str) -> Option<&MobileBaseline> {
+        self.entries.get(device_id)
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.entries.clear();
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct FrameStatsSummary {
+    pub package: String,
+    pub total_frames: usize,
+    pub janky_frames: usize,
+    pub jank_ratio: f64,
+    pub p50_ms: f64,
+    pub p90_ms: f64,
+    pub p95_ms: f64,
+    pub p99_ms: f64,
+    pub max_ms: f64,
+    pub avg_ms: f64,
+}
+
+impl FrameStatsSummary {
+    fn json(&self, device_id: &str) -> Value {
+        json!({
+            "deviceId": device_id,
+            "package": self.package,
+            "totalFrames": self.total_frames,
+            "jankyFrames": self.janky_frames,
+            "jankRatio": self.jank_ratio,
+            "p50Ms": self.p50_ms,
+            "p90Ms": self.p90_ms,
+            "p95Ms": self.p95_ms,
+            "p99Ms": self.p99_ms,
+            "maxMs": self.max_ms,
+            "avgMs": self.avg_ms,
+            "isAfRunDone": false,
         })
     }
 }
@@ -103,6 +368,7 @@ async fn android_devices() -> Vec<Device> {
                 name,
                 state: "stopped".into(),
                 can_touch: false,
+                touch_blocked_reason: None,
             }),
     );
     devices
@@ -144,6 +410,7 @@ fn parse_adb(raw: &str) -> Vec<Device> {
                 name,
                 state: state.into(),
                 can_touch: state == "device",
+                touch_blocked_reason: None,
             })
         })
         .collect()
@@ -182,6 +449,7 @@ fn parse_simctl(raw: &[u8]) -> Vec<Device> {
                 name: device["name"].as_str()?.into(),
                 state: device["state"].as_str()?.into(),
                 can_touch: false,
+                touch_blocked_reason: Some(IOS_TOUCH_BLOCKED_REASON),
             })
         })
         .collect()
@@ -218,10 +486,717 @@ async fn ios_screenshot(id: &str) -> QaResult<Vec<u8>> {
         .map_err(|_| QaError::browser("Could not read simulator screenshot"))
 }
 
+pub(crate) async fn ios_launch(id: &str, bundle_id: &str) -> QaResult<Value> {
+    check_id(Platform::Ios, id)?;
+    validate_ios_bundle_id(bundle_id)?;
+    tool("xcrun", &["simctl", "launch", id, bundle_id]).await?;
+    Ok(json!({
+        "ok": true,
+        "platform": "ios",
+        "deviceId": id,
+        "bundleId": bundle_id,
+        "canTouch": false,
+        "touchBlockedReason": IOS_TOUCH_BLOCKED_REASON,
+        "isAfRunDone": false,
+    }))
+}
+
+pub(crate) async fn android_hierarchy(id: &str) -> QaResult<Value> {
+    check_id(Platform::Android, id)?;
+    let snapshot = fetch_android_hierarchy(id).await?;
+    Ok(json!({
+        "deviceId": id,
+        "nodeCount": snapshot.nodes.len(),
+        "truncated": snapshot.truncated,
+        "nodes": snapshot.nodes.iter().map(UiNode::json).collect::<Vec<_>>(),
+        "isAfRunDone": false,
+    }))
+}
+
+async fn fetch_android_hierarchy(id: &str) -> QaResult<HierarchySnapshot> {
+    let raw = tool(
+        "adb",
+        &["-s", id, "exec-out", "uiautomator", "dump", "/dev/tty"],
+    )
+    .await?;
+    let xml = String::from_utf8_lossy(&raw);
+    parse_uiautomator_xml(&xml)
+}
+
+pub(crate) async fn android_element_action(id: &str, action: ElementAction) -> QaResult<Value> {
+    check_id(Platform::Android, id)?;
+    match action {
+        ElementAction::LaunchApp { package, activity } => {
+            validate_android_package(&package)?;
+            if let Some(act) = activity.as_deref() {
+                validate_android_activity(act)?;
+                let component = format!("{package}/{act}");
+                tool("adb", &["-s", id, "shell", "am", "start", "-n", &component]).await?;
+            } else {
+                tool(
+                    "adb",
+                    &[
+                        "-s",
+                        id,
+                        "shell",
+                        "monkey",
+                        "-p",
+                        &package,
+                        "-c",
+                        "android.intent.category.LAUNCHER",
+                        "1",
+                    ],
+                )
+                .await?;
+            }
+            Ok(json!({
+                "ok": true,
+                "action": "launch_app",
+                "deviceId": id,
+                "package": package,
+                "activity": activity,
+                "isAfRunDone": false,
+            }))
+        }
+        ElementAction::Tap { selector } => {
+            ensure_selector_non_empty(&selector)?;
+            let snapshot = fetch_android_hierarchy(id).await?;
+            let node = resolve_unique_node(&snapshot.nodes, &selector)?.clone();
+            let cx = node.bounds.center_x();
+            let cy = node.bounds.center_y();
+            tap(id, f64::from(cx), f64::from(cy)).await?;
+            Ok(json!({
+                "ok": true,
+                "action": "tap",
+                "deviceId": id,
+                "matched": node.json(),
+                "tapped": {"x": cx, "y": cy},
+                "isAfRunDone": false,
+            }))
+        }
+        ElementAction::Input { selector, text: input_text } => {
+            ensure_selector_non_empty(&selector)?;
+            text_command(&input_text)?;
+            let snapshot = fetch_android_hierarchy(id).await?;
+            let node = resolve_unique_node(&snapshot.nodes, &selector)?.clone();
+            let cx = node.bounds.center_x();
+            let cy = node.bounds.center_y();
+            tap(id, f64::from(cx), f64::from(cy)).await?;
+            text(id, &input_text).await?;
+            Ok(json!({
+                "ok": true,
+                "action": "input",
+                "deviceId": id,
+                "matched": node.json(),
+                "tapped": {"x": cx, "y": cy},
+                "isAfRunDone": false,
+            }))
+        }
+        ElementAction::Wait {
+            selector,
+            timeout_ms,
+            poll_interval_ms,
+        } => {
+            ensure_selector_non_empty(&selector)?;
+            let timeout = Duration::from_millis(timeout_ms.clamp(MIN_WAIT_TIMEOUT_MS, MAX_WAIT_TIMEOUT_MS));
+            let poll = Duration::from_millis(
+                poll_interval_ms.clamp(MIN_POLL_INTERVAL_MS, MAX_POLL_INTERVAL_MS),
+            );
+            let deadline = Instant::now() + timeout;
+            let mut attempts = 0u32;
+            loop {
+                attempts = attempts.saturating_add(1);
+                let snapshot = fetch_android_hierarchy(id).await?;
+                match resolve_unique_node(&snapshot.nodes, &selector) {
+                    Ok(node) => {
+                        return Ok(json!({
+                            "ok": true,
+                            "action": "wait",
+                            "deviceId": id,
+                            "attempts": attempts,
+                            "matched": node.json(),
+                            "isAfRunDone": false,
+                        }));
+                    }
+                    Err(err) if err.code == "ambiguous_selector" => return Err(err),
+                    Err(_) => {}
+                }
+                if Instant::now() >= deadline {
+                    return Err(QaError::element_not_found(
+                        "Timed out waiting for selector to match a UI node",
+                    ));
+                }
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                tokio::time::sleep(poll.min(remaining)).await;
+            }
+        }
+        ElementAction::Scroll {
+            selector,
+            direction,
+            max_swipes,
+        } => {
+            ensure_selector_non_empty(&selector)?;
+            let limit = max_swipes.clamp(1, MAX_SCROLL_SWIPES);
+            for swipe_idx in 0..=limit {
+                let snapshot = fetch_android_hierarchy(id).await?;
+                match resolve_unique_node(&snapshot.nodes, &selector) {
+                    Ok(node) => {
+                        return Ok(json!({
+                            "ok": true,
+                            "action": "scroll",
+                            "deviceId": id,
+                            "swipes": swipe_idx,
+                            "matched": node.json(),
+                            "isAfRunDone": false,
+                        }));
+                    }
+                    Err(err) if err.code == "ambiguous_selector" => return Err(err),
+                    Err(_) => {}
+                }
+                if swipe_idx < limit {
+                    let (x1, y1, x2, y2) = direction.swipe_coords();
+                    swipe(id, x1, y1, x2, y2, 300).await?;
+                }
+            }
+            Err(QaError::element_not_found(
+                "Element was not found after scrolling",
+            ))
+        }
+    }
+}
+
+pub(crate) async fn android_capture_baseline(
+    id: &str,
+    store: &tokio::sync::Mutex<BaselineStore>,
+) -> QaResult<Value> {
+    check_id(Platform::Android, id)?;
+    let (screenshot_png, snapshot) = tokio::try_join!(
+        screenshot(Platform::Android, id),
+        fetch_android_hierarchy(id),
+    )?;
+    let captured_at_ms = now_ms();
+    let screenshot_bytes = screenshot_png.len();
+    let node_count = snapshot.nodes.len();
+    store.lock().await.insert(
+        id.to_string(),
+        MobileBaseline {
+            captured_at_ms,
+            screenshot_png,
+            nodes: snapshot.nodes,
+        },
+    );
+    Ok(json!({
+        "ok": true,
+        "deviceId": id,
+        "capturedAtMs": captured_at_ms,
+        "screenshotBytes": screenshot_bytes,
+        "nodeCount": node_count,
+        "truncated": snapshot.truncated,
+        "isAfRunDone": false,
+    }))
+}
+
+pub(crate) async fn android_compare_baseline(
+    id: &str,
+    store: &tokio::sync::Mutex<BaselineStore>,
+) -> QaResult<Value> {
+    check_id(Platform::Android, id)?;
+    let baseline = store
+        .lock()
+        .await
+        .get(id)
+        .cloned()
+        .ok_or_else(|| QaError::baseline_not_found(id))?;
+    let (current_png, current_snapshot) = tokio::try_join!(
+        screenshot(Platform::Android, id),
+        fetch_android_hierarchy(id),
+    )?;
+    let pixel_diff = compare_pngs(
+        &baseline.screenshot_png,
+        &current_png,
+        DEFAULT_PIXEL_THRESHOLD,
+    )?;
+    let (added, removed) = diff_ui_elements(&baseline.nodes, &current_snapshot.nodes);
+    Ok(json!({
+        "deviceId": id,
+        "baselineCapturedAtMs": baseline.captured_at_ms,
+        "comparedAtMs": now_ms(),
+        "pixelThreshold": DEFAULT_PIXEL_THRESHOLD,
+        "pixelChangeRatio": pixel_diff.pixel_change_ratio,
+        "changedPixels": pixel_diff.changed_pixels,
+        "totalPixels": pixel_diff.total_pixels,
+        "dimensionsChanged": pixel_diff.dimensions_changed,
+        "baselineWidth": pixel_diff.baseline_width,
+        "baselineHeight": pixel_diff.baseline_height,
+        "currentWidth": pixel_diff.current_width,
+        "currentHeight": pixel_diff.current_height,
+        "addedCount": added.len(),
+        "removedCount": removed.len(),
+        "addedElements": added.iter().map(UiNode::json).collect::<Vec<_>>(),
+        "removedElements": removed.iter().map(UiNode::json).collect::<Vec<_>>(),
+        "isAfRunDone": false,
+    }))
+}
+
+pub(crate) async fn android_framestats(id: &str, package: &str) -> QaResult<Value> {
+    check_id(Platform::Android, id)?;
+    validate_android_package(package)?;
+    let raw = tool(
+        "adb",
+        &["-s", id, "shell", "dumpsys", "gfxinfo", package, "framestats"],
+    )
+    .await?;
+    let summary = parse_framestats(package, &String::from_utf8_lossy(&raw))?;
+    Ok(summary.json(id))
+}
+
+fn ensure_selector_non_empty(selector: &UiSelector) -> QaResult<()> {
+    if selector.is_empty() {
+        return Err(QaError::invalid(
+            "Selector requires at least one of text, contentDesc, resourceId, className, or packageName",
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn resolve_unique_node<'a>(
+    nodes: &'a [UiNode],
+    selector: &UiSelector,
+) -> QaResult<&'a UiNode> {
+    ensure_selector_non_empty(selector)?;
+    let matches: Vec<&UiNode> = nodes.iter().filter(|n| selector.matches(n)).collect();
+    match matches.as_slice() {
+        [] => Err(QaError::element_not_found(
+            "No UI node matched the exact selector",
+        )),
+        [only] => Ok(*only),
+        many => Err(QaError::ambiguous_selector(many.len())),
+    }
+}
+
+pub(crate) fn diff_ui_elements(
+    baseline: &[UiNode],
+    current: &[UiNode],
+) -> (Vec<UiNode>, Vec<UiNode>) {
+    let mut base_counts: BTreeMap<String, usize> = BTreeMap::new();
+    for node in baseline {
+        *base_counts.entry(node.signature()).or_insert(0) += 1;
+    }
+    let mut added = Vec::new();
+    for node in current {
+        let sig = node.signature();
+        if let Some(count) = base_counts.get_mut(&sig)
+            && *count > 0
+        {
+            *count -= 1;
+            continue;
+        }
+        added.push(node.clone());
+    }
+
+    let mut curr_counts: BTreeMap<String, usize> = BTreeMap::new();
+    for node in current {
+        *curr_counts.entry(node.signature()).or_insert(0) += 1;
+    }
+    let mut removed = Vec::new();
+    for node in baseline {
+        let sig = node.signature();
+        if let Some(count) = curr_counts.get_mut(&sig)
+            && *count > 0
+        {
+            *count -= 1;
+            continue;
+        }
+        removed.push(node.clone());
+    }
+    (added, removed)
+}
+
+pub(crate) fn parse_uiautomator_xml(raw: &str) -> QaResult<HierarchySnapshot> {
+    let Some(start) = raw.find("<hierarchy") else {
+        return Err(QaError::browser("Android hierarchy dump did not contain XML"));
+    };
+    let slice = &raw[start..];
+    let xml = match slice.find("</hierarchy>") {
+        Some(end) => &slice[..end + "</hierarchy>".len()],
+        None => slice,
+    };
+
+    let mut nodes = Vec::new();
+    let mut truncated = false;
+    let bytes = xml.as_bytes();
+    let mut pos = 0usize;
+
+    while let Some(rel) = xml[pos..].find("<node") {
+        let tag_start = pos + rel + "<node".len();
+        let Some(&after_name) = bytes.get(tag_start) else {
+            break;
+        };
+        if !after_name.is_ascii_whitespace() && after_name != b'>' && after_name != b'/' {
+            pos = tag_start;
+            continue;
+        }
+        let Some(tag_end) = find_xml_tag_end(xml, tag_start) else {
+            break;
+        };
+        let attrs = parse_xml_attributes(&xml[tag_start..tag_end]);
+        pos = tag_end + 1;
+
+        let Some(bounds) = attrs.get("bounds").and_then(|raw| parse_bounds(raw)) else {
+            continue;
+        };
+        if !bounds.is_non_empty() {
+            continue;
+        }
+
+        let is_password = attrs.get("password").is_some_and(|v| v == "true");
+        let raw_text = attrs.get("text").map(String::as_str).unwrap_or_default();
+        let text = if is_password && !raw_text.is_empty() {
+            "[REDACTED]".to_string()
+        } else {
+            diagnostics::redact(raw_text)
+        };
+        let content_desc = diagnostics::redact(
+            attrs
+                .get("content-desc")
+                .map(String::as_str)
+                .unwrap_or_default(),
+        );
+        let resource_id = attrs.get("resource-id").cloned().unwrap_or_default();
+        let class_name = attrs.get("class").cloned().unwrap_or_default();
+        let package_name = attrs.get("package").cloned().unwrap_or_default();
+        let clickable = attrs.get("clickable").is_some_and(|v| v == "true");
+        let enabled = attrs.get("enabled").is_none_or(|v| v == "true");
+        let focused = attrs.get("focused").is_some_and(|v| v == "true");
+        let scrollable = attrs.get("scrollable").is_some_and(|v| v == "true");
+
+        let interesting = clickable
+            || focused
+            || scrollable
+            || !text.is_empty()
+            || !content_desc.is_empty()
+            || !resource_id.is_empty();
+        if !interesting {
+            continue;
+        }
+
+        if nodes.len() >= MAX_HIERARCHY_NODES {
+            truncated = true;
+            break;
+        }
+        nodes.push(UiNode {
+            text,
+            content_desc,
+            resource_id,
+            class_name,
+            package_name,
+            bounds,
+            clickable,
+            enabled,
+            focused,
+            scrollable,
+        });
+    }
+
+    Ok(HierarchySnapshot { nodes, truncated })
+}
+
+fn find_xml_tag_end(xml: &str, start: usize) -> Option<usize> {
+    let bytes = xml.as_bytes();
+    let mut i = start;
+    let mut quote: Option<u8> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        match quote {
+            Some(q) if b == q => quote = None,
+            Some(_) => {}
+            None if b == b'"' || b == b'\'' => quote = Some(b),
+            None if b == b'>' => return Some(i),
+            None => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+fn parse_xml_attributes(raw: &str) -> BTreeMap<String, String> {
+    let mut attrs = BTreeMap::new();
+    let bytes = raw.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        while i < bytes.len() && (bytes[i].is_ascii_whitespace() || bytes[i] == b'/') {
+            i += 1;
+        }
+        let name_start = i;
+        while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'=' && bytes[i] != b'/' {
+            i += 1;
+        }
+        let name = &raw[name_start..i];
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() || bytes[i] != b'=' {
+            continue;
+        }
+        i += 1;
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() || (bytes[i] != b'"' && bytes[i] != b'\'') {
+            continue;
+        }
+        let quote = bytes[i];
+        i += 1;
+        let val_start = i;
+        while i < bytes.len() && bytes[i] != quote {
+            i += 1;
+        }
+        let val_end = i;
+        if i < bytes.len() {
+            i += 1;
+        }
+        if !name.is_empty() {
+            attrs.insert(name.to_string(), decode_xml_entities(&raw[val_start..val_end]));
+        }
+    }
+    attrs
+}
+
+fn decode_xml_entities(raw: &str) -> String {
+    if !raw.contains('&') {
+        return raw.to_string();
+    }
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        let after = &rest[amp + 1..];
+        let Some(semi) = after.find(';') else {
+            out.push('&');
+            rest = after;
+            continue;
+        };
+        let entity = &after[..semi];
+        match entity {
+            "amp" => out.push('&'),
+            "lt" => out.push('<'),
+            "gt" => out.push('>'),
+            "quot" => out.push('"'),
+            "apos" => out.push('\''),
+            _ if entity.starts_with("#x") || entity.starts_with("#X") => {
+                if let Ok(code) = u32::from_str_radix(&entity[2..], 16)
+                    && let Some(ch) = char::from_u32(code)
+                {
+                    out.push(ch);
+                }
+            }
+            _ if entity.starts_with('#') => {
+                if let Ok(code) = entity[1..].parse::<u32>()
+                    && let Some(ch) = char::from_u32(code)
+                {
+                    out.push(ch);
+                }
+            }
+            _ => {
+                out.push('&');
+                out.push_str(entity);
+                out.push(';');
+            }
+        }
+        rest = &after[semi + 1..];
+    }
+    out.push_str(rest);
+    out
+}
+
+fn parse_bounds(raw: &str) -> Option<UiBounds> {
+    let trimmed = raw.trim();
+    let rest = trimmed.strip_prefix('[')?;
+    let (first, second) = rest.split_once("][")?;
+    let second = second.strip_suffix(']')?;
+    let (left, top) = first.split_once(',')?;
+    let (right, bottom) = second.split_once(',')?;
+    Some(UiBounds {
+        left: left.parse().ok()?,
+        top: top.parse().ok()?,
+        right: right.parse().ok()?,
+        bottom: bottom.parse().ok()?,
+    })
+}
+
+pub(crate) fn parse_framestats(package: &str, raw: &str) -> QaResult<FrameStatsSummary> {
+    let mut in_profile = false;
+    let mut flags_col: Option<usize> = None;
+    let mut intended_col: Option<usize> = None;
+    let mut completed_col: Option<usize> = None;
+    let mut durations_ms: Vec<f64> = Vec::new();
+
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed == "---PROFILEDATA---" {
+            in_profile = !in_profile;
+            if in_profile {
+                flags_col = None;
+                intended_col = None;
+                completed_col = None;
+            }
+            continue;
+        }
+        if !in_profile || trimmed.is_empty() {
+            continue;
+        }
+        let cols: Vec<&str> = trimmed
+            .trim_end_matches(',')
+            .split(',')
+            .map(str::trim)
+            .collect();
+        if flags_col.is_none() && cols.first().copied() == Some("Flags") {
+            flags_col = cols.iter().position(|&c| c == "Flags");
+            intended_col = cols.iter().position(|&c| c == "IntendedVsync");
+            completed_col = cols.iter().position(|&c| c == "FrameCompleted");
+            continue;
+        }
+        let (Some(f_idx), Some(i_idx), Some(c_idx)) = (flags_col, intended_col, completed_col) else {
+            continue;
+        };
+        let (Some(f_raw), Some(i_raw), Some(c_raw)) =
+            (cols.get(f_idx), cols.get(i_idx), cols.get(c_idx))
+        else {
+            continue;
+        };
+        let (Ok(flags), Ok(intended), Ok(completed)) = (
+            f_raw.parse::<u64>(),
+            i_raw.parse::<u64>(),
+            c_raw.parse::<u64>(),
+        ) else {
+            continue;
+        };
+        if flags != 0 || intended == 0 || completed < intended {
+            continue;
+        }
+        let duration_ms = ((completed - intended) as f64) / 1_000_000.0;
+        if duration_ms.is_finite() {
+            durations_ms.push(duration_ms);
+        }
+    }
+
+    durations_ms.sort_by(|a, b| a.total_cmp(b));
+    let total_frames = durations_ms.len();
+    if total_frames == 0 {
+        return Ok(FrameStatsSummary {
+            package: package.to_string(),
+            total_frames: 0,
+            janky_frames: 0,
+            jank_ratio: 0.0,
+            p50_ms: 0.0,
+            p90_ms: 0.0,
+            p95_ms: 0.0,
+            p99_ms: 0.0,
+            max_ms: 0.0,
+            avg_ms: 0.0,
+        });
+    }
+    let janky_frames = durations_ms
+        .iter()
+        .filter(|&&ms| ms > JANK_FRAME_THRESHOLD_MS)
+        .count();
+    let sum: f64 = durations_ms.iter().sum();
+    let max_ms = *durations_ms.last().unwrap_or(&0.0);
+    Ok(FrameStatsSummary {
+        package: package.to_string(),
+        total_frames,
+        janky_frames,
+        jank_ratio: (janky_frames as f64) / (total_frames as f64),
+        p50_ms: percentile(&durations_ms, 50.0),
+        p90_ms: percentile(&durations_ms, 90.0),
+        p95_ms: percentile(&durations_ms, 95.0),
+        p99_ms: percentile(&durations_ms, 99.0),
+        max_ms,
+        avg_ms: sum / (total_frames as f64),
+    })
+}
+
+fn percentile(sorted: &[f64], pct: f64) -> f64 {
+    if sorted.is_empty() {
+        return 0.0;
+    }
+    let rank = ((pct / 100.0) * ((sorted.len() - 1) as f64)).round() as usize;
+    sorted[rank.min(sorted.len() - 1)]
+}
+
+pub(crate) fn validate_android_package(package: &str) -> QaResult<()> {
+    if package.len() < 3 || package.len() > 128 || !package.contains('.') {
+        return Err(QaError::invalid("Invalid Android package name"));
+    }
+    let valid = package.split('.').all(|segment| {
+        let bytes = segment.as_bytes();
+        !bytes.is_empty()
+            && bytes[0].is_ascii_alphabetic()
+            && bytes
+                .iter()
+                .all(|&b| b.is_ascii_alphanumeric() || b == b'_')
+    });
+    if !valid {
+        return Err(QaError::invalid("Invalid Android package name"));
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_android_activity(activity: &str) -> QaResult<()> {
+    let bytes = activity.as_bytes();
+    if bytes.is_empty() || bytes.len() > 128 || activity.contains("..") {
+        return Err(QaError::invalid("Invalid Android activity name"));
+    }
+    if !(bytes[0] == b'.' || bytes[0].is_ascii_alphabetic()) {
+        return Err(QaError::invalid("Invalid Android activity name"));
+    }
+    let valid = bytes
+        .iter()
+        .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'$'));
+    if !valid || activity.ends_with('.') {
+        return Err(QaError::invalid("Invalid Android activity name"));
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_ios_bundle_id(bundle_id: &str) -> QaResult<()> {
+    if bundle_id.len() < 3 || bundle_id.len() > 128 || !bundle_id.contains('.') {
+        return Err(QaError::invalid("Invalid iOS bundle identifier"));
+    }
+    let valid = bundle_id.split('.').all(|segment| {
+        let bytes = segment.as_bytes();
+        !bytes.is_empty()
+            && bytes[0].is_ascii_alphanumeric()
+            && bytes
+                .iter()
+                .all(|&b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    });
+    if !valid {
+        return Err(QaError::invalid("Invalid iOS bundle identifier"));
+    }
+    Ok(())
+}
+
 pub(super) async fn tap(id: &str, x: f64, y: f64) -> QaResult<()> {
     let x = coordinate(x)?.to_string();
     let y = coordinate(y)?.to_string();
     tool("adb", &["-s", id, "shell", "input", "tap", &x, &y]).await?;
+    Ok(())
+}
+
+async fn swipe(id: &str, x1: i32, y1: i32, x2: i32, y2: i32, duration_ms: u32) -> QaResult<()> {
+    let sx1 = x1.to_string();
+    let sy1 = y1.to_string();
+    let sx2 = x2.to_string();
+    let sy2 = y2.to_string();
+    let dur = duration_ms.to_string();
+    tool(
+        "adb",
+        &[
+            "-s", id, "shell", "input", "swipe", &sx1, &sy1, &sx2, &sy2, &dur,
+        ],
+    )
+    .await?;
     Ok(())
 }
 
@@ -363,6 +1338,13 @@ fn coordinate(value: f64) -> QaResult<i32> {
     Ok(value.round() as i32)
 }
 
+fn now_ms() -> i64 {
+    let elapsed = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX)
+}
+
 async fn tool_output(program: &str, args: &[&str]) -> QaResult<std::process::Output> {
     let executable = tool_path(program);
     let mut cmd = Command::new(executable);
@@ -460,9 +1442,14 @@ mod tests {
         let devices = parse_simctl(&serde_json::to_vec(&input).unwrap());
         assert_eq!(
             devices.iter().map(Device::json).collect::<Vec<_>>(),
-            [
-                json!({"platform": "ios", "deviceId": "8010C576-41B5-4C64-BA6C-8D3CE304109B", "name": "Phone", "state": "Booted", "canTouch": false})
-            ]
+            [json!({
+                "platform": "ios",
+                "deviceId": "8010C576-41B5-4C64-BA6C-8D3CE304109B",
+                "name": "Phone",
+                "state": "Booted",
+                "canTouch": false,
+                "touchBlockedReason": IOS_TOUCH_BLOCKED_REASON,
+            })]
         );
     }
 
@@ -496,6 +1483,7 @@ mod tests {
                 name: "Medium_Phone".into(),
                 state: "stopped".into(),
                 can_touch: false,
+                touch_blocked_reason: None,
             },
             Device {
                 platform: Platform::Ios,
@@ -503,6 +1491,7 @@ mod tests {
                 name: "Shutdown Sim".into(),
                 state: "Shutdown".into(),
                 can_touch: false,
+                touch_blocked_reason: Some(IOS_TOUCH_BLOCKED_REASON),
             },
             Device {
                 platform: Platform::Android,
@@ -510,6 +1499,7 @@ mod tests {
                 name: "Pixel 8".into(),
                 state: "device".into(),
                 can_touch: true,
+                touch_blocked_reason: None,
             },
             Device {
                 platform: Platform::Ios,
@@ -517,6 +1507,7 @@ mod tests {
                 name: "iPhone 18 Pro".into(),
                 state: "Booted".into(),
                 can_touch: false,
+                touch_blocked_reason: Some(IOS_TOUCH_BLOCKED_REASON),
             },
         ];
         sort_devices(&mut devices);
@@ -563,5 +1554,141 @@ mod tests {
             let err = parse_boot_target(Platform::Ios, bad_ios).unwrap_err();
             assert_eq!(err.status, hyper::StatusCode::BAD_REQUEST);
         }
+    }
+
+    #[test]
+    fn hierarchy_parser_extracts_interactive_nodes_and_redacts_passwords() {
+        let xml = r#"UI hierchary dumped to: /dev/tty
+<?xml version='1.0' encoding='UTF-8' standalone='yes' ?>
+<hierarchy rotation="0">
+  <node index="0" text="" resource-id="" class="android.widget.FrameLayout" package="com.example.shop" content-desc="" clickable="false" enabled="true" focused="false" scrollable="false" bounds="[0,0][1080,2400]">
+    <node index="1" text="Search &amp; Filter" resource-id="com.example.shop:id/search_btn" class="android.widget.Button" package="com.example.shop" content-desc="Open search" clickable="true" enabled="true" focused="false" scrollable="false" bounds="[40,120][240,220]" />
+    <node index="2" text="super-secret-pass" password="true" resource-id="com.example.shop:id/pw_input" class="android.widget.EditText" package="com.example.shop" content-desc="" clickable="true" enabled="true" focused="true" scrollable="false" bounds="[40,300][1040,420]" />
+    <node index="3" text="" resource-id="" class="android.view.View" package="com.example.shop" content-desc="" clickable="false" enabled="true" focused="false" scrollable="false" bounds="[0,0][0,0]" />
+  </node>
+</hierarchy>"#;
+        let snapshot = parse_uiautomator_xml(xml).unwrap();
+        assert!(!snapshot.truncated);
+        assert_eq!(snapshot.nodes.len(), 2);
+        assert_eq!(snapshot.nodes[0].text, "Search & Filter");
+        assert_eq!(snapshot.nodes[0].bounds.center_x(), 140);
+        assert_eq!(snapshot.nodes[0].bounds.center_y(), 170);
+        assert_eq!(snapshot.nodes[1].text, "[REDACTED]");
+        assert!(snapshot.nodes[1].focused);
+    }
+
+    #[test]
+    fn selector_resolution_is_strictly_unique_and_fail_closed() {
+        let xml = r#"<hierarchy>
+            <node text="Buy" resource-id="com.app:id/buy_1" class="android.widget.Button" package="com.app" content-desc="" clickable="true" enabled="true" focused="false" scrollable="false" bounds="[0,0][100,100]" />
+            <node text="Buy" resource-id="com.app:id/buy_2" class="android.widget.Button" package="com.app" content-desc="" clickable="true" enabled="true" focused="false" scrollable="false" bounds="[0,120][100,220]" />
+        </hierarchy>"#;
+        let snapshot = parse_uiautomator_xml(xml).unwrap();
+
+        let ambiguous = resolve_unique_node(
+            &snapshot.nodes,
+            &UiSelector {
+                text: Some("Buy".into()),
+                ..UiSelector::default()
+            },
+        )
+        .unwrap_err();
+        assert_eq!(ambiguous.status, hyper::StatusCode::CONFLICT);
+        assert_eq!(ambiguous.code, "ambiguous_selector");
+
+        let missing = resolve_unique_node(
+            &snapshot.nodes,
+            &UiSelector {
+                text: Some("Checkout".into()),
+                ..UiSelector::default()
+            },
+        )
+        .unwrap_err();
+        assert_eq!(missing.status, hyper::StatusCode::NOT_FOUND);
+        assert_eq!(missing.code, "element_not_found");
+
+        let exact = resolve_unique_node(
+            &snapshot.nodes,
+            &UiSelector {
+                text: Some("Buy".into()),
+                resource_id: Some("com.app:id/buy_2".into()),
+                ..UiSelector::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(exact.bounds.center_y(), 170);
+    }
+
+    #[test]
+    fn package_activity_and_bundle_id_validators_reject_shell_injection() {
+        assert!(validate_android_package("com.example.shop_app").is_ok());
+        for bad in [
+            "single",
+            "-flag",
+            "com.example;rm -rf /",
+            "com.example$(id)",
+            "com.example`id`",
+            "com.example..bad",
+            "com.example/Main",
+            "123.bad.pkg",
+        ] {
+            assert!(validate_android_package(bad).is_err(), "{bad}");
+        }
+
+        assert!(validate_android_activity(".MainActivity").is_ok());
+        assert!(validate_android_activity("com.example.Main$Inner").is_ok());
+        for bad in ["", "-n", "..Main", "Main;id", "Main Activity", "Main."] {
+            assert!(validate_android_activity(bad).is_err(), "{bad}");
+        }
+
+        assert!(validate_ios_bundle_id("com.example.desk-app").is_ok());
+        for bad in [
+            "nodot",
+            "-flag.app",
+            "com.example;id",
+            "com.example..bad",
+            "com.example/app",
+            "com.example $(whoami)",
+        ] {
+            assert!(validate_ios_bundle_id(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn framestats_parser_computes_percentiles_and_jank_counts() {
+        let raw = r#"Applications Graphics Acceleration Info:
+---PROFILEDATA---
+Flags,IntendedVsync,Vsync,OldestInputEvent,NewestInputEvent,HandleInputStart,AnimationStart,PerformTraversalsStart,DrawStart,SyncQueued,SyncStart,IssueDrawCommandsStart,SwapBuffers,FrameCompleted,
+0,1000000000,1000000000,0,0,0,0,0,0,0,0,0,0,1010000000,
+0,2000000000,2000000000,0,0,0,0,0,0,0,0,0,0,2012000000,
+0,3000000000,3000000000,0,0,0,0,0,0,0,0,0,0,3020000000,
+1,4000000000,4000000000,0,0,0,0,0,0,0,0,0,0,4099000000,
+0,5000000000,5000000000,0,0,0,0,0,0,0,0,0,0,5025000000,
+---PROFILEDATA---"#;
+        let summary = parse_framestats("com.example.app", raw).unwrap();
+        assert_eq!(summary.total_frames, 4);
+        assert_eq!(summary.janky_frames, 2);
+        assert!((summary.jank_ratio - 0.5).abs() < 1e-9);
+        assert!((summary.max_ms - 25.0).abs() < 1e-6);
+        assert!((summary.avg_ms - 16.75).abs() < 1e-6);
+    }
+
+    #[test]
+    fn baseline_store_bounds_capacity_and_evicts_oldest() {
+        let mut store = BaselineStore::default();
+        for idx in 0..(MAX_MOBILE_BASELINES + 2) {
+            store.insert(
+                format!("emulator-{idx}"),
+                MobileBaseline {
+                    captured_at_ms: idx as i64,
+                    screenshot_png: Vec::new(),
+                    nodes: Vec::new(),
+                },
+            );
+        }
+        assert_eq!(store.entries.len(), MAX_MOBILE_BASELINES);
+        assert!(store.get("emulator-0").is_none());
+        assert!(store.get("emulator-1").is_none());
+        assert!(store.get("emulator-2").is_some());
     }
 }

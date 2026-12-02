@@ -5,7 +5,9 @@ use serde_json::{Value, json};
 use tokio::time::Instant;
 use uuid::Uuid;
 
-use super::mobile::{self, Platform};
+use super::mobile::{
+    self, ElementAction, IOS_TOUCH_BLOCKED_REASON, Platform, ScrollDirection, UiSelector,
+};
 use super::policy::{Viewport, browser_url};
 use super::session::{Assertions, Input, Key, Session};
 use super::{QaBrowserManager, QaError, QaResult};
@@ -16,7 +18,8 @@ pub(crate) async fn handle(
     manager: &Arc<QaBrowserManager>,
     body: &[u8],
 ) -> Option<QaResult<Reply>> {
-    let segments = path
+    let (clean_path, raw_query) = path.split_once('?').unwrap_or((path, ""));
+    let segments = clean_path
         .strip_prefix("/api/qa/")?
         .split('/')
         .collect::<Vec<_>>();
@@ -51,6 +54,30 @@ pub(crate) async fn handle(
         }
         (&Method::POST, ["mobile", "devices", platform, id, "boot"]) => {
             mobile_boot(platform, id).await
+        }
+        (&Method::GET, ["mobile", "devices", platform, id, "hierarchy"]) => {
+            mobile_hierarchy(platform, id).await
+        }
+        (&Method::POST, ["mobile", "devices", platform, id, "element-action"]) => {
+            mobile_element_action(platform, id, body).await
+        }
+        (&Method::POST, ["mobile", "devices", platform, id, "baseline"]) => {
+            mobile_baseline(platform, id, manager).await
+        }
+        (&Method::POST, ["mobile", "devices", platform, id, "compare"]) => {
+            mobile_compare(platform, id, manager).await
+        }
+        (&Method::GET, ["mobile", "devices", platform, id, "framestats"]) => {
+            mobile_framestats_from_query(platform, id, raw_query).await
+        }
+        (&Method::GET, ["mobile", "devices", platform, id, "framestats", package]) => {
+            mobile_framestats(platform, id, package).await
+        }
+        (&Method::POST, ["mobile", "devices", platform, id, "framestats"]) => {
+            mobile_framestats_from_body(platform, id, body).await
+        }
+        (&Method::POST, ["mobile", "devices", platform, id, "launch"]) => {
+            mobile_launch(platform, id, body).await
         }
         _ => return None,
     };
@@ -125,9 +152,7 @@ async fn mobile_screenshot(platform: &str, id: &str) -> QaResult<Reply> {
 async fn mobile_input(platform: &str, id: &str, body: &[u8]) -> QaResult<Reply> {
     let platform = Platform::parse(platform)?;
     if platform == Platform::Ios {
-        return Err(QaError::unavailable(
-            "iOS simulator touch and text input are unavailable",
-        ));
+        return Err(QaError::unavailable(IOS_TOUCH_BLOCKED_REASON));
     }
     mobile::check_id(platform, id)?;
     let body = JsonBody::parse(body)?;
@@ -136,7 +161,7 @@ async fn mobile_input(platform: &str, id: &str, body: &[u8]) -> QaResult<Reply> 
         "text" => mobile::text(id, body.required_string("text")?).await?,
         _ => return Err(QaError::invalid("Unknown mobile input kind")),
     }
-    Ok(Reply::ok(json!({"ok": true})))
+    Ok(Reply::ok(json!({"ok": true, "isAfRunDone": false})))
 }
 
 async fn mobile_boot(platform: &str, id: &str) -> QaResult<Reply> {
@@ -147,7 +172,110 @@ async fn mobile_boot(platform: &str, id: &str) -> QaResult<Reply> {
         "platform": platform.name(),
         "deviceId": id,
         "booting": true,
+        "isAfRunDone": false,
     })))
+}
+
+async fn mobile_hierarchy(platform: &str, id: &str) -> QaResult<Reply> {
+    let platform = Platform::parse(platform)?;
+    if platform == Platform::Ios {
+        return Err(QaError::unavailable(IOS_TOUCH_BLOCKED_REASON));
+    }
+    mobile::android_hierarchy(id).await.map(Reply::ok)
+}
+
+async fn mobile_element_action(platform: &str, id: &str, body: &[u8]) -> QaResult<Reply> {
+    let platform = Platform::parse(platform)?;
+    if platform == Platform::Ios {
+        return Err(QaError::unavailable(IOS_TOUCH_BLOCKED_REASON));
+    }
+    let body = JsonBody::parse(body)?;
+    let action = body.mobile_element_action()?;
+    mobile::android_element_action(id, action)
+        .await
+        .map(Reply::ok)
+}
+
+async fn mobile_baseline(
+    platform: &str,
+    id: &str,
+    manager: &QaBrowserManager,
+) -> QaResult<Reply> {
+    let platform = Platform::parse(platform)?;
+    if platform == Platform::Ios {
+        return Err(QaError::unavailable(IOS_TOUCH_BLOCKED_REASON));
+    }
+    mobile::android_capture_baseline(id, manager.mobile_baselines())
+        .await
+        .map(Reply::ok)
+}
+
+async fn mobile_compare(
+    platform: &str,
+    id: &str,
+    manager: &QaBrowserManager,
+) -> QaResult<Reply> {
+    let platform = Platform::parse(platform)?;
+    if platform == Platform::Ios {
+        return Err(QaError::unavailable(IOS_TOUCH_BLOCKED_REASON));
+    }
+    mobile::android_compare_baseline(id, manager.mobile_baselines())
+        .await
+        .map(Reply::ok)
+}
+
+async fn mobile_framestats_from_query(
+    platform: &str,
+    id: &str,
+    raw_query: &str,
+) -> QaResult<Reply> {
+    let package = query_param(raw_query, "package")
+        .ok_or_else(|| QaError::invalid("Missing package query parameter"))?;
+    mobile_framestats(platform, id, &package).await
+}
+
+async fn mobile_framestats_from_body(platform: &str, id: &str, body: &[u8]) -> QaResult<Reply> {
+    let body = JsonBody::parse(body)?;
+    let package = body.required_string("package")?;
+    mobile_framestats(platform, id, package).await
+}
+
+async fn mobile_framestats(platform: &str, id: &str, package: &str) -> QaResult<Reply> {
+    let platform = Platform::parse(platform)?;
+    if platform == Platform::Ios {
+        return Err(QaError::unavailable(IOS_TOUCH_BLOCKED_REASON));
+    }
+    mobile::android_framestats(id, package).await.map(Reply::ok)
+}
+
+async fn mobile_launch(platform: &str, id: &str, body: &[u8]) -> QaResult<Reply> {
+    let platform = Platform::parse(platform)?;
+    let body = JsonBody::parse(body)?;
+    match platform {
+        Platform::Ios => {
+            let bundle_id = body.required_string("bundleId")?;
+            mobile::ios_launch(id, bundle_id).await.map(Reply::ok)
+        }
+        Platform::Android => {
+            let package = body.required_string("package")?.to_string();
+            let activity = body.string("activity")?.map(str::to_string);
+            mobile::android_element_action(id, ElementAction::LaunchApp { package, activity })
+                .await
+                .map(Reply::ok)
+        }
+    }
+}
+
+fn query_param(raw_query: &str, target: &str) -> Option<String> {
+    for pair in raw_query.split('&') {
+        let Some((key, value)) = pair.split_once('=') else {
+            continue;
+        };
+        if key == target && !value.is_empty() {
+            return Some(value.to_string());
+        }
+    }
+    None
 }
 
 fn parse_session_id(id: &str) -> QaResult<Uuid> {
@@ -205,6 +333,87 @@ impl JsonBody {
     fn required_number(&self, key: &str) -> QaResult<f64> {
         self.number(key)?
             .ok_or_else(|| QaError::invalid(&format!("Missing {key}")))
+    }
+
+    fn u64_opt(&self, key: &str) -> QaResult<Option<u64>> {
+        self.optional(key, Value::as_u64)
+    }
+
+    fn selector(&self) -> QaResult<UiSelector> {
+        let target = match self.0.get("selector") {
+            Some(Value::Object(_)) => &self.0["selector"],
+            Some(Value::Null) | None => &self.0,
+            Some(_) => return Err(QaError::invalid("Invalid selector")),
+        };
+        let get_str = |key: &str| -> QaResult<Option<String>> {
+            match target.get(key) {
+                None | Some(Value::Null) => Ok(None),
+                Some(v) => v
+                    .as_str()
+                    .map(|s| Some(s.to_string()))
+                    .ok_or_else(|| QaError::invalid(&format!("Invalid {key}"))),
+            }
+        };
+        Ok(UiSelector {
+            text: get_str("text")?,
+            content_desc: get_str("contentDesc")?,
+            resource_id: get_str("resourceId")?,
+            class_name: get_str("className")?,
+            package_name: get_str("packageName")?,
+        })
+    }
+
+    fn mobile_element_action(&self) -> QaResult<ElementAction> {
+        let kind = self
+            .string("action")?
+            .or(self.string("kind")?)
+            .ok_or_else(|| QaError::invalid("Missing action"))?;
+        match kind {
+            "tap" => Ok(ElementAction::Tap {
+                selector: self.selector()?,
+            }),
+            "input" => {
+                let has_nested_selector = matches!(self.0.get("selector"), Some(Value::Object(_)));
+                let text = self
+                    .string("inputText")?
+                    .or(self.string("value")?)
+                    .or(if has_nested_selector {
+                        self.string("text")?
+                    } else {
+                        None
+                    })
+                    .ok_or_else(|| QaError::invalid("Missing inputText"))?
+                    .to_string();
+                Ok(ElementAction::Input {
+                    selector: self.selector()?,
+                    text,
+                })
+            }
+            "wait" => Ok(ElementAction::Wait {
+                selector: self.selector()?,
+                timeout_ms: self.u64_opt("timeoutMs")?.unwrap_or(5_000),
+                poll_interval_ms: self.u64_opt("pollIntervalMs")?.unwrap_or(400),
+            }),
+            "scroll" => {
+                let direction =
+                    ScrollDirection::parse(self.string("direction")?.unwrap_or("down"))?;
+                let max_swipes = self
+                    .u64_opt("maxSwipes")?
+                    .map(|n| u8::try_from(n).map_err(|_| QaError::invalid("Invalid maxSwipes")))
+                    .transpose()?
+                    .unwrap_or(5);
+                Ok(ElementAction::Scroll {
+                    selector: self.selector()?,
+                    direction,
+                    max_swipes,
+                })
+            }
+            "launch_app" => Ok(ElementAction::LaunchApp {
+                package: self.required_string("package")?.to_string(),
+                activity: self.string("activity")?.map(str::to_string),
+            }),
+            _ => Err(QaError::invalid("Unknown mobile element action")),
+        }
     }
 
     fn assertions(&self) -> QaResult<Assertions<'_>> {
@@ -292,6 +501,80 @@ mod tests {
         )
         .await;
         assert!(missing.is_none());
+
+        manager.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn new_mobile_routes_validate_query_ios_blocked_and_injection() {
+        let dir = std::env::temp_dir().join(format!("qa-routes-mobile-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (_tx, rx) = watch::channel(false);
+        let manager = QaBrowserManager::start(&dir, rx).unwrap();
+
+        let missing_pkg = handle(
+            &Method::GET,
+            "/api/qa/mobile/devices/android/emulator-5554/framestats",
+            &manager,
+            b"",
+        )
+        .await
+        .unwrap()
+        .err()
+        .unwrap();
+        assert_eq!(missing_pkg.status, StatusCode::BAD_REQUEST);
+
+        let injected_pkg = handle(
+            &Method::GET,
+            "/api/qa/mobile/devices/android/emulator-5554/framestats?package=com.bad;id",
+            &manager,
+            b"",
+        )
+        .await
+        .unwrap()
+        .err()
+        .unwrap();
+        assert_eq!(injected_pkg.status, StatusCode::BAD_REQUEST);
+
+        let ios_hierarchy = handle(
+            &Method::GET,
+            "/api/qa/mobile/devices/ios/8010C576-41B5-4C64-BA6C-8D3CE304109B/hierarchy",
+            &manager,
+            b"",
+        )
+        .await
+        .unwrap()
+        .err()
+        .unwrap();
+        assert_eq!(ios_hierarchy.status, StatusCode::NOT_IMPLEMENTED);
+        assert_eq!(ios_hierarchy.code, "capability_unavailable");
+        assert_eq!(ios_hierarchy.message, IOS_TOUCH_BLOCKED_REASON);
+
+        let ios_bad_bundle = handle(
+            &Method::POST,
+            "/api/qa/mobile/devices/ios/8010C576-41B5-4C64-BA6C-8D3CE304109B/launch",
+            &manager,
+            br#"{"bundleId":"com.bad;whoami"}"#,
+        )
+        .await
+        .unwrap()
+        .err()
+        .unwrap();
+        assert_eq!(ios_bad_bundle.status, StatusCode::BAD_REQUEST);
+
+        let missing_baseline = handle(
+            &Method::POST,
+            "/api/qa/mobile/devices/android/emulator-5554/compare",
+            &manager,
+            b"{}",
+        )
+        .await
+        .unwrap()
+        .err()
+        .unwrap();
+        assert_eq!(missing_baseline.status, StatusCode::NOT_FOUND);
+        assert_eq!(missing_baseline.code, "baseline_not_found");
 
         manager.shutdown().await;
         let _ = std::fs::remove_dir_all(&dir);

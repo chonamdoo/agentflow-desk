@@ -2,6 +2,7 @@ mod cdp;
 mod diagnostics;
 pub(crate) mod mobile;
 mod network;
+mod png_diff;
 mod policy;
 mod process;
 pub(crate) mod routes;
@@ -33,6 +34,7 @@ pub(crate) struct QaBrowserManager {
     profiles: PathBuf,
     browser: RwLock<Option<PathBuf>>,
     sessions: Mutex<BTreeMap<Uuid, SessionHandle>>,
+    mobile_baselines: Mutex<mobile::BaselineStore>,
     lifecycle: RwLock<()>,
     shutdown: watch::Receiver<bool>,
 }
@@ -43,11 +45,16 @@ impl QaBrowserManager {
             profiles: prepare_profiles(data_dir)?,
             browser: RwLock::new(find_browser()),
             sessions: Mutex::new(BTreeMap::new()),
+            mobile_baselines: Mutex::new(mobile::BaselineStore::default()),
             lifecycle: RwLock::new(()),
             shutdown: shutdown.clone(),
         });
         manager.spawn_reaper(shutdown);
         Ok(manager)
+    }
+
+    pub(crate) fn mobile_baselines(&self) -> &Mutex<mobile::BaselineStore> {
+        &self.mobile_baselines
     }
 
     pub async fn set_test_binary(&self, binary: PathBuf) {
@@ -166,6 +173,7 @@ impl QaBrowserManager {
 
     pub async fn shutdown(&self) {
         let _lifecycle = self.lifecycle.write().await;
+        self.mobile_baselines.lock().await.clear();
         let handles = std::mem::take(&mut *self.sessions.lock().await);
         futures_util::future::join_all(handles.into_values().map(|handle| async move {
             let session = handle.lock().await.take();
@@ -234,6 +242,26 @@ impl QaError {
             StatusCode::NOT_FOUND,
             "qa_session_not_found",
             "Browser session does not exist",
+        )
+    }
+
+    pub(crate) fn element_not_found(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::NOT_FOUND, "element_not_found", message)
+    }
+
+    pub(crate) fn ambiguous_selector(match_count: usize) -> Self {
+        Self::new(
+            StatusCode::CONFLICT,
+            "ambiguous_selector",
+            format!("Selector matched {match_count} elements; narrow the selector to exactly one node"),
+        )
+    }
+
+    pub(crate) fn baseline_not_found(device_id: &str) -> Self {
+        Self::new(
+            StatusCode::NOT_FOUND,
+            "baseline_not_found",
+            format!("No in-memory baseline captured for device {device_id}"),
         )
     }
 

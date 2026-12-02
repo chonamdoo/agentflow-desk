@@ -7617,7 +7617,7 @@ mod tests {
 
     #[test]
     fn quick_presets_populate_korean_fields_and_valid_slugs() {
-        assert_eq!(BOT_QUICK_PRESETS.len(), 9);
+        assert_eq!(BOT_QUICK_PRESETS.len(), 10);
         for (idx, preset) in BOT_QUICK_PRESETS.iter().enumerate() {
             let mut state = AddBotModalState::default();
             state.apply_preset(idx);
@@ -8206,9 +8206,9 @@ mod tests {
         use std::collections::HashSet;
 
         assert_eq!(PickerCategory::TEMPLATE_GROUPS.len(), 6);
-        assert_eq!(BOT_TEMPLATES.len(), 25);
+        assert_eq!(BOT_TEMPLATES.len(), 26);
 
-        let expected_curated: [(&str, PickerCategory, Option<bool>); 25] = [
+        let expected_curated: [(&str, PickerCategory, Option<bool>); 26] = [
             ("PR 리뷰", PickerCategory::Coding, None),
             ("버그 조사", PickerCategory::Coding, None),
             ("의존성 업데이트", PickerCategory::Coding, None),
@@ -8216,6 +8216,7 @@ mod tests {
             ("워크스페이스 정리", PickerCategory::Coding, None),
             ("보안 점검", PickerCategory::Coding, None),
             ("릴리즈 준비 상태", PickerCategory::ReleasesCi, None),
+            ("QA 검증", PickerCategory::ReleasesCi, Some(false)),
             ("릴리즈 노트", PickerCategory::ReleasesCi, None),
             ("CI 실패", PickerCategory::ReleasesCi, Some(true)),
             ("배포 모니터링", PickerCategory::ReleasesCi, Some(true)),
@@ -8287,6 +8288,11 @@ mod tests {
             BOT_QUICK_PRESETS
                 .iter()
                 .any(|p| p.slug_base == UI_DESIGN_SLUG && p.display_name == "UI 디자인")
+        );
+        assert!(
+            BOT_QUICK_PRESETS
+                .iter()
+                .any(|p| p.slug_base == QA_VERIFIER_SLUG && p.display_name == "QA 검증")
         );
         let mut preset_slugs = HashSet::new();
         for preset in BOT_QUICK_PRESETS {
