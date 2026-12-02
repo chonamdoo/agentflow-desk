@@ -515,6 +515,31 @@ async fn room_and_bot_cursor_paging_tool_output_blobs_and_verified_backups_work(
     assert_eq!(st, StatusCode::NOT_FOUND, "{missing_conv_del}");
     assert_eq!(missing_conv_del["error"]["code"], "conversation_not_found");
 
+    let pre_delete = db
+        .upsert_bot_chat_turn_with_initial_content(
+            "bot-hist-1",
+            &json!({
+                "conversationId": "conv-e2e",
+                "clientMessageId": "cmid-purge-replay",
+                "content": "pre-delete msg"
+            }),
+            None,
+        )
+        .expect("seed turn with clientMessageId before delete");
+    assert_eq!(pre_delete["conversationId"], "conv-e2e");
+    let pre_delete_dup = db
+        .upsert_bot_chat_turn_with_initial_content(
+            "bot-hist-1",
+            &json!({
+                "conversationId": "conv-e2e",
+                "clientMessageId": "cmid-purge-replay",
+                "content": "pre-delete msg"
+            }),
+            None,
+        )
+        .expect("duplicate replay succeeds before delete");
+    assert_eq!(pre_delete_dup["duplicate"], true);
+
     let (st, del_conv) = fixture
         .request(
             Method::DELETE,
@@ -524,28 +549,74 @@ async fn room_and_bot_cursor_paging_tool_output_blobs_and_verified_backups_work(
         .await;
     assert_eq!(st, StatusCode::OK, "{del_conv}");
     assert_eq!(del_conv["purgeQueued"], true);
-    assert!(
-        db.upsert_bot_chat_turn_with_initial_content(
+    let append_err = db
+        .upsert_bot_chat_turn_with_initial_content(
             "bot-hist-1",
             &json!({ "conversationId": "conv-e2e", "content": "late append" }),
             None,
         )
-        .is_err(),
-        "appending to a conversation queued for purge must be rejected"
-    );
-    assert!(
-        db.upsert_bot_chat_turn_with_initial_content(
+        .expect_err("appending to a conversation queued for purge must be rejected");
+    assert!(matches!(
+        append_err,
+        af_desk_db::DbError::NotFound {
+            code: "conversation_not_found",
+            ..
+        }
+    ));
+    let replay_same_conv_err = db
+        .upsert_bot_chat_turn_with_initial_content(
             "bot-hist-1",
             &json!({
                 "conversationId": "conv-e2e",
                 "clientMessageId": "cmid-purge-replay",
-                "content": "late replay"
+                "content": "pre-delete msg"
             }),
             None,
         )
-        .is_err(),
-        "duplicate clientMessageId check must not bypass conversation purge guard"
-    );
+        .expect_err("duplicate clientMessageId on purging conv must fail");
+    assert!(matches!(
+        replay_same_conv_err,
+        af_desk_db::DbError::NotFound {
+            code: "conversation_not_found",
+            ..
+        }
+    ));
+    let replay_cross_conv_err = db
+        .upsert_bot_chat_turn_with_initial_content(
+            "bot-hist-1",
+            &json!({
+                "conversationId": "conv-fresh-other",
+                "clientMessageId": "cmid-purge-replay",
+                "content": "pre-delete msg"
+            }),
+            None,
+        )
+        .expect_err("duplicate clientMessageId whose stored_conv is purging must fail");
+    assert!(matches!(
+        replay_cross_conv_err,
+        af_desk_db::DbError::NotFound {
+            code: "conversation_not_found",
+            ..
+        }
+    ));
+    let host_replay_err = db
+        .persist_host_controlled_chat_turn(af_desk_db::write_bots::HostChatTurnInput {
+            bot_id: "bot-hist-1",
+            conversation_id: "conv-e2e",
+            client_message_id: Some("cmid-purge-replay"),
+            title: None,
+            user_content: "pre-delete msg",
+            assistant_content: "reply",
+            tool_events: &[],
+        })
+        .expect_err("persist_host_controlled_chat_turn must reject purging conversation");
+    assert!(matches!(
+        host_replay_err,
+        af_desk_db::DbError::NotFound {
+            code: "conversation_not_found",
+            ..
+        }
+    ));
 
     fixture.finish().await;
 }

@@ -2629,15 +2629,18 @@ async fn handle_bot_subroute(
                     .await;
                     return Some(match turn_res {
                         Ok(Ok(v)) => {
-                            if let Some(conv_id) = v.get("conversationId").and_then(Value::as_str) {
+                            let is_dup = v.get("duplicate").and_then(Value::as_bool) == Some(true);
+                            if !is_dup
+                                && let Some(conv_id) =
+                                    v.get("conversationId").and_then(Value::as_str)
+                            {
                                 pin_saved_attachments(ctx.db, conv_id, &saved_attachments).await;
                             }
-                            let status =
-                                if v.get("duplicate").and_then(Value::as_bool) == Some(true) {
-                                    StatusCode::OK
-                                } else {
-                                    StatusCode::CREATED
-                                };
+                            let status = if is_dup {
+                                StatusCode::OK
+                            } else {
+                                StatusCode::CREATED
+                            };
                             json_response_opts(status, &v, ctx.csp_host, ctx.skip_csp)
                         }
                         Ok(Err(err)) => db_error_response(err, &b1),
@@ -2688,7 +2691,11 @@ async fn handle_bot_subroute(
             .await;
             return Some(match res {
                 Ok((payload, Some(turn))) => {
-                    if let Some(conv_id) = payload.get("conversationId").and_then(Value::as_str) {
+                    let is_dup = payload.get("duplicate").and_then(Value::as_bool) == Some(true);
+                    if !is_dup
+                        && let Some(conv_id) =
+                            payload.get("conversationId").and_then(Value::as_str)
+                    {
                         pin_saved_attachments(ctx.db, conv_id, &saved_attachments).await;
                     }
                     spawn_bot_chat_turn(
@@ -2703,7 +2710,11 @@ async fn handle_bot_subroute(
                     json_response_opts(StatusCode::CREATED, &payload, ctx.csp_host, ctx.skip_csp)
                 }
                 Ok((payload, None)) => {
-                    if let Some(conv_id) = payload.get("conversationId").and_then(Value::as_str) {
+                    let is_dup = payload.get("duplicate").and_then(Value::as_bool) == Some(true);
+                    if !is_dup
+                        && let Some(conv_id) =
+                            payload.get("conversationId").and_then(Value::as_str)
+                    {
                         pin_saved_attachments(ctx.db, conv_id, &saved_attachments).await;
                     }
                     json_response_opts(StatusCode::OK, &payload, ctx.csp_host, ctx.skip_csp)
