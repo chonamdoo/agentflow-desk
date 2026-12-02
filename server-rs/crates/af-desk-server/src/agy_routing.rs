@@ -2,6 +2,7 @@ use std::collections::HashSet;
 use std::convert::Infallible;
 use std::fmt::Write as _;
 use std::net::{IpAddr, Ipv4Addr};
+use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -18,6 +19,7 @@ use hyper::body::{Body as _, Incoming};
 use hyper_util::rt::{TokioIo, TokioTimer};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
+use tokio::io::AsyncReadExt;
 use tokio::net::TcpListener;
 use tokio::process::Command;
 use tokio::task::{JoinHandle, JoinSet};
@@ -156,27 +158,7 @@ impl RoomRoute {
 }
 
 impl RoutingToolset {
-    pub(crate) fn allowed_tool_names(&self) -> Vec<&'static str> {
-        match self {
-            Self::Subagents { .. } => vec![DELEGATE_SUBAGENTS_TOOL],
-            Self::Room(spec) => {
-                let mut names = Vec::with_capacity(4);
-                if spec.enable_room_route {
-                    names.push(ROOM_ROUTE_TOOL);
-                }
-                if spec.allow_action_proposal {
-                    names.push(PROPOSE_NEXT_ACTIONS_TOOL);
-                }
-                if spec.allow_readonly_lookup {
-                    names.push(GITHUB_READ_REPO_ACTIVITY_TOOL);
-                    names.push(WEB_FETCH_READONLY_TOOL);
-                }
-                names
-            }
-        }
-    }
-
-    pub(crate) fn hidden_tool_names(&self) -> Vec<&'static str> {
+    pub(crate) fn control_tool_names(&self) -> Vec<&'static str> {
         match self {
             Self::Subagents { .. } => vec![DELEGATE_SUBAGENTS_TOOL],
             Self::Room(spec) => {
@@ -190,6 +172,29 @@ impl RoutingToolset {
                 names
             }
         }
+    }
+
+    pub(crate) fn lookup_tool_names(&self) -> Vec<&'static str> {
+        match self {
+            Self::Subagents { .. } => Vec::new(),
+            Self::Room(spec) => {
+                if spec.allow_readonly_lookup {
+                    vec![GITHUB_READ_REPO_ACTIVITY_TOOL, WEB_FETCH_READONLY_TOOL]
+                } else {
+                    Vec::new()
+                }
+            }
+        }
+    }
+
+    pub(crate) fn allowed_tool_names(&self) -> Vec<&'static str> {
+        let mut names = self.control_tool_names();
+        names.extend(self.lookup_tool_names());
+        names
+    }
+
+    pub(crate) fn hidden_tool_names(&self) -> Vec<&'static str> {
+        self.control_tool_names()
     }
 
     fn tool_definitions(&self) -> Vec<Value> {
@@ -728,7 +733,7 @@ pub(crate) fn is_forbidden_lookup_ip(ip: IpAddr) -> bool {
                 || octets[0] == 0
                 || octets[0] >= 240
                 || (octets[0] == 100 && (octets[1] & 0b1100_0000) == 64)
-                || (octets[0] == 192 && octets[1] == 0 && octets[2] == 2)
+                || (octets[0] == 192 && octets[1] == 0 && (octets[2] == 0 || octets[2] == 2))
                 || (octets[0] == 198 && (octets[1] == 18 || octets[1] == 19))
                 || (octets[0] == 198 && octets[1] == 51 && octets[2] == 100)
                 || (octets[0] == 203 && octets[1] == 0 && octets[2] == 113)
@@ -738,9 +743,25 @@ pub(crate) fn is_forbidden_lookup_ip(ip: IpAddr) -> bool {
                 return is_forbidden_lookup_ip(IpAddr::V4(mapped));
             }
             let segs = v6.segments();
+            let is_deprecated_v4_compat =
+                segs[0] == 0 && segs[1] == 0 && segs[2] == 0 && segs[3] == 0 && segs[4] == 0 && segs[5] == 0;
+            let is_nat64_well_known = segs[0] == 0x0064
+                && segs[1] == 0xff9b
+                && segs[2] == 0
+                && segs[3] == 0
+                && segs[4] == 0
+                && segs[5] == 0;
+            let is_nat64_local = segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2] == 0x0001;
+            let is_6to4 = segs[0] == 0x2002;
+            let is_teredo = segs[0] == 0x2001 && segs[1] == 0x0000;
             v6.is_loopback()
                 || v6.is_unspecified()
                 || v6.is_multicast()
+                || is_deprecated_v4_compat
+                || is_nat64_well_known
+                || is_nat64_local
+                || is_6to4
+                || is_teredo
                 || (segs[0] & 0xfe00) == 0xfc00
                 || (segs[0] & 0xffc0) == 0xfe80
                 || (segs[0] & 0xffc0) == 0xfec0
@@ -900,12 +921,12 @@ async fn resolve_public_host_ip(url: &Url) -> Result<IpAddr, String> {
     chosen.ok_or_else(|| "DNS resolution returned no addresses".to_string())
 }
 
-async fn execute_pinned_readonly_get(
+fn build_readonly_curl_command(
     url: &Url,
     proto_arg: &str,
     accept: &str,
     pinned_ip: IpAddr,
-) -> Result<String, String> {
+) -> Result<Command, String> {
     let host = url.host_str().ok_or_else(|| "URL missing host".to_string())?;
     let port = url
         .port_or_known_default()
@@ -915,50 +936,105 @@ async fn execute_pinned_readonly_get(
         IpAddr::V6(v6) => format!("[{v6}]"),
     };
     let resolve_entry = format!("{host}:{port}:{resolve_ip}");
-    let output = tokio::time::timeout(
+    let mut cmd = Command::new("curl");
+    cmd.env_clear();
+    if let Some(path_env) = std::env::var_os("PATH") {
+        cmd.env("PATH", path_env);
+    }
+    cmd.arg("-q")
+        .arg("--noproxy")
+        .arg("*")
+        .arg("--no-sessionid")
+        .arg("--proto")
+        .arg(proto_arg)
+        .arg("--proto-redir")
+        .arg("=none")
+        .arg("--max-redirs")
+        .arg("0")
+        .arg("--request")
+        .arg("GET")
+        .arg("--max-time")
+        .arg(LOOKUP_TIMEOUT_SECS.to_string())
+        .arg("--max-filesize")
+        .arg(MAX_LOOKUP_RESPONSE_BYTES.to_string())
+        .arg("--resolve")
+        .arg(&resolve_entry)
+        .arg("-sS")
+        .arg("--fail-with-body")
+        .arg("-H")
+        .arg(format!("Accept: {accept}"))
+        .arg("-H")
+        .arg("User-Agent: AgentFlow-Desk-ReadOnly/1.0")
+        .arg("--")
+        .arg(url.as_str())
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    Ok(cmd)
+}
+
+async fn execute_pinned_readonly_get(
+    url: &Url,
+    proto_arg: &str,
+    accept: &str,
+    pinned_ip: IpAddr,
+) -> Result<String, String> {
+    let mut cmd = build_readonly_curl_command(url, proto_arg, accept, pinned_ip)?;
+    let mut child = cmd
+        .spawn()
+        .map_err(|err| format!("Read-only lookup failed to start: {err}"))?;
+    let stdout_pipe = child
+        .stdout
+        .take()
+        .ok_or_else(|| "Read-only lookup missing stdout pipe".to_string())?;
+    let stderr_pipe = child
+        .stderr
+        .take()
+        .ok_or_else(|| "Read-only lookup missing stderr pipe".to_string())?;
+
+    let read_fut = async {
+        let mut stdout_buf = Vec::new();
+        let mut stderr_buf = Vec::new();
+        let mut out_reader = stdout_pipe.take((MAX_LOOKUP_RESPONSE_BYTES + 1) as u64);
+        let mut err_reader = stderr_pipe.take(16 * 1024);
+        let (out_res, err_res) = tokio::join!(
+            out_reader.read_to_end(&mut stdout_buf),
+            err_reader.read_to_end(&mut stderr_buf),
+        );
+        drop(out_reader);
+        drop(err_reader);
+        if stdout_buf.len() > MAX_LOOKUP_RESPONSE_BYTES {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            return Err("Read-only lookup response exceeded size limit".to_string());
+        }
+        let status = child
+            .wait()
+            .await
+            .map_err(|err| format!("Read-only lookup wait failed: {err}"))?;
+        out_res.map_err(|err| format!("Read-only lookup stdout read failed: {err}"))?;
+        err_res.map_err(|err| format!("Read-only lookup stderr read failed: {err}"))?;
+        Ok((status, stdout_buf, stderr_buf))
+    };
+
+    let (status, stdout, stderr) = tokio::time::timeout(
         Duration::from_secs(LOOKUP_TIMEOUT_SECS + 2),
-        Command::new("curl")
-            .arg("--proto")
-            .arg(proto_arg)
-            .arg("--max-redirs")
-            .arg("0")
-            .arg("--request")
-            .arg("GET")
-            .arg("--max-time")
-            .arg(LOOKUP_TIMEOUT_SECS.to_string())
-            .arg("--max-filesize")
-            .arg(MAX_LOOKUP_RESPONSE_BYTES.to_string())
-            .arg("--resolve")
-            .arg(&resolve_entry)
-            .arg("-sS")
-            .arg("--fail-with-body")
-            .arg("-H")
-            .arg(format!("Accept: {accept}"))
-            .arg("-H")
-            .arg("User-Agent: AgentFlow-Desk-ReadOnly/1.0")
-            .arg("--")
-            .arg(url.as_str())
-            .output(),
+        read_fut,
     )
     .await
-    .map_err(|_| "Read-only lookup timed out".to_string())?
-    .map_err(|err| format!("Read-only lookup failed to start: {err}"))?;
+    .map_err(|_| "Read-only lookup timed out".to_string())??;
 
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let safe_err = bounded_trimmed_text(&redact_clean_text(&stderr), 240);
+    if !status.success() {
+        let stderr_text = String::from_utf8_lossy(&stderr);
+        let safe_err = bounded_trimmed_text(&redact_clean_text(&stderr_text), 240);
         return Err(if safe_err.is_empty() {
-            format!("HTTP lookup failed with status {}", output.status)
+            format!("HTTP lookup failed with status {status}")
         } else {
             format!("HTTP lookup failed: {safe_err}")
         });
     }
-    let body_slice = if output.stdout.len() > MAX_LOOKUP_RESPONSE_BYTES {
-        &output.stdout[..MAX_LOOKUP_RESPONSE_BYTES]
-    } else {
-        &output.stdout[..]
-    };
-    Ok(String::from_utf8_lossy(body_slice).into_owned())
+    Ok(String::from_utf8_lossy(&stdout).into_owned())
 }
 
 #[derive(Default)]
@@ -1037,8 +1113,12 @@ impl RoutingMcpServer {
         })
     }
 
-    pub(crate) fn allowed_tool_names(&self) -> Vec<&'static str> {
-        self.shared.toolset.allowed_tool_names()
+    pub(crate) fn control_tool_names(&self) -> Vec<&'static str> {
+        self.shared.toolset.control_tool_names()
+    }
+
+    pub(crate) fn lookup_tool_names(&self) -> Vec<&'static str> {
+        self.shared.toolset.lookup_tool_names()
     }
 
     pub(crate) fn hidden_tool_names(&self) -> Vec<&'static str> {
@@ -1574,7 +1654,7 @@ mod tests {
     }
 
     async fn call(server: &RoutingMcpServer, arguments: &Value) -> Value {
-        let tool = server.allowed_tool_names()[0];
+        let tool = server.control_tool_names()[0];
         call_named(server, tool, arguments).await
     }
 
@@ -1884,7 +1964,13 @@ mod tests {
             "http://192.168.1.1/router",
             "http://169.254.169.254/latest/meta-data/",
             "http://100.64.0.1/cgnat",
+            "http://192.0.0.1/ietf",
             "http://[::ffff:127.0.0.1]/mapped",
+            "http://[::127.0.0.1]/v4compat",
+            "http://[64:ff9b::127.0.0.1]/nat64",
+            "http://[64:ff9b:1::1]/nat64local",
+            "http://[2002:7f00:1::1]/6to4",
+            "http://[2001:0::1]/teredo",
             "http://[fc00::1]/ula",
             "http://[fe80::1]/link-local",
             "https://service.local/api",
@@ -1941,6 +2027,27 @@ mod tests {
         )
         .await;
         assert_eq!(blocked_reply["result"]["isError"], true, "{blocked_reply}");
+
+        let target_url = Url::parse("https://example.com/docs").expect("valid url");
+        let pinned = IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34));
+        let curl_cmd =
+            build_readonly_curl_command(&target_url, "=https", "text/plain", pinned)
+                .expect("curl command");
+        let std_cmd = curl_cmd.as_std();
+        let args: Vec<&str> = std_cmd
+            .get_args()
+            .filter_map(|a| a.to_str())
+            .collect();
+        assert_eq!(args.first().copied(), Some("-q"));
+        assert!(args.windows(2).any(|w| w == ["--noproxy", "*"]));
+        assert!(args.windows(2).any(|w| w == ["--proto-redir", "=none"]));
+        assert!(args.windows(2).any(|w| w == ["--max-redirs", "0"]));
+        assert!(args.contains(&"--no-sessionid"));
+        let env_keys: Vec<String> = std_cmd
+            .get_envs()
+            .filter_map(|(k, v)| v.map(|_| k.to_string_lossy().into_owned()))
+            .collect();
+        assert!(env_keys.iter().all(|k| k == "PATH"), "unexpected child env keys: {env_keys:?}");
     }
 
     #[tokio::test]

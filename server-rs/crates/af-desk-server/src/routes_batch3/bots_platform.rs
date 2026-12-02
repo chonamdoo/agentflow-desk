@@ -636,9 +636,6 @@ async fn handle_rooms_route(
                 .and_then(Value::as_str)
                 .map(str::trim)
                 == Some("stop_and_send");
-            if should_spawn && is_stop_and_send {
-                cancel_active_room_run(ctx.state, &room_id);
-            }
             let explicit_target = body
                 .get("handoffToBotId")
                 .or_else(|| body.get("toBotId"))
@@ -654,14 +651,21 @@ async fn handle_rooms_route(
                     sync_db_events_and_notify(ctx.db, ctx.realtime).await;
                     let steered_in_flight =
                         v["steered"].as_bool() == Some(true) && has_active_room_run(ctx.state, &room_id);
-                    if should_spawn
-                        && !steered_in_flight
-                        && v["members"].as_array().is_some_and(|m| !m.is_empty())
-                    {
+                    let has_members = v["members"].as_array().is_some_and(|m| !m.is_empty());
+                    if should_spawn && !steered_in_flight && has_members {
                         let base_trigger = v["message"]["content"]
                             .as_str()
-                            .unwrap_or_default()
-                            .to_string();
+                            .map(ToString::to_string)
+                            .or_else(|| {
+                                v["messages"].as_array().and_then(|msgs| {
+                                    msgs.iter()
+                                        .rev()
+                                        .find(|m| m["senderRole"].as_str() == Some("user"))
+                                        .and_then(|m| m["content"].as_str())
+                                        .map(ToString::to_string)
+                                })
+                            })
+                            .unwrap_or_default();
                         let trigger_content = match attachment_context.as_deref() {
                             Some(block) if base_trigger.trim().is_empty() => block.to_string(),
                             Some(block) => format!("{base_trigger}\n\n{block}"),
@@ -681,6 +685,8 @@ async fn handle_rooms_route(
                                 explicit_target_bot_id: explicit_target,
                             },
                         );
+                    } else if should_spawn && is_stop_and_send && !has_members {
+                        cancel_active_room_run(ctx.state, &room_id);
                     }
                     json_response_opts(StatusCode::OK, &v, ctx.csp_host, ctx.skip_csp)
                 }
@@ -940,14 +946,21 @@ fn merge_card_option_params(
     user_params: Option<&Map<String, Value>>,
 ) -> Result<Map<String, Value>, (StatusCode, &'static str, String)> {
     let mut merged = Map::new();
-    if let Some(opt_id) = option_id {
-        let options: Vec<Value> = card
-            .get("optionsJson")
-            .and_then(Value::as_str)
-            .and_then(|raw| serde_json::from_str::<Vec<Value>>(raw).ok())
-            .unwrap_or_default();
-        if !options.is_empty() {
-            let matched = options
+    let parsed_options: Option<Vec<Value>> = card
+        .get("optionsJson")
+        .and_then(Value::as_str)
+        .and_then(|raw| serde_json::from_str::<Vec<Value>>(raw).ok());
+
+    if action_kind != "dismiss" || option_id.is_some() {
+        let options = parsed_options.filter(|opts| !opts.is_empty()).ok_or_else(|| {
+            (
+                StatusCode::BAD_REQUEST,
+                "invalid_card_options",
+                "Card has no valid proposed options for this action".to_string(),
+            )
+        })?;
+        let matched = if let Some(opt_id) = option_id {
+            let opt = options
                 .iter()
                 .find(|opt| opt.get("optionId").and_then(Value::as_str) == Some(opt_id))
                 .ok_or_else(|| {
@@ -957,19 +970,42 @@ fn merge_card_option_params(
                         format!("Option '{opt_id}' does not exist on this card"),
                     )
                 })?;
-            if action_kind != "dismiss"
-                && matched.get("actionKind").and_then(Value::as_str) != Some(action_kind)
-            {
+            if opt.get("actionKind").and_then(Value::as_str) != Some(action_kind) {
                 return Err((
                     StatusCode::BAD_REQUEST,
                     "option_action_mismatch",
                     format!("Option '{opt_id}' does not match actionKind '{action_kind}'"),
                 ));
             }
-            if let Some(default_params) = matched.get("params").and_then(Value::as_object) {
-                for (k, v) in default_params {
-                    merged.insert(k.clone(), v.clone());
+            opt
+        } else {
+            let matches: Vec<&Value> = options
+                .iter()
+                .filter(|opt| opt.get("actionKind").and_then(Value::as_str) == Some(action_kind))
+                .collect();
+            match matches.as_slice() {
+                [] => {
+                    return Err((
+                        StatusCode::BAD_REQUEST,
+                        "action_not_proposed",
+                        format!("actionKind '{action_kind}' was not proposed on this card"),
+                    ));
                 }
+                [single] => *single,
+                _ => {
+                    return Err((
+                        StatusCode::BAD_REQUEST,
+                        "option_id_required",
+                        format!(
+                            "Multiple proposed options match actionKind '{action_kind}'; specify optionId"
+                        ),
+                    ));
+                }
+            }
+        };
+        if let Some(default_params) = matched.get("params").and_then(Value::as_object) {
+            for (k, v) in default_params {
+                merged.insert(k.clone(), v.clone());
             }
         }
     }
@@ -1385,8 +1421,13 @@ async fn handle_room_card_commit(
             )
         }
         Err(err) => {
-            if let Some(path) = created_file_to_cleanup {
-                let _ = fs::remove_file(path);
+            if let Some(path) = created_file_to_cleanup
+                && let Err(rm_err) = fs::remove_file(&path)
+            {
+                eprintln!(
+                    "failed to remove uncommitted room artifact {}: {rm_err}",
+                    path.display()
+                );
             }
             sync_db_events_and_notify(ctx.db, ctx.realtime).await;
             db_error_response(err, &b1)

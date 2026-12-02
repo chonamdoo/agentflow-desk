@@ -997,7 +997,8 @@ impl AgentCapabilities {
 
 struct RoutingAttachment {
     server_entry: Value,
-    allowed_tools: Vec<&'static str>,
+    control_tools: Vec<&'static str>,
+    lookup_tools: Vec<&'static str>,
     hidden_tools: Vec<&'static str>,
     gate: DecisionGate,
     decision: Option<RoutingCall>,
@@ -1007,7 +1008,8 @@ impl RoutingAttachment {
     fn new(server: &RoutingMcpServer) -> Self {
         Self {
             server_entry: server.acp_server_entry(),
-            allowed_tools: server.allowed_tool_names(),
+            control_tools: server.control_tool_names(),
+            lookup_tools: server.lookup_tool_names(),
             hidden_tools: server.hidden_tool_names(),
             gate: server.decision_gate(),
             decision: None,
@@ -1193,10 +1195,14 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
             .and_then(Value::as_str)
             .is_some_and(|id| !id.is_empty())
             && !is_interaction_tool_call(tool_call);
-        self.capture_updates
-            && self.matches_active_session(params)
-            && addressable
-            && is_any_routing_tool_call(tool_call, &routing.allowed_tools)
+        if !self.capture_updates || !self.matches_active_session(params) || !addressable {
+            return false;
+        }
+        if is_any_routing_tool_call(tool_call, &routing.control_tools) {
+            return true;
+        }
+        self.tool_profile == ToolProfile::ReadOnlyExplorer
+            && is_any_routing_tool_call(tool_call, &routing.lookup_tools)
     }
 
     fn answer_request(&self, request_id: &Value, method: &str, params: &Value) -> String {
@@ -5281,5 +5287,100 @@ done
             active_rep["result"]["outcome"],
             json!({ "outcome": "selected", "optionId": "allow-1" })
         );
+    }
+
+    #[tokio::test]
+    async fn lookup_mcp_tools_are_rejected_on_no_tools_and_allowed_only_on_readonly_explorer() {
+        let server = RoutingMcpServer::start(RoutingToolset::Room(
+            crate::agy_routing::RoomRouteSpec {
+                enable_room_route: true,
+                handoff_targets: vec!["bot-b".to_string()],
+                allow_complete: false,
+                allow_summary: false,
+                allow_readonly_lookup: true,
+                allow_action_proposal: true,
+            },
+        ))
+        .await
+        .expect("start mcp server");
+
+        let make_perm_req = |tool_name: &str| {
+            json!({
+                "sessionId": "acp-mcp-perm",
+                "toolCall": {
+                    "toolCallId": format!("call-{tool_name}"),
+                    "kind": "fetch",
+                    "_meta": {
+                        "is_mcp_tool_call": true,
+                        "mcp": { "server": "afdesk", "tool": tool_name }
+                    }
+                },
+                "options": [
+                    { "optionId": "allow-once", "kind": "allow_once" },
+                    { "optionId": "reject-once", "kind": "reject_once" }
+                ]
+            })
+        };
+
+        let mut no_tools_state = TurnState::new(
+            ToolProfile::NoTools,
+            UsageSnapshotSink::default(),
+            Duration::from_secs(10),
+            |_| {},
+        );
+        no_tools_state.session_id = Some("acp-mcp-perm".to_string());
+        no_tools_state.capture_updates = true;
+        no_tools_state.routing = Some(RoutingAttachment::new(&server));
+
+        for control_tool in ["room_route", "propose_next_actions"] {
+            let reply: Value = serde_json::from_str(&no_tools_state.answer_request(
+                &json!(1),
+                "session/request_permission",
+                &make_perm_req(control_tool),
+            ))
+            .expect("json reply");
+            assert_eq!(
+                reply["result"]["outcome"],
+                json!({ "outcome": "selected", "optionId": "allow-once" }),
+                "NoTools must allow control tool {control_tool}"
+            );
+        }
+        for lookup_tool in ["web_fetch_readonly", "github_read_repo_activity"] {
+            let reply: Value = serde_json::from_str(&no_tools_state.answer_request(
+                &json!(2),
+                "session/request_permission",
+                &make_perm_req(lookup_tool),
+            ))
+            .expect("json reply");
+            assert_eq!(
+                reply["result"]["outcome"],
+                json!({ "outcome": "selected", "optionId": "reject-once" }),
+                "NoTools must reject lookup tool {lookup_tool}"
+            );
+        }
+
+        let mut readonly_state = TurnState::new(
+            ToolProfile::ReadOnlyExplorer,
+            UsageSnapshotSink::default(),
+            Duration::from_secs(10),
+            |_| {},
+        );
+        readonly_state.session_id = Some("acp-mcp-perm".to_string());
+        readonly_state.capture_updates = true;
+        readonly_state.routing = Some(RoutingAttachment::new(&server));
+
+        for lookup_tool in ["web_fetch_readonly", "github_read_repo_activity"] {
+            let reply: Value = serde_json::from_str(&readonly_state.answer_request(
+                &json!(3),
+                "session/request_permission",
+                &make_perm_req(lookup_tool),
+            ))
+            .expect("json reply");
+            assert_eq!(
+                reply["result"]["outcome"],
+                json!({ "outcome": "selected", "optionId": "allow-once" }),
+                "ReadOnlyExplorer must allow lookup tool {lookup_tool}"
+            );
+        }
     }
 }

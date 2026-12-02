@@ -296,6 +296,16 @@ case "$prompt" in
         printf '%s\n' '{"thread_id":"t-sec","last_agent_message":"Found key sk-ant-api03-abcdefghijklmnopqrstuvwxyz0123456789ABCDEF in sample."}'
         exit 0
         ;;
+    *"STEER_FINAL_TURN"*)
+        if [ ! -f "$root/steer_final.ready" ]; then
+            printf '%s\n' "$$" > "$root/steer_final.ready"
+            /bin/sleep 0.35
+            printf '%s\n' "{\"thread_id\":\"t-steer-final-$count\",\"last_agent_message\":\"FINAL_TURN_FIRST_REPLY\"}"
+        else
+            printf '%s\n' "{\"thread_id\":\"t-steer-followup-$count\",\"last_agent_message\":\"FINAL_TURN_STEER_FOLLOWUP_REPLY\"}"
+        fi
+        exit 0
+        ;;
     *"STEER_DELAYED"*)
         if [ "$provider" = "codex" ]; then
             printf '%s\n' "$$" > "$root/steer.ready"
@@ -405,7 +415,7 @@ else
                         printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":7102,\"method\":\"session/request_permission\",\"params\":{\"sessionId\":\"agy-conv-$count\",\"toolCall\":{\"toolCallId\":\"prop-1\",\"_meta\":{\"is_mcp_tool_call\":true,\"mcp\":{\"server\":\"afdesk\",\"tool\":\"propose_next_actions\"}}},\"options\":[{\"optionId\":\"allow-once\",\"kind\":\"allow_once\"},{\"optionId\":\"reject-once\",\"kind\":\"reject_once\"}]}}"
                         IFS= read -r decision
                         printf '%s\n' "$decision" >> "$root/call-$count.rpc"
-                        mcp '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"propose_next_actions","arguments":{"reason":"AGY 제안 완료","prompt":"원하는 후속 작업을 고르세요.","options":[{"optionId":"agy-doc","actionKind":"save_research_artifact","label":"문서 저장","params":{"title":"AGY Report"}},{"optionId":"agy-dismiss","actionKind":"dismiss","label":"닫기"}]}}}' > "$root/call-$count.tool"
+                        mcp '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"propose_next_actions","arguments":{"reason":"AGY 제안 완료","prompt":"원하는 후속 작업을 고르세요.","options":[{"optionId":"agy-doc","actionKind":"save_research_artifact","label":"문서 저장","params":{"title":"AGY Report"}},{"optionId":"agy-wireframe","actionKind":"generate_wireframe_preview","label":"와이어프레임 프리뷰"},{"optionId":"agy-dismiss","actionKind":"dismiss","label":"닫기"}]}}}' > "$root/call-$count.tool"
                         reply="AGY_PROPOSED_REPLY"
                         ;;
                     *'AGY_TAG_ONLY'*)
@@ -1423,6 +1433,31 @@ async fn steer_vs_stop_and_send_per_bot_halt_and_budget_resume_work_end_to_end()
     .await
     .expect("slow CLI started");
 
+    let (st, bad_stop_send) = fixture
+        .request(
+            Method::POST,
+            "/api/bots/rooms/room-stop-send-2/messages",
+            json!({
+                "content": "   ",
+                "sendMode": "stop_and_send"
+            }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{bad_stop_send}");
+    let slow_pid = fs::read_to_string(&pid_file)
+        .expect("read slow pid")
+        .trim()
+        .to_string();
+    let still_alive = std::process::Command::new("kill")
+        .args(["-0", &slow_pid])
+        .status()
+        .expect("check slow pid")
+        .success();
+    assert!(
+        still_alive,
+        "invalid stop_and_send must not kill the active CLI run before DB validation"
+    );
+
     let (st, restarted) = fixture
         .request(
             Method::POST,
@@ -1490,6 +1525,87 @@ async fn steer_vs_stop_and_send_per_bot_halt_and_budget_resume_work_end_to_end()
         .wait_for_room_state("room-budget-e2e", "COMPLETED")
         .await;
     assert_eq!(resumed_done["ownerCards"][0]["status"], "committed");
+
+    let (st, _) = fixture
+        .request(
+            Method::POST,
+            "/api/bots/rooms",
+            json!({
+                "roomId": "room-steer-final-e2e",
+                "name": "Single Turn Steer Followup",
+                "mode": "coordinator",
+                "coordinatorBotId": "bot-a",
+                "memberBotIds": ["bot-a"]
+            }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    let calls_before_final_steer = fixture.call_count();
+    let (st, final_sent) = fixture
+        .request(
+            Method::POST,
+            "/api/bots/rooms/room-steer-final-e2e/messages",
+            json!({ "content": "STEER_FINAL_TURN initial single-bot turn" }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{final_sent}");
+
+    let steer_final_ready = fixture.root.join("steer_final.ready");
+    tokio::time::timeout(TIMEOUT, async {
+        while !steer_final_ready.exists() {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .expect("single-bot turn started");
+
+    let (st, final_steered) = fixture
+        .request(
+            Method::POST,
+            "/api/bots/rooms/room-steer-final-e2e/messages",
+            json!({
+                "content": "STEER_FINAL_TURN follow-up question during last turn",
+                "sendMode": "steer"
+            }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{final_steered}");
+    assert_eq!(final_steered["steered"], true);
+
+    let final_followup = tokio::time::timeout(TIMEOUT, async {
+        loop {
+            let (st, room) = fixture
+                .request(Method::GET, "/api/rooms/room-steer-final-e2e", Value::Null)
+                .await;
+            assert_eq!(st, StatusCode::OK, "{room}");
+            let has_followup = room["messages"]
+                .as_array()
+                .is_some_and(|msgs| {
+                    msgs.iter().any(|m| {
+                        m["content"]
+                            .as_str()
+                            .is_some_and(|c| c.contains("FINAL_TURN_STEER_FOLLOWUP_REPLY"))
+                    })
+                });
+            if room["state"] == "COMPLETED" && has_followup {
+                return room;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("steered message during final turn must trigger follow-up reply");
+    assert_eq!(fixture.call_count(), calls_before_final_steer + 2);
+    let followup_prompt = fixture.invocation(calls_before_final_steer + 2, "prompt");
+    assert!(
+        followup_prompt.contains("follow-up question during last turn"),
+        "follow-up turn must receive steered message: {followup_prompt}"
+    );
+    assert_eq!(
+        final_followup["messages"].as_array().expect("msgs").len(),
+        4
+    );
 
     fixture.finish().await;
 }
@@ -1649,7 +1765,7 @@ async fn action_proposal_cards_and_commit_endpoint_work_for_both_agy_and_non_agy
             &af_desk_db::rooms::RoomActionProposalInsert {
                 reason: "Ready to implement".to_string(),
                 prompt: Some("Start coding branch".to_string()),
-                options_json: "[]".to_string(),
+                options_json: r#"[{"optionId":"code-1","actionKind":"start_coding_new_branch","label":"Start coding"}]"#.to_string(),
                 expires_at: Some(af_desk_db::write::now_millis() + 60_000),
             },
         )
@@ -1682,7 +1798,7 @@ async fn action_proposal_cards_and_commit_endpoint_work_for_both_agy_and_non_agy
             &af_desk_db::rooms::RoomActionProposalInsert {
                 reason: "Spin up new project".to_string(),
                 prompt: None,
-                options_json: "[]".to_string(),
+                options_json: r#"[{"optionId":"proj-1","actionKind":"create_new_project","label":"Create project"}]"#.to_string(),
                 expires_at: Some(af_desk_db::write::now_millis() + 60_000),
             },
         )
@@ -1710,7 +1826,7 @@ async fn action_proposal_cards_and_commit_endpoint_work_for_both_agy_and_non_agy
             &af_desk_db::rooms::RoomActionProposalInsert {
                 reason: "Continue 1:1".to_string(),
                 prompt: None,
-                options_json: "[]".to_string(),
+                options_json: r#"[{"optionId":"bot-1","actionKind":"continue_with_bot","label":"Continue 1:1"}]"#.to_string(),
                 expires_at: Some(af_desk_db::write::now_millis() + 60_000),
             },
         )
@@ -1806,6 +1922,64 @@ async fn action_proposal_cards_and_commit_endpoint_work_for_both_agy_and_non_agy
     assert_eq!(st, StatusCode::BAD_REQUEST, "{mismatch_opt}");
     assert_eq!(mismatch_opt["error"]["code"], "option_action_mismatch");
 
+    let (st, unproposed_act) = fixture
+        .request(
+            Method::POST,
+            &format!("/api/bots/rooms/room-prop-agy/cards/{neg_card_id}/commit"),
+            json!({ "actionKind": "start_coding_new_branch" }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{unproposed_act}");
+    assert_eq!(unproposed_act["error"]["code"], "action_not_proposed");
+
+    let empty_opts_card = db
+        .create_p4_room_action_proposal_card(
+            "room-prop-agy",
+            Some(chain_id),
+            Some("bot-b"),
+            &af_desk_db::rooms::RoomActionProposalInsert {
+                reason: "Empty options".to_string(),
+                prompt: None,
+                options_json: "[]".to_string(),
+                expires_at: Some(af_desk_db::write::now_millis() + 60_000),
+            },
+        )
+        .expect("create empty opts card");
+    let empty_opts_id = empty_opts_card["cardId"].as_str().expect("cardId");
+    let (st, invalid_opts) = fixture
+        .request(
+            Method::POST,
+            &format!("/api/bots/rooms/room-prop-agy/cards/{empty_opts_id}/commit"),
+            json!({ "actionKind": "save_research_artifact" }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{invalid_opts}");
+    assert_eq!(invalid_opts["error"]["code"], "invalid_card_options");
+
+    let dup_kind_card = db
+        .create_p4_room_action_proposal_card(
+            "room-prop-agy",
+            Some(chain_id),
+            Some("bot-b"),
+            &af_desk_db::rooms::RoomActionProposalInsert {
+                reason: "Two save options".to_string(),
+                prompt: None,
+                options_json: r#"[{"optionId":"s1","actionKind":"save_research_artifact","label":"Save A"},{"optionId":"s2","actionKind":"save_research_artifact","label":"Save B"}]"#.to_string(),
+                expires_at: Some(af_desk_db::write::now_millis() + 60_000),
+            },
+        )
+        .expect("create dup kind card");
+    let dup_kind_id = dup_kind_card["cardId"].as_str().expect("cardId");
+    let (st, opt_req) = fixture
+        .request(
+            Method::POST,
+            &format!("/api/bots/rooms/room-prop-agy/cards/{dup_kind_id}/commit"),
+            json!({ "actionKind": "save_research_artifact" }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{opt_req}");
+    assert_eq!(opt_req["error"]["code"], "option_id_required");
+
     let (st, halted_non_proposal) = fixture
         .request(
             Method::POST,
@@ -1852,7 +2026,7 @@ async fn action_proposal_cards_and_commit_endpoint_work_for_both_agy_and_non_agy
             &af_desk_db::rooms::RoomActionProposalInsert {
                 reason: "No target bot".to_string(),
                 prompt: None,
-                options_json: "[]".to_string(),
+                options_json: r#"[{"optionId":"bot-opt","actionKind":"continue_with_bot","label":"Continue"}]"#.to_string(),
                 expires_at: Some(af_desk_db::write::now_millis() + 60_000),
             },
         )

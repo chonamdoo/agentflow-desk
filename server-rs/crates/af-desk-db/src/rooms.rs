@@ -1818,7 +1818,7 @@ impl DeskDb {
                     Ok(())
                 };
 
-                if !matches!(input.next, RoomTurnNext::Failed)
+                if matches!(input.next, RoomTurnNext::NextBot { .. })
                     && token_budget > 0
                     && tokens_used_after >= token_budget
                 {
@@ -2242,17 +2242,14 @@ impl DeskDb {
             .or_else(|| body.get("text"))
             .and_then(Value::as_str)
             .map(str::trim)
-            .filter(|s| !s.is_empty());
-        let content = match raw_content {
-            Some(text) => text.to_string(),
-            None if resume_flag => "이전 중단 지점에서 다시 이어서 진행해 주세요.".to_string(),
-            None => {
-                return Err(DbError::InvalidInput {
-                    code: "invalid_request",
-                    message: "content is required".to_string(),
-                });
-            }
-        };
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        if raw_content.is_none() && !resume_flag {
+            return Err(DbError::InvalidInput {
+                code: "invalid_request",
+                message: "content is required".to_string(),
+            });
+        }
         let author_bot_id = body
             .get("senderBotId")
             .or_else(|| body.get("botId"))
@@ -2293,8 +2290,9 @@ impl DeskDb {
         let brief_text = body
             .get("brief")
             .and_then(Value::as_str)
-            .unwrap_or(&content)
-            .to_string();
+            .map(ToString::to_string)
+            .or_else(|| raw_content.clone())
+            .unwrap_or_default();
         let now = now_millis();
 
         self.with_conn(|conn| {
@@ -2306,6 +2304,12 @@ impl DeskDb {
                 let reactivate_halted = origin_class == "owner"
                     && resume_flag
                     && matches!(room.state.as_str(), "HALTED_LOOP" | "HALTED_BUDGET");
+                if raw_content.is_none() && !reactivate_halted {
+                    return Err(DbError::InvalidInput {
+                        code: "invalid_request",
+                        message: "content is required".to_string(),
+                    });
+                }
                 let interrupt_stop_and_send = origin_class == "owner"
                     && send_mode == RoomSendMode::StopAndSend
                     && (in_flight || was_awaiting_owner);
@@ -2316,7 +2320,7 @@ impl DeskDb {
                 if !start_new_round {
                     ensure_room_mutable(&room.state)?;
                 }
-                if send_mode == RoomSendMode::Default || origin_class != "owner" {
+                if !(steer_in_flight || interrupt_stop_and_send) {
                     verify_turn_seq_cas(body, room.turn_seq)?;
                 }
                 let members = load_room_members(tx, room_id)?;
@@ -2350,28 +2354,33 @@ impl DeskDb {
                 }
 
                 let next_turn_seq = room.turn_seq + 1;
-                let msg_meta = RoomMessageMeta {
-                    turn_seq: Some(next_turn_seq),
-                    handoff_to: if room.mode == "pipeline" && (handoff_flag || to_bot_req.is_some())
-                    {
-                        to_bot_req.clone()
-                    } else {
-                        None
-                    },
-                    in_room_handoff: room.mode == "pipeline"
-                        && (handoff_flag || to_bot_req.is_some()),
-                    ..RoomMessageMeta::default()
+                let msg = if let Some(content) = raw_content.as_deref() {
+                    let msg_meta = RoomMessageMeta {
+                        turn_seq: Some(next_turn_seq),
+                        handoff_to: if room.mode == "pipeline"
+                            && (handoff_flag || to_bot_req.is_some())
+                        {
+                            to_bot_req.clone()
+                        } else {
+                            None
+                        },
+                        in_room_handoff: room.mode == "pipeline"
+                            && (handoff_flag || to_bot_req.is_some()),
+                        ..RoomMessageMeta::default()
+                    };
+                    Some(insert_room_message_tx(
+                        tx,
+                        room_id,
+                        Some(&chain_id),
+                        &origin_class,
+                        &author_ref,
+                        content,
+                        now,
+                        &msg_meta,
+                    )?)
+                } else {
+                    None
                 };
-                let msg = insert_room_message_tx(
-                    tx,
-                    room_id,
-                    Some(&chain_id),
-                    &origin_class,
-                    &author_ref,
-                    &content,
-                    now,
-                    &msg_meta,
-                )?;
 
                 if room.mode == "pipeline" && (handoff_flag || to_bot_req.is_some()) {
                     if members.is_empty() {
@@ -2414,14 +2423,16 @@ impl DeskDb {
                                 "UPDATE p4_room_chains SET status = 'closed' WHERE chain_id = ?1",
                                 [&chain_id],
                             )?;
-                            emit_room_message_event_tx(
-                                tx,
-                                room_id,
-                                Some(&chain_id),
-                                "COMPLETED",
-                                next_turn_seq,
-                                &msg,
-                            )?;
+                            if let Some(inserted) = msg.as_ref() {
+                                emit_room_message_event_tx(
+                                    tx,
+                                    room_id,
+                                    Some(&chain_id),
+                                    "COMPLETED",
+                                    next_turn_seq,
+                                    inserted,
+                                )?;
+                            }
                             emit_room_updated_event_tx(tx, room_id)?;
                             emit_room_completed_event_tx(
                                 tx,
@@ -2430,7 +2441,7 @@ impl DeskDb {
                                 next_turn_seq,
                                 room.hops,
                             )?;
-                            return Ok((msg, false));
+                            return Ok((msg.unwrap_or(Value::Null), false));
                         }
                         members[next_idx].clone()
                     };
@@ -2448,14 +2459,16 @@ impl DeskDb {
                     } else {
                         room.state.as_str()
                     };
-                    emit_room_message_event_tx(
-                        tx,
-                        room_id,
-                        Some(&chain_id),
-                        final_state,
-                        next_turn_seq,
-                        &msg,
-                    )?;
+                    if let Some(inserted) = msg.as_ref() {
+                        emit_room_message_event_tx(
+                            tx,
+                            room_id,
+                            Some(&chain_id),
+                            final_state,
+                            next_turn_seq,
+                            inserted,
+                        )?;
+                    }
                     if halted.is_none() {
                         emit_room_updated_event_tx(tx, room_id)?;
                     }
@@ -2472,16 +2485,18 @@ impl DeskDb {
                             message: "Concurrent room update detected".to_string(),
                         });
                     }
-                    emit_room_message_event_tx(
-                        tx,
-                        room_id,
-                        Some(&chain_id),
-                        room.state.as_str(),
-                        next_turn_seq,
-                        &msg,
-                    )?;
+                    if let Some(inserted) = msg.as_ref() {
+                        emit_room_message_event_tx(
+                            tx,
+                            room_id,
+                            Some(&chain_id),
+                            room.state.as_str(),
+                            next_turn_seq,
+                            inserted,
+                        )?;
+                    }
                     emit_room_updated_event_tx(tx, room_id)?;
-                    return Ok((msg, true));
+                    return Ok((msg.unwrap_or(Value::Null), true));
                 } else {
                     let next_owner = if start_new_round {
                         members.first().cloned()
@@ -2512,17 +2527,19 @@ impl DeskDb {
                             message: "Concurrent room update detected".to_string(),
                         });
                     }
-                    emit_room_message_event_tx(
-                        tx,
-                        room_id,
-                        Some(&chain_id),
-                        next_state,
-                        next_turn_seq,
-                        &msg,
-                    )?;
+                    if let Some(inserted) = msg.as_ref() {
+                        emit_room_message_event_tx(
+                            tx,
+                            room_id,
+                            Some(&chain_id),
+                            next_state,
+                            next_turn_seq,
+                            inserted,
+                        )?;
+                    }
                     emit_room_updated_event_tx(tx, room_id)?;
                 }
-                Ok((msg, false))
+                Ok((msg.unwrap_or(Value::Null), false))
             })?;
             let row = load_room_row(conn, room_id)?;
             let mut out = serialize_room_summary(conn, &row, true)?;
@@ -2531,6 +2548,62 @@ impl DeskDb {
                 map.insert("steered".to_string(), Value::Bool(steered_in_flight));
             }
             Ok(out)
+        })
+    }
+
+    /// Reopens a completed room on a fresh chain to answer an owner steer message sent during its final turn.
+    pub fn reopen_p4_room_for_steered_followup(
+        &self,
+        room_id: &str,
+        expected_chain_id: Option<&str>,
+    ) -> Result<Value, DbError> {
+        let now = now_millis();
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                let mut room = load_room_row(tx, room_id)?;
+                if room.state != "COMPLETED" {
+                    return Err(DbError::Conflict {
+                        code: "room_not_completed",
+                        message: format!(
+                            "Room {room_id} is in state '{}' and cannot reopen for steered follow-up",
+                            room.state
+                        ),
+                    });
+                }
+                if let Some(expected) = expected_chain_id
+                    && room.active_chain_id.as_deref() != Some(expected)
+                {
+                    return Err(DbError::Conflict {
+                        code: "room_chain_superseded",
+                        message: format!("Room {room_id} moved to a newer chain"),
+                    });
+                }
+                let members = load_room_members(tx, room_id)?;
+                if members.is_empty() {
+                    return Err(DbError::InvalidInput {
+                        code: "room_has_no_members",
+                        message: format!("Room {room_id} has no members"),
+                    });
+                }
+                open_fresh_chain_tx(tx, &mut room, now)?;
+                let next_owner = members.first().cloned();
+                let changed = tx.execute(
+                    "UPDATE p4_rooms
+                     SET state = 'TURN_ACTIVE', turn_owner = ?1, turn_seq = turn_seq + 1, updated_at = ?2
+                     WHERE room_id = ?3 AND turn_seq = ?4",
+                    params![next_owner, now, room.room_id, room.turn_seq],
+                )?;
+                if changed != 1 {
+                    return Err(DbError::Conflict {
+                        code: "turn_seq_conflict",
+                        message: "Concurrent room update detected".to_string(),
+                    });
+                }
+                emit_room_updated_event_tx(tx, room_id)?;
+                Ok(())
+            })?;
+            let row = load_room_row(conn, room_id)?;
+            serialize_room_summary(conn, &row, true)
         })
     }
 
@@ -2954,6 +3027,13 @@ impl DeskDb {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(ToString::to_string);
+        let expected_chain_id = body
+            .get("expectedChainId")
+            .or_else(|| body.get("chainId"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
 
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
@@ -2965,14 +3045,22 @@ impl DeskDb {
                         message: format!("Room {room_id} is archived"),
                     });
                 }
+                if let Some(expected_chain) = expected_chain_id.as_deref()
+                    && room.active_chain_id.as_deref() != Some(expected_chain)
+                {
+                    return Err(DbError::Conflict {
+                        code: "room_chain_superseded",
+                        message: format!("Room {room_id} moved to a newer chain"),
+                    });
+                }
                 if let Some(requested_bot) = target_bot_id.as_deref()
-                    && let Some(active_owner) = room.turn_owner.as_deref()
-                    && active_owner != requested_bot
+                    && room.turn_owner.as_deref() != Some(requested_bot)
                 {
                     return Err(DbError::Conflict {
                         code: "bot_not_turn_owner",
                         message: format!(
-                            "Bot {requested_bot} is not the active turn owner ({active_owner})"
+                            "Bot {requested_bot} is not the active turn owner ({})",
+                            room.turn_owner.as_deref().unwrap_or("none")
                         ),
                     });
                 }
@@ -3288,6 +3376,42 @@ mod tests {
                 ..
             })
         ));
+
+        let idle_room = db
+            .create_or_upsert_p4_room(&json!({
+                "roomId": "room-idle-cas",
+                "name": "Idle CAS Room",
+                "mode": "coordinator",
+                "memberBotIds": ["bot-a"]
+            }))
+            .expect("create idle room");
+        assert_eq!(idle_room["state"], "IDLE");
+        let stale_idle_steer = db.send_p4_room_message(
+            "room-idle-cas",
+            &json!({ "content": "stale steer on idle", "sendMode": "steer", "turnSeq": 999 }),
+        );
+        assert!(matches!(
+            stale_idle_steer,
+            Err(DbError::Conflict {
+                code: "turn_seq_conflict",
+                ..
+            })
+        ));
+        let stale_idle_stop = db.send_p4_room_message(
+            "room-idle-cas",
+            &json!({
+                "content": "stale stop_and_send on idle",
+                "sendMode": "stop_and_send",
+                "turnSeq": 999
+            }),
+        );
+        assert!(matches!(
+            stale_idle_stop,
+            Err(DbError::Conflict {
+                code: "turn_seq_conflict",
+                ..
+            })
+        ));
     }
 
     #[test]
@@ -3357,6 +3481,10 @@ mod tests {
         assert_eq!(cards[0]["kind"], "halted_budget");
         assert_eq!(cards[0]["status"], "pending");
 
+        let msg_count_before_resume = halted_budget.room["messages"]
+            .as_array()
+            .expect("messages")
+            .len();
         let resumed = db
             .send_p4_room_message("room-budget-1", &json!({ "resume": true }))
             .expect("resume halted budget room without explicit content");
@@ -3364,8 +3492,62 @@ mod tests {
         assert_eq!(resumed["turnOwner"], "bot-a");
         assert_ne!(resumed["activeChainId"], chain_one);
         assert_eq!(resumed["activeChainTokensUsed"], 0);
+        assert!(resumed["message"].is_null());
+        assert_eq!(
+            resumed["messages"].as_array().expect("messages").len(),
+            msg_count_before_resume
+        );
         let cards_after_resume = resumed["ownerCards"].as_array().expect("cards");
         assert_eq!(cards_after_resume[0]["status"], "committed");
+
+        let stale_chain_halt = db.halt_p4_room(
+            "room-budget-1",
+            &json!({ "expectedChainId": chain_one, "reason": "stale_chain" }),
+        );
+        assert!(matches!(
+            stale_chain_halt,
+            Err(DbError::Conflict {
+                code: "room_chain_superseded",
+                ..
+            })
+        ));
+
+        let final_over_budget = db
+            .commit_p4_room_bot_turn(&RoomBotTurnCommit {
+                room_id: "room-budget-1".to_string(),
+                expected_chain_id: resumed["activeChainId"].as_str().map(ToString::to_string),
+                bot_id: "bot-a".to_string(),
+                content: "Final wrap-up over budget".to_string(),
+                provider: Some("codex".to_string()),
+                model: None,
+                handoff_summary: None,
+                status: "done".to_string(),
+                tool_events: Vec::new(),
+                tokens_used: 600,
+                action_proposal: None,
+                next: RoomTurnNext::Completed,
+            })
+            .expect("final turn completes even if tokens >= budget");
+        assert_eq!(final_over_budget.room["state"], "COMPLETED");
+        assert!(final_over_budget.halted_reason.is_none());
+        assert_eq!(final_over_budget.room["activeChainTokensUsed"], 600);
+
+        let halt_none_owner = db.halt_p4_room(
+            "room-budget-1",
+            &json!({ "botId": "bot-a", "reason": "stop_when_idle" }),
+        );
+        assert!(matches!(
+            halt_none_owner,
+            Err(DbError::Conflict {
+                code: "bot_not_turn_owner",
+                ..
+            })
+        ));
+
+        let reactivated = db
+            .send_p4_room_message("room-budget-1", &json!({ "content": "Next round" }))
+            .expect("reactivate completed room");
+        assert_eq!(reactivated["turnOwner"], "bot-a");
 
         let stopped_bot = db
             .halt_p4_room(
