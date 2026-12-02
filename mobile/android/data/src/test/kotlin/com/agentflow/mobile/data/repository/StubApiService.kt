@@ -10,6 +10,7 @@ import com.agentflow.mobile.core.network.dto.QaEvidenceListDto
 import com.agentflow.mobile.core.network.dto.SendMessageRequestDto
 import com.agentflow.mobile.core.network.dto.SendMessageResponseDto
 import com.agentflow.mobile.core.network.dto.SessionDetailResponseDto
+import com.agentflow.mobile.core.network.dto.CommitRoomCardRequestDto
 import com.agentflow.mobile.core.network.dto.SendRoomMessageRequestDto
 import com.agentflow.mobile.core.network.dto.StopRoomRequestDto
 import com.agentflow.mobile.core.network.dto.UsageReportDto
@@ -113,6 +114,8 @@ open class StubApiService : AgentFlowApiService {
     override suspend fun updateRoom(roomId: String, request: PatchRoomRequestDto): Response<JsonObject> = unused()
     override suspend fun sendRoomMessage(roomId: String, request: SendRoomMessageRequestDto): Response<JsonObject> = unused()
     override suspend fun stopRoom(roomId: String, request: StopRoomRequestDto): Response<JsonObject> = unused()
+    override suspend fun haltRoom(roomId: String, request: StopRoomRequestDto): Response<JsonObject> = unused()
+    override suspend fun commitRoomCard(roomId: String, cardId: String, request: CommitRoomCardRequestDto): Response<JsonObject> = unused()
     override suspend fun getSessionDiff(sessionId: String, request: DiffRequestDto): Response<DiffResultDto> = unused()
     override suspend fun getHarnessProgress(runId: String): Response<HarnessRunProgressDto> = unused()
     override suspend fun getQaEvidence(runId: String): Response<QaEvidenceListDto> = unused()

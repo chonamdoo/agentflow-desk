@@ -338,6 +338,8 @@ public struct BotLiveRunView: View {
     private let currentModel: String?
     private let sending: Bool
     private let sentCount: Int
+    private let initialDraft: String?
+    private let onConsumeInitialDraft: (() -> Void)?
     private let onSendPrompt: (String, ComposerModel?, [ChatAttachmentDraft]) -> Void
     private let onSubmitForm: (String, [String: String]) -> Void
     private let onOpenApproval: (String) -> Void
@@ -366,6 +368,8 @@ public struct BotLiveRunView: View {
         currentModel: String? = nil,
         sending: Bool = false,
         sentCount: Int = 0,
+        initialDraft: String? = nil,
+        onConsumeInitialDraft: (() -> Void)? = nil,
         botSummary: BotSummary? = nil,
         chatMessages: [BotChatMessage] = [],
         deliverables: [DeliverableReceipt] = [],
@@ -490,10 +494,31 @@ public struct BotLiveRunView: View {
         self.currentModel = currentModel
         self.sending = sending
         self.sentCount = sentCount
+        self.initialDraft = initialDraft
+        self.onConsumeInitialDraft = onConsumeInitialDraft
+        self._draft = State(initialValue: Self.resolvedInitialDraft(initialDraft))
         self.onSendPrompt = onSendPrompt
         self.onSubmitForm = onSubmitForm
         self.onOpenApproval = onOpenApproval
         self.onOpenApprovals = onOpenApprovals
+    }
+
+    nonisolated static func resolvedInitialDraft(_ raw: String?) -> String {
+        raw?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    }
+
+    nonisolated static func applyStagedInitialDraft(
+        currentDraft: String,
+        stagedInitialDraft: String?,
+        consume: () -> Void
+    ) -> String {
+        let staged = resolvedInitialDraft(stagedInitialDraft)
+        guard !staged.isEmpty else { return currentDraft }
+        consume()
+        if currentDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return staged
+        }
+        return currentDraft
     }
 
     public var body: some View {
@@ -897,6 +922,11 @@ public struct BotLiveRunView: View {
             Text("\(botName) 봇을 삭제합니다. 이 작업은 되돌릴 수 없습니다.")
         }
         .onAppear {
+            draft = Self.applyStagedInitialDraft(
+                currentDraft: draft,
+                stagedInitialDraft: initialDraft,
+                consume: { onConsumeInitialDraft?() }
+            )
             if state.isRunning, runStartedAt == nil {
                 runStartedAt = Date()
                 lastEventAt = Date()

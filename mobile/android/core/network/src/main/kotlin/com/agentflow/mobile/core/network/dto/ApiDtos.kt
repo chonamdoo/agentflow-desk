@@ -539,6 +539,9 @@ data class RoomDto(
     val haltedReason: String? = null,
     val activeChainId: String? = null,
     val activeChainStatus: String = "",
+    val activeChainTokensUsed: Long? = null,
+    val activeChainTokenBudget: Long? = null,
+    val chainTokenBudget: Long? = null,
     val interruptRequested: Boolean = false,
     val inRoomHandoff: Boolean = false,
     val memberCount: Int = 0,
@@ -584,11 +587,21 @@ data class SendRoomMessageRequestDto(
     val content: String,
     val turnSeq: Int? = null,
     val attachments: List<ChatAttachmentUploadDto>? = null,
+    val sendMode: String? = null,
+    val resume: Boolean? = null,
 )
 
 @Serializable
 data class StopRoomRequestDto(
     val reason: String? = null,
+    val botId: String? = null,
+)
+
+@Serializable
+data class CommitRoomCardRequestDto(
+    val actionKind: String,
+    val optionId: String? = null,
+    val params: JsonObject? = null,
 )
 
 @Serializable

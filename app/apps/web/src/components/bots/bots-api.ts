@@ -517,12 +517,7 @@ export async function fetchBotsInitialHydration(
       fetchJsonOptional<{ cards?: BotCardItem[] }>("/api/bots/approvals", signal),
       fetchJsonOptional<{ packs?: ScenarioPackV1[] }>("/api/bots/packs", signal),
       fetchJsonOptional<{
-        rooms?: Array<{
-          roomId: string;
-          name: string;
-          memberCount: number;
-          activeChainStatus: "idle" | "running" | "halted_loop";
-        }>;
+        rooms?: BotRoomSummary[];
       }>("/api/bots/rooms", signal),
       fetchJsonOptional<{
         studios?: Array<{

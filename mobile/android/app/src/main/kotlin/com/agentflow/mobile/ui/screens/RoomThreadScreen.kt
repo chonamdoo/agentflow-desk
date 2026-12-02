@@ -96,8 +96,15 @@ import com.agentflow.mobile.core.model.MobileScope
 import com.agentflow.mobile.ui.components.ChatAttachmentSheet
 import com.agentflow.mobile.ui.components.UnifiedChatComposer
 import com.agentflow.mobile.ui.components.rememberChatAttachmentPicker
+import com.agentflow.mobile.core.model.RoomCardActionKind
+import com.agentflow.mobile.core.model.RoomCardCommitExecution
 import com.agentflow.mobile.core.model.RoomMessage
+import com.agentflow.mobile.core.model.RoomOwnerCard
+import com.agentflow.mobile.core.model.RoomOwnerCardKind
+import com.agentflow.mobile.core.model.RoomOwnerCardOption
+import com.agentflow.mobile.core.model.RoomOwnerCardStatus
 import com.agentflow.mobile.core.model.RoomProgressState
+import com.agentflow.mobile.core.model.RoomSendMode
 import com.agentflow.mobile.core.model.RoomSummary
 import com.agentflow.mobile.core.model.StatusTone
 import com.agentflow.mobile.core.model.formatProviderModelBadge
@@ -131,8 +138,18 @@ fun RoomThreadScreen(
     onAttachmentError: (String) -> Unit = {},
     onInsertMention: (String) -> Unit,
     onSendMessage: () -> Unit,
+    onSelectSendMode: (RoomSendMode) -> Unit = {},
+    onResumeRoom: (String?) -> Unit = {},
+    onCommitOwnerCard: (
+        card: RoomOwnerCard,
+        actionKind: RoomCardActionKind,
+        optionId: String?,
+        params: Map<String, String>?,
+    ) -> Unit = { _, _, _, _ -> },
+    onDismissCommitHandoff: () -> Unit = {},
     onUpdateRoom: (name: String?, botIds: List<String>?, mode: String?) -> Unit,
     onStopRoom: () -> Unit,
+    onStopBot: (String) -> Unit = {},
     onRetry: () -> Unit,
     onBack: () -> Unit,
     modifier: Modifier = Modifier,
@@ -276,15 +293,72 @@ fun RoomThreadScreen(
                     canStop = canMutate && room.isRunning && !state.isStopping,
                     isStopping = state.isStopping,
                     onStopRoom = onStopRoom,
+                    onStopBot = onStopBot,
                 )
             }
             val haltReason = room.haltReason
+            val hasHaltedOwnerCard = room.ownerCards.any {
+                (it.kind == RoomOwnerCardKind.HALTED_LOOP || it.kind == RoomOwnerCardKind.HALTED_BUDGET) &&
+                    it.isActionable(liveNowMs)
+            }
             if (!haltReason.isNullOrBlank()) {
                 item(key = "room-halt-reason", contentType = "notice") {
-                    NoticeBox(
-                        title = "그룹 대화가 멈췄습니다",
-                        body = haltReason,
-                        tone = NoticeTone.WARN,
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        NoticeBox(
+                            title = if (room.isHaltedBudget) {
+                                "토큰 예산 한도로 멈췄습니다"
+                            } else {
+                                "그룹 대화가 멈췄습니다"
+                            },
+                            body = haltReason,
+                            tone = NoticeTone.WARN,
+                        )
+                        if (room.canResume && !hasHaltedOwnerCard && canMutate) {
+                            PrimaryActionButton(
+                                label = if (state.isSending) "재개하는 중…" else "다시 이어서 실행",
+                                onClick = { onResumeRoom(null) },
+                                enabled = !state.isSending,
+                            )
+                        }
+                    }
+                }
+            }
+            val commitHandoff = state.pendingCommitHandoff
+            if (commitHandoff != null) {
+                item(key = "room-commit-handoff", contentType = "notice") {
+                    RoomCommitHandoffCard(
+                        execution = commitHandoff,
+                        onDismiss = onDismissCommitHandoff,
+                    )
+                }
+            }
+            if (room.ownerCards.isNotEmpty()) {
+                items(
+                    items = room.ownerCards,
+                    key = { "rcard-" + it.cardId },
+                    contentType = { "rcard-" + it.kind.wire },
+                ) { card ->
+                    RoomOwnerCardView(
+                        card = card,
+                        participants = memberBots,
+                        nowMs = liveNowMs,
+                        canMutate = canMutate,
+                        canResumeRoom = room.canResume,
+                        isRoomEstopped = room.isEstopped,
+                        isCommitting = card.cardId in state.committingCardIds,
+                        isResuming = state.isSending,
+                        onResume = { onResumeRoom(null) },
+                        onCommitOption = { option ->
+                            onCommitOwnerCard(
+                                card,
+                                option.actionKind,
+                                option.optionId,
+                                option.params.takeIf { it.isNotEmpty() },
+                            )
+                        },
+                        onDismissCard = {
+                            onCommitOwnerCard(card, RoomCardActionKind.DISMISS, null, null)
+                        },
                     )
                 }
             }
@@ -386,15 +460,20 @@ fun RoomThreadScreen(
             }
         }
         if (room != null && room.canSendMessage) {
+            val hasPendingAskOwner = room.pendingAskOwnerCard(liveNowMs) != null
             RoomComposerBar(
                 roomKey = room.roomId,
                 input = state.composerInput,
                 attachments = state.attachments,
                 isSending = state.isSending,
                 canSend = canMutate && (state.composerInput.isNotBlank() || state.attachments.isNotEmpty()) && !state.isSending,
+                isRunning = room.isRunning,
                 isCompleted = room.isCompleted,
+                hasPendingAskOwner = hasPendingAskOwner,
+                selectedSendMode = state.selectedSendMode,
                 participants = memberBots,
                 onEdit = onEditInput,
+                onSelectSendMode = onSelectSendMode,
                 onAddAttachment = onAddAttachment,
                 onRemoveAttachment = onRemoveAttachment,
                 onAttachmentError = onAttachmentError,
@@ -516,6 +595,7 @@ private fun RoomHeaderSection(
     canStop: Boolean,
     isStopping: Boolean,
     onStopRoom: () -> Unit,
+    onStopBot: (String) -> Unit,
 ) {
     val tokens = AgentFlowTokens.colors
     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -550,6 +630,17 @@ private fun RoomHeaderSection(
             if (room.maxHops > 0) {
                 MonoTag("${room.effectiveHopCount}/${room.maxHops}단계")
             }
+            if (room.hasTokenBudget) {
+                val budgetLabel = formatTokenBudgetLabel(
+                    used = room.activeChainTokensUsed,
+                    budget = room.activeChainTokenBudget,
+                )
+                if (room.isHaltedBudget) {
+                    StatusPill(budgetLabel, StatusTone.FAILED)
+                } else {
+                    MonoTag(budgetLabel)
+                }
+            }
         }
         if (participants.isNotEmpty()) {
             FlowRow(
@@ -557,18 +648,23 @@ private fun RoomHeaderSection(
                 verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 participants.forEach { member ->
+                    val isSpeaking = room.isRunning && room.turnOwner == member.botId
                     val pillShape = RoundedCornerShape(AgentFlowRadius.pill)
                     Row(
                         modifier = Modifier
                             .background(tokens.s2, pillShape)
-                            .border(1.dp, tokens.line, pillShape)
+                            .border(
+                                1.dp,
+                                if (isSpeaking) tokens.running else tokens.line,
+                                pillShape,
+                            )
                             .padding(horizontal = 8.dp, vertical = 4.dp),
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         BotAvatar(
                             seed = member.avatarSeed,
-                            state = member.characterState,
+                            state = if (isSpeaking) BotCharacterState.WORKING else member.characterState,
                             size = 20.dp,
                             ground = tokens.s2,
                         )
@@ -588,7 +684,236 @@ private fun RoomHeaderSection(
                                 overflow = TextOverflow.Ellipsis,
                             )
                         }
+                        if (isSpeaking && canStop) {
+                            Text(
+                                text = "멈추기",
+                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                                color = tokens.failed,
+                                modifier = Modifier
+                                    .clip(pillShape)
+                                    .clickable(role = Role.Button) { onStopBot(member.botId) }
+                                    .padding(horizontal = 4.dp, vertical = 2.dp),
+                            )
+                        }
                     }
+                }
+            }
+        }
+    }
+}
+
+internal fun formatTokenBudgetLabel(used: Long, budget: Long): String =
+    "토큰 %,d / %,d".format(used.coerceAtLeast(0L), budget.coerceAtLeast(0L))
+
+@Composable
+private fun RoomCommitHandoffCard(
+    execution: RoomCardCommitExecution,
+    onDismiss: () -> Unit,
+) {
+    val tokens = AgentFlowTokens.colors
+    val prefill = execution.prefill
+    val title = when (execution.actionKind) {
+        RoomCardActionKind.START_CODING_NEW_BRANCH -> "새 브랜치 작업 초안이 준비되었습니다"
+        RoomCardActionKind.CREATE_NEW_PROJECT -> "새 프로젝트 초안이 준비되었습니다"
+        else -> "데스크톱 확인이 필요합니다"
+    }
+    val detailLines = buildList {
+        prefill?.projectName?.takeIf { it.isNotBlank() }?.let { add("대상 프로젝트: $it") }
+        prefill?.branchName?.takeIf { it.isNotBlank() }?.let { add("제안 브랜치: $it") }
+        prefill?.name?.takeIf { it.isNotBlank() }?.let { add("프로젝트 이름: $it") }
+        prefill?.task?.takeIf { it.isNotBlank() }?.let { add(it) }
+        prefill?.summary?.takeIf { it.isNotBlank() }?.let { add(it) }
+    }
+    val copyableText = prefill?.task ?: prefill?.starterPrompt ?: prefill?.summary
+    DsCard(borderColorOverride = tokens.needs.copy(alpha = 0.45f)) {
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = title,
+                    style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+                    color = tokens.fg,
+                    modifier = Modifier.weight(1f),
+                )
+                if (!copyableText.isNullOrBlank()) {
+                    CopyTextButton(text = copyableText)
+                }
+            }
+            Text(
+                text = execution.settledFeedbackKo,
+                style = MaterialTheme.typography.bodySmall,
+                color = tokens.fg2,
+            )
+            detailLines.forEach { line ->
+                Text(
+                    text = line,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = tokens.fg3,
+                )
+            }
+            SecondaryActionButton(
+                label = "확인",
+                onClick = onDismiss,
+            )
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun RoomOwnerCardView(
+    card: RoomOwnerCard,
+    participants: List<RoomParticipantInfo>,
+    nowMs: Long,
+    canMutate: Boolean,
+    canResumeRoom: Boolean,
+    isRoomEstopped: Boolean,
+    isCommitting: Boolean,
+    isResuming: Boolean,
+    onResume: () -> Unit,
+    onCommitOption: (RoomOwnerCardOption) -> Unit,
+    onDismissCard: () -> Unit,
+) {
+    val tokens = AgentFlowTokens.colors
+    val effectiveStatus = card.effectiveStatus(nowMs)
+    val isSettled = effectiveStatus.isSettled
+    val statusTone = when (effectiveStatus) {
+        RoomOwnerCardStatus.PENDING -> StatusTone.NEEDS
+        RoomOwnerCardStatus.COMMITTED -> StatusTone.DONE
+        RoomOwnerCardStatus.DISMISSED -> StatusTone.IDLE
+        RoomOwnerCardStatus.EXPIRED -> StatusTone.FAILED
+    }
+    val botDisplayName = card.botId?.let { id ->
+        participants.firstOrNull { it.botId == id }?.displayName ?: id
+    }
+    val borderOverride = when {
+        isSettled -> tokens.line
+        card.kind == RoomOwnerCardKind.HALTED_BUDGET || card.kind == RoomOwnerCardKind.HALTED_LOOP ->
+            tokens.failed.copy(alpha = 0.40f)
+        else -> tokens.needs.copy(alpha = 0.45f)
+    }
+
+    DsCard(borderColorOverride = borderOverride) {
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            FlowRow(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+                itemVerticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = card.kind.labelKo,
+                    style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+                    color = tokens.fg,
+                )
+                StatusPill(effectiveStatus.labelKo, statusTone)
+                if (botDisplayName != null) {
+                    MonoTag(botDisplayName)
+                }
+            }
+            val cardPrompt = card.prompt
+            if (!cardPrompt.isNullOrBlank()) {
+                Text(
+                    text = cardPrompt,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = tokens.fg,
+                )
+            }
+            if (card.reason.isNotBlank()) {
+                Text(
+                    text = card.reason,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = tokens.fg3,
+                )
+            }
+            if (isSettled) {
+                val settledActionLabel = RoomCardActionKind.fromWire(card.committedAction)?.settledLabelKo
+                val settledSummary = if (settledActionLabel != null && settledActionLabel != effectiveStatus.labelKo) {
+                    "${effectiveStatus.labelKo} · $settledActionLabel"
+                } else {
+                    effectiveStatus.labelKo
+                }
+                MonoTag(settledSummary)
+            } else if (!canMutate) {
+                Text(
+                    text = "보기 전용 기기에서는 실행하거나 재개할 수 없습니다.",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = tokens.fg3,
+                )
+            } else {
+                when (card.kind) {
+                    RoomOwnerCardKind.HALTED_LOOP,
+                    RoomOwnerCardKind.HALTED_BUDGET -> {
+                        if (canResumeRoom) {
+                            PrimaryActionButton(
+                                label = if (isResuming) "재개하는 중…" else "다시 이어서 실행",
+                                onClick = onResume,
+                                enabled = !isResuming,
+                            )
+                        } else {
+                            Text(
+                                text = if (isRoomEstopped) {
+                                    "전체 정지가 해제된 뒤 다시 실행할 수 있습니다."
+                                } else {
+                                    "현재 상태에서는 다시 실행할 수 없습니다."
+                                },
+                                style = MaterialTheme.typography.labelMedium,
+                                color = tokens.fg3,
+                            )
+                        }
+                    }
+
+                    RoomOwnerCardKind.ACTION_PROPOSAL -> {
+                        val actionOptions = card.options.filter { it.actionKind != RoomCardActionKind.DISMISS }
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            actionOptions.forEachIndexed { idx, option ->
+                                val canonicalLabel = option.actionKind.labelKo
+                                val buttonLabel = if (isCommitting) "처리 중…" else canonicalLabel
+                                if (idx == 0) {
+                                    PrimaryActionButton(
+                                        label = buttonLabel,
+                                        onClick = { onCommitOption(option) },
+                                        enabled = !isCommitting,
+                                    )
+                                } else {
+                                    SecondaryActionButton(
+                                        label = buttonLabel,
+                                        onClick = { onCommitOption(option) },
+                                        enabled = !isCommitting,
+                                    )
+                                }
+                                val secondaryText = listOfNotNull(
+                                    option.label.takeIf { it.isNotBlank() && it != canonicalLabel },
+                                    option.description?.takeIf { it.isNotBlank() },
+                                ).joinToString(" · ")
+                                if (secondaryText.isNotEmpty()) {
+                                    Text(
+                                        text = secondaryText,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = tokens.fg3,
+                                    )
+                                }
+                            }
+                            SecondaryActionButton(
+                                label = if (isCommitting) "처리 중…" else "닫기",
+                                onClick = onDismissCard,
+                                enabled = !isCommitting,
+                            )
+                        }
+                    }
+
+                    RoomOwnerCardKind.ASK_OWNER -> {
+                        Text(
+                            text = "아래 입력창에 답변을 보내면 대화가 이어집니다.",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = tokens.fg2,
+                        )
+                    }
+
+                    RoomOwnerCardKind.UNKNOWN -> Unit
                 }
             }
         }
@@ -655,6 +980,14 @@ private fun RoomMessageRow(
         }
         message.isSystem -> {
             NoticeBox(title = "그룹 안내", body = message.content, emphasized = false)
+        }
+        message.isPassSignal -> {
+            val senderName = participant?.displayName ?: message.senderBotId ?: "봇"
+            NoticeBox(
+                title = "$senderName 차례 넘김",
+                body = "추가 의견이 없어 다음 차례로 넘어갔습니다.",
+                emphasized = false,
+            )
         }
         else -> {
             val senderName = participant?.displayName ?: message.senderBotId ?: "봇"
@@ -736,9 +1069,13 @@ private fun RoomComposerBar(
     attachments: ImmutableList<ChatAttachmentDraft>,
     isSending: Boolean,
     canSend: Boolean,
+    isRunning: Boolean,
     isCompleted: Boolean,
+    hasPendingAskOwner: Boolean,
+    selectedSendMode: RoomSendMode,
     participants: List<RoomParticipantInfo>,
     onEdit: (String) -> Unit,
+    onSelectSendMode: (RoomSendMode) -> Unit,
     onAddAttachment: (ChatAttachmentDraft) -> Unit,
     onRemoveAttachment: (String) -> Unit,
     onAttachmentError: (String) -> Unit,
@@ -768,6 +1105,24 @@ private fun RoomComposerBar(
         }
     }
     Column(modifier = Modifier.fillMaxWidth()) {
+        if (isRunning) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState())
+                    .padding(horizontal = 12.dp, vertical = 6.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                RoomSendMode.entries.forEach { mode ->
+                    FilterPill(
+                        label = mode.labelKo,
+                        selected = selectedSendMode == mode,
+                        onClick = { onSelectSendMode(mode) },
+                    )
+                }
+            }
+        }
         if (mentionCandidates.isNotEmpty()) {
             Row(
                 modifier = Modifier
@@ -788,10 +1143,12 @@ private fun RoomComposerBar(
         }
         UnifiedChatComposer(
             value = input,
-            placeholder = if (isCompleted) {
-                "후속 메시지를 보내 이어가기 (@봇 멘션)"
-            } else {
-                "그룹에 메시지 보내기 (@봇 멘션)"
+            placeholder = when {
+                hasPendingAskOwner -> "확인이 필요한 질문에 답변하세요…"
+                isRunning && selectedSendMode == RoomSendMode.STEER -> "진행 중인 대화에 방향 추가 (@봇 멘션)"
+                isRunning -> "멈추고 새 지시 보내기 (@봇 멘션)"
+                isCompleted -> "후속 메시지를 보내 이어가기 (@봇 멘션)"
+                else -> "그룹에 메시지 보내기 (@봇 멘션)"
             },
             canSend = canSend,
             isSending = isSending,

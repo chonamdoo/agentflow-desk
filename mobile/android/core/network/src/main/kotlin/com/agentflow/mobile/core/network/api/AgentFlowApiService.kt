@@ -29,6 +29,7 @@ import com.agentflow.mobile.core.network.dto.BotTemplatesResponseDto
 import com.agentflow.mobile.core.network.dto.BotsListResponseDto
 import com.agentflow.mobile.core.network.dto.BotsStatusDto
 import com.agentflow.mobile.core.network.dto.BudgetsDto
+import com.agentflow.mobile.core.network.dto.CommitRoomCardRequestDto
 import com.agentflow.mobile.core.network.dto.CompleteWorkflowHandoffRequestDto
 import com.agentflow.mobile.core.network.dto.CompleteWorkflowHandoffResponseDto
 import com.agentflow.mobile.core.network.dto.ConnectorsResponseDto
@@ -215,6 +216,19 @@ interface AgentFlowApiService {
     suspend fun stopRoom(
         @Path("roomId") roomId: String,
         @Body request: StopRoomRequestDto = StopRoomRequestDto(),
+    ): Response<JsonObject>
+
+    @POST("/api/bots/rooms/{roomId}/halt")
+    suspend fun haltRoom(
+        @Path("roomId") roomId: String,
+        @Body request: StopRoomRequestDto = StopRoomRequestDto(),
+    ): Response<JsonObject>
+
+    @POST("/api/bots/rooms/{roomId}/cards/{cardId}/commit")
+    suspend fun commitRoomCard(
+        @Path("roomId") roomId: String,
+        @Path("cardId") cardId: String,
+        @Body request: CommitRoomCardRequestDto,
     ): Response<JsonObject>
 
     @POST("/api/sessions/{id}/diff")

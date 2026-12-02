@@ -648,6 +648,11 @@ public struct RoomMessage: Identifiable, Codable, Sendable, Equatable, Hashable 
         status.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "failed"
     }
 
+    public var isPassSignal: Bool {
+        senderRole == .assistant
+            && content.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "(pass)"
+    }
+
     public var providerModelBadge: String? {
         let parts = [provider, model]
             .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -714,6 +719,327 @@ public enum DeskRoomEvent: Sendable, Equatable {
     }
 }
 
+public enum RoomOwnerCardKind: String, Sendable, Equatable, Hashable, Codable {
+    case askOwner = "ask_owner"
+    case haltedLoop = "halted_loop"
+    case haltedBudget = "halted_budget"
+    case actionProposal = "action_proposal"
+    case unknown = "unknown"
+
+    public init(wireValue: String?) {
+        let normalized = wireValue?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+        self = Self(rawValue: normalized) ?? .unknown
+    }
+
+    public var labelKo: String {
+        switch self {
+        case .askOwner: return "확인 요청"
+        case .haltedLoop: return "반복 중단"
+        case .haltedBudget: return "예산 중단"
+        case .actionProposal: return "다음 작업 제안"
+        case .unknown: return "그룹 알림"
+        }
+    }
+}
+
+public enum RoomOwnerCardStatus: String, Sendable, Equatable, Hashable, Codable {
+    case pending = "pending"
+    case committed = "committed"
+    case dismissed = "dismissed"
+    case expired = "expired"
+
+    public init(wireValue: String?) {
+        let normalized = wireValue?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+        self = Self(rawValue: normalized) ?? .pending
+    }
+
+    public var isSettled: Bool {
+        self != .pending
+    }
+
+    public var labelKo: String {
+        switch self {
+        case .pending: return "대기 중"
+        case .committed: return "실행됨"
+        case .dismissed: return "취소됨"
+        case .expired: return "만료됨"
+        }
+    }
+}
+
+public enum RoomCardActionKind: String, Sendable, Equatable, Hashable, Codable, CaseIterable {
+    case saveResearchArtifact = "save_research_artifact"
+    case generateWireframePreview = "generate_wireframe_preview"
+    case startCodingNewBranch = "start_coding_new_branch"
+    case createNewProject = "create_new_project"
+    case continueWithBot = "continue_with_bot"
+    case dismiss = "dismiss"
+
+    public init?(wireValue: String?) {
+        let normalized = wireValue?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+        self.init(rawValue: normalized)
+    }
+
+    public var labelKo: String {
+        switch self {
+        case .saveResearchArtifact: return "리서치 문서 저장"
+        case .generateWireframePreview: return "와이어프레임 프리뷰 생성"
+        case .startCodingNewBranch: return "새 브랜치로 코딩 시작"
+        case .createNewProject: return "새 프로젝트 만들기"
+        case .continueWithBot: return "담당 봇과 이어가기"
+        case .dismiss: return "닫기"
+        }
+    }
+
+    public var settledLabelKo: String {
+        switch self {
+        case .saveResearchArtifact: return "문서 저장 완료"
+        case .generateWireframePreview: return "프리뷰 생성 완료"
+        case .startCodingNewBranch: return "새 브랜치 작업 준비됨"
+        case .createNewProject: return "새 프로젝트 준비됨"
+        case .continueWithBot: return "1:1 대화로 이어감"
+        case .dismiss: return "취소됨"
+        }
+    }
+}
+
+public enum RoomSendMode: String, Sendable, Equatable, Hashable, Codable, CaseIterable {
+    case steer = "steer"
+    case stopAndSend = "stop_and_send"
+
+    public var labelKo: String {
+        switch self {
+        case .steer: return "진행 중 방향 전달"
+        case .stopAndSend: return "멈추고 새로 보내기"
+        }
+    }
+}
+
+public struct RoomOwnerCardOption: Identifiable, Sendable, Equatable, Hashable, Codable {
+    public let optionId: String
+    public let actionKind: RoomCardActionKind
+    public let label: String
+    public let description: String?
+    public let botId: String?
+    public let params: [String: String]
+
+    public var id: String { optionId }
+
+    public init(
+        optionId: String,
+        actionKind: RoomCardActionKind,
+        label: String,
+        description: String? = nil,
+        botId: String? = nil,
+        params: [String: String] = [:]
+    ) {
+        self.optionId = optionId
+        self.actionKind = actionKind
+        self.label = label
+        self.description = description
+        self.botId = botId
+        self.params = params
+    }
+}
+
+public struct RoomOwnerCard: Identifiable, Sendable, Equatable, Hashable, Codable {
+    public let cardId: String
+    public let kind: RoomOwnerCardKind
+    public let roomId: String
+    public let chainId: String
+    public let reason: String
+    public let botId: String?
+    public let prompt: String?
+    public let status: RoomOwnerCardStatus
+    public let optionsJson: String?
+    public let options: [RoomOwnerCardOption]
+    public let expiresAt: Date?
+    public let committedAction: String?
+    public let committedRef: String?
+    public let createdAt: Date?
+    public let seqOrder: Int
+
+    public var id: String { cardId }
+
+    public init(
+        cardId: String,
+        kind: RoomOwnerCardKind = .unknown,
+        roomId: String = "",
+        chainId: String = "",
+        reason: String = "",
+        botId: String? = nil,
+        prompt: String? = nil,
+        status: RoomOwnerCardStatus = .pending,
+        optionsJson: String? = nil,
+        options: [RoomOwnerCardOption] = [],
+        expiresAt: Date? = nil,
+        committedAction: String? = nil,
+        committedRef: String? = nil,
+        createdAt: Date? = nil,
+        seqOrder: Int = 0
+    ) {
+        self.cardId = cardId
+        self.kind = kind
+        self.roomId = roomId
+        self.chainId = chainId
+        self.reason = reason
+        self.botId = botId
+        self.prompt = prompt
+        self.status = status
+        self.optionsJson = optionsJson
+        self.options = options
+        self.expiresAt = expiresAt
+        self.committedAction = committedAction
+        self.committedRef = committedRef
+        self.createdAt = createdAt
+        self.seqOrder = seqOrder
+    }
+
+    public func effectiveStatus(at now: Date) -> RoomOwnerCardStatus {
+        guard status == .pending else { return status }
+        if let expiresAt, now >= expiresAt {
+            return .expired
+        }
+        return .pending
+    }
+
+    public func isActionable(at now: Date) -> Bool {
+        !effectiveStatus(at: now).isSettled
+    }
+}
+
+public struct RoomCardCommitPrefill: Sendable, Equatable, Hashable {
+    public let botId: String?
+    public let displayName: String?
+    public let prompt: String?
+    public let projectId: String?
+    public let projectName: String?
+    public let branchName: String?
+    public let task: String?
+    public let name: String?
+    public let slug: String?
+    public let summary: String?
+    public let starterPrompt: String?
+
+    public init(
+        botId: String? = nil,
+        displayName: String? = nil,
+        prompt: String? = nil,
+        projectId: String? = nil,
+        projectName: String? = nil,
+        branchName: String? = nil,
+        task: String? = nil,
+        name: String? = nil,
+        slug: String? = nil,
+        summary: String? = nil,
+        starterPrompt: String? = nil
+    ) {
+        self.botId = botId
+        self.displayName = displayName
+        self.prompt = prompt
+        self.projectId = projectId
+        self.projectName = projectName
+        self.branchName = branchName
+        self.task = task
+        self.name = name
+        self.slug = slug
+        self.summary = summary
+        self.starterPrompt = starterPrompt
+    }
+}
+
+public struct RoomCardCommitExecution: Sendable, Equatable, Hashable {
+    public let actionKind: RoomCardActionKind?
+    public let targetSurface: String?
+    public let requiresHumanConfirmation: Bool
+    public let artifactPath: String?
+    public let previewPath: String?
+    public let title: String?
+    public let prefill: RoomCardCommitPrefill?
+    public let committedRef: String?
+
+    public init(
+        actionKind: RoomCardActionKind? = nil,
+        targetSurface: String? = nil,
+        requiresHumanConfirmation: Bool = false,
+        artifactPath: String? = nil,
+        previewPath: String? = nil,
+        title: String? = nil,
+        prefill: RoomCardCommitPrefill? = nil,
+        committedRef: String? = nil
+    ) {
+        self.actionKind = actionKind
+        self.targetSurface = targetSurface
+        self.requiresHumanConfirmation = requiresHumanConfirmation
+        self.artifactPath = artifactPath
+        self.previewPath = previewPath
+        self.title = title
+        self.prefill = prefill
+        self.committedRef = committedRef
+    }
+
+    public func resolvedBotId(fallbackBotId: String? = nil) -> String? {
+        if let fromPrefill = prefill?.botId?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !fromPrefill.isEmpty
+        {
+            return fromPrefill
+        }
+        if let ref = committedRef?.trimmingCharacters(in: .whitespacesAndNewlines),
+           ref.hasPrefix("bot:")
+        {
+            let stripped = String(ref.dropFirst(4)).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !stripped.isEmpty { return stripped }
+        }
+        if let fallback = fallbackBotId?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !fallback.isEmpty
+        {
+            return fallback
+        }
+        return nil
+    }
+
+    public var settledFeedbackKo: String {
+        switch actionKind {
+        case .saveResearchArtifact:
+            return "리서치 문서를 저장했습니다."
+        case .generateWireframePreview:
+            return "와이어프레임 프리뷰를 생성했습니다."
+        case .startCodingNewBranch:
+            return "새 브랜치 작업 초안을 준비했습니다. 데스크톱에서 최종 확인 후 시작하세요."
+        case .createNewProject:
+            return "새 프로젝트 초안을 준비했습니다. 데스크톱에서 최종 확인 후 생성하세요."
+        case .continueWithBot:
+            return "담당 봇과의 1:1 대화로 이동합니다."
+        case .dismiss:
+            return "제안 카드를 닫았습니다."
+        case nil:
+            return "카드 작업을 처리했습니다."
+        }
+    }
+}
+
+public struct RoomCardCommitResult: Sendable, Equatable, Hashable {
+    public let room: RoomSummary
+    public let execution: RoomCardCommitExecution?
+
+    public init(room: RoomSummary, execution: RoomCardCommitExecution? = nil) {
+        self.room = room
+        self.execution = execution
+    }
+}
+
+public struct RoomBotHandoff: Sendable, Equatable, Hashable {
+    public let botId: String
+    public let displayName: String?
+    public let prompt: String?
+
+    public init(botId: String, displayName: String? = nil, prompt: String? = nil) {
+        self.botId = botId
+        self.displayName = displayName
+        self.prompt = prompt
+    }
+}
+
 public struct RoomSummary: Identifiable, Sendable, Equatable, Hashable {
     public let id: String
     public let name: String
@@ -736,6 +1062,9 @@ public struct RoomSummary: Identifiable, Sendable, Equatable, Hashable {
     public let members: [String]
     public let memberDetails: [RoomMemberDetail]
     public let messages: [RoomMessage]
+    public let activeChainTokensUsed: Int
+    public let activeChainTokenBudget: Int
+    public let ownerCards: [RoomOwnerCard]
 
     public init(
         id: String,
@@ -758,7 +1087,10 @@ public struct RoomSummary: Identifiable, Sendable, Equatable, Hashable {
         inRoomHandoff: Bool = false,
         members: [String] = [],
         memberDetails: [RoomMemberDetail] = [],
-        messages: [RoomMessage] = []
+        messages: [RoomMessage] = [],
+        activeChainTokensUsed: Int = 0,
+        activeChainTokenBudget: Int = 0,
+        ownerCards: [RoomOwnerCard] = []
     ) {
         self.id = id
         self.name = name
@@ -781,6 +1113,9 @@ public struct RoomSummary: Identifiable, Sendable, Equatable, Hashable {
         self.members = members
         self.memberDetails = memberDetails
         self.messages = messages
+        self.activeChainTokensUsed = max(0, activeChainTokensUsed)
+        self.activeChainTokenBudget = max(0, activeChainTokenBudget)
+        self.ownerCards = ownerCards
     }
 
     public var roomMode: RoomMode {
@@ -811,8 +1146,32 @@ public struct RoomSummary: Identifiable, Sendable, Equatable, Hashable {
             || normalizedState == "ESTOPPED"
     }
 
+    public var isHaltedBudget: Bool {
+        normalizedState == "HALTED_BUDGET"
+    }
+
+    public var isHaltedLoop: Bool {
+        normalizedState == "HALTED_LOOP"
+    }
+
+    public var isEstopped: Bool {
+        normalizedState == "ESTOPPED"
+    }
+
     public var isArchived: Bool {
         normalizedState == "ARCHIVED" || normalizedState == "CLOSED"
+    }
+
+    public var hasTokenBudget: Bool {
+        activeChainTokenBudget > 0
+    }
+
+    public var canResume: Bool {
+        isHalted && !isArchived && !isEstopped
+    }
+
+    public func pendingAskOwnerCard(at now: Date) -> RoomOwnerCard? {
+        ownerCards.last { $0.kind == .askOwner && $0.isActionable(at: now) }
     }
 
     public var statusTone: StatusTone {
@@ -874,7 +1233,10 @@ public struct RoomSummary: Identifiable, Sendable, Equatable, Hashable {
             inRoomHandoff: inRoomHandoff,
             members: nextMembers,
             memberDetails: nextDetails,
-            messages: messages
+            messages: messages,
+            activeChainTokensUsed: activeChainTokensUsed,
+            activeChainTokenBudget: activeChainTokenBudget,
+            ownerCards: ownerCards
         )
     }
 
@@ -911,7 +1273,10 @@ public struct RoomSummary: Identifiable, Sendable, Equatable, Hashable {
             inRoomHandoff: inRoomHandoff || message.inRoomHandoff,
             members: members,
             memberDetails: memberDetails,
-            messages: nextMessages
+            messages: nextMessages,
+            activeChainTokensUsed: activeChainTokensUsed,
+            activeChainTokenBudget: activeChainTokenBudget,
+            ownerCards: ownerCards
         )
     }
 }
