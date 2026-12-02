@@ -126,7 +126,9 @@ use crate::bots_pane::{
     BotWalkthroughView, BotsComposerPaste, BotsCopySelection, BotsFindInChat, BotsPane,
     BotsPaneCallbacks, BotsSelectAll, display_bot_title,
 };
-use crate::cli::{Args, CliDiffScope};
+use crate::cli::{
+    Args, CliDiffScope, WORKTREE_REFUSED_EXIT_CODE, check_current_process_worktree_guard,
+};
 use crate::connect_wizard_modal::{ConnectWizardCallbacks, ConnectWizardModal, WizardPaste};
 use crate::connections_pane::{ConnectionsPane, ConnectionsPaneCallbacks};
 use crate::diff_pane::{
@@ -13689,8 +13691,16 @@ fn current_hms() -> String {
 
 fn main() -> Result<()> {
     let app_started_at = Instant::now();
-    let args = Args::parse();
+    let mut args = Args::parse();
     args.validate_mode()?;
+    let worktree_decision = match check_current_process_worktree_guard(&args) {
+        Ok(decision) => decision,
+        Err(err) => {
+            eprintln!("{err}");
+            std::process::exit(WORKTREE_REFUSED_EXIT_CODE);
+        }
+    };
+    args.apply_worktree_decision(&worktree_decision);
     let runtime = Arc::new(
         tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)

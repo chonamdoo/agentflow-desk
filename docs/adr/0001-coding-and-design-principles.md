@@ -73,8 +73,31 @@ Fable 5.2로 설계를 완료한 `agentflow-desk`(TypeScript/React 웹·CLI·서
 - **병렬 대량 포팅 시 한국어 UI 문구·실기기 E2E 검수 분리 금지**: 병렬 포팅 직후 머지·릴리스 전에 ① 영문 직역·개발자 내부 용어(`상태 뿌리`, 환경변수명, 원시 내부 코드 등)를 `docs/adr/0003-ui-copy-and-naming.md`와 평이한 업무 한국어 기준으로 점검하고, ② 실제 빌드 바이너리·실기기 경로(모바일 QR 연결, 배포 서명·프로비저닝, 실제 스케줄·봇 실행) E2E 확인을 함께 통과시킨다.
 - **한국어 UI 문구·문서 작업 시 `write-for-work` 스킬 검토 필수**: 한국어 UI 문구, 안내 메시지, 오류 문구, 문서·PR 설명·릴리스 노트를 새로 쓰거나 고칠 때는 반드시 `write-for-work` 스킬(`references/plain-language.md` 포함)로 검토해 영문 직역(`상태 뿌리` 등)과 불필요한 내부·개발자 용어를 평이한 한국어로 정리한 뒤 확정한다.
 
+## 5단계 강제 계층 (Enforcement Hierarchy)
+
+결함은 가능한 가장 높은 계층에서 막는다. 코드나 CI에서 잡아야 할 문제를 스킬 문서 문장으로 덮지 않는다.
+
+`Codebase / Types > Static Analysis / Lint / CI > Rules (AGENTS.md / ADR) > Skills > Style Guide`
+
+- **1~3단계 (강제 계약)**:
+  - 1단계(`Codebase / Types`): 컴파일 타임 타입, 런타임 가드, 실패하는 테스트로 불변식을 먼저 강제한다.
+  - 2단계(`Static Analysis / Lint / CI`): 기계적으로 검증할 수 있는 제약은 문서 규칙보다 결정론적 린트·정적 분석·CI 검사로 승격한다.
+  - 3단계(`Rules (AGENTS.md / ADR)`): 아직 기계 검증으로 옮기기 어려운 저장소 필수 계약과 설계 불변식을 명시한다.
+- **4~5단계 (보조 안내)**: `Skills`와 `Style Guide`는 1~3단계로 강제할 수 없는 작업 절차와 판단 기준에만 보조 안내로 사용한다.
+
+## 리뷰에서 규칙으로 승격 (Review-to-Rule Flywheel)
+
+- 같은 결함 유형이나 `BLOCKING` 리뷰 지적이 반복되면 일회성 패치로 끝내지 않는다.
+- 재발한 결함 유형은 결정론적 린트·CI 규칙(또는 타입·런타임 가드)으로 승격해 다음 변경에서 자동으로 막는다.
+- 승격한 규칙에는 가드를 껐을 때 반드시 실패하는 부정 자가 테스트(disable-to-fail negative self-test)를 함께 둔다.
+
+## 원자적 PR 분할 (Atomic PR Splitting)
+
+- 기능 변경, 미사용 코드(dead code) 제거, 새 린트·CI 규칙 도입은 서로 다른 원자적 PR로 분리한다.
+- 변경을 목적별로 나누어 diff를 작게 유지하고, `MAX_REVIEW_ROUNDS = 3` 안에 리뷰가 수렴하며 다른 동작을 건드리지 않고 되돌릴 수 있게 한다.
+
 ## 적용 및 확인 기준 (Consequences)
 
-- `agentflow-desk`와 `agentflow-core`의 모든 구현·버그 수정·코드 리뷰는 본 ADR의 기본 점검 기준 10항목, 8가지 설계·작성 원칙, 주석 작성 금지(`no-comments`) 원칙, UI 레이아웃 실측 검증 원칙, 작업 시 회귀·결함 방지 필수 유의사항(Postmortem Guardrails)을 점검한다.
+- `agentflow-desk`와 `agentflow-core`의 모든 구현·버그 수정·코드 리뷰는 본 ADR의 기본 점검 기준 10항목, 8가지 설계·작성 원칙, 주석 작성 금지(`no-comments`) 원칙, UI 레이아웃 실측 검증 원칙, 작업 시 회귀·결함 방지 필수 유의사항(Postmortem Guardrails), 5단계 강제 계층, 리뷰에서 규칙으로 승격, 원자적 PR 분할 원칙을 점검한다.
 - 본 ADR은 `design/SPEC/CONTRACTS.md`·`design/model/*.py`·`AGENTS.md` 절대 규칙을 대체하지 않으며, 요청 범위를 벗어난 리팩터링("작업 범위")과 회귀 유발("회귀 방지")을 금지한다.
 - `agentflow-core`에도 동일 파일(`docs/adr/0001-coding-and-design-principles.md`)을 동기화해 두 저장소의 개발·리뷰 기준을 일치시킨다.
