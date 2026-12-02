@@ -7,6 +7,92 @@ use serde_json::{Map, Value, json};
 use crate::migrate::DbError;
 
 pub const KNOWN_PROVIDER_IDS: &[&str] = &["claude", "codex", "agy", "cursor", "gemini"];
+pub const SELF_IMPROVEMENT_PROPOSAL_MODE_DRAFT_ONLY: &str = "draft_only";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SelfImprovementSettingsData {
+    pub enabled: bool,
+    pub capture_review_lessons: bool,
+    pub proposal_mode: String,
+}
+
+impl Default for SelfImprovementSettingsData {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            capture_review_lessons: false,
+            proposal_mode: SELF_IMPROVEMENT_PROPOSAL_MODE_DRAFT_ONLY.to_string(),
+        }
+    }
+}
+
+pub fn read_self_improvement_settings(settings: &Value) -> SelfImprovementSettingsData {
+    let section = settings.get("selfImprovement").and_then(Value::as_object);
+    let enabled = section
+        .and_then(|obj| obj.get("enabled"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let capture_review_lessons = section
+        .and_then(|obj| obj.get("captureReviewLessons"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let proposal_mode = section
+        .and_then(|obj| obj.get("proposalMode"))
+        .and_then(Value::as_str)
+        .filter(|mode| *mode == SELF_IMPROVEMENT_PROPOSAL_MODE_DRAFT_ONLY)
+        .unwrap_or(SELF_IMPROVEMENT_PROPOSAL_MODE_DRAFT_ONLY)
+        .to_string();
+    SelfImprovementSettingsData {
+        enabled,
+        capture_review_lessons,
+        proposal_mode,
+    }
+}
+
+fn validate_self_improvement_patch(patch: &Value) -> Result<(), DbError> {
+    let Some(section) = patch.get("selfImprovement") else {
+        return Ok(());
+    };
+    let Some(obj) = section.as_object() else {
+        return Err(DbError::InvalidInput {
+            code: "invalid_settings_patch",
+            message: "selfImprovement must be an object".to_string(),
+        });
+    };
+    if obj.get("enabled").is_some_and(|v| !v.is_boolean()) {
+        return Err(DbError::InvalidInput {
+            code: "invalid_settings_patch",
+            message: "selfImprovement.enabled must be a boolean".to_string(),
+        });
+    }
+    if obj
+        .get("captureReviewLessons")
+        .is_some_and(|v| !v.is_boolean())
+    {
+        return Err(DbError::InvalidInput {
+            code: "invalid_settings_patch",
+            message: "selfImprovement.captureReviewLessons must be a boolean".to_string(),
+        });
+    }
+    if let Some(mode_val) = obj.get("proposalMode") {
+        let Some(mode) = mode_val.as_str() else {
+            return Err(DbError::InvalidInput {
+                code: "invalid_settings_patch",
+                message: "selfImprovement.proposalMode must be 'draft_only'".to_string(),
+            });
+        };
+        if mode != SELF_IMPROVEMENT_PROPOSAL_MODE_DRAFT_ONLY {
+            return Err(DbError::Forbidden {
+                code: "promotion_gated_by_m7_g7",
+                message: format!(
+                    "Proposal mode '{mode}' is gated by M7/G7; only 'draft_only' is permitted"
+                ),
+            });
+        }
+    }
+    Ok(())
+}
 
 pub fn normalize_provider_id(id: &str) -> &str {
     let trimmed = id.trim();
@@ -69,6 +155,7 @@ pub fn validate_settings_patch(patch: &Value) -> Result<(), DbError> {
             });
         }
     }
+    validate_self_improvement_patch(patch)?;
     let Some(providers) = patch.get("providers") else {
         return Ok(());
     };
@@ -405,6 +492,11 @@ pub fn default_settings_json() -> Value {
             "killSwitch": false,
             "killSwitchRevision": 0
         },
+        "selfImprovement": {
+            "enabled": false,
+            "captureReviewLessons": false,
+            "proposalMode": SELF_IMPROVEMENT_PROPOSAL_MODE_DRAFT_ONLY
+        },
         "usage": {
             "budgets": [],
             "prices": []
@@ -489,6 +581,13 @@ pub fn try_read_settings_json(data_dir: &Path) -> Result<Value, DbError> {
             || factory.get("killSwitchRevision").is_some_and(|v| !v.is_u64())
     }) {
         return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "Invalid persisted factory settings").into());
+    }
+    if validate_self_improvement_patch(&parsed).is_err() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "Invalid persisted selfImprovement settings",
+        )
+        .into());
     }
     deep_merge_in_place(&mut base, parsed);
     sync_setup_completion_fields(&mut base, None, false);
@@ -1166,6 +1265,82 @@ mod tests {
             .expect("resolve session");
             assert_eq!(resolved["autonomy"], json!("read_only"));
         }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn self_improvement_settings_enforces_draft_only_and_is_decoupled_from_factory() {
+        let dir = temp_dir("self-improvement-settings");
+        let db = DeskDb::open(&dir.join("agentflow.db"), Some(&migrations_dir())).expect("open db");
+
+        let defaults = read_settings_json(&dir);
+        assert_eq!(
+            read_self_improvement_settings(&defaults),
+            SelfImprovementSettingsData {
+                enabled: false,
+                capture_review_lessons: false,
+                proposal_mode: "draft_only".to_string(),
+            }
+        );
+
+        let factory_only = json!({ "factory": { "enabled": true, "lessonsAutoInject": true } });
+        assert_eq!(
+            read_self_improvement_settings(&factory_only),
+            SelfImprovementSettingsData {
+                enabled: false,
+                capture_review_lessons: false,
+                proposal_mode: "draft_only".to_string(),
+            }
+        );
+
+        for blocked in ["staged", "local", "team", "auto_promote", "promote"] {
+            let err = db
+                .patch_settings_json(
+                    &dir,
+                    &json!({ "selfImprovement": { "proposalMode": blocked } }),
+                )
+                .expect_err("non-draft proposalMode must be rejected");
+            assert!(matches!(
+                err,
+                DbError::Forbidden {
+                    code: "promotion_gated_by_m7_g7",
+                    ..
+                }
+            ));
+        }
+
+        let bad_shape = db
+            .patch_settings_json(&dir, &json!({ "selfImprovement": "invalid" }))
+            .expect_err("non-object selfImprovement must fail");
+        assert!(matches!(
+            bad_shape,
+            DbError::InvalidInput {
+                code: "invalid_settings_patch",
+                ..
+            }
+        ));
+
+        let updated = db
+            .patch_settings_json(
+                &dir,
+                &json!({
+                    "selfImprovement": {
+                        "enabled": true,
+                        "captureReviewLessons": true,
+                        "proposalMode": "draft_only"
+                    }
+                }),
+            )
+            .expect("valid selfImprovement patch");
+        assert_eq!(
+            read_self_improvement_settings(&updated),
+            SelfImprovementSettingsData {
+                enabled: true,
+                capture_review_lessons: true,
+                proposal_mode: "draft_only".to_string(),
+            }
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

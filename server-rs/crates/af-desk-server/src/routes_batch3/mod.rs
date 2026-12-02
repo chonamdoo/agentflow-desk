@@ -254,5 +254,11 @@ pub async fn try_handle_batch3(
     {
         return channels_connectors::handle(method, trimmed, ctx).await;
     }
+    if trimmed.starts_with("/projects/")
+        && trimmed.contains("/self-improvement")
+        && let Some(resp) = crate::self_improvement::handle_project_route(method, trimmed, ctx).await
+    {
+        return Some(resp);
+    }
     studios_workbench_factory::handle(method, trimmed, ctx).await
 }

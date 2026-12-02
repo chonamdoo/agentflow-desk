@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use desk_protocol::{
     AfCard, AfProjectState, AfRun, FactoryAutonomyMode, FactoryProjectState, FactorySettings,
-    Project, Session, Snapshot,
+    Project, SelfImprovementSettings, Session, Snapshot,
 };
 use gpui::{App, ClickEvent, Div, FontWeight, Window, div, prelude::*, px, relative, rgb, rgba};
 
@@ -179,6 +179,10 @@ pub(crate) fn factory_mode_label(raw: &str) -> &'static str {
         .unwrap_or("설정 미확인")
 }
 
+pub(crate) fn self_improvement_setting(settings: Option<&SelfImprovementSettings>) -> &'static str {
+    crate::ui_components::self_improvement::self_improvement_setting_label(settings)
+}
+
 pub(crate) fn summary(
     progress: &WorkflowProgress<'_>, palette: &'static ThemePalette,
     inspect: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
@@ -196,8 +200,11 @@ pub(crate) fn summary(
 }
 
 pub(crate) fn detail(
-    progress: &WorkflowProgress<'_>, settings: Option<&FactorySettings>,
-    stop: crate::ui_components::factory_stop::StopState, factory: &FactoryObservation,
+    progress: &WorkflowProgress<'_>,
+    settings: Option<&FactorySettings>,
+    self_improvement: Option<&SelfImprovementSettings>,
+    stop: crate::ui_components::factory_stop::StopState,
+    factory: &FactoryObservation,
     palette: &'static ThemePalette,
     close: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> Div {
@@ -246,6 +253,10 @@ pub(crate) fn detail(
     let mode = factory_mode_label(progress.project.autonomy_mode.as_str());
     facts = facts.child(row("프로젝트 실행 방식 설정", mode.to_owned()))
         .child(row("전체 팩토리 설정", factory_setting(settings).to_owned()))
+        .child(row(
+            "자기 개선 설정",
+            self_improvement_setting(self_improvement).to_owned(),
+        ))
         .child(row("자동 작업 정지 설정", stop.label().to_owned()));
     div().size_full().min_h_0().min_w_0().flex().flex_col().bg(rgb(palette.surface_card))
         .border_1().border_color(rgba(palette.border_subtle))
