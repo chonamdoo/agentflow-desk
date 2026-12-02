@@ -922,6 +922,48 @@ async fn per_ingress_security_matrix_across_local_ssh_attach_and_tailscale_remot
     let ts_mcp = send_req(ts_port, "POST", "/mcp", &ts_headers, Some(&json!({}))).await;
     assert_eq!(ts_mcp.status, StatusCode::NOT_FOUND);
 
+    let mobile_qa_post = send_req(
+        ts_port,
+        "POST",
+        "/api/qa-evidence",
+        &ts_headers,
+        Some(&json!({ "layer": "release_build", "artifacts": [] })),
+    )
+    .await;
+    assert_eq!(mobile_qa_post.status, StatusCode::FORBIDDEN);
+    assert_eq!(mobile_qa_post.json["error"]["code"], "forbidden");
+
+    let mobile_qa_get = send_req(ts_port, "GET", "/api/qa-evidence", &ts_headers, None).await;
+    assert_eq!(mobile_qa_get.status, StatusCode::OK);
+
+    let attach_qa_post = send_req(
+        attach_port,
+        "POST",
+        "/api/qa-evidence",
+        &attach_headers,
+        Some(&json!({ "layer": "release_build", "artifacts": [] })),
+    )
+    .await;
+    assert_eq!(attach_qa_post.status, StatusCode::CREATED);
+    assert!(
+        attach_qa_post.json["submittedBy"]
+            .as_str()
+            .is_some_and(|s| s.starts_with("ssh_attach:")),
+        "expected ssh_attach actor, got: {}",
+        attach_qa_post.text
+    );
+
+    let local_qa_post = send_req(
+        srv.port(),
+        "POST",
+        "/api/qa-evidence",
+        &local_headers,
+        Some(&json!({ "layer": "release_build", "artifacts": [] })),
+    )
+    .await;
+    assert_eq!(local_qa_post.status, StatusCode::CREATED);
+    assert_eq!(local_qa_post.json["submittedBy"], "desktop_owner:local-human");
+
     let local_runner_status =
         send_req(srv.port(), "GET", "/runner/status", &local_headers, None).await;
     assert_eq!(local_runner_status.status, StatusCode::OK);
