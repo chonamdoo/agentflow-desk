@@ -22,6 +22,7 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
@@ -395,6 +396,9 @@ fun BotThreadScreen(
     formStates: ImmutableMap<String, FormSubmitState>,
     onSubmitForm: (GenUiGateResult.Allowed, Map<String, String>) -> Unit,
     onEditChatInput: (String) -> Unit = {},
+    onAddChatAttachment: (com.agentflow.mobile.core.model.ChatAttachmentDraft) -> Unit = {},
+    onRemoveChatAttachment: (String) -> Unit = {},
+    onChatAttachmentError: (String) -> Unit = {},
     onSendChatMessage: () -> Unit = {},
     onLoadModels: suspend (String) -> Result<List<ChatModelOption>>,
     onSelectModel: (ChatModelOption?) -> Unit,
@@ -592,9 +596,16 @@ fun BotThreadScreen(
                 botId = bot.botId,
                 botModel = bot.model,
                 canSelectModel = MobileScope.isMobileOwner(scope),
+                canAttach = MobileScope.isMobileOwner(scope) &&
+                    !estopActive &&
+                    hostMode != HostMode.QUARANTINE &&
+                    hostMode != HostMode.ADOPTING,
                 onLoadModels = onLoadModels,
                 onSelectModel = onSelectModel,
                 onEdit = onEditChatInput,
+                onAddAttachment = onAddChatAttachment,
+                onRemoveAttachment = onRemoveChatAttachment,
+                onAttachmentError = onChatAttachmentError,
                 onSend = onSendChatMessage,
             )
         }
@@ -1089,13 +1100,6 @@ private fun BotThreadHeader(
                 ScreenTitle(bot.displayName)
                 Text(bot.characterState.labelKo, style = MaterialTheme.typography.bodyMedium, color = tokens.fg3)
             }
-            if (MobileScope.isMobileOwner(scope)) {
-                SecondaryActionButton(
-                    label = if (bot.isPaused) "다시 켜기" else "이 봇 멈추기",
-                    onClick = { onToggleBotPaused(!bot.isPaused) },
-                    enabled = canToggle && !isTogglingBotState && !isDeletingBot,
-                )
-            }
         }
         FlowRow(
             horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -1114,11 +1118,19 @@ private fun BotThreadHeader(
         if (MobileScope.isMobileOwner(scope)) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.End,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
             ) {
+                SecondaryActionButton(
+                    label = if (bot.isPaused) "다시 켜기" else "이 봇 멈추기",
+                    onClick = { onToggleBotPaused(!bot.isPaused) },
+                    modifier = Modifier.weight(1f),
+                    enabled = canToggle && !isTogglingBotState && !isDeletingBot,
+                )
                 DangerActionButton(
                     label = if (isDeletingBot) "삭제 중…" else "봇 삭제",
                     onClick = { showDeleteConfirm = true },
+                    modifier = Modifier.weight(1f),
                     enabled = canDelete && !isDeletingBot && !isTogglingBotState,
                 )
             }
@@ -1594,21 +1606,25 @@ private fun BotChatMessageItem(
                         )
                         .padding(horizontal = 14.dp, vertical = 10.dp),
                 ) {
-                    Text(
-                        text = message.content,
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = tokens.fg,
-                    )
+                    SelectionContainer {
+                        Text(
+                            text = message.content,
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = tokens.fg,
+                        )
+                    }
                 }
             }
         }
         BotChatRole.TOOL -> {
             DsCard(contentPadding = 12) {
-                Text(
-                    text = message.content,
-                    style = MaterialTheme.typography.labelLarge.copy(fontFamily = FontFamily.Monospace),
-                    color = tokens.fg2,
-                )
+                SelectionContainer {
+                    Text(
+                        text = message.content,
+                        style = MaterialTheme.typography.labelLarge.copy(fontFamily = FontFamily.Monospace),
+                        color = tokens.fg2,
+                    )
+                }
                 BotToolActivityStrip(activities = message.toolEvents)
             }
         }
@@ -1634,15 +1650,24 @@ private fun BotChatComposerSlot(
     botId: String,
     botModel: String?,
     canSelectModel: Boolean,
+    canAttach: Boolean,
     onLoadModels: suspend (String) -> Result<List<ChatModelOption>>,
     onSelectModel: (ChatModelOption?) -> Unit,
     composerStateFlow: StateFlow<BotChatComposerState>,
     placeholder: String,
     onEdit: (String) -> Unit,
+    onAddAttachment: (com.agentflow.mobile.core.model.ChatAttachmentDraft) -> Unit,
+    onRemoveAttachment: (String) -> Unit,
+    onAttachmentError: (String) -> Unit,
     onSend: () -> Unit,
 ) {
     val composer by composerStateFlow.collectAsStateWithLifecycle()
-    val canSend = composer.input.isNotBlank() && !composer.isSending
+    val canSend = (composer.input.isNotBlank() || composer.attachments.isNotEmpty()) && !composer.isSending
+    var showAttachmentSheet by remember(botId) { mutableStateOf(false) }
+    val picker = com.agentflow.mobile.ui.components.rememberChatAttachmentPicker(
+        onAttachmentReady = onAddAttachment,
+        onError = onAttachmentError,
+    )
     UnifiedChatComposer(
         value = composer.input,
         placeholder = placeholder,
@@ -1650,6 +1675,11 @@ private fun BotChatComposerSlot(
         isSending = composer.isSending,
         onEdit = onEdit,
         onSend = onSend,
+        onOpenPlus = if (canAttach) {
+            { showAttachmentSheet = true }
+        } else {
+            null
+        },
         modelTargetId = botId,
         currentModel = botModel,
         selectedModel = composer.selectedModel,
@@ -1657,12 +1687,22 @@ private fun BotChatComposerSlot(
         modelEnabled = canSelectModel && !composer.isSending && botId.isNotBlank(),
         onLoadModels = onLoadModels,
         onSelectModel = onSelectModel,
+        attachments = composer.attachments,
+        onRemoveAttachment = onRemoveAttachment,
         errorBanner = composer.errorMessage?.let { error ->
             {
                 NoticeBox("메시지를 보내지 못했습니다", error, tone = NoticeTone.DANGER)
             }
         },
     )
+    if (showAttachmentSheet) {
+        com.agentflow.mobile.ui.components.ChatAttachmentSheet(
+            onDismiss = { showAttachmentSheet = false },
+            onTakePhoto = picker.launchCamera,
+            onPickPhoto = picker.launchPhotoPicker,
+            onPickFile = picker.launchFilePicker,
+        )
+    }
 }
 
 @Composable

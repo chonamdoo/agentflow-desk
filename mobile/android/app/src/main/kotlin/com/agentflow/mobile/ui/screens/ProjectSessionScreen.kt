@@ -13,11 +13,16 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -25,6 +30,7 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
 import com.agentflow.mobile.core.designsystem.components.BackHeader
 import com.agentflow.mobile.core.designsystem.components.CardStateBadge
+import com.agentflow.mobile.core.designsystem.components.CopyTextButton
 import com.agentflow.mobile.core.designsystem.components.DsCard
 import com.agentflow.mobile.core.designsystem.components.EmptyStateCard
 import com.agentflow.mobile.core.designsystem.components.MonoTag
@@ -37,13 +43,16 @@ import com.agentflow.mobile.core.designsystem.components.innerTopHighlight
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.core.model.BotChatRole
+import com.agentflow.mobile.core.model.ChatAttachmentDraft
 import com.agentflow.mobile.core.model.ChatModelOption
 import com.agentflow.mobile.core.model.HostMode
 import com.agentflow.mobile.core.model.MobileScope
 import com.agentflow.mobile.core.model.ProjectSessionMessage
 import com.agentflow.mobile.core.model.StatusTone
+import com.agentflow.mobile.ui.components.ChatAttachmentSheet
 import com.agentflow.mobile.ui.components.ChatScreenList
 import com.agentflow.mobile.ui.components.UnifiedChatComposer
+import com.agentflow.mobile.ui.components.rememberChatAttachmentPicker
 import com.agentflow.mobile.viewmodel.ProjectSessionUiState
 
 @Composable
@@ -53,6 +62,9 @@ fun ProjectSessionScreen(
     estopActive: Boolean,
     hostMode: HostMode,
     onEditInput: (String) -> Unit,
+    onAddAttachment: (ChatAttachmentDraft) -> Unit = {},
+    onRemoveAttachment: (String) -> Unit = {},
+    onAttachmentError: (String) -> Unit = {},
     onSendMessage: () -> Unit,
     onLoadModels: suspend (String) -> Result<List<ChatModelOption>>,
     onSelectModel: (ChatModelOption?) -> Unit,
@@ -175,13 +187,19 @@ fun ProjectSessionScreen(
                 )
             }
         } else {
+            var showAttachmentSheet by remember(state.sessionId) { mutableStateOf(false) }
+            val picker = rememberChatAttachmentPicker(
+                onAttachmentReady = onAddAttachment,
+                onError = onAttachmentError,
+            )
             UnifiedChatComposer(
                 value = state.inputText,
                 placeholder = "프로젝트 대화에 메시지 보내기",
-                canSend = !state.isSending && state.inputText.trim().isNotEmpty(),
+                canSend = !state.isSending && (state.inputText.trim().isNotEmpty() || state.attachments.isNotEmpty()),
                 isSending = state.isSending,
                 onEdit = onEditInput,
                 onSend = onSendMessage,
+                onOpenPlus = { showAttachmentSheet = true },
                 modelTargetId = state.sessionId,
                 currentModel = session?.model,
                 selectedModel = state.selectedModel,
@@ -189,7 +207,17 @@ fun ProjectSessionScreen(
                 modelEnabled = !state.isSending && state.sessionId.isNotBlank(),
                 onLoadModels = onLoadModels,
                 onSelectModel = onSelectModel,
+                attachments = state.attachments,
+                onRemoveAttachment = onRemoveAttachment,
             )
+            if (showAttachmentSheet) {
+                ChatAttachmentSheet(
+                    onDismiss = { showAttachmentSheet = false },
+                    onTakePhoto = picker.launchCamera,
+                    onPickPhoto = picker.launchPhotoPicker,
+                    onPickFile = picker.launchFilePicker,
+                )
+            }
         }
     }
 }
@@ -216,11 +244,13 @@ private fun SessionMessageRow(message: ProjectSessionMessage) {
                         )
                         .padding(horizontal = 14.dp, vertical = 10.dp),
                 ) {
-                    Text(
-                        text = message.content,
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = tokens.fg,
-                    )
+                    SelectionContainer {
+                        Text(
+                            text = message.content,
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = tokens.fg,
+                        )
+                    }
                 }
             }
         }
@@ -233,16 +263,27 @@ private fun SessionMessageRow(message: ProjectSessionMessage) {
         }
         else -> {
             DsCard {
-                Text(
-                    text = "어시스턴트",
-                    style = MaterialTheme.typography.labelMedium.copy(fontFamily = FontFamily.Monospace),
-                    color = tokens.fg3,
-                )
-                Text(
-                    text = message.content,
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = tokens.fg,
-                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = "어시스턴트",
+                        style = MaterialTheme.typography.labelMedium.copy(fontFamily = FontFamily.Monospace),
+                        color = tokens.fg3,
+                    )
+                    if (message.content.isNotBlank()) {
+                        CopyTextButton(text = message.content)
+                    }
+                }
+                SelectionContainer {
+                    Text(
+                        text = message.content,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = tokens.fg,
+                    )
+                }
             }
         }
     }

@@ -234,10 +234,18 @@ class BotChatRepositoryImpl @Inject constructor(
         prompt: String,
         conversationId: String?,
         selection: ChatModelOption?,
+    ): Result<BotChatSendResult> = sendMessage(botId, prompt, conversationId, selection, emptyList())
+
+    override suspend fun sendMessage(
+        botId: String,
+        prompt: String,
+        conversationId: String?,
+        selection: ChatModelOption?,
+        attachments: List<com.agentflow.mobile.core.model.ChatAttachmentDraft>,
     ): Result<BotChatSendResult> = runCatching {
         hostRepository.requireActiveHost()
         val trimmed = prompt.trim()
-        require(trimmed.isNotEmpty()) { "보낼 메시지를 입력하세요" }
+        require(trimmed.isNotEmpty() || attachments.isNotEmpty()) { "보낼 메시지나 첨부 파일을 입력하세요" }
 
         val clientMessageId = "mob-${UUID.randomUUID()}"
         val response = api.sendBotMessage(
@@ -248,9 +256,18 @@ class BotChatRepositoryImpl @Inject constructor(
                 conversationId = conversationId,
                 clientMessageId = clientMessageId,
                 modelSelection = selection?.toSelectionDto(),
+                attachments = attachments
+                    .takeIf { it.isNotEmpty() }
+                    ?.map {
+                        com.agentflow.mobile.core.network.dto.ChatAttachmentUploadDto(
+                            name = it.name,
+                            mimeType = it.mimeType,
+                            dataBase64 = it.dataBase64,
+                        )
+                    },
             ),
         )
-        if (selection == null && (response.code() == 404 || response.code() == 405)) {
+        if (selection == null && attachments.isEmpty() && (response.code() == 404 || response.code() == 405)) {
             return@runCatching sendViaRunsFallback(botId, trimmed, conversationId, clientMessageId)
         }
         val body = response.body()

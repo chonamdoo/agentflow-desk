@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use chrono::DateTime;
 use rusqlite::{Connection, OptionalExtension, params};
@@ -256,12 +256,22 @@ const BOT_SELECT: &str = "SELECT bot_id, slug, display_name, kind, role, soul_sh
     exec_tier, binding_id, policy_epoch, state, parent_bot_id, expires_at, created_at, updated_at,
     exec_host_id, origin_template_id, avatar_seed, binding_generation, memory_generation, memory_token_cap,
     (SELECT value FROM desk_flags WHERE key = 'bot_exec_mode:' || bot_id),
-    (SELECT value FROM desk_flags WHERE key = 'bot_subagent_config:' || bot_id) FROM bots";
+    (SELECT value FROM desk_flags WHERE key = 'bot_subagent_config:' || bot_id),
+    (SELECT value FROM desk_flags WHERE key = 'bot_tool_profile:' || bot_id),
+    (SELECT value FROM desk_flags WHERE key = 'bot_project_id:' || bot_id) FROM bots";
 
 fn bot_execution_mode(raw: Option<&str>) -> &'static str {
     match raw {
         Some(REWRITE_AND_EXECUTE) => REWRITE_AND_EXECUTE,
         _ => SINGLE_PASS,
+    }
+}
+
+fn bot_tool_profile(raw: Option<&str>) -> Option<&'static str> {
+    match raw.map(str::trim) {
+        Some("read_only_explorer") => Some("read_only_explorer"),
+        Some("no_tools") => Some("no_tools"),
+        _ => None,
     }
 }
 
@@ -277,6 +287,11 @@ fn parse_bot_subagent_config_str(raw: Option<&str>) -> Option<BotSubagentConfig>
 fn bot_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
     let subagent_raw: Option<String> = r.get(22)?;
     let subagent_config = parse_bot_subagent_config_str(subagent_raw.as_deref());
+    let tool_profile_raw: Option<String> = r.get(23)?;
+    let project_id: Option<String> = r
+        .get::<_, Option<String>>(24)?
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
     Ok(json!({
         "botId": r.get::<_, String>(0)?,
         "slug": r.get::<_, String>(1)?,
@@ -300,7 +315,9 @@ fn bot_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
         "memoryGeneration": r.get::<_, i64>(19)?,
         "memoryTokenCap": r.get::<_, Option<i64>>(20)?,
         "executionMode": bot_execution_mode(r.get::<_, Option<String>>(21)?.as_deref()),
-        "subagentConfig": subagent_config
+        "subagentConfig": subagent_config,
+        "toolProfile": bot_tool_profile(tool_profile_raw.as_deref()),
+        "projectId": project_id
     }))
 }
 
@@ -668,9 +685,49 @@ impl DeskDb {
                 "bot": bot,
                 "instructionsMd": bot_flag_on_conn(conn, "bot_soul", id)?,
                 "executionMode": bot["executionMode"],
+                "toolProfile": bot["toolProfile"],
+                "projectId": bot["projectId"],
                 "providerPreference": bot_provider_preference_on_conn(conn, id)?,
                 "subagentConfig": bot["subagentConfig"].clone(),
             }))
+        })
+    }
+
+    pub fn resolve_bot_project_dir(
+        &self,
+        bot_id: &str,
+        allow_default_project: bool,
+    ) -> Result<Option<PathBuf>, DbError> {
+        self.with_conn(|conn| {
+            let bot = get_bot_on_conn(conn, bot_id)?;
+            let canonical_id = bot["botId"].as_str().unwrap_or(bot_id);
+            let explicit_project_id = bot_flag_on_conn(conn, "bot_project_id", canonical_id)?
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            if let Some(pid) = explicit_project_id {
+                let path: Option<String> = conn
+                    .query_row(
+                        "SELECT path FROM projects WHERE id = ?1 AND archived_at IS NULL LIMIT 1",
+                        [pid],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                if let Some(dir) = path.map(PathBuf::from).filter(|p| p.is_dir()) {
+                    return Ok(Some(dir));
+                }
+            }
+            if !allow_default_project {
+                return Ok(None);
+            }
+            let fallback: Option<String> = conn
+                .query_row(
+                    "SELECT path FROM projects WHERE archived_at IS NULL \
+                     ORDER BY pinned DESC, sort_order ASC, updated_at DESC, created_at DESC LIMIT 1",
+                    [],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            Ok(fallback.map(PathBuf::from).filter(|p| p.is_dir()))
         })
     }
 

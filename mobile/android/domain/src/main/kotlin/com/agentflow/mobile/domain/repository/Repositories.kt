@@ -108,6 +108,13 @@ interface BotChatRepository {
     suspend fun loadMessages(botId: String, conversationId: String? = null): Result<BotChatThread>
     suspend fun loadModels(botId: String): Result<List<ChatModelOption>> = Result.success(emptyList())
     suspend fun sendMessage(botId: String, prompt: String, conversationId: String? = null, selection: ChatModelOption? = null): Result<BotChatSendResult>
+    suspend fun sendMessage(
+        botId: String,
+        prompt: String,
+        conversationId: String? = null,
+        selection: ChatModelOption? = null,
+        attachments: List<com.agentflow.mobile.core.model.ChatAttachmentDraft>,
+    ): Result<BotChatSendResult> = sendMessage(botId, prompt, conversationId, selection)
     suspend fun loadMcpInstalls(): Result<List<com.agentflow.mobile.core.model.McpInstallSummary>> = Result.success(emptyList())
     suspend fun toggleBotMcpInstall(
         installId: String,
@@ -214,6 +221,12 @@ interface ProjectSessionRepository {
     suspend fun loadSession(sessionId: String): Result<ProjectSessionDetail>
     suspend fun loadModels(sessionId: String): Result<List<ChatModelOption>> = Result.success(emptyList())
     suspend fun sendMessage(sessionId: String, text: String, selection: ChatModelOption? = null): Result<String>
+    suspend fun sendMessage(
+        sessionId: String,
+        text: String,
+        selection: ChatModelOption? = null,
+        attachments: List<com.agentflow.mobile.core.model.ChatAttachmentDraft>,
+    ): Result<String> = sendMessage(sessionId, text, selection)
 }
 
 interface NotificationReadStore {

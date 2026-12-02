@@ -182,6 +182,7 @@ public struct ProjectSessionView: View {
                 Text(message.content)
                     .font(AgentFlowFont.ui)
                     .foregroundStyle(palette.fg)
+                    .textSelection(.enabled)
                     .padding(.horizontal, 14)
                     .padding(.vertical, 10)
                     .background(
@@ -197,13 +198,20 @@ public struct ProjectSessionView: View {
             RefusalNoticeBanner(title: "실행 오류", detail: message.content)
         } else {
             VStack(alignment: .leading, spacing: 6) {
-                Text("어시스턴트")
-                    .font(AgentFlowFont.monoXxs)
-                    .foregroundStyle(palette.fg3)
+                HStack {
+                    Text("어시스턴트")
+                        .font(AgentFlowFont.monoXxs)
+                        .foregroundStyle(palette.fg3)
+                    Spacer(minLength: 0)
+                    if !message.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        CopyTextButton(text: message.content)
+                    }
+                }
                 Text(message.content)
                     .font(AgentFlowFont.ui)
                     .foregroundStyle(palette.fg)
                     .frame(maxWidth: .infinity, alignment: .leading)
+                    .textSelection(.enabled)
             }
             .padding(AgentFlowSpace.u3)
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -214,7 +222,7 @@ public struct ProjectSessionView: View {
     @ViewBuilder
     private func composerBar(state: ProjectSessionState, palette: AgentFlowPalette) -> some View {
         let trimmed = state.composerText.trimmingCharacters(in: .whitespacesAndNewlines)
-        let canSend = canCompose && !state.isSending && !trimmed.isEmpty
+        let canSend = canCompose && !state.isSending && (!trimmed.isEmpty || !state.attachments.isEmpty)
 
         if !canCompose {
             let notice = estopActive
@@ -243,6 +251,11 @@ public struct ProjectSessionView: View {
                 isSending: state.isSending,
                 canSend: canSend,
                 isFocused: $composerFocused,
+                attachments: Binding(
+                    get: { store.state.attachments },
+                    set: { store.send(.updateAttachments($0)) }
+                ),
+                onAttachmentError: { store.send(.reportAttachmentError($0)) },
                 modelConfig: modelRepository.map { repo in
                     UnifiedComposerModelConfig(
                         repository: repo,

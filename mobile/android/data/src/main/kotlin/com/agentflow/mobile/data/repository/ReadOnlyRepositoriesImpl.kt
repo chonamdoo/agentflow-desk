@@ -293,8 +293,19 @@ class ProjectSessionRepositoryImpl @Inject constructor(
         api.getSessionChatModels(sessionId).chatModels()
     }
 
-    override suspend fun sendMessage(sessionId: String, text: String, selection: ChatModelOption?): Result<String> = runCatching {
-        dispatchSessionTurn(hostRepository, text, selection) { request ->
+    override suspend fun sendMessage(
+        sessionId: String,
+        text: String,
+        selection: ChatModelOption?,
+    ): Result<String> = sendMessage(sessionId, text, selection, emptyList())
+
+    override suspend fun sendMessage(
+        sessionId: String,
+        text: String,
+        selection: ChatModelOption?,
+        attachments: List<com.agentflow.mobile.core.model.ChatAttachmentDraft>,
+    ): Result<String> = runCatching {
+        dispatchSessionTurn(hostRepository, text, selection, attachments) { request ->
             api.sendSessionMessage(sessionId, request)
         }.status
     }
@@ -339,6 +350,7 @@ private suspend fun dispatchSessionTurn(
     hostRepository: HostConnectionRepository,
     text: String,
     selection: ChatModelOption?,
+    attachments: List<com.agentflow.mobile.core.model.ChatAttachmentDraft> = emptyList(),
     call: suspend (SendMessageRequestDto) -> retrofit2.Response<SendMessageResponseDto>,
 ): SendMessageResponseDto {
     val active = hostRepository.activeProfile.value ?: throw HostNotConnectedException()
@@ -346,8 +358,22 @@ private suspend fun dispatchSessionTurn(
         throw IllegalStateException("거부 — 보기만 권한에서는 메시지를 보낼 수 없습니다")
     }
     val trimmed = text.trim()
-    require(trimmed.isNotEmpty()) { "메시지를 입력하세요" }
-    val response = call(SendMessageRequestDto(SendMessageInputDto(trimmed), modelSelection = selection?.toSelectionDto()))
+    require(trimmed.isNotEmpty() || attachments.isNotEmpty()) { "메시지를 입력하세요" }
+    val uploadAttachments = attachments
+        .takeIf { it.isNotEmpty() }
+        ?.map {
+            com.agentflow.mobile.core.network.dto.ChatAttachmentUploadDto(
+                name = it.name,
+                mimeType = it.mimeType,
+                dataBase64 = it.dataBase64,
+            )
+        }
+    val response = call(
+        SendMessageRequestDto(
+            SendMessageInputDto(trimmed, uploadAttachments),
+            modelSelection = selection?.toSelectionDto(),
+        ),
+    )
     if (response.code() == 401) throw UnauthorizedSessionException()
     if (!response.isSuccessful) {
         val err = parseApiError(response.errorBody()?.string())

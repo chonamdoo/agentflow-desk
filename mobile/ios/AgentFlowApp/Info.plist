@@ -31,14 +31,16 @@
 		</dict>
 	</array>
 	<key>CFBundleVersion</key>
-	<string>6</string>
+	<string>7</string>
 	<key>NSAppTransportSecurity</key>
 	<dict>
 		<key>NSAllowsLocalNetworking</key>
 		<true/>
 	</dict>
 	<key>NSCameraUsageDescription</key>
-	<string>데스크톱에 표시된 기기 연결 QR을 읽습니다.</string>
+	<string>기기 연결 QR 스캔 및 채팅 사진 첨부를 위해 카메라 권한이 필요합니다.</string>
+	<key>NSPhotoLibraryUsageDescription</key>
+	<string>채팅에 스크린샷이나 사진을 첨부하기 위해 사진 보관함 접근 권한이 필요합니다.</string>
 	<key>NSFaceIDUsageDescription</key>
 	<string>결제·영구 삭제 승인과 전체 봇 멈춤 해제를 Face ID로 확인합니다.</string>
 	<key>NSLocalNetworkUsageDescription</key>

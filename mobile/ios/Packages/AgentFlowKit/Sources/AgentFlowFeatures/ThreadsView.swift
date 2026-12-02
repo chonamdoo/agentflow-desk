@@ -342,12 +342,14 @@ public struct BotLiveRunView: View {
     private let currentModel: String?
     private let sending: Bool
     private let sentCount: Int
-    private let onSendPrompt: (String, ComposerModel?) -> Void
+    private let onSendPrompt: (String, ComposerModel?, [ChatAttachmentDraft]) -> Void
     private let onSubmitForm: (String, [String: String]) -> Void
     private let onOpenApproval: (String) -> Void
     private let onOpenApprovals: () -> Void
     @State private var viewModel = BotLiveStreamViewModel()
     @State private var draft = ""
+    @State private var attachments: [ChatAttachmentDraft] = []
+    @State private var attachmentError: String?
     @State private var diagnosticsExpanded = false
     @State private var runStartedAt: Date?
     @State private var lastEventAt: Date?
@@ -356,6 +358,7 @@ public struct BotLiveRunView: View {
     @State private var selectedModel: ComposerModel?
     @State private var lastSubmittedModel: ComposerModel?
     @State private var lastSubmittedPrompt: String?
+    @State private var lastSubmittedAttachments: [ChatAttachmentDraft] = []
     @State private var deleteAlertPresented = false
     @FocusState private var composerFocused: Bool
 
@@ -423,7 +426,7 @@ public struct BotLiveRunView: View {
         onDismissResumableNotice: (() -> Void)? = nil,
         onLoadPreSendContext: (() -> Void)? = nil,
         onRefreshMessages: (() -> Void)? = nil,
-        onSendPrompt: @escaping (String, ComposerModel?) -> Void,
+        onSendPrompt: @escaping (String, ComposerModel?, [ChatAttachmentDraft]) -> Void,
         onSubmitForm: @escaping (String, [String: String]) -> Void,
         onOpenApproval: @escaping (String) -> Void,
         onOpenApprovals: @escaping () -> Void
@@ -501,7 +504,7 @@ public struct BotLiveRunView: View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
         let state = viewModel.sessionState
         let canCompose = sessionScope == .standard && !estopActive && !MobileBotActionGate.isHostBlocked(hostMode)
-        let canSend = canCompose && !sending && !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let canSend = canCompose && !sending && (!draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !attachments.isEmpty)
         ScrollView {
             VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
                 HStack(spacing: AgentFlowSpace.u3) {
@@ -811,39 +814,54 @@ public struct BotLiveRunView: View {
         .navigationBarTitleDisplayMode(.inline)
         #endif
         .safeAreaInset(edge: .bottom, spacing: 0) {
-            UnifiedChatComposer(
-                text: $draft,
-                placeholder: "\(botName)에게 말하기",
-                isSending: sending,
-                canSend: canSend,
-                isInputDisabled: !canCompose,
-                isFocused: $composerFocused,
-                modelConfig: modelRepository.map { repo in
-                    UnifiedComposerModelConfig(
-                        repository: repo,
-                        target: .bot(botId),
-                        currentModel: currentModel,
-                        selection: $selectedModel,
-                        isDisabled: !canCompose || sending
-                    )
-                },
-                textFieldIdentifier: "bot-composer-field",
-                sendButtonIdentifier: "bot-composer-send",
-                onSubmit: {
-                    let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
-                    guard !text.isEmpty else { return }
-                    lastSubmittedPrompt = text
-                    userStopped = false
-                    runStartedAt = Date()
-                    lastEventAt = Date()
-                    lastSubmittedModel = selectedModel
-                    onSendPrompt(text, selectedModel)
-                    composerFocused = false
+            VStack(spacing: AgentFlowSpace.u2) {
+                if let attachmentError {
+                    RefusalNoticeBanner(title: "첨부할 수 없습니다", detail: attachmentError)
+                        .padding(.horizontal, AgentFlowSpace.u4)
                 }
-            )
+                UnifiedChatComposer(
+                    text: $draft,
+                    placeholder: "\(botName)에게 말하기",
+                    isSending: sending,
+                    canSend: canSend,
+                    isInputDisabled: !canCompose,
+                    isFocused: $composerFocused,
+                    attachments: $attachments,
+                    onAttachmentError: { attachmentError = $0 },
+                    modelConfig: modelRepository.map { repo in
+                        UnifiedComposerModelConfig(
+                            repository: repo,
+                            target: .bot(botId),
+                            currentModel: currentModel,
+                            selection: $selectedModel,
+                            isDisabled: !canCompose || sending
+                        )
+                    },
+                    textFieldIdentifier: "bot-composer-field",
+                    sendButtonIdentifier: "bot-composer-send",
+                    onSubmit: {
+                        let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+                        let pendingAttachments = attachments
+                        guard !text.isEmpty || !pendingAttachments.isEmpty else { return }
+                        attachmentError = nil
+                        lastSubmittedPrompt = text
+                        lastSubmittedAttachments = pendingAttachments
+                        userStopped = false
+                        runStartedAt = Date()
+                        lastEventAt = Date()
+                        lastSubmittedModel = selectedModel
+                        onSendPrompt(text, selectedModel, pendingAttachments)
+                        composerFocused = false
+                    }
+                )
+            }
         }
         .onChange(of: sentCount) { _, _ in
             if draft.trimmingCharacters(in: .whitespacesAndNewlines) == lastSubmittedPrompt { draft = "" }
+            let sentIds = Set(lastSubmittedAttachments.map(\.id))
+            attachments.removeAll { sentIds.contains($0.id) }
+            lastSubmittedAttachments = []
+            attachmentError = nil
         }
         .onChange(of: state.isRunning) { wasRunning, isRunning in
             if isRunning && !wasRunning {
@@ -928,7 +946,7 @@ public struct BotLiveRunView: View {
             runStartedAt = Date()
             lastEventAt = Date()
             if let prompt = lastSubmittedPrompt {
-                onSendPrompt(prompt, lastSubmittedModel)
+                onSendPrompt(prompt, lastSubmittedModel, lastSubmittedAttachments)
             } else {
                 viewModel.reconnect()
             }
@@ -966,6 +984,7 @@ public struct BotLiveRunView: View {
                     .foregroundStyle(palette.fg)
                     .lineSpacing(4)
                     .frame(maxWidth: .infinity, alignment: .leading)
+                    .textSelection(.enabled)
             }
             .padding(AgentFlowSpace.u3)
             .background(RoundedRectangle(cornerRadius: AgentFlowRadius.lg, style: .continuous).fill(palette.s2))

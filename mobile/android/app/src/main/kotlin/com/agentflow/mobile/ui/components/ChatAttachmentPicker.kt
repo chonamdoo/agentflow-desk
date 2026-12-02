@@ -1,0 +1,388 @@
+package com.agentflow.mobile.ui.components
+
+import android.Manifest
+import android.content.Context
+import android.content.pm.PackageManager
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.net.Uri
+import android.provider.OpenableColumns
+import android.util.Base64
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.AttachFile
+import androidx.compose.material.icons.rounded.PhotoCamera
+import androidx.compose.material.icons.rounded.PhotoLibrary
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.Stable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.unit.dp
+import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
+import com.agentflow.mobile.core.model.ChatAttachmentDraft
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.util.UUID
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+
+private const val MAX_RAW_READ_BYTES = 24L * 1024L * 1024L
+private const val REENCODE_THRESHOLD_BYTES = 2 * 1024 * 1024
+private const val MAX_IMAGE_DIMENSION_PX = 2048
+
+@Stable
+internal class ChatAttachmentPickerController(
+    val launchCamera: () -> Unit,
+    val launchPhotoPicker: () -> Unit,
+    val launchFilePicker: () -> Unit,
+)
+
+@Composable
+internal fun rememberChatAttachmentPicker(
+    onAttachmentReady: (ChatAttachmentDraft) -> Unit,
+    onError: (String) -> Unit,
+): ChatAttachmentPickerController {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val latestOnReady by rememberUpdatedState(onAttachmentReady)
+    val latestOnError by rememberUpdatedState(onError)
+    var pendingCameraFile by remember { mutableStateOf<File?>(null) }
+
+    fun importUri(uri: Uri, fallbackName: String, fallbackMime: String, deleteAfter: File? = null) {
+        scope.launch {
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    readAttachmentFromUri(context, uri, fallbackName, fallbackMime)
+                }.also {
+                    deleteAfter?.delete()
+                }
+            }
+            result.onSuccess(latestOnReady)
+                .onFailure { err ->
+                    latestOnError(err.message ?: "첨부 파일을 읽지 못했습니다.")
+                }
+        }
+    }
+
+    val takePictureLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.TakePicture(),
+    ) { captured ->
+        val file = pendingCameraFile
+        pendingCameraFile = null
+        if (!captured || file == null || !file.exists()) {
+            file?.delete()
+            return@rememberLauncherForActivityResult
+        }
+        val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+        importUri(uri, file.name, "image/jpeg", deleteAfter = file)
+    }
+
+    fun startCameraCapture() {
+        runCatching {
+            val dir = File(context.cacheDir, "camera").apply { mkdirs() }
+            val file = File(dir, "photo_${System.currentTimeMillis()}.jpg")
+            pendingCameraFile = file
+            val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+            takePictureLauncher.launch(uri)
+        }.onFailure {
+            pendingCameraFile?.delete()
+            pendingCameraFile = null
+            latestOnError("카메라를 실행하지 못했습니다.")
+        }
+    }
+
+    val cameraPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission(),
+    ) { granted ->
+        if (granted) {
+            startCameraCapture()
+        } else {
+            latestOnError("카메라 권한이 필요합니다. 앱 설정에서 카메라 권한을 허용해 주세요.")
+        }
+    }
+
+    val photoPickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.PickVisualMedia(),
+    ) { uri ->
+        if (uri != null) {
+            importUri(uri, "photo.jpg", "image/jpeg")
+        }
+    }
+
+    val filePickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument(),
+    ) { uri ->
+        if (uri != null) {
+            importUri(uri, "file.txt", "text/plain")
+        }
+    }
+
+    return remember(context) {
+        ChatAttachmentPickerController(
+            launchCamera = {
+                val hasCamera = ContextCompat.checkSelfPermission(
+                    context,
+                    Manifest.permission.CAMERA,
+                ) == PackageManager.PERMISSION_GRANTED
+                if (hasCamera) {
+                    startCameraCapture()
+                } else {
+                    cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
+                }
+            },
+            launchPhotoPicker = {
+                photoPickerLauncher.launch(
+                    PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly),
+                )
+            },
+            launchFilePicker = {
+                filePickerLauncher.launch(
+                    arrayOf(
+                        "image/*",
+                        "application/pdf",
+                        "text/plain",
+                        "text/markdown",
+                        "text/csv",
+                        "application/json",
+                    ),
+                )
+            },
+        )
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+internal fun ChatAttachmentSheet(
+    onDismiss: () -> Unit,
+    onTakePhoto: () -> Unit,
+    onPickPhoto: () -> Unit,
+    onPickFile: () -> Unit,
+) {
+    val tokens = AgentFlowTokens.colors
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        containerColor = tokens.s1,
+        contentColor = tokens.fg,
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .navigationBarsPadding()
+                .padding(horizontal = 16.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Text(
+                text = "첨부하기",
+                style = MaterialTheme.typography.titleMedium,
+                color = tokens.fg,
+                modifier = Modifier.padding(bottom = 4.dp),
+            )
+            AttachmentSheetOption(
+                icon = Icons.Rounded.PhotoCamera,
+                title = "카메라 촬영",
+                subtitle = "지금 화면이나 문서를 찍어 바로 첨부합니다",
+                onClick = {
+                    onDismiss()
+                    onTakePhoto()
+                },
+            )
+            AttachmentSheetOption(
+                icon = Icons.Rounded.PhotoLibrary,
+                title = "사진 선택",
+                subtitle = "갤러리에서 스크린샷이나 이미지를 불러옵니다",
+                onClick = {
+                    onDismiss()
+                    onPickPhoto()
+                },
+            )
+            AttachmentSheetOption(
+                icon = Icons.Rounded.AttachFile,
+                title = "파일 선택",
+                subtitle = "PDF, 텍스트, Markdown, JSON, CSV 파일 첨부 (최대 8MB)",
+                onClick = {
+                    onDismiss()
+                    onPickFile()
+                },
+            )
+        }
+    }
+}
+
+@Composable
+private fun AttachmentSheetOption(
+    icon: ImageVector,
+    title: String,
+    subtitle: String,
+    onClick: () -> Unit,
+) {
+    val tokens = AgentFlowTokens.colors
+    val shape = RoundedCornerShape(AgentFlowRadius.lg)
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(shape)
+            .background(tokens.s2, shape)
+            .border(1.dp, tokens.line, shape)
+            .clickable(role = Role.Button, onClickLabel = title, onClick = onClick)
+            .padding(horizontal = 14.dp, vertical = 12.dp),
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = null,
+            tint = tokens.fg2,
+            modifier = Modifier.size(22.dp),
+        )
+        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text(
+                text = title,
+                style = MaterialTheme.typography.titleSmall,
+                color = tokens.fg,
+            )
+            Text(
+                text = subtitle,
+                style = MaterialTheme.typography.bodySmall,
+                color = tokens.fg3,
+            )
+        }
+    }
+}
+
+private fun readAttachmentFromUri(
+    context: Context,
+    uri: Uri,
+    fallbackName: String,
+    fallbackMime: String,
+): ChatAttachmentDraft {
+    val resolver = context.contentResolver
+    var displayName = fallbackName
+    resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
+        if (cursor.moveToFirst()) {
+            val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+            if (idx >= 0) {
+                cursor.getString(idx)?.takeIf { it.isNotBlank() }?.let { displayName = it }
+            }
+        }
+    }
+    val detectedMime = resolver.getType(uri)?.takeIf { it.isNotBlank() }
+        ?: inferMimeFromName(displayName)
+        ?: fallbackMime
+
+    val rawBytes = resolver.openInputStream(uri)?.use { stream ->
+        readBoundedBytes(stream, MAX_RAW_READ_BYTES)
+    } ?: throw IllegalStateException("선택한 파일을 열 수 없습니다.")
+
+    val (finalBytes, finalMime, finalName) = normalizePayload(rawBytes, detectedMime, displayName)
+    if (finalBytes.size > ChatAttachmentDraft.MAX_SINGLE_BYTES) {
+        throw IllegalStateException("첨부 파일은 1개당 최대 8MB까지 보낼 수 있습니다.")
+    }
+    val b64 = Base64.encodeToString(finalBytes, Base64.NO_WRAP)
+    return ChatAttachmentDraft(
+        id = UUID.randomUUID().toString(),
+        name = finalName,
+        mimeType = finalMime,
+        dataBase64 = b64,
+        sizeBytes = finalBytes.size.toLong(),
+    )
+}
+
+private fun readBoundedBytes(stream: java.io.InputStream, maxBytes: Long): ByteArray {
+    val out = ByteArrayOutputStream()
+    val buf = ByteArray(16 * 1024)
+    var total = 0L
+    while (true) {
+        val read = stream.read(buf)
+        if (read <= 0) break
+        total += read
+        if (total > maxBytes) {
+            throw IllegalStateException("파일 크기가 너무 큽니다. 8MB 이하의 파일을 선택해 주세요.")
+        }
+        out.write(buf, 0, read)
+    }
+    if (total == 0L) {
+        throw IllegalStateException("빈 파일은 첨부할 수 없습니다.")
+    }
+    return out.toByteArray()
+}
+
+private fun normalizePayload(
+    rawBytes: ByteArray,
+    mimeType: String,
+    displayName: String,
+): Triple<ByteArray, String, String> {
+    val lowerMime = mimeType.substringBefore(';').trim().lowercase()
+    val isImage = lowerMime.startsWith("image/")
+    if (!isImage) {
+        return Triple(rawBytes, lowerMime, displayName)
+    }
+    val supportedDirect = lowerMime == "image/jpeg" ||
+        lowerMime == "image/png" ||
+        lowerMime == "image/webp" ||
+        lowerMime == "image/gif"
+    if (supportedDirect && rawBytes.size <= REENCODE_THRESHOLD_BYTES) {
+        return Triple(rawBytes, lowerMime, displayName)
+    }
+    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size, bounds)
+    var sampleSize = 1
+    while (bounds.outWidth / sampleSize > MAX_IMAGE_DIMENSION_PX ||
+        bounds.outHeight / sampleSize > MAX_IMAGE_DIMENSION_PX
+    ) {
+        sampleSize *= 2
+    }
+    val decodeOpts = BitmapFactory.Options().apply { inSampleSize = sampleSize }
+    val bitmap = BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size, decodeOpts)
+        ?: return Triple(rawBytes, lowerMime, displayName)
+    val compressed = ByteArrayOutputStream()
+    bitmap.compress(Bitmap.CompressFormat.JPEG, 85, compressed)
+    bitmap.recycle()
+    val jpgName = displayName.substringBeforeLast('.', displayName) + ".jpg"
+    return Triple(compressed.toByteArray(), "image/jpeg", jpgName)
+}
+
+private fun inferMimeFromName(name: String): String? = when (name.substringAfterLast('.', "").lowercase()) {
+    "jpg", "jpeg" -> "image/jpeg"
+    "png" -> "image/png"
+    "webp" -> "image/webp"
+    "gif" -> "image/gif"
+    "pdf" -> "application/pdf"
+    "md", "markdown" -> "text/markdown"
+    "csv" -> "text/csv"
+    "json" -> "application/json"
+    "txt", "log" -> "text/plain"
+    else -> null
+}

@@ -221,6 +221,7 @@ object InboxReducer : MviReducer<InboxUiState, InboxUiIntent, InboxUiEffect> {
 @Immutable
 data class BotChatComposerState(
     val input: String = "",
+    val attachments: ImmutableList<com.agentflow.mobile.core.model.ChatAttachmentDraft> = persistentListOf(),
     val selectedModel: ChatModelOption? = null,
     val isSending: Boolean = false,
     val errorMessage: String? = null,
@@ -229,6 +230,29 @@ data class BotChatComposerState(
 object BotChatComposerReducer {
     fun edit(state: BotChatComposerState, text: String): BotChatComposerState =
         state.copy(input = text, errorMessage = null)
+
+    fun addAttachment(
+        state: BotChatComposerState,
+        attachment: com.agentflow.mobile.core.model.ChatAttachmentDraft,
+    ): BotChatComposerState {
+        if (state.attachments.size >= com.agentflow.mobile.core.model.ChatAttachmentDraft.MAX_ATTACHMENTS) {
+            return state.copy(errorMessage = "첨부 파일은 최대 ${com.agentflow.mobile.core.model.ChatAttachmentDraft.MAX_ATTACHMENTS}개까지 보낼 수 있습니다.")
+        }
+        val nextTotal = state.attachments.sumOf { it.sizeBytes } + attachment.sizeBytes
+        if (nextTotal > com.agentflow.mobile.core.model.ChatAttachmentDraft.MAX_TOTAL_BYTES) {
+            return state.copy(errorMessage = "전체 첨부 용량은 최대 12MB까지 보낼 수 있습니다.")
+        }
+        return state.copy(
+            attachments = (state.attachments + attachment).toImmutableList(),
+            errorMessage = null,
+        )
+    }
+
+    fun removeAttachment(state: BotChatComposerState, attachmentId: String): BotChatComposerState =
+        state.copy(
+            attachments = state.attachments.filterNot { it.id == attachmentId }.toImmutableList(),
+            errorMessage = null,
+        )
 
     fun sending(state: BotChatComposerState): BotChatComposerState =
         state.copy(isSending = true, errorMessage = null)

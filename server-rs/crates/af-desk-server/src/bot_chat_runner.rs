@@ -92,12 +92,50 @@ pub fn tool_profile_for_bot(bot: &Value) -> ToolProfile {
         .and_then(Value::as_str)
         .map(|s| s.trim().to_ascii_lowercase())
         .unwrap_or_default();
-    match role.as_str() {
-        "explorer" | "researcher" | "code_explorer" | "code-explorer" | "read_only_explorer"
-        | "readonly_explorer" | "orchestrator" | "reviewer" | "auditor" => {
-            ToolProfile::ReadOnlyExplorer
-        }
-        _ => ToolProfile::NoTools,
+    if matches!(
+        role.as_str(),
+        "explorer"
+            | "researcher"
+            | "code_explorer"
+            | "code-explorer"
+            | "read_only_explorer"
+            | "readonly_explorer"
+            | "orchestrator"
+            | "reviewer"
+            | "auditor"
+    ) {
+        return ToolProfile::ReadOnlyExplorer;
+    }
+    if role == "write_worker" || role == "assistant" || role.is_empty() {
+        return ToolProfile::NoTools;
+    }
+    const READ_ONLY_ROLE_KEYWORDS: &[&str] = &[
+        "explorer",
+        "research",
+        "review",
+        "audit",
+        "investigat",
+        "debug",
+        "architect",
+        "bug",
+        "조사",
+        "분석",
+        "리서치",
+        "감시",
+        "설계",
+        "리뷰",
+        "버그",
+        "개선",
+        "탐색",
+        "검사",
+        "감사",
+        "진단",
+        "점검",
+    ];
+    if READ_ONLY_ROLE_KEYWORDS.iter().any(|kw| role.contains(kw)) {
+        ToolProfile::ReadOnlyExplorer
+    } else {
+        ToolProfile::NoTools
     }
 }
 
@@ -749,6 +787,8 @@ struct BotTurnModelOverride {
 pub(crate) struct BotChatTurn {
     pub(crate) model_selection: Option<ChatTurnModel>,
     pub(crate) effort_override: Option<String>,
+    pub(crate) attachment_context: Option<String>,
+    direct_cwd: Option<PathBuf>,
     bot: Value,
     conversation_id: String,
     message_id: String,
@@ -800,9 +840,18 @@ pub(crate) fn prepare_bot_chat_turn(
             ..
         } => InvocationTrace::child(parent_invocation_id.clone()),
     };
+    let direct_cwd = if matches!(origin, BotChatOrigin::Direct) {
+        let allow_default = tool_profile_for_bot(&bot) == ToolProfile::ReadOnlyExplorer;
+        let canonical_id = bot["botId"].as_str().unwrap_or(bot_id);
+        db.resolve_bot_project_dir(canonical_id, allow_default)?
+    } else {
+        None
+    };
     let turn = BotChatTurn {
         model_selection: None,
         effort_override: None,
+        attachment_context: None,
+        direct_cwd,
         bot,
         conversation_id: result["conversationId"]
             .as_str()
@@ -1603,11 +1652,14 @@ impl BotCliTurn {
         turn: &BotChatTurn,
         extra_context: Option<String>,
     ) -> Result<Self, CliTurnError> {
-        let cwd = match &turn.origin {
-            BotChatOrigin::Direct => runtime.data_dir.as_path(),
-            BotChatOrigin::Session { cwd, .. } => cwd.as_path(),
+        let cwd = turn_cwd(runtime, turn);
+        let merged_extra = match (extra_context, turn.attachment_context.clone()) {
+            (Some(extra), Some(att)) => Some(format!("{extra}\n\n{att}")),
+            (Some(extra), None) => Some(extra),
+            (None, Some(att)) => Some(att),
+            (None, None) => None,
         };
-        let context = match (load_turn_context(runtime, turn).await?, extra_context) {
+        let context = match (load_turn_context(runtime, turn).await?, merged_extra) {
             (Some(prior), Some(extra)) => Some(format!("{prior}\n\n{extra}")),
             (None, Some(extra)) => Some(extra),
             (prior, None) => prior,
@@ -1615,7 +1667,7 @@ impl BotCliTurn {
         Self::resolve_for_bot(
             runtime,
             &turn.bot,
-            cwd,
+            cwd.as_path(),
             context,
             turn.trace.clone(),
             &turn.origin,
@@ -3158,7 +3210,10 @@ fn build_failover_tool_event(
 
 fn turn_cwd(runtime: &BotChatRuntime, turn: &BotChatTurn) -> PathBuf {
     match &turn.origin {
-        BotChatOrigin::Direct => runtime.data_dir.clone(),
+        BotChatOrigin::Direct => turn
+            .direct_cwd
+            .clone()
+            .unwrap_or_else(|| runtime.data_dir.clone()),
         BotChatOrigin::Session { cwd, .. } => cwd.clone(),
     }
 }
@@ -4604,6 +4659,22 @@ mod tests {
             tool_profile_for_bot(&json!({"role": "explorer", "toolProfile": "write_worker"})),
             ToolProfile::NoTools
         );
+        assert_eq!(
+            tool_profile_for_bot(&json!({"role": "버그를 조사해서 고칠지말지 확인하는 봇"})),
+            ToolProfile::ReadOnlyExplorer
+        );
+        assert_eq!(
+            tool_profile_for_bot(&json!({"role": "아키텍처 개선 및 기능 설계"})),
+            ToolProfile::ReadOnlyExplorer
+        );
+        assert_eq!(
+            tool_profile_for_bot(&json!({"role": "write_worker"})),
+            ToolProfile::NoTools
+        );
+        assert_eq!(
+            tool_profile_for_bot(&json!({"role": "일반 채팅 비서"})),
+            ToolProfile::NoTools
+        );
 
         let claude_ro = build_bot_pass_invocation(
             "claude",
@@ -4903,6 +4974,8 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
         let turn = BotChatTurn {
             model_selection: None,
             effort_override: None,
+            attachment_context: None,
+            direct_cwd: None,
             bot: host,
             conversation_id: "conv-host".to_string(),
             message_id: "msg-1".to_string(),
@@ -6184,6 +6257,110 @@ done
             db.get_bot_instructions_md(&bot_id)
                 .expect("db bot instructions")
                 .is_none_or(|s| !s.contains("Bot global rule"))
+        );
+
+        drop(db);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn direct_bot_turn_resolves_bound_and_default_project_cwd() {
+        let root = std::env::temp_dir().join(format!("af-bot-cwd-test-{}", af_desk_db::write::new_uuid()));
+        let data_dir = root.join("data");
+        let project_a = root.join("project-a");
+        let project_b = root.join("project-b");
+        fs::create_dir_all(&data_dir).expect("data dir");
+        fs::create_dir_all(&project_a).expect("project a");
+        fs::create_dir_all(&project_b).expect("project b");
+        let migrations = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../af-desk-db/src/migrations");
+        let db = DeskDb::open(&data_dir.join("desk.sqlite"), Some(&migrations)).expect("db");
+
+        let _proj_a = db
+            .create_project(&json!({ "name": "Alpha", "path": project_a.to_string_lossy() }))
+            .expect("create project a");
+        let proj_b = db
+            .create_project(&json!({ "name": "Beta", "path": project_b.to_string_lossy() }))
+            .expect("create project b");
+
+        let invalid = db.create_bot(&json!({
+            "displayName": "Bad",
+            "role": "assistant",
+            "toolProfile": "write_worker"
+        }));
+        assert!(invalid.is_err());
+
+        let bug_bot = db
+            .create_bot(&json!({
+                "displayName": "버그 조사",
+                "role": "버그를 조사해서 고칠지말지 확인하는 봇",
+                "toolProfile": "read_only_explorer",
+                "projectId": proj_b.0.id
+            }))
+            .expect("create bug bot");
+        assert_eq!(bug_bot["toolProfile"], "read_only_explorer");
+        assert_eq!(bug_bot["projectId"], proj_b.0.id);
+
+        let (_, turn_bound) = prepare_bot_chat_turn(
+            &db,
+            bug_bot["botId"].as_str().expect("bot id"),
+            &json!({ "content": "UI 확인해봐" }),
+            BotChatOrigin::Direct,
+        )
+        .expect("prepare bound turn");
+        assert_eq!(
+            turn_bound.expect("turn").direct_cwd.as_deref(),
+            Some(project_b.as_path())
+        );
+
+        let unbound_explorer = db
+            .create_bot(&json!({
+                "displayName": "리서처",
+                "role": "코드 분석 및 버그 조사"
+            }))
+            .expect("create unbound explorer");
+        let (_, turn_default) = prepare_bot_chat_turn(
+            &db,
+            unbound_explorer["botId"].as_str().expect("bot id"),
+            &json!({ "content": "프로젝트 확인" }),
+            BotChatOrigin::Direct,
+        )
+        .expect("prepare default turn");
+        let resolved_default = turn_default.expect("turn").direct_cwd;
+        assert!(
+            resolved_default.as_deref() == Some(project_a.as_path())
+                || resolved_default.as_deref() == Some(project_b.as_path())
+        );
+
+        let assistant_bot = db
+            .create_bot(&json!({
+                "displayName": "일반 챗봇",
+                "role": "assistant"
+            }))
+            .expect("create assistant");
+        let (_, turn_assistant) = prepare_bot_chat_turn(
+            &db,
+            assistant_bot["botId"].as_str().expect("bot id"),
+            &json!({ "content": "안녕" }),
+            BotChatOrigin::Direct,
+        )
+        .expect("prepare assistant turn");
+        assert_eq!(turn_assistant.expect("turn").direct_cwd, None);
+
+        assert_eq!(
+            crate::body_limit::resolve_api_body_limit(&http::Method::POST, "/api/bots/b1/messages"),
+            crate::body_limit::BOT_ATTACHMENT_API_BODY_LIMIT_BYTES
+        );
+        assert_eq!(
+            crate::body_limit::resolve_api_body_limit(&http::Method::POST, "/api/sessions/s1/messages"),
+            crate::body_limit::ATTACHMENT_API_BODY_LIMIT_BYTES
+        );
+        assert_eq!(
+            crate::body_limit::resolve_api_body_limit(
+                &http::Method::POST,
+                "/api/orchestration/orchestrator/messages"
+            ),
+            crate::body_limit::ATTACHMENT_API_BODY_LIMIT_BYTES
         );
 
         drop(db);

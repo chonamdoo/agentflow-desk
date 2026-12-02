@@ -300,7 +300,7 @@ public enum BotsIntent: Sendable, Equatable {
     case botDetailLoaded(botId: String, detail: BotDetailSnapshot)
     case deliverablesLoaded([DeliverableReceipt])
     case diffLoaded([DiffFile])
-    case sendPrompt(botId: String, prompt: String, model: ComposerModel? = nil)
+    case sendPrompt(botId: String, prompt: String, model: ComposerModel? = nil, attachments: [ChatAttachmentDraft] = [])
     case promptQueued(botId: String, runId: String?)
     case promptFailed(botId: String, message: String)
     case submitGenUi(botId: String, blockId: String, values: [String: String])
@@ -375,7 +375,7 @@ public enum BotsEffect: Sendable, Equatable {
     case fetchBotDetail(botId: String)
     case fetchDeliverables(botId: String)
     case fetchRunDiff(runId: String)
-    case dispatchPrompt(botId: String, prompt: String, model: ComposerModel? = nil)
+    case dispatchPrompt(botId: String, prompt: String, model: ComposerModel? = nil, attachments: [ChatAttachmentDraft] = [])
     case submitGenUi(botId: String, blockId: String, values: [String: String])
     case fetchMcpInstalls
     case patchMcpInstall(installId: String, botId: String, enabled: Bool)
@@ -462,11 +462,11 @@ public struct BotsReducer: MviReducer {
             next.diffFiles = files
             return ReduceResult(state: next)
 
-        case .sendPrompt(let botId, let prompt, let model):
+        case .sendPrompt(let botId, let prompt, let model, let attachments):
             let cleaned = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !cleaned.isEmpty, next.sendingPromptBotIds.insert(botId).inserted else { return ReduceResult(state: next) }
+            guard (!cleaned.isEmpty || !attachments.isEmpty), next.sendingPromptBotIds.insert(botId).inserted else { return ReduceResult(state: next) }
             next.promptErrors[botId] = nil
-            return ReduceResult(state: next, effects: [.dispatchPrompt(botId: botId, prompt: cleaned, model: model)])
+            return ReduceResult(state: next, effects: [.dispatchPrompt(botId: botId, prompt: cleaned, model: model, attachments: attachments)])
 
         case .promptQueued(let botId, let runId):
             next.sendingPromptBotIds.remove(botId)
@@ -1185,6 +1185,7 @@ public struct ProjectSessionState: Sendable, Equatable {
     public var messages: [ProjectSessionMessage]
     public var selectedModel: ComposerModel?
     public var composerText: String
+    public var attachments: [ChatAttachmentDraft]
     public var isLoading: Bool
     public var isFetching: Bool
     public var loadGeneration: Int
@@ -1199,6 +1200,7 @@ public struct ProjectSessionState: Sendable, Equatable {
         session: ProjectSessionSummary? = nil,
         messages: [ProjectSessionMessage] = [],
         composerText: String = "",
+        attachments: [ChatAttachmentDraft] = [],
         isLoading: Bool = false,
         isFetching: Bool = false,
         loadGeneration: Int = 0,
@@ -1212,6 +1214,7 @@ public struct ProjectSessionState: Sendable, Equatable {
         self.session = session
         self.messages = messages
         self.composerText = composerText
+        self.attachments = attachments
         self.isLoading = isLoading
         self.isFetching = isFetching
         self.loadGeneration = loadGeneration
@@ -1229,6 +1232,8 @@ public enum ProjectSessionIntent: Sendable, Equatable {
     case loadFailed(String, generation: Int)
     case selectModel(ComposerModel?)
     case updateComposer(String)
+    case updateAttachments([ChatAttachmentDraft])
+    case reportAttachmentError(String)
     case sendMessage
     case messageSent(sessionId: String, sentText: String, sendToken: Int)
     case sendFailed(sessionId: String, message: String, sendToken: Int)
@@ -1236,7 +1241,13 @@ public enum ProjectSessionIntent: Sendable, Equatable {
 
 public enum ProjectSessionEffect: Sendable, Equatable {
     case fetchSession(sessionId: String, generation: Int)
-    case postMessage(sessionId: String, text: String, sendToken: Int, model: ComposerModel? = nil)
+    case postMessage(
+        sessionId: String,
+        text: String,
+        sendToken: Int,
+        model: ComposerModel? = nil,
+        attachments: [ChatAttachmentDraft] = []
+    )
 }
 
 public struct ProjectSessionPollPolicy: Sendable, Equatable {
@@ -1280,6 +1291,7 @@ public struct ProjectSessionReducer: MviReducer {
                 next.session = cachedSession
                 next.messages = []
                 next.composerText = ""
+                next.attachments = []
                 next.selectedModel = nil
                 next.activeSendToken = nil
                 next.isSending = false
@@ -1340,9 +1352,18 @@ public struct ProjectSessionReducer: MviReducer {
             next.composerText = text
             return ReduceResult(state: next)
 
+        case .updateAttachments(let attachments):
+            next.attachments = attachments
+            next.errorMessage = nil
+            return ReduceResult(state: next)
+
+        case .reportAttachmentError(let message):
+            next.errorMessage = message
+            return ReduceResult(state: next)
+
         case .sendMessage:
             let trimmed = next.composerText.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !next.sessionId.isEmpty, !trimmed.isEmpty, !next.isSending else {
+            guard !next.sessionId.isEmpty, (!trimmed.isEmpty || !next.attachments.isEmpty), !next.isSending else {
                 return ReduceResult(state: next)
             }
             next.nextSendToken += 1
@@ -1350,7 +1371,10 @@ public struct ProjectSessionReducer: MviReducer {
             next.activeSendToken = token
             next.isSending = true
             next.errorMessage = nil
-            return ReduceResult(state: next, effects: [.postMessage(sessionId: next.sessionId, text: trimmed, sendToken: token, model: next.selectedModel)])
+            return ReduceResult(
+                state: next,
+                effects: [.postMessage(sessionId: next.sessionId, text: trimmed, sendToken: token, model: next.selectedModel, attachments: next.attachments)]
+            )
 
         case .messageSent(let sentSessionId, let sentText, let sendToken):
             guard next.sessionId == sentSessionId, next.activeSendToken == sendToken else {
@@ -1362,6 +1386,7 @@ public struct ProjectSessionReducer: MviReducer {
             if next.composerText.trimmingCharacters(in: .whitespacesAndNewlines) == sentText {
                 next.composerText = ""
             }
+            next.attachments = []
             next.loadGeneration += 1
             next.isFetching = true
             return ReduceResult(state: next, effects: [.fetchSession(sessionId: sentSessionId, generation: next.loadGeneration)])

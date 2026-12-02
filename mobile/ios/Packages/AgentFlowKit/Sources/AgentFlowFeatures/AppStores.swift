@@ -184,9 +184,9 @@ public final class AppStores {
                         notifyIfUnauthorized(error)
                         dispatch(.detailFailed("Diff를 불러오지 못했습니다: \(error.localizedDescription)"))
                     }
-                case .dispatchPrompt(let botId, let prompt, let model):
+                case .dispatchPrompt(let botId, let prompt, let model, let attachments):
                     do {
-                        dispatch(.promptQueued(botId: botId, runId: try await botRepo.sendBotPrompt(botId: botId, prompt: prompt, model: model)))
+                        dispatch(.promptQueued(botId: botId, runId: try await botRepo.sendBotPrompt(botId: botId, prompt: prompt, model: model, attachments: attachments)))
                     } catch {
                         notifyIfUnauthorized(error)
                         dispatch(.promptFailed(botId: botId, message: error.localizedDescription))
@@ -443,9 +443,9 @@ public final class AppStores {
                         notifyIfUnauthorized(error)
                         dispatch(.loadFailed(Self.errorMessage(error), generation: generation))
                     }
-                case .postMessage(let sessionId, let text, let sendToken, let model):
+                case .postMessage(let sessionId, let text, let sendToken, let model, let attachments):
                     do {
-                        _ = try await projectRepo.sendSessionMessage(sessionId: sessionId, text: text, model: model)
+                        _ = try await projectRepo.sendSessionMessage(sessionId: sessionId, text: text, model: model, attachments: attachments)
                         dispatch(.messageSent(sessionId: sessionId, sentText: text, sendToken: sendToken))
                     } catch {
                         notifyIfUnauthorized(error)

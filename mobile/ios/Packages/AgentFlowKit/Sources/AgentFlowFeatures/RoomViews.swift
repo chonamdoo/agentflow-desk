@@ -573,6 +573,7 @@ public struct RoomDetailView: View {
                     .foregroundStyle(palette.fg)
                     .lineSpacing(4)
                     .frame(maxWidth: .infinity, alignment: .leading)
+                    .textSelection(.enabled)
             }
             .padding(AgentFlowSpace.u3)
             .background(RoundedRectangle(cornerRadius: AgentFlowRadius.lg, style: .continuous).fill(palette.s2))
@@ -617,6 +618,9 @@ public struct RoomDetailView: View {
                     }
                     if message.isFailed {
                         KindTag("실패")
+                    }
+                    if !message.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        CopyTextButton(text: message.content)
                     }
                 }
 

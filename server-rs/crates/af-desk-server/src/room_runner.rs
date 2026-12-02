@@ -909,17 +909,28 @@ async fn execute_single_room_bot_cli(
         return TurnExecutionResult::Stopped(stop);
     }
 
+    let tool_profile = tool_profile_for_bot(bot);
+    let allow_default_project = tool_profile == ToolProfile::ReadOnlyExplorer;
     let bot_id_for_db = bot_id.clone();
     let resolved = run_db(&runtime.db, move |db| {
         let (provider, model, account_id) = resolve_bot_provider(db, &bot_id_for_db)?;
         let instructions = db.get_bot_instructions_md(&bot_id_for_db)?;
+        let project_dir = db.resolve_bot_project_dir(&bot_id_for_db, allow_default_project)?;
         let mut skill_events = Vec::new();
         collect_pinned_skill_events_from_db(db, &bot_id_for_db, &mut skill_events);
-        Ok((provider, model, account_id, instructions, skill_events))
+        Ok((
+            provider,
+            model,
+            account_id,
+            instructions,
+            project_dir,
+            skill_events,
+        ))
     })
     .await;
 
-    let (raw_provider, model, account_id, instructions, skill_events) = match resolved {
+    let (raw_provider, model, account_id, instructions, project_dir, skill_events) = match resolved
+    {
         Ok(tuple) => tuple,
         Err(err) => {
             return TurnExecutionResult::Failed(BotTurnFailure {
@@ -941,12 +952,8 @@ async fn execute_single_room_bot_cli(
         }
     };
 
-    let cli = match ProviderCli::resolve(
-        &runtime.state,
-        provider,
-        &runtime.data_dir,
-        &runtime.data_dir,
-    ) {
+    let cwd = project_dir.as_deref().unwrap_or(runtime.data_dir.as_path());
+    let cli = match ProviderCli::resolve(&runtime.state, provider, &runtime.data_dir, cwd) {
         Ok(cli) => cli,
         Err(err) => {
             return TurnExecutionResult::Failed(BotTurnFailure {
@@ -974,7 +981,6 @@ async fn execute_single_room_bot_cli(
 
     let display_name = sanitize_display_name(bot, &bot_id);
     let remaining_hops = effective_max_hops.saturating_sub(hop_number);
-    let tool_profile = tool_profile_for_bot(bot);
     let transcript_context =
         format_shared_room_transcript(&snapshot.messages, bots_by_id, exclude_message_id);
     let routing = match provider.descriptor().capabilities.bot_routing {
@@ -984,7 +990,7 @@ async fn execute_single_room_bot_cli(
         BotRouting::ResponseTags => None,
     };
     let mode_contract = room_mode_contract(&snapshot.mode, targeted_single, routing.is_some());
-    let shared_instructions = EffectiveInstructions::load(&runtime.data_dir, None);
+    let shared_instructions = EffectiveInstructions::load(&runtime.data_dir, project_dir.as_deref());
 
     if !is_deep_drill_bot(bot) {
         let role_prompt = build_room_role_prompt(&RoomRolePromptParams {

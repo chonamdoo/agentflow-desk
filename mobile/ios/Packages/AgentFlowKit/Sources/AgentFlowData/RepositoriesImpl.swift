@@ -595,15 +595,30 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, BotReposito
     }
 
     public func sendBotPrompt(botId: String, prompt: String, model: ComposerModel? = nil) async throws -> String? {
+        try await sendBotPrompt(botId: botId, prompt: prompt, model: model, attachments: [])
+    }
+
+    public func sendBotPrompt(
+        botId: String,
+        prompt: String,
+        model: ComposerModel? = nil,
+        attachments: [ChatAttachmentDraft]
+    ) async throws -> String? {
         let (profile, token) = try await activeContext()
         guard profile.scope == .standard else {
             throw DomainError.serverRefused(code: "mobile_forbidden", message: "읽기 전용 기기에서는 메시지를 보낼 수 없습니다.")
         }
         let encodedBot = try encodedSegment(botId, field: "botId")
+        let encodedAttachments = attachments.isEmpty ? nil : attachments.map(ChatAttachmentUploadDTO.init)
         let response: BotChatReceipt = try await apiClient.post(
             baseURL: profile.baseURL,
             path: "/api/bots/\(encodedBot)/messages",
-            body: BotChatRequest(content: prompt, clientMessageId: UUID().uuidString, modelSelection: model.map(ComposerSelectionDTO.init)),
+            body: BotChatRequest(
+                content: prompt,
+                clientMessageId: UUID().uuidString,
+                modelSelection: model.map(ComposerSelectionDTO.init),
+                attachments: encodedAttachments
+            ),
             bearerToken: token
         )
         return response.assistantMessage?.linkedRunId
@@ -903,19 +918,28 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, BotReposito
     }
 
     public func sendSessionMessage(sessionId: String, text: String, model: ComposerModel? = nil) async throws -> String {
+        try await sendSessionMessage(sessionId: sessionId, text: text, model: model, attachments: [])
+    }
+
+    public func sendSessionMessage(
+        sessionId: String,
+        text: String,
+        model: ComposerModel? = nil,
+        attachments: [ChatAttachmentDraft]
+    ) async throws -> String {
         let (profile, token) = try await activeContext()
         if profile.scope == .readonly {
             throw DomainError.serverRefused(code: "mobile_readonly", message: "보기 전용으로 연결된 기기에서는 대화에 메시지를 보낼 수 없습니다.")
         }
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else {
+        guard !trimmed.isEmpty || !attachments.isEmpty else {
             throw DomainError.invalidInput("메시지를 입력하세요.")
         }
         let encodedSession = try encodedSegment(sessionId, field: "sessionId")
         let response: SendSessionMessageResponseDTO = try await apiClient.post(
             baseURL: profile.baseURL,
             path: "/api/sessions/\(encodedSession)/messages",
-            body: SendSessionMessageRequestDTO(text: trimmed, model: model),
+            body: SendSessionMessageRequestDTO(text: trimmed, model: model, attachments: attachments),
             bearerToken: token
         )
         return response.status ?? "sent"

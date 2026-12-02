@@ -9,6 +9,7 @@ pub mod auth;
 pub mod body_limit;
 pub mod boot_hold;
 pub mod bot_chat_runner;
+pub mod chat_attachments;
 pub mod config;
 pub mod factory;
 pub mod host_adopt;

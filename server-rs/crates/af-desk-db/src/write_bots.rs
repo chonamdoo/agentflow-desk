@@ -1084,6 +1084,8 @@ fn parse_bot_subagent_config_patch(
 struct BotChatSettingsPatch<'a> {
     instructions: Option<&'a str>,
     execution_mode: Option<&'a str>,
+    tool_profile: Option<Option<&'a str>>,
+    project_id: Option<Option<&'a str>>,
     harness: Option<Option<&'a str>>,
     model: Option<Option<&'a str>>,
     account_id: Option<Option<&'a str>>,
@@ -1115,6 +1117,35 @@ impl<'a> BotChatSettingsPatch<'a> {
                 message: "executionMode must be single_pass or rewrite_and_execute".to_string(),
             });
         }
+        let tool_profile = match optional_text(input, "toolProfile")? {
+            None => None,
+            Some(None) => Some(None),
+            Some(Some(raw)) => {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    Some(None)
+                } else if matches!(trimmed, "read_only_explorer" | "no_tools") {
+                    Some(Some(trimmed))
+                } else {
+                    return Err(DbError::InvalidInput {
+                        code: "invalid_bot_tool_profile",
+                        message: "toolProfile must be read_only_explorer or no_tools".to_string(),
+                    });
+                }
+            }
+        };
+        let project_id = match optional_text(input, "projectId")? {
+            None => None,
+            Some(None) => Some(None),
+            Some(Some(raw)) => {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    Some(None)
+                } else {
+                    Some(Some(trimmed))
+                }
+            }
+        };
         let harness = optional_text(input, "agentHarness")?;
         let model = optional_text(input, "model")?;
         let raw_account_id = match input
@@ -1140,6 +1171,8 @@ impl<'a> BotChatSettingsPatch<'a> {
         };
         for value in [
             instructions,
+            tool_profile.flatten(),
+            project_id.flatten(),
             harness.flatten(),
             model.flatten(),
             raw_account_id.flatten(),
@@ -1150,6 +1183,8 @@ impl<'a> BotChatSettingsPatch<'a> {
         Ok(Self {
             instructions,
             execution_mode,
+            tool_profile,
+            project_id,
             harness,
             model,
             account_id: raw_account_id,
@@ -1182,6 +1217,33 @@ impl<'a> BotChatSettingsPatch<'a> {
         }
         if let Some(mode) = self.execution_mode {
             write_flag("bot_exec_mode", mode)?;
+        }
+        if let Some(profile_patch) = self.tool_profile {
+            match profile_patch {
+                None => delete_flag("bot_tool_profile")?,
+                Some(profile) => write_flag("bot_tool_profile", profile)?,
+            }
+        }
+        if let Some(project_patch) = self.project_id {
+            match project_patch {
+                None => delete_flag("bot_project_id")?,
+                Some(pid) => {
+                    let exists: Option<i64> = conn
+                        .query_row(
+                            "SELECT 1 FROM projects WHERE id = ?1 AND archived_at IS NULL LIMIT 1",
+                            [pid],
+                            |r| r.get(0),
+                        )
+                        .optional()?;
+                    if exists.is_none() {
+                        return Err(DbError::NotFound {
+                            code: "project_not_found",
+                            message: format!("Project {pid} not found"),
+                        });
+                    }
+                    write_flag("bot_project_id", pid)?;
+                }
+            }
         }
         if let Some(subagent_patch) = &self.subagent_config {
             match subagent_patch {

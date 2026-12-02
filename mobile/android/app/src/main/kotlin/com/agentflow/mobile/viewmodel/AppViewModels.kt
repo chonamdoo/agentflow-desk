@@ -657,16 +657,28 @@ class BotLiveViewModel @Inject constructor(
         mutableComposerState.value = BotChatComposerReducer.edit(mutableComposerState.value, text)
     }
 
+    fun addChatAttachment(attachment: com.agentflow.mobile.core.model.ChatAttachmentDraft) {
+        mutableComposerState.value = BotChatComposerReducer.addAttachment(mutableComposerState.value, attachment)
+    }
+
+    fun removeChatAttachment(attachmentId: String) {
+        mutableComposerState.value = BotChatComposerReducer.removeAttachment(mutableComposerState.value, attachmentId)
+    }
+
+    fun reportChatAttachmentError(message: String) {
+        mutableComposerState.value = BotChatComposerReducer.failed(mutableComposerState.value, message)
+    }
+
     fun sendChatMessage(botId: String) {
         val composer = mutableComposerState.value
         val trimmed = composer.input.trim()
-        if (trimmed.isEmpty() || composer.isSending) return
+        if ((trimmed.isEmpty() && composer.attachments.isEmpty()) || composer.isSending) return
         if (mutableState.value.bot?.botId != botId) return
         val generation = botGeneration
         val conversationId = mutableState.value.conversationId
         mutableComposerState.value = BotChatComposerReducer.sending(composer)
         viewModelScope.launch {
-            botChat.sendMessage(botId, trimmed, conversationId, composer.selectedModel)
+            botChat.sendMessage(botId, trimmed, conversationId, composer.selectedModel, composer.attachments)
                 .onSuccess { result ->
                     if (generation != botGeneration) return@onSuccess
                     val appended = listOfNotNull(result.userMessage, result.assistantMessage).filterNot { it.messageId in refreshedReplies }

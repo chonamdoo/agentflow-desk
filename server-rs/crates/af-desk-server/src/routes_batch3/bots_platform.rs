@@ -17,6 +17,9 @@ use hyper::Response;
 use serde_json::{Value, json};
 
 use crate::artifact_security::with_sandboxed_artifact_headers;
+use crate::chat_attachments::{
+    format_attachments_prompt_block, format_attachments_summary, ingest_chat_attachments,
+};
 
 use crate::bot_chat_runner::{
     BotChatOrigin, BotChatRuntime, prepare_bot_chat_turn, spawn_bot_chat_turn,
@@ -1310,10 +1313,45 @@ async fn handle_bot_subroute(
             });
         }
         if *method == Method::POST {
-            let body = match ctx.parse_json() {
+            let raw_body = match ctx.parse_json() {
                 Ok(v) => v,
                 Err(r) => return Some(*r),
             };
+            let data_dir_for_att = ctx.data_dir.to_path_buf();
+            let bid_for_att = bot_id.clone();
+            let ingest_res = tokio::task::spawn_blocking(move || {
+                ingest_chat_attachments(&data_dir_for_att, "bots", &bid_for_att, &raw_body)
+            })
+            .await;
+            let (mut body, saved_attachments) = match ingest_res {
+                Ok(Ok(pair)) => pair,
+                Ok(Err(err)) => return Some(ctx.err(err.status, err.code, &err.message)),
+                Err(err) => {
+                    return Some(ctx.err(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "internal_error",
+                        &err.to_string(),
+                    ));
+                }
+            };
+            if let Some(summary) = format_attachments_summary(&saved_attachments)
+                && let Some(obj) = body.as_object_mut()
+            {
+                let existing = obj
+                    .get("content")
+                    .or_else(|| obj.get("message"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                let combined = if existing.is_empty() {
+                    summary
+                } else {
+                    format!("{existing}\n\n{summary}")
+                };
+                obj.insert("content".to_string(), Value::String(combined));
+            }
+            let attachment_context = format_attachments_prompt_block(&saved_attachments);
             let selection = match ctx.chat_model_selection(&body).await {
                 Ok(selection) => selection,
                 Err(err) => return Some(db_error_response(err, &b1)),
@@ -1451,6 +1489,7 @@ async fn handle_bot_subroute(
                 if let Some(turn) = turn.as_mut() {
                     turn.model_selection = selection;
                     turn.effort_override = effort_override;
+                    turn.attachment_context = attachment_context;
                 }
                 Ok((payload, turn))
             })

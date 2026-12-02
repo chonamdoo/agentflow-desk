@@ -24,6 +24,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.ArrowUpward
@@ -57,6 +58,7 @@ import com.agentflow.mobile.core.designsystem.components.AgentFlowModalBottomShe
 import com.agentflow.mobile.core.designsystem.components.BackHeader
 import com.agentflow.mobile.core.designsystem.components.sheetScrollBarrier
 import com.agentflow.mobile.core.designsystem.components.BotToolActivityStrip
+import com.agentflow.mobile.core.designsystem.components.CopyTextButton
 import com.agentflow.mobile.core.designsystem.components.DangerActionButton
 import com.agentflow.mobile.core.designsystem.components.DsCard
 import com.agentflow.mobile.core.designsystem.components.EmptyStateCard
@@ -536,11 +538,13 @@ private fun RoomMessageRow(
                         )
                         .padding(horizontal = 14.dp, vertical = 10.dp),
                 ) {
-                    Text(
-                        text = annotated,
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = tokens.fg,
-                    )
+                    SelectionContainer {
+                        Text(
+                            text = annotated,
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = tokens.fg,
+                        )
+                    }
                 }
             }
         }
@@ -590,13 +594,18 @@ private fun RoomMessageRow(
                             }
                         }
                     }
+                    if (message.content.isNotBlank()) {
+                        CopyTextButton(text = message.content)
+                    }
                 }
                 if (message.content.isNotBlank()) {
-                    Text(
-                        text = message.content,
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = tokens.fg,
-                    )
+                    SelectionContainer {
+                        Text(
+                            text = message.content,
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = tokens.fg,
+                        )
+                    }
                 }
                 BotToolActivityStrip(activities = message.toolEvents)
                 if (!message.handoffTo.isNullOrBlank()) {

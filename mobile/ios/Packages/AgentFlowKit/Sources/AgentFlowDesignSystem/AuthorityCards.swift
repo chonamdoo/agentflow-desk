@@ -124,6 +124,9 @@ public struct BotProseCard: View {
                     .tracking(0.6)
                     .foregroundStyle(palette.fg4)
                 Spacer(minLength: 0)
+                if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    CopyTextButton(text: text)
+                }
             }
 
             if let fallbackNotice {
@@ -137,6 +140,7 @@ public struct BotProseCard: View {
                 .lineSpacing(4)
                 .foregroundStyle(palette.fg3)
                 .frame(maxWidth: .infinity, alignment: .leading)
+                .textSelection(.enabled)
 
             if !toolEvents.isEmpty {
                 BotToolActivityStrip(activities: toolEvents)
@@ -151,5 +155,52 @@ public struct BotProseCard: View {
                 style: StrokeStyle(lineWidth: 1, dash: [5, 4])
             )
         )
+    }
+}
+
+public struct CopyTextButton: View {
+    @Environment(\.colorScheme) private var colorScheme
+    @State private var copied = false
+    private let text: String
+
+    public init(text: String) {
+        self.text = text
+    }
+
+    public var body: some View {
+        let palette = AgentFlowPalette.resolved(for: colorScheme)
+        let shape = RoundedRectangle(cornerRadius: AgentFlowRadius.sm, style: .continuous)
+        Button {
+            copyToPasteboard(text)
+            copied = true
+            Task { @MainActor in
+                try? await Task.sleep(for: .milliseconds(1800))
+                copied = false
+            }
+        } label: {
+            Text(copied ? "복사됨" : "복사")
+                .font(AgentFlowFont.xxxs.weight(.semibold))
+                .foregroundStyle(copied ? palette.done : palette.fg2)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4)
+                .background(shape.fill(palette.s2))
+                .overlay(
+                    shape.strokeBorder(
+                        copied ? palette.done.opacity(0.45) : palette.line,
+                        lineWidth: 1
+                    )
+                )
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(copied ? "복사됨" : "복사")
+    }
+
+    private func copyToPasteboard(_ value: String) {
+        #if canImport(UIKit)
+        UIPasteboard.general.string = value
+        #elseif canImport(AppKit)
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(value, forType: .string)
+        #endif
     }
 }

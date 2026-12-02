@@ -3,6 +3,7 @@ package com.agentflow.mobile.viewmodel
 import androidx.compose.runtime.Immutable
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.agentflow.mobile.core.model.ChatAttachmentDraft
 import com.agentflow.mobile.core.model.ChatModelOption
 import com.agentflow.mobile.core.model.ProjectSessionDetail
 import com.agentflow.mobile.core.model.ProjectSessionMessage
@@ -12,6 +13,7 @@ import dagger.hilt.android.lifecycle.HiltViewModel
 import javax.inject.Inject
 import kotlinx.collections.immutable.ImmutableList
 import kotlinx.collections.immutable.persistentListOf
+import kotlinx.collections.immutable.toImmutableList
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
@@ -30,6 +32,7 @@ data class ProjectSessionUiState(
     val session: ProjectSessionSummary? = null,
     val messages: ImmutableList<ProjectSessionMessage> = persistentListOf(),
     val inputText: String = "",
+    val attachments: ImmutableList<ChatAttachmentDraft> = persistentListOf(),
     val selectedModel: ChatModelOption? = null,
     val isLoading: Boolean = false,
     val isSending: Boolean = false,
@@ -123,7 +126,36 @@ class ProjectSessionViewModel internal constructor(
     }
 
     fun editInput(text: String) {
-        mutableState.value = mutableState.value.copy(inputText = text)
+        mutableState.value = mutableState.value.copy(inputText = text, errorMessage = null)
+    }
+
+    fun addAttachment(attachment: ChatAttachmentDraft) {
+        val current = mutableState.value
+        if (current.attachments.size >= ChatAttachmentDraft.MAX_ATTACHMENTS) {
+            mutableState.value = current.copy(errorMessage = "첨부 파일은 최대 ${ChatAttachmentDraft.MAX_ATTACHMENTS}개까지 보낼 수 있습니다.")
+            return
+        }
+        val nextTotal = current.attachments.sumOf { it.sizeBytes } + attachment.sizeBytes
+        if (nextTotal > ChatAttachmentDraft.MAX_TOTAL_BYTES) {
+            mutableState.value = current.copy(errorMessage = "전체 첨부 용량은 최대 12MB까지 보낼 수 있습니다.")
+            return
+        }
+        mutableState.value = current.copy(
+            attachments = (current.attachments + attachment).toImmutableList(),
+            errorMessage = null,
+        )
+    }
+
+    fun removeAttachment(attachmentId: String) {
+        val current = mutableState.value
+        mutableState.value = current.copy(
+            attachments = current.attachments.filterNot { it.id == attachmentId }.toImmutableList(),
+            errorMessage = null,
+        )
+    }
+
+    fun reportAttachmentError(message: String) {
+        mutableState.value = mutableState.value.copy(errorMessage = message)
     }
 
     fun refresh() {
@@ -136,20 +168,23 @@ class ProjectSessionViewModel internal constructor(
         val current = mutableState.value
         val sentSessionId = current.sessionId
         val sentText = current.inputText.trim()
-        if (sentSessionId.isBlank() || sentText.isEmpty() || current.isSending) return
+        val sentAttachments = current.attachments
+        if (sentSessionId.isBlank() || (sentText.isEmpty() && sentAttachments.isEmpty()) || current.isSending) return
 
         val sendId = ++nextSendId
         activeSendId = sendId
         mutableState.value = current.copy(isSending = true, errorMessage = null)
         viewModelScope.launch {
-            repository.sendMessage(sentSessionId, sentText, current.selectedModel)
+            repository.sendMessage(sentSessionId, sentText, current.selectedModel, sentAttachments)
                 .onSuccess {
                     val latest = mutableState.value
                     if (latest.sessionId == sentSessionId && activeSendId == sendId) {
                         activeSendId = null
                         val shouldClearInput = latest.inputText.trim() == sentText
+                        val sentIds = sentAttachments.mapTo(mutableSetOf()) { it.id }
                         mutableState.value = latest.copy(
                             inputText = if (shouldClearInput) "" else latest.inputText,
+                            attachments = latest.attachments.filterNot { it.id in sentIds }.toImmutableList(),
                             isSending = false,
                             errorMessage = null,
                         )

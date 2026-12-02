@@ -655,8 +655,16 @@ data class ChatModelSelectionDto(
 )
 
 @Serializable
+data class ChatAttachmentUploadDto(
+    val name: String,
+    val mimeType: String,
+    val dataBase64: String,
+)
+
+@Serializable
 data class SendMessageInputDto(
     val text: String,
+    val attachments: List<ChatAttachmentUploadDto>? = null,
 )
 
 @Serializable
@@ -882,6 +890,7 @@ data class BotChatSendRequestDto(
     val conversationId: String? = null,
     val clientMessageId: String? = null,
     val modelSelection: ChatModelSelectionDto? = null,
+    val attachments: List<ChatAttachmentUploadDto>? = null,
 )
 
 @Serializable

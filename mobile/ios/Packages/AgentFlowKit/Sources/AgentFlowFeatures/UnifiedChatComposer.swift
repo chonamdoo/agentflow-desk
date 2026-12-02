@@ -1,6 +1,11 @@
 import AgentFlowDesignSystem
 import AgentFlowDomain
 import SwiftUI
+import UniformTypeIdentifiers
+#if os(iOS)
+import PhotosUI
+import UIKit
+#endif
 
 struct UnifiedComposerModelConfig {
     let repository: any ComposerModelRepository
@@ -28,6 +33,12 @@ struct UnifiedChatComposer: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.scenePhase) private var scenePhase
     @StateObject private var voiceController = ComposerVoiceController()
+    @State private var showCameraSheet = false
+    @State private var showPhotosPicker = false
+    @State private var showFileImporter = false
+    #if os(iOS)
+    @State private var selectedPhotoItem: PhotosPickerItem?
+    #endif
     @Binding var text: String
     let placeholder: String
     let isSending: Bool
@@ -36,6 +47,8 @@ struct UnifiedChatComposer: View {
     var isFocused: FocusState<Bool>.Binding
     let quickActions: [HomeComposerQuickAction]
     let onQuickAction: ((HomeComposerQuickAction.Destination) -> Void)?
+    let attachments: Binding<[ChatAttachmentDraft]>?
+    let onAttachmentError: ((String) -> Void)?
     let modelConfig: UnifiedComposerModelConfig?
     let textFieldIdentifier: String
     let sendButtonIdentifier: String
@@ -51,6 +64,8 @@ struct UnifiedChatComposer: View {
         isFocused: FocusState<Bool>.Binding,
         quickActions: [HomeComposerQuickAction] = [],
         onQuickAction: ((HomeComposerQuickAction.Destination) -> Void)? = nil,
+        attachments: Binding<[ChatAttachmentDraft]>? = nil,
+        onAttachmentError: ((String) -> Void)? = nil,
         modelConfig: UnifiedComposerModelConfig? = nil,
         textFieldIdentifier: String = "composer-field",
         sendButtonIdentifier: String = "composer-send",
@@ -65,6 +80,8 @@ struct UnifiedChatComposer: View {
         self.isFocused = isFocused
         self.quickActions = quickActions
         self.onQuickAction = onQuickAction
+        self.attachments = attachments
+        self.onAttachmentError = onAttachmentError
         self.modelConfig = modelConfig
         self.textFieldIdentifier = textFieldIdentifier
         self.sendButtonIdentifier = sendButtonIdentifier
@@ -94,6 +111,46 @@ struct UnifiedChatComposer: View {
                     VoiceListeningStrip(onStop: { voiceController.stopListening() })
                 }
 
+                if let attachmentsBinding = attachments, !attachmentsBinding.wrappedValue.isEmpty {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: AgentFlowSpace.u2) {
+                            ForEach(attachmentsBinding.wrappedValue) { item in
+                                HStack(spacing: 6) {
+                                    Image(systemName: item.isImage ? "photo" : "doc")
+                                        .font(.system(size: 12, weight: .medium))
+                                        .foregroundStyle(palette.fg2)
+                                    Text(item.name)
+                                        .font(AgentFlowFont.xxs)
+                                        .foregroundStyle(palette.fg)
+                                        .lineLimit(1)
+                                        .frame(maxWidth: 150, alignment: .leading)
+                                    Button {
+                                        attachmentsBinding.wrappedValue.removeAll { $0.id == item.id }
+                                    } label: {
+                                        Image(systemName: "xmark")
+                                            .font(.system(size: 10, weight: .bold))
+                                            .foregroundStyle(palette.fg3)
+                                    }
+                                    .buttonStyle(.plain)
+                                    .accessibilityLabel("첨부 삭제")
+                                }
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 6)
+                                .background(
+                                    RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous)
+                                        .fill(chipFill)
+                                )
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous)
+                                        .strokeBorder(palette.line, lineWidth: 1)
+                                )
+                            }
+                        }
+                        .padding(.horizontal, AgentFlowSpace.u1)
+                        .padding(.top, 2)
+                    }
+                }
+
                 TextField(placeholder, text: $text, axis: .vertical)
                     .focused(isFocused)
                     .lineLimit(1...4)
@@ -113,13 +170,39 @@ struct UnifiedChatComposer: View {
                     .accessibilityIdentifier(textFieldIdentifier)
 
                 HStack(spacing: AgentFlowSpace.u2) {
-                    if !quickActions.isEmpty, let onQuickAction {
+                    if (!quickActions.isEmpty && onQuickAction != nil) || (attachments != nil && !isInputDisabled) {
                         Menu {
-                            ForEach(quickActions) { item in
+                            if attachments != nil && !isInputDisabled {
+                                #if os(iOS)
+                                if CameraImagePickerSheet.isCameraAvailable {
+                                    Button {
+                                        showCameraSheet = true
+                                    } label: {
+                                        Label("카메라 촬영", systemImage: "camera")
+                                    }
+                                }
                                 Button {
-                                    onQuickAction(item.destination)
+                                    showPhotosPicker = true
                                 } label: {
-                                    Label(item.title, systemImage: item.systemImage)
+                                    Label("사진 선택", systemImage: "photo.on.rectangle")
+                                }
+                                #endif
+                                Button {
+                                    showFileImporter = true
+                                } label: {
+                                    Label("파일 선택", systemImage: "paperclip")
+                                }
+                            }
+                            if !quickActions.isEmpty, let onQuickAction {
+                                if attachments != nil && !isInputDisabled {
+                                    Divider()
+                                }
+                                ForEach(quickActions) { item in
+                                    Button {
+                                        onQuickAction(item.destination)
+                                    } label: {
+                                        Label(item.title, systemImage: item.systemImage)
+                                    }
                                 }
                             }
                         } label: {
@@ -135,8 +218,8 @@ struct UnifiedChatComposer: View {
                                 .frame(minWidth: 44, minHeight: 44)
                                 .contentShape(Circle())
                         }
-                        .accessibilityLabel("빠른 작업 메뉴")
-                        .accessibilityIdentifier("home-composer-plus")
+                        .accessibilityLabel(attachments != nil ? "첨부 및 빠른 작업" : "빠른 작업 메뉴")
+                        .accessibilityIdentifier(attachments != nil ? "composer-plus" : "home-composer-plus")
                     }
 
                     if let modelConfig {
@@ -220,11 +303,117 @@ struct UnifiedChatComposer: View {
         .onDisappear {
             voiceController.stopListening()
         }
+        #if os(iOS)
+        .sheet(isPresented: $showCameraSheet) {
+            CameraImagePickerSheet(
+                onImageCaptured: { image in
+                    showCameraSheet = false
+                    handleCapturedCameraImage(image)
+                },
+                onCancel: {
+                    showCameraSheet = false
+                }
+            )
+            .ignoresSafeArea()
+        }
+        .photosPicker(
+            isPresented: $showPhotosPicker,
+            selection: $selectedPhotoItem,
+            matching: .images
+        )
+        .onChange(of: selectedPhotoItem) { _, nextItem in
+            guard let nextItem else { return }
+            selectedPhotoItem = nil
+            Task {
+                await handlePickedPhoto(nextItem)
+            }
+        }
+        #endif
+        .fileImporter(
+            isPresented: $showFileImporter,
+            allowedContentTypes: [.image, .pdf, .plainText, .json, .commaSeparatedText],
+            allowsMultipleSelection: false
+        ) { result in
+            handleImportedFile(result)
+        }
     }
 
     private func submitWithVoiceStop() {
         guard canSend else { return }
         voiceController.stopListening()
         onSubmit()
+    }
+
+    private func appendDraft(_ draft: ChatAttachmentDraft) {
+        guard let attachmentsBinding = attachments else { return }
+        switch ChatAttachmentNormalizer.append(draft, to: attachmentsBinding.wrappedValue) {
+        case .success(let updated):
+            attachmentsBinding.wrappedValue = updated
+        case .failure(let error):
+            onAttachmentError?(error.localizedDescription)
+        }
+    }
+
+    #if os(iOS)
+    private func handleCapturedCameraImage(_ image: UIImage) {
+        guard let jpeg = ChatAttachmentNormalizer.encodeBoundedJPEG(image) else {
+            onAttachmentError?("촬영한 사진을 처리하지 못했습니다.")
+            return
+        }
+        let stamp = Int(Date().timeIntervalSince1970)
+        switch ChatAttachmentNormalizer.makeDraft(data: jpeg, fileName: "camera_\(stamp).jpg", mimeType: "image/jpeg") {
+        case .success(let draft):
+            appendDraft(draft)
+        case .failure(let error):
+            onAttachmentError?(error.localizedDescription)
+        }
+    }
+
+    @MainActor
+    private func handlePickedPhoto(_ item: PhotosPickerItem) async {
+        do {
+            guard let data = try await item.loadTransferable(type: Data.self) else {
+                onAttachmentError?("선택한 사진을 불러오지 못했습니다.")
+                return
+            }
+            let mime = item.supportedContentTypes.first?.preferredMIMEType ?? "image/jpeg"
+            let ext = item.supportedContentTypes.first?.preferredFilenameExtension ?? "jpg"
+            let name = "photo_\(Int(Date().timeIntervalSince1970)).\(ext)"
+            switch ChatAttachmentNormalizer.makeDraft(data: data, fileName: name, mimeType: mime) {
+            case .success(let draft):
+                appendDraft(draft)
+            case .failure(let error):
+                onAttachmentError?(error.localizedDescription)
+            }
+        } catch {
+            onAttachmentError?("선택한 사진을 불러오지 못했습니다.")
+        }
+    }
+    #endif
+
+    private func handleImportedFile(_ result: Result<[URL], any Error>) {
+        switch result {
+        case .failure:
+            onAttachmentError?("파일을 불러오지 못했습니다.")
+        case .success(let urls):
+            guard let url = urls.first else { return }
+            let accessed = url.startAccessingSecurityScopedResource()
+            defer {
+                if accessed { url.stopAccessingSecurityScopedResource() }
+            }
+            do {
+                let data = try Data(contentsOf: url)
+                let mime = ChatAttachmentNormalizer.inferMimeType(for: url)
+                let name = url.lastPathComponent.isEmpty ? "file.txt" : url.lastPathComponent
+                switch ChatAttachmentNormalizer.makeDraft(data: data, fileName: name, mimeType: mime) {
+                case .success(let draft):
+                    appendDraft(draft)
+                case .failure(let error):
+                    onAttachmentError?(error.localizedDescription)
+                }
+            } catch {
+                onAttachmentError?("선택한 파일을 읽지 못했습니다.")
+            }
+        }
     }
 }

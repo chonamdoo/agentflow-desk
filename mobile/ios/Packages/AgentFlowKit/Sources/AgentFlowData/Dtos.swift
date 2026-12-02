@@ -452,18 +452,37 @@ public struct SessionDetailResponseDTO: Decodable, Sendable {
     public let items: [SessionItemDTO]?
 }
 
+public struct ChatAttachmentUploadDTO: Encodable, Sendable {
+    public let name: String
+    public let mimeType: String
+    public let dataBase64: String
+
+    public init(_ draft: ChatAttachmentDraft) {
+        self.name = draft.name
+        self.mimeType = draft.mimeType
+        self.dataBase64 = draft.dataBase64
+    }
+}
+
 public struct SendSessionMessageRequestDTO: Encodable, Sendable {
     public struct InputDTO: Encodable, Sendable {
         public let text: String
+        public let attachments: [ChatAttachmentUploadDTO]?
     }
     public let input: InputDTO
     public let whenBusy: String
 
     let modelSelection: ComposerSelectionDTO?
 
-    public init(text: String, whenBusy: String = "queue", model: ComposerModel? = nil) {
+    public init(
+        text: String,
+        whenBusy: String = "queue",
+        model: ComposerModel? = nil,
+        attachments: [ChatAttachmentDraft] = []
+    ) {
         self.modelSelection = model.map(ComposerSelectionDTO.init)
-        self.input = InputDTO(text: text)
+        let encodedAttachments = attachments.isEmpty ? nil : attachments.map(ChatAttachmentUploadDTO.init)
+        self.input = InputDTO(text: text, attachments: encodedAttachments)
         self.whenBusy = whenBusy
     }
 }
@@ -516,6 +535,7 @@ struct BotChatRequest: Encodable {
     let content: String
     let clientMessageId: String
     let modelSelection: ComposerSelectionDTO?
+    let attachments: [ChatAttachmentUploadDTO]?
 }
 
 struct BotChatReceipt: Decodable {

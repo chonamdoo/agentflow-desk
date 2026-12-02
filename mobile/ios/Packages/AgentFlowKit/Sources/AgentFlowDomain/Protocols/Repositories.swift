@@ -59,6 +59,12 @@ public protocol BotRepository: Sendable {
     func fetchRooms() async throws -> [RoomSummary]
     func fetchDeliverables(botId: String) async throws -> [DeliverableReceipt]
     func fetchRunDiff(runId: String) async throws -> [DiffFile]
+    func sendBotPrompt(
+        botId: String,
+        prompt: String,
+        model: ComposerModel?,
+        attachments: [ChatAttachmentDraft]
+    ) async throws -> String?
     func sendBotPrompt(botId: String, prompt: String, model: ComposerModel?) async throws -> String?
     /// Submits a bot-drawn form. The server answers with the pending approval it created.
     func submitGenUi(botId: String, blockId: String, values: [String: String]) async throws -> GenUiSubmission
@@ -113,6 +119,15 @@ public protocol BotRepository: Sendable {
 }
 
 public extension BotRepository {
+    func sendBotPrompt(
+        botId: String,
+        prompt: String,
+        model: ComposerModel?,
+        attachments: [ChatAttachmentDraft]
+    ) async throws -> String? {
+        try await sendBotPrompt(botId: botId, prompt: prompt, model: model)
+    }
+
     func fetchMcpInstalls() async throws -> [McpInstallSummary] {
         []
     }
@@ -270,6 +285,23 @@ public protocol ProjectRepository: Sendable {
     func sendOrchestratorPrompt(_ prompt: String, model: ComposerModel?) async throws -> OrchestratorPromptReceipt
     func fetchSessionDetail(sessionId: String) async throws -> ProjectSessionDetail
     func sendSessionMessage(sessionId: String, text: String, model: ComposerModel?) async throws -> String
+    func sendSessionMessage(
+        sessionId: String,
+        text: String,
+        model: ComposerModel?,
+        attachments: [ChatAttachmentDraft]
+    ) async throws -> String
+}
+
+public extension ProjectRepository {
+    func sendSessionMessage(
+        sessionId: String,
+        text: String,
+        model: ComposerModel?,
+        attachments: [ChatAttachmentDraft]
+    ) async throws -> String {
+        try await sendSessionMessage(sessionId: sessionId, text: text, model: model)
+    }
 }
 
 public protocol EstopRepository: Sendable {

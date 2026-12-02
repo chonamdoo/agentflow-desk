@@ -14,6 +14,9 @@ use hyper::Response;
 use serde_json::{Value, json};
 use tokio::process::Command;
 
+use crate::chat_attachments::{
+    AttachmentError, format_attachments_prompt_block, ingest_chat_attachments,
+};
 use crate::routes_batch1::{db_error_response, parse_query_map, run_db};
 use crate::routes_batch3::Batch3Context;
 use crate::routes_batch4::sync_db_events_and_notify;
@@ -62,13 +65,57 @@ fn extract_prompt_text(body: &Value) -> Option<String> {
     }
 }
 
+enum SessionTurnDispatchError {
+    Db(DbError),
+    Attachment(AttachmentError),
+}
+
+impl From<DbError> for SessionTurnDispatchError {
+    fn from(value: DbError) -> Self {
+        Self::Db(value)
+    }
+}
+
+fn session_turn_error_response(
+    ctx: &Batch3Context<'_>,
+    err: SessionTurnDispatchError,
+    b1: &crate::routes_batch1::Batch1Context<'_>,
+) -> Response<Full<Bytes>> {
+    match err {
+        SessionTurnDispatchError::Db(db_err) => db_error_response(db_err, b1),
+        SessionTurnDispatchError::Attachment(att_err) => {
+            ctx.err(att_err.status, att_err.code, &att_err.message)
+        }
+    }
+}
+
 async fn dispatch_session_turn_action(
     ctx: &Batch3Context<'_>,
     sid: String,
     action: String,
-    body: Value,
-) -> Result<Value, DbError> {
+    raw_body: Value,
+) -> Result<Value, SessionTurnDispatchError> {
     let is_control = matches!(action.as_str(), "interrupt" | "stop" | "compact");
+    let (body, saved_attachments) = if action == "messages" {
+        let data_dir = ctx.data_dir.to_path_buf();
+        let sid_att = sid.clone();
+        match tokio::task::spawn_blocking(move || {
+            ingest_chat_attachments(&data_dir, "sessions", &sid_att, &raw_body)
+        })
+        .await
+        {
+            Ok(Ok(pair)) => pair,
+            Ok(Err(err)) => return Err(SessionTurnDispatchError::Attachment(err)),
+            Err(err) => {
+                return Err(SessionTurnDispatchError::Db(DbError::Io(
+                    std::io::Error::other(err.to_string()),
+                )));
+            }
+        }
+    } else {
+        (raw_body, Vec::new())
+    };
+    let attachment_prompt_block = format_attachments_prompt_block(&saved_attachments);
     let selection = if action == "messages" {
         ctx.chat_model_selection(&body).await?
     } else {
@@ -109,8 +156,11 @@ async fn dispatch_session_turn_action(
         let is_duplicate = val.get("duplicate").and_then(Value::as_bool) == Some(true);
         if !is_duplicate
             && !matches!(act.as_str(), "interrupt" | "stop" | "compact")
-            && let Some(prompt) = extract_prompt_text(&body)
+            && let Some(mut prompt) = extract_prompt_text(&body)
         {
+            if let Some(block) = attachment_prompt_block.as_deref() {
+                prompt = format!("{prompt}\n\n{block}");
+            }
             let session = db.get_session(&sid_c)?;
             let thread_id = val
                 .get("threadId")
@@ -432,7 +482,7 @@ pub async fn handle(
                         Ok(val) => {
                             json_response_opts(StatusCode::OK, &val, ctx.csp_host, ctx.skip_csp)
                         }
-                        Err(err) => db_error_response(err, &b1),
+                        Err(err) => session_turn_error_response(ctx, err, &b1),
                     },
                 );
             }
@@ -820,7 +870,7 @@ async fn handle_orchestration(
         return Some(
             match dispatch_session_turn_action(ctx, session.id, "messages".to_string(), body).await {
                 Ok(v) => json_response_opts(StatusCode::OK, &v, ctx.csp_host, ctx.skip_csp),
-                Err(err) => db_error_response(err, &b1),
+                Err(err) => session_turn_error_response(ctx, err, &b1),
             },
         );
     }
@@ -915,7 +965,7 @@ async fn handle_orchestration(
                     .await
                 {
                     Ok(v) => json_response_opts(StatusCode::OK, &v, ctx.csp_host, ctx.skip_csp),
-                    Err(err) => db_error_response(err, &b1),
+                    Err(err) => session_turn_error_response(ctx, err, &b1),
                 },
             );
         }

@@ -4,6 +4,7 @@ import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
@@ -15,6 +16,8 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
@@ -22,6 +25,9 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.ArrowUpward
+import androidx.compose.material.icons.rounded.AttachFile
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -43,7 +49,9 @@ import androidx.compose.ui.unit.dp
 import com.agentflow.mobile.core.designsystem.components.innerTopHighlight
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowMotion
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
+import com.agentflow.mobile.core.model.ChatAttachmentDraft
 import com.agentflow.mobile.core.model.ChatModelOption
 
 @Composable
@@ -64,6 +72,8 @@ internal fun UnifiedChatComposer(
     onLoadModels: (suspend (String) -> Result<List<ChatModelOption>>)? = null,
     onSelectModel: ((ChatModelOption?) -> Unit)? = null,
     voiceController: VoiceInputController? = null,
+    attachments: List<ChatAttachmentDraft> = emptyList(),
+    onRemoveAttachment: ((String) -> Unit)? = null,
     errorBanner: (@Composable () -> Unit)? = null,
 ) {
     val tokens = AgentFlowTokens.colors
@@ -121,6 +131,23 @@ internal fun UnifiedChatComposer(
                 visible = activeVoice.state.isListening,
                 onStop = activeVoice::stopListening,
             )
+            if (attachments.isNotEmpty()) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState())
+                        .padding(vertical = 2.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    attachments.forEach { attachment ->
+                        ComposerAttachmentChip(
+                            attachment = attachment,
+                            onRemove = onRemoveAttachment?.let { remove -> { remove(attachment.id) } },
+                        )
+                    }
+                }
+            }
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -268,6 +295,60 @@ private fun PlusActionButton(onClick: () -> Unit) {
                 tint = tokens.fg2,
                 modifier = Modifier.size(18.dp),
             )
+        }
+    }
+}
+
+@Composable
+private fun ComposerAttachmentChip(
+    attachment: ChatAttachmentDraft,
+    onRemove: (() -> Unit)?,
+) {
+    val tokens = AgentFlowTokens.colors
+    val shape = RoundedCornerShape(AgentFlowRadius.md)
+    Row(
+        modifier = Modifier
+            .clip(shape)
+            .background(tokens.s3, shape)
+            .border(1.dp, tokens.line, shape)
+            .padding(
+                start = 10.dp,
+                end = if (onRemove != null) 0.dp else 10.dp,
+                top = if (onRemove != null) 0.dp else 6.dp,
+                bottom = if (onRemove != null) 0.dp else 6.dp,
+            ),
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Icon(
+            imageVector = if (attachment.isImage) Icons.Rounded.Image else Icons.Rounded.AttachFile,
+            contentDescription = null,
+            tint = tokens.fg2,
+            modifier = Modifier.size(14.dp),
+        )
+        Text(
+            text = attachment.name,
+            style = MaterialTheme.typography.labelMedium,
+            color = tokens.fg,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.widthIn(max = 160.dp),
+        )
+        if (onRemove != null) {
+            Box(
+                modifier = Modifier
+                    .size(44.dp)
+                    .clip(CircleShape)
+                    .clickable(role = Role.Button, onClickLabel = "첨부 삭제", onClick = onRemove),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Close,
+                    contentDescription = "첨부 삭제",
+                    tint = tokens.fg3,
+                    modifier = Modifier.size(16.dp),
+                )
+            }
         }
     }
 }

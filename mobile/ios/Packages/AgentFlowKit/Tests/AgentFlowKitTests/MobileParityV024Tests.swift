@@ -966,7 +966,7 @@ final class MobileParityV024Tests: XCTestCase {
             runId: nil,
             chatMessages: [chatMsg],
             hasPendingApproval: false,
-            onSendPrompt: { _, _ in },
+            onSendPrompt: { _, _, _ in },
             onSubmitForm: { _, _ in },
             onOpenApproval: { _ in },
             onOpenApprovals: {}

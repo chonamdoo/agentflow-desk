@@ -4,6 +4,7 @@ pub const DEFAULT_API_BODY_LIMIT_BYTES: usize = 1024 * 1024;
 pub const AUTOMATION_IMPORT_BODY_LIMIT_BYTES: usize = 2 * 1024 * 1024;
 pub const FILE_WRITE_BODY_LIMIT_BYTES: usize = 4 * 1024 * 1024;
 pub const QA_ARTIFACT_UPLOAD_BODY_LIMIT_BYTES: usize = 20 * 1024 * 1024;
+pub const BOT_ATTACHMENT_API_BODY_LIMIT_BYTES: usize = 20 * 1024 * 1024;
 pub const AUDIO_UPLOAD_BODY_LIMIT_BYTES: usize = 27 * 1024 * 1024;
 pub const ATTACHMENT_API_BODY_LIMIT_BYTES: usize = 64 * 1024 * 1024;
 
@@ -60,6 +61,15 @@ pub fn resolve_api_body_limit(method: &Method, pathname: &str) -> usize {
         )
     {
         return AUTOMATION_IMPORT_BODY_LIMIT_BYTES;
+    }
+
+    if *method == Method::POST
+        && matches!(
+            segments.as_slice(),
+            ["bots", _, "messages"] | ["bots", "rooms", _, "messages"]
+        )
+    {
+        return BOT_ATTACHMENT_API_BODY_LIMIT_BYTES;
     }
 
     let is_attachment_route = (*method == Method::POST
