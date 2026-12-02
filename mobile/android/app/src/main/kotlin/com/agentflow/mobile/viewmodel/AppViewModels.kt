@@ -447,6 +447,7 @@ class BotLiveViewModel @Inject constructor(
     private var historyJob: Job? = null
     private var attachedRunId: String? = null
     private var botGeneration = 0L
+    private var loadHistoryGeneration = 0L
     private data class PendingReplyRefresh(
         val conversationId: String?,
         val contentRevision: Long?,
@@ -493,6 +494,7 @@ class BotLiveViewModel @Inject constructor(
         attachedRunId = bot.activeRunId
         if (!sameBot) {
             botGeneration++
+            loadHistoryGeneration++
             refreshedReplies.clear()
             replyRefreshJob?.cancel()
             replyRefreshJob = null
@@ -581,8 +583,12 @@ class BotLiveViewModel @Inject constructor(
         terminalRevisions: Map<String, Long?> = emptyMap(),
     ) {
         val generation = botGeneration
+        val requestHistoryGeneration = ++loadHistoryGeneration
         val result = botChat.loadMessages(botId, conversationId)
-        if (generation != botGeneration || mutableState.value.bot?.botId != botId) return
+        if (generation != botGeneration ||
+            requestHistoryGeneration != loadHistoryGeneration ||
+            mutableState.value.bot?.botId != botId
+        ) return
         result.onSuccess { thread ->
             val currentConvId = mutableState.value.conversationId?.trim()?.takeIf { it.isNotEmpty() }
             val resolvedConvId = com.agentflow.mobile.domain.mvi.resolveActiveConversationId(
@@ -780,6 +786,12 @@ class BotLiveViewModel @Inject constructor(
             botChat.sendMessage(botId, trimmed, conversationId, composer.selectedModel, composer.attachments)
                 .onSuccess { result ->
                     if (generation != botGeneration) return@onSuccess
+                    val incomingConvId = result.conversationId?.trim()?.takeIf { it.isNotEmpty() }
+                    val currentConvId = mutableState.value.conversationId?.trim()?.takeIf { it.isNotEmpty() }
+                    if (incomingConvId != null && incomingConvId != currentConvId) {
+                        loadHistoryGeneration++
+                        refreshedReplies.clear()
+                    }
                     val appended = listOfNotNull(result.userMessage, result.assistantMessage)
                         .filterNot { isAlreadyRefreshed(it.messageId, it.contentRevision) }
                     mutableState.value = BotLiveReducer.reduce(

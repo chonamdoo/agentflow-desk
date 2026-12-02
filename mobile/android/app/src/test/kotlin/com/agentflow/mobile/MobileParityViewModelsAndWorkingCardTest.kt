@@ -319,6 +319,107 @@ class MobileParityViewModelsAndWorkingCardTest {
     }
 
     @Test
+    fun botLiveViewModelDiscardsLateLoadHistoryResponseAfterNewerConversationOrLoad() = runTest(mainDispatcher) {
+        val signals = MutableSharedFlow<AgUiStreamSignal>(extraBufferCapacity = 16)
+        val events = MutableSharedFlow<DeskRealtimeEvent>(extraBufferCapacity = 16)
+        val bot = sampleBot()
+        val staleInitialLoad = CompletableDeferred<BotChatThread>()
+        val convAMsg = BotChatMessage(
+            messageId = "m-conv-a",
+            conversationId = "conv-a",
+            seq = 1,
+            role = BotChatRole.ASSISTANT,
+            content = "지연 도착한 이전 대화 A 응답",
+            createdAtEpochMs = 1_000L,
+            contentRevision = 2L,
+        )
+        val convBUser = BotChatMessage(
+            messageId = "m-conv-b-user",
+            conversationId = "conv-b",
+            seq = 1,
+            role = BotChatRole.USER,
+            content = "새 대화 B 질문",
+            createdAtEpochMs = 5_000L,
+            contentRevision = 1L,
+        )
+        val convBReply = BotChatMessage(
+            messageId = "m-conv-b-reply",
+            conversationId = "conv-b",
+            seq = 2,
+            role = BotChatRole.ASSISTANT,
+            content = "새 대화 B 응답",
+            createdAtEpochMs = 6_000L,
+            contentRevision = 1L,
+        )
+        var loadCallIndex = 0
+        val repo = object : BotChatRepository by FakeBotChatRepo {
+            override suspend fun loadMessages(botId: String, conversationId: String?): Result<BotChatThread> {
+                loadCallIndex++
+                return if (loadCallIndex == 1) {
+                    Result.success(staleInitialLoad.await())
+                } else {
+                    Result.success(BotChatThread("conv-b", listOf(convBUser, convBReply)))
+                }
+            }
+
+            override suspend fun sendMessage(
+                botId: String,
+                prompt: String,
+                conversationId: String?,
+                selection: ChatModelOption?,
+                attachments: List<com.agentflow.mobile.core.model.ChatAttachmentDraft>,
+            ): Result<BotChatSendResult> = Result.success(
+                BotChatSendResult(
+                    conversationId = "conv-b",
+                    userMessage = convBUser,
+                    assistantMessage = null,
+                ),
+            )
+        }
+        val vm = BotLiveViewModel(
+            observeBotLiveRun = ObserveBotLiveRunUseCase(object : BotStreamRepository {
+                override fun observeBotStream(botId: String, runId: String?) = signals
+            }),
+            genUi = FakeGenUiRepo,
+            botChat = repo,
+            botBrowser = FakeBotBrowserRepo,
+            botOperations = FakeBotOpsRepo(),
+            deskRealtime = object : DeskRealtimeRepository {
+                override fun observeEvents(): Flow<DeskRealtimeEvent> = events
+            },
+        )
+        vm.attach(bot)
+        runCurrent()
+        assertEquals(1, loadCallIndex)
+
+        vm.editChatInput(convBUser.content)
+        vm.sendChatMessage(bot.botId)
+        runCurrent()
+        assertEquals("conv-b", vm.state.value.conversationId)
+        assertEquals(listOf("m-conv-b-user"), vm.state.value.chatMessages.map { it.messageId })
+
+        events.emit(
+            DeskRealtimeEvent.BotChatMessageTerminal(
+                botId = bot.botId,
+                conversationId = "conv-b",
+                messageId = "m-conv-b-reply",
+                phase = "done",
+                timestampEpochMs = 6_000L,
+                contentRevision = 1L,
+            ),
+        )
+        runCurrent()
+        assertEquals(2, loadCallIndex)
+        assertEquals("conv-b", vm.state.value.conversationId)
+        assertEquals(listOf("m-conv-b-user", "m-conv-b-reply"), vm.state.value.chatMessages.map { it.messageId })
+
+        staleInitialLoad.complete(BotChatThread(null, listOf(convAMsg)))
+        runCurrent()
+        assertEquals("conv-b", vm.state.value.conversationId)
+        assertEquals(listOf("m-conv-b-user", "m-conv-b-reply"), vm.state.value.chatMessages.map { it.messageId })
+    }
+
+    @Test
     fun botLiveViewModelAppliesWsHeartbeatsAndRejectsLateHeartbeatsAfterCompletion() = runTest(mainDispatcher) {
         val streamSignals = MutableSharedFlow<AgUiStreamSignal>(extraBufferCapacity = 16)
         val realtimeFlow = MutableSharedFlow<DeskRealtimeEvent>(extraBufferCapacity = 16)
