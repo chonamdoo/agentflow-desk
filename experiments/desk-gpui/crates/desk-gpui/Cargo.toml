@@ -74,3 +74,7 @@ harness = false
 [[test]]
 name = "agent_config_scroll_layout"
 harness = false
+
+[[test]]
+name = "factory_incidents_layout"
+harness = false

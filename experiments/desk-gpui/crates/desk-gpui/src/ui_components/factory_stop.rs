@@ -31,12 +31,12 @@ pub(crate) enum StopState {
 impl StopState {
     pub(crate) fn label(self) -> &'static str {
         match self {
-            Self::Unknown => "정지 여부 확인 필요",
-            Self::Reading => "정지 설정 확인 중",
-            Self::Stopping => "정지 요청 중",
-            Self::Resuming => "해제 요청 중",
-            Self::On(_) => "자동 작업 정지 설정 켜짐",
-            Self::Off => "자동 작업 정지 설정 꺼짐",
+            Self::Unknown => "자동 실행 상태 확인 필요",
+            Self::Reading => "자동 실행 상태 확인 중",
+            Self::Stopping => "전체 멈춤 요청 중",
+            Self::Resuming => "멈춤 해제 요청 중",
+            Self::On(_) => "전체 자동 실행 멈춤 상태",
+            Self::Off => "자동 실행 켜짐",
         }
     }
 
@@ -160,10 +160,10 @@ impl FactoryStopControl {
         div().max_w_full().min_w_0().flex().flex_wrap().items_center().gap(px(space::S2U))
             .child(div().flex_shrink_0().whitespace_nowrap().text_size(px(type_scale::UI))
                 .text_color(rgb(palette.text_primary)).child(state.label()))
-            .child(button("factory-global-stop", "긴급 정지", FactoryCommand::Stop))
+            .child(button("factory-global-stop", "전체 멈춤", FactoryCommand::Stop))
             .when(state == StopState::Unknown, |d| d.child(button("factory-global-read", "상태 확인", FactoryCommand::Read)))
             .when_some(match state { StopState::On(revision) => Some(revision), _ => None }, |d, revision| {
-                d.child(button("factory-global-resume", "정지 해제", FactoryCommand::Resume(revision)))
+                d.child(button("factory-global-resume", "멈춤 해제", FactoryCommand::Resume(revision)))
             })
     }
 }
@@ -176,46 +176,49 @@ impl Render for FactoryStopControl {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-
-    fn on(revision: u64) -> Option<KillSwitchResponse> {
-        Some(KillSwitchResponse { ok: true, kill_switch: true, revision })
-    }
-
     #[test]
     fn factory_stop_requires_current_confirmation_to_resume() {
-        let mut session = StopSession::default();
+        let on = |revision: u64| {
+            Some(super::KillSwitchResponse { ok: true, kill_switch: true, revision })
+        };
+        let mut session = super::StopSession::default();
         session.reset(Some(4));
-        let initial_read = session.begin(4, FactoryCommand::Read).unwrap();
-        let stop = session.begin(4, FactoryCommand::Stop).unwrap();
-        assert_eq!(session.state, StopState::Stopping);
-        assert!(session.begin(4, FactoryCommand::Read).is_none());
+        let initial_read = session.begin(4, super::FactoryCommand::Read).unwrap();
+        let stop = session.begin(4, super::FactoryCommand::Stop).unwrap();
+        assert_eq!(session.state, super::StopState::Stopping);
+        assert!(session.begin(4, super::FactoryCommand::Read).is_none());
         assert!(!session.finish(initial_read, on(3)));
         assert!(session.finish(stop, on(4)));
-        assert!(session.begin(4, FactoryCommand::Resume(3)).is_none());
-        let resume = session.begin(4, FactoryCommand::Resume(4)).unwrap();
-        let new_stop = session.begin(4, FactoryCommand::Stop).unwrap();
+        assert!(session.begin(4, super::FactoryCommand::Resume(3)).is_none());
+        let resume = session.begin(4, super::FactoryCommand::Resume(4)).unwrap();
+        let new_stop = session.begin(4, super::FactoryCommand::Stop).unwrap();
         assert!(!session.finish(resume, None));
         assert!(session.finish(new_stop, None));
-        assert_eq!(session.state, StopState::Unknown);
-        assert!(session.begin(4, FactoryCommand::Resume(4)).is_none());
+        assert_eq!(session.state, super::StopState::Unknown);
+        assert!(session.begin(4, super::FactoryCommand::Resume(4)).is_none());
     }
 
     #[test]
     fn factory_stop_invalidates_old_controls_and_replies_on_reconnect() {
-        let mut session = StopSession::default();
+        let on = |revision: u64| {
+            Some(super::KillSwitchResponse { ok: true, kill_switch: true, revision })
+        };
+        let mut session = super::StopSession::default();
         session.reset(Some(9));
-        let stop = session.begin(9, FactoryCommand::Stop).unwrap();
+        let stop = session.begin(9, super::FactoryCommand::Stop).unwrap();
         session.reset(Some(9));
         assert!(!session.finish(stop, on(3)));
-        assert_eq!(session.state, StopState::Unknown);
-        let read = session.begin(9, FactoryCommand::Read).unwrap();
+        assert_eq!(session.state, super::StopState::Unknown);
+        let read = session.begin(9, super::FactoryCommand::Read).unwrap();
         session.reset(Some(10));
         assert!(!session.finish(read, on(8)));
-        assert!(session.begin(9, FactoryCommand::Stop).is_none());
-        assert!(session.begin(10, FactoryCommand::Resume(8)).is_none());
-        let new_read = session.begin(10, FactoryCommand::Read).unwrap();
-        assert!(session.finish(new_read, Some(KillSwitchResponse { ok: true, kill_switch: false, revision: 2 })));
-        assert_eq!(session.state, StopState::Off);
+        assert!(session.begin(9, super::FactoryCommand::Stop).is_none());
+        assert!(session.begin(10, super::FactoryCommand::Resume(8)).is_none());
+        let new_read = session.begin(10, super::FactoryCommand::Read).unwrap();
+        assert!(session.finish(
+            new_read,
+            Some(super::KillSwitchResponse { ok: true, kill_switch: false, revision: 2 })
+        ));
+        assert_eq!(session.state, super::StopState::Off);
     }
 }
