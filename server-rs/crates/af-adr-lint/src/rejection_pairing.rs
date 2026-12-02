@@ -3,7 +3,7 @@ use std::path::Path;
 
 use crate::Violation;
 use crate::diff::{DiffSource, FileDiff, FileStatus, load_source_tree_rs_files};
-use crate::lexer::{Language, LexedFile, lex_source};
+use crate::lexer::{ByteRange, Language, LexedFile, lex_source};
 use crate::text::{first_added_in_span, is_word_end, is_word_start};
 
 const DESK_SERVER_SRC_PREFIX: &str = "server-rs/crates/af-desk-server/src/";
@@ -85,7 +85,7 @@ pub fn check_rejection_test_pairing(
         if let Some(src) = content {
             diff_overlay.insert(norm_path.clone(), Some((*src).to_string()));
         }
-        if file_diff.is_binary || !is_desk_server_src(&norm_path) {
+        if file_diff.is_binary || !is_desk_server_prod_src(&norm_path) {
             continue;
         }
         let added_lines = file_diff.added_line_numbers();
@@ -127,8 +127,20 @@ fn is_desk_server_src(path: &str) -> bool {
     path.starts_with(DESK_SERVER_SRC_PREFIX) && path.ends_with(".rs")
 }
 
+fn is_desk_server_src_test_file(path: &str) -> bool {
+    is_desk_server_src(path)
+        && (path.ends_with("/tests.rs")
+            || path[DESK_SERVER_SRC_PREFIX.len()..].contains("/tests/")
+            || path[DESK_SERVER_SRC_PREFIX.len()..].starts_with("tests/"))
+}
+
+fn is_desk_server_prod_src(path: &str) -> bool {
+    is_desk_server_src(path) && !is_desk_server_src_test_file(path)
+}
+
 fn is_desk_server_test(path: &str) -> bool {
-    path.starts_with(DESK_SERVER_TESTS_PREFIX) && path.ends_with(".rs")
+    (path.starts_with(DESK_SERVER_TESTS_PREFIX) && path.ends_with(".rs"))
+        || is_desk_server_src_test_file(path)
 }
 
 fn collect_added_rejections(
@@ -138,89 +150,143 @@ fn collect_added_rejections(
     out: &mut Vec<AddedRejection>,
 ) {
     let lexed = lex_source(Language::Rust, src);
+    let const_map = collect_same_file_str_consts(&lexed);
     let bytes = lexed.code_no_strings.as_bytes();
     let mut i = 0usize;
 
     while i < bytes.len() {
-        if bytes[i] != b'.' {
+        if bytes[i] != b'(' {
             i += 1;
             continue;
         }
-        let Some(open_paren) = match_dot_err_call(bytes, i) else {
+        let open_paren = i;
+        let Some(close_paren) = find_matching_delim(bytes, open_paren, b'(', b')') else {
             i += 1;
             continue;
         };
-        let Some(close_paren) = find_matching_paren(bytes, open_paren) else {
-            i = open_paren + 1;
-            continue;
-        };
-        if is_offset_in_test_ranges(&lexed, i) {
-            i = close_paren + 1;
+        if is_offset_in_test_ranges(&lexed, open_paren) {
+            i += 1;
             continue;
         }
-        let start_line = lexed.line_of_offset(i);
+        let start_line = lexed.line_of_offset(open_paren);
         let end_line = lexed.line_of_offset(close_paren);
-        let Some(report_line) = first_added_in_span(start_line, end_line, added_lines) else {
-            i = close_paren + 1;
-            continue;
-        };
-
-        let args = split_top_level_ranges(&lexed.code_no_strings, open_paren + 1, close_paren);
-        if args.len() >= 2 {
-            let (arg0_start, arg0_end) = args[0];
-            let (arg1_start, arg1_end) = args[1];
-            if is_4xx_status_code(&lexed.code_no_strings[arg0_start..arg0_end])
-                && let Some(code) = extract_exact_string_literal(&lexed, arg1_start, arg1_end)
-                && !code.is_empty()
-            {
-                out.push(AddedRejection {
-                    path: path.to_string(),
-                    line: report_line,
-                    code,
-                });
+        if let Some(report_line) = first_added_in_span(start_line, end_line, added_lines) {
+            let args = split_top_level_ranges(&lexed.code_no_strings, open_paren + 1, close_paren);
+            if args.len() >= 2 {
+                let (arg0_start, arg0_end) = args[0];
+                let (arg1_start, arg1_end) = args[1];
+                if is_4xx_status_code(&lexed.code_no_strings[arg0_start..arg0_end])
+                    && let Some(code) =
+                        extract_code_argument(&lexed, &const_map, arg1_start, arg1_end)
+                    && !code.is_empty()
+                {
+                    out.push(AddedRejection {
+                        path: path.to_string(),
+                        line: report_line,
+                        code,
+                    });
+                }
             }
         }
-        i = open_paren + 1;
+        i += 1;
     }
 }
 
-fn match_dot_err_call(bytes: &[u8], dot_pos: usize) -> Option<usize> {
-    let mut pos = dot_pos + 1;
-    while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
-        pos += 1;
+fn collect_same_file_str_consts(lexed: &LexedFile) -> BTreeMap<String, String> {
+    let mut map = BTreeMap::new();
+    let src = &lexed.code_no_strings;
+    let bytes = src.as_bytes();
+    let mut i = 0usize;
+
+    while i + 5 < bytes.len() {
+        if &bytes[i..i + 5] == b"const" && is_word_start(bytes, i) && is_word_end(bytes, i + 5) {
+            let mut pos = i + 5;
+            while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+                pos += 1;
+            }
+            let ident_start = pos;
+            while pos < bytes.len() && (bytes[pos].is_ascii_alphanumeric() || bytes[pos] == b'_') {
+                pos += 1;
+            }
+            if pos > ident_start {
+                let ident = &src[ident_start..pos];
+                let mut eq_pos = pos;
+                while eq_pos < bytes.len() && bytes[eq_pos] != b'=' && bytes[eq_pos] != b';' {
+                    eq_pos += 1;
+                }
+                if bytes.get(eq_pos) == Some(&b'=') {
+                    let rhs_start = eq_pos + 1;
+                    let mut semi_pos = rhs_start;
+                    while semi_pos < bytes.len() && bytes[semi_pos] != b';' {
+                        semi_pos += 1;
+                    }
+                    if bytes.get(semi_pos) == Some(&b';')
+                        && let Some(val) = extract_exact_string_literal(lexed, rhs_start, semi_pos)
+                        && !val.is_empty()
+                    {
+                        map.insert(ident.to_string(), val);
+                    }
+                }
+            }
+            i = pos;
+            continue;
+        }
+        i += 1;
     }
-    if pos + 3 > bytes.len() || &bytes[pos..pos + 3] != b"err" || !is_word_end(bytes, pos + 3) {
+    map
+}
+
+fn extract_code_argument(
+    lexed: &LexedFile,
+    const_map: &BTreeMap<String, String>,
+    start: usize,
+    end: usize,
+) -> Option<String> {
+    if let Some(lit) = extract_exact_string_literal(lexed, start, end) {
+        return Some(lit);
+    }
+    let ident = lexed.code_only.get(start..end)?.trim();
+    if !ident.is_empty()
+        && ident
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    {
+        return const_map.get(ident).cloned();
+    }
+    None
+}
+
+fn find_matching_delim(bytes: &[u8], open_pos: usize, open_ch: u8, close_ch: u8) -> Option<usize> {
+    if bytes.get(open_pos) != Some(&open_ch) {
         return None;
     }
-    pos += 3;
-    while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
-        pos += 1;
-    }
-    if bytes.get(pos) == Some(&b'(') {
-        Some(pos)
-    } else {
-        None
-    }
-}
-
-fn find_matching_paren(bytes: &[u8], open_paren: usize) -> Option<usize> {
     let mut paren_depth = 0usize;
     let mut bracket_depth = 0usize;
     let mut brace_depth = 0usize;
-    let mut i = open_paren;
+    let mut i = open_pos;
     while i < bytes.len() {
         match bytes[i] {
             b'(' => paren_depth += 1,
             b')' => {
                 paren_depth = paren_depth.saturating_sub(1);
-                if paren_depth == 0 && bracket_depth == 0 && brace_depth == 0 {
+                if close_ch == b')' && paren_depth == 0 && bracket_depth == 0 && brace_depth == 0 {
                     return Some(i);
                 }
             }
             b'[' => bracket_depth += 1,
-            b']' => bracket_depth = bracket_depth.saturating_sub(1),
+            b']' => {
+                bracket_depth = bracket_depth.saturating_sub(1);
+                if close_ch == b']' && paren_depth == 0 && bracket_depth == 0 && brace_depth == 0 {
+                    return Some(i);
+                }
+            }
             b'{' => brace_depth += 1,
-            b'}' => brace_depth = brace_depth.saturating_sub(1),
+            b'}' => {
+                brace_depth = brace_depth.saturating_sub(1);
+                if close_ch == b'}' && paren_depth == 0 && bracket_depth == 0 && brace_depth == 0 {
+                    return Some(i);
+                }
+            }
             _ => {}
         }
         i += 1;
@@ -340,28 +406,18 @@ fn collect_tested_codes(
     for (path, content) in &sources {
         if is_desk_server_test(path) {
             let lexed = lex_source(Language::Rust, content);
-            if has_assert_macro(&lexed.code_no_strings) {
-                for lit in &lexed.strings {
-                    if !lit.value.is_empty() {
-                        tested_codes.insert(lit.value.clone());
-                    }
-                }
-            }
+            let assert_ranges = collect_assert_macro_ranges(&lexed.code_no_strings);
+            collect_asserted_literals(&lexed, &assert_ranges, None, &mut tested_codes);
         } else if is_desk_server_src(path) && content.contains("test") {
             let lexed = lex_source(Language::Rust, content);
-            for range in &lexed.test_ranges {
-                if let Some(slice) = lexed.code_no_strings.get(range.start..range.end)
-                    && has_assert_macro(slice)
-                {
-                    for lit in &lexed.strings {
-                        if lit.start_byte >= range.start
-                            && lit.end_byte <= range.end
-                            && !lit.value.is_empty()
-                        {
-                            tested_codes.insert(lit.value.clone());
-                        }
-                    }
-                }
+            if !lexed.test_ranges.is_empty() {
+                let assert_ranges = collect_assert_macro_ranges(&lexed.code_no_strings);
+                collect_asserted_literals(
+                    &lexed,
+                    &assert_ranges,
+                    Some(&lexed.test_ranges),
+                    &mut tested_codes,
+                );
             }
         }
     }
@@ -369,8 +425,9 @@ fn collect_tested_codes(
     tested_codes
 }
 
-fn has_assert_macro(code_no_strings: &str) -> bool {
+fn collect_assert_macro_ranges(code_no_strings: &str) -> Vec<ByteRange> {
     let bytes = code_no_strings.as_bytes();
+    let mut ranges = Vec::new();
     for name in ASSERT_MACROS {
         let nbytes = name.as_bytes();
         let mut i = 0usize;
@@ -388,13 +445,59 @@ fn has_assert_macro(code_no_strings: &str) -> bool {
                     while j < bytes.len() && bytes[j].is_ascii_whitespace() {
                         j += 1;
                     }
-                    if matches!(bytes.get(j), Some(b'(' | b'[' | b'{')) {
-                        return true;
+                    if let Some(&open_ch) = bytes.get(j) {
+                        let close_ch = match open_ch {
+                            b'(' => Some(b')'),
+                            b'[' => Some(b']'),
+                            b'{' => Some(b'}'),
+                            _ => None,
+                        };
+                        if let Some(close_ch) = close_ch
+                            && let Some(end_pos) = find_matching_delim(bytes, j, open_ch, close_ch)
+                        {
+                            ranges.push(ByteRange {
+                                start: j + 1,
+                                end: end_pos,
+                            });
+                            i = j + 1;
+                            continue;
+                        }
                     }
                 }
             }
             i += 1;
         }
     }
-    false
+    ranges
+}
+
+fn collect_asserted_literals(
+    lexed: &LexedFile,
+    assert_ranges: &[ByteRange],
+    required_test_ranges: Option<&[ByteRange]>,
+    out: &mut BTreeSet<String>,
+) {
+    if assert_ranges.is_empty() {
+        return;
+    }
+    for lit in &lexed.strings {
+        if lit.value.is_empty() {
+            continue;
+        }
+        let in_assert = assert_ranges
+            .iter()
+            .any(|r| lit.start_byte >= r.start && lit.end_byte <= r.end);
+        if !in_assert {
+            continue;
+        }
+        if let Some(test_ranges) = required_test_ranges {
+            let in_test = test_ranges
+                .iter()
+                .any(|r| lit.start_byte >= r.start && lit.end_byte <= r.end);
+            if !in_test {
+                continue;
+            }
+        }
+        out.insert(lit.value.clone());
+    }
 }

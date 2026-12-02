@@ -1845,6 +1845,83 @@ fn rejection_code_negative_test_pairing_blocks_untested_4xx_and_allows_verified_
         "ADR-0001-REJECTION-TEST-PAIRING"
     ));
 
+    let unrelated_assert_bypass = format!(
+        "{}{}",
+        untested_single,
+        make_added_file_diff(
+            "server-rs/crates/af-desk-server/tests/sample_api.rs",
+            "#[test]\nfn t() {\n    assert_eq!(1, 1);\n    let _ = \"sample_denied\";\n}"
+        )
+    );
+    assert!(has_rule(
+        &lint_diff_text(&unrelated_assert_bypass, false),
+        "ADR-0001-REJECTION-TEST-PAIRING"
+    ));
+
+    let untested_json_error = make_added_file_diff(
+        "server-rs/crates/af-desk-server/src/routes_batch3/sample.rs",
+        "pub fn handle() -> Resp { json_error(StatusCode::FORBIDDEN, \"json_err_denied\", \"no\") }",
+    );
+    assert!(has_rule(
+        &lint_diff_text(&untested_json_error, false),
+        "ADR-0001-REJECTION-TEST-PAIRING"
+    ));
+
+    let untested_tuple_error = make_added_file_diff(
+        "server-rs/crates/af-desk-server/src/routes_batch3/sample.rs",
+        "pub fn validate() -> Result<(), (StatusCode, &'static str, String)> { Err((StatusCode::BAD_REQUEST, \"tuple_bad_input\", \"bad\".to_string())) }",
+    );
+    assert!(has_rule(
+        &lint_diff_text(&untested_tuple_error, false),
+        "ADR-0001-REJECTION-TEST-PAIRING"
+    ));
+
+    let untested_const_code = make_added_file_diff(
+        "server-rs/crates/af-desk-server/src/routes_batch3/sample.rs",
+        "const ERR_DUP: &str = \"const_dup_code\";\npub fn handle(ctx: &Ctx) -> Resp { ctx.err(StatusCode::CONFLICT, ERR_DUP, \"dup\") }",
+    );
+    assert!(has_rule(
+        &lint_diff_text(&untested_const_code, false),
+        "ADR-0001-REJECTION-TEST-PAIRING"
+    ));
+
+    let deleted_existing_test_diff = format!(
+        "{}{}",
+        untested_single,
+        make_deleted_file_diff(
+            "server-rs/crates/af-desk-server/tests/existing.rs",
+            "#[test]\nfn checks_existing() { assert_eq!(err_code(), \"sample_denied\"); }\n"
+        )
+    );
+    let mut existing_before_delete = BTreeMap::new();
+    existing_before_delete.insert(
+        "server-rs/crates/af-desk-server/tests/existing.rs".to_string(),
+        "#[test]\nfn checks_existing() { assert_eq!(err_code(), \"sample_denied\"); }\n".to_string(),
+    );
+    assert!(has_rule(
+        &lint_diff_text_with_files(&deleted_existing_test_diff, &existing_before_delete, false),
+        "ADR-0001-REJECTION-TEST-PAIRING"
+    ));
+
+    let renamed_test_removing_code = format!(
+        "{}diff --git a/server-rs/crates/af-desk-server/tests/existing.rs b/server-rs/crates/af-desk-server/tests/renamed.rs\nrename from server-rs/crates/af-desk-server/tests/existing.rs\nrename to server-rs/crates/af-desk-server/tests/renamed.rs\n--- a/server-rs/crates/af-desk-server/tests/existing.rs\n+++ b/server-rs/crates/af-desk-server/tests/renamed.rs\n@@ -1,2 +1,2 @@\n #[test]\n-fn checks_existing() {{ assert_eq!(err_code(), \"sample_denied\"); }}\n+fn checks_existing() {{ assert_eq!(err_code(), \"other_code\"); }}\n",
+        untested_single
+    );
+    assert!(has_rule(
+        &lint_diff_text_with_files(&renamed_test_removing_code, &existing_before_delete, false),
+        "ADR-0001-REJECTION-TEST-PAIRING"
+    ));
+
+    let src_tests_rs_file = format!(
+        "{}{}",
+        untested_single,
+        make_added_file_diff(
+            "server-rs/crates/af-desk-server/src/routes_batch3/tests.rs",
+            "#[test]\nfn verifies() { assert_eq!(err_code(), \"sample_denied\"); }"
+        )
+    );
+    assert!(lint_diff_text(&src_tests_rs_file, false).is_empty());
+
     let paired_integration = format!(
         "{}{}",
         untested_single,
@@ -1940,5 +2017,48 @@ fn real_git_repo_staged_rejection_pairing_rejects_unstaged_test_bypass() {
         Some(0),
         "stderr: {}",
         String::from_utf8_lossy(&staged_paired_ok.stderr)
+    );
+
+    run_git_cmd(repo.path(), &["commit", "-m", "add paired route"]);
+
+    let diff_range_ok = run_cli(&["--diff", "HEAD~1..HEAD", "--repo-root", root_str], &[]);
+    assert_eq!(
+        diff_range_ok.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&diff_range_ok.stderr)
+    );
+
+    run_git_cmd(repo.path(), &["checkout", "-b", "feat/base-untracked"]);
+    repo.write(
+        "server-rs/crates/af-desk-server/src/base_route.rs",
+        "pub fn r(ctx: &Ctx) -> Resp { ctx.err(StatusCode::FORBIDDEN, \"untracked_base_code\", \"no\") }\n",
+    );
+    run_git_cmd(
+        repo.path(),
+        &["add", "server-rs/crates/af-desk-server/src/base_route.rs"],
+    );
+    run_git_cmd(repo.path(), &["commit", "-m", "add untested route"]);
+    repo.write(
+        "server-rs/crates/af-desk-server/tests/untracked_api.rs",
+        "#[test]\nfn t() { assert_eq!(get_code(), \"untracked_base_code\"); }\n",
+    );
+    let base_untracked_fail = run_cli(&["--base", "main", "--repo-root", root_str], &[]);
+    assert_eq!(base_untracked_fail.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&base_untracked_fail.stderr)
+            .contains("[ADR-0001-REJECTION-TEST-PAIRING]")
+    );
+
+    run_git_cmd(
+        repo.path(),
+        &["add", "server-rs/crates/af-desk-server/tests/untracked_api.rs"],
+    );
+    let base_tracked_ok = run_cli(&["--base", "main", "--repo-root", root_str], &[]);
+    assert_eq!(
+        base_tracked_ok.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&base_tracked_ok.stderr)
     );
 }

@@ -2145,6 +2145,22 @@ fn is_rust_test_attr(inner: &[Tok<'_>]) -> bool {
     ) {
         return true;
     }
+    if compact.len() >= 6
+        && matches!(
+            compact[..4],
+            [
+                Tok::Ident("cfg", _),
+                Tok::Punct(b'(', _),
+                Tok::Ident("all" | "any", _),
+                Tok::Punct(b'(', _)
+            ]
+        )
+        && compact[4..]
+            .iter()
+            .any(|t| matches!(t, Tok::Ident("test", _)))
+    {
+        return true;
+    }
     if matches!(compact.as_slice(), [Tok::Ident("test", _)]) {
         return true;
     }
