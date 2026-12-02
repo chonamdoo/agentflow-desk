@@ -815,6 +815,26 @@ min_eval_samples = 10
     assert_eq!(st_prom, StatusCode::FORBIDDEN);
     assert_eq!(err_prom["error"]["code"], "promotion_gated_by_m7_g7");
 
+    let (st_bad_dism, err_bad_dism) = http_req(
+        port,
+        Method::POST,
+        &endpoint,
+        Some(json!({ "dismissals": "not-an-object" })),
+    )
+    .await;
+    assert_eq!(st_bad_dism, StatusCode::BAD_REQUEST);
+    assert_eq!(err_bad_dism["error"]["code"], "invalid_dismissals");
+
+    let (st_bad_toml, err_bad_toml) = http_req(
+        port,
+        Method::POST,
+        &endpoint,
+        Some(json!({ "configToml": "not = valid [ toml" })),
+    )
+    .await;
+    assert_eq!(st_bad_toml, StatusCode::BAD_REQUEST);
+    assert_eq!(err_bad_toml["error"]["code"], "arch_backtest_failed");
+
     handle.shutdown().await;
     let _ = fs::remove_dir_all(&data_dir);
     let _ = fs::remove_dir_all(&lock_dir);
