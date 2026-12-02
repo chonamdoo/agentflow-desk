@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 use tokio::process::Command;
 
 use crate::artifact_security::{safe_inline_content_type, with_sandboxed_artifact_headers};
-use crate::routes_batch1::{db_error_response, parse_query_map, resolve_contained_path, run_db};
+use crate::routes_batch1::{db_error_response, parse_query_map, run_db};
 use crate::routes_batch3::{Batch3Context, check_opt_ssrf_url};
 use crate::routes_wave0::json_response_opts;
 
@@ -1395,6 +1395,165 @@ async fn handle_workbench(
     }
 }
 
+const MAX_QA_ARTIFACT_BYTES: u64 = 32 * 1024 * 1024;
+
+fn resolve_strict_qa_artifact_path(
+    root: &Path,
+    rel: &str,
+) -> Result<(PathBuf, u64), (&'static str, String)> {
+    if rel.is_empty()
+        || rel.contains('\0')
+        || rel.starts_with('/')
+        || rel.starts_with('\\')
+        || Path::new(rel).is_absolute()
+    {
+        return Err(("invalid_path", "Artifact path must be relative".to_string()));
+    }
+    let canon_root = fs::canonicalize(root).map_err(|_| {
+        (
+            "artifact_unverified",
+            "QA artifact root does not exist".to_string(),
+        )
+    })?;
+    let mut current = canon_root.clone();
+    let mut normal_count = 0usize;
+    for comp in Path::new(rel).components() {
+        match comp {
+            Component::Normal(seg) => {
+                normal_count += 1;
+                current.push(seg);
+                let meta = fs::symlink_metadata(&current).map_err(|_| {
+                    (
+                        "artifact_unverified",
+                        "Artifact file not found on disk".to_string(),
+                    )
+                })?;
+                if meta.file_type().is_symlink() {
+                    return Err((
+                        "invalid_path",
+                        "Artifact path must not traverse symlinks".to_string(),
+                    ));
+                }
+            }
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(("invalid_path", "Path escapes root directory".to_string()));
+            }
+        }
+    }
+    if normal_count == 0 {
+        return Err(("invalid_path", "Artifact path must not be empty".to_string()));
+    }
+    let final_meta = fs::symlink_metadata(&current).map_err(|_| {
+        (
+            "artifact_unverified",
+            "Artifact file not found on disk".to_string(),
+        )
+    })?;
+    if final_meta.file_type().is_symlink() {
+        return Err((
+            "invalid_path",
+            "Artifact path must not be a symlink".to_string(),
+        ));
+    }
+    if !final_meta.is_file() {
+        return Err((
+            "artifact_unverified",
+            "Artifact path is not a regular file".to_string(),
+        ));
+    }
+    let canon_target = fs::canonicalize(&current).map_err(|_| {
+        (
+            "artifact_unverified",
+            "Artifact file could not be resolved".to_string(),
+        )
+    })?;
+    if !canon_target.starts_with(&canon_root) {
+        return Err(("invalid_path", "Path escapes root directory".to_string()));
+    }
+    Ok((canon_target, final_meta.len()))
+}
+
+fn verify_qa_submission_artifacts(
+    root: &Path,
+    body: &Value,
+) -> Result<(), (StatusCode, &'static str, String)> {
+    let Some(obj) = body.as_object() else {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "Expected a JSON object".to_string(),
+        ));
+    };
+    let Some(raw_artifacts) = obj.get("artifacts") else {
+        return Ok(());
+    };
+    let Some(artifacts) = raw_artifacts.as_array() else {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "artifacts must be an array".to_string(),
+        ));
+    };
+    for artifact in artifacts {
+        let Some(aobj) = artifact.as_object() else {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+                "Each artifact must be a JSON object".to_string(),
+            ));
+        };
+        let rel_path = aobj
+            .get("relativePath")
+            .or_else(|| aobj.get("relPath"))
+            .or_else(|| aobj.get("path"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let (target, file_len) = resolve_strict_qa_artifact_path(root, rel_path)
+            .map_err(|(code, msg)| (StatusCode::BAD_REQUEST, code, msg))?;
+        if file_len > MAX_QA_ARTIFACT_BYTES {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "artifact_unverified",
+                "Artifact exceeds maximum allowed size".to_string(),
+            ));
+        }
+        let bytes = fs::read(&target).map_err(|_| {
+            (
+                StatusCode::BAD_REQUEST,
+                "artifact_unverified",
+                "Failed to read artifact file on disk".to_string(),
+            )
+        })?;
+        let actual_sha = sha256_lower_hex(&bytes);
+        let expected_sha = aobj
+            .get("sha256")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        if expected_sha.len() != 64
+            || !expected_sha.bytes().all(|b| b.is_ascii_hexdigit())
+            || !expected_sha.eq_ignore_ascii_case(&actual_sha)
+        {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "artifact_unverified",
+                "Artifact SHA-256 missing or does not match file on disk".to_string(),
+            ));
+        }
+        if let Some(size_val) = aobj.get("sizeBytes")
+            && size_val.as_u64() != Some(bytes.len() as u64)
+        {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "artifact_unverified",
+                "Artifact sizeBytes does not match file on disk".to_string(),
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn qa_evidence_artifact_root(ctx: &Batch3Context<'_>) -> PathBuf {
     std::env::var("AFDESK_QA_ARTIFACT_ROOT")
         .ok()
@@ -1484,12 +1643,27 @@ async fn handle_harness_qa_evidence(
             });
         }
         if *method == Method::POST {
+            if ctx.actor.is_empty()
+                || ctx.actor == "anonymous"
+                || ctx.actor.starts_with("mobile:")
+            {
+                return Some(ctx.err(
+                    StatusCode::FORBIDDEN,
+                    "forbidden",
+                    "Submitting QA evidence is not permitted for this actor.",
+                ));
+            }
             let body = match ctx.parse_json() {
                 Ok(v) => v,
                 Err(r) => return Some(*r),
             };
+            let root = qa_evidence_artifact_root(ctx);
+            if let Err((status, code, msg)) = verify_qa_submission_artifacts(&root, &body) {
+                return Some(ctx.err(status, code, &msg));
+            }
+            let submitted_by = ctx.actor.to_string();
             let res = run_db(ctx.db, move |db| {
-                db.create_qa_evidence(&body, "desktop_owner:local-human")
+                db.create_qa_evidence(&body, &submitted_by)
             })
             .await;
             return Some(match res {
@@ -1566,17 +1740,24 @@ async fn handle_harness_qa_evidence(
                 ));
             }
             let root = qa_evidence_artifact_root(ctx);
-            let target = match resolve_contained_path(&root, rel_path) {
-                Ok(p) => p,
+            let (target, file_len) = match resolve_strict_qa_artifact_path(&root, rel_path) {
+                Ok(v) => v,
                 Err((code, msg)) => {
-                    let status = if code == "invalid_path" {
-                        StatusCode::BAD_REQUEST
+                    let (status, err_code) = if code == "invalid_path" {
+                        (StatusCode::BAD_REQUEST, "invalid_path")
                     } else {
-                        StatusCode::NOT_FOUND
+                        (StatusCode::NOT_FOUND, "image_not_found")
                     };
-                    return Some(ctx.err(status, code, &msg));
+                    return Some(ctx.err(status, err_code, &msg));
                 }
             };
+            if file_len > MAX_QA_ARTIFACT_BYTES {
+                return Some(ctx.err(
+                    StatusCode::CONFLICT,
+                    "artifact_unverified",
+                    "Image artifact exceeds maximum allowed size",
+                ));
+            }
             let Ok(bytes) = fs::read(&target) else {
                 return Some(ctx.err(
                     StatusCode::NOT_FOUND,
@@ -1585,14 +1766,16 @@ async fn handle_harness_qa_evidence(
                 ));
             };
             let actual_sha = sha256_lower_hex(&bytes);
-            if let Some(expected_sha) = artifact.get("sha256").and_then(Value::as_str)
-                && !expected_sha.is_empty()
-                && expected_sha != actual_sha
-            {
+            let expected_sha = artifact
+                .get("sha256")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if !expected_sha.is_some_and(|s| s.eq_ignore_ascii_case(&actual_sha)) {
                 return Some(ctx.err(
                     StatusCode::CONFLICT,
                     "artifact_unverified",
-                    "Image artifact SHA-256 mismatch",
+                    "Image artifact SHA-256 missing or mismatch",
                 ));
             }
             let raw_mime = artifact

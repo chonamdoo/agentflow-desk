@@ -99,6 +99,7 @@ pub enum AuthDecision {
         resolved_path: String,
         decoded_path: String,
         attach_session: Option<VerifiedAttachSession>,
+        actor: String,
     },
     ProxyOnly {
         strip_query_token: bool,
@@ -514,6 +515,7 @@ pub fn authorize_request_with_verifiers_and_mode(
                 resolved_path,
                 decoded_path,
                 attach_session: None,
+                actor: "ws_ticket:authenticated".to_string(),
             };
         }
         return AuthDecision::Respond(json_error_opts(
@@ -553,6 +555,7 @@ pub fn authorize_request_with_verifiers_and_mode(
             resolved_path,
             decoded_path,
             attach_session: None,
+            actor: "anonymous".to_string(),
         };
     }
 
@@ -601,6 +604,7 @@ pub fn authorize_request_with_verifiers_and_mode(
             resolved_path,
             decoded_path,
             attach_session: None,
+            actor: "desktop_owner:local-human".to_string(),
         };
     }
 
@@ -631,6 +635,7 @@ pub fn authorize_request_with_verifiers_and_mode(
                 resolved_path,
                 decoded_path,
                 attach_session: None,
+                actor: scope,
             };
         }
         return AuthDecision::Respond(unauthorized_response(parts, raw_host_header, skip_csp));
@@ -649,6 +654,7 @@ pub fn authorize_request_with_verifiers_and_mode(
                     resolved_path,
                     decoded_path,
                     attach_session: None,
+                    actor: "desktop_owner:local-human".to_string(),
                 };
             }
         }
@@ -663,6 +669,7 @@ pub fn authorize_request_with_verifiers_and_mode(
                     resolved_path,
                     decoded_path,
                     attach_session: None,
+                    actor: "desktop_owner:local-human".to_string(),
                 };
             }
         }
@@ -759,6 +766,7 @@ fn authorize_ssh_attach_request(
             resolved_path,
             decoded_path,
             attach_session: None,
+            actor: "anonymous".to_string(),
         };
     }
 
@@ -796,6 +804,7 @@ fn authorize_ssh_attach_request(
             resolved_path,
             decoded_path,
             attach_session: None,
+            actor: "anonymous".to_string(),
         };
     }
 
@@ -842,12 +851,14 @@ fn authorize_ssh_attach_request(
         }
     }
 
+    let actor = format!("ssh_attach:{}", session.session_id);
     AuthDecision::Allow {
         set_cookie: None,
         strip_query_token: false,
         resolved_path,
         decoded_path,
         attach_session: Some(session),
+        actor,
     }
 }
 
@@ -913,6 +924,9 @@ fn is_cds_denied_path(method: &Method, path: &str, scope: &str) -> bool {
         return true;
     }
     let is_read = *method == Method::GET || *method == Method::HEAD;
+    if !is_read && matches_path_prefix(path, "/api/qa-evidence") {
+        return true;
+    }
     if scope == "mobile:readonly"
         && !is_read
         && !matches!(
@@ -1521,5 +1535,23 @@ mod cds_denied_path_tests {
             "/api/skills/sync/status",
             "mobile:standard"
         ));
+    }
+
+    #[test]
+    fn qa_evidence_writes_are_denied_for_mobile_sessions_while_reads_remain_allowed() {
+        for scope in ["mobile:standard", "mobile:readonly"] {
+            assert!(is_cds_denied_path(&Method::POST, "/api/qa-evidence", scope));
+            assert!(is_cds_denied_path(
+                &Method::PUT,
+                "/api/qa-evidence/qa-1",
+                scope
+            ));
+            assert!(!is_cds_denied_path(&Method::GET, "/api/qa-evidence", scope));
+            assert!(!is_cds_denied_path(
+                &Method::GET,
+                "/api/qa-evidence/qa-1/image",
+                scope
+            ));
+        }
     }
 }

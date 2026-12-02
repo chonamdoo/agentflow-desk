@@ -105,6 +105,7 @@ pub struct Batch3Context<'a> {
     pub data_dir: &'a Path,
     pub host_state: &'a HostRuntimeState,
     pub ingress_mode: &'a crate::auth::IngressMode,
+    pub actor: &'a str,
     pub install_token: &'a str,
     pub version: &'a str,
     pub port: u16,

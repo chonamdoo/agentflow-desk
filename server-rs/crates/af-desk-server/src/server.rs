@@ -1094,6 +1094,7 @@ struct AuthParts {
     decoded_path: String,
     proxy_only: bool,
     attach_session: Option<VerifiedAttachSession>,
+    actor: String,
 }
 
 enum FramingState {
@@ -1566,6 +1567,7 @@ struct LifecycleCall {
     ingress_mode: IngressMode,
     tailscale_authenticated: bool,
     attach_session: Option<VerifiedAttachSession>,
+    actor: String,
     is_resume_call: bool,
     is_shutdown_call: bool,
     reply_tx: oneshot::Sender<Result<Response<BoxBody>, std::io::Error>>,
@@ -1618,6 +1620,7 @@ async fn run_lifecycle_call(
         ingress_mode: call.ingress_mode,
         tailscale_authenticated: call.tailscale_authenticated,
         attach_session: call.attach_session,
+        actor: call.actor,
         is_resume_call: call.is_resume_call,
         is_shutdown_call: call.is_shutdown_call,
         peer_closed: None,
@@ -1898,6 +1901,7 @@ fn dispatch_service_request(
             resolved_path,
             decoded_path,
             attach_session,
+            actor,
         } => AuthParts {
             set_cookie,
             strip_query_token,
@@ -1905,6 +1909,7 @@ fn dispatch_service_request(
             decoded_path,
             proxy_only: false,
             attach_session,
+            actor,
         },
         AuthDecision::ProxyOnly {
             strip_query_token,
@@ -1916,6 +1921,7 @@ fn dispatch_service_request(
             resolved_path,
             proxy_only: true,
             attach_session: None,
+            actor: "proxy".to_string(),
         },
         AuthDecision::Respond(_) => {
             return Box::pin(handle_http_request(
@@ -1971,6 +1977,7 @@ fn dispatch_service_request(
         ingress_mode: ctx.ingress_mode,
         tailscale_authenticated: false,
         attach_session: auth_parts.attach_session,
+        actor: auth_parts.actor,
         is_resume_call,
         is_shutdown_call,
         reply_tx,
@@ -2062,6 +2069,7 @@ async fn handle_http_request(
             resolved_path,
             decoded_path,
             attach_session,
+            actor,
         } => AuthParts {
             set_cookie,
             strip_query_token,
@@ -2069,6 +2077,7 @@ async fn handle_http_request(
             decoded_path,
             proxy_only: false,
             attach_session,
+            actor,
         },
         AuthDecision::ProxyOnly {
             strip_query_token,
@@ -2080,6 +2089,7 @@ async fn handle_http_request(
             resolved_path,
             proxy_only: true,
             attach_session: None,
+            actor: "proxy".to_string(),
         },
         AuthDecision::Respond(resp) => {
             let resolved_path = resolve_pathname(parts.uri.path());
@@ -2097,6 +2107,7 @@ async fn handle_http_request(
                     decoded_path,
                     proxy_only: false,
                     attach_session: None,
+                    actor: "anonymous".to_string(),
                 }
             } else {
                 drain_early_body(&parts.headers, body).await;
@@ -2208,6 +2219,7 @@ async fn handle_http_request(
                 ingress_mode,
                 tailscale_authenticated,
                 attach_session: auth_parts.attach_session,
+                actor: auth_parts.actor,
                 is_resume_call,
                 is_shutdown_call,
                 reply_tx,
@@ -2402,6 +2414,7 @@ async fn handle_http_request(
         ingress_mode,
         tailscale_authenticated,
         attach_session: auth_parts.attach_session,
+        actor: auth_parts.actor,
         is_resume_call,
         is_shutdown_call,
         peer_closed: cancel_on_disconnect.then_some(ctx.peer_closed),
@@ -2423,6 +2436,7 @@ struct OwnedDispatchArgs {
     ingress_mode: IngressMode,
     tailscale_authenticated: bool,
     attach_session: Option<VerifiedAttachSession>,
+    actor: String,
     is_resume_call: bool,
     is_shutdown_call: bool,
     peer_closed: Option<watch::Receiver<bool>>,
@@ -2490,6 +2504,7 @@ async fn dispatch_authenticated(
         ingress_mode,
         tailscale_authenticated,
         attach_session,
+        actor,
         peer_closed,
         ..
     } = args;
@@ -2704,6 +2719,7 @@ async fn dispatch_authenticated(
             data_dir,
             host_state: &state.host_state,
             ingress_mode: &ingress_mode,
+            actor: &actor,
             install_token: &state.auth.token,
             version: &state.config.version,
             port: state.auth.port,

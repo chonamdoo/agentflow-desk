@@ -1179,13 +1179,132 @@ printf '%s\n' '{"result":"Fixture bot reply"}'
             "artifacts": [{
                 "artifactId": "bad",
                 "mimeType": "image/png",
-                "relativePath": "../../etc/passwd"
+                "relativePath": "../../etc/passwd",
+                "sha256": png_sha
             }]
         })),
     )
     .await;
-    assert_eq!(st, StatusCode::CREATED);
-    let bad_qa_id = qa_trav["evidenceId"]
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    assert_eq!(qa_trav["error"]["code"], "invalid_path");
+
+    let (st, qa_abs) = http_req(
+        port,
+        token,
+        Method::POST,
+        "/api/qa-evidence",
+        Some(json!({
+            "projectId": proj.id,
+            "layer": "release_build",
+            "artifacts": [{
+                "artifactId": "abs",
+                "mimeType": "image/png",
+                "relativePath": "/etc/passwd",
+                "sha256": png_sha
+            }]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    assert_eq!(qa_abs["error"]["code"], "invalid_path");
+
+    #[cfg(unix)]
+    {
+        let outside_file = data_dir.join("outside-secret.png");
+        fs::write(&outside_file, png_bytes).expect("write outside");
+        let link_path = qa_root.join("shots/escape-link.png");
+        std::os::unix::fs::symlink(&outside_file, &link_path).expect("symlink");
+        let (st, qa_sym) = http_req(
+            port,
+            token,
+            Method::POST,
+            "/api/qa-evidence",
+            Some(json!({
+                "projectId": proj.id,
+                "layer": "release_build",
+                "artifacts": [{
+                    "artifactId": "sym",
+                    "mimeType": "image/png",
+                    "relativePath": "shots/escape-link.png",
+                    "sha256": png_sha
+                }]
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+        assert_eq!(qa_sym["error"]["code"], "invalid_path");
+    }
+
+    let (st, qa_missing_sha) = http_req(
+        port,
+        token,
+        Method::POST,
+        "/api/qa-evidence",
+        Some(json!({
+            "projectId": proj.id,
+            "layer": "release_build",
+            "artifacts": [{
+                "artifactId": "no-sha",
+                "mimeType": "image/png",
+                "relativePath": "shots/after.png"
+            }]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    assert_eq!(qa_missing_sha["error"]["code"], "artifact_unverified");
+
+    let (st, qa_wrong_size) = http_req(
+        port,
+        token,
+        Method::POST,
+        "/api/qa-evidence",
+        Some(json!({
+            "projectId": proj.id,
+            "layer": "release_build",
+            "artifacts": [{
+                "artifactId": "bad-size",
+                "mimeType": "image/png",
+                "relativePath": "shots/after.png",
+                "sha256": png_sha,
+                "sizeBytes": 99999
+            }]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    assert_eq!(qa_wrong_size["error"]["code"], "artifact_unverified");
+
+    let (st, qa_bad_shape) = http_req(
+        port,
+        token,
+        Method::POST,
+        "/api/qa-evidence",
+        Some(json!({
+            "projectId": proj.id,
+            "layer": "release_build",
+            "artifacts": "not-an-array"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    assert_eq!(qa_bad_shape["error"]["code"], "invalid_request");
+
+    let legacy_trav = db_reopen
+        .create_qa_evidence(
+            &json!({
+                "projectId": proj.id,
+                "layer": "release_build",
+                "artifacts": [{
+                    "artifactId": "legacy-bad",
+                    "mimeType": "image/png",
+                    "relativePath": "../../etc/passwd"
+                }]
+            }),
+            "desktop_owner:local-human",
+        )
+        .expect("insert legacy traversal record");
+    let bad_qa_id = legacy_trav["evidenceId"]
         .as_str()
         .expect("bad qa id")
         .to_string();
@@ -1199,6 +1318,66 @@ printf '%s\n' '{"result":"Fixture bot reply"}'
     .await;
     assert_eq!(st, StatusCode::BAD_REQUEST);
     assert_eq!(trav_err["error"]["code"], "invalid_path");
+
+    let legacy_unhashed = db_reopen
+        .create_qa_evidence(
+            &json!({
+                "projectId": proj.id,
+                "layer": "release_build",
+                "artifacts": [{
+                    "artifactId": "legacy-no-sha",
+                    "mimeType": "image/png",
+                    "relativePath": "shots/after.png",
+                    "sha256": ""
+                }]
+            }),
+            "desktop_owner:local-human",
+        )
+        .expect("insert legacy unhashed record");
+    let unhashed_qa_id = legacy_unhashed["evidenceId"]
+        .as_str()
+        .expect("unhashed qa id")
+        .to_string();
+    let (st, unhashed_err) = http_req(
+        port,
+        token,
+        Method::GET,
+        &format!("/api/qa-evidence/{unhashed_qa_id}/image"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+    assert_eq!(unhashed_err["error"]["code"], "artifact_unverified");
+
+    let missing_file_rec = db_reopen
+        .create_qa_evidence(
+            &json!({
+                "projectId": proj.id,
+                "layer": "release_build",
+                "artifacts": [{
+                    "artifactId": "missing-on-disk",
+                    "mimeType": "image/png",
+                    "relativePath": "shots/does-not-exist.png",
+                    "sha256": png_sha
+                }]
+            }),
+            "desktop_owner:local-human",
+        )
+        .expect("insert missing file record");
+    let missing_qa_id = missing_file_rec["evidenceId"]
+        .as_str()
+        .expect("missing qa id")
+        .to_string();
+    let (st, missing_err) = http_req(
+        port,
+        token,
+        Method::GET,
+        &format!("/api/qa-evidence/{missing_qa_id}/image"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+    assert_eq!(missing_err["error"]["code"], "image_not_found");
 
     let (st, _) = http_req(
         port,
