@@ -15,7 +15,7 @@ android {
         applicationId = "com.agentflow.mobile"
         minSdk = 26
         targetSdk = 36
-        versionCode = 5
+        versionCode = 6
         versionName = "0.7.10"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         // FCM push registration stays off until the build has Firebase (google-services.json, firebase-messaging).
