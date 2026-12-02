@@ -289,7 +289,11 @@ impl ServerState {
             }
             if startup_plan.allows(StartupStep::ReconcileTailscaleServe) {
                 executed_startup_steps.push(StartupStep::ReconcileTailscaleServe);
-                tailscale_serve.reconcile_stale_route().await;
+                let migrate_missing_desired =
+                    matches!(config.host_mode, HostMode::Normal | HostMode::BootHold);
+                tailscale_serve
+                    .reconcile_stale_route_with_migration(migrate_missing_desired)
+                    .await;
             } else if matches!(config.host_mode, HostMode::Quarantine | HostMode::Adopting) {
                 tailscale_serve.reconcile_stale_route().await;
             }
@@ -430,7 +434,7 @@ impl ServerState {
 
     fn spawn_tailscale_desired_restore(state: &Arc<Self>) {
         let allow_tailscale_restore = matches!(
-            state.config.host_mode,
+            state.host_state.current_mode(),
             HostMode::Normal | HostMode::BootHold
         ) && state.config.legacy_upstream.is_none();
         if !allow_tailscale_restore || state.data_dir.is_none() {
