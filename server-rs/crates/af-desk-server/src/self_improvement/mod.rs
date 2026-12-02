@@ -1,9 +1,17 @@
 pub mod retro_proposals;
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use af_arch_lint::backtest::{
+    BacktestOptions, DEFAULT_BACKTEST_COMMITS, DEFAULT_MAX_PER_COMMIT_DIFF_BYTES,
+    DEFAULT_MAX_TOTAL_DIFF_BYTES, DismissalStats, MAX_BACKTEST_COMMITS, run_backtest,
+    validate_git_branch_ref,
+};
+use af_arch_lint::bootstrap::build_bootstrap_plan;
+use af_arch_lint::schema::validate_config;
+use af_arch_lint::toml_io::parse_rules_toml;
 use af_desk_db::self_improvement::validate_proposal_status_or_stage;
 use af_desk_db::{read_self_improvement_settings, read_settings_json};
 use bytes::Bytes;
@@ -416,6 +424,10 @@ pub async fn handle_project_route(
         return Some(handle_project_refresh(&pid, ctx).await);
     }
 
+    if sub == "/arch-proposals" && *method == Method::POST {
+        return Some(handle_project_arch_proposals(&pid, ctx).await);
+    }
+
     if let Some(prop_tail) = sub.strip_prefix("/proposals/") {
         if let Some(proposal_id) = prop_tail.strip_suffix("/export")
             && !proposal_id.is_empty()
@@ -799,4 +811,253 @@ async fn handle_proposal_export(
         ctx.csp_host,
         ctx.skip_csp,
     )
+}
+
+async fn handle_project_arch_proposals(
+    project_id: &str,
+    ctx: &Batch3Context<'_>,
+) -> Response<Full<Bytes>> {
+    let b1 = ctx.as_batch1();
+    let settings = match require_self_improvement_enabled(ctx) {
+        Ok(s) => s,
+        Err(resp) => return *resp,
+    };
+    let body = match ctx.parse_json_or_empty() {
+        Ok(v) => v,
+        Err(r) => return *r,
+    };
+
+    let apply_keys = [
+        "apply",
+        "promote",
+        "autoApply",
+        "writeFiles",
+        "auto_apply",
+        "write_files",
+    ];
+    let auto_apply_requested = apply_keys.iter().any(|key| {
+        body.get(*key)
+            .is_some_and(is_non_false_write_request_value)
+    });
+    if auto_apply_requested {
+        return ctx.err(
+            StatusCode::FORBIDDEN,
+            "promotion_gated_by_m7_g7",
+            "Automated CI/rule writes and promotion are blocked by M7/G7; arch-proposals is strictly read-only",
+        );
+    }
+    let stage_keys = [
+        "stage",
+        "status",
+        "targetStage",
+        "requestedStage",
+        "target_stage",
+        "requested_stage",
+    ];
+    for key in stage_keys {
+        if let Some(stage_val) = body.get(key)
+            && !stage_val.is_null()
+        {
+            let Some(stage_str) = stage_val.as_str() else {
+                return ctx.err(
+                    StatusCode::FORBIDDEN,
+                    "promotion_gated_by_m7_g7",
+                    "Non-string stage/status mutation is blocked by M7/G7",
+                );
+            };
+            if let Err(err) = validate_proposal_status_or_stage(stage_str) {
+                return db_error_response(err, &b1);
+            }
+        }
+    }
+
+    let branch = match body.get("branch") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(raw)) => {
+            if raw.is_empty() {
+                None
+            } else if let Err(err) = validate_git_branch_ref(raw) {
+                return ctx.err(StatusCode::BAD_REQUEST, "invalid_branch", &err);
+            } else {
+                Some(raw.clone())
+            }
+        }
+        Some(_) => {
+            return ctx.err(
+                StatusCode::BAD_REQUEST,
+                "invalid_branch",
+                "branch must be a string",
+            );
+        }
+    };
+
+    let pid_lookup = project_id.to_string();
+    let project = match run_db(ctx.db, move |db| db.get_project(&pid_lookup)).await {
+        Ok(p) => p,
+        Err(err) => return db_error_response(err, &b1),
+    };
+
+    let max_commits = body
+        .get("commits")
+        .and_then(Value::as_u64)
+        .map(|n| (n as usize).clamp(1, MAX_BACKTEST_COMMITS))
+        .unwrap_or(DEFAULT_BACKTEST_COMMITS);
+    let max_total_diff_bytes = body
+        .get("maxTotalDiffBytes")
+        .and_then(Value::as_u64)
+        .map(|n| (n as usize).clamp(4096, DEFAULT_MAX_TOTAL_DIFF_BYTES))
+        .unwrap_or(DEFAULT_MAX_TOTAL_DIFF_BYTES);
+    let max_per_commit_diff_bytes = body
+        .get("maxPerCommitDiffBytes")
+        .and_then(Value::as_u64)
+        .map(|n| (n as usize).clamp(1024, DEFAULT_MAX_PER_COMMIT_DIFF_BYTES))
+        .unwrap_or(DEFAULT_MAX_PER_COMMIT_DIFF_BYTES);
+    let dismissal_counts: BTreeMap<String, DismissalStats> = match body.get("dismissals") {
+        None | Some(Value::Null) => BTreeMap::new(),
+        Some(val) => match serde_json::from_value(val.clone()) {
+            Ok(m) => m,
+            Err(err) => {
+                return ctx.err(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_dismissals",
+                    &format!("Invalid dismissals map: {err}"),
+                );
+            }
+        },
+    };
+    let config_toml_override = body
+        .get("configToml")
+        .and_then(Value::as_str)
+        .map(ToString::to_string);
+
+    let repo_path = PathBuf::from(&project.path);
+    let computed = tokio::task::spawn_blocking(move || {
+        let plan = build_bootstrap_plan(&repo_path)?;
+        let rules_path = repo_path.join(".agent-flow/arch-rules.toml");
+        let config = if let Some(ref raw_override) = config_toml_override {
+            let parsed = parse_rules_toml(raw_override)?;
+            validate_config(&parsed).map_err(|e| e.to_string())?;
+            parsed
+        } else if rules_path.is_file() {
+            let raw = fs::read_to_string(&rules_path)
+                .map_err(|e| format!("failed to read {}: {e}", rules_path.display()))?;
+            let parsed = parse_rules_toml(&raw)?;
+            validate_config(&parsed).map_err(|e| e.to_string())?;
+            parsed
+        } else {
+            plan.config
+        };
+
+        let backtest = run_backtest(
+            &repo_path,
+            &config,
+            &BacktestOptions {
+                branch,
+                max_commits,
+                max_total_diff_bytes,
+                max_per_commit_diff_bytes,
+                provenance: "git_history",
+                dismissal_counts,
+            },
+        )?;
+        Ok::<_, String>((plan.discovery, backtest))
+    })
+    .await;
+
+    let (discovery, backtest) = match computed {
+        Ok(Ok(res)) => res,
+        Ok(Err(err)) => return ctx.err(StatusCode::BAD_REQUEST, "arch_backtest_failed", &err),
+        Err(err) => {
+            return ctx.err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "arch_backtest_task_failed",
+                &format!("arch backtest worker failed: {err}"),
+            );
+        }
+    };
+
+    let proposal_values: Vec<Value> = backtest
+        .proposals
+        .iter()
+        .map(|p| {
+            json!({
+                "proposalId": p.proposal_id,
+                "kind": p.kind,
+                "deviceClass": "J",
+                "routingTarget": "text_proposal_only",
+                "applyCandidate": false,
+                "status": "proposed",
+                "maxAllowedStage": "proposed",
+                "provenance": p.provenance,
+                "llmCallsUsed": 0,
+                "cue": p.cue,
+                "lesson": p.lesson,
+                "evidence": p.evidence,
+                "removeWhen": p.remove_when,
+                "targetPath": p.target_path,
+                "suggestedCommand": p.suggested_command,
+                "payload": {
+                    "ruleId": p.rule_id,
+                    "recommendedMode": p.recommended_mode,
+                    "fpRatio": p.fp_ratio,
+                    "shadowHits": p.shadow_hits,
+                    "truePositiveHits": p.true_positive_hits,
+                    "estimatedFalsePositives": p.estimated_false_positives,
+                    "pairedFixtures": p.paired_fixtures,
+                    "proposedTomlPatch": p.proposed_toml_patch,
+                    "provenance": p.provenance,
+                    "applyCandidate": false,
+                }
+            })
+        })
+        .collect();
+
+    let persisted = if proposal_values.is_empty() {
+        let pid_list = project_id.to_string();
+        match run_db(ctx.db, move |db| db.list_self_improvement_proposals(&pid_list)).await {
+            Ok(v) => v,
+            Err(err) => return db_error_response(err, &b1),
+        }
+    } else {
+        let pid_upsert = project_id.to_string();
+        match run_db(ctx.db, move |db| {
+            db.upsert_self_improvement_proposals(&pid_upsert, &proposal_values)
+        })
+        .await
+        {
+            Ok(v) => v,
+            Err(err) => return db_error_response(err, &b1),
+        }
+    };
+
+    json_response_opts(
+        StatusCode::OK,
+        &json!({
+            "projectId": project_id,
+            "settings": settings,
+            "g7PromotionBlocked": true,
+            "maxAllowedStage": "proposed",
+            "applyCandidate": false,
+            "llmCallsUsed": 0,
+            "provenance": backtest.provenance,
+            "discovery": discovery,
+            "backtest": backtest,
+            "proposals": persisted,
+        }),
+        ctx.csp_host,
+        ctx.skip_csp,
+    )
+}
+
+fn is_non_false_write_request_value(val: &Value) -> bool {
+    match val {
+        Value::Null => false,
+        Value::Bool(b) => *b,
+        Value::Number(n) => n.as_i64() != Some(0) && n.as_u64() != Some(0) && n.as_f64() != Some(0.0),
+        Value::String(s) => {
+            let norm = s.trim().to_ascii_lowercase();
+            !norm.is_empty() && norm != "false" && norm != "0" && norm != "no"
+        }
+        Value::Array(_) | Value::Object(_) => true,
+    }
 }

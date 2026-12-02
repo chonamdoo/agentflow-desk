@@ -2062,3 +2062,32 @@ fn real_git_repo_staged_rejection_pairing_rejects_unstaged_test_bypass() {
         String::from_utf8_lossy(&base_tracked_ok.stderr)
     );
 }
+
+#[test]
+fn python_lexer_ignores_suppression_in_triple_quoted_strings_but_blocks_real_comments() {
+    let safe_diff = make_added_file_diff(
+        "scripts/example.py",
+        r#"DOC = """
+This fixture explains why # noqa: E501 and # type: ignore are forbidden.
+'''nested quotes'''
+"""
+RAW = r'''
+also # pyright: ignore inside raw triple single quotes
+'''
+val = 10 // 2
+"#,
+    );
+    let safe_v = lint_diff_text(&safe_diff, false);
+    assert!(
+        safe_v.is_empty(),
+        "triple-quoted strings and integer division must not trigger: {safe_v:?}"
+    );
+
+    let bad_diff = make_added_file_diff(
+        "scripts/bad.py",
+        "x = 1  # noqa: F401\ny = 2  # type: ignore[assignment]\n",
+    );
+    let bad_v = lint_diff_text(&bad_diff, false);
+    assert_eq!(bad_v.len(), 2, "expected 2 python suppression violations: {bad_v:?}");
+    assert!(bad_v.iter().all(|v| v.rule == "ADR-0001-LINT-SUPPRESSION"));
+}
