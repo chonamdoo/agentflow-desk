@@ -239,7 +239,8 @@ public enum CalendarDateTimeValidator {
 /// Bounded pagination clamping and slicing helpers (`O9`).
 public enum BoundedPaging {
     public static let defaultPageLimit = 50
-    public static let maxPageLimit = 200
+    public static let defaultMessagePageLimit = 40
+    public static let maxPageLimit = 100
     public static let defaultAssetConcurrency = 4
 
     public static func clampLimit(_ requested: Int?) -> Int {

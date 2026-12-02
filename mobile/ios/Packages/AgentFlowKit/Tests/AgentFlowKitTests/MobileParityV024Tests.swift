@@ -849,6 +849,7 @@ final class MobileParityV024Tests: XCTestCase {
                       "seq": 2,
                       "role": "assistant",
                       "content": "점검 완료했습니다.",
+                      "contentRevision": 5,
                       "toolEvents": [
                         null,
                         "ignored-primitive",
@@ -875,10 +876,17 @@ final class MobileParityV024Tests: XCTestCase {
         }
 
         let thread = try await repo.fetchBotMessages(botId: "bot-1", conversationId: nil)
+        let messagesReq = try XCTUnwrap(ParityV024MockURLProtocol.requests().first { $0.url?.path == "/api/bots/bot-1/messages" })
+        let limitParam = URLComponents(url: try XCTUnwrap(messagesReq.url), resolvingAgainstBaseURL: false)?
+            .queryItems?
+            .first(where: { $0.name == "limit" })?
+            .value
+        XCTAssertEqual(limitParam, "40")
         XCTAssertEqual(thread.conversationId, "conv-1")
         XCTAssertEqual(thread.messages.count, 2)
         XCTAssertEqual(thread.messages[0].role, .user)
         XCTAssertTrue(thread.messages[0].toolEvents.isEmpty)
+        XCTAssertEqual(thread.messages[1].contentRevision, 5)
 
         let botActivities = thread.messages[1].toolEvents
         XCTAssertEqual(botActivities.count, 4)
@@ -1129,5 +1137,124 @@ final class MobileParityV024Tests: XCTestCase {
         XCTAssertNotNil(reconciled)
         XCTAssertNil(reconciled?.effort)
         XCTAssertEqual(reconciled?.clearEffort, true)
+    }
+
+    @MainActor
+    func testFetchBotMessagesErrorPreservesExistingThreadAndMonotonicRevisionMerge() async throws {
+        let existingMsg = BotChatMessage(
+            messageId: "m-1",
+            conversationId: "conv-1",
+            botId: "bot-1",
+            seq: 2,
+            role: .assistant,
+            content: "최신 확정 응답입니다.",
+            contentRevision: 5
+        )
+        let streamingMsg = BotChatMessage(
+            messageId: "m-2",
+            conversationId: "conv-1",
+            botId: "bot-1",
+            seq: 3,
+            role: .assistant,
+            content: "스트리밍으로 누적된 충분히 긴 메시지입니다.",
+            contentRevision: nil
+        )
+        let reducer = BotsReducer()
+        let loaded = reducer.reduce(
+            state: BotsState(),
+            intent: .botMessagesLoaded(
+                botId: "bot-1",
+                thread: BotChatThread(conversationId: "conv-1", messages: [existingMsg, streamingMsg])
+            )
+        )
+        XCTAssertEqual(loaded.state.chatMessagesByBotId["bot-1"]?.count, 2)
+
+        let staleRev3 = BotChatMessage(
+            messageId: "m-1",
+            conversationId: "conv-1",
+            botId: "bot-1",
+            seq: 2,
+            role: .assistant,
+            content: "지연된 구 리비전 3 응답입니다. 길어도 덮어쓰면 안 됩니다.",
+            contentRevision: 3
+        )
+        let shorterRev0 = BotChatMessage(
+            messageId: "m-2",
+            conversationId: "conv-1",
+            botId: "bot-1",
+            seq: 3,
+            role: .assistant,
+            content: "생각 중…",
+            contentRevision: 0
+        )
+        let afterStale = reducer.reduce(
+            state: loaded.state,
+            intent: .botMessagesLoaded(
+                botId: "bot-1",
+                thread: BotChatThread(conversationId: "conv-1", messages: [staleRev3, shorterRev0])
+            )
+        )
+        let mergedM1 = try XCTUnwrap(afterStale.state.chatMessagesByBotId["bot-1"]?.first { $0.messageId == "m-1" })
+        let mergedM2 = try XCTUnwrap(afterStale.state.chatMessagesByBotId["bot-1"]?.first { $0.messageId == "m-2" })
+        XCTAssertEqual(mergedM1.contentRevision, 5)
+        XCTAssertEqual(mergedM1.content, "최신 확정 응답입니다.")
+        XCTAssertEqual(mergedM2.content, "스트리밍으로 누적된 충분히 긴 메시지입니다.")
+
+        let newerRev6 = BotChatMessage(
+            messageId: "m-1",
+            conversationId: "conv-1",
+            botId: "bot-1",
+            seq: 2,
+            role: .assistant,
+            content: "최종 수정본",
+            contentRevision: 6
+        )
+        let afterNewer = reducer.reduce(
+            state: afterStale.state,
+            intent: .botMessagesLoaded(
+                botId: "bot-1",
+                thread: BotChatThread(conversationId: "conv-1", messages: [newerRev6])
+            )
+        )
+        let updatedM1 = try XCTUnwrap(afterNewer.state.chatMessagesByBotId["bot-1"]?.first { $0.messageId == "m-1" })
+        XCTAssertEqual(updatedM1.contentRevision, 6)
+        XCTAssertEqual(updatedM1.content, "최종 수정본")
+
+        final class FailingBotMessagesRepo: BotRepository, @unchecked Sendable {
+            let errorToThrow: Error
+            init(errorToThrow: Error) { self.errorToThrow = errorToThrow }
+            func fetchBots() async throws -> [BotSummary] { [] }
+            func fetchRooms() async throws -> [RoomSummary] { [] }
+            func fetchDeliverables(botId: String) async throws -> [DeliverableReceipt] { [] }
+            func fetchRunDiff(runId: String) async throws -> [DiffFile] { [] }
+            func sendBotPrompt(botId: String, prompt: String, model: ComposerModel?) async throws -> String? { nil }
+            func submitGenUi(botId: String, blockId: String, values: [String: String]) async throws -> GenUiSubmission {
+                throw errorToThrow
+            }
+            func fetchBotMessages(botId: String, conversationId: String?) async throws -> BotChatThread {
+                throw errorToThrow
+            }
+        }
+
+        let store = BotsStore(initialState: afterNewer.state, reducer: BotsReducer()) { _, _ in }
+        await AppStores.handleFetchBotMessagesEffect(
+            botId: "bot-1",
+            botRepo: FailingBotMessagesRepo(errorToThrow: DomainError.serverRefused(code: "http_404", message: "not found")),
+            notifyIfUnauthorized: { _ in },
+            dispatch: { store.send($0) }
+        )
+        XCTAssertEqual(store.state.chatMessagesByBotId["bot-1"]?.count, 2)
+        XCTAssertEqual(store.state.chatMessagesByBotId["bot-1"]?.first { $0.messageId == "m-1" }?.content, "최종 수정본")
+        XCTAssertNotNil(store.state.chatMessagesErrorByBotId["bot-1"])
+
+        await AppStores.handleFetchBotMessagesEffect(
+            botId: "bot-1",
+            botRepo: FailingBotMessagesRepo(errorToThrow: DomainError.networkFailure("HTTP 500")),
+            notifyIfUnauthorized: { _ in },
+            dispatch: { store.send($0) }
+        )
+        XCTAssertEqual(store.state.chatMessagesByBotId["bot-1"]?.count, 2)
+        XCTAssertEqual(store.state.chatMessagesErrorByBotId["bot-1"], "HTTP 500")
+        XCTAssertEqual(UserFacingCopy.roomStateLabelKo("estopped"), "전체 정지")
     }
 }

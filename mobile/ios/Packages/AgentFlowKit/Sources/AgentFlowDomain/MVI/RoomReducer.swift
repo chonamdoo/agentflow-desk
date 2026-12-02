@@ -185,15 +185,18 @@ public struct RoomDetailReducer: MviReducer {
         case .loaded(let room):
             next.isLoading = false
             next.roomId = room.id
-            next.room = room
-            if Self.blocksAwaitingReply(room) || Self.hasBotReplyAfterLastUserMessage(room) {
+            let mergedRoom = (next.room?.id == room.id)
+                ? room.mergingMessages(from: next.room?.messages ?? [])
+                : room
+            next.room = mergedRoom
+            if Self.blocksAwaitingReply(mergedRoom) || Self.hasBotReplyAfterLastUserMessage(mergedRoom) {
                 next.awaitingReplySince = nil
             }
-            if !room.isActive {
+            if !mergedRoom.isActive {
                 next.liveProgress = nil
                 next.progressStartedAt = nil
-                if room.isCompleted || room.isHalted {
-                    next.progressGuard.markRoomChainTerminal(roomId: room.id, chainId: room.activeChainId)
+                if mergedRoom.isCompleted || mergedRoom.isHalted {
+                    next.progressGuard.markRoomChainTerminal(roomId: mergedRoom.id, chainId: mergedRoom.activeChainId)
                 }
             }
             return ReduceResult(state: next)

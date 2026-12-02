@@ -52,24 +52,29 @@ object RoomThreadReducer {
         )
 
     fun loaded(state: RoomThreadUiState, room: RoomSummary): RoomThreadUiState {
+        val mergedMessages = if (state.room?.roomId == room.roomId) {
+            mergeMessages(state.room.messages, room.messages)
+        } else {
+            sortMessages(room.messages)
+        }
         val nextTerminalChains = if (room.isCompleted || room.isHalted || room.isArchived) {
             appendBounded(state.terminalChainIds, room.activeChainId)
         } else {
             state.terminalChainIds
         }
-        val nextTerminalMsgs = room.messages
+        val nextTerminalMsgs = mergedMessages
             .filter { it.status.equals("done", ignoreCase = true) || it.status.equals("failed", ignoreCase = true) }
             .fold(state.terminalMessageIds) { acc, msg -> appendBounded(acc, msg.messageId) }
         val keepProgress = if (room.isRunning) state.activeProgress else null
         return state.copy(
             roomId = room.roomId,
-            room = room.copy(messages = sortMessages(room.messages)),
+            room = room.copy(messages = mergedMessages),
             isLoading = false,
             isUpdating = false,
             isStopping = false,
             errorMessage = null,
             activeProgress = keepProgress,
-            awaitingReplySinceMs = if (room.isRunning && !hasReplyAfterLastUserMessage(room.messages)) {
+            awaitingReplySinceMs = if (room.isRunning && !hasReplyAfterLastUserMessage(mergedMessages)) {
                 state.awaitingReplySinceMs
             } else {
                 null
@@ -426,10 +431,24 @@ object RoomThreadReducer {
         }
     }
 
-    private fun mergeMessages(existing: List<RoomMessage>, incoming: RoomMessage): List<RoomMessage> {
+    private fun mergeMessages(existing: List<RoomMessage>, incoming: RoomMessage): List<RoomMessage> =
+        mergeMessages(existing, listOf(incoming))
+
+    private fun mergeMessages(existing: List<RoomMessage>, incoming: List<RoomMessage>): List<RoomMessage> {
         val byId = LinkedHashMap<String, RoomMessage>()
         existing.forEach { byId[it.messageId] = it }
-        byId[incoming.messageId] = incoming
+        incoming.forEach { candidate ->
+            val current = byId[candidate.messageId]
+            if (current == null || shouldReplaceMessageContent(
+                    existingRevision = current.contentRevision,
+                    existingContent = current.content,
+                    incomingRevision = candidate.contentRevision,
+                    incomingContent = candidate.content,
+                )
+            ) {
+                byId[candidate.messageId] = candidate
+            }
+        }
         return sortMessages(byId.values.toList())
     }
 

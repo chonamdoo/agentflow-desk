@@ -73,7 +73,7 @@ public enum UserFacingCopy {
         case "halted", "stopped":
             return "중단됨"
         case "estopped":
-            return "전체 멈춤"
+            return "전체 정지"
         case "paused":
             return "멈춤"
         case "idle":

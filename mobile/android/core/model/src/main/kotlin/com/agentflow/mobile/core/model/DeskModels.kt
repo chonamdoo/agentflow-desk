@@ -605,6 +605,7 @@ data class BotChatMessage(
     val linkedApprovalId: String? = null,
     val createdAtEpochMs: Long = 0L,
     val toolEvents: ImmutableList<BotToolActivity> = persistentListOf(),
+    val contentRevision: Long? = null,
 )
 
 data class BotChatThread(

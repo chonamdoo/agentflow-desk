@@ -251,7 +251,7 @@ fun ProjectSessionScreen(
             ) {
                 HorizontalDivider(thickness = 1.dp, color = tokens.line)
                 val noticeText = when {
-                    estopActive -> "전체 멈춤 중에는 메시지를 보낼 수 없습니다."
+                    estopActive -> "전체 정지 중에는 메시지를 보낼 수 없습니다."
                     hostMode == HostMode.QUARANTINE || hostMode == HostMode.ADOPTING ->
                         "호스트 점검 중에는 메시지를 보낼 수 없습니다."
                     else -> "보기만 권한에서는 메시지를 보낼 수 없습니다."

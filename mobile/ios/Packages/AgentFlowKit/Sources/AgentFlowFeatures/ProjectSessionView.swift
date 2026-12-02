@@ -264,7 +264,7 @@ public struct ProjectSessionView: View {
 
         if !canCompose {
             let notice = estopActive
-                ? "전체 멈춤 중에는 메시지를 보낼 수 없습니다."
+                ? "전체 정지 중에는 메시지를 보낼 수 없습니다."
                 : (hostMode == .quarantine || hostMode == .adopting
                     ? "호스트 점검 중에는 메시지를 보낼 수 없습니다."
                     : "보기 전용으로 연결된 기기에서는 메시지를 보낼 수 없습니다.")

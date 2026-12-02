@@ -141,7 +141,8 @@ object StrictDateTimeValidator {
 
 object BoundedPaging {
     const val DEFAULT_LIMIT = 50
-    const val MAX_LIMIT = 200
+    const val DEFAULT_MESSAGE_LIMIT = 40
+    const val MAX_LIMIT = 100
     const val MAX_CONCURRENT_MEDIA_LOADS = 4
 
     fun clampLimit(limit: Int?, defaultLimit: Int = DEFAULT_LIMIT, maxLimit: Int = MAX_LIMIT): Int =

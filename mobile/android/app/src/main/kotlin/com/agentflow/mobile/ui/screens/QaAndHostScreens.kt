@@ -903,7 +903,7 @@ fun QaDetailScreen(
                     }
                     item {
                         NoticeBox(
-                            title = "통과해도 병합·완료는 승인되지 않습니다",
+                            title = "통과해도 머지·완료는 승인되지 않습니다",
                             body = "읽기 전용 프로필에서는 이 버튼 두 개가 아예 없고 서버도 거절합니다.",
                             icon = DsIcons.Shield,
                             tone = NoticeTone.DANGER,
@@ -932,7 +932,7 @@ fun QaDetailScreen(
                     }
                     item {
                         NoticeBox(
-                            title = "통과해도 병합·완료는 승인되지 않습니다",
+                            title = "통과해도 머지·완료는 승인되지 않습니다",
                             body = "버려진 초안은 실행되지 않으며 후속 승인을 만들지 않습니다.",
                             icon = DsIcons.Shield,
                             tone = NoticeTone.DANGER,
@@ -1033,8 +1033,8 @@ fun QaDetailScreen(
                     }
                     item {
                         NoticeBox(
-                            title = "통과해도 병합·완료는 승인되지 않습니다",
-                            body = "생체 인증은 붙지 않습니다. QA 결과는 병합이나 완료 승인을 대신하지 않습니다.",
+                            title = "통과해도 머지·완료는 승인되지 않습니다",
+                            body = "생체 인증은 붙지 않습니다. QA 결과는 머지나 완료 승인을 대신하지 않습니다.",
                             icon = DsIcons.Shield,
                             tone = NoticeTone.DANGER,
                         )

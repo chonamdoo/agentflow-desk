@@ -635,7 +635,10 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, BotReposito
     public func fetchBotMessages(botId: String, conversationId: String?) async throws -> BotChatThread {
         let (profile, token) = try await activeContext()
         let encodedBot = try encodedSegment(botId, field: "botId")
-        var queryItems: [URLQueryItem] = []
+        let clampedLimit = BoundedPaging.clampLimit(BoundedPaging.defaultMessagePageLimit)
+        var queryItems: [URLQueryItem] = [
+            URLQueryItem(name: "limit", value: String(clampedLimit))
+        ]
         if let conversationId, !conversationId.isEmpty {
             queryItems.append(URLQueryItem(name: "conversationId", value: conversationId))
         }

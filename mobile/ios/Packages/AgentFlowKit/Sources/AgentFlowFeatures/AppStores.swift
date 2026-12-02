@@ -55,6 +55,21 @@ public final class AppStores {
     private var alertDelegate: ForegroundAlertDelegate?
     #endif
 
+    static func handleFetchBotMessagesEffect(
+        botId: String,
+        botRepo: any BotRepository,
+        notifyIfUnauthorized: @escaping @MainActor (Error) -> Void,
+        dispatch: @escaping @MainActor (BotsIntent) -> Void
+    ) async {
+        do {
+            let thread = try await botRepo.fetchBotMessages(botId: botId, conversationId: nil)
+            dispatch(.botMessagesLoaded(botId: botId, thread: thread))
+        } catch {
+            notifyIfUnauthorized(error)
+            dispatch(.botMessagesFailed(botId: botId, message: Self.errorMessage(error)))
+        }
+    }
+
     public init() {
         let container = Container.shared
         let projectRepo = container.projectRepository()
@@ -322,13 +337,12 @@ public final class AppStores {
                         dispatch(.botAutomationsFailed(Self.errorMessage(error)))
                     }
                 case .fetchBotMessages(let botId):
-                    do {
-                        dispatch(.botMessagesLoaded(botId: botId, thread: try await botRepo.fetchBotMessages(botId: botId, conversationId: nil)))
-                    } catch DomainError.serverRefused(let code, _) where code == "http_404" {
-                        dispatch(.botMessagesLoaded(botId: botId, thread: BotChatThread()))
-                    } catch {
-                        notifyIfUnauthorized(error)
-                    }
+                    await Self.handleFetchBotMessagesEffect(
+                        botId: botId,
+                        botRepo: botRepo,
+                        notifyIfUnauthorized: notifyIfUnauthorized,
+                        dispatch: dispatch
+                    )
                 case .deleteBot(let botId):
                     do {
                         try await deleteBotUseCase.execute(botId: botId)

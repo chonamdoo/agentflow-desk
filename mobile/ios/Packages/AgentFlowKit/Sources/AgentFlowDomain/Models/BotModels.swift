@@ -89,6 +89,7 @@ public struct BotChatMessage: Identifiable, Codable, Sendable, Equatable, Hashab
     public let reasonCode: String?
     public let toolEvents: [BotToolActivity]
     public let createdAt: Date?
+    public let contentRevision: Int?
 
     public var id: String { messageId }
 
@@ -104,7 +105,8 @@ public struct BotChatMessage: Identifiable, Codable, Sendable, Equatable, Hashab
         statusCode: String? = nil,
         reasonCode: String? = nil,
         toolEvents: [BotToolActivity] = [],
-        createdAt: Date? = nil
+        createdAt: Date? = nil,
+        contentRevision: Int? = nil
     ) {
         self.messageId = messageId
         self.conversationId = conversationId
@@ -118,6 +120,7 @@ public struct BotChatMessage: Identifiable, Codable, Sendable, Equatable, Hashab
         self.reasonCode = reasonCode
         self.toolEvents = toolEvents
         self.createdAt = createdAt
+        self.contentRevision = contentRevision
     }
 }
 

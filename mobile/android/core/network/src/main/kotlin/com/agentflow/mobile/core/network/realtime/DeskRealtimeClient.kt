@@ -249,6 +249,7 @@ object DeskRealtimeEventParser {
             status = obj.optionalString("status") ?: "done",
             createdAtEpochMs = createdAtMs,
             toolEvents = toolEvents,
+            contentRevision = obj["contentRevision"]?.takeIf { it !is JsonNull }?.jsonPrimitive?.longOrNull,
         )
     }
 

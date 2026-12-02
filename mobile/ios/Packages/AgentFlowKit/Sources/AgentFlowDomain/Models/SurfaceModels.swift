@@ -605,6 +605,7 @@ public struct RoomMessage: Identifiable, Codable, Sendable, Equatable, Hashable 
     public let status: String
     public let toolEvents: [BotToolActivity]
     public let createdAt: Date?
+    public let contentRevision: Int?
 
     public var id: String { messageId }
 
@@ -624,7 +625,8 @@ public struct RoomMessage: Identifiable, Codable, Sendable, Equatable, Hashable 
         model: String? = nil,
         status: String = "done",
         toolEvents: [BotToolActivity] = [],
-        createdAt: Date? = nil
+        createdAt: Date? = nil,
+        contentRevision: Int? = nil
     ) {
         self.messageId = messageId
         self.roomId = roomId
@@ -642,6 +644,7 @@ public struct RoomMessage: Identifiable, Codable, Sendable, Equatable, Hashable 
         self.status = status
         self.toolEvents = toolEvents
         self.createdAt = createdAt
+        self.contentRevision = contentRevision
     }
 
     public var isFailed: Bool {
@@ -1248,7 +1251,15 @@ public struct RoomSummary: Identifiable, Sendable, Equatable, Hashable {
     ) -> RoomSummary {
         var nextMessages = messages
         if let idx = nextMessages.firstIndex(where: { $0.messageId == message.messageId }) {
-            nextMessages[idx] = message
+            let existing = nextMessages[idx]
+            if MessageRevisionMergePolicy.shouldReplace(
+                existingRevision: existing.contentRevision,
+                existingContent: existing.content,
+                incomingRevision: message.contentRevision,
+                incomingContent: message.content
+            ) {
+                nextMessages[idx] = message
+            }
         } else {
             nextMessages.append(message)
         }
@@ -1278,6 +1289,90 @@ public struct RoomSummary: Identifiable, Sendable, Equatable, Hashable {
             activeChainTokenBudget: activeChainTokenBudget,
             ownerCards: ownerCards
         )
+    }
+
+    public func mergingMessages(from previous: [RoomMessage]) -> RoomSummary {
+        guard !previous.isEmpty else { return self }
+        var byId: [String: RoomMessage] = [:]
+        var orderedIds: [String] = []
+        for msg in previous {
+            if byId[msg.messageId] == nil {
+                orderedIds.append(msg.messageId)
+            }
+            byId[msg.messageId] = msg
+        }
+        for candidate in messages {
+            if let existing = byId[candidate.messageId] {
+                if MessageRevisionMergePolicy.shouldReplace(
+                    existingRevision: existing.contentRevision,
+                    existingContent: existing.content,
+                    incomingRevision: candidate.contentRevision,
+                    incomingContent: candidate.content
+                ) {
+                    byId[candidate.messageId] = candidate
+                }
+            } else {
+                orderedIds.append(candidate.messageId)
+                byId[candidate.messageId] = candidate
+            }
+        }
+        let merged = orderedIds.compactMap { byId[$0] }.sorted { lhs, rhs in
+            if lhs.turnSeq != rhs.turnSeq { return lhs.turnSeq < rhs.turnSeq }
+            let lDate = lhs.createdAt ?? .distantPast
+            let rDate = rhs.createdAt ?? .distantPast
+            if lDate != rDate { return lDate < rDate }
+            return lhs.messageId < rhs.messageId
+        }
+        return RoomSummary(
+            id: id,
+            name: name,
+            mode: mode,
+            state: state,
+            memberCount: memberCount,
+            maxHops: maxHops,
+            coordinatorBotId: coordinatorBotId,
+            turnOwner: turnOwner,
+            turnSeq: turnSeq,
+            hopCount: hopCount,
+            standupNextIndex: standupNextIndex,
+            policyEpoch: policyEpoch,
+            taint: taint,
+            starterPrompt: starterPrompt,
+            haltReason: haltReason,
+            activeChainId: activeChainId,
+            interruptRequested: interruptRequested,
+            inRoomHandoff: inRoomHandoff,
+            members: members,
+            memberDetails: memberDetails,
+            messages: merged,
+            activeChainTokensUsed: activeChainTokensUsed,
+            activeChainTokenBudget: activeChainTokenBudget,
+            ownerCards: ownerCards
+        )
+    }
+}
+
+public enum MessageRevisionMergePolicy {
+    public static func shouldReplace(
+        existingRevision: Int?,
+        existingContent: String,
+        incomingRevision: Int?,
+        incomingContent: String
+    ) -> Bool {
+        if let existingRevision, let incomingRevision {
+            if incomingRevision < existingRevision { return false }
+            if incomingRevision > existingRevision { return true }
+            return incomingContent.count >= existingContent.count
+        }
+        if let existingRevision, incomingRevision == nil {
+            if existingRevision > 0 { return false }
+            return incomingContent.count >= existingContent.count
+        }
+        if existingRevision == nil, let incomingRevision {
+            if incomingRevision == 0 && incomingContent.count < existingContent.count { return false }
+            return true
+        }
+        return incomingContent.count >= existingContent.count
     }
 }
 

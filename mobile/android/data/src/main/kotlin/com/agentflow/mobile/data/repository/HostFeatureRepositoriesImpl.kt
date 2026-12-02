@@ -213,7 +213,7 @@ class BotChatRepositoryImpl @Inject constructor(
             val response = api.getBotMessages(
                 botId = botId,
                 conversationId = conversationId,
-                limit = BoundedPaging.clampLimit(BoundedPaging.MAX_LIMIT),
+                limit = BoundedPaging.clampLimit(BoundedPaging.DEFAULT_MESSAGE_LIMIT),
             )
             if (response.code() == 404 || response.code() == 405) {
                 return@runCatching BotChatThread(conversationId = conversationId, messages = emptyList())

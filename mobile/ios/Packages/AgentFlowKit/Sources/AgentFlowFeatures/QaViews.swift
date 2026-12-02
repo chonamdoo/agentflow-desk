@@ -321,8 +321,8 @@ public struct QaApprovalSheetView: View {
 
                     QaDenyNotice(
                         icon: "shield.lefthalf.filled",
-                        title: "통과해도 병합·완료는 승인되지 않습니다",
-                        detail: "모바일 QA 결과는 참고 검증이며 실제 작업 완료나 병합을 자동 승인하지 않습니다."
+                        title: "통과해도 머지·완료는 승인되지 않습니다",
+                        detail: "모바일 QA 결과는 참고 검증이며 실제 작업 완료나 머지를 자동 승인하지 않습니다."
                     )
                 }
                 .padding(.horizontal, AgentFlowSpace.u4)
@@ -416,8 +416,8 @@ public struct QaResultDetailView: View {
 
                     QaDenyNotice(
                         icon: "shield.lefthalf.filled",
-                        title: "통과해도 병합·완료는 승인되지 않습니다",
-                        detail: "모바일 QA 결과는 참고 검증이며 실제 작업 완료나 병합을 자동 승인하지 않습니다."
+                        title: "통과해도 머지·완료는 승인되지 않습니다",
+                        detail: "모바일 QA 결과는 참고 검증이며 실제 작업 완료나 머지를 자동 승인하지 않습니다."
                     )
 
                     QaDenyNotice(

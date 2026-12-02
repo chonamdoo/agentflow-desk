@@ -507,11 +507,44 @@ object BotLiveReducer : MviReducer<BotLiveUiState, BotLiveUiIntent, BotLiveUiEff
     ): ImmutableList<BotChatMessage> {
         val byId = LinkedHashMap<String, BotChatMessage>()
         existing.forEach { byId[it.messageId] = it }
-        incoming.forEach { byId[it.messageId] = it }
+        incoming.forEach { candidate ->
+            val current = byId[candidate.messageId]
+            if (current == null || shouldReplaceMessageContent(
+                    existingRevision = current.contentRevision,
+                    existingContent = current.content,
+                    incomingRevision = candidate.contentRevision,
+                    incomingContent = candidate.content,
+                )
+            ) {
+                byId[candidate.messageId] = candidate
+            }
+        }
         return byId.values
             .sortedWith(compareBy<BotChatMessage> { it.seq }.thenBy { it.createdAtEpochMs })
             .toImmutableList()
     }
+}
+
+internal fun shouldReplaceMessageContent(
+    existingRevision: Long?,
+    existingContent: String,
+    incomingRevision: Long?,
+    incomingContent: String,
+): Boolean {
+    if (existingRevision != null && incomingRevision != null) {
+        if (incomingRevision < existingRevision) return false
+        if (incomingRevision > existingRevision) return true
+        return incomingContent.length >= existingContent.length
+    }
+    if (existingRevision != null && incomingRevision == null) {
+        if (existingRevision > 0L) return false
+        return incomingContent.length >= existingContent.length
+    }
+    if (existingRevision == null && incomingRevision != null) {
+        if (incomingRevision == 0L && incomingContent.length < existingContent.length) return false
+        return true
+    }
+    return incomingContent.length >= existingContent.length
 }
 
 data class PendingPairingConfirmation(

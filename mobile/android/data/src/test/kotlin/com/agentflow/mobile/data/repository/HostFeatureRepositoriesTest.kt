@@ -458,39 +458,45 @@ class HostFeatureRepositoriesTest {
     @Test
     fun botChatLoadsHistoryAndSendsMessagesViaMessagesEndpoint() = runTest {
         var sentRequest: BotChatSendRequestDto? = null
+        var requestedLimit: Int? = null
         val api = object : StubApiService() {
             override suspend fun getBotMessages(
                 botId: String,
                 conversationId: String?,
                 afterSeq: Int?,
                 limit: Int?,
-            ): Response<BotChatMessagesResponseDto> = Response.success(
-                BotChatMessagesResponseDto(
-                    ok = true,
-                    conversationId = "conv_1",
-                    botId = botId,
-                    messages = listOf(
-                        BotChatMessageDto(
-                            messageId = "m1",
-                            conversationId = "conv_1",
-                            botId = botId,
-                            seq = 1,
-                            role = "user",
-                            content = "오늘 일정 요약해줘",
-                            createdAt = 1_795_651_200L,
-                        ),
-                        BotChatMessageDto(
-                            messageId = "m2",
-                            conversationId = "conv_1",
-                            botId = botId,
-                            seq = 2,
-                            role = "assistant",
-                            content = "오후 2시 리뷰가 있습니다.",
-                            createdAt = 1_795_651_205L,
+            ): Response<BotChatMessagesResponseDto> {
+                requestedLimit = limit
+                return Response.success(
+                    BotChatMessagesResponseDto(
+                        ok = true,
+                        conversationId = "conv_1",
+                        botId = botId,
+                        messages = listOf(
+                            BotChatMessageDto(
+                                messageId = "m1",
+                                conversationId = "conv_1",
+                                botId = botId,
+                                seq = 1,
+                                role = "user",
+                                content = "오늘 일정 요약해줘",
+                                createdAt = 1_795_651_200L,
+                                contentRevision = 1L,
+                            ),
+                            BotChatMessageDto(
+                                messageId = "m2",
+                                conversationId = "conv_1",
+                                botId = botId,
+                                seq = 2,
+                                role = "assistant",
+                                content = "오후 2시 리뷰가 있습니다.",
+                                createdAt = 1_795_651_205L,
+                                contentRevision = 5L,
+                            ),
                         ),
                     ),
-                ),
-            )
+                )
+            }
 
             override suspend fun sendBotMessage(
                 botId: String,
@@ -524,10 +530,14 @@ class HostFeatureRepositoriesTest {
         }
         val repo = BotChatRepositoryImpl(FakeHostRepository(), api)
         val thread = repo.loadMessages("bot-coord").getOrThrow()
+        assertEquals(40, requestedLimit)
+        assertTrue(requestedLimit in 1..100)
         assertEquals("conv_1", thread.conversationId)
         assertEquals(2, thread.messages.size)
         assertEquals(BotChatRole.USER, thread.messages[0].role)
+        assertEquals(1L, thread.messages[0].contentRevision)
         assertEquals(BotChatRole.ASSISTANT, thread.messages[1].role)
+        assertEquals(5L, thread.messages[1].contentRevision)
 
         val result = repo.sendMessage("bot-coord", "상태 확인해줘", thread.conversationId).getOrThrow()
         assertEquals("상태 확인해줘", sentRequest?.prompt)

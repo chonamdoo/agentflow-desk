@@ -277,7 +277,7 @@ final class MobileWaveBTests: XCTestCase {
                 let components = URLComponents(url: url, resolvingAgainstBaseURL: false)
                 let query = Dictionary(uniqueKeysWithValues: (components?.queryItems ?? []).map { ($0.name, $0.value ?? "") })
                 XCTAssertEqual(query["botId"], "bot-1")
-                XCTAssertEqual(query["limit"], "200")
+                XCTAssertEqual(query["limit"], "100")
                 let json = """
                 [
                   {
@@ -518,11 +518,14 @@ final class MobileWaveBTests: XCTestCase {
         XCTAssertEqual(domainErr.userFacingMessageKo, mappedRefusal)
         XCTAssertEqual(domainErr.errorDescription, mappedRefusal)
 
+        XCTAssertEqual(BoundedPaging.maxPageLimit, 100)
+        XCTAssertEqual(BoundedPaging.defaultMessagePageLimit, 40)
         XCTAssertEqual(BoundedPaging.clampLimit(nil), 50)
         XCTAssertEqual(BoundedPaging.clampLimit(0), 1)
         XCTAssertEqual(BoundedPaging.clampLimit(-5), 1)
-        XCTAssertEqual(BoundedPaging.clampLimit(120), 120)
-        XCTAssertEqual(BoundedPaging.clampLimit(999), 200)
+        XCTAssertEqual(BoundedPaging.clampLimit(40), 40)
+        XCTAssertEqual(BoundedPaging.clampLimit(120), 100)
+        XCTAssertEqual(BoundedPaging.clampLimit(999), 100)
         XCTAssertEqual(BoundedPaging.slice(Array(0..<10), limit: 3, offset: 4), [4, 5, 6])
 
         let tracker = ConcurrencyTracker()

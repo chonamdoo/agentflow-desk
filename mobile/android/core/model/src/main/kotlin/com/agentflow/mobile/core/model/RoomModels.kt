@@ -59,6 +59,7 @@ data class RoomMessage(
     val status: String = "done",
     val createdAtEpochMs: Long = 0L,
     val toolEvents: ImmutableList<BotToolActivity> = persistentListOf(),
+    val contentRevision: Long? = null,
 ) {
     val isUser: Boolean
         get() = senderRole.equals("user", ignoreCase = true) || senderRole.equals("owner", ignoreCase = true)

@@ -513,6 +513,7 @@ data class RoomMessageDto(
     val model: String? = null,
     val status: String? = null,
     val createdAt: Long? = null,
+    val contentRevision: Long? = null,
     @Serializable(with = BotToolEventListSerializer::class)
     val toolEvents: List<BotToolEventDto> = emptyList(),
     @Serializable(with = BotToolEventListSerializer::class)
@@ -883,6 +884,7 @@ data class BotChatMessageDto(
     val linkedRunId: String? = null,
     val linkedApprovalId: String? = null,
     val createdAt: Long = 0L,
+    val contentRevision: Long? = null,
     @Serializable(with = BotToolEventListSerializer::class)
     val toolEvents: List<BotToolEventDto> = emptyList(),
     @Serializable(with = BotToolEventListSerializer::class)

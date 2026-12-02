@@ -1880,7 +1880,7 @@ public struct BotThreadQaCardView: View {
                 }
             }
 
-            Text("통과해도 병합·완료는 승인되지 않습니다")
+            Text("통과해도 머지·완료는 승인되지 않습니다")
                 .font(AgentFlowFont.xxxs)
                 .foregroundStyle(palette.fg4)
         }

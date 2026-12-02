@@ -1429,7 +1429,8 @@ extension DtoMapper {
             statusCode: dto.statusCode,
             reasonCode: dto.reasonCode,
             toolEvents: mapToolActivities(toolEvents: dto.toolEvents, toolCalls: dto.toolCalls),
-            createdAt: dto.createdAt?.date
+            createdAt: dto.createdAt?.date,
+            contentRevision: dto.contentRevision
         )
     }
 
@@ -1741,6 +1742,7 @@ public struct BotChatMessageDTO: Decodable, Sendable {
     public let toolEvents: [BotToolEventDTO]
     public let toolCalls: [BotToolEventDTO]
     public let createdAt: FlexibleTimestamp?
+    public let contentRevision: Int?
 
     private enum CodingKeys: String, CodingKey {
         case messageId, msgId, id
@@ -1755,6 +1757,7 @@ public struct BotChatMessageDTO: Decodable, Sendable {
         case reasonCode
         case toolEvents, toolCalls
         case createdAt
+        case contentRevision
     }
 
     public init(from decoder: Decoder) throws {
@@ -1780,6 +1783,7 @@ public struct BotChatMessageDTO: Decodable, Sendable {
         self.toolEvents = DtoMapper.decodeLossyToolEvents(from: container, forKey: .toolEvents)
         self.toolCalls = DtoMapper.decodeLossyToolEvents(from: container, forKey: .toolCalls)
         self.createdAt = try? container.decodeIfPresent(FlexibleTimestamp.self, forKey: .createdAt)
+        self.contentRevision = try? container.decodeIfPresent(Int.self, forKey: .contentRevision)
     }
 }
 

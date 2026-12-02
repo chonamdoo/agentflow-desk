@@ -385,4 +385,107 @@ class DomainUseCasesAndReducersTest {
         assertEquals("host---1-4317", ipv6.id)
         assertEquals(3, saved.size)
     }
+
+    @Test
+    fun botLiveReducerPreservesHigherContentRevisionAndRejectsShorterZeroRevisionSnapshot() {
+        val rev5 = BotChatMessage(
+            messageId = "m1",
+            conversationId = "conv_1",
+            seq = 2,
+            role = BotChatRole.ASSISTANT,
+            content = "최신 확정 응답입니다.",
+            contentRevision = 5L,
+        )
+        val staleRev3 = rev5.copy(
+            content = "지연된 구버전 응답입니다. 길이가 더 길어도 무시되어야 합니다.",
+            contentRevision = 3L,
+        )
+        val unversionedStale = rev5.copy(
+            content = "리비전 없는 구 GET 응답",
+            contentRevision = null,
+        )
+        val newerRev6 = rev5.copy(
+            content = "최종 수정본",
+            contentRevision = 6L,
+        )
+        val streaming = BotChatMessage(
+            messageId = "m2",
+            conversationId = "conv_1",
+            seq = 3,
+            role = BotChatRole.ASSISTANT,
+            content = "실시간으로 누적 중인 충분히 긴 응답 본문입니다.",
+            contentRevision = null,
+        )
+        val shorterZeroSnapshot = streaming.copy(
+            content = "생각 중…",
+            contentRevision = 0L,
+        )
+
+        var state = BotLiveReducer.reduce(
+            BotLiveUiState(),
+            BotLiveUiIntent.HistoryLoaded("conv_1", listOf(rev5, streaming)),
+        ).state
+        state = BotLiveReducer.reduce(
+            state,
+            BotLiveUiIntent.HistoryLoaded("conv_1", listOf(staleRev3, shorterZeroSnapshot)),
+        ).state
+        assertEquals(5L, state.chatMessages.first { it.messageId == "m1" }.contentRevision)
+        assertEquals("최신 확정 응답입니다.", state.chatMessages.first { it.messageId == "m1" }.content)
+        assertEquals("실시간으로 누적 중인 충분히 긴 응답 본문입니다.", state.chatMessages.first { it.messageId == "m2" }.content)
+
+        state = BotLiveReducer.reduce(
+            state,
+            BotLiveUiIntent.HistoryLoaded("conv_1", listOf(unversionedStale)),
+        ).state
+        assertEquals(5L, state.chatMessages.first { it.messageId == "m1" }.contentRevision)
+
+        state = BotLiveReducer.reduce(
+            state,
+            BotLiveUiIntent.HistoryLoaded("conv_1", listOf(newerRev6)),
+        ).state
+        assertEquals(6L, state.chatMessages.first { it.messageId == "m1" }.contentRevision)
+        assertEquals("최종 수정본", state.chatMessages.first { it.messageId == "m1" }.content)
+    }
+
+    @Test
+    fun roomThreadReducerPreservesHigherContentRevisionOnRealtimeAndReload() {
+        val rev5 = com.agentflow.mobile.core.model.RoomMessage(
+            messageId = "rm-1",
+            roomId = "room-1",
+            senderRole = "assistant",
+            senderBotId = "bot-a",
+            content = "최신 룸 답변",
+            turnSeq = 2,
+            contentRevision = 5L,
+        )
+        val initialRoom = com.agentflow.mobile.core.model.RoomSummary(
+            roomId = "room-1",
+            name = "점검방",
+            mode = "coordinator",
+            state = "ACTIVE",
+            chainStatus = "running",
+            memberCount = 2,
+            maxHops = 4,
+            messages = listOf(rev5),
+        )
+        var state = RoomThreadReducer.loaded(RoomThreadReducer.opening("room-1"), initialRoom)
+        val staleRev3 = rev5.copy(content = "지연 도착한 구 리비전 룸 답변", contentRevision = 3L)
+        state = RoomThreadReducer.applyRealtime(
+            state,
+            com.agentflow.mobile.core.model.DeskRealtimeEvent.RoomMessageReceived(
+                roomId = "room-1",
+                chainId = null,
+                state = "ACTIVE",
+                turnSeq = 2,
+                message = staleRev3,
+            ),
+        )
+        assertEquals(5L, state.room?.messages?.single()?.contentRevision)
+        assertEquals("최신 룸 답변", state.room?.messages?.single()?.content)
+
+        val staleSnapshot = initialRoom.copy(messages = listOf(rev5.copy(content = "짧음", contentRevision = 0L)))
+        state = RoomThreadReducer.loaded(state, staleSnapshot)
+        assertEquals(5L, state.room?.messages?.single()?.contentRevision)
+        assertEquals("최신 룸 답변", state.room?.messages?.single()?.content)
+    }
 }

@@ -460,6 +460,7 @@ object DeskMappers {
         linkedApprovalId = dto.linkedApprovalId?.takeIf { it.isNotBlank() },
         createdAtEpochMs = if (dto.createdAt > 0L) normalizeEpochMs(dto.createdAt) else 0L,
         toolEvents = mapToolActivities(dto.toolEvents, dto.toolCalls),
+        contentRevision = dto.contentRevision,
     )
 
     fun mapRoomMember(dto: RoomMemberDto): RoomMemberDetail = RoomMemberDetail(
@@ -510,6 +511,7 @@ object DeskMappers {
             status = dto.status?.takeIf { it.isNotBlank() } ?: "done",
             createdAtEpochMs = normalizeEpochMs(dto.createdAt ?: 0L),
             toolEvents = mapToolActivities(dto.toolEvents, dto.toolCalls),
+            contentRevision = dto.contentRevision,
         )
     }
 

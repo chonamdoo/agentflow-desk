@@ -180,6 +180,7 @@ public struct BotsState: Sendable, Equatable {
     public var automationsError: String?
     public var chatMessagesByBotId: [String: [BotChatMessage]]
     public var chatConversationIdByBotId: [String: String]
+    public var chatMessagesErrorByBotId: [String: String]
     public var handoffDraftsByBotId: [String: String]
     public var deletingBotIds: Set<String>
     public var botDeleteError: String?
@@ -232,6 +233,7 @@ public struct BotsState: Sendable, Equatable {
         automationsError: String? = nil,
         chatMessagesByBotId: [String: [BotChatMessage]] = [:],
         chatConversationIdByBotId: [String: String] = [:],
+        chatMessagesErrorByBotId: [String: String] = [:],
         handoffDraftsByBotId: [String: String] = [:],
         deletingBotIds: Set<String> = [],
         botDeleteError: String? = nil,
@@ -283,6 +285,7 @@ public struct BotsState: Sendable, Equatable {
         self.automationsError = automationsError
         self.chatMessagesByBotId = chatMessagesByBotId
         self.chatConversationIdByBotId = chatConversationIdByBotId
+        self.chatMessagesErrorByBotId = chatMessagesErrorByBotId
         self.handoffDraftsByBotId = handoffDraftsByBotId
         self.deletingBotIds = deletingBotIds
         self.botDeleteError = botDeleteError
@@ -356,6 +359,7 @@ public enum BotsIntent: Sendable, Equatable {
     case botAutomationsFailed(String)
     case loadBotMessages(botId: String)
     case botMessagesLoaded(botId: String, thread: BotChatThread)
+    case botMessagesFailed(botId: String, message: String)
     case deleteBot(botId: String)
     case botDeleted(botId: String)
     case botDeleteFailed(botId: String, message: String)
@@ -761,13 +765,23 @@ public struct BotsReducer: MviReducer {
             return ReduceResult(state: next)
 
         case .loadBotMessages(let botId):
+            next.chatMessagesErrorByBotId[botId] = nil
             return ReduceResult(state: next, effects: [.fetchBotMessages(botId: botId)])
 
         case .botMessagesLoaded(let botId, let thread):
-            next.chatMessagesByBotId[botId] = thread.messages
+            next.chatMessagesByBotId[botId] = Self.mergeBotChatMessages(
+                existing: next.chatMessagesByBotId[botId] ?? [],
+                incoming: thread.messages
+            )
+            next.chatMessagesErrorByBotId[botId] = nil
             if let conversationId = thread.conversationId, !conversationId.isEmpty {
                 next.chatConversationIdByBotId[botId] = conversationId
             }
+            return ReduceResult(state: next)
+
+        case .botMessagesFailed(let botId, let message):
+            next.chatMessagesErrorByBotId[botId] = message
+            next.detailError = message
             return ReduceResult(state: next)
 
         case .deleteBot(let botId):
@@ -794,6 +808,7 @@ public struct BotsReducer: MviReducer {
             next.automationsByBotId[botId] = nil
             next.chatMessagesByBotId[botId] = nil
             next.chatConversationIdByBotId[botId] = nil
+            next.chatMessagesErrorByBotId[botId] = nil
             next.workflowRuns.removeAll { $0.botId == botId }
             if next.selectedBotId == botId {
                 next.selectedBotId = nil
@@ -862,6 +877,37 @@ public struct BotsReducer: MviReducer {
             next.lastCreatedRoom = nil
             next.roomActionError = nil
             return ReduceResult(state: next)
+        }
+    }
+
+    public static func mergeBotChatMessages(
+        existing: [BotChatMessage],
+        incoming: [BotChatMessage]
+    ) -> [BotChatMessage] {
+        var byId: [String: BotChatMessage] = [:]
+        for message in existing {
+            byId[message.messageId] = message
+        }
+        for candidate in incoming {
+            if let current = byId[candidate.messageId] {
+                if MessageRevisionMergePolicy.shouldReplace(
+                    existingRevision: current.contentRevision,
+                    existingContent: current.content,
+                    incomingRevision: candidate.contentRevision,
+                    incomingContent: candidate.content
+                ) {
+                    byId[candidate.messageId] = candidate
+                }
+            } else {
+                byId[candidate.messageId] = candidate
+            }
+        }
+        return byId.values.sorted { lhs, rhs in
+            if lhs.seq != rhs.seq { return lhs.seq < rhs.seq }
+            let lDate = lhs.createdAt ?? .distantPast
+            let rDate = rhs.createdAt ?? .distantPast
+            if lDate != rDate { return lDate < rDate }
+            return lhs.messageId < rhs.messageId
         }
     }
 }
