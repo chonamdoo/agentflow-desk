@@ -3,12 +3,63 @@ public struct ComposerModel: Decodable, Hashable, Sendable {
     public let provider: String
     public let model: String
     public let label: String
+    public let efforts: [String]
+    public let defaultEffort: String?
+    public let effort: String?
 
-    public init(accountId: String, provider: String, model: String, label: String) {
+    private enum CodingKeys: String, CodingKey {
+        case accountId
+        case provider
+        case model
+        case label
+        case efforts
+        case defaultEffort
+        case effort
+    }
+
+    public init(
+        accountId: String,
+        provider: String,
+        model: String,
+        label: String,
+        efforts: [String] = [],
+        defaultEffort: String? = nil,
+        effort: String? = nil
+    ) {
         self.accountId = accountId
         self.provider = provider
         self.model = model
         self.label = label
+        self.efforts = efforts
+        self.defaultEffort = defaultEffort
+        self.effort = effort
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        accountId = try container.decode(String.self, forKey: .accountId)
+        provider = try container.decode(String.self, forKey: .provider)
+        model = try container.decode(String.self, forKey: .model)
+        label = try container.decode(String.self, forKey: .label)
+        efforts = try container.decodeIfPresent([String].self, forKey: .efforts) ?? []
+        defaultEffort = try container.decodeIfPresent(String.self, forKey: .defaultEffort)
+        effort = try container.decodeIfPresent(String.self, forKey: .effort)
+    }
+
+    public func withEffort(_ selectedEffort: String?) -> ComposerModel {
+        let normalized = selectedEffort?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        let cleaned = (normalized?.isEmpty == false) ? normalized : nil
+        return ComposerModel(
+            accountId: accountId,
+            provider: provider,
+            model: model,
+            label: label,
+            efforts: efforts,
+            defaultEffort: defaultEffort,
+            effort: cleaned
+        )
     }
 }
 

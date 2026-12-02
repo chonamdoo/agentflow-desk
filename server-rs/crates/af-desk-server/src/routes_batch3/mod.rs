@@ -160,6 +160,13 @@ impl<'a> Batch3Context<'a> {
         )
     }
 
+    pub(crate) fn chat_turn_effort(&self, body: &Value) -> Result<Option<String>, DbError> {
+        let raw = body
+            .get("effort")
+            .or_else(|| body.get("input").and_then(|v| v.get("effort")));
+        parse_optional_effort(raw, None)
+    }
+
     pub(crate) async fn chat_model_selection(
         &self,
         body: &Value,
@@ -175,24 +182,28 @@ impl<'a> Batch3Context<'a> {
                 message: "accountId and model are required".into(),
             });
         };
+        let raw_effort = request
+            .get("effort")
+            .filter(|v| !v.is_null())
+            .or_else(|| body.get("effort"));
         let accounts = run_db(self.db, |db| db.list_provider_accounts()).await?;
         let options = self
             .model_discovery
             .subscription_models(self.data_dir, &accounts, Some(account))
             .await;
-        options
-            .into_iter()
-            .find(|option| option.model == model)
-            .map(|selected| ChatTurnModel {
-                account_id: (!selected.host_default).then_some(selected.account_id),
-                provider: selected.provider,
-                model: selected.model,
-            })
-            .map(Some)
-            .ok_or_else(|| DbError::InvalidInput {
+        let Some(selected) = options.into_iter().find(|option| option.model == model) else {
+            return Err(DbError::InvalidInput {
                 code: "model_unavailable",
                 message: "This subscription model is unavailable".into(),
-            })
+            });
+        };
+        let effort = parse_optional_effort(raw_effort, Some(&selected.efforts))?;
+        Ok(Some(ChatTurnModel {
+            account_id: (!selected.host_default).then_some(selected.account_id),
+            provider: selected.provider,
+            model: selected.model,
+            effort,
+        }))
     }
 
     pub fn parse_json(&self) -> Result<Value, Box<Response<Full<Bytes>>>> {
@@ -206,6 +217,45 @@ impl<'a> Batch3Context<'a> {
     pub fn err(&self, status: StatusCode, code: &str, msg: &str) -> Response<Full<Bytes>> {
         json_error_opts(status, code, msg, self.csp_host, self.skip_csp)
     }
+}
+
+pub(crate) fn parse_optional_effort(
+    raw: Option<&Value>,
+    allowed_efforts: Option<&[String]>,
+) -> Result<Option<String>, DbError> {
+    let Some(value) = raw else {
+        return Ok(None);
+    };
+    if value.is_null() {
+        return Ok(None);
+    }
+    let Some(text) = value.as_str() else {
+        return Err(DbError::InvalidInput {
+            code: "invalid_effort",
+            message: "effort must be a string or null".into(),
+        });
+    };
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let normalized = trimmed.to_ascii_lowercase();
+    if !crate::providers::drivers::is_safe_effort_token(&normalized) {
+        return Err(DbError::InvalidInput {
+            code: "invalid_effort",
+            message: "effort contains unsupported characters".into(),
+        });
+    }
+    if let Some(allowed) = allowed_efforts
+        && !allowed.is_empty()
+        && !allowed.iter().any(|entry| entry.eq_ignore_ascii_case(&normalized))
+    {
+        return Err(DbError::InvalidInput {
+            code: "invalid_effort",
+            message: format!("Effort '{normalized}' is not supported by this model"),
+        });
+    }
+    Ok(Some(normalized))
 }
 
 pub fn check_opt_ssrf_url(body: &Value, keys: &[&str]) -> Result<(), String> {

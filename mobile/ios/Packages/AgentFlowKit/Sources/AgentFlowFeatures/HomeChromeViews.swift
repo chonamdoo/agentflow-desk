@@ -424,6 +424,7 @@ struct HomeQuickAccessSheet: View {
                 .padding(.top, AgentFlowSpace.u3)
                 .padding(.bottom, AgentFlowLayout.sheetBottomClearance)
             }
+            .scrollBounceBehavior(.basedOnSize)
             .screenBackground(palette)
             .navigationTitle("빠른 이동")
             #if os(iOS)

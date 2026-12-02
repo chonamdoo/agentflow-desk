@@ -466,6 +466,7 @@ public struct PairingFlowView: View {
                 .padding(.top, AgentFlowSpace.u4)
                 .padding(.bottom, AgentFlowLayout.sheetBottomClearance)
             }
+            .scrollBounceBehavior(.basedOnSize)
             .screenBackground(palette)
             .navigationTitle("코드 다시 띄우기")
             #if os(iOS)
@@ -474,6 +475,7 @@ public struct PairingFlowView: View {
             .toolbar { ToolbarItem(placement: .confirmationAction) { Button("닫기") { showingRelaunchGuide = false } } }
         }
         .presentationDetents([.medium])
+        .presentationContentInteraction(.scrolls)
         .presentationCornerRadius(AgentFlowRadius.xl2)
     }
 

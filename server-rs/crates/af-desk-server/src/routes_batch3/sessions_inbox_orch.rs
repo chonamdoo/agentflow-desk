@@ -73,6 +73,9 @@ async fn dispatch_session_turn_action(
     } else {
         None
     };
+    if action == "messages" && selection.is_none() {
+        let _ = ctx.chat_turn_effort(&body)?;
+    }
     let lock = ctx.state.session_lock(&sid);
     let _guard = lock.lock().await;
 

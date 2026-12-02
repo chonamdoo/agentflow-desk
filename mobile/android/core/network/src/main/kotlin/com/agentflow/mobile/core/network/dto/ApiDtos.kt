@@ -648,7 +648,11 @@ data class QaEvidenceListDto(
 data class ChatModelsResponseDto(val models: List<ChatModelOption> = emptyList())
 
 @Serializable
-data class ChatModelSelectionDto(val accountId: String, val model: String)
+data class ChatModelSelectionDto(
+    val accountId: String,
+    val model: String,
+    val effort: String? = null,
+)
 
 @Serializable
 data class SendMessageInputDto(
@@ -660,6 +664,7 @@ data class SendMessageRequestDto(
     val input: SendMessageInputDto,
     val whenBusy: String = "queue",
     val modelSelection: ChatModelSelectionDto? = null,
+    val effort: String? = null,
 )
 
 @Serializable
@@ -878,6 +883,7 @@ data class BotChatSendRequestDto(
     val conversationId: String? = null,
     val clientMessageId: String? = null,
     val modelSelection: ChatModelSelectionDto? = null,
+    val effort: String? = null,
 )
 
 @Serializable

@@ -431,7 +431,18 @@ data class EstopState(
 
 @Immutable
 @Serializable
-data class ChatModelOption(val accountId: String, val provider: String, val model: String, val label: String)
+data class ChatModelOption(
+    val accountId: String,
+    val provider: String,
+    val model: String,
+    val label: String,
+    val efforts: List<String> = emptyList(),
+    val defaultEffort: String? = null,
+    val effort: String? = null,
+) {
+    fun withEffort(selectedEffort: String?): ChatModelOption =
+        copy(effort = selectedEffort?.trim()?.lowercase()?.takeIf { it.isNotEmpty() })
+}
 
 data class DeskSnapshot(
     val serverVersion: String,

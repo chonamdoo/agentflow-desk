@@ -136,6 +136,42 @@ final class LiveRepositoryContractTests: XCTestCase {
         ])
     }
 
+    func testComposerCatalogDecodesAgyAndEffortsAndForwardsEffortSelection() async throws {
+        let (repo, _) = try await makeRepository()
+        MockDeskURLProtocol.configure { request in
+            let url = try XCTUnwrap(request.url)
+            if url.path.hasSuffix("/chat-models") {
+                let payload = """
+                {"models":[
+                    {"accountId":"host:codex","provider":"codex","model":"gpt-5.4","label":"Codex · GPT-5.4","efforts":["low","medium","high","xhigh"],"defaultEffort":"high"},
+                    {"accountId":"host:agy","provider":"agy","model":"gemini-4-neon-high","label":"Antigravity · Gemini 4 Neon (High)"}
+                ]}
+                """
+                return (try self.response(url), Data(payload.utf8))
+            }
+            let body = try XCTUnwrap(JSONSerialization.jsonObject(with: self.readBody(request)) as? [String: Any])
+            let selection = try XCTUnwrap(body["modelSelection"] as? [String: String])
+            if url.path == "/api/bots/bot-1/messages" {
+                XCTAssertEqual(selection, ["accountId": "host:codex", "model": "gpt-5.4", "effort": "xhigh"])
+            } else if url.path == "/api/sessions/s1/messages" {
+                XCTAssertEqual(selection, ["accountId": "host:agy", "model": "gemini-4-neon-high"])
+            } else if url.path == "/api/orchestration/orchestrator/messages" {
+                XCTAssertEqual(selection, ["accountId": "host:codex", "model": "gpt-5.4", "effort": "low"])
+            }
+            return (try self.response(url, 201), Data(#"{"conversationId":"thread","sessionId":"orch-1","status":"sent"}"#.utf8))
+        }
+        let models = try await repo.fetchComposerModels(for: .bot("bot-1"))
+        XCTAssertEqual(models.count, 2)
+        XCTAssertEqual(models[0].efforts, ["low", "medium", "high", "xhigh"])
+        XCTAssertEqual(models[0].defaultEffort, "high")
+        XCTAssertEqual(models[1].provider, "agy")
+        XCTAssertTrue(models[1].efforts.isEmpty)
+
+        _ = try await repo.sendBotPrompt(botId: "bot-1", prompt: "hello", model: models[0].withEffort("xhigh"))
+        _ = try await repo.sendSessionMessage(sessionId: "s1", text: "hello", model: models[1])
+        _ = try await repo.sendOrchestratorPrompt("hello", model: models[0].withEffort("low"))
+    }
+
     func testBotComposerSendsAnOrdinaryChatMessage() async throws {
         let (repo, _) = try await makeRepository()
         MockDeskURLProtocol.configure { request in

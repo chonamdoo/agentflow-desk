@@ -179,7 +179,8 @@ public struct BriefingView: View {
                     quickAccessPresented = false
                 }
             )
-            .presentationDetents([.medium, .large])
+            .presentationDetents([.fraction(0.75), .large])
+            .presentationContentInteraction(.scrolls)
             .presentationDragIndicator(.visible)
             .presentationCornerRadius(AgentFlowRadius.xl2)
         }

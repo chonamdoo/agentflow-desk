@@ -1,0 +1,59 @@
+package com.agentflow.mobile.core.designsystem.components
+
+import androidx.compose.foundation.LocalOverscrollFactory
+import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.SheetState
+import androidx.compose.material3.rememberModalBottomSheetState
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
+import androidx.compose.ui.input.nestedscroll.NestedScrollSource
+import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.unit.Velocity
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
+
+private object SheetScrollBarrierConnection : NestedScrollConnection {
+    override fun onPostScroll(
+        consumed: Offset,
+        available: Offset,
+        source: NestedScrollSource,
+    ): Offset = Offset(x = 0f, y = available.y)
+
+    override suspend fun onPostFling(
+        consumed: Velocity,
+        available: Velocity,
+    ): Velocity = Velocity(x = 0f, y = available.y)
+}
+
+fun Modifier.sheetScrollBarrier(): Modifier = nestedScroll(SheetScrollBarrierConnection)
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun AgentFlowModalBottomSheet(
+    onDismissRequest: () -> Unit,
+    modifier: Modifier = Modifier,
+    sheetState: SheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+    content: @Composable ColumnScope.() -> Unit,
+) {
+    val tokens = AgentFlowTokens.colors
+    ModalBottomSheet(
+        onDismissRequest = onDismissRequest,
+        modifier = modifier,
+        sheetState = sheetState,
+        containerColor = tokens.s3,
+        shape = RoundedCornerShape(
+            topStart = AgentFlowRadius.sheetTop,
+            topEnd = AgentFlowRadius.sheetTop,
+        ),
+    ) {
+        CompositionLocalProvider(LocalOverscrollFactory provides null) {
+            content()
+        }
+    }
+}

@@ -481,10 +481,15 @@ struct ComposerCatalogDTO: Decodable {
 public struct ComposerSelectionDTO: Encodable, Sendable {
     let accountId: String
     let model: String
+    let effort: String?
 
     init(_ selected: ComposerModel) {
         accountId = selected.accountId
         model = selected.model
+        let normalized = selected.effort?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        effort = (normalized?.isEmpty == false) ? normalized : nil
     }
 }
 

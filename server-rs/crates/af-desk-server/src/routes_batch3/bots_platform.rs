@@ -1318,6 +1318,14 @@ async fn handle_bot_subroute(
                 Ok(selection) => selection,
                 Err(err) => return Some(db_error_response(err, &b1)),
             };
+            let effort_override = if selection.is_none() {
+                match ctx.chat_turn_effort(&body) {
+                    Ok(effort) => effort,
+                    Err(err) => return Some(db_error_response(err, &b1)),
+                }
+            } else {
+                None
+            };
             let content_text = body
                 .get("content")
                 .or_else(|| body.get("message"))
@@ -1421,6 +1429,7 @@ async fn handle_bot_subroute(
                     prepare_bot_chat_turn(db, &bot_id, &body, BotChatOrigin::Direct)?;
                 if let Some(turn) = turn.as_mut() {
                     turn.model_selection = selection;
+                    turn.effort_override = effort_override;
                 }
                 Ok((payload, turn))
             })
