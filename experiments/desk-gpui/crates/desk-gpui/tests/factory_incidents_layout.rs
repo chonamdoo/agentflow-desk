@@ -1,193 +1,17 @@
 #![forbid(unsafe_code)]
 
+#[path = "../src/composer.rs"]
+mod composer;
 #[path = "../src/factory_incidents_pane.rs"]
 mod factory_incidents_pane;
-#[path = "../src/ui_components/factory_stop.rs"]
-mod factory_stop_impl;
 #[path = "../src/icons.rs"]
 mod icons;
+#[path = "../src/ime.rs"]
+mod ime;
 #[path = "../src/theme.rs"]
 mod theme;
-
-mod composer {
-    use std::ops::Range;
-
-    use gpui::Context;
-
-    #[derive(Default)]
-    pub struct CursorBlink {
-        active: bool,
-    }
-
-    impl CursorBlink {
-        pub fn touch<V: 'static>(
-            view: &mut V,
-            accessor: fn(&mut V) -> &mut Self,
-            _cx: &mut Context<V>,
-        ) {
-            accessor(view).active = true;
-        }
-    }
-
-    #[derive(Debug, Clone, Default, PartialEq, Eq)]
-    pub struct ComposerBuffer {
-        text: String,
-        selected_range: Range<usize>,
-        marked_range: Option<Range<usize>>,
-    }
-
-    impl ComposerBuffer {
-        pub fn new() -> Self {
-            Self::default()
-        }
-
-        pub fn text(&self) -> &str {
-            &self.text
-        }
-
-        pub fn selected_range(&self) -> Range<usize> {
-            self.selected_range.clone()
-        }
-
-        pub fn marked_range(&self) -> Option<Range<usize>> {
-            self.marked_range.clone()
-        }
-
-        pub fn is_composing(&self) -> bool {
-            self.marked_range.is_some()
-        }
-
-        pub fn text_for_range(
-            &self,
-            range_utf16: Range<usize>,
-            adjusted_range: &mut Option<Range<usize>>,
-        ) -> Option<String> {
-            let start = range_utf16.start.min(self.text.len());
-            let end = range_utf16.end.min(self.text.len()).max(start);
-            *adjusted_range = Some(start..end);
-            Some(self.text[start..end].to_string())
-        }
-
-        pub fn selected_text_range_utf16(&self) -> Range<usize> {
-            self.selected_range.clone()
-        }
-
-        pub fn marked_text_range_utf16(&self) -> Option<Range<usize>> {
-            self.marked_range.clone()
-        }
-
-        pub fn unmark_text(&mut self) {
-            if let Some(m) = self.marked_range.take() {
-                self.selected_range = m.end..m.end;
-            }
-        }
-
-        pub fn replace_text_in_range(&mut self, range_utf16: Option<Range<usize>>, new_text: &str) {
-            let range = range_utf16.unwrap_or_else(|| self.selected_range.clone());
-            let start = range.start.min(self.text.len());
-            let end = range.end.min(self.text.len()).max(start);
-            self.text.replace_range(start..end, new_text);
-            let next = start + new_text.len();
-            self.selected_range = next..next;
-            self.marked_range = None;
-        }
-
-        pub fn replace_and_mark_text_in_range(
-            &mut self,
-            range_utf16: Option<Range<usize>>,
-            new_text: &str,
-            _new_selected_range: Option<Range<usize>>,
-        ) {
-            let range = range_utf16.unwrap_or_else(|| self.selected_range.clone());
-            let start = range.start.min(self.text.len());
-            let end = range.end.min(self.text.len()).max(start);
-            self.text.replace_range(start..end, new_text);
-            let marked_end = start + new_text.len();
-            self.marked_range = (!new_text.is_empty()).then_some(start..marked_end);
-            self.selected_range = marked_end..marked_end;
-        }
-
-        pub fn insert_newline(&mut self) {
-            self.replace_text_in_range(None, "\n");
-        }
-
-        pub fn backspace(&mut self) -> bool {
-            if !self.selected_range.is_empty() {
-                let r = self.selected_range.clone();
-                self.text.replace_range(r.clone(), "");
-                self.selected_range = r.start..r.start;
-                return true;
-            }
-            if self.selected_range.start == 0 {
-                return false;
-            }
-            let prev = self.text[..self.selected_range.start]
-                .char_indices()
-                .next_back()
-                .map(|(i, _)| i)
-                .unwrap_or(0);
-            self.text.replace_range(prev..self.selected_range.start, "");
-            self.selected_range = prev..prev;
-            true
-        }
-
-        pub fn delete(&mut self) -> bool {
-            if self.selected_range.end >= self.text.len() {
-                return false;
-            }
-            let next = self.text[self.selected_range.end..]
-                .char_indices()
-                .nth(1)
-                .map(|(i, _)| self.selected_range.end + i)
-                .unwrap_or(self.text.len());
-            self.text.replace_range(self.selected_range.end..next, "");
-            true
-        }
-
-        pub fn move_left(&mut self) {
-            let pos = self.text[..self.selected_range.start]
-                .char_indices()
-                .next_back()
-                .map(|(i, _)| i)
-                .unwrap_or(0);
-            self.selected_range = pos..pos;
-        }
-
-        pub fn move_right(&mut self) {
-            let pos = self.text[self.selected_range.end..]
-                .char_indices()
-                .nth(1)
-                .map(|(i, _)| self.selected_range.end + i)
-                .unwrap_or(self.text.len());
-            self.selected_range = pos..pos;
-        }
-
-        pub fn move_home(&mut self) {
-            self.selected_range = 0..0;
-        }
-
-        pub fn move_end(&mut self) {
-            let end = self.text.len();
-            self.selected_range = end..end;
-        }
-
-        pub fn select_all(&mut self) {
-            self.selected_range = 0..self.text.len();
-        }
-
-        pub fn selected_text(&self) -> Option<String> {
-            let start = self.selected_range.start.min(self.text.len());
-            let end = self.selected_range.end.min(self.text.len());
-            (start < end).then(|| self.text[start..end].to_string())
-        }
-
-        pub fn clear(&mut self) {
-            self.text.clear();
-            self.selected_range = 0..0;
-            self.marked_range = None;
-        }
-    }
-}
+#[path = "../src/ui_components/factory_stop.rs"]
+mod factory_stop_impl;
 
 mod ui_components {
     use gpui::{Div, IntoElement, ParentElement, ScrollHandle, Styled, div, prelude::*, px};
@@ -235,9 +59,9 @@ use desk_protocol::{
     IncidentRecordEntry, IncidentsStoreResponse, KillSwitchResponse, ScorecardParticipantRow,
 };
 use gpui::{
-    AnyElement, App, AppContext, Application, AvailableSpace, Bounds, Context, IntoElement,
-    ParentElement, Pixels, Render, Styled, Window, WindowBounds, WindowOptions, canvas, div, point,
-    px, size,
+    AnyElement, App, AppContext, Application, AvailableSpace, Bounds, Context, EntityInputHandler,
+    IntoElement, ParentElement, Pixels, Render, Styled, Window, WindowBounds, WindowOptions, canvas,
+    div, point, px, size,
 };
 use serde_json::json;
 use tokio::runtime::Runtime;
@@ -246,7 +70,7 @@ use crate::factory_incidents_pane::{
     FactoryErrorKind, FactoryIncidentsPane, FactoryIncidentsTab, VISION_STARTER_TEMPLATE,
     analyze_vision_markdown, format_factory_error,
 };
-use crate::theme::{ThemeMode, ThemePalette};
+use crate::theme::{StatusTone, ThemeMode, ThemePalette};
 use crate::ui_components::factory_stop::{
     FactoryCommand, FactoryRequest, FactoryStopControl, StopState,
 };
@@ -255,12 +79,38 @@ fn px_f(v: Pixels) -> f32 {
     f32::from(v)
 }
 
+fn rects_intersect(a: Bounds<Pixels>, b: Bounds<Pixels>) -> bool {
+    a.left() < b.right() && b.left() < a.right() && a.top() < b.bottom() && b.top() < a.bottom()
+}
+
 fn check_vertical_crush(label: &str, bounds: Bounds<Pixels>, failures: &mut Vec<String>) {
     let w = px_f(bounds.size.width);
     let h = px_f(bounds.size.height);
     if w < 28.0 && h > 44.0 {
         failures.push(format!(
             "{label}: vertical crush detected w={w:.1} (<28.0) h={h:.1} (>44.0)"
+        ));
+    }
+}
+
+fn check_heading_or_button(
+    label: &str,
+    bounds: Bounds<Pixels>,
+    min_w: f32,
+    max_h: f32,
+    max_width: f32,
+    failures: &mut Vec<String>,
+) {
+    let w = px_f(bounds.size.width);
+    let h = px_f(bounds.size.height);
+    check_vertical_crush(label, bounds, failures);
+    check_horizontal_bounds(label, bounds, max_width, failures);
+    if w < min_w {
+        failures.push(format!("{label}: width too narrow w={w:.1} (<{min_w:.1})"));
+    }
+    if h > max_h {
+        failures.push(format!(
+            "{label}: unexpected wrapping/height h={h:.1} (>{max_h:.1})"
         ));
     }
 }
@@ -277,6 +127,26 @@ fn check_horizontal_bounds(
         failures.push(format!(
             "{label}: horizontal overflow left={left:.1} right={right:.1} max={max_width:.1}"
         ));
+    }
+}
+
+fn check_symmetric_padding(
+    label: &str,
+    outer: Bounds<Pixels>,
+    children: &[Bounds<Pixels>],
+    failures: &mut Vec<String>,
+) {
+    if let (Some(min_top), Some(max_bottom)) = (
+        children.iter().map(|b| px_f(b.top())).reduce(f32::min),
+        children.iter().map(|b| px_f(b.bottom())).reduce(f32::max),
+    ) {
+        let top_pad = min_top - px_f(outer.top());
+        let bottom_pad = px_f(outer.bottom()) - max_bottom;
+        if (top_pad - bottom_pad).abs() > 1.5 {
+            failures.push(format!(
+                "{label}: asymmetric vertical padding top={top_pad:.2} bottom={bottom_pad:.2}"
+            ));
+        }
     }
 }
 
@@ -374,35 +244,79 @@ fn run_checks(window: &mut Window, cx: &mut App) -> Vec<String> {
         })
     });
 
+    for (expected_state, expected_label, expected_count) in [
+        (StopState::Off, "자동 실행 켜짐", 2usize),
+        (StopState::On(2), "전체 자동 실행 멈춤 상태", 3usize),
+        (StopState::Unknown, "자동 실행 상태 확인 필요", 3usize),
+    ] {
+        factory_stop.update(cx, |ctrl, cx| match expected_state {
+            StopState::Off => {
+                ctrl.bind(Some(1), cx);
+                let req = last_req.get().expect("bind read request");
+                ctrl.apply(
+                    req,
+                    Some(KillSwitchResponse {
+                        ok: true,
+                        kill_switch: false,
+                        revision: 1,
+                    }),
+                    cx,
+                );
+            }
+            StopState::On(_) => {
+                ctrl.issue(1, FactoryCommand::Stop, cx);
+                let stop_req = last_req.get().expect("stop request");
+                ctrl.apply(
+                    stop_req,
+                    Some(KillSwitchResponse {
+                        ok: true,
+                        kill_switch: true,
+                        revision: 2,
+                    }),
+                    cx,
+                );
+            }
+            StopState::Unknown => {
+                ctrl.lost_transport(cx);
+            }
+            _ => {}
+        });
+        assert_eq!(factory_stop.read(cx).state(), expected_state);
+        assert_eq!(factory_stop.read(cx).state().label(), expected_label);
+
+        for mode in [ThemeMode::Dark, ThemeMode::Light] {
+            let stop_div = factory_stop.update(cx, |ctrl, cx| {
+                ctrl.theme_mode = mode;
+                ctrl.controls(cx)
+            });
+            let (_, stop_items) = measure_direct_children(stop_div, 420.0, window, cx);
+            if stop_items.len() != expected_count {
+                failures.push(format!(
+                    "factory_stop {expected_state:?}/{mode:?}: expected {expected_count} controls, got {}",
+                    stop_items.len()
+                ));
+            }
+            for (ix, item) in stop_items.iter().enumerate() {
+                check_heading_or_button(
+                    &format!("factory_stop[{ix}]/{expected_state:?}/{mode:?}"),
+                    *item,
+                    if ix == 0 { 60.0 } else { 42.0 },
+                    38.0,
+                    420.0,
+                    &mut failures,
+                );
+                for prev in &stop_items[..ix] {
+                    if rects_intersect(*prev, *item) {
+                        failures.push(format!(
+                            "factory_stop {expected_state:?}/{mode:?}: control[{ix}] overlaps previous"
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
     factory_stop.update(cx, |ctrl, cx| {
-        ctrl.bind(Some(1), cx);
-        let req = last_req.get().expect("bind read request");
-        ctrl.apply(
-            req,
-            Some(KillSwitchResponse {
-                ok: true,
-                kill_switch: false,
-                revision: 1,
-            }),
-            cx,
-        );
-        assert_eq!(ctrl.state(), StopState::Off);
-        assert_eq!(ctrl.state().label(), "자동 실행 켜짐");
-        ctrl.issue(1, FactoryCommand::Stop, cx);
-        let stop_req = last_req.get().expect("stop request");
-        ctrl.apply(
-            stop_req,
-            Some(KillSwitchResponse {
-                ok: true,
-                kill_switch: true,
-                revision: 2,
-            }),
-            cx,
-        );
-        assert_eq!(ctrl.state(), StopState::On(2));
-        assert_eq!(ctrl.state().label(), "전체 자동 실행 멈춤 상태");
-        ctrl.lost_transport(cx);
-        assert_eq!(ctrl.state(), StopState::Unknown);
         ctrl.refresh(cx);
         let refresh_req = last_req.get().expect("refresh request");
         ctrl.apply(
@@ -417,23 +331,6 @@ fn run_checks(window: &mut Window, cx: &mut App) -> Vec<String> {
     });
 
     let pane = cx.new(|cx| FactoryIncidentsPane::new(cx, Arc::clone(&rt), factory_stop.clone()));
-    pane.update(cx, |p, cx| {
-        p.set_context(
-            None,
-            Some("p0".to_string()),
-            Some("초기 프로젝트".to_string()),
-            Some("manual"),
-            cx,
-        );
-        p.set_context(
-            None,
-            Some("p1".to_string()),
-            Some("팩토리 테스트 프로젝트".to_string()),
-            Some("assisted"),
-            cx,
-        );
-    });
-
     let raw_409 = r#"http error 409: {"error":{"code":"vision_required","message":"A non-empty VISION.md document is required before enabling software_factory or dark_factory mode"}}"#;
     let formatted = format_factory_error(raw_409);
     if formatted.kind != FactoryErrorKind::VisionRequired {
@@ -444,10 +341,113 @@ fn run_checks(window: &mut Window, cx: &mut App) -> Vec<String> {
     }
 
     pane.update(cx, |p, cx| {
+        p.set_context(
+            None,
+            Some("p0".to_string()),
+            Some("초기 프로젝트".to_string()),
+            Some("manual"),
+            cx,
+        );
         p.record_error(raw_409, cx);
+        p.set_context(
+            None,
+            Some("p1".to_string()),
+            Some("팩토리 테스트 프로젝트".to_string()),
+            Some("assisted"),
+            cx,
+        );
     });
-    if pane.read(cx).error_banner().is_none() {
-        failures.push("expected error banner after record_error".to_string());
+    if pane.read(cx).error_banner().is_some() {
+        failures.push("project switch via set_context did not clear stale error banner".to_string());
+    }
+
+    pane.update(cx, |p, cx| {
+        p.record_error(raw_409, cx);
+        p.clear_error(cx);
+    });
+    if pane.read(cx).error_banner().is_some() {
+        failures.push("clear_error did not dismiss error banner".to_string());
+    }
+
+    pane.update(cx, |p, cx| {
+        p.set_tab(FactoryIncidentsTab::Factory, cx);
+        p.record_error(raw_409, cx);
+        p.open_vision_editor(window, cx);
+    });
+    if pane.read(cx).active_tab() != FactoryIncidentsTab::Vision
+        || pane.read(cx).error_banner().is_some()
+    {
+        failures.push("open_vision_editor must switch to Vision tab and clear error".to_string());
+    }
+
+    pane.update(cx, |p, cx| {
+        p.replace_and_mark_text_in_range(None, "한글", None, window, cx);
+        p.replace_text_in_range(None, "한글 비전\r\n둘째 줄", window, cx);
+    });
+    if pane.read(cx).vision_text() != "한글 비전\n둘째 줄" {
+        failures.push(format!(
+            "real IME Korean + CRLF normalization mismatch: {:?}",
+            pane.read(cx).vision_text()
+        ));
+    }
+
+    pane.update(cx, |p, cx| {
+        p.set_tab(FactoryIncidentsTab::Factory, cx);
+        p.replace_text_in_range(None, "숨겨진 탭 입력", window, cx);
+    });
+    if pane.read(cx).vision_text() != "한글 비전\n둘째 줄" {
+        failures.push(format!(
+            "off-tab input mutated hidden Vision buffer: {:?}",
+            pane.read(cx).vision_text()
+        ));
+    }
+
+    pane.update(cx, |p, cx| {
+        p.seed_fixtures(None, None, "# Goals\n- 사용자 고유 목표\n", None);
+        p.apply_vision_template(cx);
+    });
+    let merged_vision = pane.read(cx).vision_text().to_string();
+    if !merged_vision.contains("사용자 고유 목표") {
+        failures.push("apply_vision_template overwrote existing user Vision content".to_string());
+    }
+    if analyze_vision_markdown(&merged_vision).filled_sections != 5 {
+        failures.push("apply_vision_template did not reach 5/5 sections on partial doc".to_string());
+    }
+
+    let long_korean_doc = "# Goals\n- ".to_string()
+        + &"아주 긴 한국어 비전 설명 문장이 좁은 화면에서도 오른쪽으로 잘리지 않고 자연스럽게 다음 줄로 줄바꿈되어야 합니다. "
+            .repeat(10);
+    pane.update(cx, |p, cx| {
+        p.seed_fixtures(None, None, &long_korean_doc, None);
+        p.open_vision_editor(window, cx);
+    });
+    let vision_narrow = pane.update(cx, |p, cx| {
+        p.render_vision_tab(window, ThemePalette::for_mode(ThemeMode::Dark), cx)
+    });
+    let (_, narrow_children) = measure_direct_children(vision_narrow, 420.0, window, cx);
+    let narrow_ed_h = narrow_children
+        .last()
+        .map(|b| px_f(b.size.height))
+        .unwrap_or(0.0);
+
+    let vision_wide = pane.update(cx, |p, cx| {
+        p.render_vision_tab(window, ThemePalette::for_mode(ThemeMode::Dark), cx)
+    });
+    let (_, wide_children) = measure_direct_children(vision_wide, 920.0, window, cx);
+    let wide_ed_h = wide_children
+        .last()
+        .map(|b| px_f(b.size.height))
+        .unwrap_or(0.0);
+    if narrow_ed_h <= wide_ed_h {
+        failures.push(format!(
+            "long Korean Vision line did not soft-wrap taller at narrow width: narrow={narrow_ed_h:.1} wide={wide_ed_h:.1}"
+        ));
+    }
+    let hit_idx = pane.update(cx, |p, cx| {
+        p.character_index_for_point(point(px(40.0), px(24.0)), window, cx)
+    });
+    if hit_idx.is_none() {
+        failures.push("character_index_for_point returned None for active Vision editor".to_string());
     }
 
     for theme in [ThemeMode::Dark, ThemeMode::Light] {
@@ -469,59 +469,211 @@ fn run_checks(window: &mut Window, cx: &mut App) -> Vec<String> {
                 &mut failures,
             );
 
-            let top_children_slot: Rc<RefCell<Vec<Bounds<Pixels>>>> =
-                Rc::new(RefCell::new(Vec::new()));
-            let top_cap = Rc::clone(&top_children_slot);
-            let top_bar = pane.update(cx, |p, cx| {
-                p.render_top_bar(palette, cx)
-                    .on_children_prepainted(move |children, _, _| *top_cap.borrow_mut() = children)
-            });
-            let (top_outer, _) = measure_div_children(
-                top_bar.into_any_element(),
-                width,
-                AvailableSpace::MinContent,
-                window,
-                cx,
+            let top_bar = pane.update(cx, |p, cx| p.render_top_bar(palette, cx));
+            let (top_outer, top_children) = measure_direct_children(top_bar, width, window, cx);
+            check_symmetric_padding(
+                &format!("top_bar/{theme:?}@{width:.0}"),
+                top_outer,
+                &top_children,
+                &mut failures,
             );
-            for (ix, child) in top_children_slot.borrow().iter().enumerate() {
+            for (ix, child) in top_children.iter().enumerate() {
                 let tag = format!("top_bar[{ix}]/{theme:?}@{width:.0}");
                 check_horizontal_bounds(&tag, *child, width, &mut failures);
                 check_vertical_crush(&tag, *child, &mut failures);
             }
 
-            let err_children_slot: Rc<RefCell<Vec<Bounds<Pixels>>>> =
-                Rc::new(RefCell::new(Vec::new()));
-            let err_cap = Rc::clone(&err_children_slot);
-            let err_banner = pane.update(cx, |p, cx| {
-                p.render_error_banner(&formatted, palette, cx)
-                    .on_children_prepainted(move |children, _, _| *err_cap.borrow_mut() = children)
-            });
-            let (err_outer, _) = measure_div_children(
-                err_banner.into_any_element(),
-                width,
-                AvailableSpace::MinContent,
-                window,
-                cx,
+            let title_group = pane.update(cx, |p, cx| p.render_top_bar_title_group(palette, cx));
+            let (_, title_parts) = measure_direct_children(title_group, 520.0, window, cx);
+            if let Some(title_bounds) = title_parts.first() {
+                check_heading_or_button(
+                    &format!("top_bar_heading/{theme:?}@{width:.0}"),
+                    *title_bounds,
+                    110.0,
+                    36.0,
+                    520.0,
+                    &mut failures,
+                );
+            }
+
+            let err_banner = pane.update(cx, |p, cx| p.render_error_banner(&formatted, palette, cx));
+            let (err_outer, err_children) = measure_direct_children(err_banner, width, window, cx);
+            check_symmetric_padding(
+                &format!("error_banner/{theme:?}@{width:.0}"),
+                err_outer,
+                &err_children,
+                &mut failures,
             );
-            for (ix, child) in err_children_slot.borrow().iter().enumerate() {
+            for (ix, child) in err_children.iter().enumerate() {
                 let tag = format!("error_banner[{ix}]/{theme:?}@{width:.0}");
                 check_horizontal_bounds(&tag, *child, width, &mut failures);
                 check_vertical_crush(&tag, *child, &mut failures);
             }
-            let err_children = err_children_slot.borrow();
-            if let (Some(min_top), Some(max_bottom)) = (
-                err_children.iter().map(|b| px_f(b.top())).reduce(f32::min),
-                err_children
-                    .iter()
-                    .map(|b| px_f(b.bottom()))
-                    .reduce(f32::max),
-            ) {
-                let top_pad = min_top - px_f(err_outer.top());
-                let bottom_pad = px_f(err_outer.bottom()) - max_bottom;
-                if (top_pad - bottom_pad).abs() > 1.5 {
-                    failures.push(format!(
-                        "error_banner asymmetric padding ({theme:?}@{width:.0}): top={top_pad:.2} bottom={bottom_pad:.2}"
-                    ));
+
+            let err_actions =
+                pane.update(cx, |p, cx| p.render_error_banner_actions(&formatted, palette, cx));
+            let (_, err_buttons) = measure_direct_children(err_actions, 320.0, window, cx);
+            if err_buttons.len() != 2 {
+                failures.push(format!(
+                    "expected 2 error banner buttons (CTA + dismiss), got {}",
+                    err_buttons.len()
+                ));
+            }
+            for (ix, btn) in err_buttons.iter().enumerate() {
+                check_heading_or_button(
+                    &format!("error_banner_btn[{ix}]/{theme:?}@{width:.0}"),
+                    *btn,
+                    if ix == 0 { 90.0 } else { 36.0 },
+                    36.0,
+                    320.0,
+                    &mut failures,
+                );
+            }
+
+            let factory_title_group = FactoryIncidentsPane::render_factory_title_pill_group(
+                "대기 중",
+                StatusTone::Idle,
+                palette,
+            );
+            let (_, ft_parts) = measure_direct_children(factory_title_group, 320.0, window, cx);
+            if ft_parts.len() != 2 {
+                failures.push(format!("expected 2 factory title+pill items, got {}", ft_parts.len()));
+            } else {
+                check_heading_or_button(
+                    &format!("factory_heading/{theme:?}@{width:.0}"),
+                    ft_parts[0],
+                    65.0,
+                    36.0,
+                    320.0,
+                    &mut failures,
+                );
+                check_heading_or_button(
+                    &format!("factory_status_pill/{theme:?}@{width:.0}"),
+                    ft_parts[1],
+                    44.0,
+                    34.0,
+                    320.0,
+                    &mut failures,
+                );
+                if rects_intersect(ft_parts[0], ft_parts[1]) {
+                    failures.push("factory heading overlaps status pill".to_string());
+                }
+            }
+
+            let everyday_btns =
+                pane.update(cx, |p, cx| p.render_factory_everyday_buttons(palette, cx));
+            let (_, btn_bounds) = measure_direct_children(everyday_btns, 560.0, window, cx);
+            if btn_bounds.len() != 4 {
+                failures.push(format!(
+                    "expected 4 everyday factory buttons, got {}",
+                    btn_bounds.len()
+                ));
+            }
+            for (ix, btn) in btn_bounds.iter().enumerate() {
+                check_heading_or_button(
+                    &format!("factory_action_btn[{ix}]/{theme:?}@{width:.0}"),
+                    *btn,
+                    50.0,
+                    36.0,
+                    560.0,
+                    &mut failures,
+                );
+            }
+
+            let item_title_row = FactoryIncidentsPane::render_factory_item_title_row(
+                "진행 중",
+                StatusTone::Running,
+                "긴 한국어 팩토리 작업 항목 제목 세로 찌그러짐 방지 검증".to_string(),
+                palette,
+            );
+            let (_, item_parts) = measure_direct_children(item_title_row, 280.0, window, cx);
+            if item_parts.len() != 2 {
+                failures.push(format!(
+                    "expected 2 item title row parts, got {}",
+                    item_parts.len()
+                ));
+            } else {
+                check_heading_or_button(
+                    &format!("item_stage_pill/{theme:?}@{width:.0}"),
+                    item_parts[0],
+                    44.0,
+                    34.0,
+                    280.0,
+                    &mut failures,
+                );
+                check_heading_or_button(
+                    &format!("item_title_heading/{theme:?}@{width:.0}"),
+                    item_parts[1],
+                    140.0,
+                    36.0,
+                    280.0,
+                    &mut failures,
+                );
+            }
+
+            let inc_header_row = FactoryIncidentsPane::render_incident_row_header(
+                "초안 등록",
+                StatusTone::Needs,
+                "inc-20261202-001".to_string(),
+                palette,
+            );
+            let (_, inc_parts) = measure_direct_children(inc_header_row, 260.0, window, cx);
+            if inc_parts.len() != 2 {
+                failures.push(format!(
+                    "expected 2 incident header parts, got {}",
+                    inc_parts.len()
+                ));
+            } else {
+                check_heading_or_button(
+                    &format!("incident_badge/{theme:?}@{width:.0}"),
+                    inc_parts[0],
+                    50.0,
+                    34.0,
+                    260.0,
+                    &mut failures,
+                );
+                check_heading_or_button(
+                    &format!("incident_id_heading/{theme:?}@{width:.0}"),
+                    inc_parts[1],
+                    100.0,
+                    34.0,
+                    260.0,
+                    &mut failures,
+                );
+            }
+
+            for (title, ok) in [
+                ("목표", true),
+                ("대상 사용자", false),
+                ("원칙", true),
+                ("제외 범위", false),
+                ("품질 기준", true),
+            ] {
+                let hdr =
+                    FactoryIncidentsPane::render_vision_checklist_card_header(title, ok, palette);
+                let (_, hdr_parts) = measure_direct_children(hdr, 160.0, window, cx);
+                if hdr_parts.len() != 2 {
+                    failures.push(format!("checklist header {title}: expected 2 items"));
+                } else {
+                    check_heading_or_button(
+                        &format!("vision_check_title[{title}]/{theme:?}@{width:.0}"),
+                        hdr_parts[0],
+                        20.0,
+                        32.0,
+                        160.0,
+                        &mut failures,
+                    );
+                    check_heading_or_button(
+                        &format!("vision_check_pill[{title}]/{theme:?}@{width:.0}"),
+                        hdr_parts[1],
+                        36.0,
+                        32.0,
+                        160.0,
+                        &mut failures,
+                    );
+                    if rects_intersect(hdr_parts[0], hdr_parts[1]) {
+                        failures.push(format!("checklist header {title}: title overlaps pill"));
+                    }
                 }
             }
 
@@ -532,9 +684,14 @@ fn run_checks(window: &mut Window, cx: &mut App) -> Vec<String> {
                 failures.push(format!("expected 4 autonomy chips, got {}", mode_chips.len()));
             }
             for (ix, chip) in mode_chips.iter().enumerate() {
-                let tag = format!("autonomy_chip[{ix}]/{theme:?}@{width:.0}");
-                check_horizontal_bounds(&tag, *chip, content_w - 32.0, &mut failures);
-                check_vertical_crush(&tag, *chip, &mut failures);
+                check_heading_or_button(
+                    &format!("autonomy_chip[{ix}]/{theme:?}@{width:.0}"),
+                    *chip,
+                    56.0,
+                    36.0,
+                    content_w - 32.0,
+                    &mut failures,
+                );
             }
 
             let kpi_div = pane.read(cx).render_kpi_strip(palette);
@@ -599,7 +756,10 @@ fn run_checks(window: &mut Window, cx: &mut App) -> Vec<String> {
                 ));
             }
             if pane.read(cx).vision_text() != VISION_STARTER_TEMPLATE {
-                failures.push("apply_vision_template did not populate VISION_STARTER_TEMPLATE".to_string());
+                failures.push(
+                    "apply_vision_template on empty doc did not populate VISION_STARTER_TEMPLATE"
+                        .to_string(),
+                );
             }
 
             let vision_filled_div =
@@ -741,7 +901,7 @@ fn run_checks(window: &mut Window, cx: &mut App) -> Vec<String> {
             }
 
             println!(
-                "MEASURED factory_incidents/{theme:?}@{width:.0}x{height:.0} | top={:.1}x{:.1} err={:.1}x{:.1} factory_empty={:.1}x{:.1} factory_pop={:.1}x{:.1} vision_empty={:.1}x{:.1}(ed={:.1}) vision_tpl={:.1}x{:.1}(ed={:.1}) inc_empty={:.1}x{:.1} inc_pop={:.1}x{:.1}",
+                "MEASURED factory_incidents/{theme:?}@{width:.0}x{height:.0} | top={:.1}x{:.1} err={:.1}x{:.1} factory_empty={:.1}x{:.1} factory_pop={:.1}x{:.1} vision_empty={:.1}x{:.1}(ed={:.1}) vision_tpl={:.1}x{:.1}(ed={:.1}) wrap_narrow={:.1}>wide={:.1} inc_empty={:.1}x{:.1} inc_pop={:.1}x{:.1}",
                 px_f(top_outer.size.width),
                 px_f(top_outer.size.height),
                 px_f(err_outer.size.width),
@@ -756,6 +916,8 @@ fn run_checks(window: &mut Window, cx: &mut App) -> Vec<String> {
                 px_f(vision_filled_outer.size.width),
                 px_f(vision_filled_outer.size.height),
                 filled_editor_h,
+                narrow_ed_h,
+                wide_ed_h,
                 px_f(inc_empty_outer.size.width),
                 px_f(inc_empty_outer.size.height),
                 px_f(inc_pop_outer.size.width),
@@ -777,7 +939,7 @@ impl Render for ProbeRoot {
                 match outcome {
                     Ok(failures) if failures.is_empty() => {
                         println!(
-                            "factory_incidents_layout: all CoreText/Taffy checks passed across 900x640 & 1280x800 (Dark + Light, 0 overflow, 0 vertical crush)"
+                            "factory_incidents_layout: all CoreText/Taffy checks passed across 900x640 & 1280x800 (Dark + Light, 0 overflow, 0 vertical crush, inner headings & soft-wrap verified)"
                         );
                         std::process::exit(0);
                     }
