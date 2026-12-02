@@ -21,6 +21,7 @@ pub mod bindings;
 pub mod bot_guard;
 pub mod bots;
 pub mod client;
+pub mod computer;
 pub mod connectors;
 pub mod config;
 pub mod diff;
@@ -127,6 +128,12 @@ pub use bots::{
 pub use client::{
     DeskClient, FactorySettings, SelfImprovementLesson, SelfImprovementProjectState,
     SelfImprovementProposal, SelfImprovementProposalExport, SelfImprovementSettings,
+};
+pub use computer::{
+    ActiveComputerSessionDto, BotComputerEventStream, BotComputerStreamEvent, ComputerStatusDto,
+    ComputerStopResponse, ComputerTakeoverRequest, ComputerTakeoverResponse,
+    OpenComputerPermissionsRequest, OpenComputerPermissionsResponse,
+    ResetComputerPermissionsRequest, ResetComputerPermissionsResponse,
 };
 pub use config::{AuthCredential, DeskConfig, SessionGate};
 pub use connectors::{

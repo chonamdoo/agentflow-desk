@@ -16,7 +16,7 @@ const COMMAND_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_INPUT_TEXT_BYTES: usize = 4096;
 
 #[derive(Clone, Copy, Eq, PartialEq)]
-pub(super) enum Platform {
+pub(crate) enum Platform {
     Android,
     Ios,
 }
@@ -30,7 +30,7 @@ impl Platform {
         }
     }
 
-    fn name(self) -> &'static str {
+    pub(crate) fn name(self) -> &'static str {
         match self {
             Self::Android => "android",
             Self::Ios => "ios",
@@ -55,9 +55,22 @@ impl Device {
     }
 }
 
-pub(super) async fn devices() -> Value {
+pub(crate) async fn devices() -> Value {
     let (android, ios) = tokio::join!(android_devices(), ios_devices());
-    json!({"devices": android.iter().chain(&ios).map(Device::json).collect::<Vec<_>>()})
+    let mut all: Vec<Device> = android.into_iter().chain(ios).collect();
+    sort_devices(&mut all);
+    json!({"devices": all.iter().map(Device::json).collect::<Vec<_>>()})
+}
+
+fn is_running_state(state: &str) -> bool {
+    matches!(
+        state.trim().to_ascii_lowercase().as_str(),
+        "device" | "booted" | "ready"
+    )
+}
+
+fn sort_devices(devices: &mut [Device]) {
+    devices.sort_by_key(|device| !is_running_state(&device.state));
 }
 
 async fn android_devices() -> Vec<Device> {
@@ -174,7 +187,7 @@ fn parse_simctl(raw: &[u8]) -> Vec<Device> {
         .collect()
 }
 
-pub(super) async fn screenshot(platform: Platform, id: &str) -> QaResult<Vec<u8>> {
+pub(crate) async fn screenshot(platform: Platform, id: &str) -> QaResult<Vec<u8>> {
     check_id(platform, id)?;
     let png = match platform {
         Platform::Android => tool("adb", &["-s", id, "exec-out", "screencap", "-p"]).await?,
@@ -245,7 +258,80 @@ fn append_text_command(command: &mut String, text: &str) {
     command.push('\'');
 }
 
-pub(super) fn check_id(platform: Platform, id: &str) -> QaResult<()> {
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+enum BootTarget<'a> {
+    AndroidAvd(&'a str),
+    IosSimulator(&'a str),
+}
+
+pub(crate) async fn boot(platform: Platform, id: &str) -> QaResult<()> {
+    match parse_boot_target(platform, id)? {
+        BootTarget::AndroidAvd(avd) => boot_android_avd(avd).await,
+        BootTarget::IosSimulator(udid) => boot_ios_simulator(udid).await,
+    }
+}
+
+fn parse_boot_target(platform: Platform, id: &str) -> QaResult<BootTarget<'_>> {
+    match platform {
+        Platform::Android => {
+            let avd = id
+                .strip_prefix("avd:")
+                .filter(|name| valid_avd_name(name))
+                .ok_or_else(|| QaError::invalid("Invalid Android AVD device ID"))?;
+            Ok(BootTarget::AndroidAvd(avd))
+        }
+        Platform::Ios => {
+            check_id(Platform::Ios, id)?;
+            Ok(BootTarget::IosSimulator(id))
+        }
+    }
+}
+
+fn valid_avd_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 128
+        && name
+            .as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_alphanumeric)
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"-_.".contains(&byte))
+}
+
+async fn boot_ios_simulator(udid: &str) -> QaResult<()> {
+    let output = tool_output("xcrun", &["simctl", "boot", udid]).await?;
+    if output.status.success()
+        || String::from_utf8_lossy(&output.stderr)
+            .contains("Unable to boot device in current state: Booted")
+    {
+        return Ok(());
+    }
+    Err(QaError::browser("Could not boot iOS simulator"))
+}
+
+async fn boot_android_avd(avd: &str) -> QaResult<()> {
+    let executable = tool_path("emulator");
+    let mut cmd = Command::new(executable);
+    crate::publish_credential::strip_publish_credential_env(&mut cmd);
+    cmd.args(["-avd", avd])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(false);
+    #[cfg(unix)]
+    cmd.process_group(0);
+    let _child = cmd.spawn().map_err(|err| {
+        if err.kind() == std::io::ErrorKind::NotFound {
+            QaError::unavailable("Mobile device tooling is unavailable")
+        } else {
+            QaError::browser("Could not launch Android emulator")
+        }
+    })?;
+    Ok(())
+}
+
+pub(crate) fn check_id(platform: Platform, id: &str) -> QaResult<()> {
     if platform == Platform::Android && id.starts_with("avd:") {
         return Err(QaError::unavailable(
             "Android virtual device is not running",
@@ -277,11 +363,11 @@ fn coordinate(value: f64) -> QaResult<i32> {
     Ok(value.round() as i32)
 }
 
-async fn tool(program: &str, args: &[&str]) -> QaResult<Vec<u8>> {
+async fn tool_output(program: &str, args: &[&str]) -> QaResult<std::process::Output> {
     let executable = tool_path(program);
     let mut cmd = Command::new(executable);
     crate::publish_credential::strip_publish_credential_env(&mut cmd);
-    let output = tokio::time::timeout(
+    tokio::time::timeout(
         COMMAND_TIMEOUT,
         cmd.args(args)
             .stdin(Stdio::null())
@@ -296,7 +382,11 @@ async fn tool(program: &str, args: &[&str]) -> QaResult<Vec<u8>> {
         } else {
             QaError::browser("Could not run mobile device command")
         }
-    })?;
+    })
+}
+
+async fn tool(program: &str, args: &[&str]) -> QaResult<Vec<u8>> {
+    let output = tool_output(program, args).await?;
     if !output.status.success() {
         return Err(QaError::browser("Mobile device command failed"));
     }
@@ -395,5 +485,83 @@ mod tests {
         );
         assert!(text_command("line\nbreak").is_err());
         assert!(text_command(&"a".repeat(MAX_INPUT_TEXT_BYTES + 1)).is_err());
+    }
+
+    #[test]
+    fn running_and_booted_devices_sort_before_stopped_devices() {
+        let mut devices = vec![
+            Device {
+                platform: Platform::Android,
+                id: "avd:Medium_Phone".into(),
+                name: "Medium_Phone".into(),
+                state: "stopped".into(),
+                can_touch: false,
+            },
+            Device {
+                platform: Platform::Ios,
+                id: "7224A642-4489-4042-9E66-212682FBA799".into(),
+                name: "Shutdown Sim".into(),
+                state: "Shutdown".into(),
+                can_touch: false,
+            },
+            Device {
+                platform: Platform::Android,
+                id: "emulator-5554".into(),
+                name: "Pixel 8".into(),
+                state: "device".into(),
+                can_touch: true,
+            },
+            Device {
+                platform: Platform::Ios,
+                id: "8010C576-41B5-4C64-BA6C-8D3CE304109B".into(),
+                name: "iPhone 18 Pro".into(),
+                state: "Booted".into(),
+                can_touch: false,
+            },
+        ];
+        sort_devices(&mut devices);
+        let ids: Vec<&str> = devices.iter().map(|d| d.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            [
+                "emulator-5554",
+                "8010C576-41B5-4C64-BA6C-8D3CE304109B",
+                "avd:Medium_Phone",
+                "7224A642-4489-4042-9E66-212682FBA799",
+            ]
+        );
+    }
+
+    #[test]
+    fn boot_target_validation_accepts_safe_ids_and_rejects_malformed_inputs() {
+        assert_eq!(
+            parse_boot_target(Platform::Android, "avd:Pixel_API_35.1").unwrap(),
+            BootTarget::AndroidAvd("Pixel_API_35.1")
+        );
+        assert_eq!(
+            parse_boot_target(Platform::Ios, "8010C576-41B5-4C64-BA6C-8D3CE304109B").unwrap(),
+            BootTarget::IosSimulator("8010C576-41B5-4C64-BA6C-8D3CE304109B")
+        );
+        for bad_android in [
+            "emulator-5554",
+            "avd:",
+            "avd:-flag",
+            "avd:../escape",
+            "avd:a;id",
+            "avd:a b",
+            "avd:foo:bar",
+        ] {
+            let err = parse_boot_target(Platform::Android, bad_android).unwrap_err();
+            assert_eq!(err.status, hyper::StatusCode::BAD_REQUEST);
+        }
+        for bad_ios in [
+            "not-a-uuid",
+            "-e",
+            "8010C57641B54C64BA6C8D3CE304109B",
+            "../8010C576-41B5-4C64-BA6C-8D3CE304109B",
+        ] {
+            let err = parse_boot_target(Platform::Ios, bad_ios).unwrap_err();
+            assert_eq!(err.status, hyper::StatusCode::BAD_REQUEST);
+        }
     }
 }

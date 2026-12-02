@@ -25,6 +25,7 @@ use crate::read_bots::{
 };
 use crate::settings::{is_known_provider_id, is_provider_disabled, normalize_provider_id};
 use crate::skill_release::{SkillReleaseBinding, lookup_reserved_host_tool};
+use crate::tool_schema::{builtin_tool_input_schema, validate_args};
 use crate::write::{append_event_on_conn, new_uuid, now_millis, sha256_lower_hex, with_write_tx};
 
 pub const GENESIS_EVENT_SHA256: &str =
@@ -409,6 +410,32 @@ pub struct PinBotSkillInput<'a> {
     pub manifest: &'a Value,
     pub instructions_bytes: i64,
     pub origin: &'a str,
+}
+
+fn validate_tool_args_against_schema(
+    tool_name: &str,
+    args: &Value,
+    explicit_schema: Option<&Value>,
+) -> Result<(), DbError> {
+    if let Some(schema) = explicit_schema {
+        return validate_args(args, schema).map_err(|err| DbError::InvalidInput {
+            code: "invalid_args",
+            message: err.to_string(),
+        });
+    }
+    if let Some(schema) = builtin_tool_input_schema(tool_name) {
+        return validate_args(args, &schema).map_err(|err| DbError::InvalidInput {
+            code: "invalid_args",
+            message: err.to_string(),
+        });
+    }
+    if !args.is_object() {
+        return Err(DbError::InvalidInput {
+            code: "invalid_args",
+            message: "$: expected type object".to_string(),
+        });
+    }
+    Ok(())
 }
 
 fn is_side_effect_action_class(cls: ActionClass) -> bool {
@@ -2593,6 +2620,22 @@ impl DeskDb {
                     }
                 }
 
+                let pending_action: Option<(String, String)> = tx
+                    .query_row(
+                        "SELECT tool_name, args_json FROM bot_pending_actions WHERE approval_id = ?1 LIMIT 1",
+                        [&aid],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .optional()?;
+                if let Some((ref pending_tool_name, ref args_json)) = pending_action {
+                    let parsed_args: Value =
+                        serde_json::from_str(args_json).map_err(|err| DbError::InvalidInput {
+                            code: "invalid_args",
+                            message: format!("Pending action argsJson is invalid JSON: {err}"),
+                        })?;
+                    validate_tool_args_against_schema(pending_tool_name, &parsed_args, None)?;
+                }
+
                 let changed = tx.execute(
                     "UPDATE bot_approvals \
                      SET status = 'consumed', approved_at = COALESCE(approved_at, ?1), consumed_at = ?1, approved_by = ?2 \
@@ -2713,6 +2756,394 @@ impl DeskDb {
                     "consumedAt": now
                 })))
             })?
+        })
+    }
+
+    pub fn approve_bot_approval_only(
+        &self,
+        bot_id: &str,
+        approval_id: &str,
+        actor: &str,
+    ) -> Result<Value, DbError> {
+        let trimmed_actor = actor.trim();
+        if trimmed_actor.is_empty() {
+            return Err(DbError::InvalidInput {
+                code: "invalid_actor",
+                message: "actor must be non-empty".to_string(),
+            });
+        }
+        inspect_text_clean(trimmed_actor)?;
+        let aid = approval_id.to_string();
+        let bid_input = bot_id.to_string();
+        let act_by = trimmed_actor.to_string();
+        let now = now_millis();
+
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                ensure_not_estopped_on_conn(tx)?;
+                struct ApprovalRow {
+                    bot_id: String,
+                    run_id: String,
+                    action_id: String,
+                    action_class: String,
+                    payload_sha256: String,
+                    policy_epoch: i64,
+                    status: String,
+                    channel: Option<String>,
+                }
+                let existing: Option<ApprovalRow> = tx
+                    .query_row(
+                        "SELECT bot_id, run_id, action_id, action_class, payload_sha256, policy_epoch, status, channel \
+                         FROM bot_approvals WHERE approval_id = ?1 LIMIT 1",
+                        [&aid],
+                        |r| {
+                            Ok(ApprovalRow {
+                                bot_id: r.get(0)?,
+                                run_id: r.get(1)?,
+                                action_id: r.get(2)?,
+                                action_class: r.get(3)?,
+                                payload_sha256: r.get(4)?,
+                                policy_epoch: r.get(5)?,
+                                status: r.get(6)?,
+                                channel: r.get(7)?,
+                            })
+                        },
+                    )
+                    .optional()?;
+                let Some(row) = existing else {
+                    return Err(DbError::NotFound {
+                        code: "approval_not_found",
+                        message: format!("Approval {aid} not found"),
+                    });
+                };
+                if !bid_input.is_empty() {
+                    let resolved_bid = get_bot_on_conn(tx, &bid_input)
+                        .ok()
+                        .and_then(|b| b.get("botId").and_then(Value::as_str).map(ToString::to_string))
+                        .unwrap_or_else(|| bid_input.clone());
+                    if row.bot_id != resolved_bid {
+                        return Err(DbError::Conflict {
+                            code: "approval_bot_mismatch",
+                            message: "Approval does not belong to requested bot".to_string(),
+                        });
+                    }
+                }
+                if row
+                    .channel
+                    .as_deref()
+                    .is_some_and(|ch| ch.eq_ignore_ascii_case("email"))
+                {
+                    return Err(DbError::Forbidden {
+                        code: "email_approval_channel_forbidden",
+                        message: "Approvals over email channel are forbidden".to_string(),
+                    });
+                }
+                let pending_tool: Option<String> = tx
+                    .query_row(
+                        "SELECT tool_name FROM bot_pending_actions WHERE approval_id = ?1 LIMIT 1",
+                        [&aid],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                if pending_tool
+                    .as_deref()
+                    .and_then(lookup_reserved_host_tool)
+                    .or_else(|| lookup_reserved_host_tool(&row.action_id))
+                    .is_some()
+                {
+                    return Err(DbError::Conflict {
+                        code: "reserved_tool_not_parkable",
+                        message: "Reserved host tools cannot be approved for parked execution"
+                            .to_string(),
+                    });
+                }
+                let (live_state, live_epoch): (String, i64) = tx
+                    .query_row(
+                        "SELECT state, policy_epoch FROM bots WHERE bot_id = ?1 LIMIT 1",
+                        [&row.bot_id],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .optional()?
+                    .ok_or_else(|| DbError::NotFound {
+                        code: "bot_not_found",
+                        message: format!("Bot {} not found", row.bot_id),
+                    })?;
+                if live_state != "active" {
+                    return Err(DbError::Conflict {
+                        code: "bot_not_active",
+                        message: format!("Bot {} is not active (state={live_state})", row.bot_id),
+                    });
+                }
+                if live_epoch != row.policy_epoch {
+                    return Err(DbError::Conflict {
+                        code: "approval_epoch_mismatch",
+                        message: format!(
+                            "Approval {aid} epoch {} does not match live bot epoch {live_epoch}",
+                            row.policy_epoch
+                        ),
+                    });
+                }
+                let changed = tx.execute(
+                    "UPDATE bot_approvals \
+                     SET status = 'approved', approved_at = ?1, approved_by = ?2 \
+                     WHERE approval_id = ?3 AND bot_id = ?4 AND policy_epoch = ?5 \
+                     AND status = 'pending' AND consumed_at IS NULL AND expires_at > ?1",
+                    params![now, act_by, aid, row.bot_id, live_epoch],
+                )?;
+                if changed != 1 {
+                    return Err(DbError::Conflict {
+                        code: "approval_not_pending_or_expired",
+                        message: format!(
+                            "Approval {aid} cannot be approved (status={})",
+                            row.status
+                        ),
+                    });
+                }
+                let seq = append_event_on_conn(
+                    tx,
+                    None,
+                    "bot.approval.approved",
+                    &json!({
+                        "approvalId": aid,
+                        "botId": row.bot_id,
+                        "runId": row.run_id,
+                        "actionId": row.action_id,
+                        "approvedBy": act_by
+                    }),
+                )?;
+                Ok(json!({
+                    "ok": true,
+                    "seq": seq,
+                    "approvalId": aid,
+                    "botId": row.bot_id,
+                    "runId": row.run_id,
+                    "actionId": row.action_id,
+                    "actionClass": row.action_class,
+                    "payloadSha256": row.payload_sha256,
+                    "policyEpoch": live_epoch,
+                    "status": "approved",
+                    "approvedAt": now,
+                    "approvedBy": act_by
+                }))
+            })
+        })
+    }
+
+    pub fn consume_approved_bot_approval_once(
+        &self,
+        bot_id: &str,
+        approval_id: &str,
+        expected_payload_sha256: &str,
+        expected_policy_epoch: i64,
+        actor: &str,
+    ) -> Result<Value, DbError> {
+        if !valid_hex(expected_payload_sha256, 64) {
+            return Err(DbError::InvalidInput {
+                code: "invalid_payload_sha256",
+                message: "expectedPayloadSha256 must be 64 lowercase hex characters".to_string(),
+            });
+        }
+        if expected_policy_epoch < 1 {
+            return Err(DbError::InvalidInput {
+                code: "invalid_policy_epoch",
+                message: "expectedPolicyEpoch must be >= 1".to_string(),
+            });
+        }
+        let trimmed_actor = actor.trim();
+        if trimmed_actor.is_empty() {
+            return Err(DbError::InvalidInput {
+                code: "invalid_actor",
+                message: "actor must be non-empty".to_string(),
+            });
+        }
+        inspect_text_clean(trimmed_actor)?;
+
+        let aid = approval_id.to_string();
+        let bid_input = bot_id.to_string();
+        let exp_sha = expected_payload_sha256.to_string();
+        let act_by = trimmed_actor.to_string();
+        let now = now_millis();
+
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                ensure_not_estopped_on_conn(tx)?;
+                struct ApprovalRow {
+                    bot_id: String,
+                    run_id: String,
+                    action_id: String,
+                    action_class: String,
+                    payload_sha256: String,
+                    policy_epoch: i64,
+                    status: String,
+                    channel: Option<String>,
+                    approved_by: Option<String>,
+                }
+                let existing: Option<ApprovalRow> = tx
+                    .query_row(
+                        "SELECT bot_id, run_id, action_id, action_class, payload_sha256, policy_epoch, status, channel, approved_by \
+                         FROM bot_approvals WHERE approval_id = ?1 LIMIT 1",
+                        [&aid],
+                        |r| {
+                            Ok(ApprovalRow {
+                                bot_id: r.get(0)?,
+                                run_id: r.get(1)?,
+                                action_id: r.get(2)?,
+                                action_class: r.get(3)?,
+                                payload_sha256: r.get(4)?,
+                                policy_epoch: r.get(5)?,
+                                status: r.get(6)?,
+                                channel: r.get(7)?,
+                                approved_by: r.get(8)?,
+                            })
+                        },
+                    )
+                    .optional()?;
+                let Some(row) = existing else {
+                    return Err(DbError::NotFound {
+                        code: "approval_not_found",
+                        message: format!("Approval {aid} not found"),
+                    });
+                };
+                if !bid_input.is_empty() {
+                    let resolved_bid = get_bot_on_conn(tx, &bid_input)
+                        .ok()
+                        .and_then(|b| b.get("botId").and_then(Value::as_str).map(ToString::to_string))
+                        .unwrap_or_else(|| bid_input.clone());
+                    if row.bot_id != resolved_bid {
+                        return Err(DbError::Conflict {
+                            code: "approval_bot_mismatch",
+                            message: "Approval does not belong to requested bot".to_string(),
+                        });
+                    }
+                }
+                if row
+                    .channel
+                    .as_deref()
+                    .is_some_and(|ch| ch.eq_ignore_ascii_case("email"))
+                {
+                    return Err(DbError::Forbidden {
+                        code: "email_approval_channel_forbidden",
+                        message: "Approvals over email channel are forbidden".to_string(),
+                    });
+                }
+                let pending_action: Option<(String, String)> = tx
+                    .query_row(
+                        "SELECT tool_name, args_json FROM bot_pending_actions WHERE approval_id = ?1 LIMIT 1",
+                        [&aid],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .optional()?;
+                if pending_action
+                    .as_ref()
+                    .and_then(|(tool_name, _)| lookup_reserved_host_tool(tool_name))
+                    .or_else(|| lookup_reserved_host_tool(&row.action_id))
+                    .is_some()
+                {
+                    return Err(DbError::Conflict {
+                        code: "reserved_tool_not_parkable",
+                        message: "Reserved host tools cannot be consumed via parked approvals"
+                            .to_string(),
+                    });
+                }
+                if row.status == "pending" {
+                    return Err(DbError::Conflict {
+                        code: "approval_not_approved",
+                        message: format!(
+                            "Approval {aid} requires explicit human approval before execution"
+                        ),
+                    });
+                }
+                let (live_state, live_epoch): (String, i64) = tx
+                    .query_row(
+                        "SELECT state, policy_epoch FROM bots WHERE bot_id = ?1 LIMIT 1",
+                        [&row.bot_id],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .optional()?
+                    .ok_or_else(|| DbError::NotFound {
+                        code: "bot_not_found",
+                        message: format!("Bot {} not found", row.bot_id),
+                    })?;
+                if live_state != "active" {
+                    return Err(DbError::Conflict {
+                        code: "bot_not_active",
+                        message: format!("Bot {} is not active (state={live_state})", row.bot_id),
+                    });
+                }
+                if live_epoch != row.policy_epoch || live_epoch != expected_policy_epoch {
+                    return Err(DbError::Conflict {
+                        code: "approval_epoch_mismatch",
+                        message: format!(
+                            "Approval {aid} epoch mismatch (row={}, expected={expected_policy_epoch}, live={live_epoch})",
+                            row.policy_epoch
+                        ),
+                    });
+                }
+                if row.payload_sha256 != exp_sha {
+                    return Err(DbError::Conflict {
+                        code: "approval_payload_mismatch",
+                        message: format!("Approval {aid} payloadSha256 mismatch"),
+                    });
+                }
+                if let Some((ref pending_tool_name, ref args_json)) = pending_action {
+                    let parsed_args: Value =
+                        serde_json::from_str(args_json).map_err(|err| DbError::InvalidInput {
+                            code: "invalid_args",
+                            message: format!("Pending action argsJson is invalid JSON: {err}"),
+                        })?;
+                    validate_tool_args_against_schema(pending_tool_name, &parsed_args, None)?;
+                }
+
+                let changed = tx.execute(
+                    "UPDATE bot_approvals \
+                     SET status = 'consumed', consumed_at = ?1, approved_by = COALESCE(approved_by, ?2) \
+                     WHERE approval_id = ?3 AND bot_id = ?4 AND payload_sha256 = ?5 AND policy_epoch = ?6 \
+                     AND status = 'approved' AND approved_at IS NOT NULL AND consumed_at IS NULL AND expires_at > ?1",
+                    params![now, act_by, aid, row.bot_id, exp_sha, live_epoch],
+                )?;
+                if changed != 1 {
+                    return Err(DbError::Conflict {
+                        code: "approval_not_approved_or_consumed",
+                        message: format!(
+                            "Approval {aid} cannot be consumed (status={})",
+                            row.status
+                        ),
+                    });
+                }
+                let _ = tx.execute(
+                    "UPDATE bot_pending_actions SET status = 'executed', updated_at = ?2 WHERE approval_id = ?1 AND status = 'waiting'",
+                    params![aid, now],
+                );
+                let _ = tx.execute(
+                    "UPDATE bot_runs SET state = 'RUNNING', updated_at = ?2 WHERE run_id = ?1 AND state = 'WAITING_APPROVAL'",
+                    params![row.run_id, now],
+                );
+                let seq = append_event_on_conn(
+                    tx,
+                    None,
+                    "bot.approval.consumed",
+                    &json!({
+                        "approvalId": aid,
+                        "botId": row.bot_id,
+                        "runId": row.run_id,
+                        "actionId": row.action_id
+                    }),
+                )?;
+                Ok(json!({
+                    "ok": true,
+                    "seq": seq,
+                    "approvalId": aid,
+                    "botId": row.bot_id,
+                    "runId": row.run_id,
+                    "actionId": row.action_id,
+                    "actionClass": row.action_class,
+                    "payloadSha256": row.payload_sha256,
+                    "policyEpoch": live_epoch,
+                    "status": "consumed",
+                    "consumedAt": now,
+                    "approvedBy": row.approved_by.unwrap_or(act_by)
+                }))
+            })
         })
     }
 
@@ -5261,6 +5692,14 @@ impl DeskDb {
         &self,
         input: ProposeBotToolInput<'_>,
     ) -> Result<Value, DbError> {
+        self.evaluate_and_gate_bot_tool_action_with_schema(input, None)
+    }
+
+    pub fn evaluate_and_gate_bot_tool_action_with_schema(
+        &self,
+        input: ProposeBotToolInput<'_>,
+        input_schema: Option<&Value>,
+    ) -> Result<Value, DbError> {
         if input
             .channel
             .is_some_and(|ch| ch.eq_ignore_ascii_case("email"))
@@ -5314,32 +5753,29 @@ impl DeskDb {
                     "reversible": reserved.reversible
                 }));
             }
-            if reserved.tool == "get_qa_request" {
-                let Some(args_obj) = input.args.as_object() else {
-                    return Err(DbError::InvalidInput {
-                        code: "invalid_args",
-                        message: "get_qa_request arguments must be an object with requestId"
-                            .to_string(),
-                    });
-                };
-                if args_obj.len() != 1 || !args_obj.contains_key("requestId") {
-                    return Err(DbError::InvalidInput {
-                        code: "invalid_args",
-                        message: "get_qa_request accepts only { requestId }".to_string(),
-                    });
-                }
-                let Some(req_id) = args_obj.get("requestId").and_then(Value::as_str) else {
-                    return Err(DbError::InvalidInput {
-                        code: "invalid_args",
-                        message: "requestId must be a string".to_string(),
-                    });
-                };
-                if let Err(code) = assert_safe_qa_request_id(req_id) {
-                    return Err(DbError::InvalidInput {
-                        code,
-                        message: "Invalid QA request identifier".to_string(),
-                    });
-                }
+        }
+
+        validate_tool_args_against_schema(input.tool_name, input.args, input_schema)?;
+
+        if let Some(reserved) = reserved_tool
+            && reserved.tool == "get_qa_request"
+        {
+            let Some(req_id) = input
+                .args
+                .as_object()
+                .and_then(|obj| obj.get("requestId"))
+                .and_then(Value::as_str)
+            else {
+                return Err(DbError::InvalidInput {
+                    code: "invalid_args",
+                    message: "$.requestId: missing required property".to_string(),
+                });
+            };
+            if let Err(code) = assert_safe_qa_request_id(req_id) {
+                return Err(DbError::InvalidInput {
+                    code,
+                    message: "Invalid QA request identifier".to_string(),
+                });
             }
         }
 

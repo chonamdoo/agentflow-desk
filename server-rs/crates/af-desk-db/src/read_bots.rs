@@ -681,6 +681,7 @@ impl DeskDb {
         self.with_conn(|conn| {
             let bot = get_bot_on_conn(conn, bot_id)?;
             let id = bot["botId"].as_str().unwrap_or(bot_id);
+            let routines = list_bot_routines_on_conn(conn, id)?;
             Ok(json!({
                 "bot": bot,
                 "instructionsMd": bot_flag_on_conn(conn, "bot_soul", id)?,
@@ -689,6 +690,7 @@ impl DeskDb {
                 "projectId": bot["projectId"],
                 "providerPreference": bot_provider_preference_on_conn(conn, id)?,
                 "subagentConfig": bot["subagentConfig"].clone(),
+                "routines": routines,
             }))
         })
     }
@@ -1416,35 +1418,7 @@ impl DeskDb {
     }
 
     pub fn list_bot_routines(&self, bot_id: &str) -> Result<Vec<Value>, DbError> {
-        self.with_conn(|conn| {
-            let mut stmt = conn.prepare(
-                "SELECT c.watch_id, c.bot_id, c.routine_id, c.watermark_json, c.watch_disabled, \
-                 c.updated_at, COALESCE(s.state, CASE WHEN c.watch_disabled = 1 THEN 'paused' ELSE 'enabled' END) \
-                 FROM bot_watch_cursors c \
-                 LEFT JOIN trigger_routine_state s ON s.routine_id = c.routine_id \
-                 WHERE c.bot_id = ?1 ORDER BY c.updated_at DESC, c.routine_id ASC",
-            )?;
-            let rows = stmt
-                .query_map([bot_id], |r| {
-                    let wm_raw: String = r.get(3)?;
-                    let wm = parse_json_str(&wm_raw, json!({}));
-                    let meta = wm.get("routineMeta").cloned().unwrap_or_else(|| json!({}));
-                    let disabled = r.get::<_, i64>(4)? != 0;
-                    let state: String = r.get(6)?;
-                    Ok(json!({
-                        "watchId": r.get::<_, String>(0)?,
-                        "botId": r.get::<_, String>(1)?,
-                        "routineId": r.get::<_, String>(2)?,
-                        "state": state,
-                        "paused": disabled || state == "paused",
-                        "watchDisabled": disabled,
-                        "meta": meta,
-                        "updatedAt": r.get::<_, i64>(5)?
-                    }))
-                })?
-                .collect::<Result<Vec<_>, _>>()?;
-            Ok(rows)
-        })
+        self.with_conn(|conn| list_bot_routines_on_conn(conn, bot_id))
     }
 
     /// Lists all routines across all non-archived bots joined with bot metadata and trigger state.
@@ -2402,6 +2376,62 @@ fn collect_mcp_entries_from_json(
             "authKind": auth_kind,
         }));
     }
+}
+
+fn list_bot_routines_on_conn(conn: &Connection, bot_id: &str) -> Result<Vec<Value>, DbError> {
+    let mut stmt = conn.prepare(
+        "SELECT c.watch_id, c.bot_id, c.routine_id, c.watermark_json, c.watch_disabled, \
+         c.updated_at, COALESCE(s.state, CASE WHEN c.watch_disabled = 1 THEN 'paused' ELSE 'enabled' END) \
+         FROM bot_watch_cursors c \
+         LEFT JOIN trigger_routine_state s ON s.routine_id = c.routine_id \
+         WHERE c.bot_id = ?1 ORDER BY c.updated_at DESC, c.routine_id ASC",
+    )?;
+    let rows = stmt
+        .query_map([bot_id], |r| {
+            let wm_raw: String = r.get(3)?;
+            let wm = parse_json_str(&wm_raw, json!({}));
+            let meta = wm.get("routineMeta").cloned().unwrap_or_else(|| json!({}));
+            let disabled = r.get::<_, i64>(4)? != 0;
+            let state: String = r.get(6)?;
+            let mut obj = serde_json::Map::new();
+            obj.insert("watchId".to_string(), json!(r.get::<_, String>(0)?));
+            obj.insert("botId".to_string(), json!(r.get::<_, String>(1)?));
+            obj.insert("routineId".to_string(), json!(r.get::<_, String>(2)?));
+            obj.insert("state".to_string(), json!(state));
+            obj.insert("paused".to_string(), json!(disabled || state == "paused"));
+            obj.insert("watchDisabled".to_string(), json!(disabled));
+            obj.insert("meta".to_string(), meta.clone());
+            obj.insert("updatedAt".to_string(), json!(r.get::<_, i64>(5)?));
+            if let Some(meta_obj) = meta.as_object() {
+                for key in [
+                    "title",
+                    "promptMd",
+                    "cron",
+                    "scheduleMode",
+                    "timeOfDay",
+                    "daysOfWeek",
+                    "dayOfMonth",
+                    "intervalMinutes",
+                    "intervalHours",
+                    "timezone",
+                    "missedPolicy",
+                    "maxCatchUp",
+                    "overlapPolicy",
+                    "quietHours",
+                    "critical",
+                    "skillIds",
+                    "workflowId",
+                    "triggerKind",
+                ] {
+                    if let Some(val) = meta_obj.get(key) {
+                        obj.insert(key.to_string(), val.clone());
+                    }
+                }
+            }
+            Ok(Value::Object(obj))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
 }
 
 fn compare_utf16_code_units(a: &str, b: &str) -> std::cmp::Ordering {

@@ -1,6 +1,6 @@
 mod cdp;
 mod diagnostics;
-mod mobile;
+pub(crate) mod mobile;
 mod network;
 mod policy;
 mod process;

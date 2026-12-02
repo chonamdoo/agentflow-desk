@@ -53,6 +53,8 @@ mod schedule_pane;
 mod send_recovery_layout;
 #[path = "../src/selectable_text.rs"]
 mod selectable_text;
+#[path = "../src/settings_pane.rs"]
+mod settings_pane;
 #[path = "../src/surface_state.rs"]
 mod surface_state;
 #[path = "../src/task_pane.rs"]
@@ -129,13 +131,14 @@ use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
 use desk_protocol::{
-    AbortTarget, AccountAuthState, AccountQuotaSnapshot, AutoFailoverScopes, FailoverModelRef,
-    HostCompatibility, HostDeploymentKind, McpCatalogEntry, McpMarketplaceCatalogResponse,
-    McpMarketplaceCategory, McpMarketplaceHostCompat, McpMarketplaceHostKind,
-    McpMarketplaceInstallView, McpMarketplaceRiskTier, McpMarketplaceTransport,
-    McpMarketplaceTrustTier, McpServerSpec, ProfileIsolation, ProviderAccount,
-    ProviderAccountAuthMode, ProviderAccountStatus, ProviderAccountWithStatus, ProviderInfo,
-    QaAttempt, QaJobState, QaPlatform, QaRequest, QaRequestState, RoomMemberRef, RoomSummary,
+    AbortTarget, AccountAuthState, AccountQuotaSnapshot, ActiveComputerSessionDto,
+    AutoFailoverScopes, ComputerStatusDto, FailoverModelRef, HostCompatibility,
+    HostDeploymentKind, McpCatalogEntry, McpMarketplaceCatalogResponse, McpMarketplaceCategory,
+    McpMarketplaceHostCompat, McpMarketplaceHostKind, McpMarketplaceInstallView,
+    McpMarketplaceRiskTier, McpMarketplaceTransport, McpMarketplaceTrustTier, McpServerSpec,
+    ProfileIsolation, ProviderAccount, ProviderAccountAuthMode, ProviderAccountStatus,
+    ProviderAccountWithStatus, ProviderInfo, QaAttempt, QaJobState, QaPlatform, QaRequest,
+    QaRequestState, RoomDetail, RoomMemberRef, RoomMessage, RoomProgressEvent, RoomSummary,
     ScheduleCalendarResponse, ScheduleOccurrenceItem, ScheduleRoutineItem, ScheduleUpcomingItem,
 };
 use desk_protocol::qa_browser::{
@@ -167,8 +170,14 @@ use crate::qa_browser_backend::BrowserUpdate;
 use crate::qa_browser_panel::DiagnosticsTab;
 use crate::qa_pane::{QaPane, QaPaneCallbacks};
 use crate::schedule_pane::{SchedulePane, SchedulePaneCallbacks};
+use crate::settings_pane::{
+    SettingsLayoutProbe, SettingsPane, SettingsPaneCallbacks, SettingsTab,
+};
 use crate::surface_state::{PinnedAbortEntry, RequestBanner};
-use crate::task_pane::{SidebarCallbacks, TaskListPane, TaskSessionItem};
+use crate::ui_components::factory_stop::FactoryStopControl;
+use crate::task_pane::{
+    BotSidebarItem, RoomSidebarItem, SidebarCallbacks, TaskListPane, TaskSessionItem,
+};
 use crate::theme::{ThemeMode, ThemePalette};
 use crate::thread_pane::{ThreadItemView, ThreadPane, ThreadRoleKind};
 use crate::working_card::{
@@ -460,6 +469,220 @@ fn measure_qa_browser_and_diff(
     }
 }
 
+fn rects_overlap(a: Bounds<Pixels>, b: Bounds<Pixels>) -> bool {
+    let ax0 = px_f(a.origin.x);
+    let ay0 = px_f(a.origin.y);
+    let ax1 = right_of(a);
+    let ay1 = bottom_of(a);
+    let bx0 = px_f(b.origin.x);
+    let by0 = px_f(b.origin.y);
+    let bx1 = right_of(b);
+    let by1 = bottom_of(b);
+    ax0 < bx1 - EPS && bx0 < ax1 - EPS && ay0 < by1 - EPS && by0 < ay1 - EPS
+}
+
+fn measure_qa_mobile_device_rows(
+    window: &mut Window,
+    cx: &mut App,
+    failures: &mut Vec<String>,
+) {
+    let panel_w = DIFF_W;
+    let panel_h = 756.0;
+    let keys = [
+        "qa-device-row-0",
+        "qa-device-row-1",
+        "qa-device-row-2",
+        "qa-device-row-3",
+        "qa-device-row-2-badge",
+        "qa-device-row-2-label",
+        "qa-device-row-2-boot",
+        "qa-device-row-3-badge",
+        "qa-device-row-3-label",
+        "qa-device-row-3-boot",
+    ];
+    let mut maps: Vec<(ThemeMode, std::collections::BTreeMap<&'static str, Bounds<Pixels>>)> =
+        Vec::new();
+
+    for theme in [ThemeMode::Dark, ThemeMode::Light] {
+        let probe = new_probe();
+        let req_id: Arc<Mutex<Option<u64>>> = Arc::new(Mutex::new(None));
+        let req_capture = Arc::clone(&req_id);
+        let panel = cx.new(|cx| {
+            let mut p = crate::qa_browser_panel::QaBrowserPanel::new(
+                Arc::new(move |id, _| {
+                    if let Ok(mut guard) = req_capture.lock() {
+                        *guard = Some(id);
+                    }
+                }),
+                cx,
+            );
+            p.layout_probe = Some(Arc::clone(&probe));
+            p.set_context(true, theme, Some("proj-1"), cx);
+            p
+        });
+        let captured_id = req_id.lock().ok().and_then(|g| *g).unwrap_or(1);
+        let devices = vec![
+            QaMobileDevice {
+                platform: QaPlatform::Android,
+                device_id: "emulator-5554".to_string(),
+                name: "Medium_Phone".to_string(),
+                state: "device".to_string(),
+                can_touch: true,
+            },
+            QaMobileDevice {
+                platform: QaPlatform::Ios,
+                device_id: "ios-booted-1".to_string(),
+                name: "iPhone 18 Pro".to_string(),
+                state: "Booted".to_string(),
+                can_touch: false,
+            },
+            QaMobileDevice {
+                platform: QaPlatform::Ios,
+                device_id: "ios-booting-1".to_string(),
+                name: "iPhone 17".to_string(),
+                state: "Booting".to_string(),
+                can_touch: false,
+            },
+            QaMobileDevice {
+                platform: QaPlatform::Ios,
+                device_id: "ios-shutdown-1".to_string(),
+                name: "AF-Chat-QA".to_string(),
+                state: "Shutdown".to_string(),
+                can_touch: false,
+            },
+        ];
+        panel.update(cx, |p, cx| {
+            p.apply_update(
+                captured_id,
+                Ok(BrowserUpdate::Inventory {
+                    browsers: Ok(QaBrowserSessionsResponse {
+                        browser_available: true,
+                        browser_path: None,
+                        sessions: Vec::new(),
+                    }),
+                    devices: Ok(QaMobileDevicesResponse { devices }),
+                }),
+                cx,
+            );
+        });
+
+        let outer = prepaint_entity_in_window(panel, panel_w, panel_h, window, cx);
+        let bmap = probe.lock().expect("probe").clone();
+        let dev_box = bmap.get("qa-device-list-box").copied().unwrap_or(outer);
+        let r0 = bmap.get("qa-device-row-0").copied().unwrap_or_default();
+        let r1 = bmap.get("qa-device-row-1").copied().unwrap_or_default();
+        let r2 = bmap.get("qa-device-row-2").copied().unwrap_or_default();
+        let r3 = bmap.get("qa-device-row-3").copied().unwrap_or_default();
+        let r2_badge = bmap.get("qa-device-row-2-badge").copied().unwrap_or_default();
+        let r2_label = bmap.get("qa-device-row-2-label").copied().unwrap_or_default();
+        let r2_boot = bmap.get("qa-device-row-2-boot").copied().unwrap_or_default();
+        let r3_badge = bmap.get("qa-device-row-3-badge").copied().unwrap_or_default();
+        let r3_label = bmap.get("qa-device-row-3-label").copied().unwrap_or_default();
+        let r3_boot = bmap.get("qa-device-row-3-boot").copied().unwrap_or_default();
+
+        println!(
+            "[qa_mobile_devices] ({theme:?}) box=({:.1}x{:.1} r={:.1}) | r0_android=({:.1}x{:.1}) r1_ios=({:.1}x{:.1}) r2_booting=({:.1}x{:.1} boot={:.1}x{:.1}) r3_shutdown=({:.1}x{:.1} boot={:.1}x{:.1})",
+            px_f(dev_box.size.width),
+            px_f(dev_box.size.height),
+            right_of(dev_box),
+            px_f(r0.size.width),
+            px_f(r0.size.height),
+            px_f(r1.size.width),
+            px_f(r1.size.height),
+            px_f(r2.size.width),
+            px_f(r2.size.height),
+            px_f(r2_boot.size.width),
+            px_f(r2_boot.size.height),
+            px_f(r3.size.width),
+            px_f(r3.size.height),
+            px_f(r3_boot.size.width),
+            px_f(r3_boot.size.height),
+        );
+
+        for key in keys {
+            let b = bmap.get(key).copied().unwrap_or_default();
+            let w = px_f(b.size.width);
+            let h = px_f(b.size.height);
+            if w <= 0.0 || h <= 0.0 {
+                failures.push(format!(
+                    "qa_mobile_devices ({theme:?}): {key} missing or zero-sized ({w:.1}x{h:.1})"
+                ));
+            }
+            if w < 40.0 && h > 44.0 {
+                failures.push(format!(
+                    "qa_mobile_devices ({theme:?}): {key} vertically crushed ({w:.1}x{h:.1})"
+                ));
+            }
+            if right_of(b) > right_of(dev_box) + EPS {
+                failures.push(format!(
+                    "qa_mobile_devices ({theme:?}): {key} right {:.1} clips box right {:.1}",
+                    right_of(b),
+                    right_of(dev_box)
+                ));
+            }
+        }
+
+        let rows = [r0, r1, r2, r3];
+        for i in 0..rows.len() {
+            for j in (i + 1)..rows.len() {
+                if rects_overlap(rows[i], rows[j]) {
+                    failures.push(format!(
+                        "qa_mobile_devices ({theme:?}): row {i} overlaps row {j}"
+                    ));
+                }
+            }
+        }
+        for (name, row, badge, label, boot) in [
+            ("row-2-booting", r2, r2_badge, r2_label, r2_boot),
+            ("row-3-shutdown", r3, r3_badge, r3_label, r3_boot),
+        ] {
+            if right_of(badge) > px_f(label.origin.x) + EPS {
+                failures.push(format!(
+                    "qa_mobile_devices ({theme:?}): {name} badge right {:.1} overlaps label left {:.1}",
+                    right_of(badge),
+                    px_f(label.origin.x)
+                ));
+            }
+            if right_of(label) > px_f(boot.origin.x) + EPS {
+                failures.push(format!(
+                    "qa_mobile_devices ({theme:?}): {name} label right {:.1} overlaps boot left {:.1}",
+                    right_of(label),
+                    px_f(boot.origin.x)
+                ));
+            }
+            if right_of(boot) > right_of(row) + EPS {
+                failures.push(format!(
+                    "qa_mobile_devices ({theme:?}): {name} boot right {:.1} clips row right {:.1}",
+                    right_of(boot),
+                    right_of(row)
+                ));
+            }
+        }
+
+        maps.push((theme, bmap));
+    }
+
+    if maps.len() == 2 {
+        let dark = &maps[0].1;
+        let light = &maps[1].1;
+        for key in keys {
+            if let (Some(d), Some(l)) = (dark.get(key), light.get(key)) {
+                let dw = (px_f(d.size.width) - px_f(l.size.width)).abs();
+                let dh = (px_f(d.size.height) - px_f(l.size.height)).abs();
+                if dw > 1.5 || dh > 1.5 {
+                    failures.push(format!(
+                        "qa_mobile_devices symmetry: {key} dark=({:.1}x{:.1}) light=({:.1}x{:.1}) exceeds 1.5px",
+                        px_f(d.size.width),
+                        px_f(d.size.height),
+                        px_f(l.size.width),
+                        px_f(l.size.height),
+                    ));
+                }
+            }
+        }
+    }
+}
+
 fn measure_bots_pane(
     window: &mut Window,
     cx: &mut App,
@@ -646,6 +869,216 @@ fn measure_bots_pane(
         }
     }
 
+    for (mode_tag, owner, state, app, summary) in [
+        (
+            "bot",
+            "bot",
+            "bot_active",
+            Some("Safari"),
+            Some("검색 결과 페이지에서 주요 표를 확인하고 있습니다."),
+        ),
+        (
+            "user",
+            "user",
+            "user_takeover",
+            Some("Notes"),
+            Some("직접 제어 중 · 입력 완료 후 봇에게 돌려줄 수 있습니다."),
+        ),
+    ] {
+        probe.lock().expect("clear").clear();
+        bots_pane.update(cx, |pane, cx| {
+            pane.set_computer_status(
+                &ComputerStatusDto {
+                    platform: "macos".to_string(),
+                    helper_available: true,
+                    helper_path: None,
+                    accessibility_granted: true,
+                    screen_recording_granted: true,
+                    session_locked: false,
+                    active_sessions: vec![ActiveComputerSessionDto {
+                        bot_id: "bot-deep-drill".to_string(),
+                        takeover_state: state.to_string(),
+                        arbiter_owner: owner.to_string(),
+                        active_app: app.map(ToOwned::to_owned),
+                        last_action_summary: summary.map(ToOwned::to_owned),
+                        updated_at: "2026-12-02T12:00:00Z".to_string(),
+                    }],
+                    estop_active: false,
+                },
+                cx,
+            );
+        });
+        let _ = prepaint_entity_in_window(bots_pane.clone(), pane_w, pane_h, window, cx);
+        let cmap = probe.lock().expect("cprobe").clone();
+        check_probe_no_vertical_crush(
+            &format!("bots_computer_banner:{mode_tag} {win_w}x{win_h} ({theme:?})"),
+            &cmap,
+            failures,
+        );
+        let c_center = cmap.get("bots-body-first").copied().unwrap_or_default();
+        let banner = cmap.get("bots-computer-banner").copied().unwrap_or_default();
+        let info = cmap
+            .get("bots-computer-banner-info")
+            .copied()
+            .unwrap_or_default();
+        let actions = cmap
+            .get("bots-computer-banner-actions")
+            .copied()
+            .unwrap_or_default();
+        let toggle_btn = cmap
+            .get("bots-computer-banner-toggle")
+            .copied()
+            .unwrap_or_default();
+        let stop_btn = cmap
+            .get("bots-computer-banner-stop")
+            .copied()
+            .unwrap_or_default();
+
+        let top_pad = px_f(info.origin.y).min(px_f(actions.origin.y)) - px_f(banner.origin.y);
+        let bottom_pad = bottom_of(banner) - bottom_of(info).max(bottom_of(actions));
+        println!(
+            "[bots_computer_banner:{mode_tag}] {win_w}x{win_h} ({theme:?}): banner={:.1}x{:.1} info={:.1}x{:.1} actions={:.1}x{:.1} toggle={:.1}x{:.1} stop={:.1}x{:.1} pad=({:.1},{:.1})",
+            px_f(banner.size.width),
+            px_f(banner.size.height),
+            px_f(info.size.width),
+            px_f(info.size.height),
+            px_f(actions.size.width),
+            px_f(actions.size.height),
+            px_f(toggle_btn.size.width),
+            px_f(toggle_btn.size.height),
+            px_f(stop_btn.size.width),
+            px_f(stop_btn.size.height),
+            top_pad,
+            bottom_pad,
+        );
+
+        for (name, b) in [
+            ("banner", banner),
+            ("info", info),
+            ("actions", actions),
+            ("toggle", toggle_btn),
+            ("stop", stop_btn),
+        ] {
+            if px_f(b.size.width) <= 0.0 || px_f(b.size.height) <= 0.0 {
+                failures.push(format!(
+                    "bots_computer_banner:{mode_tag} {win_w}x{win_h} ({theme:?}): zero-size {name}"
+                ));
+            }
+            if right_of(b) > right_of(banner) + EPS {
+                failures.push(format!(
+                    "bots_computer_banner:{mode_tag} {win_w}x{win_h} ({theme:?}): {name} right {:.1} > banner right {:.1}",
+                    right_of(b),
+                    right_of(banner)
+                ));
+            }
+        }
+        if right_of(banner) > right_of(c_center) + EPS {
+            failures.push(format!(
+                "bots_computer_banner:{mode_tag} {win_w}x{win_h} ({theme:?}): banner right {:.1} > center right {:.1}",
+                right_of(banner),
+                right_of(c_center)
+            ));
+        }
+        if (top_pad - bottom_pad).abs() > EPS {
+            failures.push(format!(
+                "bots_computer_banner:{mode_tag} {win_w}x{win_h} ({theme:?}): asymmetric vertical padding top={top_pad:.1} bottom={bottom_pad:.1}"
+            ));
+        }
+    }
+
+    bots_pane.update(cx, |pane, cx| {
+        pane.inspector_open = false;
+        cx.notify();
+    });
+    let stream_chunks = [
+        "버",
+        "그 조사 결과입니다. ",
+        "**원인 분석**: `bots_pane.rs`의 스트리밍 카드가 첫 토큰부터 글자가 세로로 좌측 한 줄로 쌓이지 않고 카드 내부 전체 너비에 맞춰 자연스럽게 줄바꿈되어야 합니다.\n\n- 항목 1: 한국어 다중 줄바꿈 검증\n- 항목 2: 코드 블록과 인라인 마크다운 검증\n\n```rust\nlet full_width = true;\n```",
+    ];
+    let mut first_stream_body_w: Option<f32> = None;
+    let mut accumulated_stream = String::new();
+    for (step_ix, chunk) in stream_chunks.into_iter().enumerate() {
+        accumulated_stream.push_str(chunk);
+        probe.lock().expect("clear").clear();
+        bots_pane.update(cx, |pane, cx| {
+            pane.apply_chat_delta("bot-deep-drill", "msg-stream-1", (step_ix + 1) as u64, chunk, cx);
+        });
+        prepaint_sized(
+            div().w(px(pane_w)).h(px(pane_h)).child(bots_pane.clone()).into_any_element(),
+            pane_w,
+            pane_h,
+            window,
+            cx,
+        );
+        let smap = probe.lock().expect("sprobe").clone();
+        let s_card = smap.get("bots-stream-msg-card").copied().unwrap_or_default();
+        let s_hdr = smap.get("bots-stream-msg-header").copied().unwrap_or_default();
+        let s_body = smap.get("bots-stream-msg-body").copied().unwrap_or_default();
+        let card_w = px_f(s_card.size.width);
+        let card_inner_w = (card_w - 34.0).max(1.0);
+        let body_w = px_f(s_body.size.width);
+        let body_h = px_f(s_body.size.height);
+        let hdr_w = px_f(s_hdr.size.width);
+        let hdr_h = px_f(s_hdr.size.height);
+        if first_stream_body_w.is_none() {
+            first_stream_body_w = Some(body_w);
+        }
+        println!(
+            "[bots_stream_msg step={}] {win_w}x{win_h} ({theme:?}): card={:.1}x{:.1} hdr={:.1}x{:.1} body={:.1}x{:.1}",
+            step_ix + 1,
+            card_w,
+            px_f(s_card.size.height),
+            hdr_w,
+            hdr_h,
+            body_w,
+            body_h,
+        );
+        if body_w < card_inner_w * 0.7 {
+            failures.push(format!(
+                "bots_stream_msg step={} {win_w}x{win_h} ({theme:?}): body_w {body_w:.1} < 70% of card_inner_w {card_inner_w:.1}",
+                step_ix + 1,
+            ));
+        }
+        if (body_w < 40.0 && body_h > 44.0) || (hdr_w < 40.0 && hdr_h > 44.0) {
+            failures.push(format!(
+                "bots_stream_msg step={} {win_w}x{win_h} ({theme:?}): vertical crush body={body_w:.1}x{body_h:.1} hdr={hdr_w:.1}x{hdr_h:.1}",
+                step_ix + 1,
+            ));
+        }
+        if right_of(s_body) > right_of(s_card) + EPS {
+            failures.push(format!(
+                "bots_stream_msg step={} {win_w}x{win_h} ({theme:?}): body right {:.1} > card right {:.1}",
+                step_ix + 1,
+                right_of(s_body),
+                right_of(s_card),
+            ));
+        }
+    }
+
+    probe.lock().expect("clear").clear();
+    bots_pane.update(cx, |pane, cx| {
+        pane.apply_chat_done("bot-deep-drill", "msg-stream-1", &accumulated_stream, cx);
+    });
+    prepaint_sized(
+        div().w(px(pane_w)).h(px(pane_h)).child(bots_pane.clone()).into_any_element(),
+        pane_w,
+        pane_h,
+        window,
+        cx,
+    );
+    let fmap = probe.lock().expect("fprobe").clone();
+    let f_card = fmap.get("bots-stream-msg-card").copied().unwrap_or_default();
+    let f_body = fmap.get("bots-stream-msg-body").copied().unwrap_or_default();
+    let final_body_w = px_f(f_body.size.width);
+    if let Some(first_w) = first_stream_body_w
+        && (first_w - final_body_w).abs() > EPS
+    {
+        failures.push(format!(
+            "bots_stream_msg {win_w}x{win_h} ({theme:?}): first-token body_w {first_w:.1} != finalized body_w {final_body_w:.1} (card={:.1})",
+            px_f(f_card.size.width),
+        ));
+    }
+
     probe.lock().expect("clear").clear();
     bots_pane.update(cx, |pane, cx| {
         let room = RoomSummary {
@@ -663,8 +1096,50 @@ fn measure_bots_pane(
             ],
             ..Default::default()
         };
+        let detail = RoomDetail {
+            room: room.clone(),
+            messages: vec![
+                RoomMessage {
+                    message_id: "rm-1".to_string(),
+                    room_id: "room-1".to_string(),
+                    sender_role: "user".to_string(),
+                    sender_bot_id: None,
+                    content: "@deep-drill 현재 그룹 대화에서 스트리밍 레이아웃 버그를 조사해 주세요.".to_string(),
+                    ..Default::default()
+                },
+                RoomMessage {
+                    message_id: "rm-2".to_string(),
+                    room_id: "room-1".to_string(),
+                    sender_role: "bot".to_string(),
+                    sender_bot_id: Some("bot-deep-drill".to_string()),
+                    content: "**버그 조사 결과**입니다. `bots_pane.rs` 그룹 대화 카드에서 텍스트가 좌측 한 글자 폭으로 세로로 그려지지 않고 카드 내부 전체 폭을 사용해 정상적으로 여러 줄 렌더링되어야 합니다.\n\n- 첫 번째 확인 항목: 한국어 다중 줄바꿈\n- 두 번째 확인 항목: 코드 블록 렌더링\n\n```rust\nlet room_full_width = true;\n```".to_string(),
+                    handoff_summary: Some("그룹 대화 카드의 메타 행·요약·본문 폭을 전체 카드 내부 너비로 고정했습니다.".to_string()),
+                    hop: Some(1),
+                    provider: Some("claude".to_string()),
+                    ..Default::default()
+                },
+            ],
+        };
         pane.set_rooms(vec![room], cx);
+        pane.set_room_detail(detail, cx);
         pane.select_room(Some("room-1".to_string()), cx);
+        pane.apply_room_progress_event(
+            RoomProgressEvent {
+                room_id: "room-1".to_string(),
+                chain_id: None,
+                bot_id: "bot-qa-auditor".to_string(),
+                display_name: Some("모바일 QA".to_string()),
+                provider: Some("claude".to_string()),
+                model: None,
+                hop: Some(2),
+                max_hops: Some(6),
+                phase: "writing".to_string(),
+                label: "응답 작성 중…".to_string(),
+                heartbeat: false,
+                has_output: true,
+            },
+            cx,
+        );
     });
 
     let room_outer = prepaint_entity_in_window(bots_pane.clone(), pane_w, pane_h, window, cx);
@@ -673,15 +1148,64 @@ fn measure_bots_pane(
     let r_ctrls = rmap.get("bots-room-controls").copied().unwrap_or_default();
     let r_hint = rmap.get("bots-room-hint").copied().unwrap_or_default();
     let r_sub = rmap.get("bots-room-submit").copied().unwrap_or_default();
+    let r_card = rmap.get("bots-room-msg-card").copied().unwrap_or_default();
+    let r_meta = rmap.get("bots-room-msg-meta").copied().unwrap_or_default();
+    let r_summary = rmap.get("bots-room-msg-summary").copied().unwrap_or_default();
+    let r_text = rmap.get("bots-room-msg-text").copied().unwrap_or_default();
+    let r_wk_stop = rmap.get("wk-room-stop-all").copied().unwrap_or_default();
+    let r_card_w = px_f(r_card.size.width);
+    let r_card_inner_w = (r_card_w - 34.0).max(1.0);
+    let r_text_w = px_f(r_text.size.width);
+    let r_text_h = px_f(r_text.size.height);
+    let r_meta_w = px_f(r_meta.size.width);
+    let r_meta_h = px_f(r_meta.size.height);
+    let r_sum_w = px_f(r_summary.size.width);
+    let r_sum_h = px_f(r_summary.size.height);
     println!(
-        "[bots_pane room] {win_w}x{win_h} ({theme:?}): pane_r={:.1} badges_r={:.1} ctrls_r={:.1} | hint_r={:.1} submit_l={:.1} submit_r={:.1}",
+        "[bots_pane room] {win_w}x{win_h} ({theme:?}): pane_r={:.1} badges_r={:.1} ctrls_r={:.1} | hint_r={:.1} submit_l={:.1} submit_r={:.1} | msg_card={:.1}x{:.1} meta={:.1}x{:.1} sum={:.1}x{:.1} text={:.1}x{:.1} wk_stop_r={:.1}",
         right_of(room_outer),
         right_of(r_badges),
         right_of(r_ctrls),
         right_of(r_hint),
         px_f(r_sub.origin.x),
         right_of(r_sub),
+        r_card_w,
+        px_f(r_card.size.height),
+        r_meta_w,
+        r_meta_h,
+        r_sum_w,
+        r_sum_h,
+        r_text_w,
+        r_text_h,
+        right_of(r_wk_stop),
     );
+    if right_of(r_wk_stop) > right_of(r_card) - 8.0 + EPS {
+        failures.push(format!(
+            "bots_pane room {win_w}x{win_h} ({theme:?}): wk_room_stop_all right {:.1} > card right - 8 ({:.1})",
+            right_of(r_wk_stop),
+            right_of(r_card) - 8.0,
+        ));
+    }
+    if r_text_w < r_card_inner_w * 0.7 {
+        failures.push(format!(
+            "bots_pane room {win_w}x{win_h} ({theme:?}): msg_text_w {r_text_w:.1} < 70% of card_inner_w {r_card_inner_w:.1}",
+        ));
+    }
+    if (r_text_w < 40.0 && r_text_h > 44.0)
+        || (r_meta_w < 40.0 && r_meta_h > 44.0)
+        || (r_sum_w < 40.0 && r_sum_h > 44.0)
+    {
+        failures.push(format!(
+            "bots_pane room {win_w}x{win_h} ({theme:?}): vertical crush meta={r_meta_w:.1}x{r_meta_h:.1} sum={r_sum_w:.1}x{r_sum_h:.1} text={r_text_w:.1}x{r_text_h:.1}",
+        ));
+    }
+    if right_of(r_text) > right_of(r_card) + EPS {
+        failures.push(format!(
+            "bots_pane room {win_w}x{win_h} ({theme:?}): msg_text right {:.1} > card right {:.1}",
+            right_of(r_text),
+            right_of(r_card),
+        ));
+    }
     if right_of(r_sub) > right_of(room_outer) + EPS {
         failures.push(format!(
             "bots_pane room {win_w}x{win_h}: submit right {:.1} > pane right {:.1}",
@@ -1049,6 +1573,171 @@ fn measure_task_pane(
             right_of(outer)
         ));
     }
+
+    let sample_bots: Vec<BotSidebarItem> = [
+        ("b1", "시장조사 봇", Some("초안까지")),
+        ("b2", "레드팀 검증 봇", Some("초안까지")),
+        ("b3", "에이전트플로우 개선 설계", Some("물어봄")),
+        ("b4", "신기능 리서처", Some("물어봄")),
+        ("b5", "경쟁 레포 일일 감시", Some("물어봄")),
+        ("b6", "버그 조사", Some("물어봄")),
+        ("b7", "UI 디자인", Some("물어봄")),
+        ("b8", "딥 드릴", Some("물어봄")),
+    ]
+    .into_iter()
+    .map(|(id, title, perm)| BotSidebarItem {
+        bot_id: id.to_string(),
+        title: title.to_string(),
+        working: false,
+        needs_confirm: false,
+        paused: false,
+        estopped: false,
+        is_primary: false,
+        permission_hint: perm.map(str::to_string),
+        avatar_seed: Some(id.to_string()),
+    })
+    .collect();
+    let sample_rooms: Vec<RoomSidebarItem> = vec![
+        RoomSidebarItem {
+            room_id: "r1".into(),
+            name: "에이전트플로우 기능개선 · 신기능 회의실".into(),
+            mode: "standup".into(),
+            state: "COMPLETED".into(),
+            hop_count: 0,
+            max_hops: 6,
+            member_count: 3,
+            standup_next_index: 3,
+            member_avatars: vec![("b3".into(), None), ("b4".into(), None), ("b5".into(), None)],
+        },
+        RoomSidebarItem {
+            room_id: "r2".into(),
+            name: "버그 조사 · UI 디자인".into(),
+            mode: "standup".into(),
+            state: "IDLE".into(),
+            hop_count: 0,
+            max_hops: 6,
+            member_count: 2,
+            standup_next_index: 0,
+            member_avatars: vec![("b6".into(), None), ("b7".into(), None)],
+        },
+        RoomSidebarItem {
+            room_id: "r3".into(),
+            name: "신사업·기능 검증 파이프라인 (딥 드릴)".into(),
+            mode: "pipeline".into(),
+            state: "COMPLETED".into(),
+            hop_count: 2,
+            max_hops: 6,
+            member_count: 3,
+            standup_next_index: 0,
+            member_avatars: vec![("b1".into(), None), ("b2".into(), None), ("b8".into(), None)],
+        },
+    ];
+
+    for (w, h, collapsed, empty_rooms) in [
+        (200.0f32, 560.0f32, false, false),
+        (240.0f32, 720.0f32, false, false),
+        (260.0f32, 900.0f32, false, false),
+        (260.0f32, 720.0f32, true, false),
+        (340.0f32, 900.0f32, false, true),
+    ] {
+        let sep_probe = new_probe();
+        task_pane.update(cx, |pane, _| {
+            pane.filter_composer.clear();
+            pane.sessions.clear();
+            pane.layout_probe = Some(Arc::clone(&sep_probe));
+            pane.bots = sample_bots.clone();
+            pane.rooms = if empty_rooms { Vec::new() } else { sample_rooms.clone() };
+            pane.bots_section_collapsed = collapsed;
+            pane.rooms_section_collapsed = collapsed;
+            pane.bots_overflow_expanded = false;
+            pane.rooms_overflow_expanded = false;
+        });
+        let box_outer = prepaint_entity_in_window(task_pane.clone(), w, h, window, cx);
+        let smap = sep_probe.lock().expect("sep_probe").clone();
+        let bots_hdr = smap.get("sidebar-bots-header").copied().unwrap_or_default();
+        let bots_title = smap.get("sidebar-bots-title").copied().unwrap_or_default();
+        let add_bot = smap.get("sidebar-add-bot-btn").copied().unwrap_or_default();
+        let rooms_hdr = smap.get("sidebar-rooms-header").copied().unwrap_or_default();
+        let rooms_title = smap.get("sidebar-rooms-title").copied().unwrap_or_default();
+        let create_room = smap.get("sidebar-create-room-btn").copied().unwrap_or_default();
+        let footer = smap.get("sidebar-footer").copied().unwrap_or_default();
+        let scroll_vp = smap.get("sidebar-scroll-viewport").copied().unwrap_or_default();
+
+        println!(
+            "[task_pane_sections] {w:.0}x{h:.0} collapsed={collapsed} empty_rooms={empty_rooms} ({theme:?}): bots_hdr=({:.1}..{:.1}) rooms_hdr=({:.1}..{:.1}) add_bot_r={:.1} create_room_r={:.1} scroll_b={:.1} footer_t={:.1}",
+            px_f(bots_hdr.origin.y),
+            bottom_of(bots_hdr),
+            px_f(rooms_hdr.origin.y),
+            bottom_of(rooms_hdr),
+            right_of(add_bot),
+            right_of(create_room),
+            bottom_of(scroll_vp),
+            px_f(footer.origin.y),
+        );
+
+        if px_f(rooms_hdr.origin.y) + EPS < bottom_of(bots_hdr) {
+            failures.push(format!(
+                "task_pane_sections {w:.0}x{h:.0} ({theme:?}): rooms header top {:.1} < bots header bottom {:.1}",
+                px_f(rooms_hdr.origin.y),
+                bottom_of(bots_hdr)
+            ));
+        }
+        if right_of(add_bot) > right_of(box_outer) + EPS || right_of(create_room) > right_of(box_outer) + EPS {
+            failures.push(format!(
+                "task_pane_sections {w:.0}x{h:.0} ({theme:?}): + button overflows sidebar outer {:.1}",
+                right_of(box_outer)
+            ));
+        }
+        for (k, b) in [
+            ("sidebar-bots-title", bots_title),
+            ("sidebar-rooms-title", rooms_title),
+        ] {
+            if px_f(b.size.width) < 28.0 && px_f(b.size.height) > 44.0 {
+                failures.push(format!(
+                    "task_pane_sections {w:.0}x{h:.0} ({theme:?}): vertical crush on {k} ({:.1}x{:.1})",
+                    px_f(b.size.width),
+                    px_f(b.size.height)
+                ));
+            }
+        }
+        if bottom_of(scroll_vp) > px_f(footer.origin.y) + EPS {
+            failures.push(format!(
+                "task_pane_sections {w:.0}x{h:.0} ({theme:?}): scroll viewport bottom {:.1} > footer top {:.1}",
+                bottom_of(scroll_vp),
+                px_f(footer.origin.y)
+            ));
+        }
+        if collapsed {
+            let bots_cnt = smap.get("sidebar-bots-count").copied().unwrap_or_default();
+            let rooms_cnt = smap.get("sidebar-rooms-count").copied().unwrap_or_default();
+            if px_f(bots_cnt.size.width) <= 0.0 || px_f(rooms_cnt.size.width) <= 0.0 {
+                failures.push(format!(
+                    "task_pane_sections {w:.0}x{h:.0} ({theme:?}): collapsed count badge missing"
+                ));
+            }
+        } else {
+            let b0_title = smap.get("sidebar-bot-0-title").copied().unwrap_or_default();
+            let b0_trail = smap.get("sidebar-bot-0-trailing").copied().unwrap_or_default();
+            if right_of(b0_title) > px_f(b0_trail.origin.x) + EPS {
+                failures.push(format!(
+                    "task_pane_sections {w:.0}x{h:.0} ({theme:?}): bot-0 title {:.1} overlaps trailing {:.1}",
+                    right_of(b0_title),
+                    px_f(b0_trail.origin.x)
+                ));
+            }
+            if !empty_rooms {
+                let r0_title = smap.get("sidebar-room-0-title").copied().unwrap_or_default();
+                let r0_trail = smap.get("sidebar-room-0-trailing").copied().unwrap_or_default();
+                if right_of(r0_title) > px_f(r0_trail.origin.x) + EPS {
+                    failures.push(format!(
+                        "task_pane_sections {w:.0}x{h:.0} ({theme:?}): room-0 title {:.1} overlaps trailing {:.1}",
+                        right_of(r0_title),
+                        px_f(r0_trail.origin.x)
+                    ));
+                }
+            }
+        }
+    }
 }
 
 fn measure_working_card(
@@ -1081,7 +1770,9 @@ fn measure_working_card(
                     detail: Some("experiments/desk-gpui/crates/desk-gpui/src/bots_pane.rs".to_string()),
                     status: WorkingStepStatus::Done,
                 }],
-                streaming_prose: None,
+                streaming_prose: Some(
+                    "버그 조사 스트리밍 본문이 좌측 한 글자 폭으로 세로로 찌그러지지 않고 카드 내부 전체 폭으로 자연스럽게 줄바꿈되는지 확인합니다.".to_string(),
+                ),
                 note: Some(WorkingNote {
                     kind: WorkingNoteKind::Warn,
                     lead: Some("긴 주의 제목".to_string()),
@@ -1128,6 +1819,144 @@ fn measure_working_card(
             right_of(card_b)
         ));
     }
+    let card_w = px_f(card_b.size.width);
+    let card_h = px_f(card_b.size.height);
+    if card_w < width * 0.7 || (card_w < 40.0 && card_h > 44.0) {
+        failures.push(format!(
+            "working_card w={width:.0}: streaming card crushed {card_w:.1}x{card_h:.1}"
+        ));
+    }
+}
+
+fn measure_working_room_late(
+    window: &mut Window,
+    cx: &mut App,
+    palette: &'static ThemePalette,
+    failures: &mut Vec<String>,
+) {
+    for &pane_w in &[600.0f32, 720.0, 900.0, 1024.0, 1280.0] {
+        let late_probe = new_probe();
+        let late_avatar = resolve_bot_avatar(None, "bot-bug-hunter", palette.agents.len());
+        let late_room = WorkingRoomData {
+            id: "wk-room-late".to_string(),
+            room_name: "그룹 대화 · 버그 조사 및 긴 협업 작업방".to_string(),
+            entries: vec![WorkingRoomEntry {
+                card: WorkingCardData {
+                    id: "wk-late-1".to_string(),
+                    header: WorkingHeaderKind::Bot(WorkingBotIdentity {
+                        name: "버그 조사 · Claude".to_string(),
+                        avatar: late_avatar,
+                    }),
+                    stage: WorkingStage::Writing,
+                    visual_state: WorkingVisualState::Late,
+                    elapsed_ms: 78_000,
+                    phase_label: Some("응답 작성 중…".to_string()),
+                    done_summary: None,
+                    steps: Vec::new(),
+                    streaming_prose: None,
+                    note: Some(WorkingNote {
+                        kind: WorkingNoteKind::Warn,
+                        lead: Some("78초째 아무 소식이 없습니다.".to_string()),
+                        body: "명령이 뭔가를 기다리고 있을 수 있습니다. 멈추면 여기까지 한 것은 그대로 남습니다.".to_string(),
+                    }),
+                    details: WorkingDetails::default(),
+                    details_expanded: false,
+                    waiting_in_room: false,
+                },
+                callbacks: Default::default(),
+            }],
+            on_stop_all: Some(Arc::new(|_| {})),
+        };
+
+        let late_el = render_working_room_observed(&late_room, palette, Some(Arc::clone(&late_probe)));
+        let late_slot: Rc<RefCell<Option<Bounds<Pixels>>>> = Rc::new(RefCell::new(None));
+        let late_cap = Rc::clone(&late_slot);
+        let container_w = (pane_w - SIDEBAR_W).max(320.0);
+        let feed_w = (container_w - 48.0).min(780.0);
+        let late_root = div()
+            .w(px(container_w))
+            .h(px(640.0))
+            .px(px(24.0))
+            .flex()
+            .justify_center()
+            .child(
+                div()
+                    .w_full()
+                    .max_w(px(780.0))
+                    .min_w_0()
+                    .flex_shrink_0()
+                    .flex()
+                    .flex_col()
+                    .on_children_prepainted(move |children, _, _| {
+                        if let Some(b) = children.first().copied() {
+                            *late_cap.borrow_mut() = Some(b);
+                        }
+                    })
+                    .child(late_el),
+            );
+        prepaint_sized(late_root.into_any_element(), container_w, 640.0, window, cx);
+        let late_card = late_slot.borrow().unwrap_or_default();
+        let lmap = late_probe.lock().expect("late_probe").clone();
+        let l_lead = lmap.get("wk-note-lead").copied().unwrap_or_default();
+        let l_body = lmap.get("wk-note-body").copied().unwrap_or_default();
+        let l_stop = lmap.get("wk-room-stop-all").copied().unwrap_or_default();
+        let lead_w = px_f(l_lead.size.width);
+        let lead_h = px_f(l_lead.size.height);
+        let body_w = px_f(l_body.size.width);
+        let body_h = px_f(l_body.size.height);
+        println!(
+            "[working_room_late] win_w={pane_w:.0} feed_w={feed_w:.0} ({:?}): card={:.1}x{:.1} (r={:.1}) lead={:.1}x{:.1}@({:.1},{:.1}..{:.1}) body={:.1}x{:.1}@({:.1},{:.1}) stop_r={:.1}",
+            palette.mode,
+            px_f(late_card.size.width),
+            px_f(late_card.size.height),
+            right_of(late_card),
+            lead_w,
+            lead_h,
+            px_f(l_lead.origin.x),
+            px_f(l_lead.origin.y),
+            bottom_of(l_lead),
+            body_w,
+            body_h,
+            px_f(l_body.origin.x),
+            px_f(l_body.origin.y),
+            right_of(l_stop),
+        );
+        if lead_w < 140.0 || (lead_w < 40.0 && lead_h > 44.0) {
+            failures.push(format!(
+                "working_room_late win_w={pane_w:.0} ({:?}): note lead crushed {lead_w:.1}x{lead_h:.1}",
+                palette.mode,
+            ));
+        }
+        if bottom_of(l_lead) > px_f(l_body.origin.y) + 0.5 {
+            failures.push(format!(
+                "working_room_late win_w={pane_w:.0} ({:?}): note lead overlaps body lead_bottom={:.1} > body_top={:.1}",
+                palette.mode,
+                bottom_of(l_lead),
+                px_f(l_body.origin.y),
+            ));
+        }
+        if body_w < 140.0 || (body_w < 40.0 && body_h > 44.0) {
+            failures.push(format!(
+                "working_room_late win_w={pane_w:.0} ({:?}): note body crushed {body_w:.1}x{body_h:.1}",
+                palette.mode,
+            ));
+        }
+        if right_of(l_stop) > right_of(late_card) - 8.0 + EPS {
+            failures.push(format!(
+                "working_room_late win_w={pane_w:.0} ({:?}): stop button right {:.1} > card right - 8 ({:.1})",
+                palette.mode,
+                right_of(l_stop),
+                right_of(late_card) - 8.0,
+            ));
+        }
+        if px_f(late_card.size.width) > feed_w + EPS {
+            failures.push(format!(
+                "working_room_late win_w={pane_w:.0} ({:?}): card width {:.1} > feed width {feed_w:.1}",
+                palette.mode,
+                px_f(late_card.size.width),
+            ));
+        }
+    }
 }
 
 fn measure_schedule_pane(
@@ -1150,6 +1979,7 @@ fn measure_schedule_pane(
                 on_edit_routine: Arc::new(|_, _| {}),
                 on_run_routine: Arc::new(|_, _| {}),
                 on_toggle_pause: Arc::new(|_, _, _| {}),
+                on_delete_routine: Arc::new(|_, _| {}),
                 on_open_bot: Arc::new(|_| {}),
                 on_open_automations: Arc::new(|| {}),
             },
@@ -1697,6 +2527,206 @@ fn measure_qa_marketplace_media_accounts_banners(
     }
 }
 
+fn measure_settings_computer_control(
+    window: &mut Window,
+    cx: &mut App,
+    win_w: f32,
+    win_h: f32,
+    theme: ThemeMode,
+    failures: &mut Vec<String>,
+) {
+    let container_w = (win_w - SIDEBAR_W).max(360.0);
+    let factory_stop = cx.new(|_| FactoryStopControl::new(|_| false));
+    let pane = cx.new(|cx| {
+        let mut p = SettingsPane::new(cx, factory_stop.clone(), SettingsPaneCallbacks::default());
+        p.theme_mode = theme;
+        p.active_tab = SettingsTab::General;
+        p
+    });
+
+    for (variant, status, feedback) in [
+        (
+            "locked-missing-sr",
+            ComputerStatusDto {
+                platform: "macos".to_string(),
+                helper_available: true,
+                helper_path: Some(
+                    "/Applications/AgentFlow.app/Contents/Helpers/AgentFlowComputerUse.app"
+                        .to_string(),
+                ),
+                accessibility_granted: true,
+                screen_recording_granted: false,
+                session_locked: true,
+                active_sessions: Vec::new(),
+                estop_active: false,
+            },
+            Some(("손쉬운 사용 설정 화면을 열었습니다.".to_string(), false)),
+        ),
+        (
+            "helper-missing-err",
+            ComputerStatusDto {
+                platform: "macos".to_string(),
+                helper_available: false,
+                helper_path: None,
+                accessibility_granted: false,
+                screen_recording_granted: false,
+                session_locked: false,
+                active_sessions: Vec::new(),
+                estop_active: false,
+            },
+            Some((
+                "컴퓨터 제어 상태를 불러오지 못했습니다. 잠시 후 다시 시도해 주세요.".to_string(),
+                true,
+            )),
+        ),
+    ] {
+        let probe_slot: SettingsLayoutProbe = Rc::new(RefCell::new(Vec::new()));
+        let root_slot: Rc<RefCell<Option<Bounds<Pixels>>>> = Rc::new(RefCell::new(None));
+        let root_cap = Rc::clone(&root_slot);
+
+        pane.update(cx, |p, cx| {
+            p.theme_mode = theme;
+            p.active_tab = SettingsTab::General;
+            p.computer_status = Some(status);
+            p.computer_feedback = feedback;
+            p.layout_probe = Some(Rc::clone(&probe_slot));
+            cx.notify();
+        });
+
+        let content = pane.update(cx, |p, cx| {
+            p.render_pane_content(ThemePalette::for_mode(theme), true, true, cx)
+        });
+        let measured = div()
+            .w_full()
+            .max_w(px(760.0))
+            .child(content);
+        let wrapper = div()
+            .w(px(container_w))
+            .px(px(24.0))
+            .py(px(24.0))
+            .flex()
+            .justify_center()
+            .on_children_prepainted(move |children, _, _| {
+                if let Some(first) = children.first().copied() {
+                    *root_cap.borrow_mut() = Some(first);
+                }
+            })
+            .child(measured);
+
+        prepaint_sized(wrapper.into_any_element(), container_w, win_h, window, cx);
+        pane.update(cx, |p, _| {
+            p.layout_probe = None;
+        });
+
+        let root_bounds = root_slot.borrow().unwrap_or_default();
+        let root_left = px_f(root_bounds.origin.x);
+        let root_right = right_of(root_bounds);
+        let probed = probe_slot.borrow();
+
+        let card_bounds = probed
+            .iter()
+            .find(|(tag, _)| tag == "computer-control-card[0]")
+            .map(|(_, b)| *b);
+        let card_children: Vec<Bounds<Pixels>> = probed
+            .iter()
+            .filter(|(tag, _)| tag.starts_with("computer-control-card-children["))
+            .map(|(_, b)| *b)
+            .collect();
+        let row_bounds: Vec<Bounds<Pixels>> = probed
+            .iter()
+            .filter(|(tag, _)| tag.starts_with("computer-control-rows["))
+            .map(|(_, b)| *b)
+            .collect();
+        let action_bounds: Vec<Bounds<Pixels>> = probed
+            .iter()
+            .filter(|(tag, _)| tag.starts_with("computer-control-actions["))
+            .map(|(_, b)| *b)
+            .collect();
+        let feedback_bounds = probed
+            .iter()
+            .find(|(tag, _)| tag == "computer-control-feedback[0]")
+            .map(|(_, b)| *b);
+
+        if let Some(card) = card_bounds {
+            let (top_pad, bottom_pad) = match (card_children.first(), card_children.last()) {
+                (Some(first), Some(last)) => (
+                    px_f(first.origin.y) - px_f(card.origin.y),
+                    bottom_of(card) - bottom_of(*last),
+                ),
+                _ => (0.0, 0.0),
+            };
+            println!(
+                "[settings_computer_control:{variant}] {win_w}x{win_h} ({theme:?}): card={:.1}x{:.1} rows={} actions={} pad=({:.1},{:.1})",
+                px_f(card.size.width),
+                px_f(card.size.height),
+                row_bounds.len(),
+                action_bounds.len(),
+                top_pad,
+                bottom_pad,
+            );
+            if (top_pad - bottom_pad).abs() > EPS {
+                failures.push(format!(
+                    "settings_computer_control:{variant} {win_w}x{win_h} ({theme:?}): asymmetric card vertical padding top={top_pad:.1} bottom={bottom_pad:.1}"
+                ));
+            }
+            if px_f(card.origin.x) < root_left - EPS || right_of(card) > root_right + EPS {
+                failures.push(format!(
+                    "settings_computer_control:{variant} {win_w}x{win_h} ({theme:?}): card overflow [{:.1}..{:.1}] outside [{root_left:.1}..{root_right:.1}]",
+                    px_f(card.origin.x),
+                    right_of(card)
+                ));
+            }
+        } else {
+            failures.push(format!(
+                "settings_computer_control:{variant} {win_w}x{win_h} ({theme:?}): missing computer-control-card[0]"
+            ));
+        }
+
+        if row_bounds.len() != 3 {
+            failures.push(format!(
+                "settings_computer_control:{variant} {win_w}x{win_h} ({theme:?}): expected 3 status rows, got {}",
+                row_bounds.len()
+            ));
+        }
+        if action_bounds.len() != 4 {
+            failures.push(format!(
+                "settings_computer_control:{variant} {win_w}x{win_h} ({theme:?}): expected 4 action buttons, got {}",
+                action_bounds.len()
+            ));
+        }
+        if feedback_bounds.is_none() {
+            failures.push(format!(
+                "settings_computer_control:{variant} {win_w}x{win_h} ({theme:?}): missing feedback banner probe"
+            ));
+        }
+
+        for (tag, b) in probed.iter() {
+            if !tag.starts_with("computer-control-") {
+                continue;
+            }
+            let w = px_f(b.size.width);
+            let h = px_f(b.size.height);
+            if w <= 0.0 || h <= 0.0 {
+                failures.push(format!(
+                    "settings_computer_control:{variant} {win_w}x{win_h} ({theme:?}): zero-size {tag} ({w:.1}x{h:.1})"
+                ));
+            }
+            check_no_vertical_crush(
+                &format!("settings_computer_control:{variant} {win_w}x{win_h} ({theme:?}):{tag}"),
+                *b,
+                failures,
+            );
+            if px_f(b.origin.x) < root_left - EPS || right_of(*b) > root_right + EPS {
+                failures.push(format!(
+                    "settings_computer_control:{variant} {win_w}x{win_h} ({theme:?}): {tag} overflow [{:.1}..{:.1}] outside [{root_left:.1}..{root_right:.1}]",
+                    px_f(b.origin.x),
+                    right_of(*b)
+                ));
+            }
+        }
+    }
+}
+
 fn run_audit(window: &mut Window, cx: &mut App) -> Vec<String> {
     let mut failures = Vec::new();
     if std::env::args().skip(1).any(|arg| arg == "send_recovery") {
@@ -1711,7 +2741,13 @@ fn run_audit(window: &mut Window, cx: &mut App) -> Vec<String> {
     let themes = [ThemeMode::Dark, ThemeMode::Light];
     let thread_only = std::env::args().any(|arg| arg == "--thread-continuity");
 
+    if !thread_only {
+        measure_qa_mobile_device_rows(window, cx, &mut failures);
+    }
     for theme in themes {
+        if !thread_only {
+            measure_working_room_late(window, cx, ThemePalette::for_mode(theme), &mut failures);
+        }
         for &(win_w, win_h) in &viewports {
             if thread_only {
                 measure_thread_pane(window, cx, win_w, win_h, theme, &mut failures);
@@ -1719,6 +2755,7 @@ fn run_audit(window: &mut Window, cx: &mut App) -> Vec<String> {
             }
             measure_qa_browser_and_diff(window, cx, win_w, win_h, theme, &mut failures);
             measure_bots_pane(window, cx, win_w, win_h, theme, &mut failures);
+            measure_settings_computer_control(window, cx, win_w, win_h, theme, &mut failures);
             measure_thread_pane(window, cx, win_w, win_h, theme, &mut failures);
             measure_task_pane(window, cx, win_h, theme, &mut failures);
             measure_working_card(

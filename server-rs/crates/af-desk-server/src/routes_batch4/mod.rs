@@ -19,6 +19,7 @@ use serde_json::{Value, json};
 use tokio::sync::{Mutex, broadcast};
 use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
 
+use crate::computer_use::ComputerUseManager;
 use crate::config::HostMode;
 use crate::http1::{BoxBody, empty_status_response};
 use crate::routes_batch1::run_db;
@@ -53,6 +54,7 @@ pub struct Batch4State {
     pub db_notify_tx: broadcast::Sender<()>,
     pub browser_relay_tx: broadcast::Sender<String>,
     pub last_broadcast_seq: AtomicI64,
+    pub computer_use: Arc<ComputerUseManager>,
     publish_lock: Mutex<()>,
 }
 
@@ -68,6 +70,7 @@ impl Default for Batch4State {
             db_notify_tx,
             browser_relay_tx,
             last_broadcast_seq: AtomicI64::new(0),
+            computer_use: Arc::new(ComputerUseManager::new()),
             publish_lock: Mutex::new(()),
         }
     }
@@ -240,6 +243,7 @@ pub async fn handle_readyz(ctx: &ReadyzContext<'_>) -> Response<Full<Bytes>> {
 pub struct Batch4HttpContext<'a> {
     pub db: &'a Arc<DeskDb>,
     pub realtime: &'a Arc<Batch4State>,
+    pub computer_use: &'a Arc<ComputerUseManager>,
     pub install_token: &'a str,
     pub version: &'a str,
     pub csp_host: Option<&'a str>,
@@ -259,6 +263,11 @@ pub async fn try_handle_batch4_http(
     decoded_path: &str,
     ctx: &Batch4HttpContext<'_>,
 ) -> Option<Batch4HttpOutcome> {
+    if let Some(resp) =
+        crate::computer_use::routes::try_handle_computer_http(method, decoded_path, ctx).await
+    {
+        return Some(Batch4HttpOutcome::Buffered(resp));
+    }
     if decoded_path == "/mcp" {
         return Some(Batch4HttpOutcome::Buffered(
             mcp_endpoint::handle(method, ctx).await,

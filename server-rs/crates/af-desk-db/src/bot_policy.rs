@@ -5,6 +5,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 pub const GENERAL_APPROVAL_TTL_SEC: u64 = 600;
 pub const HIGH_RISK_APPROVAL_TTL_SEC: u64 = 300;
+pub const COMPUTER_APP_CAPABILITY: &str = "computer.app";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -159,6 +160,7 @@ pub enum TargetKind {
     Recipient,
     Bot,
     Repo,
+    App,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -630,32 +632,126 @@ pub fn extract_write_scope_patterns(scope_json: &str) -> Option<Vec<String>> {
     }
 }
 
-fn check_write_scope(env: &ToolEnvelopeV1, capabilities: &[BotCapability]) -> WriteScopeResult {
-    if env.target.kind != TargetKind::Path {
+pub fn is_valid_bundle_id(raw: &str) -> bool {
+    !raw.is_empty()
+        && raw.len() <= 255
+        && !raw.starts_with('.')
+        && !raw.ends_with('.')
+        && !raw.contains("..")
+        && raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+}
+
+pub fn extract_computer_app_bundle_ids(scope_json: &str) -> Option<Vec<String>> {
+    let parsed: serde_json::Value = serde_json::from_str(scope_json).ok()?;
+    let obj = parsed.as_object()?;
+    let mut ids = Vec::new();
+    if let Some(bundle_ids_val) = obj.get("bundleIds") {
+        if let Some(star) = bundle_ids_val.as_str() {
+            if star != "*" {
+                return None;
+            }
+            ids.push("*".to_string());
+        } else if let Some(bundle_ids) = bundle_ids_val.as_array() {
+            for entry in bundle_ids {
+                let s = entry.as_str()?;
+                if s != "*" && !is_valid_bundle_id(s) {
+                    return None;
+                }
+                ids.push(s.to_string());
+            }
+        } else {
+            return None;
+        }
+    } else if let Some(bundle_id) = obj.get("bundleId").and_then(serde_json::Value::as_str) {
+        if bundle_id != "*" && !is_valid_bundle_id(bundle_id) {
+            return None;
+        }
+        ids.push(bundle_id.to_string());
+    } else {
+        return None;
+    }
+    Some(ids)
+}
+
+fn check_computer_app_scope(
+    target_bundle_id: &str,
+    capabilities: &[BotCapability],
+) -> WriteScopeResult {
+    if !is_valid_bundle_id(target_bundle_id) {
         return WriteScopeResult::InvalidFailClosed;
     }
-    let Some(normalized_target) = normalize_workspace_path(&env.target.value) else {
-        return WriteScopeResult::InvalidFailClosed;
-    };
-    let write_caps: Vec<&BotCapability> = capabilities
+    let app_caps: Vec<&BotCapability> = capabilities
         .iter()
-        .filter(|c| c.capability == "fs.write")
+        .filter(|c| c.capability == COMPUTER_APP_CAPABILITY)
         .collect();
-    if write_caps.is_empty() {
+    if app_caps.is_empty() {
         return WriteScopeResult::OutOfScope;
     }
-    for cap in write_caps {
-        let Some(patterns) = extract_write_scope_patterns(&cap.scope_json) else {
+    let mut matched = false;
+    for cap in app_caps {
+        let Some(bundle_ids) = extract_computer_app_bundle_ids(&cap.scope_json) else {
             return WriteScopeResult::InvalidFailClosed;
         };
-        if patterns
+        if bundle_ids
             .iter()
-            .any(|pat| matches_normalized_glob(&normalized_target, pat))
+            .any(|allowed| allowed == "*" || allowed == target_bundle_id)
         {
-            return WriteScopeResult::InScope;
+            matched = true;
         }
     }
-    WriteScopeResult::OutOfScope
+    if matched {
+        WriteScopeResult::InScope
+    } else {
+        WriteScopeResult::OutOfScope
+    }
+}
+
+pub fn is_computer_app_bundle_allowed(capabilities: &[BotCapability], bundle_id: &str) -> bool {
+    check_computer_app_scope(bundle_id, capabilities) == WriteScopeResult::InScope
+}
+
+pub fn classify_computer_app_write(
+    capabilities: &[BotCapability],
+    bundle_id: &str,
+) -> ActionClass {
+    if is_computer_app_bundle_allowed(capabilities, bundle_id) {
+        ActionClass::WriteScoped
+    } else {
+        ActionClass::WriteExternal
+    }
+}
+
+fn check_write_scope(env: &ToolEnvelopeV1, capabilities: &[BotCapability]) -> WriteScopeResult {
+    match env.target.kind {
+        TargetKind::Path => {
+            let Some(normalized_target) = normalize_workspace_path(&env.target.value) else {
+                return WriteScopeResult::InvalidFailClosed;
+            };
+            let write_caps: Vec<&BotCapability> = capabilities
+                .iter()
+                .filter(|c| c.capability == "fs.write")
+                .collect();
+            if write_caps.is_empty() {
+                return WriteScopeResult::OutOfScope;
+            }
+            for cap in write_caps {
+                let Some(patterns) = extract_write_scope_patterns(&cap.scope_json) else {
+                    return WriteScopeResult::InvalidFailClosed;
+                };
+                if patterns
+                    .iter()
+                    .any(|pat| matches_normalized_glob(&normalized_target, pat))
+                {
+                    return WriteScopeResult::InScope;
+                }
+            }
+            WriteScopeResult::OutOfScope
+        }
+        TargetKind::App => check_computer_app_scope(&env.target.value, capabilities),
+        _ => WriteScopeResult::InvalidFailClosed,
+    }
 }
 
 fn classify_action(env: &ToolEnvelopeV1, snap: &PolicySnapshot) -> ToolClassification {
@@ -773,6 +869,24 @@ fn classify_action(env: &ToolEnvelopeV1, snap: &PolicySnapshot) -> ToolClassific
                 write_scope_status,
             };
         }
+        if env.target.kind == TargetKind::App && scope == WriteScopeResult::OutOfScope {
+            effective_class = ActionClass::WriteExternal;
+        }
+    } else if matches!(
+        effective_class,
+        ActionClass::WriteExternal | ActionClass::ReadLocal
+    ) && env.target.kind == TargetKind::App
+    {
+        let scope = check_computer_app_scope(&env.target.value, &snap.capabilities);
+        write_scope_status = Some(scope);
+        if scope == WriteScopeResult::InvalidFailClosed {
+            return ToolClassification {
+                effective_class: ActionClass::Destructive,
+                guard_key: Some("destructive".to_string()),
+                secondary_guard_keys,
+                write_scope_status,
+            };
+        }
     }
 
     ToolClassification {
@@ -822,7 +936,29 @@ fn evaluate_level_matrix(
 ) -> PolicyDecision {
     let eff = classified.effective_class;
     match eff {
-        ActionClass::ReadLocal => PolicyDecision::allow("matrix_read_local", eff),
+        ActionClass::ReadLocal => {
+            if env.target.kind == TargetKind::App {
+                if classified.write_scope_status == Some(WriteScopeResult::InScope) {
+                    if effective_level >= AutonomyLevel::L1 {
+                        PolicyDecision::allow("matrix_read_local", eff)
+                    } else {
+                        PolicyDecision::ask(
+                            "matrix_computer_app_read_l0",
+                            eff,
+                            GENERAL_APPROVAL_TTL_SEC,
+                        )
+                    }
+                } else {
+                    PolicyDecision::ask(
+                        "matrix_computer_app_read_out_of_scope",
+                        eff,
+                        GENERAL_APPROVAL_TTL_SEC,
+                    )
+                }
+            } else {
+                PolicyDecision::allow("matrix_read_local", eff)
+            }
+        }
         ActionClass::ReadRemoteVerified => {
             PolicyDecision::allow("matrix_read_remote_verified", eff)
         }
@@ -856,7 +992,13 @@ fn evaluate_level_matrix(
             }
         }
         ActionClass::WriteExternal => {
-            if effective_level >= AutonomyLevel::L3 {
+            if classified.write_scope_status == Some(WriteScopeResult::OutOfScope) {
+                PolicyDecision::ask(
+                    "matrix_computer_app_out_of_scope",
+                    eff,
+                    GENERAL_APPROVAL_TTL_SEC,
+                )
+            } else if effective_level >= AutonomyLevel::L3 {
                 PolicyDecision::allow("matrix_write_external_l3", eff)
             } else if effective_level == AutonomyLevel::L2
                 && snap

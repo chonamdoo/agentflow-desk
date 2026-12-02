@@ -7,17 +7,17 @@ use std::time::{Duration, Instant};
 use desk_protocol::bots::{BotSubagentConfig, BotSubagentSpec};
 use desk_protocol::realtime::{BotChatPhase, BotChatProgress};
 use desk_protocol::{
-    AutomationItemRecord, BotApprovalCard, BotBrowserScreenshotEvent, BotBrowserStepEvent,
-    BotBrowserWallEvent, BotCapability, BotChannelBinding, BotChannelBindingMode,
-    BotIntegrationAuthKind, BotIntegrationRecord, BotProviderBinding, BotProviderPreference,
-    BotResponseStreamCleaner, BotRoutineSummary, BotWorkloadScope, ExternalConnectorStatus,
-    GenUiBlock, HostMode, McpPreviewServer, ProviderRegistry, QaJobState, QaPlatform, QaRequest,
-    QaRequestState, QaVerdict, QuietRunAction, QuietRunWatcher, RecoveryDecision,
-    RecoveryFailureKind, RecoveryPolicy, RoomDetail, RoomMemberRef, RoomMessage, RoomMode,
-    RoomProgressEvent, RoomSummary, SessionLiveness, UntrustedWebSnippet, UpdateRoomRequest,
-    WorkflowDefinitionRecord, WorkflowDryRunResponse, WorkflowRunRecord,
-    WorkflowRunStepsResponse, clean_bot_response, extract_untrusted_web_snippets, is_broken_stream,
-    project_bot_liveness, read_firing,
+    ActiveComputerSessionDto, AutomationItemRecord, BotApprovalCard, BotBrowserScreenshotEvent,
+    BotBrowserStepEvent, BotBrowserWallEvent, BotCapability, BotChannelBinding,
+    BotChannelBindingMode, BotIntegrationAuthKind, BotIntegrationRecord, BotProviderBinding,
+    BotProviderPreference, BotResponseStreamCleaner, BotRoutineSummary, BotWorkloadScope,
+    ComputerStatusDto, ExternalConnectorStatus, GenUiBlock, HostMode, McpPreviewServer,
+    ProviderRegistry, QaJobState, QaPlatform, QaRequest, QaRequestState, QaVerdict,
+    QuietRunAction, QuietRunWatcher, RecoveryDecision, RecoveryFailureKind, RecoveryPolicy,
+    RoomDetail, RoomMemberRef, RoomMessage, RoomMode, RoomProgressEvent, RoomSummary,
+    SessionLiveness, UntrustedWebSnippet, UpdateRoomRequest, WorkflowDefinitionRecord,
+    WorkflowDryRunResponse, WorkflowRunRecord, WorkflowRunStepsResponse, clean_bot_response,
+    extract_untrusted_web_snippets, is_broken_stream, project_bot_liveness, read_firing,
 };
 use gpui::{
     Animation, AnimationExt, AnyElement, App, Bounds, ClipboardItem, Context, ElementId,
@@ -312,6 +312,66 @@ pub struct RoomLiveSpeakerState {
     pub last_activity_ms: u64,
     pub finished: bool,
     pub failed: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ComputerControlBannerModel {
+    pub status_glyph: &'static str,
+    pub status_label: &'static str,
+    pub status_tone: StatusTone,
+    pub toggle_label: &'static str,
+    pub toggle_mode: &'static str,
+    pub detail_line: String,
+}
+
+pub fn build_computer_control_banner(
+    session: &ActiveComputerSessionDto,
+) -> Option<ComputerControlBannerModel> {
+    if !session.is_active() {
+        return None;
+    }
+    let (status_glyph, status_label, status_tone, toggle_label, toggle_mode) =
+        if session.is_user_takeover() {
+            (
+                "◉",
+                "직접 제어 중",
+                StatusTone::Needs,
+                "봇에게 돌려주기",
+                "release_to_bot",
+            )
+        } else {
+            (
+                "◐",
+                "컴퓨터 제어 중",
+                StatusTone::Running,
+                "직접 제어",
+                "user_takeover",
+            )
+        };
+    let app = session
+        .active_app
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let summary = session
+        .last_action_summary
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let detail_line = match (app, summary) {
+        (Some(app_name), Some(action)) => format!("{app_name} · {action}"),
+        (Some(app_name), None) => format!("실행 앱: {app_name}"),
+        (None, Some(action)) => action.to_string(),
+        (None, None) => "화면과 입력을 제어하고 있습니다.".to_string(),
+    };
+    Some(ComputerControlBannerModel {
+        status_glyph,
+        status_label,
+        status_tone,
+        toggle_label,
+        toggle_mode,
+        detail_line,
+    })
 }
 
 #[derive(Clone)]
@@ -1317,6 +1377,10 @@ pub struct BotsPane {
     callbacks: BotsPaneCallbacks,
     pub on_refresh_models: Option<Arc<dyn Fn(String) + Send + Sync>>,
     pub on_save_subagent_config: Option<Arc<dyn Fn(String, BotSubagentConfig) + Send + Sync>>,
+    pub on_computer_takeover: Option<Arc<dyn Fn(String, String) + Send + Sync>>,
+    pub on_computer_stop: Option<Arc<dyn Fn(String) + Send + Sync>>,
+    computer_sessions_by_bot: HashMap<String, ActiveComputerSessionDto>,
+    computer_action_in_flight: bool,
     streaming_md_cache: Arc<Mutex<StreamingMarkdownCache>>,
     pub layout_probe: Option<LayoutProbe>,
 }
@@ -1446,6 +1510,10 @@ impl BotsPane {
             callbacks,
             on_refresh_models: None,
             on_save_subagent_config: None,
+            on_computer_takeover: None,
+            on_computer_stop: None,
+            computer_sessions_by_bot: HashMap::new(),
+            computer_action_in_flight: false,
             streaming_md_cache: Arc::new(Mutex::new(StreamingMarkdownCache::default())),
             layout_probe: None,
         }
@@ -1467,6 +1535,60 @@ impl BotsPane {
             self.connected = connected;
             cx.notify();
         }
+    }
+
+    pub fn set_computer_status(&mut self, status: &ComputerStatusDto, cx: &mut Context<Self>) {
+        let mut next = HashMap::new();
+        for session in &status.active_sessions {
+            if session.is_active() {
+                next.insert(session.bot_id.clone(), session.clone());
+            }
+        }
+        if self.computer_sessions_by_bot != next {
+            self.computer_sessions_by_bot = next;
+            cx.notify();
+        }
+    }
+
+    pub fn apply_computer_session_update(
+        &mut self,
+        session: ActiveComputerSessionDto,
+        cx: &mut Context<Self>,
+    ) {
+        let bot_id = session.bot_id.trim().to_string();
+        if bot_id.is_empty() {
+            return;
+        }
+        let changed = if session.is_active() {
+            let existing = self.computer_sessions_by_bot.get(&bot_id);
+            if existing != Some(&session) {
+                self.computer_sessions_by_bot.insert(bot_id, session);
+                true
+            } else {
+                false
+            }
+        } else {
+            self.computer_sessions_by_bot.remove(&bot_id).is_some()
+        };
+        if changed {
+            cx.notify();
+        }
+    }
+
+    pub fn finish_computer_action(&mut self, error: Option<String>, cx: &mut Context<Self>) {
+        let was_in_flight = self.computer_action_in_flight;
+        self.computer_action_in_flight = false;
+        if let Some(err) = error {
+            self.set_error(Some(err), cx);
+        } else if was_in_flight {
+            cx.notify();
+        }
+    }
+
+    pub fn active_computer_session(&self, bot_id: &str) -> Option<&ActiveComputerSessionDto> {
+        self.computer_sessions_by_bot
+            .get(bot_id)
+            .filter(|session| session.is_active())
     }
 
     pub fn set_theme(&mut self, mode: ThemeMode, cx: &mut Context<Self>) {
@@ -1976,6 +2098,7 @@ impl BotsPane {
     pub fn select_bot_external(&mut self, bot_id: String, cx: &mut Context<Self>) {
         self.active_room_id = None;
         self.selected_bot_id = Some(bot_id);
+        self.computer_action_in_flight = false;
         self.selected_run_id = None;
         self.selected_node_id = None;
         self.diagnostics_open = false;
@@ -5239,6 +5362,17 @@ impl BotsPane {
             .overflow_hidden()
             .child(self.render_bot_hero_header(bot, runs, liveness, palette, cx));
 
+        if let Some(session) = self.active_computer_session(&bot.bot_id).cloned()
+            && let Some(model) = build_computer_control_banner(&session)
+        {
+            col = col.child(self.render_computer_control_banner(
+                &bot.bot_id,
+                &model,
+                palette,
+                cx,
+            ));
+        }
+
         if liveness.calm_notice_ko().is_some() {
             col = col.child(self.render_liveness_banner(bot, liveness, palette, cx));
         }
@@ -5654,7 +5788,16 @@ impl BotsPane {
             .flex_shrink_0()
             .flex()
             .flex_col()
-            .gap(px(12.0));
+            .gap(px(12.0))
+            .when_some(self.layout_probe.clone(), |el, probe| {
+                el.on_children_prepainted(move |children, _, _| {
+                    if let Ok(mut map) = probe.lock()
+                        && let Some(b) = children.last().copied()
+                    {
+                        map.insert("bots-stream-msg-card", b);
+                    }
+                })
+            });
 
         if !visible_genui.is_empty() {
             let accent_hex = palette.agents[bot_avatar_palette_index(bot, palette.agents.len())];
@@ -5817,6 +5960,7 @@ impl BotsPane {
                     &self.callbacks.on_open_image_preview,
                     &self.callbacks.on_open_loopback_url,
                     &self.streaming_md_cache,
+                    self.layout_probe.as_ref(),
                     cx,
                 ));
             }
@@ -7448,7 +7592,19 @@ impl BotsPane {
             .flex_shrink_0()
             .flex()
             .flex_col()
-            .gap(px(12.0));
+            .gap(px(12.0))
+            .when_some(self.layout_probe.clone(), |el, probe| {
+                el.on_children_prepainted(move |children, _, _| {
+                    if let Ok(mut map) = probe.lock() {
+                        if let Some(b) = children.first().copied() {
+                            map.insert("bots-room-msg-first", b);
+                        }
+                        if let Some(b) = children.get(1).copied() {
+                            map.insert("bots-room-msg-card", b);
+                        }
+                    }
+                })
+            });
 
         if messages.is_empty() && room_qas.is_empty() {
             feed_inner = feed_inner.child(
@@ -7487,6 +7643,8 @@ impl BotsPane {
 
             let card_bg = if is_user { palette.s2 } else { palette.s1 };
             let mut meta_row = div()
+                .w_full()
+                .min_w_0()
                 .flex()
                 .items_center()
                 .flex_wrap()
@@ -7508,6 +7666,8 @@ impl BotsPane {
             }
             meta_row = meta_row.child(
                 div()
+                    .flex_shrink_0()
+                    .whitespace_nowrap()
                     .text_size(px(12.0))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(if is_user {
@@ -7571,21 +7731,25 @@ impl BotsPane {
                 render_user_message_with_mentions(&msg.content, &scoped_mentions, palette)
                     .into_any_element()
             } else {
-                render_inline_markdown(
+                render_selectable_markdown_blocks(
+                    ix,
+                    5,
                     &msg.content,
                     palette,
                     rgb(palette.fg),
                     rgb(palette.s2),
+                    self.text_selection.clone(),
+                    self.focus_handle.clone(),
                 )
                 .into_any_element()
             };
 
             let room_media = extract_chat_media_references(&msg.content);
             let mut room_card = div()
-                .id(("room-msg", ix))
                 .flex_shrink_0()
                 .w_full()
                 .min_w_0()
+                .max_w_full()
                 .px(px(16.0))
                 .py(px(12.0))
                 .rounded(px(radius::LG))
@@ -7595,6 +7759,16 @@ impl BotsPane {
                 .flex()
                 .flex_col()
                 .gap(px(6.0))
+                .when_some((!is_user).then(|| self.layout_probe.clone()).flatten(), |el, probe| {
+                    el.on_children_prepainted(move |children, _, _| {
+                        if let Ok(mut map) = probe.lock()
+                            && let Some(b) = children.first().copied()
+                        {
+                            map.insert("bots-room-msg-meta", b);
+                        }
+                    })
+                })
+                .id(("room-msg", ix))
                 .child(meta_row);
 
             if let Some(summary) = msg
@@ -7605,6 +7779,8 @@ impl BotsPane {
             {
                 room_card = room_card.child(
                     div()
+                        .w_full()
+                        .min_w_0()
                         .px(px(9.0))
                         .py(px(4.5))
                         .rounded(px(radius::SM))
@@ -7613,6 +7789,15 @@ impl BotsPane {
                         .border_color(rgba(palette.line))
                         .text_size(px(11.5))
                         .text_color(rgb(palette.fg2))
+                        .when_some((!is_user).then(|| self.layout_probe.clone()).flatten(), |el, probe| {
+                            el.on_children_prepainted(move |children, _, _| {
+                                if let Ok(mut map) = probe.lock()
+                                    && let Some(b) = children.first().copied()
+                                {
+                                    map.insert("bots-room-msg-summary", b);
+                                }
+                            })
+                        })
                         .child(format!("요약 · {summary}")),
                 );
             }
@@ -7621,9 +7806,21 @@ impl BotsPane {
                 div()
                     .w_full()
                     .min_w_0()
+                    .max_w_full()
+                    .flex()
+                    .flex_col()
                     .text_size(px(13.0))
                     .line_height(px(19.0))
                     .text_color(rgb(palette.fg))
+                    .when_some((!is_user).then(|| self.layout_probe.clone()).flatten(), |el, probe| {
+                        el.on_children_prepainted(move |children, _, _| {
+                            if let Ok(mut map) = probe.lock()
+                                && let Some(b) = children.first().copied()
+                            {
+                                map.insert("bots-room-msg-text", b);
+                            }
+                        })
+                    })
                     .child(body_elem),
             );
             if !room_media.images.is_empty() {
@@ -7669,7 +7866,11 @@ impl BotsPane {
         }
 
         if let Some(working_room) = self.build_active_room_working_card(room, palette) {
-            feed_inner = feed_inner.child(render_working_room(&working_room, palette));
+            feed_inner = feed_inner.child(crate::working_card::render_working_room_observed(
+                &working_room,
+                palette,
+                self.layout_probe.clone(),
+            ));
         }
 
         for (ix, req) in room_qas.iter().enumerate() {
@@ -11024,6 +11225,175 @@ impl BotsPane {
         card
     }
 
+    fn render_computer_control_banner(
+        &self,
+        bot_id: &str,
+        model: &ComputerControlBannerModel,
+        palette: &'static ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let accent_hex = if model.status_tone == StatusTone::Needs {
+            palette.needs
+        } else {
+            palette.running
+        };
+        let (stop_fg, stop_bg, stop_border) = danger_pill_colors(palette);
+        let takeover_bot_id = bot_id.to_string();
+        let takeover_mode = model.toggle_mode.to_string();
+        let stop_bot_id = bot_id.to_string();
+
+        let info = div()
+            .flex_1()
+            .min_w(px(180.0))
+            .flex()
+            .items_center()
+            .gap(px(8.0))
+            .overflow_hidden()
+            .child(status_pill(
+                palette,
+                model.status_glyph,
+                model.status_label,
+                model.status_tone,
+            ))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .truncate()
+                    .text_size(px(12.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(palette.fg))
+                    .child(model.detail_line.clone()),
+            );
+
+        let busy = self.computer_action_in_flight;
+        let toggle_btn = div()
+            .id("bots-computer-takeover-btn")
+            .flex_shrink_0()
+            .whitespace_nowrap()
+            .px(px(10.0))
+            .py(px(5.0))
+            .rounded(px(radius::SM))
+            .bg(rgb(palette.surface_elevated))
+            .when(!busy, |el| {
+                el.hover(|s| s.bg(rgb(palette.s3)).shadow(palette.lift_2()))
+                    .active(|s| s.bg(rgb(palette.s2)).shadow(palette.lift_1()))
+                    .cursor_pointer()
+            })
+            .when(busy, |el| el.opacity(0.6).cursor_default())
+            .border_1()
+            .border_color(rgba(palette.border_strong))
+            .shadow(palette.lift_1())
+            .text_size(px(11.5))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(rgb(palette.text_primary))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                if this.computer_action_in_flight {
+                    return;
+                }
+                if let Some(cb) = &this.on_computer_takeover {
+                    this.computer_action_in_flight = true;
+                    cx.notify();
+                    cb(takeover_bot_id.clone(), takeover_mode.clone());
+                }
+            }))
+            .child(model.toggle_label);
+
+        let stop_btn = div()
+            .id("bots-computer-stop-btn")
+            .flex_shrink_0()
+            .whitespace_nowrap()
+            .px(px(10.0))
+            .py(px(5.0))
+            .rounded(px(radius::SM))
+            .bg(stop_bg)
+            .when(!busy, |el| {
+                el.hover(|s| s.shadow(palette.lift_2())).cursor_pointer()
+            })
+            .when(busy, |el| el.opacity(0.6).cursor_default())
+            .border_1()
+            .border_color(stop_border)
+            .shadow(palette.lift_1())
+            .text_size(px(11.5))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(stop_fg)
+            .on_click(cx.listener(move |this, _, _, cx| {
+                if this.computer_action_in_flight {
+                    return;
+                }
+                if let Some(cb) = &this.on_computer_stop {
+                    this.computer_action_in_flight = true;
+                    cx.notify();
+                    cb(stop_bot_id.clone());
+                }
+            }))
+            .child("즉시 중단");
+
+        let actions = div()
+            .flex_shrink_0()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(8.0))
+            .when_some(self.layout_probe.clone(), |el, probe| {
+                el.on_children_prepainted(move |children, _, _| {
+                    if let Ok(mut map) = probe.lock() {
+                        if let Some(b) = children.first().copied() {
+                            map.insert("bots-computer-banner-toggle", b);
+                        }
+                        if let Some(b) = children.get(1).copied() {
+                            map.insert("bots-computer-banner-stop", b);
+                        }
+                    }
+                })
+            })
+            .child(toggle_btn)
+            .child(stop_btn);
+
+        let banner = div()
+            .w_full()
+            .flex_shrink_0()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap(px(10.0))
+            .px(px(20.0))
+            .py(px(10.0))
+            .bg(palette.tint_bg(accent_hex))
+            .border_b_1()
+            .border_color(palette.tint_border(accent_hex))
+            .when_some(self.layout_probe.clone(), |el, probe| {
+                el.on_children_prepainted(move |children, _, _| {
+                    if let Ok(mut map) = probe.lock() {
+                        if let Some(b) = children.first().copied() {
+                            map.insert("bots-computer-banner-info", b);
+                        }
+                        if let Some(b) = children.get(1).copied() {
+                            map.insert("bots-computer-banner-actions", b);
+                        }
+                    }
+                })
+            })
+            .child(info)
+            .child(actions);
+
+        div()
+            .w_full()
+            .flex_shrink_0()
+            .when_some(self.layout_probe.clone(), |el, probe| {
+                el.on_children_prepainted(move |children, _, _| {
+                    if let Ok(mut map) = probe.lock()
+                        && let Some(b) = children.first().copied()
+                    {
+                        map.insert("bots-computer-banner", b);
+                    }
+                })
+            })
+            .child(banner)
+    }
+
     fn render_liveness_banner(
         &self,
         bot: &BotListItemView,
@@ -11224,28 +11594,46 @@ fn render_selectable_markdown_blocks(
     focus_handle: FocusHandle,
 ) -> gpui::Div {
     let blocks = parse_message_blocks(content);
-    let mut container = div().w_full().min_w_0().flex().flex_col().gap(px(8.0));
+    let mut container = div()
+        .w_full()
+        .min_w_0()
+        .max_w_full()
+        .flex()
+        .flex_col()
+        .gap(px(8.0));
 
     if blocks.is_empty() {
-        return container.child(div().w_full().min_w_0().child(SelectableText::new(
-            make_block_id(card_ix, section, 0),
-            render_inline_markdown(content, palette, base_color, code_bg),
-            selection,
-            focus_handle,
-            palette.mode,
-        )));
+        return container.child(
+            div()
+                .w_full()
+                .min_w_0()
+                .max_w_full()
+                .child(SelectableText::new(
+                    make_block_id(card_ix, section, 0),
+                    render_inline_markdown(content, palette, base_color, code_bg),
+                    selection,
+                    focus_handle,
+                    palette.mode,
+                )),
+        );
     }
 
     for (b_ix, block) in blocks.into_iter().enumerate() {
         match block {
             MessageBlock::Prose(prose) => {
-                container = container.child(div().w_full().min_w_0().child(SelectableText::new(
-                    make_block_id(card_ix, section, b_ix),
-                    render_inline_markdown(&prose, palette, base_color, code_bg),
-                    selection.clone(),
-                    focus_handle.clone(),
-                    palette.mode,
-                )));
+                container = container.child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .max_w_full()
+                        .child(SelectableText::new(
+                            make_block_id(card_ix, section, b_ix),
+                            render_inline_markdown(&prose, palette, base_color, code_bg),
+                            selection.clone(),
+                            focus_handle.clone(),
+                            palette.mode,
+                        )),
+                );
             }
             MessageBlock::Code {
                 lang,
@@ -11255,6 +11643,7 @@ fn render_selectable_markdown_blocks(
                 let mut code_box = div()
                     .w_full()
                     .min_w_0()
+                    .max_w_full()
                     .rounded(px(radius::MD))
                     .bg(rgb(palette.sunk))
                     .border_1()
@@ -11264,6 +11653,8 @@ fn render_selectable_markdown_blocks(
                 if let Some(language) = lang {
                     code_box = code_box.child(
                         div()
+                            .w_full()
+                            .min_w_0()
                             .px(px(10.0))
                             .py(px(4.0))
                             .rounded_t(px(radius::MD - 1.0))
@@ -11337,28 +11728,46 @@ fn render_bot_assistant_markdown_blocks(
     } else {
         parse_message_blocks(content)
     };
-    let mut container = div().w_full().min_w_0().flex().flex_col().gap(px(8.0));
+    let mut container = div()
+        .w_full()
+        .min_w_0()
+        .max_w_full()
+        .flex()
+        .flex_col()
+        .gap(px(8.0));
 
     if blocks.is_empty() {
-        return container.child(div().w_full().min_w_0().child(SelectableText::new(
-            make_block_id(card_ix, section, 0),
-            render_inline_markdown(content, palette, base_color, code_bg),
-            selection,
-            focus_handle,
-            palette.mode,
-        )));
+        return container.child(
+            div()
+                .w_full()
+                .min_w_0()
+                .max_w_full()
+                .child(SelectableText::new(
+                    make_block_id(card_ix, section, 0),
+                    render_inline_markdown(content, palette, base_color, code_bg),
+                    selection,
+                    focus_handle,
+                    palette.mode,
+                )),
+        );
     }
 
     for (b_ix, block) in blocks.into_iter().enumerate() {
         match block {
             MessageBlock::Prose(prose) => {
-                container = container.child(div().w_full().min_w_0().child(SelectableText::new(
-                    make_block_id(card_ix, section, b_ix),
-                    render_inline_markdown(&prose, palette, base_color, code_bg),
-                    selection.clone(),
-                    focus_handle.clone(),
-                    palette.mode,
-                )));
+                container = container.child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .max_w_full()
+                        .child(SelectableText::new(
+                            make_block_id(card_ix, section, b_ix),
+                            render_inline_markdown(&prose, palette, base_color, code_bg),
+                            selection.clone(),
+                            focus_handle.clone(),
+                            palette.mode,
+                        )),
+                );
             }
             MessageBlock::Code {
                 lang,
@@ -11496,6 +11905,7 @@ fn render_bot_assistant_markdown_blocks(
                 let mut code_box = div()
                     .w_full()
                     .min_w_0()
+                    .max_w_full()
                     .rounded(px(radius::MD))
                     .bg(rgb(palette.sunk))
                     .border_1()
@@ -11505,6 +11915,8 @@ fn render_bot_assistant_markdown_blocks(
                 if let Some(language) = lang {
                     code_box = code_box.child(
                         div()
+                            .w_full()
+                            .min_w_0()
                             .px(px(10.0))
                             .py(px(4.0))
                             .rounded_t(px(radius::MD - 1.0))
@@ -12114,11 +12526,188 @@ pub fn render_bot_enabled_tools_tray(
     Some(row)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SummarizedBotActivityPill<'a> {
+    pub kind: &'static str,
+    pub name: &'a str,
+    pub detail: Option<&'a str>,
+    pub count: usize,
+}
+
+fn normalize_activity_pill_kind(raw: &str) -> &'static str {
+    match raw.trim() {
+        "skill" => "skill",
+        "bot" => "bot",
+        _ => "tool",
+    }
+}
+
+fn activity_pill_group_key(kind: &'static str, name: &str) -> (&'static str, String) {
+    let canonical = if kind == "bot" {
+        name.trim_start_matches('@')
+    } else {
+        name
+    };
+    (kind, canonical.to_lowercase())
+}
+
+pub fn summarize_bot_activity_pill_items<'a>(
+    items: &[(&'a str, &'a str, Option<&'a str>)],
+) -> Vec<SummarizedBotActivityPill<'a>> {
+    if items.is_empty() {
+        return Vec::new();
+    }
+    let mut keys_with_detail: HashSet<(&'static str, String)> = HashSet::new();
+    for &(raw_kind, raw_name, raw_detail) in items {
+        let name = raw_name.trim();
+        if name.is_empty() {
+            continue;
+        }
+        let has_detail = raw_detail
+            .map(str::trim)
+            .is_some_and(|detail| !detail.is_empty());
+        if has_detail {
+            let kind = normalize_activity_pill_kind(raw_kind);
+            keys_with_detail.insert(activity_pill_group_key(kind, name));
+        }
+    }
+
+    let mut summarized: Vec<SummarizedBotActivityPill<'a>> = Vec::new();
+    let mut index_by_key: HashMap<(&'static str, String), usize> = HashMap::new();
+    for &(raw_kind, raw_name, raw_detail) in items {
+        let name = raw_name.trim();
+        if name.is_empty() {
+            continue;
+        }
+        let kind = normalize_activity_pill_kind(raw_kind);
+        let detail = raw_detail.map(str::trim).filter(|d| !d.is_empty());
+        let key = activity_pill_group_key(kind, name);
+        if detail.is_none() && keys_with_detail.contains(&key) {
+            continue;
+        }
+        if let Some(&idx) = index_by_key.get(&key) {
+            summarized[idx].count += 1;
+        } else {
+            index_by_key.insert(key, summarized.len());
+            summarized.push(SummarizedBotActivityPill {
+                kind,
+                name,
+                detail,
+                count: 1,
+            });
+        }
+    }
+    summarized
+}
+
+fn is_absolute_or_home_path(text: &str) -> bool {
+    text.starts_with('/')
+        || text == "~"
+        || text.starts_with("~/")
+        || text.starts_with("~\\")
+        || (text.len() >= 3
+            && text.as_bytes()[0].is_ascii_alphabetic()
+            && text.as_bytes()[1] == b':'
+            && matches!(text.as_bytes()[2], b'/' | b'\\'))
+}
+
+fn extract_path_tail(path: &str) -> Option<&str> {
+    path.split(['/', '\\']).rev().find(|seg| {
+        !seg.is_empty()
+            && !matches!(*seg, "~" | "." | "..")
+            && !(seg.len() == 2 && seg.ends_with(':') && seg.as_bytes()[0].is_ascii_alphabetic())
+    })
+}
+
+pub fn format_activity_pill_detail(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.contains("://") {
+        return Some(truncate_utf8_chars(trimmed, 32).to_string());
+    }
+    if is_absolute_or_home_path(trimmed) {
+        let tail = extract_path_tail(trimmed)?;
+        return Some(truncate_utf8_chars(tail, 32).to_string());
+    }
+    if !trimmed.chars().any(char::is_whitespace) && (trimmed.contains('/') || trimmed.contains('\\'))
+    {
+        let segments: Vec<&str> = trimmed
+            .split(['/', '\\'])
+            .filter(|seg| !seg.is_empty() && *seg != ".")
+            .collect();
+        if segments.len() <= 2
+            && trimmed.chars().count() <= 32
+            && !trimmed.starts_with("./")
+            && !trimmed.starts_with("../")
+        {
+            return Some(trimmed.to_string());
+        }
+        let tail = extract_path_tail(trimmed)?;
+        return Some(truncate_utf8_chars(tail, 32).to_string());
+    }
+    if trimmed.split_whitespace().any(is_absolute_or_home_path) {
+        let shortened = trimmed
+            .split_whitespace()
+            .filter_map(|token| {
+                if is_absolute_or_home_path(token) {
+                    extract_path_tail(token)
+                } else {
+                    Some(token)
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
+        if shortened.is_empty() {
+            return None;
+        }
+        return Some(truncate_utf8_chars(&shortened, 32).to_string());
+    }
+    Some(truncate_utf8_chars(trimmed, 32).to_string())
+}
+
+pub fn format_summarized_activity_pill_label(entry: &SummarizedBotActivityPill<'_>) -> String {
+    let trimmed = entry.name.trim();
+    let base = match entry.kind {
+        "skill" => format!("스킬 · {trimmed}"),
+        "bot" => {
+            if trimmed.starts_with('@') {
+                format!("협업 · {trimmed}")
+            } else {
+                format!("협업 · @{trimmed}")
+            }
+        }
+        _ => format!("도구 · {trimmed}"),
+    };
+    if entry.count > 1 {
+        return format!("{base} ×{}", entry.count);
+    }
+    let comparable_name = if entry.kind == "bot" {
+        trimmed.trim_start_matches('@')
+    } else {
+        trimmed
+    };
+    let Some(raw_detail) = entry.detail.map(str::trim).filter(|d| !d.is_empty()) else {
+        return base;
+    };
+    if raw_detail.eq_ignore_ascii_case(trimmed) || raw_detail.eq_ignore_ascii_case(comparable_name) {
+        return base;
+    }
+    match format_activity_pill_detail(raw_detail) {
+        Some(formatted) if !formatted.eq_ignore_ascii_case(comparable_name) => {
+            format!("{base} · {formatted}")
+        }
+        _ => base,
+    }
+}
+
 pub fn render_bot_activity_pill_strip(
     items: &[(&str, &str, Option<&str>)],
     palette: &'static ThemePalette,
 ) -> Option<gpui::Div> {
-    if items.is_empty() {
+    let summarized = summarize_bot_activity_pill_items(items);
+    if summarized.is_empty() {
         return None;
     }
     let mut strip = div()
@@ -12128,26 +12717,8 @@ pub fn render_bot_activity_pill_strip(
         .flex_wrap()
         .items_center()
         .gap_1p5();
-    for (kind, name, detail) in items {
-        let trimmed = name.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let base = match *kind {
-            "skill" => format!("스킬 · {trimmed}"),
-            "bot" => {
-                if trimmed.starts_with('@') {
-                    format!("협업 · {trimmed}")
-                } else {
-                    format!("협업 · @{trimmed}")
-                }
-            }
-            _ => format!("도구 · {trimmed}"),
-        };
-        let label = match detail.map(str::trim).filter(|s| !s.is_empty()) {
-            Some(d) => format!("{base} · {}", truncate_utf8_chars(d, 32)),
-            None => base,
-        };
+    for entry in &summarized {
+        let label = format_summarized_activity_pill_label(entry);
         strip = strip.child(
             div()
                 .flex_shrink_0()
@@ -12188,6 +12759,7 @@ fn render_chat_message_bubble(
     on_open_image_preview: &OpenImagePreviewHandler,
     on_open_loopback_url: &OpenLoopbackUrlHandler,
     streaming_md_cache: &Arc<Mutex<StreamingMarkdownCache>>,
+    layout_probe: Option<&LayoutProbe>,
     cx: &mut Context<BotsPane>,
 ) -> gpui::Stateful<gpui::Div> {
     let is_user = msg.role.trim().eq_ignore_ascii_case("user");
@@ -12338,12 +12910,25 @@ fn render_chat_message_bubble(
         .gap(px(6.0))
         .child(
             div()
+                .w_full()
+                .min_w_0()
                 .flex()
                 .items_center()
                 .justify_between()
                 .gap(px(8.0))
+                .when_some(layout_probe.cloned(), |el, probe| {
+                    el.on_children_prepainted(move |children, _, _| {
+                        if let Ok(mut map) = probe.lock()
+                            && let Some(b) = children.first().copied()
+                        {
+                            map.insert("bots-stream-msg-header", b);
+                        }
+                    })
+                })
                 .child(
                     div()
+                        .flex_1()
+                        .min_w_0()
                         .flex()
                         .items_center()
                         .gap(px(8.0))
@@ -12360,6 +12945,9 @@ fn render_chat_message_bubble(
                         ))
                         .child(
                             div()
+                                .min_w(px(60.0))
+                                .max_w_full()
+                                .truncate()
                                 .text_size(px(12.0))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(rgb(palette.fg))
@@ -12396,9 +12984,20 @@ fn render_chat_message_bubble(
                     .w_full()
                     .min_w_0()
                     .max_w_full()
+                    .flex()
+                    .flex_col()
                     .text_size(px(13.5))
                     .line_height(px(22.0))
                     .text_color(rgb(palette.fg))
+                    .when_some(layout_probe.cloned(), |el, probe| {
+                        el.on_children_prepainted(move |children, _, _| {
+                            if let Ok(mut map) = probe.lock()
+                                && let Some(b) = children.first().copied()
+                            {
+                                map.insert("bots-stream-msg-body", b);
+                            }
+                        })
+                    })
                     .child(rendered_blocks),
             )
         });
@@ -15824,5 +16423,233 @@ mod tests {
         let mut existing_shared = existing_owner_only;
         existing_shared.owner_only_chat = false;
         assert!(!resolved_binding_owner_only_chat(Some(&existing_shared)));
+    }
+
+    #[test]
+    fn summarize_bot_activity_pill_items_reproduces_screenshot_and_aggregates_repeated_tools() {
+        let registry = sample_bots_test_registry();
+        let raw_events = vec![
+            serde_json::json!({"kind": "tool", "name": "Glob", "detail": ""}),
+            serde_json::json!({"kind": "tool", "name": "Grep", "detail": ""}),
+            serde_json::json!({"kind": "tool", "name": "Read", "detail": ""}),
+            serde_json::json!({"kind": "tool", "name": "WebFetch", "detail": ""}),
+            serde_json::json!({"kind": "tool", "name": "WebSearch", "detail": ""}),
+            serde_json::json!({"kind": "tool", "name": "Grep", "detail": "/Users/dev/Developer/Aiproject/agentflow-desk/experiments/desk-gpui"}),
+            serde_json::json!({"kind": "tool", "name": "Grep", "detail": "/Users/dev/Developer/Aiproject/agentflow-desk/server-rs/crates"}),
+            serde_json::json!({"kind": "tool", "name": "Read", "detail": "/Users/dev/Developer/Aiproject/agentflow-desk/experiments/desk-gpui/crates/desk-gpui/src/bots_pane.rs"}),
+            serde_json::json!({"kind": "tool", "name": "Grep", "detail": "/Users/dev/Developer/Aiproject/agentflow-desk/app/apps/web"}),
+            serde_json::json!({"kind": "tool", "name": "Grep", "detail": "/Users/dev/Developer/Aiproject/agentflow-desk/mobile/android"}),
+            serde_json::json!({"kind": "tool", "name": "Grep", "detail": "/Users/dev/Developer/Aiproject/agentflow-desk/mobile/ios"}),
+            serde_json::json!({"kind": "tool", "name": "Grep", "detail": "/Users/dev/Developer/Aiproject/agentflow-desk/docs/adr"}),
+            serde_json::json!({"kind": "tool", "name": "Grep", "detail": "/Users/dev/Developer/Aiproject/agentflow-desk/design/SPEC"}),
+            serde_json::json!({"kind": "tool", "name": "Read", "detail": "/Users/dev/Developer/Aiproject/agentflow-desk/server-rs/crates/af-desk-server/src/room_runner.rs"}),
+        ];
+        let payloads: Vec<BotChatToolEventPayload> = raw_events
+            .into_iter()
+            .map(|val| serde_json::from_value(val).expect("tool payload"))
+            .collect();
+        let items = collect_bot_activity_pill_items(&registry, &payloads);
+        let summarized = summarize_bot_activity_pill_items(&items);
+        let labels: Vec<String> = summarized
+            .iter()
+            .map(format_summarized_activity_pill_label)
+            .collect();
+
+        assert_eq!(
+            labels,
+            vec![
+                "도구 · Glob",
+                "도구 · WebFetch",
+                "도구 · WebSearch",
+                "도구 · Grep ×7",
+                "도구 · Read ×2",
+            ]
+        );
+        for label in &labels {
+            assert!(!label.contains("/Users/dev"), "leaked home prefix: {label}");
+            assert!(!label.contains("Aiprojec"), "leaked truncated project prefix: {label}");
+        }
+
+        let dark = ThemePalette::for_mode(ThemeMode::Dark);
+        let light = ThemePalette::for_mode(ThemeMode::Light);
+        assert!(render_bot_activity_pill_strip(&items, dark).is_some());
+        assert!(render_bot_activity_pill_strip(&items, light).is_some());
+    }
+
+    #[test]
+    fn format_activity_pill_detail_strips_project_path_prefix_and_preserves_meaningful_tail() {
+        let single_cases = [
+            (
+                ("tool", "Read", Some("/Users/dev/Developer/Aiproject/agentflow-desk/experiments/desk-gpui/crates/desk-gpui/src/bots_pane.rs")),
+                "도구 · Read · bots_pane.rs",
+            ),
+            (
+                ("tool", "Grep", Some("/Users/dev/Developer/Aiproject/agentflow-desk")),
+                "도구 · Grep · agentflow-desk",
+            ),
+            (
+                ("tool", "Grep", Some("/Users/dev/Developer/Aiproject/agentflow-desk/")),
+                "도구 · Grep · agentflow-desk",
+            ),
+            (
+                ("tool", "Read", Some("~/Developer/Aiproject/read_bots.rs")),
+                "도구 · Read · read_bots.rs",
+            ),
+            (
+                ("tool", "Read", Some("experiments/desk-gpui/crates/desk-gpui/src/bots_pane.rs")),
+                "도구 · Read · bots_pane.rs",
+            ),
+            (
+                ("tool", "Glob", Some("docs/*.md")),
+                "도구 · Glob · docs/*.md",
+            ),
+            (
+                ("tool", "Read", Some("C:\\Users\\dev\\repo\\read_bots.rs")),
+                "도구 · Read · read_bots.rs",
+            ),
+            (
+                ("tool", "Bash", Some("rg TODO /Users/dev/Developer/Aiproject/agentflow-desk/src/bots_pane.rs")),
+                "도구 · Bash · rg TODO bots_pane.rs",
+            ),
+            (
+                ("tool", "WebFetch", Some("https://github.com/org/repo")),
+                "도구 · WebFetch · https://github.com/org/repo",
+            ),
+            (
+                ("tool", "Read", Some("/Users/dev/Developer/Aiproject/문서/설계_문서.md")),
+                "도구 · Read · 설계_문서.md",
+            ),
+            (
+                ("tool", "Read", Some("/")),
+                "도구 · Read",
+            ),
+            (
+                ("tool", "Read", Some("~/")),
+                "도구 · Read",
+            ),
+            (
+                ("tool", "Read", Some("C:\\")),
+                "도구 · Read",
+            ),
+            (
+                ("tool", "Grep", Some("grep")),
+                "도구 · Grep",
+            ),
+        ];
+
+        for (item, expected) in single_cases {
+            let summarized = summarize_bot_activity_pill_items(&[item]);
+            assert_eq!(summarized.len(), 1);
+            let label = format_summarized_activity_pill_label(&summarized[0]);
+            assert_eq!(label, expected);
+            assert!(!label.contains("/Users/dev"));
+            assert!(!label.contains("Aiprojec"));
+        }
+    }
+
+    #[test]
+    fn summarize_bot_activity_pill_items_handles_empty_mixed_and_preserves_bot_calls() {
+        let registry = sample_bots_test_registry();
+        let dark = ThemePalette::for_mode(ThemeMode::Dark);
+        assert!(summarize_bot_activity_pill_items(&[]).is_empty());
+        assert!(render_bot_activity_pill_strip(&[], dark).is_none());
+        assert!(render_bot_activity_pill_strip(&[("tool", "   ", None)], dark).is_none());
+
+        let mixed = [
+            ("tool", "grep", Some("/Users/dev/Developer/Aiproject/a.rs")),
+            ("tool", "Grep", Some("/Users/dev/Developer/Aiproject/b.rs")),
+            ("tool", "review", Some("diff")),
+            ("skill", "review", Some("활성 스킬")),
+            ("bot", "@딥드릴", Some("협업 분석")),
+            ("bot", "딥드릴", Some("추가 검증")),
+        ];
+        let labels: Vec<String> = summarize_bot_activity_pill_items(&mixed)
+            .iter()
+            .map(format_summarized_activity_pill_label)
+            .collect();
+        assert_eq!(
+            labels,
+            vec![
+                "도구 · grep ×2",
+                "도구 · review · diff",
+                "스킬 · review · 활성 스킬",
+                "협업 · @딥드릴 ×2",
+            ]
+        );
+
+        let bot_call: BotChatToolEventPayload = serde_json::from_str(
+            r#"{"tool":"call_bot","status":"done","summary":"{\"kind\":\"outgoing\",\"mode\":\"ask\",\"peerBotName\":\"리서처\",\"promptPreview\":\"시장 조사\"}"}"#,
+        )
+        .expect("bot call payload");
+        let bare_read: BotChatToolEventPayload =
+            serde_json::from_str(r#"{"kind":"tool","name":"Read","detail":""}"#)
+                .expect("bare read payload");
+        let single_read: BotChatToolEventPayload = serde_json::from_str(
+            r#"{"kind":"tool","name":"Read","detail":"/Users/dev/Developer/Aiproject/agentflow-desk/README.md"}"#,
+        )
+        .expect("single read payload");
+
+        let payloads = [bot_call, bare_read, single_read];
+        let parsed_bot_calls = parse_bot_call_events(&payloads);
+        assert_eq!(parsed_bot_calls.len(), 1);
+        let pill_items = collect_bot_activity_pill_items(&registry, &payloads);
+        let summarized_labels: Vec<String> = summarize_bot_activity_pill_items(&pill_items)
+            .iter()
+            .map(format_summarized_activity_pill_label)
+            .collect();
+        assert_eq!(summarized_labels, vec!["도구 · Read · README.md"]);
+    }
+
+    #[test]
+    fn computer_control_banner_transitions_between_idle_bot_and_user_states() {
+        let idle = ActiveComputerSessionDto {
+            bot_id: "bot-1".to_string(),
+            takeover_state: "idle".to_string(),
+            arbiter_owner: "none".to_string(),
+            active_app: None,
+            last_action_summary: None,
+            updated_at: "2026-12-02T12:00:00Z".to_string(),
+        };
+        assert!(build_computer_control_banner(&idle).is_none());
+
+        let bot_active = ActiveComputerSessionDto {
+            bot_id: "bot-1".to_string(),
+            takeover_state: "bot_active".to_string(),
+            arbiter_owner: "bot".to_string(),
+            active_app: Some("Safari".to_string()),
+            last_action_summary: Some("검색 결과에서 표를 읽고 있습니다.".to_string()),
+            updated_at: "2026-12-02T12:01:00Z".to_string(),
+        };
+        let bot_vm = build_computer_control_banner(&bot_active).expect("bot active banner");
+        assert_eq!(bot_vm.status_label, "컴퓨터 제어 중");
+        assert_eq!(bot_vm.status_tone, StatusTone::Running);
+        assert_eq!(bot_vm.toggle_label, "직접 제어");
+        assert_eq!(bot_vm.toggle_mode, "user_takeover");
+        assert_eq!(bot_vm.detail_line, "Safari · 검색 결과에서 표를 읽고 있습니다.");
+
+        let user_takeover = ActiveComputerSessionDto {
+            bot_id: "bot-1".to_string(),
+            takeover_state: "user_takeover".to_string(),
+            arbiter_owner: "user".to_string(),
+            active_app: Some("Notes".to_string()),
+            last_action_summary: None,
+            updated_at: "2026-12-02T12:02:00Z".to_string(),
+        };
+        let user_vm = build_computer_control_banner(&user_takeover).expect("user takeover banner");
+        assert_eq!(user_vm.status_label, "직접 제어 중");
+        assert_eq!(user_vm.status_tone, StatusTone::Needs);
+        assert_eq!(user_vm.toggle_label, "봇에게 돌려주기");
+        assert_eq!(user_vm.toggle_mode, "release_to_bot");
+        assert_eq!(user_vm.detail_line, "실행 앱: Notes");
+
+        let estopped = ActiveComputerSessionDto {
+            bot_id: "bot-1".to_string(),
+            takeover_state: "estopped".to_string(),
+            arbiter_owner: "none".to_string(),
+            active_app: None,
+            last_action_summary: Some("긴급 정지".to_string()),
+            updated_at: "2026-12-02T12:03:00Z".to_string(),
+        };
+        assert!(build_computer_control_banner(&estopped).is_none());
     }
 }

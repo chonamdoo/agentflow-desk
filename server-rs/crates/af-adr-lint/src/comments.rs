@@ -613,6 +613,12 @@ fn is_allowed_non_doc_comment(language: Language, comment: &CommentSpan) -> bool
     if matches!(language, Language::TsJs { .. }) && is_ts_triple_slash_reference(&comment.raw) {
         return true;
     }
+    if matches!(language, Language::Swift)
+        && comment.start_line == 1
+        && is_swift_tools_version_directive(&comment.raw)
+    {
+        return true;
+    }
     let trimmed = comment.content.trim();
     if trimmed.is_empty() {
         return false;
@@ -625,6 +631,20 @@ fn is_allowed_non_doc_comment(language: Language, comment: &CommentSpan) -> bool
         return true;
     }
     false
+}
+
+fn is_swift_tools_version_directive(raw: &str) -> bool {
+    let Some(after_slashes) = raw.strip_prefix("//") else {
+        return false;
+    };
+    let Some(version) = after_slashes.trim().strip_prefix("swift-tools-version:") else {
+        return false;
+    };
+    let version = version.trim();
+    !version.is_empty()
+        && version
+            .split('.')
+            .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
 }
 
 fn is_ts_triple_slash_reference(raw: &str) -> bool {

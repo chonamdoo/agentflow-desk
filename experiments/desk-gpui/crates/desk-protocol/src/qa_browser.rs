@@ -219,6 +219,15 @@ pub struct QaMobileInputResponse {
     pub ok: bool,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct QaMobileBootResponse {
+    pub ok: bool,
+    pub platform: Option<QaPlatform>,
+    pub device_id: String,
+    pub booting: bool,
+}
+
 impl DeskClient {
     pub async fn list_qa_browser_sessions(&self) -> Result<QaBrowserSessionsResponse, DeskError> {
         self.get_json(SESSIONS).await
@@ -315,6 +324,20 @@ impl DeskClient {
     ) -> Result<QaMobileInputResponse, DeskError> {
         self.post_url_json(self.mobile_url(platform, device_id, "input")?, request)
             .await
+    }
+
+    pub async fn boot_mobile_device(
+        &self,
+        platform: QaPlatform,
+        device_id: &str,
+    ) -> Result<QaMobileBootResponse, DeskError> {
+        let url = self.mobile_url(platform, device_id, "boot")?;
+        let response = self
+            .authorized_request(Method::POST, url)?
+            .send()
+            .await
+            .map_err(|err| DeskError::Transport(err.to_string()))?;
+        decode_json_response(response).await
     }
 
     fn browser_url(&self, session_id: &str, tail: &[&str]) -> Result<Url, DeskError> {
@@ -626,6 +649,51 @@ mod tests {
                     .ok
             );
         }
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn mobile_boot_route_matches_wire_contract() {
+        let android_reply = json!({
+            "ok": true,
+            "platform": "android",
+            "deviceId": "avd:Medium_Phone",
+            "booting": true,
+        });
+        let ios_reply = json!({
+            "ok": true,
+            "platform": "ios",
+            "deviceId": "8010C576-41B5-4C64-BA6C-8D3CE304109B",
+            "booting": true,
+        });
+        let (client, server) = client_for(vec![
+            Exchange::json(
+                "POST /api/qa/mobile/devices/android/avd:Medium_Phone/boot",
+                None,
+                android_reply.clone(),
+            ),
+            Exchange::json(
+                "POST /api/qa/mobile/devices/ios/8010C576-41B5-4C64-BA6C-8D3CE304109B/boot",
+                None,
+                ios_reply.clone(),
+            ),
+        ])
+        .await;
+
+        let android = client
+            .boot_mobile_device(QaPlatform::Android, "avd:Medium_Phone")
+            .await
+            .unwrap();
+        assert_eq!(serde_json::to_value(android).unwrap(), android_reply);
+        let ios = client
+            .boot_mobile_device(QaPlatform::Ios, "8010C576-41B5-4C64-BA6C-8D3CE304109B")
+            .await
+            .unwrap();
+        assert_eq!(serde_json::to_value(ios).unwrap(), ios_reply);
+        assert!(matches!(
+            client.boot_mobile_device(QaPlatform::Android, "../escape").await,
+            Err(DeskError::InvalidConfig(_))
+        ));
         server.await.unwrap();
     }
 

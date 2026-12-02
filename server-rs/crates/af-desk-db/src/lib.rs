@@ -17,6 +17,7 @@ pub mod self_improvement;
 pub mod session_lifecycle;
 pub mod settings;
 pub mod skill_release;
+pub mod tool_schema;
 pub mod validation;
 pub mod write;
 pub mod write_bots;

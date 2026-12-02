@@ -1,4 +1,12 @@
+use std::collections::BTreeMap;
+
 use af_desk_db::DbError;
+use af_desk_db::bot_policy::{
+    ActionClass, ActionTarget, AutonomyLevel, BotState, DecisionEffect, GENERAL_APPROVAL_TTL_SEC,
+    PolicySnapshot, RegisteredTool, TargetKind, ToolEnvelopeV1, ToolRoute, decide,
+};
+use af_desk_db::rusqlite::OptionalExtension;
+use af_desk_db::write_bots::CreateBotApprovalBoundInput;
 use af_redact::{
     SecretVerdict, inspect_text_for_persistence, redact_sensitive_text,
     redact_text_secrets_untruncated_json, redacted_marker,
@@ -10,7 +18,11 @@ use http_body_util::Full;
 use hyper::Response;
 use serde_json::{Map, Value, json};
 use subtle::ConstantTimeEq;
+use uuid::Uuid;
 
+use crate::computer_use::{ComputerRouteError, compute_action_payload_sha256};
+use crate::computer_use::protocol::ComputerActionRequest;
+use crate::qa_browser::{QaError, mobile};
 use crate::routes_batch1::run_db;
 use crate::routes_batch4::{Batch4HttpContext, sync_db_events_and_notify};
 use crate::routes_wave0::json_response_opts;
@@ -50,6 +62,179 @@ pub fn mcp_tools_list_payload() -> Value {
                         "botId": { "type": "string" }
                     },
                     "required": ["botId"]
+                }
+            },
+            {
+                "name": "computer_list_apps",
+                "description": "List running desktop applications through bot policy gate",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "botId": { "type": "string" },
+                        "approvalId": { "type": "string" }
+                    },
+                    "required": ["botId"]
+                }
+            },
+            {
+                "name": "computer_list_windows",
+                "description": "List open desktop windows through bot policy gate",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "botId": { "type": "string" },
+                        "bundleId": { "type": "string" },
+                        "approvalId": { "type": "string" }
+                    },
+                    "required": ["botId"]
+                }
+            },
+            {
+                "name": "computer_get_app_state",
+                "description": "Inspect accessibility tree and optional window capture for an app",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "botId": { "type": "string" },
+                        "bundleId": { "type": "string" },
+                        "maxDepth": { "type": "integer", "minimum": 1 },
+                        "includeScreenshot": { "type": "boolean" },
+                        "approvalId": { "type": "string" }
+                    },
+                    "required": ["botId", "bundleId"]
+                }
+            },
+            {
+                "name": "computer_click",
+                "description": "Click an accessibility element or coordinate in a target app",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "botId": { "type": "string" },
+                        "bundleId": { "type": "string" },
+                        "refId": { "type": "string" },
+                        "x": { "type": "number" },
+                        "y": { "type": "number" },
+                        "button": { "type": "string", "enum": ["left", "right"] },
+                        "doubleClick": { "type": "boolean" },
+                        "restorePreviousApp": { "type": "boolean" },
+                        "approvalId": { "type": "string" }
+                    },
+                    "required": ["botId", "bundleId"]
+                }
+            },
+            {
+                "name": "computer_set_value",
+                "description": "Set an accessibility element value in a target app",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "botId": { "type": "string" },
+                        "bundleId": { "type": "string" },
+                        "refId": { "type": "string" },
+                        "value": { "type": "string" },
+                        "approvalId": { "type": "string" }
+                    },
+                    "required": ["botId", "bundleId", "refId", "value"]
+                }
+            },
+            {
+                "name": "computer_type_text",
+                "description": "Type text into a target app",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "botId": { "type": "string" },
+                        "bundleId": { "type": "string" },
+                        "text": { "type": "string" },
+                        "restorePreviousApp": { "type": "boolean" },
+                        "approvalId": { "type": "string" }
+                    },
+                    "required": ["botId", "bundleId", "text"]
+                }
+            },
+            {
+                "name": "computer_press_key",
+                "description": "Press a key or shortcut in a target app",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "botId": { "type": "string" },
+                        "bundleId": { "type": "string" },
+                        "key": { "type": "string" },
+                        "modifiers": { "type": "array", "items": { "type": "string" } },
+                        "allowSystemShortcut": { "type": "boolean" },
+                        "restorePreviousApp": { "type": "boolean" },
+                        "approvalId": { "type": "string" }
+                    },
+                    "required": ["botId", "bundleId", "key"]
+                }
+            },
+            {
+                "name": "computer_scroll",
+                "description": "Scroll within a target app window",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "botId": { "type": "string" },
+                        "bundleId": { "type": "string" },
+                        "refId": { "type": "string" },
+                        "x": { "type": "number" },
+                        "y": { "type": "number" },
+                        "deltaX": { "type": "number" },
+                        "deltaY": { "type": "number" },
+                        "restorePreviousApp": { "type": "boolean" },
+                        "approvalId": { "type": "string" }
+                    },
+                    "required": ["botId", "bundleId", "deltaX", "deltaY"]
+                }
+            },
+            {
+                "name": "computer_activate_app",
+                "description": "Activate a desktop application by bundle identifier",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "botId": { "type": "string" },
+                        "bundleId": { "type": "string" },
+                        "approvalId": { "type": "string" }
+                    },
+                    "required": ["botId", "bundleId"]
+                }
+            },
+            {
+                "name": "qa_mobile_devices",
+                "description": "List available Android emulators and iOS simulators sorted with running devices first",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {}
+                }
+            },
+            {
+                "name": "qa_mobile_screenshot",
+                "description": "Capture a PNG screenshot from a running Android emulator or iOS simulator",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "platform": { "type": "string", "enum": ["android", "ios"] },
+                        "id": { "type": "string" },
+                        "botId": { "type": "string" }
+                    },
+                    "required": ["platform", "id"]
+                }
+            },
+            {
+                "name": "qa_mobile_boot",
+                "description": "Boot an Android AVD emulator or iOS simulator through bot policy gate",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "platform": { "type": "string", "enum": ["android", "ios"] },
+                        "id": { "type": "string" },
+                        "botId": { "type": "string" },
+                        "approvalId": { "type": "string" }
+                    },
+                    "required": ["platform", "id"]
                 }
             }
         ]
@@ -207,26 +392,108 @@ fn bearer_token(headers: &http::HeaderMap) -> Option<String> {
     (!tok.is_empty()).then(|| tok.to_string())
 }
 
-async fn authorize_mcp(ctx: &Batch4HttpContext<'_>) -> bool {
-    let Some(tok) = bearer_token(ctx.headers) else {
-        return false;
-    };
+#[derive(Debug, Clone)]
+enum McpCaller {
+    HostInstallToken,
+    ScopedToken { role: String, session_id: String },
+}
+
+async fn authorize_mcp(ctx: &Batch4HttpContext<'_>) -> Option<McpCaller> {
+    let tok = bearer_token(ctx.headers)?;
     if tok.len() == ctx.install_token.len()
         && bool::from(tok.as_bytes().ct_eq(ctx.install_token.as_bytes()))
     {
-        return true;
+        return Some(McpCaller::HostInstallToken);
     }
     let tok_owned = tok;
     run_db(ctx.db, move |db| db.verify_mcp_token(&tok_owned))
         .await
         .ok()
         .flatten()
-        .is_some()
+        .map(|(role, session_id)| McpCaller::ScopedToken { role, session_id })
+}
+
+async fn resolve_authorized_bot_id(
+    caller: &McpCaller,
+    requested_bot_id: Option<String>,
+    require_bot: bool,
+    ctx: &Batch4HttpContext<'_>,
+) -> Result<Option<String>, DbError> {
+    match caller {
+        McpCaller::HostInstallToken => match requested_bot_id {
+            Some(bid) => Ok(Some(bid)),
+            None if require_bot => Err(DbError::InvalidInput {
+                code: "missing_bot_id",
+                message: "botId must be a non-empty string".to_string(),
+            }),
+            None => Ok(None),
+        },
+        McpCaller::ScopedToken { role, session_id } => {
+            if role.eq_ignore_ascii_case("admin") || role.eq_ignore_ascii_case("host") {
+                return match requested_bot_id {
+                    Some(bid) => Ok(Some(bid)),
+                    None if require_bot => Err(DbError::InvalidInput {
+                        code: "missing_bot_id",
+                        message: "botId must be a non-empty string".to_string(),
+                    }),
+                    None => Ok(None),
+                };
+            }
+            let sid = session_id.clone();
+            let req_bid = requested_bot_id.clone();
+            run_db(ctx.db, move |db| {
+                let bound_bot = resolve_bound_bot_for_session(db, &sid)?;
+                let Some(bound) = bound_bot else {
+                    return Err(DbError::Forbidden {
+                        code: "mcp_bot_scope_required",
+                        message: "MCP token is not bound to an authorized bot".to_string(),
+                    });
+                };
+                if let Some(requested) = req_bid {
+                    let canonical_req = resolve_canonical_bot_id(db, &requested)?;
+                    if canonical_req != bound {
+                        return Err(DbError::Forbidden {
+                            code: "mcp_bot_scope_mismatch",
+                            message: "MCP token cannot impersonate a different bot".to_string(),
+                        });
+                    }
+                }
+                Ok(Some(bound))
+            })
+            .await
+        }
+    }
+}
+
+fn resolve_bound_bot_for_session(
+    db: &af_desk_db::DeskDb,
+    session_id: &str,
+) -> Result<Option<String>, DbError> {
+    let trimmed = session_id.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let candidate = trimmed.strip_prefix("bot:").unwrap_or(trimmed);
+    if let Ok(bot) = db.get_bot(candidate)
+        && let Some(canonical) = bot.get("botId").and_then(Value::as_str)
+    {
+        return Ok(Some(canonical.to_string()));
+    }
+    db.with_conn(|conn| {
+        let from_run: Option<String> = conn
+            .query_row(
+                "SELECT bot_id FROM bot_runs WHERE run_id = ?1 LIMIT 1",
+                [trimmed],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(from_run)
+    })
 }
 
 /// Handles HTTP requests to `/mcp` using JSON-RPC 2.0.
 pub async fn handle(method: &Method, ctx: &Batch4HttpContext<'_>) -> Response<Full<Bytes>> {
-    if !authorize_mcp(ctx).await {
+    let Some(caller) = authorize_mcp(ctx).await else {
         return jsonrpc_err(
             Value::Null,
             StatusCode::UNAUTHORIZED,
@@ -235,7 +502,7 @@ pub async fn handle(method: &Method, ctx: &Batch4HttpContext<'_>) -> Response<Fu
             None,
             ctx,
         );
-    }
+    };
 
     if *method == Method::DELETE {
         return json_response_opts(
@@ -323,7 +590,7 @@ pub async fn handle(method: &Method, ctx: &Batch4HttpContext<'_>) -> Response<Fu
         }
         "notifications/initialized" | "ping" => jsonrpc_ok(id, json!({}), ctx),
         "tools/list" => jsonrpc_ok(id, mcp_tools_list_payload(), ctx),
-        "tools/call" => handle_tool_call(id, &params, ctx).await,
+        "tools/call" => handle_tool_call(id, &params, &caller, ctx).await,
         _ => jsonrpc_err(
             id,
             StatusCode::BAD_REQUEST,
@@ -398,6 +665,489 @@ fn parse_optional_estop_flag(args: &Value) -> Result<Option<bool>, DbError> {
         })
 }
 
+fn map_computer_mcp_tool(tool: &str) -> Option<&'static str> {
+    match tool {
+        "computer_list_apps" => Some("list_apps"),
+        "computer_list_windows" => Some("list_windows"),
+        "computer_get_app_state" => Some("get_app_state"),
+        "computer_click" => Some("click"),
+        "computer_set_value" => Some("set_value"),
+        "computer_type_text" => Some("type_text"),
+        "computer_press_key" => Some("press_key"),
+        "computer_scroll" => Some("scroll"),
+        "computer_activate_app" => Some("activate_app"),
+        _ => None,
+    }
+}
+
+async fn execute_computer_mcp_tool(
+    method: &str,
+    args: &Value,
+    caller: &McpCaller,
+    ctx: &Batch4HttpContext<'_>,
+) -> Result<Value, DbError> {
+    let requested_bot = args
+        .get("botId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let bot_id = resolve_authorized_bot_id(caller, requested_bot, true, ctx)
+        .await?
+        .ok_or_else(|| DbError::InvalidInput {
+            code: "missing_bot_id",
+            message: "botId must be a non-empty string".to_string(),
+        })?;
+    let approval_id = args
+        .get("approvalId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let mut params_map = args.as_object().cloned().unwrap_or_default();
+    params_map.remove("botId");
+    params_map.remove("approvalId");
+
+    let req = ComputerActionRequest {
+        method: method.to_string(),
+        params: Value::Object(params_map),
+        approval_id,
+    };
+
+    ctx.computer_use
+        .execute_action(ctx.db, ctx.realtime, &bot_id, req)
+        .await
+        .map_err(|err| match err {
+            ComputerRouteError::BadRequest { code, message } => {
+                DbError::InvalidInput { code, message }
+            }
+            ComputerRouteError::NotFound { code, message } => DbError::NotFound { code, message },
+            ComputerRouteError::Conflict { code, message } => DbError::Conflict { code, message },
+            ComputerRouteError::Internal { message, .. } => DbError::InvalidInput {
+                code: "computer_use_error",
+                message,
+            },
+        })
+        .and_then(|resp| {
+            serde_json::to_value(resp).map_err(|err| DbError::InvalidInput {
+                code: "computer_serialize_error",
+                message: err.to_string(),
+            })
+        })
+}
+
+fn qa_error_to_db_error(err: QaError) -> DbError {
+    match err.status {
+        StatusCode::BAD_REQUEST => DbError::InvalidInput {
+            code: err.code,
+            message: err.message,
+        },
+        StatusCode::FORBIDDEN => DbError::Forbidden {
+            code: err.code,
+            message: err.message,
+        },
+        StatusCode::NOT_FOUND => DbError::NotFound {
+            code: err.code,
+            message: err.message,
+        },
+        _ => DbError::Conflict {
+            code: err.code,
+            message: err.message,
+        },
+    }
+}
+
+fn require_qa_platform_and_id(args: &Value) -> Result<(mobile::Platform, String), DbError> {
+    let raw_platform = args
+        .get("platform")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| DbError::InvalidInput {
+            code: "invalid_qa_platform",
+            message: "platform must be 'android' or 'ios'".to_string(),
+        })?;
+    let platform = mobile::Platform::parse(raw_platform).map_err(|_| DbError::InvalidInput {
+        code: "invalid_qa_platform",
+        message: format!("Unknown mobile platform: {raw_platform}"),
+    })?;
+    let id = args
+        .get("id")
+        .or_else(|| args.get("deviceId"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .ok_or_else(|| DbError::InvalidInput {
+            code: "invalid_qa_device_id",
+            message: "id must be a non-empty device identifier".to_string(),
+        })?;
+    Ok((platform, id))
+}
+
+fn encode_base64(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    let mut chunks = input.chunks_exact(3);
+    for chunk in chunks.by_ref() {
+        let n = (u32::from(chunk[0]) << 16) | (u32::from(chunk[1]) << 8) | u32::from(chunk[2]);
+        out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+        out.push(TABLE[((n >> 6) & 0x3f) as usize] as char);
+        out.push(TABLE[(n & 0x3f) as usize] as char);
+    }
+    let rem = chunks.remainder();
+    if rem.len() == 1 {
+        let n = u32::from(rem[0]) << 16;
+        out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+        out.push('=');
+        out.push('=');
+    } else if rem.len() == 2 {
+        let n = (u32::from(rem[0]) << 16) | (u32::from(rem[1]) << 8);
+        out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+        out.push(TABLE[((n >> 6) & 0x3f) as usize] as char);
+        out.push('=');
+    }
+    out
+}
+
+struct QaPolicyResult {
+    canonical_bot_id: Option<String>,
+    policy_epoch: i64,
+    payload_sha256: String,
+    decision: af_desk_db::bot_policy::PolicyDecision,
+}
+
+async fn evaluate_qa_mobile_policy(
+    ctx: &Batch4HttpContext<'_>,
+    tool_name: &str,
+    action_class: ActionClass,
+    target_value: &str,
+    bot_id_opt: Option<String>,
+    params: &Value,
+) -> Result<QaPolicyResult, DbError> {
+    let tool = tool_name.to_string();
+    let target = target_value.to_string();
+    let params_cloned = params.clone();
+
+    run_db(ctx.db, move |db| {
+        let estop = db.is_estop_active()?;
+        let (bot_id, bot_state, autonomy_level, policy_epoch, binding_generation, canonical_bot_id) =
+            if let Some(ref raw_bid) = bot_id_opt {
+                let canonical = resolve_canonical_bot_id(db, raw_bid)?;
+                let row: Option<(String, i64, i64, i64)> = db.with_conn(|conn| {
+                    conn.query_row(
+                        "SELECT state, autonomy_level, policy_epoch, binding_generation \
+                         FROM bots WHERE bot_id = ?1 LIMIT 1",
+                        [&canonical],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                    )
+                    .optional()
+                    .map_err(DbError::from)
+                })?;
+                let Some((state_str, autonomy_raw, epoch, bind_gen)) = row else {
+                    return Err(DbError::NotFound {
+                        code: "bot_not_found",
+                        message: format!("Bot {canonical} not found"),
+                    });
+                };
+                let state = match state_str.as_str() {
+                    "active" => BotState::Active,
+                    "paused" => BotState::Paused,
+                    "estopped" => BotState::Estopped,
+                    _ => BotState::Archived,
+                };
+                let level = AutonomyLevel::from_u8(autonomy_raw.clamp(0, 3) as u8)
+                    .unwrap_or(AutonomyLevel::L0);
+                (canonical.clone(), state, level, epoch, bind_gen, Some(canonical))
+            } else {
+                (
+                    "mcp-host".to_string(),
+                    BotState::Active,
+                    AutonomyLevel::L0,
+                    1,
+                    1,
+                    None,
+                )
+            };
+
+        let payload_sha256 = compute_action_payload_sha256(&bot_id, &tool, &params_cloned);
+        let policy_epoch_u64 = u64::try_from(policy_epoch.max(1)).unwrap_or(1);
+        let binding_gen_u64 = u64::try_from(binding_generation.max(1)).unwrap_or(1);
+
+        let snapshot = PolicySnapshot {
+            bot_id: bot_id.clone(),
+            bot_state,
+            autonomy_level,
+            policy_epoch: policy_epoch_u64,
+            binding_generation: Some(binding_gen_u64),
+            estop,
+            chain_authority_ceiling: AutonomyLevel::L3,
+            capabilities: Vec::new(),
+            connections: Vec::new(),
+            guards: Vec::new(),
+            guard_remaining_by_key: BTreeMap::new(),
+            known_recipients: Vec::new(),
+            scoped_write_external_targets: Vec::new(),
+            allowed_repos: Vec::new(),
+            credential_grants: Vec::new(),
+            registered_tools: vec![RegisteredTool {
+                tool: tool.clone(),
+                class: action_class,
+                reversible: true,
+                route: Some(ToolRoute::Host),
+                schema_sha256: None,
+                connector_id: None,
+                guard_key: None,
+            }],
+        };
+
+        let envelope = ToolEnvelopeV1 {
+            action_id: format!("qa-{}", Uuid::new_v4().simple()),
+            bot_id,
+            run_id: format!("qa-run-{}", Uuid::new_v4().simple()),
+            chain_id: format!("qa-chain-{}", Uuid::new_v4().simple()),
+            tool,
+            class: action_class,
+            route: ToolRoute::Host,
+            reversible: Some(true),
+            target: ActionTarget {
+                kind: TargetKind::Origin,
+                value: target,
+                url_sha256: None,
+                element_sha256: None,
+            },
+            amount: None,
+            payload_sha256: payload_sha256.clone(),
+            taint: false,
+            policy_epoch: policy_epoch_u64,
+            binding_generation: Some(binding_gen_u64),
+            schema_sha256: None,
+            tool_manifest_sha256: None,
+            credential_id: None,
+            in_room_handoff: None,
+        };
+
+        Ok(QaPolicyResult {
+            canonical_bot_id,
+            policy_epoch,
+            payload_sha256,
+            decision: decide(&envelope, &snapshot),
+        })
+    })
+    .await
+}
+
+async fn execute_qa_mobile_devices() -> Result<Value, DbError> {
+    let raw = mobile::devices().await;
+    let devices: Vec<Value> = raw
+        .get("devices")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .map(|entry| {
+                    let id = entry
+                        .get("deviceId")
+                        .or_else(|| entry.get("id"))
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    json!({
+                        "platform": entry.get("platform").cloned().unwrap_or(Value::Null),
+                        "id": id,
+                        "deviceId": id,
+                        "name": entry.get("name").cloned().unwrap_or(Value::Null),
+                        "state": entry.get("state").cloned().unwrap_or(Value::Null),
+                        "canTouch": entry.get("canTouch").cloned().unwrap_or(Value::Bool(false)),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    Ok(json!({ "devices": devices }))
+}
+
+async fn execute_qa_mobile_screenshot(
+    args: &Value,
+    caller: &McpCaller,
+    ctx: &Batch4HttpContext<'_>,
+) -> Result<Value, DbError> {
+    let (platform, id) = require_qa_platform_and_id(args)?;
+    mobile::check_id(platform, &id).map_err(qa_error_to_db_error)?;
+    let requested_bot = args
+        .get("botId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let bot_id_opt = resolve_authorized_bot_id(caller, requested_bot, false, ctx).await?;
+    let target = format!("qa.mobile:{}:{id}", platform.name());
+    let canonical_params = json!({
+        "platform": platform.name(),
+        "id": id
+    });
+    let policy = evaluate_qa_mobile_policy(
+        ctx,
+        "qa_mobile_screenshot",
+        ActionClass::ReadLocal,
+        &target,
+        bot_id_opt,
+        &canonical_params,
+    )
+    .await?;
+
+    if policy.decision.effect != DecisionEffect::Allow {
+        return Ok(json!({
+            "status": "denied",
+            "reason": policy.decision.reason_code
+        }));
+    }
+
+    let png = mobile::screenshot(platform, &id)
+        .await
+        .map_err(qa_error_to_db_error)?;
+    Ok(json!({
+        "status": "executed",
+        "platform": platform.name(),
+        "id": id,
+        "mimeType": "image/png",
+        "byteLength": png.len(),
+        "pngBase64": encode_base64(&png),
+        "untrusted": true
+    }))
+}
+
+async fn execute_qa_mobile_boot(
+    args: &Value,
+    caller: &McpCaller,
+    ctx: &Batch4HttpContext<'_>,
+) -> Result<Value, DbError> {
+    let (platform, id) = require_qa_platform_and_id(args)?;
+    match platform {
+        mobile::Platform::Android => {
+            if !id.starts_with("avd:") || id.len() <= 4 {
+                return Err(DbError::InvalidInput {
+                    code: "invalid_qa_device_id",
+                    message: "Android boot requires an 'avd:<name>' identifier".to_string(),
+                });
+            }
+        }
+        mobile::Platform::Ios => {
+            mobile::check_id(platform, &id).map_err(qa_error_to_db_error)?;
+        }
+    }
+
+    let requested_bot = args
+        .get("botId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let bot_id_opt = resolve_authorized_bot_id(caller, requested_bot, false, ctx).await?;
+    let approval_id_opt = args
+        .get("approvalId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let target = format!("qa.mobile:{}:{id}", platform.name());
+    let canonical_params = json!({
+        "platform": platform.name(),
+        "id": id
+    });
+    let policy = evaluate_qa_mobile_policy(
+        ctx,
+        "qa_mobile_boot",
+        ActionClass::WriteExternal,
+        &target,
+        bot_id_opt,
+        &canonical_params,
+    )
+    .await?;
+
+    match policy.decision.effect {
+        DecisionEffect::Deny => {
+            return Ok(json!({
+                "status": "denied",
+                "reason": policy.decision.reason_code
+            }));
+        }
+        DecisionEffect::Ask => {
+            let Some(canonical_bot_id) = policy.canonical_bot_id else {
+                return Ok(json!({
+                    "status": "approval_required",
+                    "reason": policy.decision.reason_code
+                }));
+            };
+            if let Some(aid) = approval_id_opt {
+                let bid = canonical_bot_id.clone();
+                let sha = policy.payload_sha256.clone();
+                let epoch = policy.policy_epoch;
+                let cas_res = run_db(ctx.db, move |db| {
+                    db.consume_approved_bot_approval_once(&bid, &aid, &sha, epoch, "local-human")
+                })
+                .await;
+                if let Err(err) = cas_res {
+                    let reason = match err {
+                        DbError::Conflict { code, .. }
+                        | DbError::NotFound { code, .. }
+                        | DbError::Forbidden { code, .. }
+                        | DbError::InvalidInput { code, .. } => code.to_string(),
+                        other => other.to_string(),
+                    };
+                    return Ok(json!({
+                        "status": "denied",
+                        "reason": reason
+                    }));
+                }
+                sync_db_events_and_notify(ctx.db, ctx.realtime).await;
+            } else {
+                let bid = canonical_bot_id.clone();
+                let run_id = format!("qa-run-{}", Uuid::new_v4().simple());
+                let action_id = format!("qa-act-{}", Uuid::new_v4().simple());
+                let sha = policy.payload_sha256.clone();
+                let ttl_sec = policy
+                    .decision
+                    .approval_ttl_sec
+                    .unwrap_or(GENERAL_APPROVAL_TTL_SEC);
+                let created = run_db(ctx.db, move |db| {
+                    db.create_bot_approval_bound(CreateBotApprovalBoundInput {
+                        bot_id: &bid,
+                        run_id: &run_id,
+                        action_id: &action_id,
+                        action_class: ActionClass::WriteExternal.as_str(),
+                        reversible: true,
+                        tainted: false,
+                        payload_sha256: &sha,
+                        ttl_sec,
+                        channel: Some("qa_mobile"),
+                    })
+                })
+                .await?;
+                sync_db_events_and_notify(ctx.db, ctx.realtime).await;
+                return Ok(json!({
+                    "status": "approval_required",
+                    "approvalId": created.get("approvalId").cloned().unwrap_or(Value::Null),
+                    "reason": policy.decision.reason_code
+                }));
+            }
+        }
+        DecisionEffect::Allow => {}
+    }
+
+    mobile::boot(platform, &id)
+        .await
+        .map_err(qa_error_to_db_error)?;
+    Ok(json!({
+        "status": "executed",
+        "ok": true,
+        "platform": platform.name(),
+        "id": id
+    }))
+}
+
 fn db_error_to_jsonrpc(
     id: Value,
     err: DbError,
@@ -450,6 +1200,7 @@ fn db_error_to_jsonrpc(
 async fn handle_tool_call(
     id: Value,
     params: &Value,
+    caller: &McpCaller,
     ctx: &Batch4HttpContext<'_>,
 ) -> Response<Full<Bytes>> {
     let Some(tool) = params
@@ -509,7 +1260,13 @@ async fn handle_tool_call(
             "desk.bots.estop" => match parse_optional_estop_flag(&args) {
                 Ok(Some(flag)) => {
                     mutated = true;
-                    run_db(ctx.db, move |db| db.set_estop(flag)).await
+                    let res = run_db(ctx.db, move |db| db.set_estop(flag)).await;
+                    if flag {
+                        ctx.computer_use.terminate_all_helpers().await;
+                    } else if res.is_ok() {
+                        ctx.computer_use.clear_estop_state();
+                    }
+                    res
                 }
                 Ok(None) => {
                     run_db(ctx.db, |db| {
@@ -550,15 +1307,22 @@ async fn handle_tool_call(
                 }
                 Err(err) => Err(err),
             },
+            "qa_mobile_devices" => execute_qa_mobile_devices().await,
+            "qa_mobile_screenshot" => execute_qa_mobile_screenshot(&args, caller, ctx).await,
+            "qa_mobile_boot" => execute_qa_mobile_boot(&args, caller, ctx).await,
             _ => {
-                return jsonrpc_err(
-                    id,
-                    StatusCode::BAD_REQUEST,
-                    -32602,
-                    &format!("Unknown tool: {tool}"),
-                    None,
-                    ctx,
-                );
+                if let Some(computer_method) = map_computer_mcp_tool(tool) {
+                    execute_computer_mcp_tool(computer_method, &args, caller, ctx).await
+                } else {
+                    return jsonrpc_err(
+                        id,
+                        StatusCode::BAD_REQUEST,
+                        -32602,
+                        &format!("Unknown tool: {tool}"),
+                        None,
+                        ctx,
+                    );
+                }
             }
         };
 
@@ -580,5 +1344,464 @@ async fn handle_tool_call(
             )
         }
         Err(err) => db_error_to_jsonrpc(id, err, ctx),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::path::PathBuf;
+    use std::sync::Arc;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use af_desk_db::DeskDb;
+    use http::{HeaderMap, Method, StatusCode};
+    use http_body_util::BodyExt;
+    use serde_json::{Value, json};
+
+    use super::{encode_base64, handle, mcp_tools_list_payload};
+    use crate::computer_use::ComputerUseManager;
+    use crate::routes_batch4::{Batch4HttpContext, Batch4State};
+
+    fn unique_temp_dir(label: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "af-mcp-qa-{label}-{}-{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).expect("create temp dir");
+        dir
+    }
+
+    fn migrations_dir() -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../app/apps/server/drizzle")
+    }
+
+    async fn call_mcp_with_token(
+        db: &Arc<DeskDb>,
+        realtime: &Arc<Batch4State>,
+        computer_use: &Arc<ComputerUseManager>,
+        bearer: &str,
+        payload: Value,
+    ) -> (StatusCode, Value) {
+        let install_token = "mcp-qa-test-token";
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            http::header::AUTHORIZATION,
+            format!("Bearer {bearer}").parse().expect("auth header"),
+        );
+        let body = serde_json::to_vec(&payload).expect("encode body");
+        let ctx = Batch4HttpContext {
+            db,
+            realtime,
+            computer_use,
+            install_token,
+            version: "0.2.0-test",
+            csp_host: None,
+            skip_csp: true,
+            raw_query: None,
+            headers: &headers,
+            body: &body,
+        };
+        let resp = handle(&Method::POST, &ctx).await;
+        let status = resp.status();
+        let bytes = resp
+            .into_body()
+            .collect()
+            .await
+            .expect("collect")
+            .to_bytes();
+        let parsed: Value = serde_json::from_slice(&bytes).expect("parse json");
+        (status, parsed)
+    }
+
+    async fn call_mcp(
+        db: &Arc<DeskDb>,
+        realtime: &Arc<Batch4State>,
+        computer_use: &Arc<ComputerUseManager>,
+        payload: Value,
+    ) -> (StatusCode, Value) {
+        call_mcp_with_token(db, realtime, computer_use, "mcp-qa-test-token", payload).await
+    }
+
+    #[test]
+    fn mcp_catalog_exposes_qa_mobile_tools_and_base64_encodes_correctly() {
+        let catalog = mcp_tools_list_payload();
+        let names: Vec<&str> = catalog["tools"]
+            .as_array()
+            .expect("tools array")
+            .iter()
+            .filter_map(|item| item["name"].as_str())
+            .collect();
+        for tool in ["qa_mobile_devices", "qa_mobile_screenshot", "qa_mobile_boot"] {
+            assert!(names.contains(&tool), "missing MCP QA tool {tool}");
+        }
+        assert_eq!(encode_base64(b""), "");
+        assert_eq!(encode_base64(b"f"), "Zg==");
+        assert_eq!(encode_base64(b"fo"), "Zm8=");
+        assert_eq!(encode_base64(b"foo"), "Zm9v");
+    }
+
+    #[tokio::test]
+    async fn mcp_qa_mobile_tools_validate_inputs_and_enforce_policy() {
+        let temp = unique_temp_dir("tools");
+        let db = Arc::new(
+            DeskDb::open(&temp.join("agentflow.db"), Some(&migrations_dir())).expect("open db"),
+        );
+        let realtime = Arc::new(Batch4State::default());
+        let computer_use = Arc::new(ComputerUseManager::new());
+
+        let created = db
+            .create_bot(&json!({
+                "name": "QA Mobile Bot",
+                "kind": "specialist",
+                "autonomyLevel": 1
+            }))
+            .expect("create bot");
+        let bot_id = created["botId"].as_str().expect("botId").to_string();
+
+        let (st, bad_platform) = call_mcp(
+            &db,
+            &realtime,
+            &computer_use,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "qa_mobile_screenshot",
+                    "arguments": { "platform": "windows", "id": "emulator-5554" }
+                }
+            }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+        assert_eq!(bad_platform["error"]["code"], -32602);
+        assert_eq!(bad_platform["error"]["data"]["code"], "invalid_qa_platform");
+
+        let (st, missing_id) = call_mcp(
+            &db,
+            &realtime,
+            &computer_use,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "qa_mobile_boot",
+                    "arguments": { "platform": "android", "id": "   " }
+                }
+            }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+        assert_eq!(missing_id["error"]["code"], -32602);
+        assert_eq!(missing_id["error"]["data"]["code"], "invalid_qa_device_id");
+
+        let (st, bad_android_boot) = call_mcp(
+            &db,
+            &realtime,
+            &computer_use,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {
+                    "name": "qa_mobile_boot",
+                    "arguments": { "platform": "android", "id": "emulator-5554" }
+                }
+            }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+        assert_eq!(bad_android_boot["error"]["data"]["code"], "invalid_qa_device_id");
+
+        let (st, bad_ios_id) = call_mcp(
+            &db,
+            &realtime,
+            &computer_use,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": {
+                    "name": "qa_mobile_screenshot",
+                    "arguments": { "platform": "ios", "id": "../bad-id" }
+                }
+            }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+        assert_eq!(bad_ios_id["error"]["code"], -32602);
+
+        let (st, boot_needs_approval) = call_mcp(
+            &db,
+            &realtime,
+            &computer_use,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "tools/call",
+                "params": {
+                    "name": "qa_mobile_boot",
+                    "arguments": {
+                        "platform": "android",
+                        "id": "avd:Pixel_Test",
+                        "botId": bot_id
+                    }
+                }
+            }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(
+            boot_needs_approval["result"]["structuredContent"]["status"],
+            "approval_required"
+        );
+        assert!(
+            boot_needs_approval["result"]["structuredContent"]["approvalId"]
+                .as_str()
+                .is_some()
+        );
+
+        let (st, devices_resp) = call_mcp(
+            &db,
+            &realtime,
+            &computer_use,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 6,
+                "method": "tools/call",
+                "params": {
+                    "name": "qa_mobile_devices",
+                    "arguments": {}
+                }
+            }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(
+            devices_resp["result"]["structuredContent"]["devices"]
+                .as_array()
+                .is_some()
+        );
+
+        let approval_id = boot_needs_approval["result"]["structuredContent"]["approvalId"]
+            .as_str()
+            .expect("approvalId")
+            .to_string();
+
+        let (st, pending_retry) = call_mcp(
+            &db,
+            &realtime,
+            &computer_use,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 7,
+                "method": "tools/call",
+                "params": {
+                    "name": "qa_mobile_boot",
+                    "arguments": {
+                        "platform": "android",
+                        "id": "avd:Pixel_Test",
+                        "botId": bot_id,
+                        "approvalId": approval_id
+                    }
+                }
+            }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(
+            pending_retry["result"]["structuredContent"]["status"],
+            "denied"
+        );
+        assert_eq!(
+            pending_retry["result"]["structuredContent"]["reason"],
+            "approval_not_approved"
+        );
+
+        db.approve_bot_approval_only(&bot_id, &approval_id, "local-human")
+            .expect("human approves qa boot");
+
+        let (_, approved_call) = call_mcp(
+            &db,
+            &realtime,
+            &computer_use,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 8,
+                "method": "tools/call",
+                "params": {
+                    "name": "qa_mobile_boot",
+                    "arguments": {
+                        "platform": "android",
+                        "deviceId": "avd:Pixel_Test",
+                        "botId": bot_id,
+                        "approvalId": approval_id
+                    }
+                }
+            }),
+        )
+        .await;
+        let denied_reason = approved_call["result"]["structuredContent"]["reason"]
+            .as_str()
+            .unwrap_or_default();
+        assert_ne!(denied_reason, "approval_payload_mismatch");
+        assert_ne!(denied_reason, "approval_already_consumed_or_mismatched");
+        assert_ne!(denied_reason, "approval_not_approved");
+
+        let consumed_status: String = db
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT status FROM bot_approvals WHERE approval_id = ?1",
+                    [&approval_id],
+                    |r| r.get(0),
+                )
+                .map_err(af_desk_db::DbError::from)
+            })
+            .expect("query approval status");
+        assert_eq!(consumed_status, "consumed");
+
+        let (st, second_reuse) = call_mcp(
+            &db,
+            &realtime,
+            &computer_use,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 9,
+                "method": "tools/call",
+                "params": {
+                    "name": "qa_mobile_boot",
+                    "arguments": {
+                        "platform": "android",
+                        "id": "avd:Pixel_Test",
+                        "botId": bot_id,
+                        "approvalId": approval_id
+                    }
+                }
+            }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(
+            second_reuse["result"]["structuredContent"]["status"],
+            "denied"
+        );
+
+        let bot_b = db
+            .create_bot(&json!({
+                "name": "Higher Autonomy Bot",
+                "kind": "specialist",
+                "autonomyLevel": 3
+            }))
+            .expect("create bot b")["botId"]
+            .as_str()
+            .expect("bot b id")
+            .to_string();
+        db.issue_mcp_token("scoped-bot-a-token", "bot", &bot_id, None)
+            .expect("issue scoped token");
+        db.issue_mcp_token("unbound-session-token", "session", "nonexistent-session", None)
+            .expect("issue unbound token");
+
+        let (st, impersonate_cu) = call_mcp_with_token(
+            &db,
+            &realtime,
+            &computer_use,
+            "scoped-bot-a-token",
+            json!({
+                "jsonrpc": "2.0",
+                "id": 10,
+                "method": "tools/call",
+                "params": {
+                    "name": "computer_list_apps",
+                    "arguments": { "botId": bot_b }
+                }
+            }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+        assert_eq!(
+            impersonate_cu["error"]["data"]["code"],
+            "mcp_bot_scope_mismatch"
+        );
+
+        let (st, impersonate_qa) = call_mcp_with_token(
+            &db,
+            &realtime,
+            &computer_use,
+            "scoped-bot-a-token",
+            json!({
+                "jsonrpc": "2.0",
+                "id": 11,
+                "method": "tools/call",
+                "params": {
+                    "name": "qa_mobile_boot",
+                    "arguments": {
+                        "platform": "android",
+                        "id": "avd:Pixel_Test",
+                        "botId": bot_b
+                    }
+                }
+            }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+        assert_eq!(
+            impersonate_qa["error"]["data"]["code"],
+            "mcp_bot_scope_mismatch"
+        );
+
+        let (st, unbound_err) = call_mcp_with_token(
+            &db,
+            &realtime,
+            &computer_use,
+            "unbound-session-token",
+            json!({
+                "jsonrpc": "2.0",
+                "id": 12,
+                "method": "tools/call",
+                "params": {
+                    "name": "computer_list_apps",
+                    "arguments": { "botId": bot_b }
+                }
+            }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+        assert_eq!(
+            unbound_err["error"]["data"]["code"],
+            "mcp_bot_scope_required"
+        );
+
+        let (st, own_bot_boot) = call_mcp_with_token(
+            &db,
+            &realtime,
+            &computer_use,
+            "scoped-bot-a-token",
+            json!({
+                "jsonrpc": "2.0",
+                "id": 13,
+                "method": "tools/call",
+                "params": {
+                    "name": "qa_mobile_boot",
+                    "arguments": {
+                        "platform": "android",
+                        "id": "avd:Pixel_Test"
+                    }
+                }
+            }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(
+            own_bot_boot["result"]["structuredContent"]["status"],
+            "approval_required"
+        );
+
+        let _ = fs::remove_dir_all(&temp);
     }
 }

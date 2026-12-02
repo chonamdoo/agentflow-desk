@@ -3,7 +3,7 @@ use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
-use af_desk_db::bot_policy::{ActionAmount, ActionTarget, TargetKind, ToolRoute};
+use af_desk_db::bot_policy::{ActionAmount, ActionClass, ActionTarget, TargetKind, ToolRoute};
 use af_desk_db::write::{new_uuid, now_millis, write_json_atomic};
 use af_desk_db::write_bots::{
     AppendMemoryNoteInput, ApproveMemoryProposalInput, ConsumeBotApprovalInput,
@@ -14,6 +14,7 @@ use bytes::Bytes;
 use http::{Method, StatusCode};
 use http_body_util::Full;
 use hyper::Response;
+use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::artifact_security::with_sandboxed_artifact_headers;
@@ -35,9 +36,198 @@ use crate::routes_batch3::qa_summary_turn::{
 };
 use crate::routes_batch3::{Batch3Context, check_opt_ssrf_url};
 use crate::routes_batch4::sync_db_events_and_notify;
-use crate::routes_wave0::json_response_opts;
+use crate::routes_wave0::{json_error_opts, json_response_opts};
 
 const FORBIDDEN_SKILL_PATH_SEGMENTS: &[&str] = &[".git", ".agent-flow", "agent-flow"];
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct EvaluateToolTargetDto {
+    kind: TargetKind,
+    value: String,
+    #[serde(default)]
+    url_sha256: Option<String>,
+    #[serde(default)]
+    element_sha256: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct EvaluateToolAmountDto {
+    currency: String,
+    minor: u64,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct EvaluateToolRequestDto {
+    #[serde(default)]
+    tool: Option<String>,
+    #[serde(default)]
+    tool_name: Option<String>,
+    #[serde(default)]
+    turn_key: Option<String>,
+    #[serde(default)]
+    slot: Option<i64>,
+    #[serde(default)]
+    action_class: Option<ActionClass>,
+    #[serde(default)]
+    reversible: Option<bool>,
+    #[serde(default)]
+    route: Option<ToolRoute>,
+    #[serde(default)]
+    target: Option<EvaluateToolTargetDto>,
+    #[serde(default)]
+    args: Option<Value>,
+    #[serde(default)]
+    input_schema: Option<Value>,
+    #[serde(default)]
+    schema_sha256: Option<String>,
+    #[serde(default)]
+    tool_manifest_sha256: Option<String>,
+    #[serde(default)]
+    credential_id: Option<String>,
+    #[serde(default)]
+    amount: Option<EvaluateToolAmountDto>,
+    #[serde(default)]
+    tainted: Option<bool>,
+    #[serde(default)]
+    in_room_handoff: Option<bool>,
+    #[serde(default)]
+    run_id: Option<String>,
+    #[serde(default)]
+    step_id: Option<String>,
+    #[serde(default)]
+    channel: Option<String>,
+}
+
+struct ParsedEvaluateToolRequest {
+    tool_name: String,
+    turn_key: String,
+    slot: i64,
+    caller_action_class: Option<ActionClass>,
+    caller_reversible: Option<bool>,
+    route: ToolRoute,
+    target: ActionTarget,
+    args: Value,
+    input_schema: Option<Value>,
+    schema_sha256: Option<String>,
+    tool_manifest_sha256: Option<String>,
+    credential_id: Option<String>,
+    amount: Option<ActionAmount>,
+    tainted: bool,
+    in_room_handoff: Option<bool>,
+    run_id: Option<String>,
+    step_id: Option<String>,
+    channel: Option<String>,
+}
+
+fn parse_evaluate_tool_request(
+    raw: Value,
+) -> Result<ParsedEvaluateToolRequest, (&'static str, String)> {
+    let dto: EvaluateToolRequestDto = serde_json::from_value(raw).map_err(|err| {
+        (
+            "invalid_tool_evaluate_request",
+            format!("Invalid tools/evaluate request: {err}"),
+        )
+    })?;
+    if let (Some(a), Some(b)) = (&dto.tool, &dto.tool_name)
+        && a != b
+    {
+        return Err((
+            "invalid_tool_name",
+            "Conflicting tool and toolName fields".to_string(),
+        ));
+    }
+    let tool_name = dto
+        .tool
+        .or(dto.tool_name)
+        .filter(|name| !name.trim().is_empty())
+        .ok_or_else(|| {
+            (
+                "invalid_tool_name",
+                "tool is required and must be non-empty".to_string(),
+            )
+        })?;
+    let turn_key = match dto.turn_key {
+        Some(tk) if tk.trim().is_empty() => {
+            return Err((
+                "invalid_turn_key",
+                "turnKey must be non-empty".to_string(),
+            ));
+        }
+        Some(tk) => tk,
+        None => "turn-default".to_string(),
+    };
+    let slot = dto.slot.unwrap_or(0);
+    if slot < 0 {
+        return Err(("invalid_tool_slot", "slot must be >= 0".to_string()));
+    }
+    let route = dto.route.unwrap_or(ToolRoute::Host);
+    let target = match dto.target {
+        Some(t) => {
+            if t.value.trim().is_empty() {
+                return Err((
+                    "invalid_target",
+                    "target.value must be non-empty".to_string(),
+                ));
+            }
+            ActionTarget {
+                kind: t.kind,
+                value: t.value,
+                url_sha256: t.url_sha256,
+                element_sha256: t.element_sha256,
+            }
+        }
+        None => ActionTarget {
+            kind: TargetKind::Path,
+            value: "workspace".to_string(),
+            url_sha256: None,
+            element_sha256: None,
+        },
+    };
+    let amount = match dto.amount {
+        Some(a) => {
+            let currency_bytes: [u8; 3] = a
+                .currency
+                .as_bytes()
+                .try_into()
+                .ok()
+                .filter(|bytes: &[u8; 3]| bytes.iter().all(u8::is_ascii_alphabetic))
+                .ok_or_else(|| {
+                    (
+                        "invalid_amount",
+                        "amount.currency must be a 3-letter ASCII currency code".to_string(),
+                    )
+                })?;
+            Some(ActionAmount {
+                currency: currency_bytes,
+                minor: a.minor,
+            })
+        }
+        None => None,
+    };
+    Ok(ParsedEvaluateToolRequest {
+        tool_name,
+        turn_key,
+        slot,
+        caller_action_class: dto.action_class,
+        caller_reversible: dto.reversible,
+        route,
+        target,
+        args: dto.args.unwrap_or_else(|| json!({})),
+        input_schema: dto.input_schema,
+        schema_sha256: dto.schema_sha256,
+        tool_manifest_sha256: dto.tool_manifest_sha256,
+        credential_id: dto.credential_id,
+        amount,
+        tainted: dto.tainted.unwrap_or(false),
+        in_room_handoff: dto.in_room_handoff,
+        run_id: dto.run_id,
+        step_id: dto.step_id,
+        channel: dto.channel,
+    })
+}
 
 type PathGuardError = (StatusCode, &'static str, String);
 
@@ -675,6 +865,11 @@ pub async fn handle(
                 .and_then(Value::as_bool)
                 .unwrap_or(true);
             let res = run_db(ctx.db, move |db| db.set_estop(enabled)).await;
+            if enabled {
+                ctx.realtime.computer_use.terminate_all_helpers().await;
+            } else if res.is_ok() {
+                ctx.realtime.computer_use.clear_estop_state();
+            }
             return Some(match res {
                 Ok(v) => json_response_opts(StatusCode::OK, &v, ctx.csp_host, ctx.skip_csp),
                 Err(err) => db_error_response(err, &b1),
@@ -1265,6 +1460,34 @@ async fn handle_bot_subroute(
                 Err(err) => db_error_response(err, &b1),
             });
         }
+    }
+
+    if let Some(rest) = tail.strip_prefix("approvals/")
+        && let Some(aid) = rest.strip_suffix("/approve")
+        && *method == Method::POST
+    {
+        let approval_id = aid.to_string();
+        let actor = if ctx.actor.trim().is_empty() {
+            "local-human".to_string()
+        } else {
+            ctx.actor.to_string()
+        };
+        let res = run_db(ctx.db, move |db| {
+            db.approve_bot_approval_only(&bot_id, &approval_id, &actor)
+        })
+        .await;
+        return Some(match res {
+            Ok(v) => json_response_opts(StatusCode::OK, &v, ctx.csp_host, ctx.skip_csp),
+            Err(af_desk_db::DbError::Conflict {
+                code: "approval_bot_mismatch",
+                ..
+            }) => ctx.err(
+                StatusCode::NOT_FOUND,
+                "approval_not_found",
+                "Approval not found",
+            ),
+            Err(err) => db_error_response(err, &b1),
+        });
     }
 
     if let Some(rest) = tail.strip_prefix("approvals/")
@@ -2036,119 +2259,49 @@ async fn handle_bot_subroute(
             Ok(v) => v,
             Err(r) => return Some(*r),
         };
-        let turn_key = body
-            .get("turnKey")
-            .and_then(Value::as_str)
-            .unwrap_or("turn-default")
-            .to_string();
-        let slot = body.get("slot").and_then(Value::as_i64).unwrap_or(0);
-        let tool_name = body
-            .get("tool")
-            .or_else(|| body.get("toolName"))
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string();
-        let caller_class = body
-            .get("actionClass")
-            .and_then(Value::as_str)
-            .map(ToString::to_string);
-        let caller_rev = body.get("reversible").and_then(Value::as_bool);
-        let route = match body.get("route").and_then(Value::as_str).unwrap_or("host") {
-            "mcp_native" => ToolRoute::McpNative,
-            "local_shim" => ToolRoute::LocalShim,
-            "af_delegate" => ToolRoute::AfDelegate,
-            _ => ToolRoute::Host,
+        let req = match parse_evaluate_tool_request(body) {
+            Ok(parsed) => parsed,
+            Err((code, message)) => {
+                return Some(json_error_opts(
+                    StatusCode::BAD_REQUEST,
+                    code,
+                    &message,
+                    ctx.csp_host,
+                    ctx.skip_csp,
+                ));
+            }
         };
-        let target_val = body
-            .get("target")
-            .and_then(|t| t.get("value"))
-            .and_then(Value::as_str)
-            .unwrap_or("workspace")
-            .to_string();
-        let target_kind = match body
-            .get("target")
-            .and_then(|t| t.get("kind"))
-            .and_then(Value::as_str)
-            .unwrap_or("path")
-        {
-            "origin" => TargetKind::Origin,
-            "connector" => TargetKind::Connector,
-            "recipient" => TargetKind::Recipient,
-            "bot" => TargetKind::Bot,
-            "repo" => TargetKind::Repo,
-            _ => TargetKind::Path,
-        };
-        let args = body.get("args").cloned().unwrap_or_else(|| json!({}));
-        let schema_sha = body
-            .get("schemaSha256")
-            .and_then(Value::as_str)
-            .map(ToString::to_string);
-        let manifest_sha = body
-            .get("toolManifestSha256")
-            .and_then(Value::as_str)
-            .map(ToString::to_string);
-        let cred_id = body
-            .get("credentialId")
-            .and_then(Value::as_str)
-            .map(ToString::to_string);
-        let amount = body.get("amount").and_then(|a| {
-            let cur = a.get("currency").and_then(Value::as_str)?;
-            let minor = a.get("minor").and_then(Value::as_u64)?;
-            let bytes: [u8; 3] = cur.as_bytes().try_into().ok()?;
-            Some(ActionAmount {
-                currency: bytes,
-                minor,
-            })
-        });
-        let tainted = body
-            .get("tainted")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        let run_id = body
-            .get("runId")
-            .and_then(Value::as_str)
-            .map(ToString::to_string);
-        let step_id = body
-            .get("stepId")
-            .and_then(Value::as_str)
-            .map(ToString::to_string);
-        let channel = body
-            .get("channel")
-            .and_then(Value::as_str)
-            .map(ToString::to_string);
         let res = run_db(ctx.db, move |db| {
-            db.evaluate_and_gate_bot_tool_action(ProposeBotToolInput {
-                bot_id: &bot_id,
-                run_id: run_id.as_deref(),
-                step_id: step_id.as_deref(),
-                turn_key: &turn_key,
-                slot,
-                tool_name: &tool_name,
-                caller_action_class: caller_class.as_deref(),
-                caller_reversible: caller_rev,
-                route,
-                target: ActionTarget {
-                    kind: target_kind,
-                    value: target_val,
-                    url_sha256: None,
-                    element_sha256: None,
+            db.evaluate_and_gate_bot_tool_action_with_schema(
+                ProposeBotToolInput {
+                    bot_id: &bot_id,
+                    run_id: req.run_id.as_deref(),
+                    step_id: req.step_id.as_deref(),
+                    turn_key: &req.turn_key,
+                    slot: req.slot,
+                    tool_name: &req.tool_name,
+                    caller_action_class: req.caller_action_class.map(ActionClass::as_str),
+                    caller_reversible: req.caller_reversible,
+                    route: req.route,
+                    target: req.target,
+                    args: &req.args,
+                    schema_sha256: req.schema_sha256.as_deref(),
+                    tool_manifest_sha256: req.tool_manifest_sha256.as_deref(),
+                    credential_id: req.credential_id.as_deref(),
+                    amount: req.amount,
+                    tainted: req.tainted,
+                    in_room_handoff: req.in_room_handoff,
+                    registered_tools: &[],
+                    known_recipients: &[],
+                    scoped_write_external_targets: &[],
+                    allowed_repos: &[],
+                    credential_grants: &[],
+                    chain_authority_ceiling: None,
+                    channel: req.channel.as_deref(),
+                    skill_binding: None,
                 },
-                args: &args,
-                schema_sha256: schema_sha.as_deref(),
-                tool_manifest_sha256: manifest_sha.as_deref(),
-                credential_id: cred_id.as_deref(),
-                amount,
-                tainted,
-                in_room_handoff: None,
-                registered_tools: &[],
-                known_recipients: &[],
-                scoped_write_external_targets: &[],
-                allowed_repos: &[],
-                credential_grants: &[],
-                chain_authority_ceiling: None,
-                channel: channel.as_deref(),
-                skill_binding: None,
-            })
+                req.input_schema.as_ref(),
+            )
         })
         .await;
         return Some(match res {
@@ -3319,4 +3472,389 @@ async fn handle_bot_subroute(
     }
 
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::auth::IngressMode;
+    use crate::config::HostMode;
+    use crate::model_discovery::ModelDiscoveryCache;
+    use crate::routes_batch2::Batch2State;
+    use crate::routes_batch3::Batch3State;
+    use crate::routes_batch4::Batch4State;
+    use crate::routes_wave0::HostRuntimeState;
+    use af_desk_db::DeskDb;
+    use http_body_util::BodyExt;
+
+    fn migrations_dir() -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../app/apps/server/drizzle")
+    }
+
+    #[test]
+    fn parse_evaluate_tool_request_accepts_valid_documented_shapes() {
+        let parsed = parse_evaluate_tool_request(json!({
+            "tool": "list_bots",
+            "turnKey": "tk-1",
+            "slot": 0,
+            "actionClass": "read_local",
+            "reversible": true,
+            "route": "host",
+            "target": { "kind": "app", "value": "com.apple.Safari" },
+            "args": {},
+            "amount": { "currency": "USD", "minor": 250 },
+            "tainted": false
+        }))
+        .expect("valid request");
+        assert_eq!(parsed.tool_name, "list_bots");
+        assert_eq!(parsed.route, ToolRoute::Host);
+        assert_eq!(parsed.target.kind, TargetKind::App);
+        assert_eq!(parsed.target.value, "com.apple.Safari");
+        assert_eq!(
+            parsed.amount,
+            Some(ActionAmount {
+                currency: *b"USD",
+                minor: 250
+            })
+        );
+
+        let via_tool_name = parse_evaluate_tool_request(json!({
+            "toolName": "list_bots",
+            "args": { "idx": 1 }
+        }))
+        .expect("toolName alias");
+        assert_eq!(via_tool_name.tool_name, "list_bots");
+        assert_eq!(via_tool_name.turn_key, "turn-default");
+        assert_eq!(via_tool_name.slot, 0);
+        assert_eq!(via_tool_name.route, ToolRoute::Host);
+        assert_eq!(via_tool_name.target.kind, TargetKind::Path);
+        assert_eq!(via_tool_name.target.value, "workspace");
+    }
+
+    #[test]
+    fn parse_evaluate_tool_request_rejects_unknown_fields_and_invalid_enums() {
+        let unknown_top = parse_evaluate_tool_request(json!({
+            "tool": "list_bots",
+            "unknownField": true
+        }))
+        .err()
+        .expect("unknown field rejected");
+        assert_eq!(unknown_top.0, "invalid_tool_evaluate_request");
+
+        let bad_route = parse_evaluate_tool_request(json!({
+            "tool": "list_bots",
+            "route": "rogue_route"
+        }))
+        .err()
+        .expect("invalid route rejected");
+        assert_eq!(bad_route.0, "invalid_tool_evaluate_request");
+
+        let bad_target_kind = parse_evaluate_tool_request(json!({
+            "tool": "list_bots",
+            "target": { "kind": "unknown_kind", "value": "x" }
+        }))
+        .err()
+        .expect("invalid target.kind rejected");
+        assert_eq!(bad_target_kind.0, "invalid_tool_evaluate_request");
+
+        let unknown_target_field = parse_evaluate_tool_request(json!({
+            "tool": "list_bots",
+            "target": { "kind": "path", "value": "x", "extra": 1 }
+        }))
+        .err()
+        .expect("unknown target field rejected");
+        assert_eq!(unknown_target_field.0, "invalid_tool_evaluate_request");
+
+        let bad_amount_currency = parse_evaluate_tool_request(json!({
+            "tool": "list_bots",
+            "amount": { "currency": "US", "minor": 100 }
+        }))
+        .err()
+        .expect("bad currency rejected");
+        assert_eq!(bad_amount_currency.0, "invalid_amount");
+
+        let bad_amount_minor = parse_evaluate_tool_request(json!({
+            "tool": "list_bots",
+            "amount": { "currency": "USD", "minor": -5 }
+        }))
+        .err()
+        .expect("negative minor rejected");
+        assert_eq!(bad_amount_minor.0, "invalid_tool_evaluate_request");
+
+        let bad_action_class = parse_evaluate_tool_request(json!({
+            "tool": "list_bots",
+            "actionClass": "not_a_class"
+        }))
+        .err()
+        .expect("invalid actionClass rejected");
+        assert_eq!(bad_action_class.0, "invalid_tool_evaluate_request");
+
+        let missing_tool = parse_evaluate_tool_request(json!({ "args": {} }))
+            .err()
+            .expect("missing tool rejected");
+        assert_eq!(missing_tool.0, "invalid_tool_name");
+
+        let conflicting_tool = parse_evaluate_tool_request(json!({
+            "tool": "list_bots",
+            "toolName": "other_tool"
+        }))
+        .err()
+        .expect("conflicting tool rejected");
+        assert_eq!(conflicting_tool.0, "invalid_tool_name");
+
+        let negative_slot = parse_evaluate_tool_request(json!({
+            "tool": "list_bots",
+            "slot": -1
+        }))
+        .err()
+        .expect("negative slot rejected");
+        assert_eq!(negative_slot.0, "invalid_tool_slot");
+
+        let empty_target_value = parse_evaluate_tool_request(json!({
+            "tool": "list_bots",
+            "target": { "kind": "path", "value": "   " }
+        }))
+        .err()
+        .expect("empty target.value rejected");
+        assert_eq!(empty_target_value.0, "invalid_target");
+    }
+
+    #[tokio::test]
+    async fn tools_evaluate_route_returns_400_on_strict_dto_and_schema_errors() {
+        let db = Arc::new(DeskDb::open_in_memory(Some(&migrations_dir())).expect("open db"));
+        db.create_bot(&json!({
+            "botId": "bot-dto",
+            "slug": "bot-dto",
+            "displayName": "DTO Bot",
+            "kind": "specialist",
+            "role": "ops",
+            "autonomyLevel": 2
+        }))
+        .expect("create bot");
+
+        let model_discovery = ModelDiscoveryCache::new(None);
+        let b2 = Arc::new(Batch2State::default());
+        let b3 = Arc::new(Batch3State::default());
+        let b4 = Arc::new(Batch4State::default());
+        let host_state = HostRuntimeState::new(HostMode::Normal);
+        let ingress = IngressMode::Local;
+        let data_dir = std::env::temp_dir();
+
+        let call_eval = |payload: Value| {
+            let body = serde_json::to_vec(&payload).expect("serialize");
+            let db = Arc::clone(&db);
+            let b2 = Arc::clone(&b2);
+            let b3 = Arc::clone(&b3);
+            let b4 = Arc::clone(&b4);
+            let host_state = &host_state;
+            let model_discovery = &model_discovery;
+            let ingress = &ingress;
+            let data_dir = data_dir.clone();
+            async move {
+                let ctx = Batch3Context {
+                    model_discovery,
+                    db: &db,
+                    b2: &b2,
+                    state: &b3,
+                    realtime: &b4,
+                    data_dir: &data_dir,
+                    host_state,
+                    ingress_mode: ingress,
+                    actor: "owner",
+                    install_token: "tok",
+                    version: "0.1.0",
+                    port: 0,
+                    csp_host: None,
+                    skip_csp: true,
+                    raw_query: None,
+                    body: &body,
+                };
+                let resp = handle(&Method::POST, "/bots/bot-dto/tools/evaluate", &ctx)
+                    .await
+                    .expect("route matched");
+                let status = resp.status();
+                let bytes = resp.into_body().collect().await.expect("body").to_bytes();
+                let parsed: Value = serde_json::from_slice(&bytes).expect("json body");
+                (status, parsed)
+            }
+        };
+
+        let (st_unknown, body_unknown) = call_eval(json!({
+            "tool": "list_bots",
+            "extraField": 123
+        }))
+        .await;
+        assert_eq!(st_unknown, StatusCode::BAD_REQUEST);
+        assert_eq!(body_unknown["error"]["code"], "invalid_tool_evaluate_request");
+
+        let (st_route, body_route) = call_eval(json!({
+            "tool": "list_bots",
+            "route": "not_a_route"
+        }))
+        .await;
+        assert_eq!(st_route, StatusCode::BAD_REQUEST);
+        assert_eq!(body_route["error"]["code"], "invalid_tool_evaluate_request");
+
+        let (st_kind, body_kind) = call_eval(json!({
+            "tool": "list_bots",
+            "target": { "kind": "not_a_kind", "value": "x" }
+        }))
+        .await;
+        assert_eq!(st_kind, StatusCode::BAD_REQUEST);
+        assert_eq!(body_kind["error"]["code"], "invalid_tool_evaluate_request");
+
+        let (st_amount, body_amount) = call_eval(json!({
+            "tool": "list_bots",
+            "amount": { "currency": "123", "minor": 10 }
+        }))
+        .await;
+        assert_eq!(st_amount, StatusCode::BAD_REQUEST);
+        assert_eq!(body_amount["error"]["code"], "invalid_amount");
+
+        let (st_schema, body_schema) = call_eval(json!({
+            "tool": "list_bots",
+            "inputSchema": {
+                "type": "object",
+                "required": ["limit"],
+                "properties": { "limit": { "type": "integer", "minimum": 1, "maximum": 50 } },
+                "additionalProperties": false
+            },
+            "args": { "limit": 999 }
+        }))
+        .await;
+        assert_eq!(st_schema, StatusCode::BAD_REQUEST);
+        assert_eq!(body_schema["error"]["code"], "invalid_args");
+
+        let (st_ok, body_ok) = call_eval(json!({
+            "tool": "list_bots",
+            "turnKey": "tk-valid-1",
+            "slot": 0,
+            "route": "host",
+            "target": { "kind": "path", "value": "bots" },
+            "args": {}
+        }))
+        .await;
+        assert_eq!(st_ok, StatusCode::OK);
+        assert_eq!(body_ok["effect"], "allow");
+    }
+
+    #[tokio::test]
+    async fn approvals_approve_route_enables_strict_once_consumption() {
+        let db = Arc::new(DeskDb::open_in_memory(Some(&migrations_dir())).expect("open db"));
+        db.create_bot(&json!({
+            "botId": "bot-apr",
+            "slug": "bot-apr",
+            "displayName": "Approval Bot",
+            "kind": "specialist",
+            "role": "ops",
+            "autonomyLevel": 2
+        }))
+        .expect("create bot");
+
+        let gate = db
+            .evaluate_and_gate_bot_tool_action(ProposeBotToolInput {
+                bot_id: "bot-apr",
+                run_id: None,
+                step_id: None,
+                turn_key: "tk-apr-route",
+                slot: 0,
+                tool_name: "computer_click",
+                caller_action_class: Some("write_scoped"),
+                caller_reversible: Some(true),
+                route: ToolRoute::Host,
+                target: ActionTarget {
+                    kind: TargetKind::App,
+                    value: "com.apple.Safari".to_string(),
+                    url_sha256: None,
+                    element_sha256: None,
+                },
+                args: &json!({ "bundleId": "com.apple.Safari", "x": 10, "y": 20 }),
+                schema_sha256: None,
+                tool_manifest_sha256: None,
+                credential_id: None,
+                amount: None,
+                tainted: false,
+                in_room_handoff: None,
+                registered_tools: &[],
+                known_recipients: &[],
+                scoped_write_external_targets: &[],
+                allowed_repos: &[],
+                credential_grants: &[],
+                chain_authority_ceiling: None,
+                channel: Some("desktop"),
+                skill_binding: None,
+            })
+            .expect("create pending approval");
+        let approval_id = gate["approvalId"].as_str().expect("approvalId").to_string();
+        let payload_sha = gate["payloadSha256"].as_str().expect("payloadSha256").to_string();
+        let policy_epoch = gate["policyEpoch"].as_i64().expect("policyEpoch");
+
+        assert!(
+            db.consume_approved_bot_approval_once(
+                "bot-apr",
+                &approval_id,
+                &payload_sha,
+                policy_epoch,
+                "bot-runtime",
+            )
+            .is_err()
+        );
+
+        let model_discovery = ModelDiscoveryCache::new(None);
+        let b2 = Arc::new(Batch2State::default());
+        let b3 = Arc::new(Batch3State::default());
+        let b4 = Arc::new(Batch4State::default());
+        let host_state = HostRuntimeState::new(HostMode::Normal);
+        let ingress = IngressMode::Local;
+        let data_dir = std::env::temp_dir();
+        let ctx = Batch3Context {
+            model_discovery: &model_discovery,
+            db: &db,
+            b2: &b2,
+            state: &b3,
+            realtime: &b4,
+            data_dir: &data_dir,
+            host_state: &host_state,
+            ingress_mode: &ingress,
+            actor: "owner-human",
+            install_token: "tok",
+            version: "0.1.0",
+            port: 0,
+            csp_host: None,
+            skip_csp: true,
+            raw_query: None,
+            body: b"{}",
+        };
+        let path = format!("/bots/bot-apr/approvals/{approval_id}/approve");
+        let resp = handle(&Method::POST, &path, &ctx)
+            .await
+            .expect("approve route matched");
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = resp.into_body().collect().await.expect("body").to_bytes();
+        let body: Value = serde_json::from_slice(&bytes).expect("json");
+        assert_eq!(body["status"], "approved");
+        assert_eq!(body["approvedBy"], "owner-human");
+
+        let consumed = db
+            .consume_approved_bot_approval_once(
+                "bot-apr",
+                &approval_id,
+                &payload_sha,
+                policy_epoch,
+                "bot-runtime",
+            )
+            .expect("consume approved once");
+        assert_eq!(consumed["status"], "consumed");
+
+        assert!(
+            db.consume_approved_bot_approval_once(
+                "bot-apr",
+                &approval_id,
+                &payload_sha,
+                policy_epoch,
+                "bot-runtime",
+            )
+            .is_err()
+        );
+    }
 }

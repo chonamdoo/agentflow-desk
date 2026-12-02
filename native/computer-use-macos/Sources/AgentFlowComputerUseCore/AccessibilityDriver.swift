@@ -1,0 +1,802 @@
+import AppKit
+import ApplicationServices
+import CoreGraphics
+import Foundation
+
+public struct AppHandle: Sendable, Equatable {
+    public let bundleId: String
+    public let processIdentifier: pid_t
+
+    public init(bundleId: String, processIdentifier: pid_t) {
+        self.bundleId = bundleId
+        self.processIdentifier = processIdentifier
+    }
+}
+
+public final class AccessibilityDriver: @unchecked Sendable {
+    private static let defaultMaxDepth = 6
+    private static let maxDepthLimit = 12
+    private static let maxNodesPerSnapshot = 400
+    private static let maxValueLength = 4096
+    public static let activationTimeout: TimeInterval = 0.5
+    public static let activationPollInterval: TimeInterval = 0.025
+
+    private let lock = NSLock()
+    private var elementRefsByBundleId: [String: [String: AXUIElement]] = [:]
+    private let isTrustedProvider: @Sendable () -> Bool
+    private let isSessionLockedProvider: @Sendable () -> Bool
+    private let runningAppProvider: (@Sendable (String) -> AppHandle?)?
+    private let activateAppProvider: (@Sendable (pid_t) -> Bool)?
+    private let frontmostPidProvider: @Sendable () -> pid_t?
+    private let hitTestPidProvider: (@Sendable (CGPoint) -> pid_t?)?
+    private let windowBoundsProvider: (@Sendable (pid_t) -> [CGRect])?
+    private let focusedWindowCenterProvider: (@Sendable (String) -> CGPoint?)?
+    private let elementCenterProvider: (@Sendable (AXUIElement) -> CGPoint?)?
+    private let pressElementProvider: (@Sendable (AXUIElement) -> Bool)?
+    private let configuredActivationTimeout: TimeInterval
+    private let configuredActivationPollInterval: TimeInterval
+
+    public init(
+        isTrustedProvider: @escaping @Sendable () -> Bool = { AXIsProcessTrusted() },
+        isSessionLockedProvider: @escaping @Sendable () -> Bool = { SessionLockProbe.isSessionLocked() },
+        runningAppProvider: (@Sendable (String) -> AppHandle?)? = nil,
+        activateAppProvider: (@Sendable (pid_t) -> Bool)? = nil,
+        frontmostPidProvider: @escaping @Sendable () -> pid_t? = {
+            NSWorkspace.shared.frontmostApplication?.processIdentifier
+        },
+        hitTestPidProvider: (@Sendable (CGPoint) -> pid_t?)? = nil,
+        windowBoundsProvider: (@Sendable (pid_t) -> [CGRect])? = nil,
+        focusedWindowCenterProvider: (@Sendable (String) -> CGPoint?)? = nil,
+        elementCenterProvider: (@Sendable (AXUIElement) -> CGPoint?)? = nil,
+        pressElementProvider: (@Sendable (AXUIElement) -> Bool)? = nil,
+        activationTimeout: TimeInterval = AccessibilityDriver.activationTimeout,
+        activationPollInterval: TimeInterval = AccessibilityDriver.activationPollInterval
+    ) {
+        self.isTrustedProvider = isTrustedProvider
+        self.isSessionLockedProvider = isSessionLockedProvider
+        self.runningAppProvider = runningAppProvider
+        self.activateAppProvider = activateAppProvider
+        self.frontmostPidProvider = frontmostPidProvider
+        self.hitTestPidProvider = hitTestPidProvider
+        self.windowBoundsProvider = windowBoundsProvider
+        self.focusedWindowCenterProvider = focusedWindowCenterProvider
+        self.elementCenterProvider = elementCenterProvider
+        self.pressElementProvider = pressElementProvider
+        self.configuredActivationTimeout = activationTimeout
+        self.configuredActivationPollInterval = activationPollInterval
+    }
+
+    public func isAccessibilityTrusted() -> Bool {
+        isTrustedProvider()
+    }
+
+    public func isSessionLocked() -> Bool {
+        isSessionLockedProvider()
+    }
+
+    public func ensureSessionUnlocked() throws {
+        if isSessionLocked() {
+            throw HelperError(
+                code: .screenLocked,
+                message: "macOS user session is locked"
+            )
+        }
+    }
+
+    public func permissionsStatus() -> PermissionsStatusResult {
+        PermissionsStatusResult(
+            accessibility: isAccessibilityTrusted(),
+            screenRecording: WindowCapture.hasScreenRecordingPermission(),
+            sessionLocked: isSessionLocked(),
+            platform: HelperConstants.platform
+        )
+    }
+
+    public func openPermissions(pane: PermissionPane) -> Bool {
+        guard let url = URL(string: pane.systemSettingsURLString) else {
+            return false
+        }
+        return NSWorkspace.shared.open(url)
+    }
+
+    public func listApps() -> [RunningAppInfo] {
+        NSWorkspace.shared.runningApplications
+            .filter { $0.activationPolicy == .regular }
+            .compactMap { app -> RunningAppInfo? in
+                guard let bundleId = app.bundleIdentifier, !bundleId.isEmpty else {
+                    return nil
+                }
+                let name = app.localizedName ?? bundleId
+                return RunningAppInfo(
+                    bundleId: bundleId,
+                    name: name,
+                    pid: Int(app.processIdentifier),
+                    active: app.isActive,
+                    blocked: SafetyGuards.isBlockedApp(bundleId: bundleId)
+                )
+            }
+            .sorted { lhs, rhs in
+                if lhs.active != rhs.active {
+                    return lhs.active && !rhs.active
+                }
+                return lhs.name.localizedCaseInsensitiveCompare(rhs.name) == .orderedAscending
+            }
+    }
+
+    public func listWindows(bundleId filterBundleId: String?) throws -> [WindowInfo] {
+        if let filterBundleId, !filterBundleId.isEmpty {
+            try SafetyGuards.ensureAppAllowed(bundleId: filterBundleId)
+        }
+        try ensureSessionUnlocked()
+
+        guard let rawList = CGWindowListCopyWindowInfo(
+            [.optionOnScreenOnly, .excludeDesktopElements],
+            kCGNullWindowID
+        ) as? [[String: Any]] else {
+            return []
+        }
+
+        let normalizedFilter = filterBundleId?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        var focusedAssignedForActiveApp = false
+        var windows: [WindowInfo] = []
+
+        for entry in rawList {
+            let layer = (entry[kCGWindowLayer as String] as? NSNumber)?.intValue ?? 0
+            guard layer == 0 else {
+                continue
+            }
+            guard let pidValue = (entry[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value,
+                  let windowNumber = (entry[kCGWindowNumber as String] as? NSNumber)?.uint32Value else {
+                continue
+            }
+            let app = NSRunningApplication(processIdentifier: pidValue)
+            let bundleId = app?.bundleIdentifier ?? ""
+            if !bundleId.isEmpty && SafetyGuards.isBlockedApp(bundleId: bundleId) {
+                continue
+            }
+            if let normalizedFilter, !normalizedFilter.isEmpty {
+                guard bundleId.lowercased() == normalizedFilter else {
+                    continue
+                }
+            }
+            guard let boundsDict = entry[kCGWindowBounds as String] as? NSDictionary,
+                  let bounds = CGRect(dictionaryRepresentation: boundsDict),
+                  bounds.width > 1,
+                  bounds.height > 1 else {
+                continue
+            }
+
+            let appName = app?.localizedName
+                ?? (entry[kCGWindowOwnerName as String] as? String)
+                ?? bundleId
+            let title = (entry[kCGWindowName as String] as? String) ?? ""
+            let isActiveApp = app?.isActive ?? false
+            let isFocused = isActiveApp && !focusedAssignedForActiveApp
+            if isFocused {
+                focusedAssignedForActiveApp = true
+            }
+
+            windows.append(
+                WindowInfo(
+                    windowId: windowNumber,
+                    bundleId: bundleId,
+                    appName: appName,
+                    title: title,
+                    x: Double(bounds.origin.x),
+                    y: Double(bounds.origin.y),
+                    width: Double(bounds.size.width),
+                    height: Double(bounds.size.height),
+                    focused: isFocused
+                )
+            )
+        }
+        return windows
+    }
+
+    public func runningApplication(bundleId: String) -> NSRunningApplication? {
+        let normalized = bundleId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return NSWorkspace.shared.runningApplications.first {
+            $0.bundleIdentifier?.lowercased() == normalized
+        }
+    }
+
+    public func frontmostBundleId() -> String? {
+        NSWorkspace.shared.frontmostApplication?.bundleIdentifier
+    }
+
+    public static func waitUntilFrontmost(
+        targetPid: pid_t,
+        timeout: TimeInterval = activationTimeout,
+        pollInterval: TimeInterval = activationPollInterval,
+        frontmostPidProvider: () -> pid_t?
+    ) -> Bool {
+        let clampedTimeout = max(0, timeout)
+        let clampedInterval = max(0.005, min(pollInterval, max(0.005, clampedTimeout)))
+        let deadline = Date().addingTimeInterval(clampedTimeout)
+
+        while true {
+            if frontmostPidProvider() == targetPid {
+                return true
+            }
+            let remaining = deadline.timeIntervalSinceNow
+            if remaining <= 0 {
+                return false
+            }
+            Thread.sleep(forTimeInterval: min(clampedInterval, remaining))
+        }
+    }
+
+    public func resolveAppHandle(bundleId: String) -> AppHandle? {
+        if let runningAppProvider {
+            return runningAppProvider(bundleId)
+        }
+        guard let app = runningApplication(bundleId: bundleId) else {
+            return nil
+        }
+        return AppHandle(
+            bundleId: app.bundleIdentifier ?? bundleId,
+            processIdentifier: app.processIdentifier
+        )
+    }
+
+    public func activateApp(bundleId: String) throws -> ActivateAppResult {
+        try SafetyGuards.ensureAppAllowed(bundleId: bundleId)
+        try ensureSessionUnlocked()
+        guard let appHandle = resolveAppHandle(bundleId: bundleId) else {
+            throw HelperError(
+                code: .notFound,
+                message: "running application not found for bundleId '\(bundleId)'"
+            )
+        }
+        let targetPid = appHandle.processIdentifier
+        if frontmostPidProvider() != targetPid {
+            let accepted: Bool
+            if let activateAppProvider {
+                accepted = activateAppProvider(targetPid)
+            } else {
+                accepted = NSRunningApplication(processIdentifier: targetPid)?.activate() ?? false
+            }
+            guard accepted else {
+                throw HelperError(
+                    code: .activationFailed,
+                    message: "failed to activate application '\(bundleId)'"
+                )
+            }
+            let becameFrontmost = Self.waitUntilFrontmost(
+                targetPid: targetPid,
+                timeout: configuredActivationTimeout,
+                pollInterval: configuredActivationPollInterval,
+                frontmostPidProvider: frontmostPidProvider
+            )
+            guard becameFrontmost else {
+                throw HelperError(
+                    code: .activationFailed,
+                    message: "application '\(bundleId)' did not become frontmost before timeout"
+                )
+            }
+        }
+        return ActivateAppResult(activated: true, bundleId: appHandle.bundleId)
+    }
+
+    public func verifyCoordinateScope(bundleId: String, point: CGPoint) throws {
+        try SafetyGuards.ensureAppAllowed(bundleId: bundleId)
+        guard let targetApp = resolveAppHandle(bundleId: bundleId) else {
+            throw HelperError(
+                code: .notFound,
+                message: "running application not found for bundleId '\(bundleId)'"
+            )
+        }
+        let targetPid = targetApp.processIdentifier
+
+        guard let hitPid = hitTestPid(at: point) else {
+            throw HelperError(
+                code: .outOfScope,
+                message: "coordinate (\(point.x), \(point.y)) did not resolve inside '\(bundleId)'"
+            )
+        }
+
+        guard hitPid == targetPid else {
+            throw HelperError(
+                code: .outOfScope,
+                message: "coordinate (\(point.x), \(point.y)) belongs to a different application"
+            )
+        }
+
+        guard isPointWithinAppWindowBounds(point: point, targetPid: targetPid) else {
+            throw HelperError(
+                code: .outOfScope,
+                message: "coordinate (\(point.x), \(point.y)) is outside '\(bundleId)' window bounds"
+            )
+        }
+    }
+
+    public func launchApp(bundleId: String) async throws -> LaunchAppResult {
+        try SafetyGuards.ensureAppAllowed(bundleId: bundleId)
+        try ensureSessionUnlocked()
+        guard let appURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleId) else {
+            throw HelperError(
+                code: .notFound,
+                message: "installed application not found for bundleId '\(bundleId)'"
+            )
+        }
+        let configuration = NSWorkspace.OpenConfiguration()
+        configuration.activates = true
+        do {
+            _ = try await NSWorkspace.shared.openApplication(at: appURL, configuration: configuration)
+        } catch {
+            throw HelperError(
+                code: .internalError,
+                message: "failed to launch '\(bundleId)': \(error.localizedDescription)"
+            )
+        }
+        return LaunchAppResult(launched: true, bundleId: bundleId)
+    }
+
+    public func restoreAppIfNeeded(previousBundleId: String?, currentBundleId: String) {
+        guard let previousBundleId,
+              !previousBundleId.isEmpty,
+              previousBundleId.lowercased() != currentBundleId.lowercased(),
+              !SafetyGuards.isBlockedApp(bundleId: previousBundleId),
+              let previousApp = runningApplication(bundleId: previousBundleId) else {
+            return
+        }
+        previousApp.activate()
+    }
+
+    public func ensureAccessibilityPermission() throws {
+        guard isAccessibilityTrusted() else {
+            throw HelperError(
+                code: .permissionDenied,
+                message: "macOS Accessibility permission is required"
+            )
+        }
+    }
+
+    public func getAppState(
+        bundleId: String,
+        maxDepth: Int?,
+        includeScreenshot: Bool
+    ) async throws -> AppStateResult {
+        try SafetyGuards.ensureAppAllowed(bundleId: bundleId)
+        try ensureSessionUnlocked()
+        try ensureAccessibilityPermission()
+
+        guard let app = runningApplication(bundleId: bundleId) else {
+            throw HelperError(
+                code: .notFound,
+                message: "running application not found for bundleId '\(bundleId)'"
+            )
+        }
+
+        let effectiveDepth = max(
+            1,
+            min(maxDepth ?? Self.defaultMaxDepth, Self.maxDepthLimit)
+        )
+        let appElement = AXUIElementCreateApplication(app.processIdentifier)
+        let rootWindow = focusedOrPrimaryWindow(for: appElement)
+        let windowTitle = rootWindow.flatMap { copyStringAttribute($0, kAXTitleAttribute) } ?? ""
+
+        var nodes: [AccessibilityNode] = []
+        var refMap: [String: AXUIElement] = [:]
+        var counter = 0
+
+        if let rootWindow {
+            collectNodes(
+                from: rootWindow,
+                depth: 0,
+                maxDepth: effectiveDepth,
+                nodes: &nodes,
+                refMap: &refMap,
+                counter: &counter
+            )
+        }
+
+        storeElementRefs(refMap, for: bundleId)
+
+        let screenshotBase64: String?
+        if includeScreenshot {
+            screenshotBase64 = await WindowCapture.captureWindowPNGBase64(
+                pid: app.processIdentifier,
+                windowTitle: windowTitle
+            )
+        } else {
+            screenshotBase64 = nil
+        }
+
+        return AppStateResult(
+            bundleId: app.bundleIdentifier ?? bundleId,
+            appName: app.localizedName ?? bundleId,
+            windowTitle: windowTitle,
+            sessionLocked: false,
+            nodes: nodes,
+            screenshotPngBase64: screenshotBase64
+        )
+    }
+
+    public func resolveElement(bundleId: String, refId: String) -> AXUIElement? {
+        let cacheKey = bundleId.lowercased()
+        return lock.withLock {
+            elementRefsByBundleId[cacheKey]?[refId]
+        }
+    }
+
+    func storeElementRefs(_ refMap: [String: AXUIElement], for bundleId: String) {
+        let cacheKey = bundleId.lowercased()
+        lock.withLock {
+            elementRefsByBundleId[cacheKey] = refMap
+        }
+    }
+
+    public func elementFrame(_ element: AXUIElement) -> CGRect? {
+        guard let origin = copyPointAttribute(element, kAXPositionAttribute),
+              let size = copySizeAttribute(element, kAXSizeAttribute) else {
+            return nil
+        }
+        return CGRect(origin: origin, size: size)
+    }
+
+    public func elementCenter(_ element: AXUIElement) -> CGPoint? {
+        if let elementCenterProvider {
+            return elementCenterProvider(element)
+        }
+        guard let frame = elementFrame(element), frame.width > 0, frame.height > 0 else {
+            return nil
+        }
+        return CGPoint(x: frame.midX, y: frame.midY)
+    }
+
+    public func elementIsRedacted(_ element: AXUIElement) -> Bool {
+        let role = copyStringAttribute(element, kAXRoleAttribute) ?? ""
+        let subrole = copyStringAttribute(element, kAXSubroleAttribute)
+        let title = copyStringAttribute(element, kAXTitleAttribute) ?? ""
+        let description = copyStringAttribute(element, kAXDescriptionAttribute) ?? ""
+        let identifier = copyStringAttribute(element, kAXIdentifierAttribute) ?? ""
+        let placeholder = copyStringAttribute(element, kAXPlaceholderValueAttribute) ?? ""
+        return SafetyGuards.shouldRedact(
+            role: role,
+            subrole: subrole,
+            title: title,
+            description: description,
+            identifier: identifier,
+            placeholder: placeholder
+        )
+    }
+
+    public func pressElement(_ element: AXUIElement) -> Bool {
+        if let pressElementProvider {
+            return pressElementProvider(element)
+        }
+        return AXUIElementPerformAction(element, kAXPressAction as CFString) == .success
+    }
+
+    public func setElementValue(_ element: AXUIElement, value: String) throws {
+        _ = AXUIElementSetAttributeValue(element, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+        let status = AXUIElementSetAttributeValue(
+            element,
+            kAXValueAttribute as CFString,
+            value as CFTypeRef
+        )
+        guard status == .success else {
+            throw HelperError(
+                code: .internalError,
+                message: "failed to set AXValue (status \(status.rawValue))"
+            )
+        }
+    }
+
+    public func focusedWindowCenter(bundleId: String) -> CGPoint? {
+        if let focusedWindowCenterProvider {
+            return focusedWindowCenterProvider(bundleId)
+        }
+        guard let app = runningApplication(bundleId: bundleId) else {
+            return nil
+        }
+        let appElement = AXUIElementCreateApplication(app.processIdentifier)
+        guard let window = focusedOrPrimaryWindow(for: appElement) else {
+            return nil
+        }
+        return elementCenter(window)
+    }
+
+    public func captureVerificationSnapshot(
+        bundleId: String,
+        targetElement: AXUIElement?
+    ) -> VerificationSnapshot {
+        guard let app = runningApplication(bundleId: bundleId) else {
+            return VerificationSnapshot()
+        }
+        let appElement = AXUIElementCreateApplication(app.processIdentifier)
+        let window = focusedOrPrimaryWindow(for: appElement)
+        let windowTitle = window.flatMap { copyStringAttribute($0, kAXTitleAttribute) } ?? ""
+
+        let focusedElement = copyElementAttribute(appElement, kAXFocusedUIElementAttribute)
+        let focusedRole = focusedElement.flatMap { copyStringAttribute($0, kAXRoleAttribute) } ?? ""
+        let focusedTitle = focusedElement.flatMap { copyStringAttribute($0, kAXTitleAttribute) } ?? ""
+        let focusedValue = focusedElement.map { readSanitizedValue($0).value } ?? ""
+        let focusedCharCount = focusedElement.flatMap {
+            copyIntAttribute($0, kAXNumberOfCharactersAttribute)
+        }
+
+        let targetValue = targetElement.map { readSanitizedValue($0).value }
+        let targetCharCount = targetElement.flatMap {
+            copyIntAttribute($0, kAXNumberOfCharactersAttribute)
+        }
+        let targetFocused = targetElement.flatMap { copyBoolAttribute($0, kAXFocusedAttribute) }
+
+        return VerificationSnapshot(
+            windowTitle: windowTitle,
+            focusedRole: focusedRole,
+            focusedTitle: focusedTitle,
+            focusedValue: focusedValue,
+            focusedCharCount: focusedCharCount,
+            targetValue: targetValue,
+            targetCharCount: targetCharCount,
+            targetFocused: targetFocused
+        )
+    }
+
+    private func collectNodes(
+        from element: AXUIElement,
+        depth: Int,
+        maxDepth: Int,
+        nodes: inout [AccessibilityNode],
+        refMap: inout [String: AXUIElement],
+        counter: inout Int
+    ) {
+        guard nodes.count < Self.maxNodesPerSnapshot else {
+            return
+        }
+
+        counter += 1
+        let refId = "n\(counter)"
+        let role = copyStringAttribute(element, kAXRoleAttribute) ?? "AXUnknown"
+        let title = copyStringAttribute(element, kAXTitleAttribute)
+            ?? copyStringAttribute(element, kAXDescriptionAttribute)
+            ?? ""
+        let sanitized = readSanitizedValue(element)
+        let frame = elementFrame(element) ?? .zero
+        let enabled = copyBoolAttribute(element, kAXEnabledAttribute) ?? true
+        let focused = copyBoolAttribute(element, kAXFocusedAttribute) ?? false
+
+        nodes.append(
+            AccessibilityNode(
+                refId: refId,
+                role: role,
+                title: title,
+                value: sanitized.value,
+                x: Double(frame.origin.x),
+                y: Double(frame.origin.y),
+                width: Double(frame.size.width),
+                height: Double(frame.size.height),
+                enabled: enabled,
+                focused: focused,
+                redacted: sanitized.redacted,
+                depth: depth
+            )
+        )
+        refMap[refId] = element
+
+        guard depth < maxDepth else {
+            return
+        }
+        let children = copyChildren(element)
+        for child in children {
+            if nodes.count >= Self.maxNodesPerSnapshot {
+                break
+            }
+            collectNodes(
+                from: child,
+                depth: depth + 1,
+                maxDepth: maxDepth,
+                nodes: &nodes,
+                refMap: &refMap,
+                counter: &counter
+            )
+        }
+    }
+
+    private func readSanitizedValue(_ element: AXUIElement) -> (value: String, redacted: Bool) {
+        let role = copyStringAttribute(element, kAXRoleAttribute) ?? ""
+        let subrole = copyStringAttribute(element, kAXSubroleAttribute)
+        let title = copyStringAttribute(element, kAXTitleAttribute) ?? ""
+        let description = copyStringAttribute(element, kAXDescriptionAttribute) ?? ""
+        let identifier = copyStringAttribute(element, kAXIdentifierAttribute) ?? ""
+        let placeholder = copyStringAttribute(element, kAXPlaceholderValueAttribute) ?? ""
+
+        if SafetyGuards.shouldRedact(
+            role: role,
+            subrole: subrole,
+            title: title,
+            description: description,
+            identifier: identifier,
+            placeholder: placeholder
+        ) {
+            return (SafetyGuards.redactedPlaceholder, true)
+        }
+        let rawValue = copyValueString(element)
+        return (rawValue, false)
+    }
+
+    private func focusedOrPrimaryWindow(for appElement: AXUIElement) -> AXUIElement? {
+        if let focused = copyElementAttribute(appElement, kAXFocusedWindowAttribute) {
+            return focused
+        }
+        if let main = copyElementAttribute(appElement, kAXMainWindowAttribute) {
+            return main
+        }
+        let windows = copyElementArrayAttribute(appElement, kAXWindowsAttribute)
+        return windows.first
+    }
+
+    private func copyChildren(_ element: AXUIElement) -> [AXUIElement] {
+        let visible = copyElementArrayAttribute(element, kAXVisibleChildrenAttribute)
+        if !visible.isEmpty {
+            return visible
+        }
+        return copyElementArrayAttribute(element, kAXChildrenAttribute)
+    }
+
+    private func copyAttributeValue(_ element: AXUIElement, _ attribute: String) -> CFTypeRef? {
+        var value: CFTypeRef?
+        let status = AXUIElementCopyAttributeValue(element, attribute as CFString, &value)
+        guard status == .success else {
+            return nil
+        }
+        return value
+    }
+
+    private func copyStringAttribute(_ element: AXUIElement, _ attribute: String) -> String? {
+        guard let value = copyAttributeValue(element, attribute) else {
+            return nil
+        }
+        return value as? String
+    }
+
+    private func hitTestPid(at point: CGPoint) -> pid_t? {
+        if let hitTestPidProvider {
+            return hitTestPidProvider(point)
+        }
+        var hitElement: AXUIElement?
+        let hitStatus = AXUIElementCopyElementAtPosition(
+            AXUIElementCreateSystemWide(),
+            Float(point.x),
+            Float(point.y),
+            &hitElement
+        )
+        guard hitStatus == .success, let resolvedElement = hitElement else {
+            return nil
+        }
+        var hitPid: pid_t = 0
+        guard AXUIElementGetPid(resolvedElement, &hitPid) == .success else {
+            return nil
+        }
+        return hitPid
+    }
+
+    private func isPointWithinAppWindowBounds(point: CGPoint, targetPid: pid_t) -> Bool {
+        if let windowBoundsProvider {
+            return windowBoundsProvider(targetPid).contains { bounds in
+                bounds.width > 1 && bounds.height > 1 && bounds.contains(point)
+            }
+        }
+        guard let rawList = CGWindowListCopyWindowInfo(
+            [.optionOnScreenOnly, .excludeDesktopElements],
+            kCGNullWindowID
+        ) as? [[String: Any]] else {
+            return false
+        }
+        for entry in rawList {
+            let layer = (entry[kCGWindowLayer as String] as? NSNumber)?.intValue ?? 0
+            guard layer == 0 else {
+                continue
+            }
+            guard let pidValue = (entry[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value,
+                  pidValue == targetPid else {
+                continue
+            }
+            guard let boundsDict = entry[kCGWindowBounds as String] as? NSDictionary,
+                  let bounds = CGRect(dictionaryRepresentation: boundsDict),
+                  bounds.width > 1,
+                  bounds.height > 1 else {
+                continue
+            }
+            if bounds.contains(point) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private func copyBoolAttribute(_ element: AXUIElement, _ attribute: String) -> Bool? {
+        guard let value = copyAttributeValue(element, attribute) else {
+            return nil
+        }
+        if let flag = value as? Bool {
+            return flag
+        }
+        if let number = value as? NSNumber {
+            return number.boolValue
+        }
+        return nil
+    }
+
+    private func copyIntAttribute(_ element: AXUIElement, _ attribute: String) -> Int? {
+        guard let value = copyAttributeValue(element, attribute) else {
+            return nil
+        }
+        if let intValue = value as? Int {
+            return intValue
+        }
+        if let number = value as? NSNumber {
+            return number.intValue
+        }
+        return nil
+    }
+
+    private func copyValueString(_ element: AXUIElement) -> String {
+        guard let value = copyAttributeValue(element, kAXValueAttribute) else {
+            return ""
+        }
+        let text: String
+        if let stringValue = value as? String {
+            text = stringValue
+        } else if let attributed = value as? NSAttributedString {
+            text = attributed.string
+        } else if let number = value as? NSNumber {
+            text = number.stringValue
+        } else {
+            return ""
+        }
+        if text.count > Self.maxValueLength {
+            return String(text.prefix(Self.maxValueLength))
+        }
+        return text
+    }
+
+    private func copyElementAttribute(_ element: AXUIElement, _ attribute: String) -> AXUIElement? {
+        guard let value = copyAttributeValue(element, attribute),
+              CFGetTypeID(value) == AXUIElementGetTypeID() else {
+            return nil
+        }
+        return unsafeBitCast(value, to: AXUIElement.self)
+    }
+
+    private func copyElementArrayAttribute(_ element: AXUIElement, _ attribute: String) -> [AXUIElement] {
+        guard let value = copyAttributeValue(element, attribute),
+              let array = value as? [AnyObject] else {
+            return []
+        }
+        var elements: [AXUIElement] = []
+        elements.reserveCapacity(array.count)
+        for item in array where CFGetTypeID(item) == AXUIElementGetTypeID() {
+            elements.append(unsafeBitCast(item, to: AXUIElement.self))
+        }
+        return elements
+    }
+
+    private func copyPointAttribute(_ element: AXUIElement, _ attribute: String) -> CGPoint? {
+        guard let value = copyAttributeValue(element, attribute),
+              CFGetTypeID(value) == AXValueGetTypeID() else {
+            return nil
+        }
+        let axValue = unsafeBitCast(value, to: AXValue.self)
+        var point = CGPoint.zero
+        guard AXValueGetValue(axValue, .cgPoint, &point) else {
+            return nil
+        }
+        return point
+    }
+
+    private func copySizeAttribute(_ element: AXUIElement, _ attribute: String) -> CGSize? {
+        guard let value = copyAttributeValue(element, attribute),
+              CFGetTypeID(value) == AXValueGetTypeID() else {
+            return nil
+        }
+        let axValue = unsafeBitCast(value, to: AXValue.self)
+        var size = CGSize.zero
+        guard AXValueGetValue(axValue, .cgSize, &size) else {
+            return nil
+        }
+        return size
+    }
+}

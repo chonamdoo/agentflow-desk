@@ -242,4 +242,60 @@ else
   echo "Warning: af binary not found; skipping $RESOURCES_DIR/bin/af" >&2
 fi
 
+COMPUTER_USE_PKG_DIR="$REPO_ROOT/native/computer-use-macos"
+if [ ! -f "$COMPUTER_USE_PKG_DIR/Package.swift" ] && [ -n "$PRIMARY_REPO_ROOT" ] && [ -f "$PRIMARY_REPO_ROOT/native/computer-use-macos/Package.swift" ]; then
+  COMPUTER_USE_PKG_DIR="$PRIMARY_REPO_ROOT/native/computer-use-macos"
+fi
+if [ -f "$COMPUTER_USE_PKG_DIR/Package.swift" ] && command -v swift >/dev/null 2>&1; then
+  swift build -c release --package-path "$COMPUTER_USE_PKG_DIR"
+  COMPUTER_USE_BIN_DIR="$(swift build -c release --show-bin-path --package-path "$COMPUTER_USE_PKG_DIR")"
+  COMPUTER_USE_BIN_SRC="$COMPUTER_USE_BIN_DIR/AgentFlowComputerUse"
+  if [ ! -f "$COMPUTER_USE_BIN_SRC" ]; then
+    COMPUTER_USE_BIN_SRC="$COMPUTER_USE_PKG_DIR/.build/release/AgentFlowComputerUse"
+  fi
+  if [ -f "$COMPUTER_USE_BIN_SRC" ]; then
+    HELPER_APP_DIR="$CONTENTS_DIR/Helpers/AgentFlowComputerUse.app"
+    HELPER_CONTENTS_DIR="$HELPER_APP_DIR/Contents"
+    HELPER_MACOS_DIR="$HELPER_CONTENTS_DIR/MacOS"
+    mkdir -p "$HELPER_MACOS_DIR"
+    cp "$COMPUTER_USE_BIN_SRC" "$HELPER_MACOS_DIR/AgentFlowComputerUse"
+    chmod 755 "$HELPER_MACOS_DIR/AgentFlowComputerUse"
+    cat > "$HELPER_CONTENTS_DIR/Info.plist" <<'HELPER_PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleDevelopmentRegion</key>
+  <string>en</string>
+  <key>CFBundleExecutable</key>
+  <string>AgentFlowComputerUse</string>
+  <key>CFBundleIdentifier</key>
+  <string>com.agentflow.desk.computer-use</string>
+  <key>CFBundleInfoDictionaryVersion</key>
+  <string>6.0</string>
+  <key>CFBundleDisplayName</key>
+  <string>AgentFlow Computer Use</string>
+  <key>CFBundleName</key>
+  <string>AgentFlowComputerUse</string>
+  <key>CFBundlePackageType</key>
+  <string>APPL</string>
+  <key>CFBundleShortVersionString</key>
+  <string>0.2.0</string>
+  <key>CFBundleVersion</key>
+  <string>2</string>
+  <key>LSMinimumSystemVersion</key>
+  <string>14.0</string>
+  <key>LSUIElement</key>
+  <true/>
+  <key>NSHighResolutionCapable</key>
+  <true/>
+</dict>
+</plist>
+HELPER_PLIST
+    echo "Bundled computer-use helper: $HELPER_APP_DIR"
+  else
+    echo "Warning: AgentFlowComputerUse binary not found after swift build" >&2
+  fi
+fi
+
 echo "Built unsigned local bundle: $APP_DIR"

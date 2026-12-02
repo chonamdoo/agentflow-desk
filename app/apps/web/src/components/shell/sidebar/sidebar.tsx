@@ -3,6 +3,8 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, useNavigate } from "@tanstack/react-router";
 import {
   CheckCircle2,
+  ChevronDown,
+  ChevronRight,
   Copy,
   FolderPlus,
   GitBranch,
@@ -147,6 +149,50 @@ function botRowStatusPill(
   return null;
 }
 
+function SectionCollapseButton({
+  label,
+  collapsed,
+  count,
+  ariaLabel,
+  testId,
+  countTestId,
+  onToggle,
+}: {
+  label: string;
+  collapsed: boolean;
+  count: number;
+  ariaLabel: string;
+  testId: string;
+  countTestId: string;
+  onToggle: () => void;
+}) {
+  return (
+    <button
+      type="button"
+      onClick={onToggle}
+      aria-expanded={!collapsed}
+      aria-label={ariaLabel}
+      data-testid={testId}
+      className="flex min-w-0 flex-1 items-center gap-1 rounded-[var(--r-xs)] py-0.5 pr-1 text-left text-muted-foreground transition-colors hover:text-foreground focus-visible:ring-2 focus-visible:ring-sidebar-ring focus-visible:outline-none"
+    >
+      {collapsed ? (
+        <ChevronRight className="size-3 shrink-0" />
+      ) : (
+        <ChevronDown className="size-3 shrink-0" />
+      )}
+      <SectionLabel className="min-w-0 truncate">{label}</SectionLabel>
+      {collapsed && (
+        <span
+          data-testid={countTestId}
+          className="shrink-0 rounded-full bg-[var(--s2,var(--sidebar-accent))] px-1.5 py-0.5 font-mono text-3xs leading-none text-muted-foreground tabular-nums"
+        >
+          {count}
+        </span>
+      )}
+    </button>
+  );
+}
+
 export function Sidebar({
   width,
   onClose,
@@ -165,6 +211,8 @@ export function Sidebar({
   const openPalette = useUiStore((s) => s.setPaletteOpen);
   const openAddProject = useUiStore((s) => s.setAddProjectOpen);
   const attemptedPmEnsureRef = useRef<Set<string>>(new Set());
+  const [botsCollapsed, setBotsCollapsed] = useState(false);
+  const [roomsCollapsed, setRoomsCollapsed] = useState(false);
   const [botCtxMenu, setBotCtxMenu] = useState<{
     bot: BotApiSummaryRow;
     x: number;
@@ -368,16 +416,24 @@ export function Sidebar({
           <section
             aria-label={t("nav.bots")}
             data-testid="sidebar-bots-section"
-            className="flex flex-col gap-0.5"
+            className="flex min-w-0 flex-col gap-0.5"
           >
-            <div className="flex h-7 items-center pl-2">
-              <SectionLabel>{t("nav.bots")}</SectionLabel>
+            <div className="flex h-7 min-w-0 items-center gap-1 pl-2">
+              <SectionCollapseButton
+                label={t("nav.bots")}
+                collapsed={botsCollapsed}
+                count={bots.length}
+                ariaLabel={t("nav.toggleBotsSection")}
+                testId="sidebar-bots-toggle"
+                countTestId="sidebar-bots-collapsed-count"
+                onToggle={() => setBotsCollapsed((prev) => !prev)}
+              />
               <Tooltip>
                 <TooltipTrigger asChild>
                   <Button
                     variant="ghost"
                     size="icon-xs"
-                    className="ml-auto text-muted-foreground"
+                    className="ml-auto shrink-0 text-muted-foreground"
                     aria-label={t("nav.addBot")}
                     data-testid="sidebar-add-bot-btn"
                     asChild
@@ -391,69 +447,113 @@ export function Sidebar({
               </Tooltip>
             </div>
 
-            {bots.length > 0 ? (
-              bots.map((bot) => {
-                const pill = botRowStatusPill(bot.state, t);
-                const isCtxOpen = botCtxMenu?.bot.botId === bot.botId;
-                return (
-                  <NavRow
-                    key={bot.botId}
-                    href={`/bots/${bot.botId}`}
-                    link={{ to: "/bots/$botId", params: { botId: bot.botId } }}
-                    ctxOpen={isCtxOpen}
-                    onContextMenu={(event) => {
-                      event.preventDefault();
-                      setBotCtxMenu({ bot, x: event.clientX, y: event.clientY });
-                    }}
-                  >
-                    <BotCharacter
-                      seed={`${bot.botId}:${bot.displayName}`}
-                      state={sidebarBotCharacterState(bot.state)}
-                      size={18}
-                      ground="var(--sunk, var(--sidebar))"
-                    />
-                    <span className="min-w-0 flex-1 truncate font-medium">{bot.displayName}</span>
-                    {pill && (
-                      <span
-                        className={cn(
-                          "ml-auto shrink-0 rounded-full px-1.5 py-0.5 text-3xs font-semibold whitespace-nowrap",
-                          pill.className,
-                        )}
-                      >
-                        {pill.text}
-                      </span>
-                    )}
-                  </NavRow>
-                );
-              })
-            ) : (
-              <NavRow href="/bots" link={{ to: "/bots" }}>
-                <BotCharacter
-                  seed="agentflow-bots"
-                  state="WORKING"
-                  size={18}
-                  ground="var(--sunk, var(--sidebar))"
-                  showPip={false}
-                  decorative
-                  testId="sidebar-bots"
-                />
-                <span className="min-w-0 flex-1 truncate font-medium">{t("nav.bots")}</span>
-              </NavRow>
-            )}
+            {!botsCollapsed &&
+              (bots.length > 0 ? (
+                bots.map((bot) => {
+                  const pill = botRowStatusPill(bot.state, t);
+                  const isCtxOpen = botCtxMenu?.bot.botId === bot.botId;
+                  return (
+                    <NavRow
+                      key={bot.botId}
+                      href={`/bots/${bot.botId}`}
+                      link={{ to: "/bots/$botId", params: { botId: bot.botId } }}
+                      ctxOpen={isCtxOpen}
+                      onContextMenu={(event) => {
+                        event.preventDefault();
+                        setBotCtxMenu({ bot, x: event.clientX, y: event.clientY });
+                      }}
+                    >
+                      <BotCharacter
+                        seed={`${bot.botId}:${bot.displayName}`}
+                        state={sidebarBotCharacterState(bot.state)}
+                        size={18}
+                        ground="var(--sunk, var(--sidebar))"
+                      />
+                      <span className="min-w-0 flex-1 truncate font-medium">{bot.displayName}</span>
+                      {pill && (
+                        <span
+                          className={cn(
+                            "ml-auto shrink-0 rounded-full px-1.5 py-0.5 text-3xs font-semibold whitespace-nowrap",
+                            pill.className,
+                          )}
+                        >
+                          {pill.text}
+                        </span>
+                      )}
+                    </NavRow>
+                  );
+                })
+              ) : (
+                <NavRow href="/bots" link={{ to: "/bots" }}>
+                  <BotCharacter
+                    seed="agentflow-bots"
+                    state="WORKING"
+                    size={18}
+                    ground="var(--sunk, var(--sidebar))"
+                    showPip={false}
+                    decorative
+                    testId="sidebar-bots"
+                  />
+                  <span className="min-w-0 flex-1 truncate font-medium">{t("nav.bots")}</span>
+                </NavRow>
+              ))}
+          </section>
 
-            {rooms.map((room) => (
-              <NavRow
-                key={room.roomId}
-                href={`/bots?room=${room.roomId}`}
-                link={{ to: "/bots", search: { room: room.roomId } }}
-              >
-                <Users className="size-3.5 shrink-0 text-muted-foreground" />
-                <span className="min-w-0 flex-1 truncate">{room.name}</span>
-                <span className="ml-auto shrink-0 rounded-full bg-[var(--s2,var(--sidebar-accent))] px-1.5 py-0.5 text-3xs text-muted-foreground">
-                  {t("nav.groupRoom")}
-                </span>
-              </NavRow>
-            ))}
+          <section
+            aria-label={t("nav.groupRooms")}
+            data-testid="sidebar-rooms-section"
+            className="flex min-w-0 flex-col gap-0.5"
+          >
+            <div className="flex h-7 min-w-0 items-center gap-1 pl-2">
+              <SectionCollapseButton
+                label={t("nav.groupRooms")}
+                collapsed={roomsCollapsed}
+                count={rooms.length}
+                ariaLabel={t("nav.toggleGroupRoomsSection")}
+                testId="sidebar-rooms-toggle"
+                countTestId="sidebar-rooms-collapsed-count"
+                onToggle={() => setRoomsCollapsed((prev) => !prev)}
+              />
+            </div>
+
+            {!roomsCollapsed &&
+              (rooms.length > 0 ? (
+                rooms.map((room) => {
+                  const roomPill =
+                    room.activeChainStatus === "running" ? botRowStatusPill("running", t) : null;
+                  return (
+                    <NavRow
+                      key={room.roomId}
+                      href={`/bots?room=${room.roomId}`}
+                      link={{ to: "/bots", search: { room: room.roomId } }}
+                    >
+                      <Users className="size-3.5 shrink-0 text-muted-foreground" />
+                      <span className="min-w-0 flex-1 truncate">{room.name}</span>
+                      {roomPill ? (
+                        <span
+                          className={cn(
+                            "ml-auto shrink-0 rounded-full px-1.5 py-0.5 text-3xs font-semibold whitespace-nowrap",
+                            roomPill.className,
+                          )}
+                        >
+                          {roomPill.text}
+                        </span>
+                      ) : room.memberCount > 0 ? (
+                        <span className="ml-auto shrink-0 font-mono text-3xs text-muted-foreground tabular-nums">
+                          {room.memberCount}
+                        </span>
+                      ) : null}
+                    </NavRow>
+                  );
+                })
+              ) : (
+                <div
+                  data-testid="sidebar-rooms-empty"
+                  className="min-w-0 px-2 py-1 text-xs leading-snug break-words text-muted-foreground"
+                >
+                  {t("nav.emptyGroupRooms")}
+                </div>
+              ))}
           </section>
         </div>
       </ScrollArea>

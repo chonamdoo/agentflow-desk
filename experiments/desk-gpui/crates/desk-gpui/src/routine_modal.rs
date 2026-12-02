@@ -176,6 +176,10 @@ pub enum RoutineSavePayload {
         routine_id: String,
         patch: PatchBotRoutineRequest,
     },
+    Delete {
+        bot_id: String,
+        routine_id: String,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -198,6 +202,7 @@ pub struct RoutineModalState {
     pub host_mode: HostMode,
     pub estop_active: bool,
     pub submitting: bool,
+    pub confirm_delete: bool,
     pub error_message: Option<String>,
 }
 
@@ -224,6 +229,7 @@ impl Default for RoutineModalState {
             host_mode: HostMode::Normal,
             estop_active: false,
             submitting: false,
+            confirm_delete: false,
             error_message: None,
         }
     }
@@ -243,6 +249,7 @@ impl RoutineModalState {
         self.host_mode = host_mode;
         self.estop_active = estop_active;
         self.submitting = false;
+        self.confirm_delete = false;
         self.error_message = None;
         self.active_field = RoutineField::Title;
         self.title_composer.clear();
@@ -1442,7 +1449,13 @@ impl Render for RoutineModal {
                                 this.state.paused = !this.state.paused;
                                 cx.notify();
                             }))
-                            .child(if self.state.paused {
+                            .child(if is_editing {
+                                if self.state.paused {
+                                    "상태: 일시정지"
+                                } else {
+                                    "상태: 활성"
+                                }
+                            } else if self.state.paused {
                                 "초기 상태: 일시정지"
                             } else {
                                 "초기 상태: 활성"
@@ -1517,6 +1530,7 @@ impl Render for RoutineModal {
             form_scroll,
         );
 
+        let confirm_delete = self.state.confirm_delete;
         card.child(scroll_view)
         .child(
             div()
@@ -1529,12 +1543,97 @@ impl Render for RoutineModal {
                 .pt_1()
                 .child(
                     div()
-                        .min_w(px(140.0))
-                        .max_w_full()
-                        .flex_1()
-                        .text_xs()
-                        .text_color(rgb(palette.fg4))
-                        .child("Tab 칸 이동 · Enter 저장 · Esc 닫기"),
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_2()
+                        .when(is_editing && !confirm_delete, |d| {
+                            d.child(
+                                div()
+                                    .id("routine-modal-delete")
+                                    .flex_shrink_0()
+                                    .whitespace_nowrap()
+                                    .px_3()
+                                    .py_1p5()
+                                    .rounded_lg()
+                                    .bg(rgb(palette.s2))
+                                    .hover(|s| s.bg(danger_bg))
+                                    .border_1()
+                                    .border_color(danger_border)
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(danger_fg)
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.state.confirm_delete = true;
+                                        cx.notify();
+                                    }))
+                                    .child("스케줄 삭제"),
+                            )
+                        })
+                        .when(is_editing && confirm_delete, |d| {
+                            d.child(
+                                div()
+                                    .id("routine-modal-delete-confirm")
+                                    .flex_shrink_0()
+                                    .whitespace_nowrap()
+                                    .px_3()
+                                    .py_1p5()
+                                    .rounded_lg()
+                                    .bg(danger_bg)
+                                    .border_1()
+                                    .border_color(danger_border)
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(danger_fg)
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        if let Some(routine_id) = this.state.editing_routine_id.clone() {
+                                            this.state.confirm_delete = false;
+                                            this.state.submitting = true;
+                                            (this.on_submit)(RoutineSavePayload::Delete {
+                                                bot_id: this.state.bot_id.clone(),
+                                                routine_id,
+                                            });
+                                            cx.notify();
+                                        }
+                                    }))
+                                    .child("영구 삭제 확인"),
+                            )
+                            .child(
+                                div()
+                                    .id("routine-modal-delete-cancel")
+                                    .flex_shrink_0()
+                                    .whitespace_nowrap()
+                                    .px_2p5()
+                                    .py_1p5()
+                                    .rounded_lg()
+                                    .bg(rgb(palette.s2))
+                                    .hover(|s| s.bg(rgb(palette.s3)))
+                                    .border_1()
+                                    .border_color(rgba(palette.line))
+                                    .text_xs()
+                                    .text_color(rgb(palette.fg3))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.state.confirm_delete = false;
+                                        cx.notify();
+                                    }))
+                                    .child("취소"),
+                            )
+                        })
+                        .child(
+                            div()
+                                .min_w(px(140.0))
+                                .max_w_full()
+                                .text_xs()
+                                .text_color(rgb(palette.fg4))
+                                .child(if confirm_delete {
+                                    "삭제하면 예약이 영구 중단되며 되돌릴 수 없습니다."
+                                } else {
+                                    "Tab 칸 이동 · Enter 저장 · Esc 닫기"
+                                }),
+                        ),
                 )
                 .child(
                     div()
@@ -1612,7 +1711,9 @@ mod tests {
                 assert_eq!(request.interval_minutes, Some(15));
                 assert_eq!(request.paused, Some(false));
             }
-            RoutineSavePayload::Patch { .. } => panic!("expected create payload"),
+            RoutineSavePayload::Patch { .. } | RoutineSavePayload::Delete { .. } => {
+                panic!("expected create payload")
+            }
         }
     }
 
@@ -1625,7 +1726,9 @@ mod tests {
         let payload = state.build_payload().expect("valid payload");
         match payload {
             RoutineSavePayload::Create { request, .. } => assert_eq!(request.paused, Some(true)),
-            RoutineSavePayload::Patch { .. } => panic!("expected create"),
+            RoutineSavePayload::Patch { .. } | RoutineSavePayload::Delete { .. } => {
+                panic!("expected create")
+            }
         }
     }
 

@@ -664,7 +664,10 @@ async fn spawn_and_wait_for_server_with_ports(
     };
     let launch_bin = backend.launch_bin();
     let backend_entry = backend.backend_entry();
-    let bundled_bin_dir = bundled_af_bin_dir(std::env::current_exe().ok().as_deref());
+    let current_exe = std::env::current_exe().ok();
+    let bundled_bin_dir = bundled_af_bin_dir(current_exe.as_deref());
+    let bundled_helper_bin =
+        bundled_computer_use_helper_bin(current_exe.as_deref(), launch_bin);
     let enriched_path = build_server_path(
         std::env::var_os("PATH").as_deref(),
         bundled_bin_dir.as_deref(),
@@ -693,6 +696,12 @@ async fn spawn_and_wait_for_server_with_ports(
             && std::env::var_os("AGENT_FLOW_STATE_ROOT").is_none()
         {
             command.env("AGENT_FLOW_STATE_ROOT", state_root);
+        }
+
+        if let Some(ref helper_bin) = bundled_helper_bin
+            && std::env::var_os("AF_COMPUTER_USE_HELPER_BIN").is_none()
+        {
+            command.env("AF_COMPUTER_USE_HELPER_BIN", helper_bin);
         }
 
         if backend.is_legacy_node() {
@@ -1173,6 +1182,37 @@ fn bundled_af_bin_dir(current_exe: Option<&Path>) -> Option<PathBuf> {
     }
     if exe_dir.join("af.exe").is_file() {
         return Some(fs::canonicalize(exe_dir).unwrap_or_else(|_| exe_dir.to_path_buf()));
+    }
+    None
+}
+
+fn bundled_computer_use_helper_bin(exe_path: Option<&Path>, launch_bin: &Path) -> Option<PathBuf> {
+    let mut candidate_bases: Vec<&Path> = Vec::with_capacity(5);
+    if let Some(exe_dir) = exe_path.and_then(Path::parent) {
+        if let Some(parent) = exe_dir.parent() {
+            candidate_bases.push(parent);
+        }
+        candidate_bases.push(exe_dir);
+    }
+    if let Some(launch_dir) = launch_bin.parent() {
+        if let Some(grandparent) = launch_dir.parent().and_then(Path::parent) {
+            candidate_bases.push(grandparent);
+        }
+        if let Some(parent) = launch_dir.parent() {
+            candidate_bases.push(parent);
+        }
+        candidate_bases.push(launch_dir);
+    }
+    for base in candidate_bases {
+        let candidate = base
+            .join("Helpers")
+            .join("AgentFlowComputerUse.app")
+            .join("Contents")
+            .join("MacOS")
+            .join("AgentFlowComputerUse");
+        if candidate.is_file() {
+            return Some(fs::canonicalize(&candidate).unwrap_or(candidate));
+        }
     }
     None
 }
@@ -3446,6 +3486,41 @@ exit 1
         assert!(
             !msg.contains(&format!("--port {DEFAULT_SERVER_PORT}")),
             "must not fall back to primary port: {msg}"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn bundled_computer_use_helper_bin_resolves_app_bundle_helpers_path() {
+        let root = temp_dir("bundled-computer-helper");
+        let app_contents = root.join("AgentFlow.app").join("Contents");
+        let gui_exe = app_contents.join("MacOS").join("desk-gpui");
+        let server_exe = app_contents
+            .join("Resources")
+            .join("bin")
+            .join(RUST_SERVER_EXE_NAME);
+        let helper_bin = app_contents
+            .join("Helpers")
+            .join("AgentFlowComputerUse.app")
+            .join("Contents")
+            .join("MacOS")
+            .join("AgentFlowComputerUse");
+        fs::create_dir_all(gui_exe.parent().unwrap()).unwrap();
+        fs::create_dir_all(server_exe.parent().unwrap()).unwrap();
+        fs::create_dir_all(helper_bin.parent().unwrap()).unwrap();
+        fs::write(&gui_exe, b"gui").unwrap();
+        fs::write(&server_exe, b"server").unwrap();
+        fs::write(&helper_bin, b"helper").unwrap();
+
+        let expected = fs::canonicalize(&helper_bin).unwrap_or(helper_bin.clone());
+        assert_eq!(
+            bundled_computer_use_helper_bin(Some(&gui_exe), &server_exe),
+            Some(expected.clone())
+        );
+        assert_eq!(
+            bundled_computer_use_helper_bin(None, &server_exe),
+            Some(expected)
         );
 
         let _ = fs::remove_dir_all(&root);

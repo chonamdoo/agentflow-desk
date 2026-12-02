@@ -49,6 +49,9 @@ pub(crate) async fn handle(
         (&Method::POST, ["mobile", "devices", platform, id, "input"]) => {
             mobile_input(platform, id, body).await
         }
+        (&Method::POST, ["mobile", "devices", platform, id, "boot"]) => {
+            mobile_boot(platform, id).await
+        }
         _ => return None,
     };
     Some(response)
@@ -136,6 +139,17 @@ async fn mobile_input(platform: &str, id: &str, body: &[u8]) -> QaResult<Reply> 
     Ok(Reply::ok(json!({"ok": true})))
 }
 
+async fn mobile_boot(platform: &str, id: &str) -> QaResult<Reply> {
+    let platform = Platform::parse(platform)?;
+    mobile::boot(platform, id).await?;
+    Ok(Reply::ok(json!({
+        "ok": true,
+        "platform": platform.name(),
+        "deviceId": id,
+        "booting": true,
+    })))
+}
+
 fn parse_session_id(id: &str) -> QaResult<Uuid> {
     Uuid::parse_str(id).map_err(|_| QaError::not_found())
 }
@@ -218,5 +232,68 @@ impl JsonBody {
             "reload" => Ok(Input::Reload),
             _ => Err(QaError::invalid("Unknown browser input kind")),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio::sync::watch;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn mobile_boot_route_validates_platform_and_device_ids() {
+        let dir = std::env::temp_dir().join(format!("qa-routes-test-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (_tx, rx) = watch::channel(false);
+        let manager = QaBrowserManager::start(&dir, rx).unwrap();
+
+        let bad_platform = handle(
+            &Method::POST,
+            "/api/qa/mobile/devices/windows/dev-1/boot",
+            &manager,
+            b"",
+        )
+        .await
+        .unwrap()
+        .err()
+        .unwrap();
+        assert_eq!(bad_platform.status, StatusCode::BAD_REQUEST);
+
+        let bad_android = handle(
+            &Method::POST,
+            "/api/qa/mobile/devices/android/avd:-inject/boot",
+            &manager,
+            b"",
+        )
+        .await
+        .unwrap()
+        .err()
+        .unwrap();
+        assert_eq!(bad_android.status, StatusCode::BAD_REQUEST);
+
+        let bad_ios = handle(
+            &Method::POST,
+            "/api/qa/mobile/devices/ios/not-a-uuid/boot",
+            &manager,
+            b"",
+        )
+        .await
+        .unwrap()
+        .err()
+        .unwrap();
+        assert_eq!(bad_ios.status, StatusCode::BAD_REQUEST);
+
+        let missing = handle(
+            &Method::GET,
+            "/api/qa/mobile/devices/android/avd:Medium_Phone/boot",
+            &manager,
+            b"",
+        )
+        .await;
+        assert!(missing.is_none());
+
+        manager.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

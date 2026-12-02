@@ -457,6 +457,103 @@ pub struct BotRoutineSummary {
     pub skill_ids: Option<Vec<String>>,
     #[serde(default)]
     pub workflow_id: Option<String>,
+    #[serde(default, skip_serializing)]
+    pub meta: Option<serde_json::Value>,
+}
+
+impl BotRoutineSummary {
+    pub fn resolve_meta_fields(mut self) -> Self {
+        let Some(meta) = self.meta.take() else {
+            return self;
+        };
+        let Some(obj) = meta.as_object() else {
+            return self;
+        };
+        let get_str = |k: &str| {
+            obj.get(k)
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+        };
+        if self.title.is_none() {
+            self.title = get_str("title");
+        }
+        if self.prompt_md.is_none() {
+            self.prompt_md = get_str("promptMd").or_else(|| get_str("prompt_md"));
+        }
+        if self.cron.is_none() {
+            self.cron = get_str("cron");
+        }
+        if self.schedule_mode.is_none() {
+            self.schedule_mode = get_str("scheduleMode").or_else(|| get_str("schedule_mode"));
+        }
+        if self.time_of_day.is_none() {
+            self.time_of_day = get_str("timeOfDay").or_else(|| get_str("time_of_day"));
+        }
+        if self.days_of_week.is_none() {
+            self.days_of_week = obj
+                .get("daysOfWeek")
+                .or_else(|| obj.get("days_of_week"))
+                .and_then(|v| serde_json::from_value(v.clone()).ok());
+        }
+        if self.day_of_month.is_none() {
+            self.day_of_month = obj
+                .get("dayOfMonth")
+                .or_else(|| obj.get("day_of_month"))
+                .and_then(|v| v.as_u64())
+                .and_then(|n| u8::try_from(n).ok());
+        }
+        if self.interval_minutes.is_none() {
+            self.interval_minutes = obj
+                .get("intervalMinutes")
+                .or_else(|| obj.get("interval_minutes"))
+                .and_then(|v| v.as_u64())
+                .and_then(|n| u32::try_from(n).ok());
+        }
+        if self.interval_hours.is_none() {
+            self.interval_hours = obj
+                .get("intervalHours")
+                .or_else(|| obj.get("interval_hours"))
+                .and_then(|v| v.as_u64())
+                .and_then(|n| u32::try_from(n).ok());
+        }
+        if self.timezone.is_none() {
+            self.timezone = get_str("timezone");
+        }
+        if self.missed_policy.is_none() {
+            self.missed_policy = get_str("missedPolicy").or_else(|| get_str("missed_policy"));
+        }
+        if self.max_catch_up.is_none() {
+            self.max_catch_up = obj
+                .get("maxCatchUp")
+                .or_else(|| obj.get("max_catch_up"))
+                .and_then(|v| v.as_u64())
+                .and_then(|n| u32::try_from(n).ok());
+        }
+        if self.overlap_policy.is_none() {
+            self.overlap_policy = get_str("overlapPolicy").or_else(|| get_str("overlap_policy"));
+        }
+        if self.quiet_hours.is_none() {
+            self.quiet_hours = obj
+                .get("quietHours")
+                .or_else(|| obj.get("quiet_hours"))
+                .and_then(|v| serde_json::from_value(v.clone()).ok());
+        }
+        if self.critical.is_none() {
+            self.critical = obj.get("critical").and_then(|v| v.as_bool());
+        }
+        if self.skill_ids.is_none() {
+            self.skill_ids = obj
+                .get("skillIds")
+                .or_else(|| obj.get("skill_ids"))
+                .and_then(|v| serde_json::from_value(v.clone()).ok());
+        }
+        if self.workflow_id.is_none() {
+            self.workflow_id = get_str("workflowId").or_else(|| get_str("workflow_id"));
+        }
+        self
+    }
 }
 
 /// Request payload for `POST /api/bots/:botId/routines`.
@@ -1217,8 +1314,32 @@ impl DeskClient {
     /// Calls `GET /api/bots/:id` to load detailed bot metadata, guards, routines, and usage.
     pub async fn get_bot_detail(&self, bot_id: &str) -> Result<BotDetail, DeskError> {
         let url = self.bot_scoped_url(bot_id, None)?;
-        self.bots_send_json(Method::GET, url, Option::<&()>::None)
-            .await
+        let mut detail: BotDetail = self
+            .bots_send_json(Method::GET, url, Option::<&()>::None)
+            .await?;
+        detail.routines = detail
+            .routines
+            .into_iter()
+            .map(BotRoutineSummary::resolve_meta_fields)
+            .collect();
+        Ok(detail)
+    }
+
+    pub async fn list_bot_routines(&self, bot_id: &str) -> Result<Vec<BotRoutineSummary>, DeskError> {
+        #[derive(Deserialize)]
+        struct Envelope {
+            #[serde(default)]
+            routines: Vec<BotRoutineSummary>,
+        }
+        let url = self.bot_scoped_url(bot_id, Some("routines"))?;
+        let envelope: Envelope = self
+            .bots_send_json(Method::GET, url, Option::<&()>::None)
+            .await?;
+        Ok(envelope
+            .routines
+            .into_iter()
+            .map(BotRoutineSummary::resolve_meta_fields)
+            .collect())
     }
 
     /// Calls `GET /api/bots/:id/integrations` to fetch OAuth connectors and header/key MCP servers.

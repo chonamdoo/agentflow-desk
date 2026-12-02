@@ -28,6 +28,7 @@ pub enum BrowserCommand {
     Start(QaBrowserCreateRequest),
     Web(String, BrowserAction),
     DeviceInput(QaPlatform, String, QaMobileInput),
+    BootDevice(QaPlatform, String),
     Poll(BrowserTarget, Option<Arc<[u8]>>),
 }
 
@@ -40,6 +41,7 @@ pub enum BrowserUpdate {
     Closed(String),
     Assertion(QaBrowserAssertResponse),
     DeviceInputAccepted,
+    DeviceBootRequested,
     Preview {
         frame: Result<Option<BrowserFrame>, String>,
         diagnostics: Option<Result<QaBrowserDiagnostics, String>>,
@@ -74,6 +76,18 @@ impl BrowserCommand {
                     return Err("기기가 입력을 처리하지 못했어요.".to_string());
                 }
                 Ok(BrowserUpdate::DeviceInputAccepted)
+            }
+            Self::BootDevice(platform, id) => {
+                let response = client
+                    .boot_mobile_device(platform, &id)
+                    .await
+                    .map_err(|_| {
+                        "기기를 부팅하지 못했어요. 잠시 후 다시 시도해 주세요.".to_string()
+                    })?;
+                if !response.ok {
+                    return Err("기기를 부팅하지 못했어요.".to_string());
+                }
+                Ok(BrowserUpdate::DeviceBootRequested)
             }
             Self::Poll(target, previous) => Ok(poll_preview(client, target, previous).await),
         }

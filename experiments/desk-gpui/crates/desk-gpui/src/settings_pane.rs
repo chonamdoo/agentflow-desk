@@ -5,11 +5,12 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use desk_protocol::{
-    AfState, CustomModelEntry, GitHubConnectionResponse, ImageEnginesResponse, ImageTestResponse,
-    NetworkPutRequest, NetworkSettingsResponse, Project, ProjectPatchResult, ProjectSettingsPatch,
-    ProviderInfo, RemoteDevice, SecretsListResponse, SettingsDocument, TokenSaverLevel, UpdateMode,
-    UpdateNotesResponse, UpdateStatusResponse, VoiceInventoryResponse, is_valid_http_endpoint_host,
-    validate_network_password, validate_secret_key,
+    AfState, ComputerStatusDto, CustomModelEntry, GitHubConnectionResponse, ImageEnginesResponse,
+    ImageTestResponse, NetworkPutRequest, NetworkSettingsResponse, Project, ProjectPatchResult,
+    ProjectSettingsPatch, ProviderInfo, RemoteDevice, SecretsListResponse, SettingsDocument,
+    TokenSaverLevel, UpdateMode, UpdateNotesResponse, UpdateStatusResponse,
+    VoiceInventoryResponse, is_valid_http_endpoint_host, validate_network_password,
+    validate_secret_key,
 };
 use gpui::{
     App, Bounds, ClipboardItem, ContentMask, Context, ElementId, ElementInputHandler, Entity,
@@ -103,6 +104,9 @@ pub struct SettingsPaneCallbacks {
     pub on_put_secret: Arc<dyn Fn(String, String) + Send + Sync>,
     pub on_delete_secret: Arc<dyn Fn(String) + Send + Sync>,
     pub on_refresh_af_state: Arc<dyn Fn() + Send + Sync>,
+    pub on_refresh_computer_status: Arc<dyn Fn() + Send + Sync>,
+    pub on_open_computer_permissions: Arc<dyn Fn(String) + Send + Sync>,
+    pub on_reset_computer_permissions: Arc<dyn Fn() + Send + Sync>,
     pub on_refresh_updates: Arc<dyn Fn(bool) + Send + Sync>,
     pub on_fetch_update_notes: Arc<dyn Fn(Option<String>) + Send + Sync>,
     pub on_install_update: Arc<dyn Fn() + Send + Sync>,
@@ -131,6 +135,9 @@ impl Default for SettingsPaneCallbacks {
             on_put_secret: Arc::new(|_, _| {}),
             on_delete_secret: Arc::new(|_| {}),
             on_refresh_af_state: Arc::new(|| {}),
+            on_refresh_computer_status: Arc::new(|| {}),
+            on_open_computer_permissions: Arc::new(|_| {}),
+            on_reset_computer_permissions: Arc::new(|| {}),
             on_refresh_updates: Arc::new(|_| {}),
             on_fetch_update_notes: Arc::new(|_| {}),
             on_install_update: Arc::new(|| {}),
@@ -395,6 +402,59 @@ fn autonomy_label_ko(level: &str) -> &str {
         .unwrap_or(level)
 }
 
+pub(crate) fn computer_permission_badge(granted: bool) -> (&'static str, &'static str, StatusTone) {
+    if granted {
+        ("✓", "허용됨", StatusTone::Done)
+    } else {
+        ("◉", "권한 필요", StatusTone::Needs)
+    }
+}
+
+pub(crate) fn computer_helper_badge(available: bool) -> (&'static str, &'static str, StatusTone) {
+    if available {
+        ("✓", "준비됨", StatusTone::Done)
+    } else {
+        ("⊘", "설치 필요", StatusTone::Failed)
+    }
+}
+
+pub(crate) fn sanitize_computer_feedback_ko(result: Result<String, String>) -> (String, bool) {
+    match result {
+        Ok(msg) => {
+            let trimmed = msg.trim();
+            if trimmed.is_empty()
+                || trimmed.starts_with('{')
+                || trimmed.contains("HTTP ")
+                || trimmed.contains("status:")
+            {
+                ("요청을 처리했습니다.".to_string(), false)
+            } else {
+                (trimmed.to_string(), false)
+            }
+        }
+        Err(msg) => {
+            let trimmed = msg.trim();
+            let has_hangul = trimmed
+                .chars()
+                .any(|ch| ('\u{AC00}'..='\u{D7A3}').contains(&ch));
+            if !trimmed.is_empty()
+                && has_hangul
+                && !trimmed.starts_with('{')
+                && !trimmed.contains("HTTP ")
+                && !trimmed.contains("status:")
+            {
+                (trimmed.to_string(), true)
+            } else {
+                (
+                    "컴퓨터 제어 요청을 처리하지 못했습니다. 잠시 후 다시 시도해 주세요."
+                        .to_string(),
+                    true,
+                )
+            }
+        }
+    }
+}
+
 const DICTATION_LANGUAGES: &[(&str, &str)] = &[
     ("auto", "자동 감지"),
     ("ko-KR", "한국어 (ko-KR)"),
@@ -422,6 +482,8 @@ pub struct SettingsPane {
     pub selected_project_id: Option<String>,
     pub selected_custom_provider_id: Option<String>,
     pub af_state: Option<AfState>,
+    pub computer_status: Option<ComputerStatusDto>,
+    pub computer_feedback: Option<(String, bool)>,
     pub secrets: SecretsListResponse,
     pub updates: Option<UpdateStatusResponse>,
     pub update_notes: Option<UpdateNotesResponse>,
@@ -472,6 +534,8 @@ impl SettingsPane {
             selected_project_id: None,
             selected_custom_provider_id: None,
             af_state: None,
+            computer_status: None,
+            computer_feedback: None,
             secrets: SecretsListResponse::default(),
             updates: None,
             update_notes: None,
@@ -582,11 +646,48 @@ impl SettingsPane {
         cx.notify();
     }
 
+    pub fn apply_computer_status(
+        &mut self,
+        result: Result<ComputerStatusDto, String>,
+        cx: &mut Context<Self>,
+    ) {
+        match result {
+            Ok(status) => {
+                self.computer_status = Some(status);
+                if self
+                    .computer_feedback
+                    .as_ref()
+                    .is_some_and(|(msg, err)| *err || msg.ends_with("..."))
+                {
+                    self.computer_feedback = None;
+                }
+            }
+            Err(_) => {
+                self.computer_feedback = Some((
+                    "컴퓨터 제어 상태를 불러오지 못했습니다. 잠시 후 다시 시도해 주세요."
+                        .to_string(),
+                    true,
+                ));
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn apply_computer_action_result(
+        &mut self,
+        result: Result<String, String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.computer_feedback = Some(sanitize_computer_feedback_ko(result));
+        cx.notify();
+    }
+
     /// Triggers initial data fetches relevant to the active tab.
     pub fn refresh_active_tab_data(&self) {
         match self.active_tab {
             SettingsTab::General => {
                 (self.callbacks.on_refresh_af_state)();
+                (self.callbacks.on_refresh_computer_status)();
             }
             SettingsTab::Models => {}
             SettingsTab::Environment => {
@@ -1409,6 +1510,189 @@ impl SettingsPane {
         )
     }
 
+    fn render_computer_control_card(
+        &self,
+        palette: &'static ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let mut card = Self::render_section_card(
+            palette,
+            "컴퓨터 제어",
+            Some("봇이 화면을 확인하고 입력을 제어하는 데 필요한 macOS 권한과 헬퍼 상태를 관리합니다."),
+        );
+
+        let (ax_badge, sr_badge, helper_badge, helper_help, session_locked) =
+            if let Some(status) = &self.computer_status {
+                let (ax_g, ax_l, ax_t) = computer_permission_badge(status.accessibility_granted);
+                let (sr_g, sr_l, sr_t) =
+                    computer_permission_badge(status.screen_recording_granted);
+                let (hlp_g, hlp_l, hlp_t) = computer_helper_badge(status.helper_available);
+                let help = if status.helper_available {
+                    "로컬 컴퓨터 제어 헬퍼가 준비되었습니다."
+                } else {
+                    "앱 번들에 컴퓨터 제어 헬퍼가 설치되어 있지 않습니다."
+                };
+                (
+                    status_pill(palette, ax_g, ax_l, ax_t),
+                    status_pill(palette, sr_g, sr_l, sr_t),
+                    status_pill(palette, hlp_g, hlp_l, hlp_t),
+                    help,
+                    status.session_locked,
+                )
+            } else {
+                (
+                    status_pill(palette, "•", "확인 중", StatusTone::Idle),
+                    status_pill(palette, "•", "확인 중", StatusTone::Idle),
+                    status_pill(palette, "•", "확인 중", StatusTone::Idle),
+                    "헬퍼 연결 상태를 확인하고 있습니다.",
+                    false,
+                )
+            };
+
+        let helper_pills = div()
+            .flex_shrink_0()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(6.0))
+            .child(helper_badge)
+            .when(session_locked, |d| {
+                d.child(status_pill(palette, "⊘", "화면 잠김", StatusTone::Needs))
+            });
+
+        let rows = div()
+            .w_full()
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .gap(px(10.0))
+            .child(Self::render_setting_row(
+                palette,
+                "손쉬운 사용",
+                Some("마우스 클릭과 키보드 입력 제어에 필요합니다.".to_string()),
+                ax_badge,
+            ))
+            .child(Self::render_setting_row(
+                palette,
+                "화면 기록",
+                Some("열려 있는 앱과 화면 내용을 확인하는 데 필요합니다.".to_string()),
+                sr_badge,
+            ))
+            .child(Self::render_setting_row(
+                palette,
+                "헬퍼 상태",
+                Some(helper_help.to_string()),
+                helper_pills,
+            ));
+
+        card = card.child(self.probe_children("computer-control-rows", rows));
+
+        if let Some((feedback, is_err)) = &self.computer_feedback {
+            let (fb_fg, fb_bg, fb_border) = if *is_err {
+                danger_pill_colors(palette)
+            } else {
+                (
+                    rgb(palette.done),
+                    palette.tint_bg(palette.done),
+                    palette.tint_border(palette.done),
+                )
+            };
+            let banner = div()
+                .w_full()
+                .flex_shrink_0()
+                .px(px(12.0))
+                .py(px(8.0))
+                .rounded(px(radius::MD))
+                .bg(fb_bg)
+                .border_1()
+                .border_color(fb_border)
+                .text_size(px(11.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(fb_fg)
+                .child(feedback.clone());
+            card = card.child(
+                self.probe_children(
+                    "computer-control-feedback",
+                    div().w_full().flex_shrink_0().child(banner),
+                ),
+            );
+        }
+
+        let (reset_fg, reset_bg, reset_border) = danger_pill_colors(palette);
+        let reset_btn = div()
+            .id("settings-computer-reset")
+            .flex_shrink_0()
+            .whitespace_nowrap()
+            .px(px(11.0))
+            .py(px(5.5))
+            .rounded(px(radius::MD))
+            .bg(reset_bg)
+            .border_1()
+            .border_color(reset_border)
+            .hover(|s| s.shadow(palette.lift_2()))
+            .text_size(px(11.5))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(reset_fg)
+            .cursor_pointer()
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.computer_feedback =
+                    Some(("컴퓨터 제어 권한을 초기화하고 있습니다...".to_string(), false));
+                (this.callbacks.on_reset_computer_permissions)();
+                cx.notify();
+            }))
+            .child("권한 초기화");
+
+        let actions = div()
+            .w_full()
+            .flex_shrink_0()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(8.0))
+            .child(Self::render_action_button(
+                "settings-computer-refresh",
+                "상태 새로고침",
+                false,
+                palette,
+                |this, _, cx| {
+                    this.computer_feedback =
+                        Some(("컴퓨터 제어 상태를 다시 확인하고 있습니다...".to_string(), false));
+                    (this.callbacks.on_refresh_computer_status)();
+                    cx.notify();
+                },
+                cx,
+            ))
+            .child(Self::render_action_button(
+                "settings-computer-open-accessibility",
+                "손쉬운 사용 열기",
+                false,
+                palette,
+                |this, _, _| {
+                    (this.callbacks.on_open_computer_permissions)("accessibility".to_string());
+                },
+                cx,
+            ))
+            .child(Self::render_action_button(
+                "settings-computer-open-screen-recording",
+                "화면 기록 열기",
+                false,
+                palette,
+                |this, _, _| {
+                    (this.callbacks.on_open_computer_permissions)("screen_recording".to_string());
+                },
+                cx,
+            ))
+            .child(reset_btn);
+
+        card = card.child(self.probe_children("computer-control-actions", actions));
+
+        let probed_card = self.probe_children("computer-control-card-children", card);
+        self.probe_children(
+            "computer-control-card",
+            div().w_full().flex_shrink_0().child(probed_card),
+        )
+    }
+
     fn render_general_tab(
         &mut self,
         palette: &'static ThemePalette,
@@ -1482,6 +1766,7 @@ impl SettingsPane {
                     )),
             ));
         col = col.child(appearance);
+        col = col.child(self.render_computer_control_card(palette, cx));
 
         let followups_enabled = self.settings.followups.enabled;
         let followups_send = self.settings.followups.send_on_click;
@@ -4506,6 +4791,19 @@ pub fn measure_settings_pane_layout_in_window(
             source: Some("cli".to_string()),
             ..Default::default()
         });
+        p.computer_status = Some(ComputerStatusDto {
+            platform: "macos".to_string(),
+            helper_available: true,
+            helper_path: Some(
+                "/Applications/AgentFlow.app/Contents/Helpers/AgentFlowComputerUse.app".to_string(),
+            ),
+            accessibility_granted: true,
+            screen_recording_granted: false,
+            session_locked: true,
+            active_sessions: Vec::new(),
+            estop_active: false,
+        });
+        p.computer_feedback = Some(("손쉬운 사용 설정 화면을 열었습니다.".to_string(), false));
         p
     });
 
@@ -4631,6 +4929,20 @@ pub fn measure_settings_pane_layout_in_window(
                     }
 
                     let probed = probe_slot.borrow();
+                    if tab == SettingsTab::General {
+                        for req in [
+                            "computer-control-card",
+                            "computer-control-rows",
+                            "computer-control-actions",
+                            "computer-control-feedback",
+                        ] {
+                            if !probed.iter().any(|(tag, _)| tag.starts_with(req)) {
+                                return Err(format!(
+                                    "missing probe tag '{req}' on General at {win_w}x{win_h} ({mode:?})"
+                                ));
+                            }
+                        }
+                    }
                     if tab == SettingsTab::Environment {
                         for req in [
                             "autonomy-grid",
@@ -4793,5 +5105,30 @@ mod tests {
         assert_eq!(normalize_autonomy_level(Some("ReadOnly")), Some("read_only"));
         assert_eq!(normalize_autonomy_level(Some(" read-only ")), Some("read_only"));
         assert_eq!(normalize_autonomy_level(Some("SUPERVISED")), Some("supervised"));
+    }
+
+    #[test]
+    fn computer_control_badges_and_feedback_sanitization() {
+        assert_eq!(computer_permission_badge(true), ("✓", "허용됨", StatusTone::Done));
+        assert_eq!(computer_permission_badge(false), ("◉", "권한 필요", StatusTone::Needs));
+        assert_eq!(computer_helper_badge(true), ("✓", "준비됨", StatusTone::Done));
+        assert_eq!(computer_helper_badge(false), ("⊘", "설치 필요", StatusTone::Failed));
+
+        let (ok_msg, ok_err) = sanitize_computer_feedback_ko(Ok("손쉬운 사용 설정 화면을 열었습니다.".to_string()));
+        assert!(!ok_err);
+        assert_eq!(ok_msg, "손쉬운 사용 설정 화면을 열었습니다.");
+
+        let (raw_ok, raw_ok_err) = sanitize_computer_feedback_ko(Ok("{\"ok\":true}".to_string()));
+        assert!(!raw_ok_err);
+        assert_eq!(raw_ok, "요청을 처리했습니다.");
+
+        let (raw_err, is_err) = sanitize_computer_feedback_ko(Err("HTTP 500 Internal Server Error".to_string()));
+        assert!(is_err);
+        assert!(!raw_err.contains("HTTP"));
+        assert!(raw_err.contains("컴퓨터 제어"));
+
+        let (ko_err, ko_is_err) = sanitize_computer_feedback_ko(Err("권한 초기화에 실패했습니다.".to_string()));
+        assert!(ko_is_err);
+        assert_eq!(ko_err, "권한 초기화에 실패했습니다.");
     }
 }

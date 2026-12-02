@@ -578,29 +578,36 @@ pub async fn handle_computer_stream(
     let (once, initial_global_seq) = parse_computer_params(ctx);
     let mut events_rx = ctx.realtime.subscribe();
     let mut db_rx = ctx.realtime.db_notify_tx.subscribe();
+    let mut computer_rx = ctx.computer_use.subscribe_updates();
 
     let (global_head, global_estop) = run_db(ctx.db, |db| {
         Ok((db.head_seq()?, db.is_estop_active()?))
     })
     .await
-    .unwrap_or((0, false));
+    .unwrap_or((0, true));
 
     let bot_state = bot
         .get("state")
         .and_then(Value::as_str)
-        .unwrap_or("active");
+        .unwrap_or("active")
+        .to_string();
     let effective_estop = global_estop || bot_state == "estopped";
+    let initial_snapshot = ctx
+        .computer_use
+        .bot_stream_snapshot(&target_bot, effective_estop);
     let computer_state = if effective_estop {
-        "estopped"
+        "estopped".to_string()
+    } else if initial_snapshot.takeover_state != "idle" {
+        initial_snapshot.takeover_state.clone()
     } else if bot_state == "active" {
-        "idle"
+        "idle".to_string()
     } else {
-        bot_state
-    }
-    .to_string();
+        bot_state.clone()
+    };
 
     let (tx, rx) = mpsc::channel::<Bytes>(64);
     let db = Arc::clone(ctx.db);
+    let computer_use = Arc::clone(ctx.computer_use);
 
     tokio::spawn(async move {
         let mut global_seq = initial_global_seq;
@@ -608,7 +615,13 @@ pub async fn handle_computer_stream(
             "type": "status",
             "botId": target_bot,
             "computerState": computer_state,
+            "takeoverState": initial_snapshot.takeover_state,
+            "arbiterOwner": initial_snapshot.arbiter_owner,
+            "activeApp": initial_snapshot.active_app,
+            "helperAvailable": initial_snapshot.helper_available,
+            "lastActionSummary": initial_snapshot.last_action_summary,
             "estop": effective_estop,
+            "estopped": initial_snapshot.estopped,
             "afterSeq": initial_global_seq,
             "asOfSeq": global_head
         });
@@ -701,6 +714,78 @@ pub async fn handle_computer_stream(
                             )
                             .await
                             .is_err()
+                            {
+                                break;
+                            }
+                        }
+                        Err(RecvError::Closed) => break,
+                    }
+                }
+                update = computer_rx.recv() => {
+                    match update {
+                        Ok(upd) => {
+                            if upd.bot_id.is_none() || upd.bot_id.as_deref() == Some(target_bot.as_str()) {
+                                let live_estop = run_db(&db, |d| d.is_estop_active())
+                                    .await
+                                    .unwrap_or(true);
+                                let effective = live_estop || upd.estopped;
+                                let snap = computer_use.bot_stream_snapshot(&target_bot, effective);
+                                let state_str = if effective {
+                                    "estopped".to_string()
+                                } else {
+                                    snap.takeover_state.clone()
+                                };
+                                let payload = json!({
+                                    "type": "status",
+                                    "botId": target_bot,
+                                    "computerState": state_str,
+                                    "takeoverState": snap.takeover_state,
+                                    "arbiterOwner": snap.arbiter_owner,
+                                    "activeApp": snap.active_app,
+                                    "helperAvailable": snap.helper_available,
+                                    "lastActionSummary": snap.last_action_summary,
+                                    "estop": effective,
+                                    "estopped": snap.estopped,
+                                    "afterSeq": global_seq,
+                                    "asOfSeq": global_seq
+                                });
+                                if tx
+                                    .send(format_sse_event(None, Some("status"), &payload))
+                                    .await
+                                    .is_err()
+                                {
+                                    break;
+                                }
+                            }
+                        }
+                        Err(RecvError::Lagged(_)) => {
+                            let live_estop = run_db(&db, |d| d.is_estop_active())
+                                .await
+                                .unwrap_or(true);
+                            let snap = computer_use.bot_stream_snapshot(&target_bot, live_estop);
+                            let state_str = if live_estop {
+                                "estopped".to_string()
+                            } else {
+                                snap.takeover_state.clone()
+                            };
+                            let payload = json!({
+                                "type": "status",
+                                "botId": target_bot,
+                                "computerState": state_str,
+                                "takeoverState": snap.takeover_state,
+                                "arbiterOwner": snap.arbiter_owner,
+                                "activeApp": snap.active_app,
+                                "helperAvailable": snap.helper_available,
+                                "lastActionSummary": snap.last_action_summary,
+                                "estop": live_estop,
+                                "estopped": snap.estopped,
+                                "afterSeq": global_seq,
+                                "asOfSeq": global_seq
+                            });
+                            if tx
+                                .send(format_sse_event(None, Some("status"), &payload))
+                                .await
+                                .is_err()
                             {
                                 break;
                             }

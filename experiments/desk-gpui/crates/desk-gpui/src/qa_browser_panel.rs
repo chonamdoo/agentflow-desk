@@ -290,9 +290,12 @@ impl QaBrowserPanel {
                     .into_iter()
                     .filter(|item| !item.device_id.is_empty())
                     .collect();
+                sort_mobile_devices(&mut self.devices);
                 if let Some(device) = &mut self.device {
                     if let Some(current) = self.devices.iter().find(|item| {
-                        item.platform == device.platform && item.device_id == device.device_id
+                        item.platform == device.platform
+                            && item.device_id == device.device_id
+                            && is_device_running(item)
                     }) {
                         *device = current.clone();
                     } else {
@@ -334,6 +337,11 @@ impl QaBrowserPanel {
             }
             Ok(BrowserUpdate::Assertion(assertion)) => self.assertion = Some(assertion),
             Ok(BrowserUpdate::DeviceInputAccepted) => {}
+            Ok(BrowserUpdate::DeviceBootRequested) => {
+                self.last_discovery = None;
+                self.pending_discovery = None;
+                self.discover();
+            }
             Ok(_) => return,
             Err(error) => {
                 self.action_error = Some(error);
@@ -439,6 +447,9 @@ impl QaBrowserPanel {
             return;
         }
         let target = if let Some(device) = &self.device {
+            if !is_device_running(device) {
+                return;
+            }
             BrowserTarget::Device(device.platform, device.device_id.clone())
         } else if let Some(session) = &self.session {
             BrowserTarget::Web(session.session_id.clone())
@@ -577,6 +588,21 @@ impl QaBrowserPanel {
         self.device = device;
         self.action_error = None;
         self.reset_preview(cx);
+    }
+
+    fn boot_device(&mut self, device: QaMobileDevice, cx: &mut Context<Self>) {
+        if self.pending_action.is_some()
+            || self.devices_error.is_some()
+            || is_device_running(&device)
+            || is_device_booting(&device)
+        {
+            return;
+        }
+        self.start_action(
+            BrowserCommand::BootDevice(device.platform, device.device_id),
+            PendingEdit::None,
+            cx,
+        );
     }
 
     fn can_input(&self) -> bool {
@@ -804,36 +830,101 @@ impl QaBrowserPanel {
 
     fn render_devices(&self, palette: &'static ThemePalette, cx: &mut Context<Self>) -> Div {
         let ready = self.pending_action.is_none();
+        let devices_ok = self.devices_error.is_none();
         let devices = self.devices.iter().enumerate().map(|(index, device)| {
-            let selected = self.device.as_ref().is_some_and(|current| {
-                current.platform == device.platform && current.device_id == device.device_id
-            });
-            let can_touch = device.can_touch && self.devices_error.is_none();
-            let capability = if can_touch {
-                "터치 가능"
-            } else {
-                "터치 불가"
-            };
+            let running = is_device_running(device);
+            let booting = is_device_booting(device);
+            let (glyph, state_label, state_tone) = device_state_badge(device);
+            let badge = status_pill(palette, glyph, state_label, state_tone);
+            let capability = device_capability_label(device, devices_ok);
+            let device = device.clone();
+            if running {
+                let selected = self.device.as_ref().is_some_and(|current| {
+                    current.platform == device.platform && current.device_id == device.device_id
+                });
+                let label = format!(
+                    "{} · {capability} · {}",
+                    device.platform.display_label(),
+                    device.name
+                );
+                return div().max_w_full().child(
+                    control(
+                        ("qa-browser-device", index),
+                        label,
+                        ready && devices_ok,
+                        selected,
+                        palette,
+                    )
+                    .child(badge)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if this.pending_action.is_none()
+                            && this.devices_error.is_none()
+                            && is_device_running(&device)
+                        {
+                            this.select_device(Some(device.clone()), cx);
+                            this.poll_frame();
+                            cx.notify();
+                        }
+                    })),
+                );
+            }
             let label = format!(
                 "{} · {capability} · {}",
                 device.platform.display_label(),
                 device.name
             );
-            let device = device.clone();
-            control(
-                ("qa-browser-device", index),
-                label,
-                ready && self.devices_error.is_none(),
-                selected,
-                palette,
-            )
-            .on_click(cx.listener(move |this, _, _, cx| {
-                if this.pending_action.is_none() && this.devices_error.is_none() {
-                    this.select_device(Some(device.clone()), cx);
-                    this.poll_frame();
-                    cx.notify();
-                }
-            }))
+            let boot_enabled = ready && devices_ok && !booting;
+            div()
+                .flex()
+                .items_center()
+                .gap_1()
+                .max_w_full()
+                .px_1p5()
+                .py_0p5()
+                .rounded(px(radius::SM))
+                .border_1()
+                .border_color(rgba(palette.line))
+                .bg(rgb(palette.s2))
+                .when_some(self.layout_probe.clone(), |el, probe| {
+                    el.on_children_prepainted(move |children, _, _| {
+                        if let Ok(mut map) = probe.lock() {
+                            if let Some(b) = children.first().copied() {
+                                map.insert(device_probe_key(index, 0), b);
+                            }
+                            if let Some(b) = children.get(1).copied() {
+                                map.insert(device_probe_key(index, 1), b);
+                            }
+                            if let Some(b) = children.get(2).copied() {
+                                map.insert(device_probe_key(index, 2), b);
+                            }
+                        }
+                    })
+                })
+                .child(badge)
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .truncate()
+                        .text_size(px(type_scale::XS2))
+                        .text_color(rgb(palette.fg2))
+                        .child(label),
+                )
+                .child(
+                    control(
+                        ("qa-browser-device-boot", index),
+                        "부팅",
+                        boot_enabled,
+                        false,
+                        palette,
+                    )
+                    .flex_shrink_0()
+                    .whitespace_nowrap()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.boot_device(device.clone(), cx);
+                    })),
+                )
         });
         let empty = self.devices.is_empty();
         div()
@@ -865,10 +956,29 @@ impl QaBrowserPanel {
                     .block()
                     .w_full()
                     .min_h_0()
-                    .max_h(px(60.0))
+                    .max_h(px(140.0))
                     .overflow_y_scroll()
                     .track_scroll(&self.device_scroll)
-                    .child(div().w_full().min_w_0().flex().flex_wrap().gap_1().children(devices)),
+                    .child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .flex()
+                            .flex_wrap()
+                            .gap_1()
+                            .when_some(self.layout_probe.clone(), |el, probe| {
+                                el.on_children_prepainted(move |children, _, _| {
+                                    if let Ok(mut map) = probe.lock() {
+                                        for (ix, bounds) in children.iter().copied().enumerate() {
+                                            if let Some(key) = device_row_probe_key(ix) {
+                                                map.insert(key, bounds);
+                                            }
+                                        }
+                                    }
+                                })
+                            })
+                            .children(devices),
+                    ),
             )
             .when(empty && self.devices_error.is_none(), |element| {
                 element.child(section_label("감지된 기기가 없어요.", palette))
@@ -1218,6 +1328,7 @@ impl Render for QaBrowserPanel {
         let top = div()
             .w_full()
             .min_w_0()
+            .min_h_0()
             .flex()
             .flex_col()
             .gap_2()
@@ -1286,6 +1397,69 @@ impl Render for QaBrowserPanel {
             .when(self.device.is_none() && self.session.is_some(), |panel| {
                 panel.child(self.render_diagnostics(palette, cx))
             })
+    }
+}
+
+fn device_row_probe_key(index: usize) -> Option<&'static str> {
+    match index {
+        0 => Some("qa-device-row-0"),
+        1 => Some("qa-device-row-1"),
+        2 => Some("qa-device-row-2"),
+        3 => Some("qa-device-row-3"),
+        _ => None,
+    }
+}
+
+fn device_probe_key(index: usize, child: usize) -> &'static str {
+    match (index, child) {
+        (2, 0) => "qa-device-row-2-badge",
+        (2, 1) => "qa-device-row-2-label",
+        (2, 2) => "qa-device-row-2-boot",
+        (3, 0) => "qa-device-row-3-badge",
+        (3, 1) => "qa-device-row-3-label",
+        (3, 2) => "qa-device-row-3-boot",
+        _ => "qa-device-row-other",
+    }
+}
+
+fn is_device_running(device: &QaMobileDevice) -> bool {
+    matches!(
+        device.state.trim().to_ascii_lowercase().as_str(),
+        "device" | "booted" | "ready"
+    )
+}
+
+fn is_device_booting(device: &QaMobileDevice) -> bool {
+    device.state.trim().eq_ignore_ascii_case("booting")
+}
+
+fn sort_mobile_devices(devices: &mut [QaMobileDevice]) {
+    devices.sort_by_key(|device| {
+        if is_device_running(device) {
+            0u8
+        } else if is_device_booting(device) {
+            1u8
+        } else {
+            2u8
+        }
+    });
+}
+
+fn device_state_badge(device: &QaMobileDevice) -> (&'static str, &'static str, StatusTone) {
+    if is_device_running(device) {
+        ("●", "실행 중", StatusTone::Done)
+    } else if is_device_booting(device) {
+        ("◐", "부팅 중", StatusTone::Running)
+    } else {
+        ("○", "종료됨", StatusTone::Idle)
+    }
+}
+
+fn device_capability_label(device: &QaMobileDevice, devices_ok: bool) -> &'static str {
+    if is_device_running(device) && device.can_touch && devices_ok {
+        "터치 가능"
+    } else {
+        "화면 보기 전용"
     }
 }
 
@@ -1388,6 +1562,69 @@ mod tests {
                 Some(rgb(palette.fg4).into())
             );
         }
+    }
+
+    #[test]
+    fn mobile_devices_sort_running_before_stopped_and_expose_clear_korean_labels() {
+        use desk_protocol::QaPlatform;
+
+        let mut devices = vec![
+            QaMobileDevice {
+                platform: QaPlatform::Android,
+                device_id: "avd:Medium_Phone".to_string(),
+                name: "Medium_Phone".to_string(),
+                state: "stopped".to_string(),
+                can_touch: false,
+            },
+            QaMobileDevice {
+                platform: QaPlatform::Ios,
+                device_id: "7224A642-4489-4042-9E66-212682FBA799".to_string(),
+                name: "AF-Chat-QA".to_string(),
+                state: "Shutdown".to_string(),
+                can_touch: false,
+            },
+            QaMobileDevice {
+                platform: QaPlatform::Android,
+                device_id: "emulator-5554".to_string(),
+                name: "Medium_Phone".to_string(),
+                state: "device".to_string(),
+                can_touch: true,
+            },
+            QaMobileDevice {
+                platform: QaPlatform::Ios,
+                device_id: "19AF7BC2-8C14-4D0D-B748-EE4A40D85366".to_string(),
+                name: "iPhone 18 Pro".to_string(),
+                state: "Booted".to_string(),
+                can_touch: false,
+            },
+            QaMobileDevice {
+                platform: QaPlatform::Ios,
+                device_id: "BOOTING-IOS-1".to_string(),
+                name: "iPhone 17".to_string(),
+                state: "Booting".to_string(),
+                can_touch: false,
+            },
+        ];
+        sort_mobile_devices(&mut devices);
+        let ids: Vec<&str> = devices.iter().map(|d| d.device_id.as_str()).collect();
+        assert_eq!(
+            ids,
+            [
+                "emulator-5554",
+                "19AF7BC2-8C14-4D0D-B748-EE4A40D85366",
+                "BOOTING-IOS-1",
+                "avd:Medium_Phone",
+                "7224A642-4489-4042-9E66-212682FBA799",
+            ]
+        );
+        assert_eq!(device_state_badge(&devices[0]).1, "실행 중");
+        assert_eq!(device_capability_label(&devices[0], true), "터치 가능");
+        assert_eq!(device_state_badge(&devices[1]).1, "실행 중");
+        assert_eq!(device_capability_label(&devices[1], true), "화면 보기 전용");
+        assert_eq!(device_state_badge(&devices[2]), ("◐", "부팅 중", StatusTone::Running));
+        assert!(is_device_booting(&devices[2]));
+        assert_eq!(device_state_badge(&devices[3]).1, "종료됨");
+        assert_eq!(device_state_badge(&devices[4]).1, "종료됨");
     }
 
     #[test]

@@ -40,6 +40,23 @@ const YAML_LINE_HEIGHT_PX: f32 = 18.0;
 
 actions!(desk_af_workflow_modal, [AfWorkflowModalPaste]);
 
+fn sanitize_workflow_save_error_ko(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let has_hangul = trimmed
+        .chars()
+        .any(|ch| ('\u{AC00}'..='\u{D7A3}').contains(&ch));
+    let looks_raw = trimmed.is_empty()
+        || !has_hangul
+        || trimmed.contains("HTTP ")
+        || trimmed.contains('{')
+        || trimmed.contains('}');
+    if looks_raw {
+        "기본 모델을 저장하지 못했습니다. 잠시 후 다시 시도해 주세요.".to_string()
+    } else {
+        format!("기본 모델을 저장하지 못했습니다: {trimmed}")
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum AfWorkflowTab {
     #[default]
@@ -100,6 +117,7 @@ pub struct AfWorkflowModalState {
     pub model_default_effort: Option<String>,
     pub model_default_steps: HashMap<String, AfStepModelOverride>,
     pub model_default_dirty: bool,
+    pub model_default_in_flight: usize,
     pub expected_sha256: Option<String>,
     pub active_tab: AfWorkflowTab,
     pub active_field: AfWorkflowInputField,
@@ -179,10 +197,45 @@ impl AfWorkflowModalState {
     }
 
     pub fn sync_workflow_defaults(&mut self, defaults: HashMap<String, AfWorkflowModelDefault>) {
+        if self.model_default_in_flight > 0 {
+            return;
+        }
         self.workflow_defaults = defaults;
         if !self.model_default_dirty {
             self.sync_model_default_draft_from_saved();
         }
+    }
+
+    pub fn apply_model_default_save_confirmed(
+        &mut self,
+        defaults: HashMap<String, AfWorkflowModelDefault>,
+        notice: String,
+    ) {
+        self.model_default_in_flight = self.model_default_in_flight.saturating_sub(1);
+        if self.model_default_in_flight > 0 {
+            return;
+        }
+        self.workflow_defaults = defaults;
+        if !self.model_default_dirty {
+            self.sync_model_default_draft_from_saved();
+        }
+        self.status_notice_ko = Some(notice);
+        self.error_notice_ko = None;
+    }
+
+    pub fn apply_model_default_save_error(
+        &mut self,
+        defaults: HashMap<String, AfWorkflowModelDefault>,
+        err: String,
+    ) {
+        self.model_default_in_flight = self.model_default_in_flight.saturating_sub(1);
+        self.error_notice_ko = Some(sanitize_workflow_save_error_ko(&err));
+        if self.model_default_in_flight > 0 {
+            return;
+        }
+        self.workflow_defaults = defaults;
+        self.model_default_dirty = true;
+        self.status_notice_ko = None;
     }
 
     pub fn selected_flow_default_key(&self) -> Option<String> {
@@ -272,6 +325,13 @@ impl AfWorkflowModalState {
             steps: self.model_default_steps.clone(),
         };
         resolve_effective_step_model_with_registry(&self.registry, Some(&draft), step_id)
+    }
+
+    pub fn saved_effective_step_model(&self, step_id: &str) -> EffectiveStepModel {
+        let saved = self
+            .selected_flow_default_key()
+            .and_then(|k| lookup_workflow_default(&self.workflow_defaults, &k));
+        resolve_effective_step_model_with_registry(&self.registry, saved, step_id)
     }
 
     pub fn effective_step_provider_id(&self, step_id: &str) -> String {
@@ -608,14 +668,14 @@ impl AfWorkflowModalState {
             self.model_default_effort = val.effort.clone();
             self.model_default_steps = val.steps.clone();
             self.workflow_defaults.insert(norm_key, val);
-            self.status_notice_ko = Some("이 흐름의 기본 모델을 저장했습니다.".to_string());
+            self.status_notice_ko = Some("저장 중...".to_string());
         } else {
             self.workflow_defaults.remove(&norm_key);
             self.model_default_provider = None;
             self.model_default_model = None;
             self.model_default_effort = None;
             self.model_default_steps.clear();
-            self.status_notice_ko = Some("이 흐름의 기본 모델을 초기화했습니다.".to_string());
+            self.status_notice_ko = Some("초기화 중...".to_string());
         }
         self.error_notice_ko = None;
         self.model_default_dirty = false;
@@ -640,8 +700,7 @@ impl AfWorkflowModalState {
                     self.workflow_defaults.insert(norm_key, val.clone());
                 }
             }
-            self.status_notice_ko =
-                Some("모든 작업 흐름에 기본 모델을 적용했습니다.".to_string());
+            self.status_notice_ko = Some("저장 중...".to_string());
         } else {
             for raw_key in keys {
                 let norm_key = normalize_workflow_default_key(raw_key);
@@ -653,8 +712,7 @@ impl AfWorkflowModalState {
             self.model_default_model = None;
             self.model_default_effort = None;
             self.model_default_steps.clear();
-            self.status_notice_ko =
-                Some("모든 작업 흐름의 기본 모델을 초기화했습니다.".to_string());
+            self.status_notice_ko = Some("초기화 중...".to_string());
         }
         self.error_notice_ko = None;
         self.model_default_dirty = false;
@@ -1557,6 +1615,8 @@ impl AfWorkflowModal {
     fn trigger_save_model_default(&mut self, cx: &mut Context<Self>) {
         match self.state.build_model_default_save_payload() {
             Ok((key, value)) => {
+                self.state.model_default_in_flight =
+                    self.state.model_default_in_flight.saturating_add(1);
                 (self.callbacks.on_save_model_default)(self.state.connection, key.clone(), value.clone());
                 self.state.apply_model_default_saved_locally(&key, value);
                 cx.notify();
@@ -1572,6 +1632,8 @@ impl AfWorkflowModal {
         let Some(key) = self.state.selected_flow_default_key() else {
             return;
         };
+        self.state.model_default_in_flight =
+            self.state.model_default_in_flight.saturating_add(1);
         (self.callbacks.on_save_model_default)(self.state.connection, key.clone(), None);
         self.state.apply_model_default_saved_locally(&key, None);
         cx.notify();
@@ -1579,6 +1641,8 @@ impl AfWorkflowModal {
 
     fn trigger_apply_all_model_defaults(&mut self, cx: &mut Context<Self>) {
         let (keys, value) = self.state.build_apply_all_model_defaults_payload();
+        self.state.model_default_in_flight =
+            self.state.model_default_in_flight.saturating_add(1);
         (self.callbacks.on_apply_all_model_defaults)(self.state.connection, keys.clone(), value.clone());
         self.state
             .apply_model_defaults_saved_all_locally(&keys, value);
@@ -3579,6 +3643,7 @@ impl AfWorkflowModal {
         );
         let on_refresh_models = Arc::clone(&self.callbacks.on_refresh_models);
         let refresh_provider = eff_provider.clone();
+        let (step_save_bg, step_save_fg) = primary_action_style(palette, !self.state.busy);
 
         let mut section = div()
             .w_full()
@@ -3600,26 +3665,59 @@ impl AfWorkflowModal {
                             .text_size(px(11.0))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(palette.fg))
-                            .child("단계별 모델 (기본값 재정의)"),
+                            .child("단계별 모델 (이 단계만 재정의)"),
                     )
                     .child(
                         div()
-                            .id("af-step-refresh-models")
-                            .px(px(8.0))
-                            .py(px(3.0))
-                            .rounded(px(radius::SM))
-                            .bg(rgb(palette.sunk))
-                            .hover(|s| s.bg(rgb(palette.s3)))
-                            .border_1()
-                            .border_color(rgba(palette.line))
-                            .text_size(px(10.5))
-                            .text_color(rgb(palette.fg2))
-                            .cursor_pointer()
-                            .on_click(move |_, _, _| {
-                                on_refresh_models(refresh_provider.clone());
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .when(self.state.model_default_dirty, |d| {
+                                d.child(
+                                    div()
+                                        .id("af-step-save-model-default")
+                                        .px(px(8.0))
+                                        .py(px(3.0))
+                                        .rounded(px(radius::SM))
+                                        .bg(step_save_bg)
+                                        .text_size(px(10.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(step_save_fg)
+                                        .whitespace_nowrap()
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.trigger_save_model_default(cx);
+                                        }))
+                                        .child("이 흐름만 저장"),
+                                )
                             })
-                            .child("새로고침"),
+                            .child(
+                                div()
+                                    .id("af-step-refresh-models")
+                                    .px(px(8.0))
+                                    .py(px(3.0))
+                                    .rounded(px(radius::SM))
+                                    .bg(rgb(palette.sunk))
+                                    .hover(|s| s.bg(rgb(palette.s3)))
+                                    .border_1()
+                                    .border_color(rgba(palette.line))
+                                    .text_size(px(10.5))
+                                    .text_color(rgb(palette.fg2))
+                                    .cursor_pointer()
+                                    .on_click(move |_, _, _| {
+                                        on_refresh_models(refresh_provider.clone());
+                                    })
+                                    .child("새로고침"),
+                            ),
                     ),
+            )
+            .child(
+                div()
+                    .text_size(px(10.5))
+                    .text_color(rgb(palette.fg3))
+                    .child(format!(
+                        "이 단계({sel_id})에만 다른 모델을 지정합니다. 다른 단계는 바꾸지 않으며 '이 흐름만 저장'으로 저장됩니다."
+                    )),
             );
 
         let step_for_reset = sel_id.clone();
@@ -3954,6 +4052,8 @@ impl AfWorkflowModal {
                                     })
                                     .child({
                                         let eff = self.state.effective_step_model(&node.id);
+                                        let saved_eff = self.state.saved_effective_step_model(&node.id);
+                                        let is_unsaved_change = eff != saved_eff;
                                         let eff_badge = AfWorkflowModelDefault {
                                             provider: eff.provider,
                                             model: eff.model,
@@ -3964,17 +4064,27 @@ impl AfWorkflowModal {
                                             &self.state.registry,
                                             &self.state.picker_providers,
                                         );
-                                        let (pill_label, pill_tone) = match (eff.inherited, eff_badge) {
-                                            (false, Some(label)) => {
-                                                (format!("개별 · {label}"), StatusTone::Running)
+                                        let (pill_label, pill_tone) = if is_unsaved_change {
+                                            let preview = match (eff.inherited, eff_badge) {
+                                                (false, Some(label)) => format!("저장 전 · 개별 · {label}"),
+                                                (false, None) => "저장 전 · 개별 모델".to_string(),
+                                                (true, Some(label)) => format!("저장 전 · 기본값 · {label}"),
+                                                (true, None) => "저장 전 · 기본값 따름".to_string(),
+                                            };
+                                            (preview, StatusTone::Needs)
+                                        } else {
+                                            match (eff.inherited, eff_badge) {
+                                                (false, Some(label)) => {
+                                                    (format!("개별 · {label}"), StatusTone::Running)
+                                                }
+                                                (false, None) => {
+                                                    ("개별 모델".to_string(), StatusTone::Running)
+                                                }
+                                                (true, Some(label)) => {
+                                                    (format!("기본값 · {label}"), StatusTone::Done)
+                                                }
+                                                (true, None) => ("기본값 따름".to_string(), StatusTone::Idle),
                                             }
-                                            (false, None) => {
-                                                ("개별 모델".to_string(), StatusTone::Running)
-                                            }
-                                            (true, Some(label)) => {
-                                                (format!("기본값 · {label}"), StatusTone::Done)
-                                            }
-                                            (true, None) => ("기본값 따름".to_string(), StatusTone::Idle),
                                         };
                                         status_pill(palette, "•", pill_label, pill_tone)
                                     }),
@@ -4714,7 +4824,15 @@ impl AfWorkflowModal {
                                 } else {
                                     StatusTone::Idle
                                 },
-                            )),
+                            ))
+                            .when(self.state.model_default_dirty, |d| {
+                                d.child(status_pill(
+                                    palette,
+                                    "•",
+                                    "미저장 변경",
+                                    StatusTone::Needs,
+                                ))
+                            }),
                     )
                     .child(
                         div()
@@ -4783,6 +4901,56 @@ impl AfWorkflowModal {
                                     .child("이 흐름만 저장"),
                             ),
                     ),
+            )
+            .child(
+                div()
+                    .text_size(px(10.5))
+                    .text_color(rgb(palette.fg3))
+                    .child("이 흐름의 모든 단계에 적용되는 기본 모델입니다. 특정 단계만 바꾸려면 위 '선택한 단계 설정'에서 지정하세요."),
+            )
+            .when_some(self.state.error_notice_ko.clone(), |d, err_msg| {
+                let (fg, bg, border) = palette.badge_colors(StatusTone::Failed);
+                d.child(
+                    div()
+                        .w_full()
+                        .px(px(8.0))
+                        .py(px(5.0))
+                        .rounded(px(radius::SM))
+                        .bg(bg)
+                        .border_1()
+                        .border_color(border)
+                        .text_size(px(11.0))
+                        .text_color(fg)
+                        .child(err_msg),
+                )
+            })
+            .when_some(
+                self.state
+                    .error_notice_ko
+                    .is_none()
+                    .then(|| self.state.status_notice_ko.clone())
+                    .flatten(),
+                |d, notice_msg| {
+                    let tone = if self.state.model_default_in_flight > 0 {
+                        StatusTone::Running
+                    } else {
+                        StatusTone::Done
+                    };
+                    let (fg, bg, border) = palette.badge_colors(tone);
+                    d.child(
+                        div()
+                            .w_full()
+                            .px(px(8.0))
+                            .py(px(5.0))
+                            .rounded(px(radius::SM))
+                            .bg(bg)
+                            .border_1()
+                            .border_color(border)
+                            .text_size(px(11.0))
+                            .text_color(fg)
+                            .child(notice_msg),
+                    )
+                },
             )
             .child(
                 div()
@@ -5600,5 +5768,187 @@ mod tests {
         ), None);
         assert!(saved_flush);
         assert!(!state.model_default_dirty);
+    }
+
+    #[test]
+    fn distinguishes_saved_vs_unsaved_step_models_and_guards_in_flight_save() {
+        let mut state = AfWorkflowModalState {
+            registry: desk_protocol::ProviderRegistry::new(vec![
+                desk_protocol::ProviderDescriptorDto {
+                    id: "claude".into(),
+                    display_name: "Claude".into(),
+                    aliases: vec![],
+                    enabled: true,
+                    setup_label: "Claude".into(),
+                    setup_subtitle: String::new(),
+                    login_command: None,
+                    login_deferred_to_session: false,
+                    manual_refresh_only: false,
+                    model_refresh: desk_protocol::ModelRefreshDto::Background,
+                    capabilities: desk_protocol::ProviderCapabilitiesDto::default(),
+                    cli_sync_supported: false,
+                    cli_sync_path: None,
+                    config_root: None,
+                },
+                desk_protocol::ProviderDescriptorDto {
+                    id: "agy".into(),
+                    display_name: "Antigravity".into(),
+                    aliases: vec!["antigravity".into()],
+                    enabled: true,
+                    setup_label: "Antigravity".into(),
+                    setup_subtitle: String::new(),
+                    login_command: None,
+                    login_deferred_to_session: false,
+                    manual_refresh_only: false,
+                    model_refresh: desk_protocol::ModelRefreshDto::Background,
+                    capabilities: desk_protocol::ProviderCapabilitiesDto::default(),
+                    cli_sync_supported: false,
+                    cli_sync_path: None,
+                    config_root: None,
+                },
+            ]),
+            project_id: "proj-1".into(),
+            builtins: vec![sample_builtin_item()],
+            ..Default::default()
+        };
+        state.load_composition_item(&state.builtins[0].clone());
+
+        assert_eq!(state.effective_step_model("work"), state.saved_effective_step_model("work"));
+        assert_eq!(state.effective_step_model("review"), state.saved_effective_step_model("review"));
+
+        state.select_step_provider("work", Some("agy"));
+        assert_ne!(state.effective_step_model("work"), state.saved_effective_step_model("work"));
+        assert_eq!(state.effective_step_model("review"), state.saved_effective_step_model("review"));
+        assert_eq!(state.effective_step_model("work").provider.as_deref(), Some("agy"));
+        assert_eq!(state.saved_effective_step_model("work").provider, None);
+
+        state.select_default_provider(Some("agy"));
+        assert_ne!(state.effective_step_model("review"), state.saved_effective_step_model("review"));
+        assert_eq!(state.saved_effective_step_model("review").provider, None);
+
+        let (key, payload) = state.build_model_default_save_payload().unwrap();
+        state.model_default_in_flight = 1;
+        state.apply_model_default_saved_locally(&key, payload.clone());
+        assert!(!state.model_default_dirty);
+        assert_eq!(state.status_notice_ko.as_deref(), Some("저장 중..."));
+
+        state.sync_workflow_defaults(HashMap::new());
+        assert_eq!(
+            state.workflow_defaults.get("core-stage1").and_then(|d| d.provider.as_deref()),
+            Some("agy")
+        );
+
+        let mut confirmed = HashMap::new();
+        confirmed.insert("core-stage1".to_string(), payload.unwrap());
+        state.apply_model_default_save_confirmed(confirmed, "이 흐름의 기본 모델을 저장했습니다.".into());
+        assert_eq!(state.model_default_in_flight, 0);
+        assert_eq!(state.effective_step_model("review"), state.saved_effective_step_model("review"));
+        assert_eq!(state.saved_effective_step_model("review").provider.as_deref(), Some("agy"));
+        assert_eq!(state.status_notice_ko.as_deref(), Some("이 흐름의 기본 모델을 저장했습니다."));
+
+        state.apply_model_default_save_error(HashMap::new(), "HTTP 500".into());
+        assert_eq!(state.model_default_in_flight, 0);
+        assert!(state.model_default_dirty);
+        assert!(state.workflow_defaults.is_empty());
+        let err_text = state.error_notice_ko.as_deref().unwrap_or("");
+        assert!(!err_text.contains("HTTP 500"));
+        assert!(err_text.contains("잠시 후 다시 시도해 주세요."));
+    }
+
+    #[test]
+    fn workflow_modal_back_to_back_model_default_saves_guard_until_last_settles() {
+        let make_desc = |id: &str, display_name: &str| desk_protocol::ProviderDescriptorDto {
+            id: id.to_string(),
+            display_name: display_name.to_string(),
+            aliases: Vec::new(),
+            enabled: true,
+            setup_label: display_name.to_string(),
+            setup_subtitle: String::new(),
+            login_command: None,
+            login_deferred_to_session: false,
+            manual_refresh_only: false,
+            model_refresh: desk_protocol::ModelRefreshDto::Background,
+            capabilities: desk_protocol::ProviderCapabilitiesDto::default(),
+            cli_sync_supported: false,
+            cli_sync_path: None,
+            config_root: None,
+        };
+        let mut state = AfWorkflowModalState {
+            registry: desk_protocol::ProviderRegistry::new(vec![
+                make_desc("codex", "Codex"),
+                make_desc("agy", "Antigravity"),
+            ]),
+            project_id: "proj-1".into(),
+            builtins: vec![sample_builtin_item()],
+            ..Default::default()
+        };
+        state.load_composition_item(&state.builtins[0].clone());
+
+        state.select_default_provider(Some("agy"));
+        let (key_a, payload_a) = state.build_model_default_save_payload().unwrap();
+        state.model_default_in_flight = state.model_default_in_flight.saturating_add(1);
+        state.apply_model_default_saved_locally(&key_a, payload_a.clone());
+        assert_eq!(state.model_default_in_flight, 1);
+        assert_eq!(state.status_notice_ko.as_deref(), Some("저장 중..."));
+
+        state.select_default_provider(Some("codex"));
+        let (key_b, payload_b) = state.build_model_default_save_payload().unwrap();
+        state.model_default_in_flight = state.model_default_in_flight.saturating_add(1);
+        state.apply_model_default_saved_locally(&key_b, payload_b.clone());
+        assert_eq!(state.model_default_in_flight, 2);
+        assert_eq!(state.status_notice_ko.as_deref(), Some("저장 중..."));
+
+        state.sync_workflow_defaults(HashMap::new());
+        assert_eq!(
+            state.workflow_defaults.get("core-stage1").and_then(|d| d.provider.as_deref()),
+            Some("codex")
+        );
+
+        let mut confirmed_a = HashMap::new();
+        confirmed_a.insert("core-stage1".to_string(), payload_a.unwrap());
+        state.apply_model_default_save_confirmed(confirmed_a, "이 흐름의 기본 모델을 저장했습니다.".into());
+        assert_eq!(state.model_default_in_flight, 1);
+        assert_eq!(state.status_notice_ko.as_deref(), Some("저장 중..."));
+        assert_eq!(
+            state.workflow_defaults.get("core-stage1").and_then(|d| d.provider.as_deref()),
+            Some("codex")
+        );
+
+        state.sync_workflow_defaults(HashMap::new());
+        assert_eq!(
+            state.workflow_defaults.get("core-stage1").and_then(|d| d.provider.as_deref()),
+            Some("codex")
+        );
+
+        let mut confirmed_b = HashMap::new();
+        confirmed_b.insert("core-stage1".to_string(), payload_b.unwrap());
+        state.apply_model_default_save_confirmed(confirmed_b.clone(), "이 흐름의 기본 모델을 저장했습니다.".into());
+        assert_eq!(state.model_default_in_flight, 0);
+        assert_eq!(state.status_notice_ko.as_deref(), Some("이 흐름의 기본 모델을 저장했습니다."));
+        assert_eq!(
+            state.workflow_defaults.get("core-stage1").and_then(|d| d.provider.as_deref()),
+            Some("codex")
+        );
+
+        state.select_default_provider(Some("agy"));
+        let (key_c, payload_c) = state.build_model_default_save_payload().unwrap();
+        state.model_default_in_flight = state.model_default_in_flight.saturating_add(1);
+        state.apply_model_default_saved_locally(&key_c, payload_c);
+        state.apply_model_default_save_error(
+            confirmed_b,
+            "Desk 서버에 연결되지 않았습니다.".into(),
+        );
+        assert_eq!(state.model_default_in_flight, 0);
+        assert!(state.model_default_dirty);
+        assert_eq!(state.status_notice_ko, None);
+        assert!(state
+            .error_notice_ko
+            .as_deref()
+            .unwrap_or("")
+            .contains("Desk 서버에 연결되지 않았습니다."));
+        assert_eq!(
+            state.workflow_defaults.get("core-stage1").and_then(|d| d.provider.as_deref()),
+            Some("codex")
+        );
     }
 }

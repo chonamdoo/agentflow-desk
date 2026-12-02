@@ -43,12 +43,14 @@ enum InspectorBody {
     Workspace,
     Empty,
     Browser,
+    Workbench,
 }
 
 impl InspectorTab {
     fn body(self, no_workspace: bool) -> InspectorBody {
         match self {
-            Self::Browser | Self::Workbench => InspectorBody::Browser,
+            Self::Browser => InspectorBody::Browser,
+            Self::Workbench => InspectorBody::Workbench,
             _ if no_workspace => InspectorBody::Empty,
             _ => InspectorBody::Workspace,
         }
@@ -1777,6 +1779,15 @@ impl Render for DiffPane {
                     .flex_col()
                     .overflow_hidden()
                     .child(self.browser.clone()),
+                InspectorBody::Workbench => div()
+                    .flex_1()
+                    .min_h_0()
+                    .min_w_0()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .overflow_hidden()
+                    .child(self.workbench_git.clone()),
                 _ => div()
                     .flex_1()
                     .min_h_0()
@@ -4645,8 +4656,8 @@ mod tests {
         let empty = has_no_workspace_state(false, false, false, false, false);
         assert_eq!(InspectorTab::Browser.body(empty), InspectorBody::Browser);
         assert_eq!(InspectorTab::Browser.body(!empty), InspectorBody::Browser);
-        assert_eq!(InspectorTab::Workbench.body(empty), InspectorBody::Browser);
-        assert_eq!(InspectorTab::Workbench.body(!empty), InspectorBody::Browser);
+        assert_eq!(InspectorTab::Workbench.body(empty), InspectorBody::Workbench);
+        assert_eq!(InspectorTab::Workbench.body(!empty), InspectorBody::Workbench);
         for tab in [InspectorTab::Files, InspectorTab::Changes] {
             assert_eq!(tab.body(empty), InspectorBody::Empty);
             assert_eq!(tab.body(!empty), InspectorBody::Workspace);

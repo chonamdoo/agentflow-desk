@@ -19,7 +19,9 @@ use desk_protocol::{
     BotChannelBindingMode, BotChatMessage, BotImportPreviewResponse, BotIntegrationRecord,
     BotLinkPreviewRequest, BotPatchRequest, BotProviderBinding, BotProviderPreference,
     BotRoutineSummary, BotRunSummary, BotSummary, BotTemplatePreviewRequest, BotTemplatesResponse,
-    ConnectionState, CreateBotRequest, CreateBotRoutineRequest, CreateBotWorkflowRequest,
+    ActiveComputerSessionDto, ComputerStatusDto, ConnectionState, CreateBotRequest,
+    CreateBotRoutineRequest,
+    CreateBotWorkflowRequest,
     CreateProviderAccountRequest, CreateQaRequestBody, CreateRoomRequest, DeskClient, DeskConfig,
     DeskError, DeskState, DiffResult, DiffScope, DiscoveredDesk, ExternalConnectorKind,
     ExternalConnectorStatus, FactorySettings, GenUiBlock, GitHubConnectionResponse, HostMode,
@@ -521,6 +523,13 @@ pub enum BackendMsg {
         project_id: String,
         result: Result<Box<AfSaveCompositionOutcome>, String>,
     },
+    AfWorkflowModelDefaultsPatched {
+        connection: u64,
+        keys: Vec<String>,
+        default: Option<crate::af_workflow_codec::AfWorkflowModelDefault>,
+        apply_all: bool,
+        result: Result<(), String>,
+    },
     AfCompositionDeleted {
         project_id: String,
         result: Result<String, String>,
@@ -566,6 +575,10 @@ pub enum BackendMsg {
     SecretActionDone(Result<String, String>),
     KillSwitchUpdated { request: crate::ui_components::factory_stop::FactoryRequest, response: Option<KillSwitchResponse> },
     AfStateLoaded(Result<AfState, String>),
+    ComputerStatusLoaded(Result<ComputerStatusDto, String>),
+    ComputerPermissionsActionDone(Result<String, String>),
+    BotComputerActionDone(Result<String, String>),
+    BotComputerStreamUpdate(ActiveComputerSessionDto),
     UpdatesStatusLoaded(Result<UpdateStatusResponse, String>),
     UpdateNotesLoaded(Result<UpdateNotesResponse, String>),
     UpdateActionDone(Result<String, String>),
@@ -640,6 +653,7 @@ impl BackendMsg {
             | Self::ProvidersUpdated { connection: generation, .. }
             | Self::AfCompositionsUpdated { connection: generation, .. }
             | Self::AfCompositionsLoaded { connection: generation, .. }
+            | Self::AfWorkflowModelDefaultsPatched { connection: generation, .. }
             | Self::DismissAccountLoginCommand(generation, _) => *generation != current,
             _ => false,
         }
@@ -775,6 +789,7 @@ pub struct BackendController {
     active_bot_model_patches: Arc<Mutex<HashMap<String, usize>>>,
     last_bot_patch_completed_at: Arc<Mutex<HashMap<String, Instant>>>,
     last_bot_model_patch_completed_at: Arc<Mutex<HashMap<String, Instant>>>,
+    computer_stream_slot: Arc<Mutex<Option<(String, u64, tokio::task::JoinHandle<()>)>>>,
 }
 
 fn increment_bot_patch_counter(map: &Arc<Mutex<HashMap<String, usize>>>, bot_id: &str) {
@@ -984,6 +999,7 @@ impl BackendController {
         let active_bot_model_patches = Arc::new(Mutex::new(HashMap::new()));
         let last_bot_patch_completed_at = Arc::new(Mutex::new(HashMap::new()));
         let last_bot_model_patch_completed_at = Arc::new(Mutex::new(HashMap::new()));
+        let computer_stream_slot = Arc::new(Mutex::new(None));
 
         Self {
             runtime,
@@ -1009,6 +1025,7 @@ impl BackendController {
             active_bot_model_patches,
             last_bot_patch_completed_at,
             last_bot_model_patch_completed_at,
+            computer_stream_slot,
         }
     }
 
@@ -2101,6 +2118,8 @@ impl BackendController {
             return;
         };
         let tx = self.ui_tx.clone();
+        let rt_slot = self.realtime_slot.clone();
+        let active_connection = self.realtime_gen.clone();
         self.runtime.spawn(async move {
             turn.wait().await;
             let res = client
@@ -2108,7 +2127,69 @@ impl BackendController {
                 .await
                 .map(|_| ())
                 .map_err(|e| e.to_string());
+            if res.is_ok() {
+                refresh_connection_snapshot(
+                    &client,
+                    &rt_slot,
+                    &tx,
+                    Some((&active_connection, generation)),
+                )
+                .await;
+            }
             let _ = tx.send(BackendMsg::ProviderAccountActionResult(generation, request, res)).await;
+        });
+    }
+
+    pub fn save_af_workflow_model_defaults(
+        &self,
+        generation: u64,
+        keys: Vec<String>,
+        default: Option<crate::af_workflow_codec::AfWorkflowModelDefault>,
+        apply_all: bool,
+        patch: serde_json::Value,
+    ) {
+        let Some((client, _request, mut turn)) =
+            self.ordered_settings_client(generation, None)
+        else {
+            let _ = self
+                .ui_tx
+                .try_send(BackendMsg::AfWorkflowModelDefaultsPatched {
+                    connection: generation,
+                    keys,
+                    default,
+                    apply_all,
+                    result: Err("Desk 서버에 연결되지 않았습니다.".to_string()),
+                });
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        let rt_slot = self.realtime_slot.clone();
+        let active_connection = self.realtime_gen.clone();
+        self.runtime.spawn(async move {
+            turn.wait().await;
+            let res = client
+                .patch_settings(&patch)
+                .await
+                .map(|_| ())
+                .map_err(|e| e.to_string());
+            if res.is_ok() {
+                refresh_connection_snapshot(
+                    &client,
+                    &rt_slot,
+                    &tx,
+                    Some((&active_connection, generation)),
+                )
+                .await;
+            }
+            let _ = tx
+                .send(BackendMsg::AfWorkflowModelDefaultsPatched {
+                    connection: generation,
+                    keys,
+                    default,
+                    apply_all,
+                    result: res,
+                })
+                .await;
         });
     }
 
@@ -2551,6 +2632,206 @@ impl BackendController {
             let res = client.get_af_state().await.map_err(|e| e.to_string());
             let _ = tx.send(BackendMsg::AfStateLoaded(res)).await;
         });
+    }
+
+    pub fn refresh_computer_status(&self) {
+        let Some(client) = self.current_desk_client() else {
+            let _ = self
+                .ui_tx
+                .try_send(BackendMsg::ComputerStatusLoaded(Err(
+                    "Desk 서버에 연결되지 않았습니다.".to_string(),
+                )));
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let res = client.get_computer_status().await.map_err(|e| e.to_string());
+            let _ = tx.send(BackendMsg::ComputerStatusLoaded(res)).await;
+        });
+    }
+
+    pub fn open_computer_permissions(&self, pane: String) {
+        let Some(client) = self.current_desk_client() else {
+            let _ = self
+                .ui_tx
+                .try_send(BackendMsg::ComputerPermissionsActionDone(Err(
+                    "Desk 서버에 연결되지 않았습니다.".to_string(),
+                )));
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let res = match client.open_computer_permissions(&pane).await {
+                Ok(_) => {
+                    if let Ok(status) = client.get_computer_status().await {
+                        let _ = tx.send(BackendMsg::ComputerStatusLoaded(Ok(status))).await;
+                    }
+                    let msg = match pane.as_str() {
+                        "accessibility" => "손쉬운 사용 설정 화면을 열었습니다.",
+                        "screen_recording" => "화면 기록 설정 화면을 열었습니다.",
+                        _ => "시스템 설정 화면을 열었습니다.",
+                    };
+                    Ok(msg.to_string())
+                }
+                Err(_) => Err(
+                    "시스템 설정 화면을 열지 못했습니다. macOS 시스템 설정에서 직접 확인해 주세요."
+                        .to_string(),
+                ),
+            };
+            let _ = tx.send(BackendMsg::ComputerPermissionsActionDone(res)).await;
+        });
+    }
+
+    pub fn reset_computer_permissions(&self) {
+        let Some(client) = self.current_desk_client() else {
+            let _ = self
+                .ui_tx
+                .try_send(BackendMsg::ComputerPermissionsActionDone(Err(
+                    "Desk 서버에 연결되지 않았습니다.".to_string(),
+                )));
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let res = match client.reset_computer_permissions("all").await {
+                Ok(_) => {
+                    if let Ok(status) = client.get_computer_status().await {
+                        let _ = tx.send(BackendMsg::ComputerStatusLoaded(Ok(status))).await;
+                    }
+                    Ok("컴퓨터 제어 권한을 초기화했습니다. 권한을 다시 허용해 주세요.".to_string())
+                }
+                Err(_) => Err("권한 초기화에 실패했습니다. 잠시 후 다시 시도해 주세요.".to_string()),
+            };
+            let _ = tx.send(BackendMsg::ComputerPermissionsActionDone(res)).await;
+        });
+    }
+
+    pub fn set_bot_computer_takeover(&self, bot_id: String, mode: String) {
+        let Some(client) = self.current_desk_client() else {
+            let _ = self
+                .ui_tx
+                .try_send(BackendMsg::BotComputerActionDone(Err(
+                    "Desk 서버에 연결되지 않았습니다.".to_string(),
+                )));
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let res = match client.set_bot_computer_takeover(&bot_id, &mode).await {
+                Ok(_) => {
+                    if let Ok(status) = client.get_computer_status().await {
+                        let _ = tx.send(BackendMsg::ComputerStatusLoaded(Ok(status))).await;
+                    }
+                    let msg = match mode.as_str() {
+                        "user_takeover" => "직접 제어로 전환했습니다.",
+                        "release_to_bot" => "봇에게 컴퓨터 제어를 돌려주었습니다.",
+                        "stop" => "컴퓨터 제어를 중단했습니다.",
+                        _ => "컴퓨터 제어 상태를 업데이트했습니다.",
+                    };
+                    Ok(msg.to_string())
+                }
+                Err(_) => Err("컴퓨터 제어 상태를 바꾸지 못했습니다.".to_string()),
+            };
+            let _ = tx.send(BackendMsg::BotComputerActionDone(res)).await;
+        });
+    }
+
+    pub fn stop_bot_computer(&self, bot_id: String) {
+        let Some(client) = self.current_desk_client() else {
+            let _ = self
+                .ui_tx
+                .try_send(BackendMsg::BotComputerActionDone(Err(
+                    "Desk 서버에 연결되지 않았습니다.".to_string(),
+                )));
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let res = match client.stop_bot_computer(&bot_id).await {
+                Ok(_) => {
+                    if let Ok(status) = client.get_computer_status().await {
+                        let _ = tx.send(BackendMsg::ComputerStatusLoaded(Ok(status))).await;
+                    }
+                    Ok("컴퓨터 제어를 즉시 중단했습니다.".to_string())
+                }
+                Err(_) => Err("컴퓨터 제어 중단에 실패했습니다.".to_string()),
+            };
+            let _ = tx.send(BackendMsg::BotComputerActionDone(res)).await;
+        });
+    }
+
+    pub fn sync_bot_computer_stream(&self, target_bot_id: Option<String>) {
+        let target_bot = target_bot_id
+            .map(|id| id.trim().to_string())
+            .filter(|id| !id.is_empty());
+        let client_opt = self.current_desk_client();
+        let conn_gen = self.realtime_gen.load(Ordering::Acquire);
+
+        let mut guard = self
+            .computer_stream_slot
+            .lock()
+            .expect("computer stream slot");
+
+        let should_keep = match (&target_bot, client_opt.as_ref(), guard.as_ref()) {
+            (Some(want_id), Some(_), Some((cur_id, cur_gen, handle))) => {
+                cur_id == want_id && *cur_gen == conn_gen && !handle.is_finished()
+            }
+            (None, _, None) => true,
+            _ => false,
+        };
+        if should_keep {
+            return;
+        }
+
+        if let Some((_, _, old_handle)) = guard.take() {
+            old_handle.abort();
+        }
+
+        let (Some(bot_id), Some(client)) = (target_bot, client_opt) else {
+            return;
+        };
+
+        let tx = self.ui_tx.clone();
+        let generation = self.realtime_gen.clone();
+        let stream_bot = bot_id.clone();
+        let handle = self.runtime.spawn(async move {
+            let mut backoff_ms = 1_000u64;
+            loop {
+                if generation.load(Ordering::Acquire) != conn_gen {
+                    break;
+                }
+                match client.open_bot_computer_stream(&stream_bot).await {
+                    Ok(mut sse) => {
+                        backoff_ms = 1_000;
+                        loop {
+                            if generation.load(Ordering::Acquire) != conn_gen {
+                                return;
+                            }
+                            match sse.next_event().await {
+                                Ok(Some(event)) => {
+                                    if tx
+                                        .send(BackendMsg::BotComputerStreamUpdate(
+                                            event.to_session(),
+                                        ))
+                                        .await
+                                        .is_err()
+                                    {
+                                        return;
+                                    }
+                                }
+                                Ok(None) | Err(_) => break,
+                            }
+                        }
+                    }
+                    Err(DeskError::SessionRevoked | DeskError::InvalidConfig(_)) => break,
+                    Err(DeskError::HttpStatus { status: 401 | 403 | 404, .. }) => break,
+                    Err(_) => {}
+                }
+                tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+                backoff_ms = (backoff_ms * 2).min(5_000);
+            }
+        });
+        *guard = Some((bot_id, conn_gen, handle));
     }
 
     pub fn refresh_updates(&self, refresh: bool) {
@@ -3886,11 +4167,14 @@ impl BackendController {
         });
     }
 
-    pub fn delete_bot_routine(&self, bot_id: String, routine_id: String) {
+    pub fn delete_bot_routine(&self, bot_id: String, routine_id: String, from_modal: bool) {
         let Some(client) = self.client_slot.lock().expect("client").clone() else {
-            let _ = self.ui_tx.try_send(BackendMsg::BotsActionResult(Err(
-                "Desk 서버에 연결되지 않았습니다.".to_string(),
-            )));
+            let err = "Desk 서버에 연결되지 않았습니다.".to_string();
+            if from_modal {
+                let _ = self.ui_tx.try_send(BackendMsg::RoutineSaved(Err(err)));
+            } else {
+                let _ = self.ui_tx.try_send(BackendMsg::BotsActionResult(Err(err)));
+            }
             return;
         };
         let tx = self.ui_tx.clone();
@@ -3899,7 +4183,13 @@ impl BackendController {
                 Ok(_) => fetch_and_emit_bot_scope(&client, &bot_id, &tx).await,
                 Err(err) => Err(format_automation_api_error_ko(&err)),
             };
-            let _ = tx.send(BackendMsg::BotsActionResult(res)).await;
+            if from_modal {
+                let _ = tx
+                    .send(BackendMsg::RoutineSaved(res.map(|()| routine_id)))
+                    .await;
+            } else {
+                let _ = tx.send(BackendMsg::BotsActionResult(res)).await;
+            }
         });
     }
 
@@ -4289,27 +4579,41 @@ impl BackendController {
         let tx = self.ui_tx.clone();
         self.runtime.spawn(async move {
             let _ = fetch_and_emit_bot_scope(&client, &bot_id, &tx).await;
-            match client.get_bot_detail(&bot_id).await {
+            let routine_res = match client.get_bot_detail(&bot_id).await {
                 Ok(detail) => {
                     if let Some(routine) = detail
                         .routines
                         .into_iter()
                         .find(|r| r.routine_id == routine_id)
                     {
-                        let _ = tx
-                            .send(BackendMsg::OpenRoutineModal {
-                                bot_id,
-                                routine: Some(routine),
-                            })
-                            .await;
+                        Ok(Some(routine))
                     } else {
-                        let _ = tx
-                            .send(BackendMsg::BotsActionResult(Err(
-                                "선택한 스케줄 루틴을 찾을 수 없습니다. 새로고침해 주세요."
-                                    .to_string(),
-                            )))
-                            .await;
+                        match client.list_bot_routines(&bot_id).await {
+                            Ok(routines) => Ok(routines
+                                .into_iter()
+                                .find(|r| r.routine_id == routine_id)),
+                            Err(err) => Err(err),
+                        }
                     }
+                }
+                Err(err) => Err(err),
+            };
+            match routine_res {
+                Ok(Some(routine)) => {
+                    let _ = tx
+                        .send(BackendMsg::OpenRoutineModal {
+                            bot_id,
+                            routine: Some(routine),
+                        })
+                        .await;
+                }
+                Ok(None) => {
+                    let _ = tx
+                        .send(BackendMsg::BotsActionResult(Err(
+                            "선택한 스케줄 루틴을 찾을 수 없습니다. 새로고침해 주세요."
+                                .to_string(),
+                        )))
+                        .await;
                 }
                 Err(err) => {
                     let _ = tx
@@ -5557,6 +5861,14 @@ impl BackendController {
             self.realtime_gen.fetch_add(1, Ordering::AcqRel);
             slot.take();
         }
+        if let Some((_, _, handle)) = self
+            .computer_stream_slot
+            .lock()
+            .expect("computer stream slot")
+            .take()
+        {
+            handle.abort();
+        }
         if let Some(handle) = self.realtime_slot.lock().expect("realtime slot").take() {
             self.runtime.spawn(async move {
                 handle.shutdown().await;
@@ -5569,6 +5881,11 @@ impl BackendController {
 
 impl Drop for BackendController {
     fn drop(&mut self) {
+        if let Ok(mut guard) = self.computer_stream_slot.lock()
+            && let Some((_, _, handle)) = guard.take()
+        {
+            handle.abort();
+        }
         self.shutdown_remote_tunnel();
         self.shutdown_managed_server();
     }
@@ -7843,6 +8160,245 @@ mod tests {
                 assert_eq!(modal.workflow_defaults[id].provider.as_deref(), Some("codex"));
                 assert!(modal.model_default_dirty);
                 assert_eq!(modal.model_default_provider.as_deref(), Some("agy"));
+            }).await.unwrap();
+        });
+    }
+
+    #[test]
+    fn save_af_workflow_model_defaults_patches_settings_refreshes_snapshot_and_notifies() {
+        let runtime = Arc::new(tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap());
+        let (tx, rx) = async_channel::unbounded();
+        let backend = BackendController::new(runtime.clone(), tx);
+        runtime.block_on(async {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let addr = server.local_addr().unwrap();
+                let client = DeskClient::new(
+                    DeskConfig::new(format!("http://{addr}"), "t".repeat(32)).unwrap(),
+                )
+                .unwrap();
+                let connection = install_desk_client(&backend.client_slot, &backend.realtime_gen, &client);
+                let default = crate::af_workflow_codec::AfWorkflowModelDefault {
+                    provider: Some("agy".into()),
+                    model: Some("gemini-4-neon-high".into()),
+                    effort: None,
+                    steps: HashMap::new(),
+                };
+                let patch = serde_json::json!({
+                    "af": {
+                        "workflowDefaults": {
+                            "core-stage1": {
+                                "provider": "agy",
+                                "model": "gemini-4-neon-high",
+                                "effort": null
+                            }
+                        }
+                    }
+                });
+                backend.save_af_workflow_model_defaults(
+                    connection,
+                    vec!["core-stage1".into()],
+                    Some(default.clone()),
+                    false,
+                    patch.clone(),
+                );
+                let (patch_stream, body) = settings_http(&server, "PATCH /api/settings").await;
+                assert_eq!(body, patch);
+                settings_reply(patch_stream, "200 OK", "{}").await;
+
+                let (snap_stream, _) = settings_http(&server, "GET /api/snapshot").await;
+                settings_reply(snap_stream, "200 OK", r#"{"seq":1,"projects":[],"sessions":[],"inbox":[]}"#).await;
+
+                let mut got_patched = false;
+                for _ in 0..4 {
+                    let msg = rx.recv().await.unwrap();
+                    if let BackendMsg::AfWorkflowModelDefaultsPatched {
+                        connection: msg_conn,
+                        keys,
+                        default: msg_default,
+                        apply_all,
+                        result,
+                    } = msg
+                    {
+                        assert_eq!(msg_conn, connection);
+                        assert_eq!(keys, vec!["core-stage1".to_string()]);
+                        assert_eq!(msg_default, Some(default.clone()));
+                        assert!(!apply_all);
+                        assert!(result.is_ok());
+                        got_patched = true;
+                        break;
+                    }
+                }
+                assert!(got_patched, "expected AfWorkflowModelDefaultsPatched message");
+            }).await.unwrap();
+        });
+    }
+
+    #[test]
+    fn save_af_workflow_model_defaults_fails_fast_when_disconnected_or_stale() {
+        let runtime = Arc::new(tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap());
+        let (tx, rx) = async_channel::unbounded();
+        let backend = BackendController::new(runtime.clone(), tx);
+        let default = crate::af_workflow_codec::AfWorkflowModelDefault {
+            provider: Some("agy".into()),
+            model: Some("gemini-4-neon-high".into()),
+            effort: None,
+            steps: HashMap::new(),
+        };
+        let patch = serde_json::json!({
+            "af": {
+                "workflowDefaults": {
+                    "core-stage1": {
+                        "provider": "agy",
+                        "model": "gemini-4-neon-high"
+                    }
+                }
+            }
+        });
+
+        backend.save_af_workflow_model_defaults(
+            1,
+            vec!["core-stage1".into()],
+            Some(default.clone()),
+            false,
+            patch.clone(),
+        );
+        match rx.try_recv().expect("expected disconnected fail-fast msg") {
+            BackendMsg::AfWorkflowModelDefaultsPatched {
+                connection,
+                keys,
+                default: msg_default,
+                apply_all,
+                result,
+            } => {
+                assert_eq!(connection, 1);
+                assert_eq!(keys, vec!["core-stage1".to_string()]);
+                assert_eq!(msg_default, Some(default.clone()));
+                assert!(!apply_all);
+                assert_eq!(
+                    result.unwrap_err(),
+                    "Desk 서버에 연결되지 않았습니다."
+                );
+            }
+            _ => panic!("unexpected backend message"),
+        }
+
+        let client = DeskClient::new(
+            DeskConfig::new("http://127.0.0.1:1".to_string(), "t".repeat(32)).unwrap(),
+        )
+        .unwrap();
+        let active_connection = install_desk_client(&backend.client_slot, &backend.realtime_gen, &client);
+        let stale_connection = active_connection + 1;
+
+        backend.save_af_workflow_model_defaults(
+            stale_connection,
+            vec!["core-stage1".into()],
+            Some(default),
+            true,
+            patch,
+        );
+        match rx.try_recv().expect("expected stale-generation fail-fast msg") {
+            BackendMsg::AfWorkflowModelDefaultsPatched {
+                connection,
+                apply_all,
+                result,
+                ..
+            } => {
+                assert_eq!(connection, stale_connection);
+                assert!(apply_all);
+                assert_eq!(
+                    result.unwrap_err(),
+                    "Desk 서버에 연결되지 않았습니다."
+                );
+            }
+            _ => panic!("unexpected backend message"),
+        }
+    }
+
+    #[test]
+    fn save_af_workflow_model_defaults_serializes_back_to_back_saves_across_snapshot_and_notify() {
+        let runtime = Arc::new(tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap());
+        let (tx, rx) = async_channel::unbounded();
+        let backend = BackendController::new(runtime.clone(), tx);
+        runtime.block_on(async {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let addr = server.local_addr().unwrap();
+                let client = DeskClient::new(
+                    DeskConfig::new(format!("http://{addr}"), "t".repeat(32)).unwrap(),
+                )
+                .unwrap();
+                let connection = install_desk_client(&backend.client_slot, &backend.realtime_gen, &client);
+
+                let first_default = crate::af_workflow_codec::AfWorkflowModelDefault {
+                    provider: Some("agy".into()),
+                    model: Some("gemini-4-neon-high".into()),
+                    effort: None,
+                    steps: HashMap::new(),
+                };
+                let first_patch = serde_json::json!({
+                    "af": { "workflowDefaults": { "core-stage1": { "provider": "agy" } } }
+                });
+                let second_default = crate::af_workflow_codec::AfWorkflowModelDefault {
+                    provider: Some("codex".into()),
+                    model: Some("gpt-6.1-sol".into()),
+                    effort: Some("high".into()),
+                    steps: HashMap::new(),
+                };
+                let second_patch = serde_json::json!({
+                    "af": { "workflowDefaults": { "core-stage1": { "provider": "codex" } } }
+                });
+
+                backend.save_af_workflow_model_defaults(
+                    connection,
+                    vec!["core-stage1".into()],
+                    Some(first_default.clone()),
+                    false,
+                    first_patch.clone(),
+                );
+                backend.save_af_workflow_model_defaults(
+                    connection,
+                    vec!["core-stage1".into()],
+                    Some(second_default.clone()),
+                    false,
+                    second_patch.clone(),
+                );
+
+                let (patch_a, body_a) = settings_http(&server, "PATCH /api/settings").await;
+                assert_eq!(body_a, first_patch);
+                settings_reply(patch_a, "200 OK", "{}").await;
+
+                let (snap_a, _) = settings_http(&server, "GET /api/snapshot").await;
+                settings_reply(snap_a, "200 OK", r#"{"seq":1,"projects":[],"sessions":[],"inbox":[]}"#).await;
+
+                let mut seen_a = false;
+                for _ in 0..4 {
+                    if let BackendMsg::AfWorkflowModelDefaultsPatched { default, result, .. } = rx.recv().await.unwrap() {
+                        assert!(result.is_ok());
+                        assert_eq!(default, Some(first_default.clone()));
+                        seen_a = true;
+                        break;
+                    }
+                }
+                assert!(seen_a, "expected first AfWorkflowModelDefaultsPatched before second save");
+
+                let (patch_b, body_b) = settings_http(&server, "PATCH /api/settings").await;
+                assert_eq!(body_b, second_patch);
+                settings_reply(patch_b, "200 OK", "{}").await;
+
+                let (snap_b, _) = settings_http(&server, "GET /api/snapshot").await;
+                settings_reply(snap_b, "200 OK", r#"{"seq":2,"projects":[],"sessions":[],"inbox":[]}"#).await;
+
+                let mut seen_b = false;
+                for _ in 0..4 {
+                    if let BackendMsg::AfWorkflowModelDefaultsPatched { default, result, .. } = rx.recv().await.unwrap() {
+                        assert!(result.is_ok());
+                        assert_eq!(default, Some(second_default.clone()));
+                        seen_b = true;
+                        break;
+                    }
+                }
+                assert!(seen_b, "expected second AfWorkflowModelDefaultsPatched");
             }).await.unwrap();
         });
     }

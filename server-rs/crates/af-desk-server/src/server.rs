@@ -35,6 +35,7 @@ use crate::body_limit::{ATTACHMENT_API_BODY_LIMIT_BYTES, resolve_api_body_limit}
 use crate::boot_hold::{
     StartupPlan, StartupStep, boot_hold_response, is_boot_hold_blocked_start_path,
 };
+use crate::computer_use::ComputerUseManager;
 use crate::config::{Config, HostMode};
 use crate::http1::{
     BoxBody, ChunkSizeTracker, ChunkSizeWatch, HEADER_READ_TIMEOUT, MAX_HEADER_BYTES, MAX_HEADERS,
@@ -92,6 +93,7 @@ pub struct ServerState {
     pub batch2_state: Arc<Batch2State>,
     pub batch3_state: Arc<Batch3State>,
     pub batch4_state: Arc<Batch4State>,
+    pub computer_use: Arc<ComputerUseManager>,
     pub model_discovery: Arc<ModelDiscoveryCache>,
     pub tailscale_serve: Arc<TailscaleServeManager>,
     pub publish_credential: Option<Arc<PublishCredentialHandle>>,
@@ -241,6 +243,7 @@ impl ServerState {
         let batch2_state = Arc::new(Batch2State::default());
         let batch3_state = Arc::new(Batch3State::default());
         let batch4_state = Arc::new(Batch4State::default());
+        let computer_use = Arc::clone(&batch4_state.computer_use);
         let model_discovery = Arc::new(match isolated_discovery {
             Some((home, bin_dir, disable_live)) => ModelDiscoveryCache::new_with_isolation(
                 data_dir.as_deref(),
@@ -385,6 +388,7 @@ impl ServerState {
             batch2_state,
             batch3_state,
             batch4_state,
+            computer_use,
             model_discovery,
             tailscale_serve,
             publish_credential,
@@ -606,6 +610,10 @@ impl RunningServer {
 
     pub fn has_qa_browser(&self) -> bool {
         self.state.qa_browser.is_some()
+    }
+
+    pub fn computer_use(&self) -> &Arc<ComputerUseManager> {
+        &self.state.computer_use
     }
 
     pub fn mobile_session_count(&self) -> u32 {
@@ -948,6 +956,7 @@ where
     if let Some(manager) = &state.qa_browser {
         manager.shutdown().await;
     }
+    state.computer_use.terminate_all_helpers().await;
     state.ssh_attach.shutdown().await;
     state.tailscale_serve.shutdown().await;
     state.release_lock();
@@ -2612,6 +2621,7 @@ async fn dispatch_authenticated(
             let batch4_ctx = Batch4HttpContext {
                 db,
                 realtime: &state.batch4_state,
+                computer_use: &state.computer_use,
                 install_token: &state.auth.token,
                 version: &state.config.version,
                 csp_host: csp_host_ref,

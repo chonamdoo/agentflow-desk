@@ -938,7 +938,8 @@ fn render_streaming_prose(prose: &str, palette: &'static ThemePalette) -> Div {
         .child(
             div()
                 .flex_1()
-                .min_w_0()
+                .min_w(px(120.0))
+                .max_w_full()
                 .text_size(px(type_scale::BODY))
                 .line_height(px(24.0))
                 .text_color(rgb(palette.fg2))
@@ -955,7 +956,11 @@ fn render_streaming_prose(prose: &str, palette: &'static ThemePalette) -> Div {
         )
 }
 
-fn render_note_bar(note: &WorkingNote, palette: &'static ThemePalette) -> Div {
+fn render_note_bar(
+    note: &WorkingNote,
+    palette: &'static ThemePalette,
+    probe: Option<crate::bots_pane::LayoutProbe>,
+) -> Div {
     let icon_color = note.kind.color_hex(palette);
     let icon_el: gpui::AnyElement = match note.kind {
         WorkingNoteKind::Warn => icon_svg(IconName::Alert, 15.0, Hsla::from(rgb(icon_color)))
@@ -974,20 +979,38 @@ fn render_note_bar(note: &WorkingNote, palette: &'static ThemePalette) -> Div {
             .into_any_element(),
     };
 
+    let has_lead = note.lead.as_deref().is_some_and(|s| !s.trim().is_empty());
     let mut text_col = div()
         .flex_1()
         .min_w_0()
+        .max_w_full()
         .flex()
-        .flex_wrap()
-        .gap(px(4.0))
+        .flex_col()
+        .gap(px(2.0))
         .text_size(px(type_scale::XS2))
         .line_height(px(18.0))
-        .text_color(rgb(palette.fg3));
+        .text_color(rgb(palette.fg3))
+        .when_some(probe, |el, probe| {
+            el.on_children_prepainted(move |children, _, _| {
+                if let Ok(mut map) = probe.lock() {
+                    if has_lead {
+                        if let Some(b) = children.first().copied() {
+                            map.insert("wk-note-lead", b);
+                        }
+                        if let Some(b) = children.get(1).copied() {
+                            map.insert("wk-note-body", b);
+                        }
+                    } else if let Some(b) = children.first().copied() {
+                        map.insert("wk-note-body", b);
+                    }
+                }
+            })
+        });
 
     if let Some(lead) = note.lead.as_deref().filter(|s| !s.trim().is_empty()) {
         text_col = text_col.child(
             div()
-                .flex_shrink_0()
+                .w_full()
                 .max_w_full()
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(rgb(palette.fg))
@@ -997,9 +1020,8 @@ fn render_note_bar(note: &WorkingNote, palette: &'static ThemePalette) -> Div {
     if !note.body.trim().is_empty() {
         text_col = text_col.child(
             div()
-                .min_w(px(140.0))
+                .w_full()
                 .max_w_full()
-                .flex_1()
                 .child(note.body.clone()),
         );
     }
@@ -1007,12 +1029,13 @@ fn render_note_bar(note: &WorkingNote, palette: &'static ThemePalette) -> Div {
     div()
         .w_full()
         .min_w_0()
+        .max_w_full()
         .flex_shrink_0()
         .flex()
         .items_start()
         .gap(px(8.0))
         .py(px(4.0))
-        .child(icon_el)
+        .child(div().flex_shrink_0().child(icon_el))
         .child(text_col)
 }
 
@@ -1231,11 +1254,22 @@ pub fn render_working_card(
     palette: &'static ThemePalette,
     fill_width: bool,
 ) -> Div {
+    render_working_card_observed(data, callbacks, palette, fill_width, None)
+}
+
+fn render_working_card_observed(
+    data: &WorkingCardData,
+    callbacks: &WorkingCardCallbacks,
+    palette: &'static ThemePalette,
+    fill_width: bool,
+    probe: Option<crate::bots_pane::LayoutProbe>,
+) -> Div {
     let mut card = div()
         .relative()
         .flex_shrink_0()
         .w_full()
         .when(!fill_width, |d| d.max_w(px(WORKING_CARD_MAX_WIDTH_PX)))
+        .when(fill_width, |d| d.max_w_full())
         .min_w_0()
         .flex()
         .flex_col();
@@ -1256,6 +1290,7 @@ pub fn render_working_card(
         let mut details_rail = div()
             .w_full()
             .min_w_0()
+            .max_w_full()
             .flex_shrink_0()
             .pl(px(18.0))
             .mt(px(4.0))
@@ -1288,7 +1323,7 @@ pub fn render_working_card(
         if data.shows_note()
             && let Some(note) = data.note.as_ref()
         {
-            details_rail = details_rail.child(render_note_bar(note, palette));
+            details_rail = details_rail.child(render_note_bar(note, palette, probe.clone()));
         }
 
         if data.shows_details() {
@@ -1324,7 +1359,9 @@ pub fn render_working_room_observed(
     let mut header = div()
         .w_full()
         .min_w_0()
+        .max_w_full()
         .flex_shrink_0()
+        .overflow_hidden()
         .flex()
         .items_center()
         .gap(px(10.0))
@@ -1334,7 +1371,7 @@ pub fn render_working_room_observed(
         .bg(rgb(palette.s1))
         .border_b_1()
         .border_color(rgba(palette.line))
-        .when_some(probe, |el, probe| {
+        .when_some(probe.clone(), |el, probe| {
             el.on_children_prepainted(move |children, _, _| {
                 if let Ok(mut map) = probe.lock() {
                     if let Some(b) = children.first().copied() {
@@ -1344,9 +1381,6 @@ pub fn render_working_room_observed(
                         map.insert("wk-room-count", b);
                     }
                     if let Some(b) = children.get(2).copied() {
-                        map.insert("wk-room-spacer", b);
-                    }
-                    if let Some(b) = children.get(3).copied() {
                         map.insert("wk-room-stop-all", b);
                     }
                 }
@@ -1356,6 +1390,7 @@ pub fn render_working_room_observed(
             div()
                 .flex_1()
                 .min_w_0()
+                .overflow_hidden()
                 .truncate()
                 .text_size(px(type_scale::XS2))
                 .line_height(px(type_scale::LH_XS2))
@@ -1383,8 +1418,7 @@ pub fn render_working_room_observed(
                     d.child(render_calm_status_indicator("◐", 12.0, palette.running))
                 })
                 .child(count_label),
-        )
-        .child(div().min_w_0().flex_shrink());
+        );
 
     if active_count > 0
         && let Some(on_stop_all) = room.on_stop_all.clone()
@@ -1424,6 +1458,7 @@ pub fn render_working_room_observed(
     let mut body = div()
         .w_full()
         .min_w_0()
+        .max_w_full()
         .flex_shrink_0()
         .p(px(16.0))
         .flex()
@@ -1431,18 +1466,21 @@ pub fn render_working_room_observed(
         .gap(px(14.0));
 
     for entry in &room.entries {
-        body = body.child(render_working_card(
+        body = body.child(render_working_card_observed(
             &entry.card,
             &entry.callbacks,
             palette,
             true,
+            probe.clone(),
         ));
     }
 
     div()
         .w_full()
         .min_w_0()
+        .max_w_full()
         .flex_shrink_0()
+        .overflow_hidden()
         .rounded(px(radius::XL))
         .bg(rgb(palette.sunk))
         .border_1()

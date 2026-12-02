@@ -414,6 +414,37 @@ impl DeskClient {
         Ok(builder)
     }
 
+    pub(crate) fn authorized_stream_request(
+        &self,
+        method: Method,
+        url: Url,
+    ) -> Result<RequestBuilder, DeskError> {
+        if self.gate.is_revoked() {
+            return Err(DeskError::SessionRevoked);
+        }
+        let stream_http = Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(DEFAULT_CONNECT_TIMEOUT)
+            .build()
+            .map_err(|err| DeskError::Transport(err.to_string()))?;
+        let host = self.config.host_header_value()?;
+        let builder = stream_http
+            .request(method, url)
+            .header(HOST, host)
+            .header(http::header::ACCEPT, "text/event-stream");
+        let builder = match self.config.credential() {
+            AuthCredential::InstallToken(_) => {
+                builder.header(AUTHORIZATION, self.config.bearer_header_value())
+            }
+            AuthCredential::AttachSessionCookie {
+                cookie_header,
+                origin,
+            } => builder.header(COOKIE, cookie_header).header(ORIGIN, origin),
+        };
+        Ok(builder)
+    }
+
     /// Calls `GET /api/health` on the configured server without sending credentials.
     pub async fn health(&self) -> Result<HealthResponse, DeskError> {
         if self.gate.is_revoked() {

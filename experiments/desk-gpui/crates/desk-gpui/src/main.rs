@@ -2094,6 +2094,8 @@ impl DeskApp {
         let bot_deny_tx = backend.ui_tx.clone();
         let backend_for_bots_refresh_models = backend.clone();
         let backend_for_bot_subagents = backend.clone();
+        let backend_for_bot_computer_takeover = backend.clone();
+        let backend_for_bot_computer_stop = backend.clone();
         let bots_pane = cx.new(|cx| {
             let mut pane = BotsPane::new(
                 cx,
@@ -2169,7 +2171,7 @@ impl DeskApp {
                         );
                     }),
                     on_delete_routine: Arc::new(move |bot_id, routine_id| {
-                        backend_for_rt_del.delete_bot_routine(bot_id, routine_id);
+                        backend_for_rt_del.delete_bot_routine(bot_id, routine_id, false);
                     }),
                     on_dry_run_routine: Arc::new(move |bot_id, routine_id| {
                         backend_for_rt_dry.dry_run_bot_routine(bot_id, routine_id);
@@ -2309,6 +2311,12 @@ impl DeskApp {
             }));
             pane.on_save_subagent_config = Some(Arc::new(move |bot_id, config| {
                 backend_for_bot_subagents.patch_bot_subagent_config(bot_id, config);
+            }));
+            pane.on_computer_takeover = Some(Arc::new(move |bot_id, mode| {
+                backend_for_bot_computer_takeover.set_bot_computer_takeover(bot_id, mode);
+            }));
+            pane.on_computer_stop = Some(Arc::new(move |bot_id| {
+                backend_for_bot_computer_stop.stop_bot_computer(bot_id);
             }));
             pane
         });
@@ -2701,6 +2709,9 @@ impl DeskApp {
                     } => {
                         backend_for_routine_save.patch_bot_routine(bot_id, routine_id, patch, true);
                     }
+                    RoutineSavePayload::Delete { bot_id, routine_id } => {
+                        backend_for_routine_save.delete_bot_routine(bot_id, routine_id, true);
+                    }
                 }),
                 Arc::new(move || {
                     let _ = routine_close_tx.try_send(BackendMsg::CloseRoutineModal);
@@ -2773,26 +2784,44 @@ impl DeskApp {
                             .lock()
                             .expect("provider_registry")
                             .clone();
+                        let normalized = default
+                            .map(|d| d.normalized_with_registry(&registry))
+                            .filter(|d| !d.is_empty());
                         let patch =
                             crate::af_workflow_codec::build_workflow_default_settings_patch_with_registry(
                                 &registry,
                                 &key,
-                                default.as_ref(),
+                                normalized.as_ref(),
                             );
-                        backend_af_wf_model_default.patch_provider_settings(connection, patch);
+                        backend_af_wf_model_default.save_af_workflow_model_defaults(
+                            connection,
+                            vec![key],
+                            normalized,
+                            false,
+                            patch,
+                        );
                     }),
                     on_apply_all_model_defaults: Arc::new(move |connection, keys, default| {
                         let registry = af_wf_bulk_registry
                             .lock()
                             .expect("provider_registry")
                             .clone();
+                        let normalized = default
+                            .map(|d| d.normalized_with_registry(&registry))
+                            .filter(|d| !d.is_empty());
                         let patch =
                             crate::af_workflow_codec::build_bulk_workflow_defaults_settings_patch(
                                 &registry,
                                 &keys,
-                                default.as_ref(),
+                                normalized.as_ref(),
                             );
-                        backend_af_wf_apply_all.patch_provider_settings(connection, patch);
+                        backend_af_wf_apply_all.save_af_workflow_model_defaults(
+                            connection,
+                            keys,
+                            normalized,
+                            true,
+                            patch,
+                        );
                     }),
                     on_close: Arc::new(move || {
                         let _ = af_wf_close_tx.try_send(BackendMsg::CloseAfWorkflowModal);
@@ -2876,6 +2905,7 @@ impl DeskApp {
         let backend_sched_edit = backend.clone();
         let backend_sched_run = backend.clone();
         let backend_sched_pause = backend.clone();
+        let backend_sched_delete = backend.clone();
         let sched_new_tx = backend.ui_tx.clone();
         let sched_open_bot_tx = backend.ui_tx.clone();
         let sched_open_auto_tx = backend.ui_tx.clone();
@@ -2923,6 +2953,9 @@ impl DeskApp {
                             },
                             false,
                         );
+                    }),
+                    on_delete_routine: Arc::new(move |bot_id, routine_id| {
+                        backend_sched_delete.delete_bot_routine(bot_id, routine_id, false);
                     }),
                     on_open_bot: Arc::new(move |bot_id| {
                         let _ = sched_open_bot_tx.try_send(BackendMsg::SelectBot(bot_id));
@@ -3276,6 +3309,7 @@ impl DeskApp {
             while let Ok(msg) = ui_rx.recv().await {
                 let updated = this.update(cx, |app, cx| {
                     app.handle_backend_msg(msg, &session_slot, cx);
+                    app.sync_bot_computer_stream(cx);
                 });
                 if updated.is_err() {
                     break;
@@ -4258,6 +4292,9 @@ impl DeskApp {
         let b_del_secret = backend.clone();
         let patch_connection = settings_document_connection.clone();
         let b_af_state = backend.clone();
+        let b_comp_status = backend.clone();
+        let b_comp_open = backend.clone();
+        let b_comp_reset = backend.clone();
         let b_updates = backend.clone();
         let b_upd_notes = backend.clone();
         let b_upd_install = backend.clone();
@@ -4303,6 +4340,15 @@ impl DeskApp {
                     }),
                     on_refresh_af_state: Arc::new(move || {
                         b_af_state.refresh_af_state();
+                    }),
+                    on_refresh_computer_status: Arc::new(move || {
+                        b_comp_status.refresh_computer_status();
+                    }),
+                    on_open_computer_permissions: Arc::new(move |pane| {
+                        b_comp_open.open_computer_permissions(pane);
+                    }),
+                    on_reset_computer_permissions: Arc::new(move || {
+                        b_comp_reset.reset_computer_permissions();
                     }),
                     on_refresh_updates: Arc::new(move |refresh| {
                         b_updates.refresh_updates(refresh);
@@ -5203,6 +5249,7 @@ impl DeskApp {
                 self.backend.refresh_self_improvement_settings();
                 self.factory_stop.update(cx, |control, cx| control.refresh(cx));
                 self.backend.refresh_settings_document();
+                self.backend.refresh_computer_status();
                 self.settings_pane.read(cx).refresh_active_tab_data();
                 self.sync_sidebar_selection(cx);
                 cx.notify();
@@ -6179,6 +6226,7 @@ impl DeskApp {
                 self.ensure_connections_hydrated(false);
                 self.ensure_qa_hydrated(None, None);
                 self.backend.load_bot_scope(bot_id);
+                self.backend.refresh_computer_status();
                 self.sync_sidebar_selection(cx);
                 cx.notify();
             }
@@ -6900,6 +6948,13 @@ impl DeskApp {
                     cx.notify();
                 });
                 self.backend.list_af_compositions(generation, project_id);
+                if self
+                    .picker_providers
+                    .iter()
+                    .any(|p| p.discovery_status.as_deref() == Some("pending"))
+                {
+                    self.backend.schedule_pending_model_poll();
+                }
                 cx.notify();
             }
             BackendMsg::CloseAfWorkflowModal => {
@@ -6965,6 +7020,24 @@ impl DeskApp {
             BackendMsg::AfCompositionSaved { save, project_id, result, default_error } => {
                 if matches!(result.as_deref(), Ok(desk_protocol::AfSaveCompositionOutcome::Saved(_))) {
                     self.af_compositions_by_project.remove(&project_id);
+                    if default_error.is_none()
+                        && let Some(saved_default) = save.model_default.clone()
+                    {
+                        let norm_key =
+                            crate::af_workflow_codec::normalize_workflow_default_key(&save.id);
+                        if !norm_key.is_empty() {
+                            if saved_default.is_empty() {
+                                self.af_workflow_defaults.remove(&norm_key);
+                            } else {
+                                self.af_workflow_defaults.insert(norm_key, saved_default);
+                            }
+                            let synced = self.af_workflow_defaults.clone();
+                            self.af_start_modal.update(cx, |modal, cx| {
+                                modal.state.sync_workflow_defaults(synced);
+                                cx.notify();
+                            });
+                        }
+                    }
                 }
                 let connection = save.connection;
                 if self.show_af_workflow_modal && self.af_workflow_modal.update(cx, |modal, cx| {
@@ -6973,6 +7046,65 @@ impl DeskApp {
                     refresh
                 }) {
                     self.backend.list_af_compositions(connection, project_id);
+                }
+                cx.notify();
+            }
+            BackendMsg::AfWorkflowModelDefaultsPatched {
+                connection,
+                keys,
+                default,
+                apply_all,
+                result,
+            } => {
+                match result {
+                    Ok(()) => {
+                        if connection == generation {
+                            for raw_key in &keys {
+                                let norm_key =
+                                    crate::af_workflow_codec::normalize_workflow_default_key(raw_key);
+                                if norm_key.is_empty() {
+                                    continue;
+                                }
+                                if let Some(val) = default.clone().filter(|d| !d.is_empty()) {
+                                    self.af_workflow_defaults.insert(norm_key, val);
+                                } else {
+                                    self.af_workflow_defaults.remove(&norm_key);
+                                }
+                            }
+                            let synced_start = self.af_workflow_defaults.clone();
+                            self.af_start_modal.update(cx, |modal, cx| {
+                                modal.state.sync_workflow_defaults(synced_start);
+                                cx.notify();
+                            });
+                        }
+                        let synced_wf = self.af_workflow_defaults.clone();
+                        let notice = if apply_all {
+                            if default.is_some() {
+                                "모든 작업 흐름에 기본 모델을 적용했습니다.".to_string()
+                            } else {
+                                "모든 작업 흐름의 기본 모델을 초기화했습니다.".to_string()
+                            }
+                        } else if default.is_some() {
+                            "이 흐름의 기본 모델을 저장했습니다.".to_string()
+                        } else {
+                            "이 흐름의 기본 모델을 초기화했습니다.".to_string()
+                        };
+                        self.af_workflow_modal.update(cx, |modal, cx| {
+                            if modal.state.connection == connection {
+                                modal.state.apply_model_default_save_confirmed(synced_wf, notice);
+                                cx.notify();
+                            }
+                        });
+                    }
+                    Err(err) => {
+                        let synced_wf = self.af_workflow_defaults.clone();
+                        self.af_workflow_modal.update(cx, |modal, cx| {
+                            if modal.state.connection == connection {
+                                modal.state.apply_model_default_save_error(synced_wf, err);
+                                cx.notify();
+                            }
+                        });
+                    }
                 }
                 cx.notify();
             }
@@ -7042,6 +7174,13 @@ impl DeskApp {
                     cx.notify();
                 });
                 self.backend.list_af_compositions(generation, project_id);
+                if self
+                    .picker_providers
+                    .iter()
+                    .any(|p| p.discovery_status.as_deref() == Some("pending"))
+                {
+                    self.backend.schedule_pending_model_poll();
+                }
                 cx.notify();
             }
             BackendMsg::CloseAfStartModal => {
@@ -8163,6 +8302,31 @@ impl DeskApp {
                         Err(err) => p.notice = Some((err, true)),
                     }
                     cx.notify();
+                });
+            }
+            BackendMsg::ComputerStatusLoaded(res) => {
+                if let Ok(status) = &res {
+                    self.bots_pane.update(cx, |pane, cx| {
+                        pane.set_computer_status(status, cx);
+                    });
+                }
+                self.settings_pane.update(cx, |p, cx| {
+                    p.apply_computer_status(res, cx);
+                });
+            }
+            BackendMsg::ComputerPermissionsActionDone(res) => {
+                self.settings_pane.update(cx, |p, cx| {
+                    p.apply_computer_action_result(res, cx);
+                });
+            }
+            BackendMsg::BotComputerActionDone(result) => {
+                self.bots_pane.update(cx, |pane, cx| {
+                    pane.finish_computer_action(result.err(), cx);
+                });
+            }
+            BackendMsg::BotComputerStreamUpdate(session) => {
+                self.bots_pane.update(cx, |pane, cx| {
+                    pane.apply_computer_session_update(session, cx);
                 });
             }
             BackendMsg::UpdatesStatusLoaded(res) => {
@@ -9324,6 +9488,18 @@ impl DeskApp {
                 cx.notify();
             }
         });
+        self.sync_bot_computer_stream(cx);
+    }
+
+    fn sync_bot_computer_stream(&self, cx: &Context<Self>) {
+        let target_bot = if self.center_mode == CenterMode::Bots
+            && self.bots_pane.read(cx).active_room_id().is_none()
+        {
+            self.active_bot_id.clone()
+        } else {
+            None
+        };
+        self.backend.sync_bot_computer_stream(target_bot);
     }
 
     fn switch_session_submode(
@@ -9766,39 +9942,73 @@ impl DeskApp {
 
         let mut right = div().flex().items_center().gap(px(7.0)).flex_shrink_0();
 
-        if self.center_mode == CenterMode::Bots
-            && self.right_panel.browser_in_bots
-            && self.right_panel.image_preview.is_none()
-        {
-            right = right.child(
-                div()
-                    .id("header-close-bots-browser-btn")
-                    .flex()
-                    .items_center()
-                    .gap(px(5.0))
-                    .px(px(10.0))
-                    .py(px(5.0))
-                    .rounded(px(radius::SM))
-                    .bg(rgb(palette.surface_popover))
-                    .hover(|s| s.bg(rgb(palette.s3)))
-                    .border_1()
-                    .border_color(palette.active_border())
-                    .text_size(px(11.5))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(palette.text_primary))
-                    .whitespace_nowrap()
-                    .cursor_pointer()
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.right_panel.close_bots_browser();
-                        cx.notify();
-                    }))
-                    .child(icon_svg(
-                        IconName::Close,
-                        12.0,
-                        Hsla::from(rgb(palette.text_primary)),
-                    ))
-                    .child("브라우저 닫기"),
-            );
+        if self.center_mode == CenterMode::Bots {
+            let bots_qa_open = self.right_panel.diff_open
+                && self.right_panel.browser_in_bots
+                && self.right_panel.image_preview.is_none();
+            if bots_qa_open {
+                right = right.child(
+                    div()
+                        .id("header-close-bots-browser-btn")
+                        .flex()
+                        .items_center()
+                        .gap(px(5.0))
+                        .px(px(10.0))
+                        .py(px(5.0))
+                        .rounded(px(radius::SM))
+                        .bg(rgb(palette.surface_popover))
+                        .hover(|s| s.bg(rgb(palette.s3)))
+                        .border_1()
+                        .border_color(palette.active_border())
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(palette.text_primary))
+                        .whitespace_nowrap()
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.right_panel.close_bots_browser();
+                            this.diff_manual_override = Some(false);
+                            cx.notify();
+                        }))
+                        .child(icon_svg(
+                            IconName::Close,
+                            12.0,
+                            Hsla::from(rgb(palette.text_primary)),
+                        ))
+                        .child("QA · 기기 닫기"),
+                );
+            } else {
+                let qa_fg = rgb(palette.text_secondary);
+                right = right.child(
+                    div()
+                        .id("header-open-bots-qa-btn")
+                        .flex()
+                        .items_center()
+                        .gap(px(5.0))
+                        .px(px(10.0))
+                        .py(px(5.0))
+                        .rounded(px(radius::SM))
+                        .bg(rgb(palette.surface_elevated))
+                        .hover(|s| s.bg(rgb(palette.surface_popover)))
+                        .border_1()
+                        .border_color(rgba(palette.border_strong))
+                        .shadow(palette.lift_1())
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(qa_fg)
+                        .whitespace_nowrap()
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.right_panel.open_qa_browser(true);
+                            this.diff_manual_override = Some(true);
+                            this.diff_pane
+                                .update(cx, |pane, cx| pane.set_tab(InspectorTab::Browser, cx));
+                            cx.notify();
+                        }))
+                        .child(icon_svg(IconName::PanelRight, 13.0, Hsla::from(qa_fg)))
+                        .child("QA · 기기"),
+                );
+            }
         }
 
         if in_workspace || self.center_mode == CenterMode::WorkspaceEmpty {
