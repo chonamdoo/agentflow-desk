@@ -22,7 +22,7 @@ use desk_protocol::{
     project_bot_liveness, read_firing,
 };
 use gpui::{
-    Animation, AnimationExt, AnyElement, App, Bounds, ClipboardItem, Context, ElementId,
+    Animation, AnimationExt, AnyElement, AnyView, App, Bounds, ClipboardItem, Context, ElementId,
     ElementInputHandler, Entity, EntityInputHandler, ExternalPaths, FocusHandle, Focusable,
     FontWeight, Hsla, InteractiveElement, IntoElement, KeyDownEvent, ListAlignment, ListOffset,
     ListState, MouseButton, MouseDownEvent, ParentElement, Pixels, Point, ScrollHandle,
@@ -70,6 +70,7 @@ use crate::selectable_text::{
 use crate::theme::{
     StatusBadgeSpec, StatusTone, ThemeMode, ThemePalette, amber_rimmed_card, danger_pill_colors,
     dashed_unfilled_pill, motion, primary_action_style, radius, spacing, status_badge, status_pill,
+    type_scale,
 };
 use crate::thread_pane::{
     MarkdownBlockStyle, MarkdownBlockTextCtx, MessageBlock, StreamingMarkdownCache,
@@ -1509,7 +1510,7 @@ fn badge_for_bot_state(state: &str) -> StatusBadgeSpec {
         },
         "estopped" => StatusBadgeSpec {
             glyph: "⊘",
-            label: "전체 봇 멈춤",
+            label: "전체 정지",
             tone: StatusTone::Failed,
         },
         "archived" => StatusBadgeSpec {
@@ -1619,7 +1620,7 @@ fn badge_for_run_state(state: &str) -> StatusBadgeSpec {
         },
         "estopped" => StatusBadgeSpec {
             glyph: "⊘",
-            label: "전체 봇 멈춤",
+            label: "전체 정지",
             tone: StatusTone::Failed,
         },
         "failed" | "error" | "blocked" => StatusBadgeSpec {
@@ -1975,7 +1976,7 @@ pub struct BotsPane {
     room_members_editor_open: bool,
     room_members_editor_room_id: Option<String>,
     room_members_draft_ids: Vec<String>,
-    room_send_mode: RoomSendMode,
+    room_send_mode_by_room: HashMap<String, RoomSendModeArm>,
     committing_room_card_ids: HashSet<String>,
     selected_run_id: Option<String>,
     selected_node_id: Option<String>,
@@ -2128,7 +2129,7 @@ impl BotsPane {
             room_members_editor_open: false,
             room_members_editor_room_id: None,
             room_members_draft_ids: Vec::new(),
-            room_send_mode: RoomSendMode::Steer,
+            room_send_mode_by_room: HashMap::new(),
             committing_room_card_ids: HashSet::new(),
             selected_run_id: None,
             selected_node_id: None,
@@ -3137,6 +3138,7 @@ impl BotsPane {
 
     pub fn set_rooms(&mut self, rooms: Vec<RoomSummary>, cx: &mut Context<Self>) {
         self.rooms = rooms;
+        prune_room_send_modes(&mut self.room_send_mode_by_room, &self.rooms);
         if let Some(active) = &self.active_room_id
             && !self.rooms.iter().any(|r| &r.room_id == active)
         {
@@ -3145,6 +3147,14 @@ impl BotsPane {
             self.reset_bot_list_state();
         }
         cx.notify();
+    }
+
+    pub fn room_send_mode_for(&self, room: &RoomSummary) -> RoomSendMode {
+        room_send_mode_in_map(&self.room_send_mode_by_room, room)
+    }
+
+    pub fn set_room_send_mode(&mut self, room: &RoomSummary, mode: RoomSendMode) {
+        set_room_send_mode_in_map(&mut self.room_send_mode_by_room, room, mode);
     }
 
     pub fn set_room_detail(&mut self, mut detail: RoomDetail, cx: &mut Context<Self>) {
@@ -3157,6 +3167,7 @@ impl BotsPane {
         if room_state_is_settled(&detail.room.state) {
             self.room_progress_by_room.remove(&rid);
         }
+        disarm_stale_room_send_mode(&mut self.room_send_mode_by_room, &detail.room);
         let prev_paging = self
             .room_paging_by_room
             .get(&rid)
@@ -3481,6 +3492,13 @@ impl BotsPane {
     }
 
     pub fn apply_room_progress_event(&mut self, ev: RoomProgressEvent, cx: &mut Context<Self>) {
+        disarm_room_send_mode_on_turn_change(
+            &mut self.room_send_mode_by_room,
+            &ev.room_id,
+            None,
+            ev.chain_id.as_deref(),
+            None,
+        );
         let now = self.now_ms();
         let phase_lower = ev.phase.trim().to_ascii_lowercase();
         let is_done = phase_lower == "done";
@@ -3634,6 +3652,13 @@ impl BotsPane {
         if state.as_deref().is_some_and(room_state_is_settled) {
             self.room_progress_by_room.remove(&room_id);
         }
+        disarm_room_send_mode_on_turn_change(
+            &mut self.room_send_mode_by_room,
+            &room_id,
+            turn_seq,
+            chain_id.as_deref(),
+            state.as_deref(),
+        );
         self.sync_liveness_poll_timer(cx);
         cx.notify();
     }
@@ -3666,6 +3691,7 @@ impl BotsPane {
             self.transcript_lru
                 .remove(&TranscriptCacheKey::Room(room_id.clone()));
             self.room_progress_by_room.remove(&room_id);
+            self.room_send_mode_by_room.remove(&room_id);
             if self.active_room_id.as_deref() == Some(room_id.as_str()) {
                 self.active_room_id = None;
                 self.reset_room_list_state();
@@ -3720,6 +3746,13 @@ impl BotsPane {
         if state.as_deref().is_some_and(room_state_is_settled) {
             self.room_progress_by_room.remove(&room_id);
         }
+        disarm_room_send_mode_on_turn_change(
+            &mut self.room_send_mode_by_room,
+            &room_id,
+            turn_seq,
+            active_chain_id.as_deref(),
+            state.as_deref(),
+        );
         self.sync_liveness_poll_timer(cx);
         cx.notify();
     }
@@ -5159,13 +5192,16 @@ impl BotsPane {
                     .get(&room.room_id)
                     .is_some_and(|m| m.values().any(|s| !s.finished));
             let room_id = room.room_id.clone();
-            let send_mode = is_running.then_some(self.room_send_mode);
-            let turn_seq = if is_running { None } else { Some(room.turn_seq) };
             let raw = self.composer.take_for_send().unwrap_or_default();
             let attachments = std::mem::take(&mut self.pending_attachments);
             let Some(outgoing) = compose_prompt_with_attachments(&raw, &attachments) else {
                 return;
             };
+            let (send_mode, turn_seq) = take_room_send_request_params(
+                &mut self.room_send_mode_by_room,
+                &room,
+                is_running,
+            );
             self.last_submitted_draft = Some((raw, attachments));
             self.composer_scroll_y = px(0.0);
             self.error_message = None;
@@ -7027,7 +7063,7 @@ impl BotsPane {
                         .on_click(move |_, _, _| {
                             toggle_estop(next_estop);
                         })
-                        .child("⊘ 전체 봇 다시 켜기"),
+                        .child("⊘ 전체 정지 해제"),
                 )
             })
             .child(
@@ -7710,14 +7746,7 @@ impl BotsPane {
         );
 
         if req.participants.len() > 1 {
-            let group_label = if let Some((hop_count, max_hops)) = room_hops {
-                format!(
-                    "QA 요청 1 · 봇 {} · hops {hop_count}/{max_hops} 유지",
-                    req.participants.len()
-                )
-            } else {
-                format!("QA 요청 1 · 봇 {}", req.participants.len())
-            };
+            let group_label = format_qa_card_group_badge(req.participants.len(), room_hops);
             header_badges =
                 header_badges.child(status_pill(palette, "◎", group_label, StatusTone::Idle));
         }
@@ -8630,7 +8659,7 @@ impl BotsPane {
                         div()
                             .text_size(px(11.0))
                             .text_color(danger_fg)
-                            .child("재개 대기 또는 전체 봇 멈춤 상태에서는 외부 발송을 승인할 수 없습니다."),
+                            .child("재개 대기 또는 전체 정지 상태에서는 외부 발송을 승인할 수 없습니다."),
                     );
                 }
 
@@ -9132,7 +9161,11 @@ impl BotsPane {
                 }
                 "halted_loop" | "halted_budget" => {
                     let is_budget = owner_card.kind == "halted_budget";
-                    let badge_label = if is_budget { "한도 멈춤" } else { "반복 멈춤" };
+                    let badge_label = room_terminal_state_label(if is_budget {
+                        "HALTED_BUDGET"
+                    } else {
+                        "HALTED_LOOP"
+                    });
                     let detail = owner_card
                         .prompt
                         .as_deref()
@@ -9227,11 +9260,7 @@ impl BotsPane {
         }
 
         if room.is_halted_resumable() && !has_halted_card {
-            let badge_label = if room.is_halted_budget() {
-                "한도 멈춤"
-            } else {
-                "반복 멈춤"
-            };
+            let badge_label = room_terminal_state_label(&room.state);
             let (resume_bg, resume_fg) = primary_action_style(palette, can_interact_cards);
             let room_for_resume = room.clone();
             let pane_resume = pane_entity;
@@ -9405,18 +9434,11 @@ impl BotsPane {
             .child(status_pill(palette, "⇄", mode_label, StatusTone::Idle))
             .child(status_pill(palette, "•", progress_label, room_status_tone));
 
-        if room.is_halted_loop() {
+        if room.is_halted_loop() || room.is_halted_budget() {
             header_badges = header_badges.child(status_pill(
                 palette,
                 "⊘",
-                "반복 멈춤",
-                StatusTone::Failed,
-            ));
-        } else if room.is_halted_budget() {
-            header_badges = header_badges.child(status_pill(
-                palette,
-                "⊘",
-                "한도 멈춤",
+                room_terminal_state_label(&room.state),
                 StatusTone::Failed,
             ));
         } else if is_awaiting_owner {
@@ -9437,7 +9459,7 @@ impl BotsPane {
             header_badges = header_badges.child(status_pill(
                 palette,
                 "▣",
-                room.state.clone(),
+                room_terminal_state_label(&room.state),
                 room_status_tone,
             ));
         }
@@ -9459,10 +9481,11 @@ impl BotsPane {
             header_badges = header_badges.child(status_pill(
                 palette,
                 "◎",
-                format!(
-                    "QA 요청 1 · 봇 {participants} · hops {}/{}",
+                format_room_qa_header_badge(
+                    room_qas.len(),
+                    participants,
                     room.hop_count,
-                    room.effective_max_hops()
+                    room.effective_max_hops(),
                 ),
                 StatusTone::Needs,
             ));
@@ -10099,7 +10122,12 @@ impl BotsPane {
         let can_submit = !disabled
             && (!self.composer.text().trim().is_empty() || !self.pending_attachments.is_empty())
             && !self.composer.is_composing();
-        let (submit_bg, submit_fg) = primary_action_style(palette, can_submit);
+        let active_send_mode = self.room_send_mode_for(room);
+        let steer_active = active_send_mode == RoomSendMode::Steer;
+        let stop_send_active = active_send_mode == RoomSendMode::StopAndSend;
+        let submit_style =
+            room_submit_button_style(palette, can_submit, is_running, active_send_mode);
+        let submit_tooltip = room_submit_button_tooltip(is_running, active_send_mode);
         let placeholder: SharedString = room_composer_placeholder(
             self.connected,
             self.host_mode,
@@ -10174,8 +10202,8 @@ impl BotsPane {
                             .flex_wrap()
                             .gap(px(6.0));
                         if is_running {
-                            let steer_active = self.room_send_mode == RoomSendMode::Steer;
-                            let stop_send_active = self.room_send_mode == RoomSendMode::StopAndSend;
+                            let steer_room = room.clone();
+                            let stop_send_room = room.clone();
                             hint_col = hint_col
                                 .child(
                                     div()
@@ -10196,7 +10224,8 @@ impl BotsPane {
                                         } else {
                                             rgba(palette.line2)
                                         })
-                                        .text_size(px(11.0))
+                                        .text_size(px(type_scale::XS2))
+                                        .line_height(px(type_scale::LH_XS2))
                                         .font_weight(if steer_active {
                                             FontWeight::SEMIBOLD
                                         } else {
@@ -10208,8 +10237,15 @@ impl BotsPane {
                                             rgb(palette.fg3)
                                         })
                                         .cursor_pointer()
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.room_send_mode = RoomSendMode::Steer;
+                                        .tooltip(build_room_hint_tooltip(
+                                            room_send_mode_tooltip_text(RoomSendMode::Steer),
+                                            palette,
+                                        ))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.set_room_send_mode(
+                                                &steer_room,
+                                                RoomSendMode::Steer,
+                                            );
                                             cx.notify();
                                         }))
                                         .child("현재 턴 뒤 반영"),
@@ -10233,7 +10269,8 @@ impl BotsPane {
                                         } else {
                                             rgba(palette.line2)
                                         })
-                                        .text_size(px(11.0))
+                                        .text_size(px(type_scale::XS2))
+                                        .line_height(px(type_scale::LH_XS2))
                                         .font_weight(if stop_send_active {
                                             FontWeight::SEMIBOLD
                                         } else {
@@ -10245,11 +10282,31 @@ impl BotsPane {
                                             rgb(palette.fg3)
                                         })
                                         .cursor_pointer()
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.room_send_mode = RoomSendMode::StopAndSend;
+                                        .tooltip(build_room_hint_tooltip(
+                                            room_send_mode_tooltip_text(RoomSendMode::StopAndSend),
+                                            palette,
+                                        ))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.set_room_send_mode(
+                                                &stop_send_room,
+                                                RoomSendMode::StopAndSend,
+                                            );
                                             cx.notify();
                                         }))
                                         .child("멈추고 새 지시"),
+                                )
+                                .child(
+                                    div()
+                                        .min_w(px(140.0))
+                                        .max_w_full()
+                                        .text_size(px(type_scale::XS2))
+                                        .line_height(px(type_scale::LH_XS2))
+                                        .text_color(if stop_send_active {
+                                            danger_fg
+                                        } else {
+                                            rgb(palette.fg3)
+                                        })
+                                        .child(room_send_mode_hint_text(active_send_mode)),
                                 );
                         } else {
                             hint_col = hint_col.child(
@@ -10257,9 +10314,10 @@ impl BotsPane {
                                     .flex_1()
                                     .min_w(px(160.0))
                                     .max_w_full()
-                                    .text_size(px(11.0))
+                                    .text_size(px(type_scale::XS2))
+                                    .line_height(px(type_scale::LH_XS2))
                                     .text_color(rgb(palette.fg3))
-                                    .child("@봇이름 으로 1명만 지정 · 멘션 없이 보내면 순서대로 협업"),
+                                    .child("@봇이름으로 1명만 지정 · 멘션 없이 보내면 순서대로 협업"),
                             );
                         }
                         hint_col
@@ -10273,16 +10331,20 @@ impl BotsPane {
                             .flex()
                             .items_center()
                             .justify_center()
-                            .bg(submit_bg)
+                            .bg(submit_style.bg)
+                            .when_some(submit_style.border, |el, border_color| {
+                                el.border_1().border_color(border_color)
+                            })
                             .shadow(palette.lift_1())
                             .cursor_pointer()
+                            .tooltip(build_room_hint_tooltip(submit_tooltip, palette))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.trigger_submit(cx);
                             }))
                             .child(icon_svg(
                                 IconName::ChevronRight,
                                 15.0,
-                                Hsla::from(submit_fg),
+                                Hsla::from(submit_style.fg),
                             )),
                     ),
             );
@@ -10336,7 +10398,7 @@ impl BotsPane {
         } else if matches!(self.host_mode, HostMode::Quarantine | HostMode::Adopting) {
             "격리 모드(읽기 전용)에서는 봇을 실행할 수 없습니다.".into()
         } else if self.estop_active || is_bot_estopped(bot) {
-            "전체 봇 멈춤이 켜져 있어 요청이 잠겨 있습니다.".into()
+            "전체 정지가 켜져 있어 요청이 잠겨 있습니다.".into()
         } else if is_bot_archived(bot) {
             "숨김 상태의 봇입니다. 상단에서 다시 켠 뒤 말씀해 주세요.".into()
         } else if is_bot_paused(bot) {
@@ -10504,7 +10566,7 @@ impl BotsPane {
             left_hints = left_hints.child(status_pill(
                 palette,
                 "⊘",
-                "전체 봇 멈춤",
+                "전체 정지",
                 StatusTone::Failed,
             ));
         } else if is_bot_archived(bot) {
@@ -12514,7 +12576,7 @@ impl BotsPane {
 
         if blocked {
             let msg = if self.estop_active {
-                "전체 봇 멈춤 활성 — 예약 실행과 재개가 차단되었습니다."
+                "전체 정지 상태 — 예약 실행과 재개가 차단되었습니다."
             } else {
                 "재개 대기 — 호스트 재개 전까지 예약 실행이 차단됩니다."
             };
@@ -17313,6 +17375,254 @@ pub fn room_is_terminal(room: &RoomSummary) -> bool {
     )
 }
 
+pub fn room_terminal_state_label(state: &str) -> &'static str {
+    match state.trim().to_ascii_uppercase().as_str() {
+        "HALTED_LOOP" => "반복 중단",
+        "HALTED_BUDGET" => "한도 도달로 중단",
+        "ESTOPPED" => "전체 정지",
+        "ARCHIVED" => "보관됨",
+        "PAUSED" => "일시정지",
+        "HALTED" | "STOPPED" => "중단됨",
+        _ => "중단됨",
+    }
+}
+
+fn format_qa_card_group_badge(
+    participant_count: usize,
+    room_hops: Option<(u32, u32)>,
+) -> String {
+    if let Some((hop_count, max_hops)) = room_hops {
+        format!("QA 요청 · 봇 {participant_count} · 단계 {hop_count}/{max_hops}")
+    } else {
+        format!("QA 요청 · 봇 {participant_count}")
+    }
+}
+
+fn format_room_qa_header_badge(
+    qa_count: usize,
+    participants: usize,
+    hop_count: u32,
+    max_hops: u32,
+) -> String {
+    format!("QA 요청 {qa_count}건 · 봇 {participants} · 단계 {hop_count}/{max_hops}")
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RoomSendModeArm {
+    mode: RoomSendMode,
+    turn_seq: i64,
+    active_chain_id: Option<String>,
+}
+
+impl RoomSendModeArm {
+    fn for_room(room: &RoomSummary, mode: RoomSendMode) -> Self {
+        Self {
+            mode,
+            turn_seq: room.turn_seq,
+            active_chain_id: normalized_chain_id(room.active_chain_id.as_deref()),
+        }
+    }
+
+    fn matches_room(&self, room: &RoomSummary) -> bool {
+        self.turn_seq == room.turn_seq
+            && self.active_chain_id == normalized_chain_id(room.active_chain_id.as_deref())
+    }
+}
+
+fn normalized_chain_id(chain_id: Option<&str>) -> Option<String> {
+    chain_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+fn room_send_mode_in_map(
+    modes: &HashMap<String, RoomSendModeArm>,
+    room: &RoomSummary,
+) -> RoomSendMode {
+    modes
+        .get(&room.room_id)
+        .filter(|arm| arm.matches_room(room))
+        .map(|arm| arm.mode)
+        .unwrap_or(RoomSendMode::Steer)
+}
+
+fn set_room_send_mode_in_map(
+    modes: &mut HashMap<String, RoomSendModeArm>,
+    room: &RoomSummary,
+    mode: RoomSendMode,
+) {
+    if mode == RoomSendMode::Steer {
+        modes.remove(&room.room_id);
+    } else {
+        modes.insert(room.room_id.clone(), RoomSendModeArm::for_room(room, mode));
+    }
+}
+
+fn take_room_send_request_params(
+    modes: &mut HashMap<String, RoomSendModeArm>,
+    room: &RoomSummary,
+    is_running: bool,
+) -> (Option<RoomSendMode>, Option<i64>) {
+    let armed = modes.remove(&room.room_id);
+    if !is_running {
+        return (None, Some(room.turn_seq));
+    }
+    match armed {
+        Some(arm) if arm.mode == RoomSendMode::StopAndSend && arm.matches_room(room) => {
+            (Some(RoomSendMode::StopAndSend), Some(arm.turn_seq))
+        }
+        _ => (Some(RoomSendMode::Steer), None),
+    }
+}
+
+fn disarm_stale_room_send_mode(
+    modes: &mut HashMap<String, RoomSendModeArm>,
+    room: &RoomSummary,
+) {
+    if room_state_is_settled(&room.state)
+        || modes
+            .get(&room.room_id)
+            .is_some_and(|arm| !arm.matches_room(room))
+    {
+        modes.remove(&room.room_id);
+    }
+}
+
+fn disarm_room_send_mode_on_turn_change(
+    modes: &mut HashMap<String, RoomSendModeArm>,
+    room_id: &str,
+    turn_seq: Option<i64>,
+    active_chain_id: Option<&str>,
+    state: Option<&str>,
+) {
+    if state.is_some_and(room_state_is_settled) {
+        modes.remove(room_id);
+        return;
+    }
+    let Some(arm) = modes.get(room_id) else {
+        return;
+    };
+    let turn_changed = turn_seq.is_some_and(|ts| ts != arm.turn_seq);
+    let chain_changed = normalized_chain_id(active_chain_id)
+        .is_some_and(|cid| arm.active_chain_id.as_deref() != Some(cid.as_str()));
+    if turn_changed || chain_changed {
+        modes.remove(room_id);
+    }
+}
+
+fn prune_room_send_modes(modes: &mut HashMap<String, RoomSendModeArm>, rooms: &[RoomSummary]) {
+    modes.retain(|rid, arm| {
+        rooms
+            .iter()
+            .find(|r| &r.room_id == rid)
+            .is_some_and(|room| !room_state_is_settled(&room.state) && arm.matches_room(room))
+    });
+}
+
+fn room_send_mode_hint_text(mode: RoomSendMode) -> &'static str {
+    match mode {
+        RoomSendMode::Steer => "진행 중인 응답이 끝나면 반영합니다",
+        RoomSendMode::StopAndSend => "진행 중인 봇 응답을 즉시 멈추고 새 지시를 시작합니다",
+    }
+}
+
+fn room_send_mode_tooltip_text(mode: RoomSendMode) -> &'static str {
+    match mode {
+        RoomSendMode::Steer => "진행 중인 봇 응답이 끝난 뒤 새 메시지를 반영합니다.",
+        RoomSendMode::StopAndSend => {
+            "진행 중인 봇 응답을 즉시 멈추고 새 지시를 시작합니다. 전송 후 기본 모드로 돌아갑니다."
+        }
+    }
+}
+
+fn room_submit_button_tooltip(is_running: bool, mode: RoomSendMode) -> &'static str {
+    if is_running && mode == RoomSendMode::StopAndSend {
+        "멈추고 새 지시 보내기 (진행 중인 응답 즉시 중단)"
+    } else if is_running {
+        "현재 턴 뒤 반영으로 보내기"
+    } else {
+        "메시지 보내기"
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct RoomSubmitButtonStyle {
+    bg: gpui::Rgba,
+    fg: gpui::Rgba,
+    border: Option<gpui::Rgba>,
+    is_danger: bool,
+}
+
+fn room_submit_button_style(
+    palette: &ThemePalette,
+    can_submit: bool,
+    is_running: bool,
+    send_mode: RoomSendMode,
+) -> RoomSubmitButtonStyle {
+    let stop_send_active = is_running && send_mode == RoomSendMode::StopAndSend;
+    if stop_send_active {
+        let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
+        if can_submit {
+            let (solid_fg, solid_bg) = palette.danger_solid_colors();
+            return RoomSubmitButtonStyle {
+                bg: solid_bg,
+                fg: solid_fg,
+                border: Some(danger_border),
+                is_danger: true,
+            };
+        }
+        return RoomSubmitButtonStyle {
+            bg: danger_bg,
+            fg: danger_fg,
+            border: Some(danger_border),
+            is_danger: true,
+        };
+    }
+    let (bg, fg) = primary_action_style(palette, can_submit);
+    RoomSubmitButtonStyle {
+        bg,
+        fg,
+        border: None,
+        is_danger: false,
+    }
+}
+
+struct RoomHintTooltip {
+    text: SharedString,
+    palette: &'static ThemePalette,
+}
+
+impl gpui::Render for RoomHintTooltip {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px(px(9.0))
+            .py(px(5.0))
+            .rounded(px(radius::SM))
+            .bg(rgb(self.palette.surface_popover))
+            .border_1()
+            .border_color(rgba(self.palette.border_strong))
+            .shadow(self.palette.lift_2())
+            .text_size(px(type_scale::XS2))
+            .line_height(px(type_scale::LH_XS2))
+            .text_color(rgb(self.palette.fg))
+            .child(self.text.clone())
+    }
+}
+
+fn build_room_hint_tooltip(
+    text: &'static str,
+    palette: &'static ThemePalette,
+) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
+    move |_, cx| {
+        cx.new(|_| RoomHintTooltip {
+            text: SharedString::from(text),
+            palette,
+        })
+        .into()
+    }
+}
+
 /// Formats bounded progress text for a group room (`pipeline` hops vs `standup` member turns).
 pub fn room_progress_label(room: &RoomSummary) -> String {
     match room.mode_kind() {
@@ -17414,13 +17724,14 @@ fn room_composer_placeholder(
         return "격리 모드(읽기 전용)에서는 그룹 대화에 입력할 수 없습니다.".to_string();
     }
     if estop_active {
-        return "전체 봇 멈춤이 켜져 있어 입력이 잠겨 있습니다.".to_string();
+        return "전체 정지가 켜져 있어 입력이 잠겨 있습니다.".to_string();
     }
     if room.is_halted_loop() {
-        return "반복 멈춤 상태입니다. 위의 '다시 이어서 실행'으로 이어갈 수 있습니다.".to_string();
+        return "반복 중단 상태입니다. 위의 '다시 이어서 실행'으로 이어갈 수 있습니다.".to_string();
     }
     if room.is_halted_budget() {
-        return "한도 멈춤 상태입니다. 위의 '다시 이어서 실행'으로 이어갈 수 있습니다.".to_string();
+        return "한도 도달로 중단된 상태입니다. 위의 '다시 이어서 실행'으로 이어갈 수 있습니다."
+            .to_string();
     }
     if room_is_terminal(room) {
         return "중단되거나 보관된 그룹 대화입니다.".to_string();
@@ -17434,9 +17745,9 @@ fn room_composer_placeholder(
         return "확인이 필요한 질문에 답변하세요…".to_string();
     }
     if room.state.trim().eq_ignore_ascii_case("COMPLETED") {
-        return format!("{}에 후속 메시지 보내기… (@봇이름 으로 1명 지정 가능)", room.name);
+        return format!("{}에 후속 메시지 보내기… (@봇이름으로 1명 지정 가능)", room.name);
     }
-    format!("{}에 메시지 보내기… (@봇이름 으로 1명 지정 가능)", room.name)
+    format!("{}에 메시지 보내기… (@봇이름으로 1명 지정 가능)", room.name)
 }
 
 fn resolved_binding_owner_only_chat(bound: Option<&BotChannelBinding>) -> bool {
@@ -17802,7 +18113,7 @@ mod tests {
 
         assert_eq!(badge_for_bot_state("active").tone, StatusTone::Done);
         assert_eq!(badge_for_bot_state("paused").label, "멈춤");
-        assert_eq!(badge_for_bot_state("estopped").label, "전체 봇 멈춤");
+        assert_eq!(badge_for_bot_state("estopped").label, "전체 정지");
         assert_eq!(badge_for_bot_state("estopped").tone, StatusTone::Failed);
         assert_eq!(badge_for_bot_state("archived").label, "숨김");
         assert_eq!(badge_for_bot_state("archived").tone, StatusTone::Idle);
@@ -17842,7 +18153,7 @@ mod tests {
         assert_eq!(quiet.tone, StatusTone::Idle);
 
         let estopped_run = badge_for_run_state("ESTOPPED");
-        assert_eq!(estopped_run.label, "전체 봇 멈춤");
+        assert_eq!(estopped_run.label, "전체 정지");
         assert_eq!(estopped_run.tone, StatusTone::Failed);
 
         let done_run = badge_for_run_state("DONE");
@@ -18891,7 +19202,7 @@ mod tests {
 
         let estop_placeholder =
             room_composer_placeholder(true, HostMode::Normal, true, &completed_room);
-        assert!(estop_placeholder.contains("전체 봇 멈춤"));
+        assert!(estop_placeholder.contains("전체 정지"));
         let disconnected_placeholder =
             room_composer_placeholder(false, HostMode::Normal, false, &completed_room);
         assert!(disconnected_placeholder.contains("연결이 끊겨"));
@@ -20026,5 +20337,184 @@ mod tests {
             truncate_tool_output_preview(short, TOOL_OUTPUT_PREVIEW_MAX_BYTES);
         assert!(!short_truncated);
         assert_eq!(short_preview, short);
+    }
+
+    #[test]
+    fn room_send_mode_is_scoped_per_room_auto_resets_on_submit_and_prunes_removed_rooms() {
+        let mut modes: HashMap<String, RoomSendModeArm> = HashMap::new();
+        let room_a_turn5 = RoomSummary {
+            room_id: "room-a".to_string(),
+            state: "TURN_ACTIVE".to_string(),
+            turn_seq: 5,
+            active_chain_id: Some("chain-5".to_string()),
+            ..Default::default()
+        };
+        let room_a_turn6 = RoomSummary {
+            turn_seq: 6,
+            active_chain_id: Some("chain-6".to_string()),
+            ..room_a_turn5.clone()
+        };
+        let room_b_turn2 = RoomSummary {
+            room_id: "room-b".to_string(),
+            state: "TURN_ACTIVE".to_string(),
+            turn_seq: 2,
+            active_chain_id: Some("chain-b2".to_string()),
+            ..Default::default()
+        };
+
+        assert_eq!(room_send_mode_in_map(&modes, &room_a_turn5), RoomSendMode::Steer);
+        assert_eq!(room_send_mode_in_map(&modes, &room_b_turn2), RoomSendMode::Steer);
+
+        set_room_send_mode_in_map(&mut modes, &room_a_turn5, RoomSendMode::StopAndSend);
+        assert_eq!(
+            room_send_mode_in_map(&modes, &room_a_turn5),
+            RoomSendMode::StopAndSend
+        );
+        assert_eq!(room_send_mode_in_map(&modes, &room_b_turn2), RoomSendMode::Steer);
+        assert_eq!(room_send_mode_in_map(&modes, &room_a_turn6), RoomSendMode::Steer);
+
+        let (submitted_mode, submitted_turn_seq) =
+            take_room_send_request_params(&mut modes, &room_a_turn5, true);
+        assert_eq!(submitted_mode, Some(RoomSendMode::StopAndSend));
+        assert_eq!(submitted_turn_seq, Some(5));
+        assert_eq!(room_send_mode_in_map(&modes, &room_a_turn5), RoomSendMode::Steer);
+
+        set_room_send_mode_in_map(&mut modes, &room_a_turn5, RoomSendMode::StopAndSend);
+        let (stale_mode, stale_turn_seq) =
+            take_room_send_request_params(&mut modes, &room_a_turn6, true);
+        assert_eq!(stale_mode, Some(RoomSendMode::Steer));
+        assert_eq!(stale_turn_seq, None);
+        assert!(modes.is_empty());
+
+        set_room_send_mode_in_map(&mut modes, &room_a_turn5, RoomSendMode::StopAndSend);
+        disarm_room_send_mode_on_turn_change(
+            &mut modes,
+            "room-a",
+            Some(6),
+            None,
+            Some("TURN_ACTIVE"),
+        );
+        assert_eq!(room_send_mode_in_map(&modes, &room_a_turn5), RoomSendMode::Steer);
+
+        set_room_send_mode_in_map(&mut modes, &room_a_turn5, RoomSendMode::StopAndSend);
+        disarm_room_send_mode_on_turn_change(
+            &mut modes,
+            "room-a",
+            None,
+            Some("chain-6"),
+            None,
+        );
+        assert_eq!(room_send_mode_in_map(&modes, &room_a_turn5), RoomSendMode::Steer);
+
+        set_room_send_mode_in_map(&mut modes, &room_a_turn5, RoomSendMode::StopAndSend);
+        set_room_send_mode_in_map(&mut modes, &room_b_turn2, RoomSendMode::StopAndSend);
+        let (idle_mode, idle_turn_seq) =
+            take_room_send_request_params(&mut modes, &room_a_turn5, false);
+        assert_eq!(idle_mode, None);
+        assert_eq!(idle_turn_seq, Some(5));
+        assert_eq!(room_send_mode_in_map(&modes, &room_a_turn5), RoomSendMode::Steer);
+        assert_eq!(
+            room_send_mode_in_map(&modes, &room_b_turn2),
+            RoomSendMode::StopAndSend
+        );
+
+        prune_room_send_modes(&mut modes, std::slice::from_ref(&room_a_turn5));
+        assert_eq!(room_send_mode_in_map(&modes, &room_b_turn2), RoomSendMode::Steer);
+        assert!(modes.is_empty());
+    }
+
+    #[test]
+    fn room_submit_button_style_uses_danger_tokens_for_stop_and_send_in_both_themes() {
+        for mode in [ThemeMode::Dark, ThemeMode::Light] {
+            let palette = ThemePalette::for_mode(mode);
+            let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
+            let (solid_fg, solid_bg) = palette.danger_solid_colors();
+
+            let armed_enabled =
+                room_submit_button_style(palette, true, true, RoomSendMode::StopAndSend);
+            assert!(armed_enabled.is_danger);
+            assert_eq!(armed_enabled.bg, solid_bg);
+            assert_eq!(armed_enabled.fg, solid_fg);
+            assert_eq!(armed_enabled.border, Some(danger_border));
+
+            let armed_disabled =
+                room_submit_button_style(palette, false, true, RoomSendMode::StopAndSend);
+            assert!(armed_disabled.is_danger);
+            assert_eq!(armed_disabled.bg, danger_bg);
+            assert_eq!(armed_disabled.fg, danger_fg);
+            assert_eq!(armed_disabled.border, Some(danger_border));
+
+            let steer_running = room_submit_button_style(palette, true, true, RoomSendMode::Steer);
+            assert!(!steer_running.is_danger);
+            assert_eq!(steer_running.border, None);
+            let (primary_bg, primary_fg) = primary_action_style(palette, true);
+            assert_eq!(steer_running.bg, primary_bg);
+            assert_eq!(steer_running.fg, primary_fg);
+
+            let not_running =
+                room_submit_button_style(palette, true, false, RoomSendMode::StopAndSend);
+            assert!(!not_running.is_danger);
+            assert_eq!(not_running.border, None);
+        }
+
+        assert!(room_send_mode_hint_text(RoomSendMode::StopAndSend).contains("즉시 멈추고"));
+        assert!(room_send_mode_tooltip_text(RoomSendMode::StopAndSend).contains("기본 모드"));
+        assert!(room_submit_button_tooltip(true, RoomSendMode::StopAndSend).contains("즉시 중단"));
+    }
+
+    #[test]
+    fn room_terminal_labels_qa_badges_and_particle_spacing_are_plain_korean() {
+        assert_eq!(room_terminal_state_label("HALTED_LOOP"), "반복 중단");
+        assert_eq!(
+            room_terminal_state_label("HALTED_BUDGET"),
+            "한도 도달로 중단"
+        );
+        assert_eq!(room_terminal_state_label("ESTOPPED"), "전체 정지");
+        assert_eq!(room_terminal_state_label("ARCHIVED"), "보관됨");
+        assert_eq!(room_terminal_state_label("HALTED"), "중단됨");
+        assert_eq!(room_terminal_state_label("PAUSED"), "일시정지");
+        for raw in [
+            "HALTED",
+            "HALTED_LOOP",
+            "HALTED_BUDGET",
+            "ESTOPPED",
+            "ARCHIVED",
+        ] {
+            let label = room_terminal_state_label(raw);
+            assert!(!label.contains(raw), "raw enum leaked: {label}");
+        }
+
+        let header_badge = format_room_qa_header_badge(3, 4, 2, 6);
+        assert_eq!(header_badge, "QA 요청 3건 · 봇 4 · 단계 2/6");
+        assert!(!header_badge.contains("hops"));
+
+        let card_badge_room = format_qa_card_group_badge(3, Some((2, 6)));
+        assert_eq!(card_badge_room, "QA 요청 · 봇 3 · 단계 2/6");
+        assert!(!card_badge_room.contains("hops"));
+        assert!(!card_badge_room.contains("QA 요청 1"));
+
+        let card_badge_bot = format_qa_card_group_badge(2, None);
+        assert_eq!(card_badge_bot, "QA 요청 · 봇 2");
+        assert!(!card_badge_bot.contains("QA 요청 1"));
+
+        let active_room = RoomSummary {
+            room_id: "room-spacing".to_string(),
+            name: "배포 점검".to_string(),
+            state: "ACTIVE".to_string(),
+            ..Default::default()
+        };
+        let active_placeholder =
+            room_composer_placeholder(true, HostMode::Normal, false, &active_room);
+        assert!(active_placeholder.contains("@봇이름으로"));
+        assert!(!active_placeholder.contains("@봇이름 으로"));
+
+        let completed_room = RoomSummary {
+            state: "COMPLETED".to_string(),
+            ..active_room
+        };
+        let completed_placeholder =
+            room_composer_placeholder(true, HostMode::Normal, false, &completed_room);
+        assert!(completed_placeholder.contains("@봇이름으로"));
+        assert!(!completed_placeholder.contains("@봇이름 으로"));
     }
 }
