@@ -8,6 +8,7 @@ license = "MIT OR Apache-2.0"
 workspace = true
 
 [dependencies]
+af-arch-lint = { path = "../af-arch-lint" }
 af-desk-db = { path = "../af-desk-db" }
 af-redact = { path = "../af-redact" }
 af-skill-bundle = { path = "../af-skill-bundle" }

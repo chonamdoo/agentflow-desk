@@ -1,9 +1,16 @@
 pub mod retro_proposals;
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use af_arch_lint::backtest::{
+    BacktestOptions, DEFAULT_BACKTEST_BUDGET_SEC, DEFAULT_BACKTEST_COMMITS, DismissalStats,
+    run_backtest,
+};
+use af_arch_lint::bootstrap::build_bootstrap_plan;
+use af_arch_lint::schema::validate_config;
+use af_arch_lint::toml_io::parse_rules_toml;
 use af_desk_db::self_improvement::validate_proposal_status_or_stage;
 use af_desk_db::{read_self_improvement_settings, read_settings_json};
 use bytes::Bytes;
@@ -416,6 +423,10 @@ pub async fn handle_project_route(
         return Some(handle_project_refresh(&pid, ctx).await);
     }
 
+    if sub == "/arch-proposals" && *method == Method::POST {
+        return Some(handle_project_arch_proposals(&pid, ctx).await);
+    }
+
     if let Some(prop_tail) = sub.strip_prefix("/proposals/") {
         if let Some(proposal_id) = prop_tail.strip_suffix("/export")
             && !proposal_id.is_empty()
@@ -795,6 +806,207 @@ async fn handle_proposal_export(
             "markdown": markdown,
             "suggestedHumanCommand": suggested_human_command,
             "g7PromotionBlocked": true,
+        }),
+        ctx.csp_host,
+        ctx.skip_csp,
+    )
+}
+
+async fn handle_project_arch_proposals(
+    project_id: &str,
+    ctx: &Batch3Context<'_>,
+) -> Response<Full<Bytes>> {
+    let b1 = ctx.as_batch1();
+    let settings = match require_self_improvement_enabled(ctx) {
+        Ok(s) => s,
+        Err(resp) => return *resp,
+    };
+    let body = match ctx.parse_json_or_empty() {
+        Ok(v) => v,
+        Err(r) => return *r,
+    };
+
+    let auto_apply_requested = body.get("apply").and_then(Value::as_bool).unwrap_or(false)
+        || body
+            .get("promote")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        || body
+            .get("autoApply")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        || body
+            .get("writeFiles")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+    if auto_apply_requested {
+        return ctx.err(
+            StatusCode::FORBIDDEN,
+            "promotion_gated_by_m7_g7",
+            "Automated CI/rule writes and promotion are blocked by M7/G7; arch-proposals is strictly read-only",
+        );
+    }
+    if let Some(stage_str) = body
+        .get("stage")
+        .or_else(|| body.get("status"))
+        .and_then(Value::as_str)
+        && let Err(err) = validate_proposal_status_or_stage(stage_str)
+    {
+        return db_error_response(err, &b1);
+    }
+
+    let pid_lookup = project_id.to_string();
+    let project = match run_db(ctx.db, move |db| db.get_project(&pid_lookup)).await {
+        Ok(p) => p,
+        Err(err) => return db_error_response(err, &b1),
+    };
+
+    let max_commits = body
+        .get("commits")
+        .and_then(Value::as_u64)
+        .map(|n| (n as usize).clamp(1, 500))
+        .unwrap_or(DEFAULT_BACKTEST_COMMITS);
+    let time_budget_sec = body
+        .get("timeBudgetSec")
+        .and_then(Value::as_u64)
+        .map(|n| n.clamp(1, 30))
+        .unwrap_or(DEFAULT_BACKTEST_BUDGET_SEC);
+    let branch = body
+        .get("branch")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let dismissal_counts: BTreeMap<String, DismissalStats> = match body.get("dismissals") {
+        None | Some(Value::Null) => BTreeMap::new(),
+        Some(val) => match serde_json::from_value(val.clone()) {
+            Ok(m) => m,
+            Err(err) => {
+                return ctx.err(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_dismissals",
+                    &format!("Invalid dismissals map: {err}"),
+                );
+            }
+        },
+    };
+    let config_toml_override = body
+        .get("configToml")
+        .and_then(Value::as_str)
+        .map(ToString::to_string);
+
+    let repo_path = PathBuf::from(&project.path);
+    let computed = tokio::task::spawn_blocking(move || {
+        let plan = build_bootstrap_plan(&repo_path)?;
+        let rules_path = repo_path.join(".agent-flow/arch-rules.toml");
+        let config = if let Some(ref raw_override) = config_toml_override {
+            let parsed = parse_rules_toml(raw_override)?;
+            validate_config(&parsed).map_err(|e| e.to_string())?;
+            parsed
+        } else if rules_path.is_file() {
+            let raw = fs::read_to_string(&rules_path)
+                .map_err(|e| format!("failed to read {}: {e}", rules_path.display()))?;
+            let parsed = parse_rules_toml(&raw)?;
+            validate_config(&parsed).map_err(|e| e.to_string())?;
+            parsed
+        } else {
+            plan.config
+        };
+
+        let backtest = run_backtest(
+            &repo_path,
+            &config,
+            &BacktestOptions {
+                branch,
+                max_commits,
+                time_budget_sec,
+                provenance: "git_history",
+                dismissal_counts,
+            },
+        )?;
+        Ok::<_, String>((plan.discovery, backtest))
+    })
+    .await;
+
+    let (discovery, backtest) = match computed {
+        Ok(Ok(res)) => res,
+        Ok(Err(err)) => return ctx.err(StatusCode::BAD_REQUEST, "arch_backtest_failed", &err),
+        Err(err) => {
+            return ctx.err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "arch_backtest_task_failed",
+                &format!("arch backtest worker failed: {err}"),
+            );
+        }
+    };
+
+    let proposal_values: Vec<Value> = backtest
+        .proposals
+        .iter()
+        .map(|p| {
+            json!({
+                "proposalId": p.proposal_id,
+                "kind": p.kind,
+                "deviceClass": "J",
+                "routingTarget": "text_proposal_only",
+                "applyCandidate": false,
+                "status": "proposed",
+                "maxAllowedStage": "proposed",
+                "provenance": p.provenance,
+                "llmCallsUsed": 0,
+                "cue": p.cue,
+                "lesson": p.lesson,
+                "evidence": p.evidence,
+                "removeWhen": p.remove_when,
+                "targetPath": p.target_path,
+                "suggestedCommand": p.suggested_command,
+                "payload": {
+                    "ruleId": p.rule_id,
+                    "recommendedMode": p.recommended_mode,
+                    "fpRatio": p.fp_ratio,
+                    "shadowHits": p.shadow_hits,
+                    "truePositiveHits": p.true_positive_hits,
+                    "estimatedFalsePositives": p.estimated_false_positives,
+                    "pairedFixtures": p.paired_fixtures,
+                    "proposedTomlPatch": p.proposed_toml_patch,
+                    "provenance": p.provenance,
+                    "applyCandidate": false,
+                }
+            })
+        })
+        .collect();
+
+    let persisted = if proposal_values.is_empty() {
+        let pid_list = project_id.to_string();
+        match run_db(ctx.db, move |db| db.list_self_improvement_proposals(&pid_list)).await {
+            Ok(v) => v,
+            Err(err) => return db_error_response(err, &b1),
+        }
+    } else {
+        let pid_upsert = project_id.to_string();
+        match run_db(ctx.db, move |db| {
+            db.upsert_self_improvement_proposals(&pid_upsert, &proposal_values)
+        })
+        .await
+        {
+            Ok(v) => v,
+            Err(err) => return db_error_response(err, &b1),
+        }
+    };
+
+    json_response_opts(
+        StatusCode::OK,
+        &json!({
+            "projectId": project_id,
+            "settings": settings,
+            "g7PromotionBlocked": true,
+            "maxAllowedStage": "proposed",
+            "applyCandidate": false,
+            "llmCallsUsed": 0,
+            "provenance": backtest.provenance,
+            "discovery": discovery,
+            "backtest": backtest,
+            "proposals": persisted,
         }),
         ctx.csp_host,
         ctx.skip_csp,

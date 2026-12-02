@@ -178,6 +178,7 @@ fn check_doc_comment(ctx: &DocCheckContext<'_>, violations: &mut Vec<Violation>)
                 });
             }
         }
+        Language::Python => {}
     }
 }
 
@@ -224,6 +225,7 @@ fn find_following_declaration<'a>(
                     continue;
                 }
             }
+            Language::Python => {}
         }
         break;
     }
@@ -582,8 +584,29 @@ pub fn is_comment_lint_suppression(language: Language, content: &str) -> bool {
                 || content.contains("@ts-nocheck")
         }
         Language::Swift => lower.contains("swiftlint:disable"),
+        Language::Python => {
+            let compact: String = lower.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+            contains_ascii_word(&lower, "noqa")
+                || compact.contains("type:ignore")
+                || compact.contains("pyright:ignore")
+                || compact.contains("pyre-ignore")
+        }
         Language::Rust | Language::Kotlin => false,
     }
+}
+
+fn contains_ascii_word(haystack: &str, needle: &str) -> bool {
+    let bytes = haystack.as_bytes();
+    let mut pos = 0usize;
+    while let Some(rel) = haystack[pos..].find(needle) {
+        let idx = pos + rel;
+        let end = idx + needle.len();
+        if is_word_start(bytes, idx) && is_word_end(bytes, end) {
+            return true;
+        }
+        pos = idx + 1;
+    }
+    false
 }
 
 fn is_allowed_non_doc_comment(language: Language, comment: &CommentSpan) -> bool {

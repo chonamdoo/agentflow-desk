@@ -56,7 +56,7 @@ pub fn check_file_diff(
     }
 
     if path.ends_with(".py") {
-        check_python_lint_suppression(path, file_diff, violations);
+        check_python_lint_suppression(path, file_diff, content, &added_lines, violations);
         return;
     }
 
@@ -90,6 +90,7 @@ pub fn check_file_diff(
         Language::Swift => {
             check_swift_skipped_tests(path, &lexed, &added_lines, violations);
         }
+        Language::Python => {}
     }
 
     check_design_system_ssot(path, &lexed, &added_lines, violations);
@@ -502,19 +503,25 @@ const TS_TEST_RUNNERS: [&str; 7] = [
 fn check_python_lint_suppression(
     path: &str,
     file_diff: &FileDiff,
+    content: Option<&str>,
+    added_lines: &BTreeSet<usize>,
     violations: &mut Vec<Violation>,
 ) {
-    for (line_no, text) in file_diff.added_lines() {
-        let Some(comment) = extract_python_line_comment(text) else {
+    let synth;
+    let src = match content {
+        Some(c) => c,
+        None => {
+            synth = file_diff.synthesize_content();
+            &synth
+        }
+    };
+    let lexed = lex_source(Language::Python, src);
+    for comment in &lexed.comments {
+        let Some(line_no) = first_added_in_span(comment.start_line, comment.end_line, added_lines)
+        else {
             continue;
         };
-        let lower = comment.to_ascii_lowercase();
-        let compact: String = lower.chars().filter(|c| !c.is_ascii_whitespace()).collect();
-        let has_suppression = contains_word(&lower, "noqa")
-            || compact.contains("type:ignore")
-            || compact.contains("pyright:ignore")
-            || compact.contains("pyre-ignore");
-        if has_suppression {
+        if crate::comments::is_comment_lint_suppression(Language::Python, &comment.content) {
             violations.push(Violation {
                 rule: "ADR-0001-LINT-SUPPRESSION",
                 path: path.to_string(),
@@ -523,33 +530,6 @@ fn check_python_lint_suppression(
             });
         }
     }
-}
-
-fn extract_python_line_comment(line: &str) -> Option<&str> {
-    let bytes = line.as_bytes();
-    let mut quote: Option<u8> = None;
-    let mut i = 0usize;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if let Some(q) = quote {
-            if b == b'\\' {
-                i += 2;
-                continue;
-            }
-            if b == q {
-                quote = None;
-            }
-            i += 1;
-            continue;
-        }
-        match b {
-            b'"' | b'\'' => quote = Some(b),
-            b'#' => return Some(&line[i + 1..]),
-            _ => {}
-        }
-        i += 1;
-    }
-    None
 }
 
 const TS_TEST_CONTEXT_RECEIVERS: [&str; 3] = ["ctx", "t", "this"];

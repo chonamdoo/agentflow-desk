@@ -1,0 +1,315 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use af_adr_lint::diff::{DiffSource, FileDiff, load_diff_text, load_file_content, parse_unified_diff};
+use serde::{Deserialize, Serialize};
+
+use crate::adapter::{AdapterInvocation, run_check_adapter, run_graph_adapter};
+use crate::baseline::load_baseline;
+use crate::fixtures::{FixtureVerificationReport, verify_all_rule_fixtures};
+use crate::glob::normalize_posix_path;
+use crate::graph::evaluate_graph_rule;
+use crate::meta_guard::check_meta_policy_weakening;
+use crate::schema::{ArchRulesConfig, ArchViolation, RuleKind, RuleMode, validate_config};
+use crate::toml_io::parse_rules_toml;
+use crate::universal::{evaluate_universal_rule_on_diff, evaluate_universal_rule_on_tree, is_excluded};
+
+#[derive(Debug, Clone)]
+pub struct CheckOptions {
+    pub repo_root: PathBuf,
+    pub config_path: PathBuf,
+    pub diff_source: Option<DiffSource>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CheckReport {
+    pub schema_version: String,
+    pub exit_code: i32,
+    pub fixture_verification: FixtureVerificationReport,
+    pub blocking_count: usize,
+    pub shadow_count: usize,
+    pub baselined_count: usize,
+    pub violations: Vec<ArchViolation>,
+}
+
+#[derive(Debug, Clone)]
+pub struct CheckFailClosedError {
+    pub code: &'static str,
+    pub message: String,
+}
+
+impl CheckFailClosedError {
+    pub fn new(code: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+        }
+    }
+}
+
+impl std::fmt::Display for CheckFailClosedError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: {}", self.code, self.message)
+    }
+}
+
+pub fn run_check(options: &CheckOptions) -> Result<CheckReport, CheckFailClosedError> {
+    let raw_toml = fs::read_to_string(&options.config_path).map_err(|err| {
+        CheckFailClosedError::new(
+            "config_read_failed",
+            format!("failed to read {}: {err}", options.config_path.display()),
+        )
+    })?;
+    let config = parse_rules_toml(&raw_toml)
+        .map_err(|err| CheckFailClosedError::new("invalid_config", err))?;
+    validate_config(&config)
+        .map_err(|err| CheckFailClosedError::new(err.code, err.message))?;
+
+    let baseline_path = resolve_baseline_path(&options.repo_root, &config);
+    let baseline = if baseline_path.is_file() {
+        Some(
+            load_baseline(&baseline_path)
+                .map_err(|err| CheckFailClosedError::new("invalid_baseline", err))?,
+        )
+    } else {
+        None
+    };
+
+    let fixture_report = verify_all_rule_fixtures(&options.repo_root, &config);
+    if !fixture_report.is_ok() {
+        let details = fixture_report
+            .failures
+            .iter()
+            .map(|f| format!("[{}] {}", f.rule_id, f.message))
+            .collect::<Vec<_>>()
+            .join("; ");
+        return Err(CheckFailClosedError::new("invalid_rule_fixture", details));
+    }
+
+    let file_diffs = match &options.diff_source {
+        Some(source) => {
+            let text = load_diff_text(&options.repo_root, source)
+                .map_err(|err| CheckFailClosedError::new("diff_load_failed", err))?;
+            Some(parse_unified_diff(&text))
+        }
+        None => None,
+    };
+
+    let mut all_violations = Vec::new();
+
+    if let (Some(source), Some(diffs)) = (&options.diff_source, &file_diffs) {
+        let config_rel = make_rel_path(&options.repo_root, &options.config_path);
+        let meta_violations = check_meta_policy_weakening(
+            &options.repo_root,
+            &config_rel,
+            &config.repo.baseline_file,
+            source,
+            diffs,
+            &config,
+            baseline.as_ref(),
+        );
+        all_violations.extend(meta_violations);
+    }
+
+    let diff_added_lines_by_file = build_added_lines_map(file_diffs.as_deref());
+
+    let raw_rule_violations = evaluate_all_rules(
+        &options.repo_root,
+        &config,
+        options.diff_source.as_ref(),
+        file_diffs.as_deref(),
+        &diff_added_lines_by_file,
+    )?;
+
+    for mut v in raw_rule_violations {
+        if let Some(ref bl) = baseline
+            && bl.contains_violation(&v)
+        {
+            v.baselined = true;
+        }
+        all_violations.push(v);
+    }
+
+    all_violations.sort();
+    all_violations.dedup();
+
+    let blocking_count = all_violations
+        .iter()
+        .filter(|v| !v.baselined && v.mode != RuleMode::Shadow)
+        .count();
+    let shadow_count = all_violations
+        .iter()
+        .filter(|v| !v.baselined && v.mode == RuleMode::Shadow)
+        .count();
+    let baselined_count = all_violations.iter().filter(|v| v.baselined).count();
+    let exit_code = if blocking_count > 0 { 1 } else { 0 };
+
+    Ok(CheckReport {
+        schema_version: "af-arch-check-report/1".to_string(),
+        exit_code,
+        fixture_verification: fixture_report,
+        blocking_count,
+        shadow_count,
+        baselined_count,
+        violations: all_violations,
+    })
+}
+
+pub fn collect_active_full_violations(
+    repo_root: &Path,
+    config: &ArchRulesConfig,
+) -> Result<Vec<ArchViolation>, CheckFailClosedError> {
+    let empty_added = BTreeMap::new();
+    evaluate_all_rules(repo_root, config, None, None, &empty_added)
+}
+
+fn evaluate_all_rules(
+    repo_root: &Path,
+    config: &ArchRulesConfig,
+    diff_source: Option<&DiffSource>,
+    file_diffs: Option<&[FileDiff]>,
+    diff_added_lines: &BTreeMap<String, BTreeSet<usize>>,
+) -> Result<Vec<ArchViolation>, CheckFailClosedError> {
+    let mut violations = Vec::new();
+    let mut graph_cache: BTreeMap<Vec<String>, crate::adapter::GraphPayload> = BTreeMap::new();
+
+    for rule in &config.rules {
+        if !rule.enabled {
+            continue;
+        }
+        match rule.kind {
+            RuleKind::SecretFileHygiene | RuleKind::FrozenPath | RuleKind::DiffTokenRatchet => {
+                if let (Some(source), Some(diffs)) = (diff_source, file_diffs) {
+                    let found = evaluate_universal_rule_on_diff(
+                        rule,
+                        &config.repo.exclude_globs,
+                        diffs,
+                        &|fd| load_file_content(repo_root, source, fd),
+                    );
+                    violations.extend(found);
+                } else {
+                    let found = evaluate_universal_rule_on_tree(
+                        rule,
+                        &config.repo.exclude_globs,
+                        repo_root,
+                    );
+                    violations.extend(found);
+                }
+            }
+            RuleKind::GraphAdapter => {
+                let payload = if let Some(cached) = graph_cache.get(&rule.command) {
+                    cached.clone()
+                } else {
+                    let fetched = run_graph_adapter(&AdapterInvocation {
+                        repo_root,
+                        target_dir: repo_root,
+                        rule_id: &rule.id,
+                        run_mode: "check",
+                        command: &rule.command,
+                        timeout_sec: rule.timeout_sec,
+                    })
+                    .map_err(|err| CheckFailClosedError::new(err.code, err.message))?;
+                    graph_cache.insert(rule.command.clone(), fetched.clone());
+                    fetched
+                };
+                let found = evaluate_graph_rule(rule, &payload);
+                for v in found {
+                    if is_excluded(&v.path, &config.repo.exclude_globs, &rule.exclude_globs) {
+                        continue;
+                    }
+                    if rule.mode == RuleMode::RatchetDiff
+                        && !diff_added_lines.is_empty()
+                        && !violation_touches_diff(&v, diff_added_lines)
+                    {
+                        continue;
+                    }
+                    violations.push(v);
+                }
+            }
+            RuleKind::CheckAdapter => {
+                let payload = run_check_adapter(&AdapterInvocation {
+                    repo_root,
+                    target_dir: repo_root,
+                    rule_id: &rule.id,
+                    run_mode: "check",
+                    command: &rule.command,
+                    timeout_sec: rule.timeout_sec,
+                })
+                .map_err(|err| CheckFailClosedError::new(err.code, err.message))?;
+                for raw_v in payload.violations {
+                    if raw_v.rule_id != rule.id {
+                        continue;
+                    }
+                    if is_excluded(&raw_v.path, &config.repo.exclude_globs, &rule.exclude_globs) {
+                        continue;
+                    }
+                    let v = ArchViolation {
+                        rule_id: raw_v.rule_id,
+                        mode: rule.mode,
+                        path: raw_v.path,
+                        line: raw_v.line,
+                        fingerprint: raw_v.fingerprint,
+                        message: raw_v.message,
+                        baselined: false,
+                    };
+                    if rule.mode == RuleMode::RatchetDiff
+                        && !diff_added_lines.is_empty()
+                        && !violation_touches_diff(&v, diff_added_lines)
+                    {
+                        continue;
+                    }
+                    violations.push(v);
+                }
+            }
+        }
+    }
+
+    Ok(violations)
+}
+
+fn build_added_lines_map(file_diffs: Option<&[FileDiff]>) -> BTreeMap<String, BTreeSet<usize>> {
+    let mut map = BTreeMap::new();
+    let Some(diffs) = file_diffs else {
+        return map;
+    };
+    for fd in diffs {
+        if let Some(path) = fd.new_path.as_deref() {
+            map.insert(normalize_posix_path(path), fd.added_line_numbers());
+        }
+    }
+    map
+}
+
+fn violation_touches_diff(
+    v: &ArchViolation,
+    added_by_file: &BTreeMap<String, BTreeSet<usize>>,
+) -> bool {
+    let norm = normalize_posix_path(&v.path);
+    let Some(lines) = added_by_file.get(&norm) else {
+        return false;
+    };
+    lines.is_empty() || lines.contains(&v.line)
+}
+
+pub fn resolve_baseline_path(repo_root: &Path, config: &ArchRulesConfig) -> PathBuf {
+    let candidate = Path::new(&config.repo.baseline_file);
+    if candidate.is_absolute() {
+        candidate.to_path_buf()
+    } else {
+        repo_root.join(candidate)
+    }
+}
+
+fn make_rel_path(repo_root: &Path, path: &Path) -> String {
+    if let Ok(rel) = path.strip_prefix(repo_root) {
+        return normalize_posix_path(&rel.to_string_lossy());
+    }
+    if let (Ok(root_c), Ok(path_c)) = (fs::canonicalize(repo_root), fs::canonicalize(path))
+        && let Ok(rel) = path_c.strip_prefix(&root_c)
+    {
+        return normalize_posix_path(&rel.to_string_lossy());
+    }
+    normalize_posix_path(&path.to_string_lossy())
+}

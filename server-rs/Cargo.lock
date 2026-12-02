@@ -7,6 +7,16 @@ name = "af-adr-lint"
 version = "0.1.0"
 
 [[package]]
+name = "af-arch-lint"
+version = "0.1.0"
+dependencies = [
+ "af-adr-lint",
+ "serde",
+ "serde_json",
+ "sha2",
+]
+
+[[package]]
 name = "af-desk-db"
 version = "0.1.0"
 dependencies = [
@@ -25,6 +35,7 @@ dependencies = [
 name = "af-desk-server"
 version = "0.1.0"
 dependencies = [
+ "af-arch-lint",
  "af-desk-db",
  "af-redact",
  "af-skill-bundle",

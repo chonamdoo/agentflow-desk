@@ -6,6 +6,7 @@ pub enum Language {
     TsJs { is_jsx: bool },
     Kotlin,
     Swift,
+    Python,
 }
 
 impl Language {
@@ -17,6 +18,7 @@ impl Language {
             "tsx" | "jsx" => Some(Self::TsJs { is_jsx: true }),
             "kt" | "kts" => Some(Self::Kotlin),
             "swift" => Some(Self::Swift),
+            "py" | "pyi" => Some(Self::Python),
             _ => None,
         }
     }
@@ -301,6 +303,18 @@ impl<'a> Scanner<'a> {
             }
             let b = self.bytes[self.pos];
 
+            if matches!(self.language, Language::Python) {
+                if b == b'#' {
+                    self.scan_line_comment();
+                    continue;
+                }
+                if self.try_scan_python_string() {
+                    continue;
+                }
+                self.consume_code_step();
+                continue;
+            }
+
             if b == b'/' && self.peek(1) == Some(b'/') {
                 self.scan_line_comment();
                 continue;
@@ -354,6 +368,7 @@ impl<'a> Scanner<'a> {
                         continue;
                     }
                 }
+                Language::Python => {}
             }
 
             self.consume_code_step();
@@ -1268,6 +1283,91 @@ impl<'a> Scanner<'a> {
         }
     }
 
+    fn try_scan_python_string(&mut self) -> bool {
+        let mut prefix_len = 0usize;
+        let mut is_raw = false;
+        if !self.prev_is_ident_char() {
+            while prefix_len < 2 {
+                let Some(ch) = self.peek(prefix_len) else {
+                    break;
+                };
+                if matches!(ch, b'r' | b'R' | b'u' | b'U' | b'b' | b'B' | b'f' | b'F') {
+                    if matches!(ch, b'r' | b'R') {
+                        is_raw = true;
+                    }
+                    prefix_len += 1;
+                } else {
+                    break;
+                }
+            }
+        }
+        let Some(quote) = self.peek(prefix_len) else {
+            return false;
+        };
+        if quote != b'"' && quote != b'\'' {
+            return false;
+        }
+        let start_byte = self.pos;
+        let start_line = self.line;
+        for _ in 0..prefix_len {
+            let b = self.bytes[self.pos];
+            self.push_string_byte(b);
+        }
+        let is_triple =
+            self.peek(1) == Some(quote) && self.peek(2) == Some(quote);
+        if is_triple {
+            for _ in 0..3 {
+                let b = self.bytes[self.pos];
+                self.push_string_byte(b);
+            }
+        } else {
+            let b = self.bytes[self.pos];
+            self.push_string_byte(b);
+        }
+        let value_start = self.pos;
+        let mut value_end = value_start;
+
+        while self.pos < self.bytes.len() {
+            let cur = self.bytes[self.pos];
+            if cur == b'\\' {
+                self.push_string_byte(cur);
+                if self.pos < self.bytes.len() && (!is_raw || self.bytes[self.pos] == quote || self.bytes[self.pos] == b'\\') {
+                    let esc = self.bytes[self.pos];
+                    self.push_string_byte(esc);
+                }
+                value_end = self.pos;
+                continue;
+            }
+            if is_triple {
+                if cur == quote && self.peek(1) == Some(quote) && self.peek(2) == Some(quote) {
+                    value_end = self.pos;
+                    for _ in 0..3 {
+                        let b = self.bytes[self.pos];
+                        self.push_string_byte(b);
+                    }
+                    self.record_string(start_byte, start_line, value_start, value_end);
+                    return true;
+                }
+            } else {
+                if cur == quote {
+                    value_end = self.pos;
+                    self.push_string_byte(cur);
+                    self.record_string(start_byte, start_line, value_start, value_end);
+                    return true;
+                }
+                if cur == b'\n' {
+                    value_end = self.pos;
+                    break;
+                }
+            }
+            self.push_string_byte(cur);
+            value_end = self.pos;
+        }
+
+        self.record_string(start_byte, start_line, value_start, value_end);
+        true
+    }
+
     fn has_hashes_after(&self, start: usize, count: usize) -> bool {
         if start + count > self.bytes.len() {
             return false;
@@ -1521,6 +1621,10 @@ fn is_generic_arrow_sig_after_gt(bytes: &[u8], gt_pos: usize) -> bool {
 }
 
 fn classify_line_comment(language: Language, raw: &str) -> (CommentKind, String) {
+    if matches!(language, Language::Python) {
+        let body = raw.strip_prefix('#').unwrap_or(raw).trim();
+        return (CommentKind::Line, body.to_string());
+    }
     let supports_triple_doc = matches!(language, Language::Rust | Language::Swift);
     if supports_triple_doc && raw.starts_with("///") && !raw.starts_with("////") {
         return (CommentKind::DocLine, raw[3..].trim().to_string());
@@ -1653,6 +1757,9 @@ fn analyze_scopes(
     language: Language,
     code_no_strings: &str,
 ) -> (Vec<ByteRange>, Vec<ContainerSpan>, Vec<ByteRange>) {
+    if matches!(language, Language::Python) {
+        return (Vec::new(), Vec::new(), Vec::new());
+    }
     let tokens = tokenize_code(code_no_strings);
     let mut body_ranges = Vec::new();
     let mut containers = Vec::new();
@@ -1889,6 +1996,7 @@ fn analyze_scopes(
                 Language::Swift => {
                     update_swift_pending(&tokens, idx, top);
                 }
+                Language::Python => {}
             }
         }
 

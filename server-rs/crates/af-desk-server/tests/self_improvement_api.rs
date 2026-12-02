@@ -630,3 +630,172 @@ async fn self_improvement_end_to_end_guards_export_and_lessons() {
     let _ = fs::remove_dir_all(&lock_dir);
     let _ = fs::remove_dir_all(&project_dir);
 }
+
+#[tokio::test]
+async fn arch_proposals_endpoint_is_readonly_deterministic_zero_llm_and_g7_gated() {
+    let data_dir = unique_temp_dir("arch-data");
+    let lock_dir = unique_temp_dir("arch-lock");
+    let repo_dir = unique_temp_dir("arch-repo");
+
+    let run_git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&repo_dir)
+            .args(args)
+            .output()
+            .expect("spawn git");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    run_git(&["init", "-b", "main"]);
+    run_git(&["config", "user.name", "Test"]);
+    run_git(&["config", "user.email", "test@example.com"]);
+    fs::write(repo_dir.join("Cargo.toml"), "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n").expect("write");
+    fs::write(repo_dir.join("lib.rs"), "pub fn ok() -> i32 { 1 }\n").expect("write");
+    run_git(&["add", "."]);
+    run_git(&["commit", "-m", "feat: initial"]);
+    fs::write(repo_dir.join("lib.rs"), "pub fn bad() -> i32 { LEGACY_HACK }\n").expect("write");
+    run_git(&["add", "."]);
+    run_git(&["commit", "-m", "feat: add hack"]);
+    fs::write(repo_dir.join("lib.rs"), "pub fn ok() -> i32 { 2 }\n").expect("write");
+    run_git(&["add", "."]);
+    run_git(&["commit", "-m", "fix: remove hack"]);
+
+    fs::write(
+        data_dir.join("settings.json"),
+        serde_json::to_string(&json!({
+            "providers": { "disabled": ["claude", "codex", "cursor", "gemini"] }
+        }))
+        .expect("serialize"),
+    )
+    .expect("write settings");
+
+    let handle = spawn_server(test_config(&data_dir, &lock_dir), None)
+        .await
+        .expect("spawn server");
+    let port = handle.port();
+
+    let (st_proj, created_proj) = http_req(
+        port,
+        Method::POST,
+        "/api/projects",
+        Some(json!({
+            "name": "Arch Proposal Test",
+            "path": repo_dir.display().to_string()
+        })),
+    )
+    .await;
+    assert_eq!(st_proj, StatusCode::CREATED);
+    let project_id = created_proj["project"]["id"]
+        .as_str()
+        .expect("project id")
+        .to_string();
+
+    let endpoint = format!("/api/projects/{project_id}/self-improvement/arch-proposals");
+
+    let (st_disabled, err_disabled) = http_req(port, Method::POST, &endpoint, Some(json!({}))).await;
+    assert_eq!(st_disabled, StatusCode::CONFLICT);
+    assert_eq!(err_disabled["error"]["code"], "self_improvement_disabled");
+
+    let (st_enable, _) = http_req(
+        port,
+        Method::PATCH,
+        "/api/settings",
+        Some(json!({
+            "selfImprovement": { "enabled": true, "proposalMode": "draft_only" }
+        })),
+    )
+    .await;
+    assert_eq!(st_enable, StatusCode::OK);
+
+    for blocked_body in [
+        json!({ "apply": true }),
+        json!({ "promote": true }),
+        json!({ "autoApply": true }),
+        json!({ "writeFiles": true }),
+        json!({ "stage": "local" }),
+    ] {
+        let (st, err) = http_req(port, Method::POST, &endpoint, Some(blocked_body)).await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+        assert_eq!(err["error"]["code"], "promotion_gated_by_m7_g7");
+    }
+
+    let shadow_toml = r#"schema_version = "af-arch-rules/1"
+
+[repo]
+default_branch = "main"
+baseline_file = ".agent-flow/arch-baseline.json"
+exclude_globs = []
+
+[[rules]]
+id = "shadow-no-legacy-hack"
+kind = "diff_token_ratchet"
+mode = "shadow"
+enabled = true
+tokens = ["LEGACY_HACK"]
+net_delta = false
+origin = "test"
+max_dismissal_rate = 0.25
+min_eval_samples = 10
+"#;
+
+    let (st1, resp1) = http_req(
+        port,
+        Method::POST,
+        &endpoint,
+        Some(json!({ "commits": 20, "configToml": shadow_toml })),
+    )
+    .await;
+    assert_eq!(st1, StatusCode::OK);
+    assert_eq!(resp1["g7PromotionBlocked"], true);
+    assert_eq!(resp1["maxAllowedStage"], "proposed");
+    assert_eq!(resp1["applyCandidate"], false);
+    assert_eq!(resp1["llmCallsUsed"], 0);
+    assert_eq!(resp1["provenance"], "git_history");
+    assert_eq!(resp1["discovery"]["schemaVersion"], "af-arch-discovery/1");
+    assert!(
+        !repo_dir.join(".agent-flow").exists(),
+        "arch-proposals must never write files into user repo"
+    );
+
+    let (st2, resp2) = http_req(
+        port,
+        Method::POST,
+        &endpoint,
+        Some(json!({ "commits": 20, "configToml": shadow_toml })),
+    )
+    .await;
+    assert_eq!(st2, StatusCode::OK);
+    assert_eq!(resp1["backtest"], resp2["backtest"]);
+    assert_eq!(resp1["discovery"], resp2["discovery"]);
+
+    let proposals = resp1["proposals"].as_array().expect("proposals");
+    let arch_prop = proposals
+        .iter()
+        .find(|p| p["kind"] == "arch_rule_proposal")
+        .expect("persisted arch_rule_proposal");
+    assert_eq!(arch_prop["deviceClass"], "J");
+    assert_eq!(arch_prop["status"], "proposed");
+    assert_eq!(arch_prop["maxAllowedStage"], "proposed");
+    assert_eq!(arch_prop["provenance"], "git_history");
+
+    let prop_id = arch_prop["id"].as_str().expect("id");
+    let (st_prom, err_prom) = http_req(
+        port,
+        Method::PATCH,
+        &format!("/api/projects/{project_id}/self-improvement/proposals/{prop_id}"),
+        Some(json!({ "stage": "promote" })),
+    )
+    .await;
+    assert_eq!(st_prom, StatusCode::FORBIDDEN);
+    assert_eq!(err_prom["error"]["code"], "promotion_gated_by_m7_g7");
+
+    handle.shutdown().await;
+    let _ = fs::remove_dir_all(&data_dir);
+    let _ = fs::remove_dir_all(&lock_dir);
+    let _ = fs::remove_dir_all(&repo_dir);
+}
