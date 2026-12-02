@@ -73,10 +73,7 @@ sealed interface AppDestination : NavKey {
 
     @Immutable
     @Serializable
-    data class BotThread(
-        val botId: String,
-        val initialPrompt: String? = null,
-    ) : AppDestination
+    data class BotThread(val botId: String) : AppDestination
 
     @Immutable
     @Serializable

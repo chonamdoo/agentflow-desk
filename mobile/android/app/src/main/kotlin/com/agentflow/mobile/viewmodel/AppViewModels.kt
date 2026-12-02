@@ -451,8 +451,23 @@ class BotLiveViewModel @Inject constructor(
     private val pendingReplies = mutableMapOf<String, String?>()
     private var replyRefreshJob: Job? = null
     private val screenshotLoadSemaphore = Semaphore(BoundedPaging.MAX_CONCURRENT_MEDIA_LOADS)
+    private val stagedHandoffDrafts = mutableMapOf<String, String>()
 
-    fun attach(bot: BotSummary, initialPrompt: String? = null) {
+    fun stageHandoffDraft(botId: String, prompt: String?) {
+        val normalizedBotId = botId.trim()
+        if (normalizedBotId.isEmpty()) return
+        val normalizedPrompt = prompt?.trim()?.takeIf { it.isNotEmpty() }
+        if (normalizedPrompt == null) {
+            stagedHandoffDrafts.remove(normalizedBotId)
+        } else {
+            stagedHandoffDrafts[normalizedBotId] = normalizedPrompt
+        }
+    }
+
+    fun consumeStagedHandoffDraft(botId: String): String? =
+        stagedHandoffDrafts.remove(botId.trim())
+
+    fun attach(bot: BotSummary) {
         val current = mutableState.value
         val sameBot = current.bot?.botId == bot.botId
         val sameRun = attachedRunId == bot.activeRunId
@@ -460,12 +475,12 @@ class BotLiveViewModel @Inject constructor(
         val streamDisconnected = streamJob?.isActive != true ||
             streamStatus == AgUiConnectionStatus.FAILED ||
             (current.isLiveAttached && streamStatus == AgUiConnectionStatus.IDLE)
-        val cleanInitialPrompt = initialPrompt?.trim()?.takeIf { it.isNotEmpty() }
+        val stagedPrompt = consumeStagedHandoffDraft(bot.botId)
 
         if (sameBot && sameRun && !streamDisconnected) {
             mutableState.value = BotLiveReducer.reduce(current, BotLiveUiIntent.BotLoaded(bot)).state
-            if (cleanInitialPrompt != null && mutableComposerState.value.input.isBlank()) {
-                mutableComposerState.value = mutableComposerState.value.copy(input = cleanInitialPrompt)
+            if (stagedPrompt != null && mutableComposerState.value.input.isBlank()) {
+                mutableComposerState.value = mutableComposerState.value.copy(input = stagedPrompt)
             }
             return
         }
@@ -478,7 +493,7 @@ class BotLiveViewModel @Inject constructor(
             replyRefreshJob = null
             pendingReplies.clear()
             mutableState.value = BotLiveUiState(bot = bot, isLoadingHistory = true)
-            mutableComposerState.value = BotChatComposerState(input = cleanInitialPrompt.orEmpty())
+            mutableComposerState.value = BotChatComposerState(input = stagedPrompt.orEmpty())
             historyJob?.cancel()
             val generation = botGeneration
             historyJob = viewModelScope.launch {
@@ -506,8 +521,8 @@ class BotLiveViewModel @Inject constructor(
                 streamState = AgUiStreamState(),
                 isLiveAttached = false,
             )
-            if (cleanInitialPrompt != null && mutableComposerState.value.input.isBlank()) {
-                mutableComposerState.value = mutableComposerState.value.copy(input = cleanInitialPrompt)
+            if (stagedPrompt != null && mutableComposerState.value.input.isBlank()) {
+                mutableComposerState.value = mutableComposerState.value.copy(input = stagedPrompt)
             }
             viewModelScope.launch { loadDetailInternal(bot.botId) }
         }

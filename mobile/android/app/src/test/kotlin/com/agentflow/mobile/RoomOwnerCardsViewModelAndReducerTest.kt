@@ -55,6 +55,7 @@ import kotlinx.coroutines.test.setMain
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -292,7 +293,7 @@ class RoomOwnerCardsViewModelAndReducerTest {
     }
 
     @Test
-    fun botLiveViewModelPreservesHandoffInitialPromptAcrossBotSwitch() = runTest(mainDispatcher) {
+    fun botLiveViewModelConsumesStagedHandoffDraftOnceAcrossBotSwitchSendAndReentry() = runTest(mainDispatcher) {
         val botA = BotSummary(
             botId = "bot-a",
             slug = "bot-a",
@@ -304,6 +305,7 @@ class RoomOwnerCardsViewModelAndReducerTest {
             policyEpoch = 1,
         )
         val botB = botA.copy(botId = "bot-b", slug = "bot-b", displayName = "봇 B")
+        val sentPrompts = mutableListOf<String>()
         val botLiveVm = BotLiveViewModel(
             observeBotLiveRun = ObserveBotLiveRunUseCase(object : BotStreamRepository {
                 override fun observeBotStream(botId: String, runId: String?): Flow<AgUiStreamSignal> = emptyFlow()
@@ -320,7 +322,15 @@ class RoomOwnerCardsViewModelAndReducerTest {
                     prompt: String,
                     conversationId: String?,
                     selection: ChatModelOption?,
-                ) = Result.failure<BotChatSendResult>(UnsupportedOperationException())
+                ): Result<BotChatSendResult> {
+                    sentPrompts += prompt
+                    return Result.success(
+                        BotChatSendResult(
+                            conversationId = conversationId ?: "conv-1",
+                            linkedRunId = "run-after-send",
+                        ),
+                    )
+                }
             },
             botBrowser = object : BotBrowserRepository {
                 override suspend fun loadScreenshot(botId: String, artifactId: String) =
@@ -353,8 +363,34 @@ class RoomOwnerCardsViewModelAndReducerTest {
         botLiveVm.attach(botA)
         botLiveVm.editChatInput("이전 봇 입력")
         runCurrent()
-        botLiveVm.attach(botB, initialPrompt = "그룹 토론 결과 이어가기")
+
+        botLiveVm.stageHandoffDraft(botB.botId, "  그룹 토론 결과 이어가기  ")
+        botLiveVm.attach(botB)
         runCurrent()
         assertEquals("그룹 토론 결과 이어가기", botLiveVm.composerState.value.input)
+        assertNull(botLiveVm.consumeStagedHandoffDraft(botB.botId))
+
+        botLiveVm.sendChatMessage(botB.botId)
+        runCurrent()
+        assertEquals(listOf("그룹 토론 결과 이어가기"), sentPrompts)
+        assertEquals("", botLiveVm.composerState.value.input)
+
+        val botBRunning = botB.copy(activeRunId = "run-after-send")
+        botLiveVm.attach(botBRunning)
+        runCurrent()
+        assertEquals("", botLiveVm.composerState.value.input)
+
+        botLiveVm.attach(botA)
+        runCurrent()
+        botLiveVm.attach(botBRunning)
+        runCurrent()
+        assertEquals("", botLiveVm.composerState.value.input)
+
+        botLiveVm.editChatInput("직접 입력 중인 메모")
+        botLiveVm.stageHandoffDraft(botB.botId, "덮어쓰면 안 되는 프롬프트")
+        botLiveVm.attach(botBRunning.copy(activeRunId = "run-2"))
+        runCurrent()
+        assertEquals("직접 입력 중인 메모", botLiveVm.composerState.value.input)
+        assertNull(botLiveVm.consumeStagedHandoffDraft(botB.botId))
     }
 }

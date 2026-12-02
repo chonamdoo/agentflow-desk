@@ -447,4 +447,52 @@ final class RoomOwnerCardsAndParityTests: XCTestCase {
             [.roomHalted(roomId: "room-1", state: "HALTED_BUDGET", chainId: "c1", reason: "토큰 예산 초과")]
         )
     }
+
+    @MainActor
+    func testBotsStoreAndBotLiveRunViewConsumeHandoffDraftOnce() {
+        let store = BotsStore(initialState: BotsState(), reducer: BotsReducer()) { _, _ in }
+        var consumeCalls = 0
+
+        store.send(.stageHandoffDraft(botId: "bot-b", prompt: "  그룹 토론 결과 이어가기  "))
+        store.send(.selectBot("bot-b"))
+        XCTAssertEqual(store.state.handoffDraftsByBotId["bot-b"], "그룹 토론 결과 이어가기")
+
+        let firstDraft = BotLiveRunView.applyStagedInitialDraft(
+            currentDraft: "",
+            stagedInitialDraft: store.state.handoffDraftsByBotId["bot-b"],
+            consume: {
+                consumeCalls += 1
+                store.send(.consumeHandoffDraft(botId: "bot-b"))
+            }
+        )
+        XCTAssertEqual(firstDraft, "그룹 토론 결과 이어가기")
+        XCTAssertEqual(consumeCalls, 1)
+        XCTAssertNil(store.state.handoffDraftsByBotId["bot-b"])
+
+        let secondDraftAfterSendOrReentry = BotLiveRunView.applyStagedInitialDraft(
+            currentDraft: "",
+            stagedInitialDraft: store.state.handoffDraftsByBotId["bot-b"],
+            consume: {
+                consumeCalls += 1
+                store.send(.consumeHandoffDraft(botId: "bot-b"))
+            }
+        )
+        XCTAssertEqual(secondDraftAfterSendOrReentry, "")
+        XCTAssertEqual(consumeCalls, 1)
+        store.send(.consumeHandoffDraft(botId: "bot-b"))
+        XCTAssertTrue(store.state.handoffDraftsByBotId.isEmpty)
+
+        store.send(.stageHandoffDraft(botId: "bot-b", prompt: "덮어쓰면 안 되는 프롬프트"))
+        let preservedExistingDraft = BotLiveRunView.applyStagedInitialDraft(
+            currentDraft: "직접 입력 중",
+            stagedInitialDraft: store.state.handoffDraftsByBotId["bot-b"],
+            consume: {
+                consumeCalls += 1
+                store.send(.consumeHandoffDraft(botId: "bot-b"))
+            }
+        )
+        XCTAssertEqual(preservedExistingDraft, "직접 입력 중")
+        XCTAssertEqual(consumeCalls, 2)
+        XCTAssertTrue(store.state.handoffDraftsByBotId.isEmpty)
+    }
 }

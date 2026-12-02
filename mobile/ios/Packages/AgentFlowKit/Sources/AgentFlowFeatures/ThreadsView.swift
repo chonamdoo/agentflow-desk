@@ -507,6 +507,20 @@ public struct BotLiveRunView: View {
         raw?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
     }
 
+    nonisolated static func applyStagedInitialDraft(
+        currentDraft: String,
+        stagedInitialDraft: String?,
+        consume: () -> Void
+    ) -> String {
+        let staged = resolvedInitialDraft(stagedInitialDraft)
+        guard !staged.isEmpty else { return currentDraft }
+        consume()
+        if currentDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return staged
+        }
+        return currentDraft
+    }
+
     public var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
         let state = viewModel.sessionState
@@ -908,13 +922,11 @@ public struct BotLiveRunView: View {
             Text("\(botName) 봇을 삭제합니다. 이 작업은 되돌릴 수 없습니다.")
         }
         .onAppear {
-            let staged = Self.resolvedInitialDraft(initialDraft)
-            if !staged.isEmpty {
-                if draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    draft = staged
-                }
-                onConsumeInitialDraft?()
-            }
+            draft = Self.applyStagedInitialDraft(
+                currentDraft: draft,
+                stagedInitialDraft: initialDraft,
+                consume: { onConsumeInitialDraft?() }
+            )
             if state.isRunning, runStartedAt == nil {
                 runStartedAt = Date()
                 lastEventAt = Date()
