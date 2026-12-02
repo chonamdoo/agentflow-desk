@@ -655,17 +655,8 @@ async fn handle_rooms_route(
                     if should_spawn && !steered_in_flight && has_members {
                         let base_trigger = v["message"]["content"]
                             .as_str()
-                            .map(ToString::to_string)
-                            .or_else(|| {
-                                v["messages"].as_array().and_then(|msgs| {
-                                    msgs.iter()
-                                        .rev()
-                                        .find(|m| m["senderRole"].as_str() == Some("user"))
-                                        .and_then(|m| m["content"].as_str())
-                                        .map(ToString::to_string)
-                                })
-                            })
-                            .unwrap_or_default();
+                            .unwrap_or_default()
+                            .to_string();
                         let trigger_content = match attachment_context.as_deref() {
                             Some(block) if base_trigger.trim().is_empty() => block.to_string(),
                             Some(block) => format!("{base_trigger}\n\n{block}"),
