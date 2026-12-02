@@ -765,13 +765,16 @@ pub(crate) fn can_start_vision_save(
 }
 
 pub(crate) fn reconcile_vision_save_success(
+    current_generation: u64,
+    submitted_generation: u64,
     active_project_id: Option<&str>,
     submitted_project_id: &str,
     submitted_text: &str,
     current_editor_text: &str,
     vision_raw: &mut String,
 ) -> Option<&'static str> {
-    if active_project_id != Some(submitted_project_id) {
+    if current_generation != submitted_generation || active_project_id != Some(submitted_project_id)
+    {
         return None;
     }
     *vision_raw = submitted_text.to_string();
@@ -1219,7 +1222,9 @@ impl FactoryIncidentsPane {
                         if let Ok(sc) = sc_res {
                             pane.scorecard = Some(sc);
                         }
-                        if let Ok(vis) = vision_res {
+                        if !pane.vision_saving
+                            && let Ok(vis) = vision_res
+                        {
                             let text = ProjectVisionResponse::vision_text(&vis);
                             pane.vision_raw = text.clone();
                             pane.vision_editor.reset(&text);
@@ -1635,7 +1640,6 @@ impl FactoryIncidentsPane {
         let submitted_pid = pid.clone();
         let submitted_text = self.vision_text().to_string();
         let req_text = submitted_text.clone();
-        self.busy = true;
         self.vision_saving = true;
         self.vision_save_generation = self.vision_save_generation.wrapping_add(1);
         let save_gen = self.vision_save_generation;
@@ -1652,14 +1656,16 @@ impl FactoryIncidentsPane {
         cx.spawn(async move |this, cx| {
             if let Ok(res) = rx.recv().await {
                 let _ = this.update(cx, |pane, cx| {
-                    if pane.vision_save_generation == save_gen {
-                        pane.vision_saving = false;
-                        pane.busy = false;
+                    if pane.vision_save_generation != save_gen {
+                        return;
                     }
+                    pane.vision_saving = false;
                     match res {
                         Ok(_) => {
                             let current_text = pane.vision_text().to_string();
                             if let Some(msg) = reconcile_vision_save_success(
+                                pane.vision_save_generation,
+                                save_gen,
                                 pane.active_project_id.as_deref(),
                                 &submitted_pid,
                                 &submitted_text,
@@ -4549,6 +4555,8 @@ mod tests {
 
         let mut vision_raw = "기존 내용".to_string();
         let switched = super::reconcile_vision_save_success(
+            2,
+            1,
             Some("proj-b"),
             "proj-a",
             "A 저장본",
@@ -4558,7 +4566,21 @@ mod tests {
         assert_eq!(switched, None);
         assert_eq!(vision_raw, "기존 내용");
 
+        let switched_back_aba = super::reconcile_vision_save_success(
+            3,
+            1,
+            Some("proj-a"),
+            "proj-a",
+            "A 구 저장본",
+            "A 새로 불러온 본문",
+            &mut vision_raw,
+        );
+        assert_eq!(switched_back_aba, None);
+        assert_eq!(vision_raw, "기존 내용");
+
         let with_newer_edit = super::reconcile_vision_save_success(
+            3,
+            3,
             Some("proj-a"),
             "proj-a",
             "A 저장본",
@@ -4569,6 +4591,8 @@ mod tests {
         assert_eq!(vision_raw, "A 저장본");
 
         let exact_match = super::reconcile_vision_save_success(
+            4,
+            4,
             Some("proj-a"),
             "proj-a",
             "A 최종본",
