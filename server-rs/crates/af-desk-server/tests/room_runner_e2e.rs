@@ -189,6 +189,17 @@ impl Fixture {
             .expect("CLI invocation log")
     }
 
+    fn data_dir(&self) -> PathBuf {
+        self.root.join("data")
+    }
+
+    fn open_db(&self) -> af_desk_db::DeskDb {
+        let migrations =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../app/apps/server/drizzle");
+        af_desk_db::DeskDb::open(&self.data_dir().join("agentflow.db"), Some(&migrations))
+            .expect("open test db")
+    }
+
     async fn finish(self) {
         self.server.shutdown().await;
         let _ = fs::remove_dir_all(self.root);
@@ -257,6 +268,14 @@ case "$prompt" in
         esac
         exit 0
         ;;
+    *"Fresh topic after stop_and_send"*)
+        if [ "$provider" = "codex" ]; then
+            printf '%s\n' "{\"thread_id\":\"t-fresh-$count\",\"last_agent_message\":\"FRESH_BOT_A_REPLY\"}"
+        else
+            printf '%s\n' "{\"session_id\":\"s-fresh-$count\",\"result\":\"FRESH_BOT_B_REPLY\"}"
+        fi
+        exit 0
+        ;;
     *"SLOW_TURN"*)
         printf '%s\n' "$$" > "$root/slow.pid"
         while true; do /bin/sleep 0.05; done
@@ -275,6 +294,30 @@ case "$prompt" in
         ;;
     *"SECRET_LEAK_CHECK"*)
         printf '%s\n' '{"thread_id":"t-sec","last_agent_message":"Found key sk-ant-api03-abcdefghijklmnopqrstuvwxyz0123456789ABCDEF in sample."}'
+        exit 0
+        ;;
+    *"STEER_DELAYED"*)
+        if [ "$provider" = "codex" ]; then
+            printf '%s\n' "$$" > "$root/steer.ready"
+            /bin/sleep 0.35
+            printf '%s\n' "{\"thread_id\":\"t-steer-$count\",\"last_agent_message\":\"STEER_BOT_A_DONE\"}"
+        else
+            printf '%s\n' "{\"session_id\":\"s-steer-$count\",\"result\":\"STEER_BOT_B_SAW_PROMPT\"}"
+        fi
+        exit 0
+        ;;
+    *"Continue with concise scope"*)
+        printf '%s\n' "{\"thread_id\":\"t-resume-$count\",\"last_agent_message\":\"RESUMED_CONCISE_DONE <room_control action=\\\"complete\\\"/>\"}"
+        exit 0
+        ;;
+    *"OVER_BUDGET_USAGE"*)
+        printf '%s\n' "{\"type\":\"thread.started\",\"thread_id\":\"t-budget-$count\"}"
+        printf '%s\n' '{"type":"item.completed","item":{"id":"am-b1","type":"agent_message","text":"BUDGET_TURN_ONE_OUTPUT"}}'
+        printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":400,"output_tokens":250}}'
+        exit 0
+        ;;
+    *"PROPOSE_ACTIONS_TAG"*)
+        printf '%s\n' '{"thread_id":"t-prop-1","last_agent_message":"리서치 요약입니다.\n<action_proposal>{\"reason\":\"리서치 완료\",\"prompt\":\"다음 작업을 선택하세요.\",\"options\":[{\"optionId\":\"save-doc\",\"actionKind\":\"save_research_artifact\",\"label\":\"시장조사 문서 저장\",\"params\":{\"title\":\"Q4 Market\",\"content\":\"Findings with sk-ant-api03-abcdefghijklmnopqrstuvwxyz0123456789ABCDEF\"}},{\"optionId\":\"wireframe\",\"actionKind\":\"generate_wireframe_preview\",\"label\":\"와이어프레임 프리뷰\"},{\"optionId\":\"code-branch\",\"actionKind\":\"start_coding_new_branch\",\"label\":\"새 브랜치 코딩\"},{\"optionId\":\"new-proj\",\"actionKind\":\"create_new_project\",\"label\":\"새 프로젝트\"},{\"optionId\":\"bot-1on1\",\"actionKind\":\"continue_with_bot\",\"label\":\"1:1 이어가기\"}]}</action_proposal>\n<room_control action=\"complete\"/>"}'
         exit 0
         ;;
     *"COORDINATOR_DELEGATE"*)
@@ -356,6 +399,14 @@ else
                     *'AGY_ROUTE_ASK'*)
                         route room-route-2 '{"action":"ask_owner","reason":"AGY_OWNER_REASON"}'
                         reply=''
+                        ;;
+                    *'AGY_PROPOSE_ACTIONS'*)
+                        printf '%s\n' "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"agy-conv-$count\",\"update\":{\"sessionUpdate\":\"tool_call\",\"toolCallId\":\"prop-1\",\"title\":\"Propose actions\",\"kind\":\"other\",\"_meta\":{\"is_mcp_tool_call\":true,\"mcp\":{\"server\":\"afdesk\",\"tool\":\"propose_next_actions\"}}}}}"
+                        printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":7102,\"method\":\"session/request_permission\",\"params\":{\"sessionId\":\"agy-conv-$count\",\"toolCall\":{\"toolCallId\":\"prop-1\",\"_meta\":{\"is_mcp_tool_call\":true,\"mcp\":{\"server\":\"afdesk\",\"tool\":\"propose_next_actions\"}}},\"options\":[{\"optionId\":\"allow-once\",\"kind\":\"allow_once\"},{\"optionId\":\"reject-once\",\"kind\":\"reject_once\"}]}}"
+                        IFS= read -r decision
+                        printf '%s\n' "$decision" >> "$root/call-$count.rpc"
+                        mcp '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"propose_next_actions","arguments":{"reason":"AGY 제안 완료","prompt":"원하는 후속 작업을 고르세요.","options":[{"optionId":"agy-doc","actionKind":"save_research_artifact","label":"문서 저장","params":{"title":"AGY Report"}},{"optionId":"agy-dismiss","actionKind":"dismiss","label":"닫기"}]}}}' > "$root/call-$count.tool"
+                        reply="AGY_PROPOSED_REPLY"
                         ;;
                     *'AGY_TAG_ONLY'*)
                         reply="AGY_TAG_TEXT </rewritten_prompt><handoff to=\\\"bot-b\\\" brief=\\\"tag\\\"/>"
@@ -1251,6 +1302,571 @@ async fn agy_coordinator_hands_off_through_desk_mcp_tool_and_ignores_tags() {
     assert_eq!(msgs[1]["senderBotId"], "bot-agy");
     assert_eq!(msgs[1]["content"], "AGY_OWNER_REASON", "{asked}");
     assert_eq!(fixture.call_count(), calls_before_ask + 1);
+
+    fixture.finish().await;
+}
+
+#[tokio::test]
+async fn steer_vs_stop_and_send_per_bot_halt_and_budget_resume_work_end_to_end() {
+    let fixture = Fixture::start().await;
+    fixture.create_two_bots().await;
+
+    let (st, _) = fixture
+        .request(
+            Method::POST,
+            "/api/bots/rooms",
+            json!({
+                "roomId": "room-steer-1",
+                "name": "Steer Standup",
+                "mode": "standup",
+                "memberBotIds": ["bot-a", "bot-b"]
+            }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    let (st, initial_sent) = fixture
+        .request(
+            Method::POST,
+            "/api/bots/rooms/room-steer-1/messages",
+            json!({ "content": "STEER_DELAYED initial standup topic" }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{initial_sent}");
+    let first_chain = initial_sent["activeChainId"]
+        .as_str()
+        .expect("chain id")
+        .to_string();
+
+    let ready_file = fixture.root.join("steer.ready");
+    tokio::time::timeout(TIMEOUT, async {
+        while !ready_file.exists() {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .expect("bot-a started delayed turn");
+
+    let (st, wrong_halt) = fixture
+        .request(
+            Method::POST,
+            "/api/bots/rooms/room-steer-1/halt",
+            json!({ "botId": "bot-b", "reason": "wrong_owner" }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{wrong_halt}");
+    assert_eq!(wrong_halt["error"]["code"], "bot_not_turn_owner");
+
+    let (st, steered) = fixture
+        .request(
+            Method::POST,
+            "/api/bots/rooms/room-steer-1/messages",
+            json!({
+                "content": "STEER_FOCUS_MOBILE focus on mobile latency next",
+                "sendMode": "steer",
+                "turnSeq": 0
+            }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{steered}");
+    assert_eq!(steered["steered"], true);
+    assert_eq!(steered["activeChainId"], first_chain);
+
+    let completed = fixture
+        .wait_for_room_state("room-steer-1", "COMPLETED")
+        .await;
+    assert_eq!(fixture.call_count(), 2);
+    let bot_b_prompt = fixture.invocation(2, "prompt");
+    assert!(
+        bot_b_prompt.contains("STEER_FOCUS_MOBILE"),
+        "bot-b must see steered owner message: {bot_b_prompt}"
+    );
+    assert!(
+        bot_b_prompt.contains("<quoted_room_history>"),
+        "transcript must use untrusted quoted framing: {bot_b_prompt}"
+    );
+    assert_eq!(completed["messages"].as_array().expect("msgs").len(), 4);
+
+    let (st, _) = fixture
+        .request(
+            Method::POST,
+            "/api/bots/rooms",
+            json!({
+                "roomId": "room-stop-send-2",
+                "name": "Stop And Send Room",
+                "mode": "standup",
+                "memberBotIds": ["bot-a", "bot-b"]
+            }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    let (st, slow_sent) = fixture
+        .request(
+            Method::POST,
+            "/api/bots/rooms/room-stop-send-2/messages",
+            json!({ "content": "SLOW_TURN stuck run" }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{slow_sent}");
+    let slow_chain = slow_sent["activeChainId"]
+        .as_str()
+        .expect("slow chain")
+        .to_string();
+
+    let pid_file = fixture.root.join("slow.pid");
+    tokio::time::timeout(TIMEOUT, async {
+        while !pid_file.exists() {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .expect("slow CLI started");
+
+    let (st, restarted) = fixture
+        .request(
+            Method::POST,
+            "/api/bots/rooms/room-stop-send-2/messages",
+            json!({
+                "content": "Fresh topic after stop_and_send",
+                "sendMode": "stop_and_send",
+                "turnSeq": 0
+            }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{restarted}");
+    assert_eq!(restarted["steered"], false);
+    assert_ne!(restarted["activeChainId"], slow_chain);
+    assert_eq!(restarted["standupNextIndex"], 0);
+
+    let restarted_done = fixture
+        .wait_for_room_state("room-stop-send-2", "COMPLETED")
+        .await;
+    assert_eq!(restarted_done["standupNextIndex"], 2);
+
+    let (st, _) = fixture
+        .request(
+            Method::POST,
+            "/api/bots/rooms",
+            json!({
+                "roomId": "room-budget-e2e",
+                "name": "Budgeted Pipeline",
+                "mode": "pipeline",
+                "memberBotIds": ["bot-a", "bot-b"],
+                "chainTokenBudget": 500
+            }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    let (st, _) = fixture
+        .request(
+            Method::POST,
+            "/api/bots/rooms/room-budget-e2e/messages",
+            json!({ "content": "OVER_BUDGET_USAGE trigger budget halt" }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let halted_budget = fixture
+        .wait_for_room_state("room-budget-e2e", "HALTED_BUDGET")
+        .await;
+    assert_eq!(halted_budget["activeChainTokensUsed"], 650);
+    assert_eq!(halted_budget["activeChainTokenBudget"], 500);
+    let cards = halted_budget["ownerCards"].as_array().expect("ownerCards");
+    assert_eq!(cards.len(), 1);
+    assert_eq!(cards[0]["kind"], "halted_budget");
+    assert_eq!(cards[0]["status"], "pending");
+
+    let (st, resumed) = fixture
+        .request(
+            Method::POST,
+            "/api/bots/rooms/room-budget-e2e/messages",
+            json!({ "content": "Continue with concise scope", "resume": true }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{resumed}");
+    let resumed_done = fixture
+        .wait_for_room_state("room-budget-e2e", "COMPLETED")
+        .await;
+    assert_eq!(resumed_done["ownerCards"][0]["status"], "committed");
+
+    fixture.finish().await;
+}
+
+#[tokio::test]
+async fn action_proposal_cards_and_commit_endpoint_work_for_both_agy_and_non_agy() {
+    let fixture = Fixture::start().await;
+    fixture.create_two_bots().await;
+    let (st, _) = fixture
+        .request(
+            Method::POST,
+            "/api/bots",
+            json!({
+                "botId": "bot-agy-prop",
+                "slug": "bot-agy-prop",
+                "displayName": "아기 리서처",
+                "role": "researcher",
+                "state": "active",
+                "agentHarness": "agy",
+                "model": "gemini-4-neon"
+            }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    let (st, _) = fixture
+        .request(
+            Method::POST,
+            "/api/bots/rooms",
+            json!({
+                "roomId": "room-prop-1",
+                "name": "Proposal Room",
+                "mode": "pipeline",
+                "memberBotIds": ["bot-a", "bot-b"]
+            }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    let (st, _) = fixture
+        .request(
+            Method::POST,
+            "/api/bots/rooms/room-prop-1/messages",
+            json!({ "content": "PROPOSE_ACTIONS_TAG analyze market" }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let done = fixture
+        .wait_for_room_state("room-prop-1", "COMPLETED")
+        .await;
+    assert_eq!(
+        done["messages"].as_array().expect("msgs").len(),
+        2,
+        "pipeline early complete must finish after bot-a: {done}"
+    );
+    let cards = done["ownerCards"].as_array().expect("cards");
+    assert_eq!(cards.len(), 1, "{done}");
+    assert_eq!(cards[0]["kind"], "action_proposal");
+    assert_eq!(cards[0]["status"], "pending");
+    let card_id = cards[0]["cardId"].as_str().expect("cardId").to_string();
+
+    let (st, committed) = fixture
+        .request(
+            Method::POST,
+            &format!("/api/bots/rooms/room-prop-1/cards/{card_id}/commit"),
+            json!({
+                "actionKind": "save_research_artifact",
+                "optionId": "save-doc"
+            }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{committed}");
+    assert_eq!(committed["provenance"], "user");
+    assert_eq!(committed["card"]["status"], "committed");
+    assert_eq!(committed["card"]["committedAction"], "save_research_artifact");
+    let rel_path = committed["execution"]["artifactPath"]
+        .as_str()
+        .expect("artifactPath");
+    let saved_file = fixture.data_dir().join(rel_path);
+    let saved_text = fs::read_to_string(&saved_file).expect("saved artifact file");
+    assert!(saved_text.contains("# Q4 Market"));
+    assert!(!saved_text.contains("sk-ant-api03"));
+
+    let (st, duplicate) = fixture
+        .request(
+            Method::POST,
+            &format!("/api/bots/rooms/room-prop-1/cards/{card_id}/commit"),
+            json!({ "actionKind": "dismiss" }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{duplicate}");
+    assert_eq!(duplicate["error"]["code"], "card_already_settled");
+
+    let (st, _) = fixture
+        .request(
+            Method::POST,
+            "/api/bots/rooms",
+            json!({
+                "roomId": "room-prop-agy",
+                "name": "AGY Proposal Room",
+                "mode": "coordinator",
+                "coordinatorBotId": "bot-agy-prop",
+                "memberBotIds": ["bot-agy-prop", "bot-b"]
+            }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    let (st, _) = fixture
+        .request(
+            Method::POST,
+            "/api/bots/rooms/room-prop-agy/messages",
+            json!({ "content": "AGY_PROPOSE_ACTIONS research and propose" }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let agy_done = fixture
+        .wait_for_room_state("room-prop-agy", "COMPLETED")
+        .await;
+    let agy_cards = agy_done["ownerCards"].as_array().expect("agy cards");
+    assert_eq!(agy_cards.len(), 1, "{agy_done}");
+    assert_eq!(agy_cards[0]["kind"], "action_proposal");
+    assert_eq!(agy_cards[0]["reason"], "AGY 제안 완료");
+    let agy_card_id = agy_cards[0]["cardId"].as_str().expect("agy cardId");
+
+    let (st, wireframe) = fixture
+        .request(
+            Method::POST,
+            &format!("/api/bots/rooms/room-prop-agy/cards/{agy_card_id}/commit"),
+            json!({
+                "actionKind": "generate_wireframe_preview",
+                "params": {
+                    "title": "<script>alert(1)</script> Dashboard",
+                    "sections": ["Header", "Metrics <b>grid</b>"]
+                }
+            }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{wireframe}");
+    let preview_rel = wireframe["execution"]["previewPath"]
+        .as_str()
+        .expect("previewPath");
+    let preview_html =
+        fs::read_to_string(fixture.data_dir().join(preview_rel)).expect("preview html");
+    assert!(!preview_html.contains("<script>alert(1)</script>"));
+    assert!(preview_html.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
+
+    let db = fixture.open_db();
+    let chain_id = agy_done["activeChainId"].as_str().expect("chain id");
+    let coding_card = db
+        .create_p4_room_action_proposal_card(
+            "room-prop-agy",
+            Some(chain_id),
+            Some("bot-agy-prop"),
+            &af_desk_db::rooms::RoomActionProposalInsert {
+                reason: "Ready to implement".to_string(),
+                prompt: Some("Start coding branch".to_string()),
+                options_json: "[]".to_string(),
+                expires_at: Some(af_desk_db::write::now_millis() + 60_000),
+            },
+        )
+        .expect("create coding card");
+    let coding_card_id = coding_card["cardId"].as_str().expect("coding cardId");
+    let (st, coding_res) = fixture
+        .request(
+            Method::POST,
+            &format!("/api/bots/rooms/room-prop-agy/cards/{coding_card_id}/commit"),
+            json!({
+                "actionKind": "start_coding_new_branch",
+                "params": { "branchName": "feat/room-action-cards", "task": "Implement feature" }
+            }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{coding_res}");
+    assert_eq!(coding_res["provenance"], "user");
+    assert_eq!(coding_res["execution"]["requiresHumanConfirmation"], true);
+    assert_eq!(coding_res["execution"]["targetSurface"], "session_start");
+    assert_eq!(
+        coding_res["execution"]["prefill"]["branchName"],
+        "feat/room-action-cards"
+    );
+
+    let proj_card = db
+        .create_p4_room_action_proposal_card(
+            "room-prop-agy",
+            Some(chain_id),
+            Some("bot-agy-prop"),
+            &af_desk_db::rooms::RoomActionProposalInsert {
+                reason: "Spin up new project".to_string(),
+                prompt: None,
+                options_json: "[]".to_string(),
+                expires_at: Some(af_desk_db::write::now_millis() + 60_000),
+            },
+        )
+        .expect("create project card");
+    let proj_card_id = proj_card["cardId"].as_str().expect("proj cardId");
+    let (st, proj_res) = fixture
+        .request(
+            Method::POST,
+            &format!("/api/bots/rooms/room-prop-agy/cards/{proj_card_id}/commit"),
+            json!({
+                "actionKind": "create_new_project",
+                "params": { "name": "Voice Notes App" }
+            }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{proj_res}");
+    assert_eq!(proj_res["execution"]["targetSurface"], "project_create");
+    assert_eq!(proj_res["execution"]["prefill"]["slug"], "voice-notes-app");
+
+    let bot_card = db
+        .create_p4_room_action_proposal_card(
+            "room-prop-agy",
+            Some(chain_id),
+            Some("bot-b"),
+            &af_desk_db::rooms::RoomActionProposalInsert {
+                reason: "Continue 1:1".to_string(),
+                prompt: None,
+                options_json: "[]".to_string(),
+                expires_at: Some(af_desk_db::write::now_millis() + 60_000),
+            },
+        )
+        .expect("create bot card");
+    let bot_card_id = bot_card["cardId"].as_str().expect("bot cardId");
+    let (st, bot_res) = fixture
+        .request(
+            Method::POST,
+            &format!("/api/bots/rooms/room-prop-agy/cards/{bot_card_id}/commit"),
+            json!({ "actionKind": "continue_with_bot" }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{bot_res}");
+    assert_eq!(bot_res["execution"]["targetSurface"], "bot_chat");
+    assert_eq!(bot_res["execution"]["prefill"]["botId"], "bot-b");
+
+    let expired_card = db
+        .create_p4_room_action_proposal_card(
+            "room-prop-agy",
+            Some(chain_id),
+            Some("bot-b"),
+            &af_desk_db::rooms::RoomActionProposalInsert {
+                reason: "Expired proposal".to_string(),
+                prompt: None,
+                options_json: "[]".to_string(),
+                expires_at: Some(af_desk_db::write::now_millis() - 5_000),
+            },
+        )
+        .expect("create expired card");
+    let expired_card_id = expired_card["cardId"].as_str().expect("expired cardId");
+    let (st, expired_res) = fixture
+        .request(
+            Method::POST,
+            &format!("/api/bots/rooms/room-prop-agy/cards/{expired_card_id}/commit"),
+            json!({ "actionKind": "dismiss" }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::GONE, "{expired_res}");
+    assert_eq!(expired_res["error"]["code"], "card_expired");
+
+    let neg_card = db
+        .create_p4_room_action_proposal_card(
+            "room-prop-agy",
+            Some(chain_id),
+            Some("bot-b"),
+            &af_desk_db::rooms::RoomActionProposalInsert {
+                reason: "Negative validation checks".to_string(),
+                prompt: None,
+                options_json: r#"[{"optionId":"opt-save","actionKind":"save_research_artifact","label":"Save"}]"#.to_string(),
+                expires_at: Some(af_desk_db::write::now_millis() + 60_000),
+            },
+        )
+        .expect("create negative card");
+    let neg_card_id = neg_card["cardId"].as_str().expect("neg cardId");
+
+    let (st, bad_kind) = fixture
+        .request(
+            Method::POST,
+            &format!("/api/bots/rooms/room-prop-agy/cards/{neg_card_id}/commit"),
+            json!({ "actionKind": "shell_exec" }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{bad_kind}");
+    assert_eq!(bad_kind["error"]["code"], "invalid_action_kind");
+
+    let (st, bad_params) = fixture
+        .request(
+            Method::POST,
+            &format!("/api/bots/rooms/room-prop-agy/cards/{neg_card_id}/commit"),
+            json!({ "actionKind": "dismiss", "params": "not-an-object" }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{bad_params}");
+    assert_eq!(bad_params["error"]["code"], "invalid_params");
+
+    let (st, bad_opt) = fixture
+        .request(
+            Method::POST,
+            &format!("/api/bots/rooms/room-prop-agy/cards/{neg_card_id}/commit"),
+            json!({ "actionKind": "save_research_artifact", "optionId": "missing-opt" }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{bad_opt}");
+    assert_eq!(bad_opt["error"]["code"], "invalid_option_id");
+
+    let (st, mismatch_opt) = fixture
+        .request(
+            Method::POST,
+            &format!("/api/bots/rooms/room-prop-agy/cards/{neg_card_id}/commit"),
+            json!({ "actionKind": "create_new_project", "optionId": "opt-save" }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{mismatch_opt}");
+    assert_eq!(mismatch_opt["error"]["code"], "option_action_mismatch");
+
+    let (st, halted_non_proposal) = fixture
+        .request(
+            Method::POST,
+            "/api/bots/rooms/room-prop-agy/halt",
+            json!({ "reason": "make_halted_card" }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{halted_non_proposal}");
+    let halted_card_id = halted_non_proposal["ownerCards"]
+        .as_array()
+        .expect("cards")
+        .iter()
+        .find(|c| c["kind"] == "halted_loop")
+        .and_then(|c| c["cardId"].as_str())
+        .expect("halted_loop cardId");
+    let (st, not_proposal) = fixture
+        .request(
+            Method::POST,
+            &format!("/api/bots/rooms/room-prop-agy/cards/{halted_card_id}/commit"),
+            json!({ "actionKind": "dismiss" }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{not_proposal}");
+    assert_eq!(not_proposal["error"]["code"], "card_not_action_proposal");
+
+    let (st, _) = fixture
+        .request(
+            Method::POST,
+            "/api/bots/rooms",
+            json!({
+                "roomId": "room-empty-members",
+                "name": "Empty Room",
+                "mode": "coordinator",
+                "memberBotIds": []
+            }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let empty_bot_card = db
+        .create_p4_room_action_proposal_card(
+            "room-empty-members",
+            None,
+            None,
+            &af_desk_db::rooms::RoomActionProposalInsert {
+                reason: "No target bot".to_string(),
+                prompt: None,
+                options_json: "[]".to_string(),
+                expires_at: Some(af_desk_db::write::now_millis() + 60_000),
+            },
+        )
+        .expect("create empty bot card");
+    let empty_bot_card_id = empty_bot_card["cardId"].as_str().expect("cardId");
+    let (st, missing_bot) = fixture
+        .request(
+            Method::POST,
+            &format!("/api/bots/rooms/room-empty-members/cards/{empty_bot_card_id}/commit"),
+            json!({ "actionKind": "continue_with_bot" }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{missing_bot}");
+    assert_eq!(missing_bot["error"]["code"], "bot_id_required");
 
     fixture.finish().await;
 }

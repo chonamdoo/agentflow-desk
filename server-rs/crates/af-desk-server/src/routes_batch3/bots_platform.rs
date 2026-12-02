@@ -10,13 +10,18 @@ use af_desk_db::write_bots::{
     CreateBotApprovalBoundInput, PinBotSkillInput, ProposeBotToolInput, ProposeMemoryNoteInput,
     RecordToolReceiptInput, UpdateMemoryNoteInput,
 };
+use af_redact::{
+    SecretVerdict, inspect_chat_markdown_for_persistence, redact_sensitive_text_untruncated,
+    redacted_marker,
+};
 use bytes::Bytes;
 use http::{Method, StatusCode};
 use http_body_util::Full;
 use hyper::Response;
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
+use crate::agy_routing::ALLOWED_ACTION_KINDS;
 use crate::artifact_security::with_sandboxed_artifact_headers;
 use crate::chat_attachments::{
     format_attachments_prompt_block, format_attachments_summary, ingest_chat_attachments,
@@ -26,7 +31,7 @@ use crate::bot_chat_runner::{
     BotChatOrigin, BotChatRuntime, prepare_bot_chat_turn, spawn_bot_chat_turn,
 };
 use crate::room_runner::{
-    RoomRunRequest, RoomRunnerRuntime, cancel_active_room_run, spawn_room_run,
+    RoomRunRequest, RoomRunnerRuntime, cancel_active_room_run, has_active_room_run, spawn_room_run,
 };
 use crate::routes_batch1::{db_error_response, parse_query_map, resolve_contained_path, run_db};
 use crate::routes_batch3::qa_summary_turn::{
@@ -568,7 +573,17 @@ async fn handle_rooms_route(
     }
 
     let (rid, action) = rest.split_once('/')?;
-    if rid.is_empty() || action.contains('/') || *method != Method::POST {
+    if rid.is_empty() || *method != Method::POST {
+        return None;
+    }
+    if let Some(cards_rest) = action.strip_prefix("cards/") {
+        let (card_id, card_action) = cards_rest.split_once('/')?;
+        if card_id.is_empty() || card_action != "commit" {
+            return None;
+        }
+        return Some(handle_room_card_commit(rid, card_id, ctx).await);
+    }
+    if action.contains('/') {
         return None;
     }
     let body = match ctx.parse_json_or_empty() {
@@ -616,6 +631,14 @@ async fn handle_rooms_route(
             }
             let attachment_context = format_attachments_prompt_block(&saved_attachments);
             let should_spawn = is_owner_room_message(&body);
+            let is_stop_and_send = body
+                .get("sendMode")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                == Some("stop_and_send");
+            if should_spawn && is_stop_and_send {
+                cancel_active_room_run(ctx.state, &room_id);
+            }
             let explicit_target = body
                 .get("handoffToBotId")
                 .or_else(|| body.get("toBotId"))
@@ -629,7 +652,12 @@ async fn handle_rooms_route(
             Some(match res {
                 Ok(v) => {
                     sync_db_events_and_notify(ctx.db, ctx.realtime).await;
-                    if should_spawn && v["members"].as_array().is_some_and(|m| !m.is_empty()) {
+                    let steered_in_flight =
+                        v["steered"].as_bool() == Some(true) && has_active_room_run(ctx.state, &room_id);
+                    if should_spawn
+                        && !steered_in_flight
+                        && v["members"].as_array().is_some_and(|m| !m.is_empty())
+                    {
                         let base_trigger = v["message"]["content"]
                             .as_str()
                             .unwrap_or_default()
@@ -763,10 +791,21 @@ async fn handle_rooms_route(
             }
         }
         "halt" | "stop" => {
-            cancel_active_room_run(ctx.state, &room_id);
-            let res = run_db(ctx.db, move |db| db.halt_p4_room(&room_id, &body)).await;
+            let has_target_bot = body
+                .get("botId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .is_some_and(|s| !s.is_empty());
+            if !has_target_bot {
+                cancel_active_room_run(ctx.state, &room_id);
+            }
+            let rid_for_halt = room_id.clone();
+            let res = run_db(ctx.db, move |db| db.halt_p4_room(&rid_for_halt, &body)).await;
             Some(match res {
                 Ok(v) => {
+                    if has_target_bot {
+                        cancel_active_room_run(ctx.state, &room_id);
+                    }
                     sync_db_events_and_notify(ctx.db, ctx.realtime).await;
                     json_response_opts(StatusCode::OK, &v, ctx.csp_host, ctx.skip_csp)
                 }
@@ -785,6 +824,573 @@ async fn handle_rooms_route(
             })
         }
         _ => None,
+    }
+}
+
+fn redact_card_artifact_text(text: &str) -> String {
+    if inspect_chat_markdown_for_persistence(text) == SecretVerdict::Clean {
+        return text.to_string();
+    }
+    let redacted = redact_sensitive_text_untruncated(text);
+    if inspect_chat_markdown_for_persistence(&redacted) == SecretVerdict::Clean {
+        return redacted;
+    }
+    redacted_marker(text)
+}
+
+fn safe_artifact_slug(raw: &str, fallback: &str) -> String {
+    let mut slug = String::new();
+    let mut prev_dash = false;
+    for ch in raw.trim().chars() {
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch.to_ascii_lowercase());
+            prev_dash = false;
+        } else if !prev_dash && !slug.is_empty() {
+            slug.push('-');
+            prev_dash = true;
+        }
+        if slug.len() >= 48 {
+            break;
+        }
+    }
+    let trimmed = slug.trim_matches('-');
+    if trimmed.is_empty() {
+        fallback.to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn safe_branch_name(raw: Option<&str>, fallback_slug: &str) -> String {
+    let candidate = raw.map(str::trim).unwrap_or_default();
+    if !candidate.is_empty()
+        && candidate.len() <= 64
+        && !candidate.contains("..")
+        && !candidate.starts_with('/')
+        && !candidate.ends_with('/')
+        && candidate.as_bytes()[0].is_ascii_alphanumeric()
+        && candidate
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-' | '/'))
+    {
+        return candidate.to_string();
+    }
+    format!("feat/{fallback_slug}")
+}
+
+fn escape_html_text(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn render_wireframe_preview_html(title: &str, summary: &str, sections: &[String]) -> String {
+    let escaped_title = escape_html_text(title);
+    let escaped_summary = escape_html_text(summary);
+    let section_cards = if sections.is_empty() {
+        "<section class=\"panel\"><h2>개요</h2><p>그룹 대화에서 도출된 핵심 화면 흐름과 컴포넌트를 배치하세요.</p></section>"
+            .to_string()
+    } else {
+        sections
+            .iter()
+            .enumerate()
+            .map(|(idx, item)| {
+                format!(
+                    "<section class=\"panel\"><h2>{}. {}</h2><div class=\"placeholder\"></div></section>",
+                    idx + 1,
+                    escape_html_text(item)
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    format!(
+        "<!doctype html>\n<html lang=\"ko\">\n<head>\n<meta charset=\"utf-8\"/>\n<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"/>\n<title>{escaped_title}</title>\n<style>body{{font-family:-apple-system,BlinkMacSystemFont,sans-serif;margin:0;padding:32px;background:#f8fafc;color:#0f172a}}main{{max-width:960px;margin:0 auto}}header{{border-bottom:1px solid #cbd5e1;padding-bottom:16px;margin-bottom:24px}}h1{{margin:0 0 8px;font-size:24px}}p.summary{{margin:0;color:#475569;line-height:1.5}}.grid{{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:16px}}.panel{{background:#ffffff;border:1px dashed #94a3b8;border-radius:12px;padding:16px}}.panel h2{{margin:0 0 12px;font-size:15px}}.placeholder{{height:120px;border-radius:8px;background:#e2e8f0}}</style>\n</head>\n<body>\n<main>\n<header><h1>{escaped_title}</h1><p class=\"summary\">{escaped_summary}</p></header>\n<div class=\"grid\">\n{section_cards}\n</div>\n</main>\n</body>\n</html>\n"
+    )
+}
+
+fn write_room_artifact_file(
+    data_dir: &Path,
+    room_id: &str,
+    filename: &str,
+    contents: &str,
+) -> Result<(PathBuf, String), String> {
+    let safe_room = safe_artifact_slug(room_id, "room");
+    let artifacts_dir = data_dir.join("rooms").join(&safe_room).join("artifacts");
+    fs::create_dir_all(&artifacts_dir).map_err(|err| format!("Failed to create artifacts dir: {err}"))?;
+    let target = artifacts_dir.join(filename);
+    fs::write(&target, contents.as_bytes()).map_err(|err| format!("Failed to write artifact: {err}"))?;
+    let rel_ref = format!("rooms/{safe_room}/artifacts/{filename}");
+    Ok((target, rel_ref))
+}
+
+fn merge_card_option_params(
+    card: &Value,
+    option_id: Option<&str>,
+    action_kind: &str,
+    user_params: Option<&Map<String, Value>>,
+) -> Result<Map<String, Value>, (StatusCode, &'static str, String)> {
+    let mut merged = Map::new();
+    if let Some(opt_id) = option_id {
+        let options: Vec<Value> = card
+            .get("optionsJson")
+            .and_then(Value::as_str)
+            .and_then(|raw| serde_json::from_str::<Vec<Value>>(raw).ok())
+            .unwrap_or_default();
+        if !options.is_empty() {
+            let matched = options
+                .iter()
+                .find(|opt| opt.get("optionId").and_then(Value::as_str) == Some(opt_id))
+                .ok_or_else(|| {
+                    (
+                        StatusCode::BAD_REQUEST,
+                        "invalid_option_id",
+                        format!("Option '{opt_id}' does not exist on this card"),
+                    )
+                })?;
+            if action_kind != "dismiss"
+                && matched.get("actionKind").and_then(Value::as_str) != Some(action_kind)
+            {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    "option_action_mismatch",
+                    format!("Option '{opt_id}' does not match actionKind '{action_kind}'"),
+                ));
+            }
+            if let Some(default_params) = matched.get("params").and_then(Value::as_object) {
+                for (k, v) in default_params {
+                    merged.insert(k.clone(), v.clone());
+                }
+            }
+        }
+    }
+    if let Some(supplied) = user_params {
+        for (k, v) in supplied {
+            merged.insert(k.clone(), v.clone());
+        }
+    }
+    Ok(merged)
+}
+
+async fn handle_room_card_commit(
+    room_id: &str,
+    card_id: &str,
+    ctx: &Batch3Context<'_>,
+) -> Response<Full<Bytes>> {
+    let b1 = ctx.as_batch1();
+    let body = match ctx.parse_json() {
+        Ok(v) => v,
+        Err(r) => return *r,
+    };
+    let Some(action_kind) = body
+        .get("actionKind")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|k| ALLOWED_ACTION_KINDS.contains(k))
+    else {
+        return ctx.err(
+            StatusCode::BAD_REQUEST,
+            "invalid_action_kind",
+            &format!(
+                "actionKind must be one of: {}",
+                ALLOWED_ACTION_KINDS.join(", ")
+            ),
+        );
+    };
+    let option_id = body
+        .get("optionId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let user_params = match body.get("params") {
+        None | Some(Value::Null) => None,
+        Some(Value::Object(map)) => Some(map.clone()),
+        Some(_) => {
+            return ctx.err(
+                StatusCode::BAD_REQUEST,
+                "invalid_params",
+                "params must be a JSON object",
+            );
+        }
+    };
+
+    let rid_load = room_id.to_string();
+    let cid_load = card_id.to_string();
+    let loaded = run_db(ctx.db, move |db| {
+        let room = db.get_p4_room(&rid_load)?;
+        let card = db.get_p4_room_owner_card(&rid_load, &cid_load)?;
+        Ok((room, card))
+    })
+    .await;
+    let (room, card) = match loaded {
+        Ok(pair) => pair,
+        Err(err) => return db_error_response(err, &b1),
+    };
+
+    if card["kind"].as_str() != Some("action_proposal") {
+        return ctx.err(
+            StatusCode::BAD_REQUEST,
+            "card_not_action_proposal",
+            "Only action_proposal cards can be committed",
+        );
+    }
+    match card["status"].as_str().unwrap_or("pending") {
+        "committed" | "dismissed" => {
+            return ctx.err(
+                StatusCode::CONFLICT,
+                "card_already_settled",
+                "Action proposal card has already been settled",
+            );
+        }
+        "expired" => {
+            let rid_exp = room_id.to_string();
+            let cid_exp = card_id.to_string();
+            let act_exp = action_kind.to_string();
+            let settle_err = run_db(ctx.db, move |db| {
+                db.settle_p4_room_owner_card(&rid_exp, &cid_exp, "committed", &act_exp, None)
+            })
+            .await;
+            if let Err(err) = settle_err {
+                sync_db_events_and_notify(ctx.db, ctx.realtime).await;
+                return db_error_response(err, &b1);
+            }
+            return ctx.err(
+                StatusCode::GONE,
+                "card_expired",
+                "Action proposal card has expired",
+            );
+        }
+        _ => {}
+    }
+
+    let params = match merge_card_option_params(
+        &card,
+        option_id.as_deref(),
+        action_kind,
+        user_params.as_ref(),
+    ) {
+        Ok(map) => map,
+        Err((status, code, msg)) => return ctx.err(status, code, &msg),
+    };
+
+    let param_str = |key: &str| -> Option<String> {
+        params
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+    };
+
+    let mut created_file_to_cleanup: Option<PathBuf> = None;
+    let (next_status, committed_ref, execution): (&str, Option<String>, Value) = match action_kind {
+        "dismiss" => (
+            "dismissed",
+            None,
+            json!({
+                "actionKind": "dismiss",
+                "provenance": "user",
+                "status": "dismissed",
+            }),
+        ),
+        "save_research_artifact" => {
+            let title = redact_card_artifact_text(
+                param_str("title")
+                    .as_deref()
+                    .or_else(|| card["reason"].as_str())
+                    .unwrap_or("Research Summary"),
+            );
+            let fallback_body = room["messages"]
+                .as_array()
+                .and_then(|msgs| {
+                    msgs.iter()
+                        .rev()
+                        .find(|m| m["senderRole"].as_str() == Some("assistant"))
+                        .and_then(|m| m["content"].as_str())
+                })
+                .or_else(|| card["prompt"].as_str())
+                .or_else(|| card["reason"].as_str())
+                .unwrap_or("No research content supplied.");
+            let body_text = redact_card_artifact_text(
+                param_str("content").as_deref().unwrap_or(fallback_body),
+            );
+            let markdown = format!("# {title}\n\n{body_text}\n");
+            let slug = safe_artifact_slug(&title, "research-report");
+            let short_id: String = new_uuid().chars().take(8).collect();
+            let filename = format!("{slug}-{short_id}.md");
+            let data_dir = ctx.data_dir.to_path_buf();
+            let rid_file = room_id.to_string();
+            let md_for_io = markdown.clone();
+            let write_res = tokio::task::spawn_blocking(move || {
+                write_room_artifact_file(&data_dir, &rid_file, &filename, &md_for_io)
+            })
+            .await;
+            let (abs_path, rel_ref) = match write_res {
+                Ok(Ok(pair)) => pair,
+                Ok(Err(msg)) => {
+                    return ctx.err(StatusCode::INTERNAL_SERVER_ERROR, "artifact_write_failed", &msg);
+                }
+                Err(err) => {
+                    return ctx.err(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "artifact_write_failed",
+                        &err.to_string(),
+                    );
+                }
+            };
+            created_file_to_cleanup = Some(abs_path);
+            let exec = json!({
+                "actionKind": "save_research_artifact",
+                "provenance": "user",
+                "artifactPath": rel_ref,
+                "title": title,
+                "byteLen": markdown.len(),
+            });
+            ("committed", Some(rel_ref), exec)
+        }
+        "generate_wireframe_preview" => {
+            let title = redact_card_artifact_text(
+                param_str("title")
+                    .as_deref()
+                    .or_else(|| card["reason"].as_str())
+                    .unwrap_or("Wireframe Preview"),
+            );
+            let summary = redact_card_artifact_text(
+                param_str("summary")
+                    .as_deref()
+                    .or_else(|| card["prompt"].as_str())
+                    .unwrap_or("그룹 대화 기반 화면 와이어프레임 프리뷰"),
+            );
+            let sections: Vec<String> = params
+                .get("sections")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(redact_card_artifact_text)
+                        .filter(|s| !s.trim().is_empty())
+                        .take(12)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let html = render_wireframe_preview_html(&title, &summary, &sections);
+            let slug = safe_artifact_slug(&title, "wireframe");
+            let short_id: String = new_uuid().chars().take(8).collect();
+            let filename = format!("{slug}-wireframe-{short_id}.html");
+            let data_dir = ctx.data_dir.to_path_buf();
+            let rid_file = room_id.to_string();
+            let html_for_io = html.clone();
+            let write_res = tokio::task::spawn_blocking(move || {
+                write_room_artifact_file(&data_dir, &rid_file, &filename, &html_for_io)
+            })
+            .await;
+            let (abs_path, rel_ref) = match write_res {
+                Ok(Ok(pair)) => pair,
+                Ok(Err(msg)) => {
+                    return ctx.err(StatusCode::INTERNAL_SERVER_ERROR, "artifact_write_failed", &msg);
+                }
+                Err(err) => {
+                    return ctx.err(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "artifact_write_failed",
+                        &err.to_string(),
+                    );
+                }
+            };
+            created_file_to_cleanup = Some(abs_path);
+            let exec = json!({
+                "actionKind": "generate_wireframe_preview",
+                "provenance": "user",
+                "previewPath": rel_ref,
+                "title": title,
+                "byteLen": html.len(),
+            });
+            ("committed", Some(rel_ref), exec)
+        }
+        "start_coding_new_branch" => {
+            let requested_project_id = param_str("projectId");
+            let resolved_project = if let Some(pid) = requested_project_id.clone() {
+                match run_db(ctx.db, move |db| db.get_project(&pid)).await {
+                    Ok(project) => Some(project),
+                    Err(err) => return db_error_response(err, &b1),
+                }
+            } else {
+                None
+            };
+            let title_hint = param_str("title")
+                .or_else(|| card["reason"].as_str().map(ToString::to_string))
+                .unwrap_or_else(|| "room-feature".to_string());
+            let slug = safe_artifact_slug(&title_hint, "room-feature");
+            let branch_name = safe_branch_name(param_str("branchName").as_deref(), &slug);
+            let task = redact_card_artifact_text(
+                param_str("task")
+                    .as_deref()
+                    .or_else(|| card["prompt"].as_str())
+                    .or_else(|| card["reason"].as_str())
+                    .unwrap_or("Implement proposed changes"),
+            );
+            let project_ref = resolved_project
+                .as_ref()
+                .map(|p| p.id.as_str())
+                .unwrap_or("unscoped");
+            let target_ref = format!("session_start:{project_ref}:{branch_name}");
+            let exec = json!({
+                "actionKind": "start_coding_new_branch",
+                "provenance": "user",
+                "requiresHumanConfirmation": true,
+                "targetSurface": "session_start",
+                "prefill": {
+                    "projectId": resolved_project.as_ref().map(|p| p.id.as_str()),
+                    "projectName": resolved_project.as_ref().map(|p| p.name.as_str()),
+                    "projectPath": resolved_project.as_ref().map(|p| p.path.as_str()),
+                    "defaultBranch": resolved_project.as_ref().and_then(|p| p.default_branch.as_deref()),
+                    "branchName": branch_name,
+                    "task": task,
+                    "sourceRoomId": room_id,
+                    "sourceCardId": card_id,
+                },
+            });
+            ("committed", Some(target_ref), exec)
+        }
+        "create_new_project" => {
+            let name = redact_card_artifact_text(
+                param_str("name")
+                    .or_else(|| param_str("projectName"))
+                    .as_deref()
+                    .or_else(|| card["reason"].as_str())
+                    .unwrap_or("New Project"),
+            );
+            let slug = safe_artifact_slug(param_str("slug").as_deref().unwrap_or(&name), "new-project");
+            let summary = redact_card_artifact_text(
+                param_str("summary")
+                    .as_deref()
+                    .or_else(|| card["prompt"].as_str())
+                    .unwrap_or(&name),
+            );
+            let starter_prompt = redact_card_artifact_text(
+                param_str("starterPrompt")
+                    .as_deref()
+                    .unwrap_or(&summary),
+            );
+            let target_ref = format!("project_create:{slug}");
+            let exec = json!({
+                "actionKind": "create_new_project",
+                "provenance": "user",
+                "requiresHumanConfirmation": true,
+                "targetSurface": "project_create",
+                "prefill": {
+                    "name": name,
+                    "slug": slug,
+                    "summary": summary,
+                    "starterPrompt": starter_prompt,
+                    "sourceRoomId": room_id,
+                    "sourceCardId": card_id,
+                },
+            });
+            ("committed", Some(target_ref), exec)
+        }
+        "continue_with_bot" => {
+            let target_bot_id = param_str("botId")
+                .or_else(|| card["botId"].as_str().map(ToString::to_string))
+                .or_else(|| {
+                    room["members"]
+                        .as_array()
+                        .and_then(|arr| arr.first())
+                        .and_then(Value::as_str)
+                        .map(ToString::to_string)
+                });
+            let Some(bot_id) = target_bot_id else {
+                return ctx.err(
+                    StatusCode::BAD_REQUEST,
+                    "bot_id_required",
+                    "No target botId available for continue_with_bot",
+                );
+            };
+            let bot_check_id = bot_id.clone();
+            let bot = match run_db(ctx.db, move |db| db.get_bot(&bot_check_id)).await {
+                Ok(b) => b,
+                Err(err) => return db_error_response(err, &b1),
+            };
+            let prompt = redact_card_artifact_text(
+                param_str("prompt")
+                    .as_deref()
+                    .or_else(|| card["prompt"].as_str())
+                    .or_else(|| card["reason"].as_str())
+                    .unwrap_or("그룹 대화 내용을 이어서 진행해 주세요."),
+            );
+            let target_ref = format!("bot:{bot_id}");
+            let exec = json!({
+                "actionKind": "continue_with_bot",
+                "provenance": "user",
+                "targetSurface": "bot_chat",
+                "prefill": {
+                    "botId": bot_id,
+                    "displayName": bot["displayName"],
+                    "prompt": prompt,
+                    "sourceRoomId": room_id,
+                    "sourceCardId": card_id,
+                },
+            });
+            ("committed", Some(target_ref), exec)
+        }
+        _ => {
+            return ctx.err(
+                StatusCode::BAD_REQUEST,
+                "invalid_action_kind",
+                "Unsupported actionKind",
+            );
+        }
+    };
+
+    let rid_settle = room_id.to_string();
+    let cid_settle = card_id.to_string();
+    let status_owned = next_status.to_string();
+    let action_owned = action_kind.to_string();
+    let ref_owned = committed_ref.clone();
+    let settled = run_db(ctx.db, move |db| {
+        db.settle_p4_room_owner_card(
+            &rid_settle,
+            &cid_settle,
+            &status_owned,
+            &action_owned,
+            ref_owned.as_deref(),
+        )
+    })
+    .await;
+
+    match settled {
+        Ok(settlement) => {
+            sync_db_events_and_notify(ctx.db, ctx.realtime).await;
+            json_response_opts(
+                StatusCode::OK,
+                &json!({
+                    "ok": true,
+                    "provenance": "user",
+                    "card": settlement.card,
+                    "room": settlement.room,
+                    "execution": execution,
+                }),
+                ctx.csp_host,
+                ctx.skip_csp,
+            )
+        }
+        Err(err) => {
+            if let Some(path) = created_file_to_cleanup {
+                let _ = fs::remove_file(path);
+            }
+            sync_db_events_and_notify(ctx.db, ctx.realtime).await;
+            db_error_response(err, &b1)
+        }
     }
 }
 

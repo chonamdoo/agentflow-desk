@@ -31,6 +31,8 @@ pub enum DbError {
     Conflict { code: &'static str, message: String },
     #[error("forbidden: {code}: {message}")]
     Forbidden { code: &'static str, message: String },
+    #[error("gone: {code}: {message}")]
+    Gone { code: &'static str, message: String },
     #[error("database mutex poisoned")]
     Poisoned,
 }
@@ -602,6 +604,44 @@ fn ensure_p4_rooms_schema(conn: &Connection) -> Result<(), DbError> {
             "INTEGER NOT NULL DEFAULT 0",
         )?;
         add_column_if_missing(conn, &mut room_cols, "p4_rooms", "preset_id", "TEXT")?;
+    }
+    if has_table(conn, "p4_room_owner_cards")? {
+        let mut card_cols = table_columns(conn, "p4_room_owner_cards")?;
+        add_column_if_missing(
+            conn,
+            &mut card_cols,
+            "p4_room_owner_cards",
+            "status",
+            "TEXT NOT NULL DEFAULT 'pending'",
+        )?;
+        add_column_if_missing(
+            conn,
+            &mut card_cols,
+            "p4_room_owner_cards",
+            "options_json",
+            "TEXT",
+        )?;
+        add_column_if_missing(
+            conn,
+            &mut card_cols,
+            "p4_room_owner_cards",
+            "expires_at",
+            "INTEGER",
+        )?;
+        add_column_if_missing(
+            conn,
+            &mut card_cols,
+            "p4_room_owner_cards",
+            "committed_action",
+            "TEXT",
+        )?;
+        add_column_if_missing(
+            conn,
+            &mut card_cols,
+            "p4_room_owner_cards",
+            "committed_ref",
+            "TEXT",
+        )?;
     }
     Ok(())
 }

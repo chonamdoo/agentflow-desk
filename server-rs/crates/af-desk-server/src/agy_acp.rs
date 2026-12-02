@@ -12,7 +12,7 @@ use tokio::process::Command;
 
 use crate::agy_routing::{
     DecisionGate, ROUTING_SERVER_NAME, RoutingCall, RoutingMcpServer, RoutingToolset,
-    is_routing_tool_call,
+    is_any_routing_tool_call,
 };
 use crate::providers::SupportedProvider;
 use crate::providers::drivers::{ProcessGroupGuard, reap_child_process_group};
@@ -997,7 +997,8 @@ impl AgentCapabilities {
 
 struct RoutingAttachment {
     server_entry: Value,
-    tool_name: &'static str,
+    allowed_tools: Vec<&'static str>,
+    hidden_tools: Vec<&'static str>,
     gate: DecisionGate,
     decision: Option<RoutingCall>,
 }
@@ -1006,7 +1007,8 @@ impl RoutingAttachment {
     fn new(server: &RoutingMcpServer) -> Self {
         Self {
             server_entry: server.acp_server_entry(),
-            tool_name: server.tool_name(),
+            allowed_tools: server.allowed_tool_names(),
+            hidden_tools: server.hidden_tool_names(),
             gate: server.decision_gate(),
             decision: None,
         }
@@ -1194,7 +1196,7 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
         self.capture_updates
             && self.matches_active_session(params)
             && addressable
-            && is_routing_tool_call(tool_call, routing.tool_name)
+            && is_any_routing_tool_call(tool_call, &routing.allowed_tools)
     }
 
     fn answer_request(&self, request_id: &Value, method: &str, params: &Value) -> String {
@@ -1304,7 +1306,7 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
         if self
             .routing
             .as_ref()
-            .is_some_and(|routing| is_routing_tool_call(update, routing.tool_name))
+            .is_some_and(|routing| is_any_routing_tool_call(update, &routing.hidden_tools))
         {
             self.seen_tool_calls.insert(bounded_id.to_string());
             return;
