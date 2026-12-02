@@ -1,7 +1,21 @@
 package com.agentflow.mobile
 
+import com.agentflow.mobile.core.agui.AgUiStreamSignal
+import com.agentflow.mobile.core.model.AgentHueSlot
+import com.agentflow.mobile.core.model.BotCharacterState
+import com.agentflow.mobile.core.model.BotChatSendResult
+import com.agentflow.mobile.core.model.BotChatThread
+import com.agentflow.mobile.core.model.BotDetailSummary
+import com.agentflow.mobile.core.model.BotRoutineSummary
+import com.agentflow.mobile.core.model.BotSummary
+import com.agentflow.mobile.core.model.BotTemplateCategory
+import com.agentflow.mobile.core.model.BotTemplateSummary
+import com.agentflow.mobile.core.model.CardState
 import com.agentflow.mobile.core.model.ChatAttachmentDraft
+import com.agentflow.mobile.core.model.ChatModelOption
+import com.agentflow.mobile.core.model.ConnectorHealthSummary
 import com.agentflow.mobile.core.model.DeskRealtimeEvent
+import com.agentflow.mobile.core.model.GenUiSubmission
 import com.agentflow.mobile.core.model.RoomCardActionKind
 import com.agentflow.mobile.core.model.RoomCardCommitExecution
 import com.agentflow.mobile.core.model.RoomCardCommitPrefill
@@ -13,9 +27,18 @@ import com.agentflow.mobile.core.model.RoomOwnerCardStatus
 import com.agentflow.mobile.core.model.RoomSendMode
 import com.agentflow.mobile.core.model.RoomSendResult
 import com.agentflow.mobile.core.model.RoomSummary
+import com.agentflow.mobile.core.model.WorkflowRunSummary
 import com.agentflow.mobile.domain.mvi.RoomThreadReducer
+import com.agentflow.mobile.domain.repository.BotBrowserRepository
+import com.agentflow.mobile.domain.repository.BotChatRepository
+import com.agentflow.mobile.domain.repository.BotOperationsRepository
+import com.agentflow.mobile.domain.repository.BotStreamRepository
+import com.agentflow.mobile.domain.repository.DeskRealtimeRepository
+import com.agentflow.mobile.domain.repository.GenUiRepository
 import com.agentflow.mobile.domain.repository.RoomRepository
+import com.agentflow.mobile.domain.usecase.ObserveBotLiveRunUseCase
 import com.agentflow.mobile.ui.screens.formatTokenBudgetLabel
+import com.agentflow.mobile.viewmodel.BotLiveViewModel
 import com.agentflow.mobile.viewmodel.RoomThreadViewModel
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
@@ -227,12 +250,111 @@ class RoomOwnerCardsViewModelAndReducerTest {
         assertEquals("토큰 1,200 / 50,000", formatTokenBudgetLabel(1_200L, 50_000L))
 
         val remoteSettledCard = pendingCard.copy(cardId = "card-remote-settled")
-        val beforeRefreshCount = getRoomCount
-        vm.commitOwnerCard(remoteSettledCard, RoomCardActionKind.DISMISS, null, null, nowMs)
+        val roomWithRemoteCard = activeRoom.copy(ownerCards = listOf(remoteSettledCard))
+        val remoteRefreshGate = CompletableDeferred<RoomSummary>()
+        var remoteResumeCalls = 0
+        val remoteRepo = object : RoomRepository by repo {
+            override suspend fun getRoom(roomId: String): Result<RoomSummary> =
+                Result.success(remoteRefreshGate.await())
+            override suspend fun sendMessage(
+                roomId: String,
+                content: String,
+                turnSeq: Int?,
+                attachments: List<ChatAttachmentDraft>,
+                sendMode: RoomSendMode?,
+                resume: Boolean,
+            ): Result<RoomSendResult> {
+                if (resume) remoteResumeCalls += 1
+                return Result.success(RoomSendResult(room = roomWithRemoteCard))
+            }
+        }
+        val remoteVm = RoomThreadViewModel(remoteRepo)
+        remoteVm.openRoom("room-1", roomWithRemoteCard)
+        remoteVm.commitOwnerCard(remoteSettledCard, RoomCardActionKind.DISMISS, null, null, nowMs)
         runCurrent()
-        assertTrue(getRoomCount > beforeRefreshCount)
+        assertFalse("card-remote-settled" in remoteVm.state.value.committingCardIds)
+        assertEquals(
+            RoomOwnerCardStatus.COMMITTED,
+            remoteVm.state.value.room?.ownerCards?.first { it.cardId == "card-remote-settled" }?.status,
+        )
+        remoteRefreshGate.complete(
+            roomWithRemoteCard.copy(
+                state = "ESTOPPED",
+                chainStatus = "halted",
+                ownerCards = listOf(remoteSettledCard.copy(status = RoomOwnerCardStatus.COMMITTED)),
+            ),
+        )
+        runCurrent()
+        assertFalse(remoteVm.state.value.room!!.canResume)
+        remoteVm.resumeRoom()
+        runCurrent()
+        assertEquals(0, remoteResumeCalls)
+    }
 
-        val estoppedRoom = activeRoom.copy(state = "ESTOPPED", chainStatus = "halted")
-        assertFalse(estoppedRoom.canResume)
+    @Test
+    fun botLiveViewModelPreservesHandoffInitialPromptAcrossBotSwitch() = runTest(mainDispatcher) {
+        val botA = BotSummary(
+            botId = "bot-a",
+            slug = "bot-a",
+            displayName = "봇 A",
+            role = "worker",
+            cardState = CardState.IDLE,
+            characterState = BotCharacterState.IDLE,
+            hueSlot = AgentHueSlot.SLOT_1,
+            policyEpoch = 1,
+        )
+        val botB = botA.copy(botId = "bot-b", slug = "bot-b", displayName = "봇 B")
+        val botLiveVm = BotLiveViewModel(
+            observeBotLiveRun = ObserveBotLiveRunUseCase(object : BotStreamRepository {
+                override fun observeBotStream(botId: String, runId: String?): Flow<AgUiStreamSignal> = emptyFlow()
+            }),
+            genUi = object : GenUiRepository {
+                override suspend fun submit(botId: String, blockId: String, values: Map<String, String>) =
+                    Result.failure<GenUiSubmission>(UnsupportedOperationException())
+            },
+            botChat = object : BotChatRepository {
+                override suspend fun loadMessages(botId: String, conversationId: String?) =
+                    Result.success(BotChatThread())
+                override suspend fun sendMessage(
+                    botId: String,
+                    prompt: String,
+                    conversationId: String?,
+                    selection: ChatModelOption?,
+                ) = Result.failure<BotChatSendResult>(UnsupportedOperationException())
+            },
+            botBrowser = object : BotBrowserRepository {
+                override suspend fun loadScreenshot(botId: String, artifactId: String) =
+                    Result.failure<ByteArray>(UnsupportedOperationException())
+                override suspend fun resolveWall(botId: String, action: String, runId: String?) =
+                    Result.success(Unit)
+            },
+            botOperations = object : BotOperationsRepository {
+                override suspend fun loadBotDetail(botId: String) =
+                    Result.failure<BotDetailSummary>(UnsupportedOperationException())
+                override suspend fun toggleBotPaused(botId: String, paused: Boolean) =
+                    Result.failure<BotSummary>(UnsupportedOperationException())
+                override suspend fun toggleRoutinePaused(botId: String, routineId: String, paused: Boolean) =
+                    Result.failure<BotRoutineSummary>(UnsupportedOperationException())
+                override suspend fun completeWorkflowHandoff(
+                    runId: String,
+                    handoffId: String,
+                    approved: Boolean,
+                    reason: String?,
+                ) = Result.failure<WorkflowRunSummary>(UnsupportedOperationException())
+                override suspend fun loadTemplates() =
+                    Result.failure<Pair<List<BotTemplateCategory>, List<BotTemplateSummary>>>(UnsupportedOperationException())
+                override suspend fun loadConnectors() =
+                    Result.failure<List<ConnectorHealthSummary>>(UnsupportedOperationException())
+            },
+            deskRealtime = object : DeskRealtimeRepository {
+                override fun observeEvents(): Flow<DeskRealtimeEvent> = emptyFlow()
+            },
+        )
+        botLiveVm.attach(botA)
+        botLiveVm.editChatInput("이전 봇 입력")
+        runCurrent()
+        botLiveVm.attach(botB, initialPrompt = "그룹 토론 결과 이어가기")
+        runCurrent()
+        assertEquals("그룹 토론 결과 이어가기", botLiveVm.composerState.value.input)
     }
 }

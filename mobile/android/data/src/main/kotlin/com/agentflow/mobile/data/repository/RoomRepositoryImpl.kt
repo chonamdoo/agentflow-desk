@@ -264,7 +264,7 @@ class RoomRepositoryImpl @Inject constructor(
         val body = response.body()
         if (!response.isSuccessful || body == null) {
             val err = parseApiError(response.errorBody()?.string())
-            if (err?.code == "card_already_settled") {
+            if (err?.code == "card_already_settled" || (response.code() == 409 && err?.code.isNullOrBlank())) {
                 throw RoomCardRemoteSettledException(
                     cardId = cleanCardId,
                     settledStatus = RoomOwnerCardStatus.COMMITTED,

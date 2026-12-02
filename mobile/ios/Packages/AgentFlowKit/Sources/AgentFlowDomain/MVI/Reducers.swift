@@ -180,6 +180,7 @@ public struct BotsState: Sendable, Equatable {
     public var automationsError: String?
     public var chatMessagesByBotId: [String: [BotChatMessage]]
     public var chatConversationIdByBotId: [String: String]
+    public var handoffDraftsByBotId: [String: String]
     public var deletingBotIds: Set<String>
     public var botDeleteError: String?
     public var lastDeletedBotId: String?
@@ -231,6 +232,7 @@ public struct BotsState: Sendable, Equatable {
         automationsError: String? = nil,
         chatMessagesByBotId: [String: [BotChatMessage]] = [:],
         chatConversationIdByBotId: [String: String] = [:],
+        handoffDraftsByBotId: [String: String] = [:],
         deletingBotIds: Set<String> = [],
         botDeleteError: String? = nil,
         lastDeletedBotId: String? = nil,
@@ -281,6 +283,7 @@ public struct BotsState: Sendable, Equatable {
         self.automationsError = automationsError
         self.chatMessagesByBotId = chatMessagesByBotId
         self.chatConversationIdByBotId = chatConversationIdByBotId
+        self.handoffDraftsByBotId = handoffDraftsByBotId
         self.deletingBotIds = deletingBotIds
         self.botDeleteError = botDeleteError
         self.lastDeletedBotId = lastDeletedBotId
@@ -297,6 +300,8 @@ public enum BotsIntent: Sendable, Equatable {
     case loaded([BotSummary])
     case loadFailed(String)
     case selectBot(String)
+    case stageHandoffDraft(botId: String, prompt: String)
+    case consumeHandoffDraft(botId: String)
     case botDetailLoaded(botId: String, detail: BotDetailSnapshot)
     case deliverablesLoaded([DeliverableReceipt])
     case diffLoaded([DiffFile])
@@ -442,6 +447,17 @@ public struct BotsReducer: MviReducer {
                 effects.append(.fetchRunDiff(runId: runId))
             }
             return ReduceResult(state: next, effects: effects)
+
+        case .stageHandoffDraft(let botId, let prompt):
+            let trimmed = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                next.handoffDraftsByBotId[botId] = trimmed
+            }
+            return ReduceResult(state: next)
+
+        case .consumeHandoffDraft(let botId):
+            next.handoffDraftsByBotId.removeValue(forKey: botId)
+            return ReduceResult(state: next)
 
         case .botDetailLoaded(let botId, let detail):
             next.botModels[botId] = detail.model

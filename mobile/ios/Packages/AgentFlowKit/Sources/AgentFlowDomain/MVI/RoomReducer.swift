@@ -163,6 +163,10 @@ public struct RoomDetailReducer: MviReducer {
                 next.room = nil
                 next.composerText = ""
                 next.attachments = []
+                next.committingCardIds = []
+                next.pendingBotHandoff = nil
+                next.pendingCommitHandoff = nil
+                next.commitStatusBanner = nil
                 next.liveProgress = nil
                 next.progressStartedAt = nil
                 next.lastProgressAt = nil

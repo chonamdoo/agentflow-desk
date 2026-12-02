@@ -286,7 +286,7 @@ public extension BotRepository {
         resume: Bool
     ) async throws -> RoomSummary {
         if sendMode != nil || resume {
-            throw DomainError.networkFailure("진행 중 전송 방식 또는 재개 기능을 지원하지 않는 저장소입니다.")
+            throw DomainError.invalidInput("진행 중 전송 방식 또는 재개 기능을 지원하지 않는 저장소입니다.")
         }
         return try await sendRoomMessage(
             roomId: roomId,
@@ -303,7 +303,7 @@ public extension BotRepository {
 
     func stopRoom(roomId: String, botId: String?) async throws -> RoomSummary {
         if let clean = botId?.trimmingCharacters(in: .whitespacesAndNewlines), !clean.isEmpty {
-            throw DomainError.networkFailure("개별 봇 중단 기능을 지원하지 않는 저장소입니다.")
+            throw DomainError.invalidInput("개별 봇 중단 기능을 지원하지 않는 저장소입니다.")
         }
         return try await stopRoom(roomId: roomId)
     }
@@ -315,7 +315,7 @@ public extension BotRepository {
         optionId: String?,
         params: [String: String]?
     ) async throws -> RoomCardCommitResult {
-        throw DomainError.networkFailure("카드 작업을 지원하지 않는 저장소입니다.")
+        throw DomainError.invalidInput("카드 작업을 지원하지 않는 저장소입니다.")
     }
 }
 

@@ -344,6 +344,7 @@ fun RoomThreadScreen(
                         nowMs = liveNowMs,
                         canMutate = canMutate,
                         canResumeRoom = room.canResume,
+                        isRoomEstopped = room.isEstopped,
                         isCommitting = card.cardId in state.committingCardIds,
                         isResuming = state.isSending,
                         onResume = { onResumeRoom(null) },
@@ -769,6 +770,7 @@ private fun RoomOwnerCardView(
     nowMs: Long,
     canMutate: Boolean,
     canResumeRoom: Boolean,
+    isRoomEstopped: Boolean,
     isCommitting: Boolean,
     isResuming: Boolean,
     onResume: () -> Unit,
@@ -853,7 +855,11 @@ private fun RoomOwnerCardView(
                             )
                         } else {
                             Text(
-                                text = "전체 정지가 해제된 뒤 다시 실행할 수 있습니다.",
+                                text = if (isRoomEstopped) {
+                                    "전체 정지가 해제된 뒤 다시 실행할 수 있습니다."
+                                } else {
+                                    "현재 상태에서는 다시 실행할 수 없습니다."
+                                },
                                 style = MaterialTheme.typography.labelMedium,
                                 color = tokens.fg3,
                             )

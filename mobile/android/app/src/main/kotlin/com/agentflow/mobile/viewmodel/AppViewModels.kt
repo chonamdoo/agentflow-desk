@@ -452,7 +452,7 @@ class BotLiveViewModel @Inject constructor(
     private var replyRefreshJob: Job? = null
     private val screenshotLoadSemaphore = Semaphore(BoundedPaging.MAX_CONCURRENT_MEDIA_LOADS)
 
-    fun attach(bot: BotSummary) {
+    fun attach(bot: BotSummary, initialPrompt: String? = null) {
         val current = mutableState.value
         val sameBot = current.bot?.botId == bot.botId
         val sameRun = attachedRunId == bot.activeRunId
@@ -460,9 +460,13 @@ class BotLiveViewModel @Inject constructor(
         val streamDisconnected = streamJob?.isActive != true ||
             streamStatus == AgUiConnectionStatus.FAILED ||
             (current.isLiveAttached && streamStatus == AgUiConnectionStatus.IDLE)
+        val cleanInitialPrompt = initialPrompt?.trim()?.takeIf { it.isNotEmpty() }
 
         if (sameBot && sameRun && !streamDisconnected) {
             mutableState.value = BotLiveReducer.reduce(current, BotLiveUiIntent.BotLoaded(bot)).state
+            if (cleanInitialPrompt != null && mutableComposerState.value.input.isBlank()) {
+                mutableComposerState.value = mutableComposerState.value.copy(input = cleanInitialPrompt)
+            }
             return
         }
 
@@ -474,7 +478,7 @@ class BotLiveViewModel @Inject constructor(
             replyRefreshJob = null
             pendingReplies.clear()
             mutableState.value = BotLiveUiState(bot = bot, isLoadingHistory = true)
-            mutableComposerState.value = BotChatComposerState()
+            mutableComposerState.value = BotChatComposerState(input = cleanInitialPrompt.orEmpty())
             historyJob?.cancel()
             val generation = botGeneration
             historyJob = viewModelScope.launch {
@@ -502,6 +506,9 @@ class BotLiveViewModel @Inject constructor(
                 streamState = AgUiStreamState(),
                 isLiveAttached = false,
             )
+            if (cleanInitialPrompt != null && mutableComposerState.value.input.isBlank()) {
+                mutableComposerState.value = mutableComposerState.value.copy(input = cleanInitialPrompt)
+            }
             viewModelScope.launch { loadDetailInternal(bot.botId) }
         }
         streamJob?.cancel()

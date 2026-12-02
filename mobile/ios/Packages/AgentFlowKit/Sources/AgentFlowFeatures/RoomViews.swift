@@ -409,12 +409,22 @@ public struct RoomDetailView: View {
                         commitHandoffCard(handoff, palette: palette)
                             .accessibilityIdentifier("room-commit-handoff-card")
                     } else if let banner = state.commitStatusBanner, !banner.isEmpty {
-                        InlineNotice(
-                            tone: .done,
-                            icon: "checkmark.circle",
-                            title: "작업 안내",
-                            detail: banner
-                        )
+                        VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
+                            InlineNotice(
+                                tone: .done,
+                                icon: "checkmark.circle",
+                                title: "작업 안내",
+                                detail: banner
+                            )
+                            Button {
+                                store.send(.dismissCommitStatusBanner)
+                            } label: {
+                                Text("닫기")
+                                    .frame(maxWidth: .infinity)
+                            }
+                            .buttonStyle(SurfaceSecondaryButtonStyle())
+                            .accessibilityIdentifier("room-commit-status-dismiss")
+                        }
                         .accessibilityIdentifier("room-commit-status-banner")
                     }
 
@@ -854,17 +864,23 @@ public struct RoomDetailView: View {
             } else {
                 switch card.kind {
                 case .haltedLoop, .haltedBudget:
-                    Button {
-                        guard !store.state.isSending else { return }
-                        store.send(.resumeRoom(prompt: nil, now: Date()))
-                    } label: {
-                        Text(store.state.isSending ? "재개하는 중…" : "다시 이어서 실행")
-                            .frame(maxWidth: .infinity)
+                    if room.canResume {
+                        Button {
+                            guard !store.state.isSending else { return }
+                            store.send(.resumeRoom(prompt: nil, now: Date()))
+                        } label: {
+                            Text(store.state.isSending ? "재개하는 중…" : "다시 이어서 실행")
+                                .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(AchromaticPrimaryButtonStyle())
+                        .allowsHitTesting(!store.state.isSending)
+                        .opacity(store.state.isSending ? 0.55 : 1)
+                        .accessibilityIdentifier("room-owner-card-resume-\(card.cardId)")
+                    } else {
+                        Text(room.isEstopped ? "전체 정지가 해제된 뒤 다시 실행할 수 있습니다." : "현재 상태에서는 다시 실행할 수 없습니다.")
+                            .font(AgentFlowFont.xxs)
+                            .foregroundStyle(palette.fg3)
                     }
-                    .buttonStyle(AchromaticPrimaryButtonStyle())
-                    .allowsHitTesting(!store.state.isSending)
-                    .opacity(store.state.isSending ? 0.55 : 1)
-                    .accessibilityIdentifier("room-owner-card-resume-\(card.cardId)")
 
                 case .actionProposal:
                     let actionOptions = card.options.filter { $0.actionKind != .dismiss }
@@ -905,14 +921,9 @@ public struct RoomDetailView: View {
                                     )
                                 } label: {
                                     Text(isCommitting ? "처리 중…" : canonicalLabel)
-                                        .font(AgentFlowFont.ui.weight(.semibold))
-                                        .foregroundStyle(palette.fg)
                                         .frame(maxWidth: .infinity)
-                                        .padding(.vertical, 10)
-                                        .background(RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous).fill(palette.s2))
-                                        .overlay(RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous).strokeBorder(palette.line2, lineWidth: 1))
                                 }
-                                .buttonStyle(TactileCardButtonStyle())
+                                .buttonStyle(SurfaceSecondaryButtonStyle())
                                 .allowsHitTesting(!isCommitting)
                                 .opacity(isCommitting ? 0.55 : 1)
                                 .accessibilityIdentifier("room-owner-card-option-\(card.cardId)-\(option.optionId)")
@@ -1015,14 +1026,9 @@ public struct RoomDetailView: View {
                 store.send(.dismissCommitHandoff)
             } label: {
                 Text("확인")
-                    .font(AgentFlowFont.xxs.weight(.semibold))
-                    .foregroundStyle(palette.fg)
                     .frame(maxWidth: .infinity)
-                    .padding(.vertical, 8)
-                    .background(RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous).fill(palette.s2))
-                    .overlay(RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous).strokeBorder(palette.line2, lineWidth: 1))
             }
-            .buttonStyle(TactileCardButtonStyle())
+            .buttonStyle(SurfaceSecondaryButtonStyle())
         }
         .padding(AgentFlowSpace.u3)
         .frame(maxWidth: .infinity, alignment: .leading)

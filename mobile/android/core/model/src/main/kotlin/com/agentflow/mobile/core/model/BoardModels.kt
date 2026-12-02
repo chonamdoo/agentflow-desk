@@ -159,6 +159,9 @@ data class RoomSummary(
     val isHaltedLoop: Boolean
         get() = state.equals("HALTED_LOOP", ignoreCase = true)
 
+    val isEstopped: Boolean
+        get() = state.equals("ESTOPPED", ignoreCase = true)
+
     val isArchived: Boolean
         get() = chainStatus.equals("archived", ignoreCase = true) ||
             state.equals("ARCHIVED", ignoreCase = true)
@@ -167,7 +170,7 @@ data class RoomSummary(
         get() = !isArchived && !isHalted
 
     val canResume: Boolean
-        get() = isHalted && !isArchived && !state.equals("ESTOPPED", ignoreCase = true)
+        get() = isHalted && !isArchived && !isEstopped
 
     val hasTokenBudget: Boolean
         get() = activeChainTokenBudget > 0L

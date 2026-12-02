@@ -327,11 +327,7 @@ fun AgentFlowAppShell(
     }
     LaunchedEffect(roomThreadViewModel) {
         roomThreadViewModel.botHandoffs.collect { handoff ->
-            val handoffPrompt = handoff.prompt
-            if (!handoffPrompt.isNullOrBlank()) {
-                botLiveViewModel.editChatInput(handoffPrompt)
-            }
-            push(AppDestination.BotThread(handoff.botId))
+            push(AppDestination.BotThread(botId = handoff.botId, initialPrompt = handoff.prompt))
         }
     }
 
@@ -696,7 +692,9 @@ fun AgentFlowAppShell(
                 }
                 entry<AppDestination.BotThread> { key ->
                     val bot = snapshot?.bots?.firstOrNull { it.botId == key.botId }
-                    LaunchedEffect(bot?.botId, bot?.activeRunId) { bot?.let(botLiveViewModel::attach) }
+                    LaunchedEffect(bot?.botId, bot?.activeRunId, key.initialPrompt) {
+                        bot?.let { botLiveViewModel.attach(it, initialPrompt = key.initialPrompt) }
+                    }
                     LaunchedEffect(key.botId, connected) {
                         if (connected) qaViewModel.loadRequests()
                     }

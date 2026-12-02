@@ -292,6 +292,10 @@ public struct RootView: View {
                 currentModel: stores.bots.state.botModels[botId],
                 sending: stores.bots.state.sendingPromptBotIds.contains(botId),
                 sentCount: stores.bots.state.sentPromptCounts[botId] ?? 0,
+                initialDraft: stores.bots.state.handoffDraftsByBotId[botId],
+                onConsumeInitialDraft: {
+                    stores.bots.send(.consumeHandoffDraft(botId: botId))
+                },
                 botSummary: bot,
                 chatMessages: stores.bots.state.chatMessagesByBotId[botId] ?? [],
                 deliverables: stores.bots.state.deliverables,
@@ -400,6 +404,9 @@ public struct RootView: View {
                 onOpenBotHandoff: { handoff in
                     let matchedBot = stores.bots.state.bots.first { $0.id == handoff.botId }
                     let resolvedName = handoff.displayName ?? matchedBot?.displayName ?? handoff.botId
+                    if let prompt = handoff.prompt, !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        stores.bots.send(.stageHandoffDraft(botId: handoff.botId, prompt: prompt))
+                    }
                     stores.bots.send(.selectBot(handoff.botId))
                     router.push(.botThread(botId: handoff.botId, botName: resolvedName, runId: matchedBot?.activeRunId))
                 }

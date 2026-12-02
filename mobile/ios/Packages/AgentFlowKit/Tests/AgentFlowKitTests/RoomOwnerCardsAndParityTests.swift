@@ -306,6 +306,38 @@ final class RoomOwnerCardsAndParityTests: XCTestCase {
         )
         XCTAssertEqual(remoteSettled.state.room?.ownerCards.first { $0.cardId == "card-pending" }?.status, .expired)
         XCTAssertEqual(remoteSettled.effects, [.fetchRoom(roomId: "room-1")])
+
+        let dismissedBannerState = reducer.reduce(state: committedState, intent: .dismissCommitStatusBanner).state
+        XCTAssertNil(dismissedBannerState.commitStatusBanner)
+
+        let switchedState = reducer.reduce(state: committedState, intent: .open(roomId: "room-2")).state
+        XCTAssertNil(switchedState.pendingBotHandoff)
+        XCTAssertNil(switchedState.pendingCommitHandoff)
+        XCTAssertNil(switchedState.commitStatusBanner)
+        XCTAssertTrue(switchedState.committingCardIds.isEmpty)
+
+        let estoppedRoom = RoomSummary(
+            id: "room-1",
+            name: "기획 룸",
+            mode: "coordinator",
+            state: "ESTOPPED",
+            memberCount: 2,
+            maxHops: 6
+        )
+        XCTAssertTrue(estoppedRoom.isEstopped)
+        XCTAssertFalse(estoppedRoom.canResume)
+
+        let botsReducer = BotsReducer()
+        var botsState = BotsState()
+        botsState = botsReducer.reduce(
+            state: botsState,
+            intent: .stageHandoffDraft(botId: "bot-b", prompt: "  그룹 토론 결과 이어가기  ")
+        ).state
+        botsState = botsReducer.reduce(state: botsState, intent: .selectBot("bot-b")).state
+        XCTAssertEqual(botsState.handoffDraftsByBotId["bot-b"], "그룹 토론 결과 이어가기")
+        XCTAssertEqual(BotLiveRunView.resolvedInitialDraft(botsState.handoffDraftsByBotId["bot-b"]), "그룹 토론 결과 이어가기")
+        botsState = botsReducer.reduce(state: botsState, intent: .consumeHandoffDraft(botId: "bot-b")).state
+        XCTAssertNil(botsState.handoffDraftsByBotId["bot-b"])
     }
 
     func testRepositoryWiresSendModeResumeHaltBotCommitAndEnforcesReadonlyScope() async throws {

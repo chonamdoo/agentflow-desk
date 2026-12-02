@@ -1154,6 +1154,10 @@ public struct RoomSummary: Identifiable, Sendable, Equatable, Hashable {
         normalizedState == "HALTED_LOOP"
     }
 
+    public var isEstopped: Bool {
+        normalizedState == "ESTOPPED"
+    }
+
     public var isArchived: Bool {
         normalizedState == "ARCHIVED" || normalizedState == "CLOSED"
     }
@@ -1163,7 +1167,7 @@ public struct RoomSummary: Identifiable, Sendable, Equatable, Hashable {
     }
 
     public var canResume: Bool {
-        isHalted && !isArchived && normalizedState != "ESTOPPED"
+        isHalted && !isArchived && !isEstopped
     }
 
     public func pendingAskOwnerCard(at now: Date) -> RoomOwnerCard? {
