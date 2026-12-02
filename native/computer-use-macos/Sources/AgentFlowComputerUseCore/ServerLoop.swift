@@ -5,9 +5,26 @@ import Foundation
 
 public final class RPCDispatcher: Sendable {
     private let driver: AccessibilityDriver
+    private let eventPoster: any HIDEventPosting
+    private let frontmostPidProvider: (@Sendable () -> pid_t?)?
+    private let frontmostWindowProvider: (@Sendable () -> CGWindowID?)?
+    private let frontmostBundleIdProvider: (@Sendable (pid_t) -> String?)?
+    private let doubleClickInterval: TimeInterval
 
-    public init(driver: AccessibilityDriver = AccessibilityDriver()) {
+    public init(
+        driver: AccessibilityDriver = AccessibilityDriver(),
+        eventPoster: any HIDEventPosting = CGHIDEventPoster.shared,
+        frontmostPidProvider: (@Sendable () -> pid_t?)? = nil,
+        frontmostWindowProvider: (@Sendable () -> CGWindowID?)? = nil,
+        frontmostBundleIdProvider: (@Sendable (pid_t) -> String?)? = nil,
+        doubleClickInterval: TimeInterval = InputDriver.defaultDoubleClickInterval
+    ) {
         self.driver = driver
+        self.eventPoster = eventPoster
+        self.frontmostPidProvider = frontmostPidProvider
+        self.frontmostWindowProvider = frontmostWindowProvider
+        self.frontmostBundleIdProvider = frontmostBundleIdProvider
+        self.doubleClickInterval = doubleClickInterval
     }
 
     public func dispatch(_ request: RPCRequest) async -> RPCResponse {
@@ -80,10 +97,12 @@ public final class RPCDispatcher: Sendable {
         let bundleId = try requiredString(params, key: "bundleId")
         let maxDepth = params.int(forKey: "maxDepth")
         let includeScreenshot = params.bool(forKey: "includeScreenshot") ?? false
+        let windowId = try optionalWindowId(params)
         let state = try await driver.getAppState(
             bundleId: bundleId,
             maxDepth: maxDepth,
-            includeScreenshot: includeScreenshot
+            includeScreenshot: includeScreenshot,
+            windowId: windowId
         )
         return try JSONValue.fromEncodable(state)
     }
@@ -104,6 +123,7 @@ public final class RPCDispatcher: Sendable {
         let button = try MouseButtonKind.parse(params.string(forKey: "button"))
         let doubleClick = params.bool(forKey: "doubleClick") ?? false
         let restorePreviousApp = params.bool(forKey: "restorePreviousApp") ?? false
+        let explicitWindowId = try optionalWindowId(params)
 
         try driver.ensureSessionUnlocked()
         try driver.ensureAccessibilityPermission()
@@ -126,6 +146,11 @@ public final class RPCDispatcher: Sendable {
                     message: "element '\(refId)' not found in '\(bundleId)'"
                 )
             }
+            let pinnedWindowId = try resolvePinnedWindowId(
+                explicitWindowId: explicitWindowId,
+                bundleId: bundleId,
+                refId: refId
+            )
             targetElement = element
             baseline = driver.captureVerificationSnapshot(
                 bundleId: bundleId,
@@ -142,8 +167,23 @@ public final class RPCDispatcher: Sendable {
                     )
                 }
                 _ = try driver.activateApp(bundleId: bundleId)
-                try driver.verifyCoordinateScope(bundleId: bundleId, point: point)
-                try InputDriver.click(at: point, button: button, doubleClick: doubleClick)
+                let focusGuard = try makeFocusGuard(
+                    bundleId: bundleId,
+                    pinnedWindowId: pinnedWindowId
+                )
+                try driver.verifyCoordinateScope(
+                    bundleId: bundleId,
+                    point: point,
+                    windowId: pinnedWindowId
+                )
+                try InputDriver.click(
+                    at: point,
+                    button: button,
+                    doubleClick: doubleClick,
+                    doubleClickInterval: doubleClickInterval,
+                    eventPoster: eventPoster,
+                    focusGuard: focusGuard
+                )
             }
         } else {
             guard let xValue, let yValue, xValue.isFinite, yValue.isFinite else {
@@ -152,6 +192,10 @@ public final class RPCDispatcher: Sendable {
                     message: "click coordinates x and y must be finite numbers"
                 )
             }
+            let pinnedWindowId = try resolvePinnedWindowId(
+                explicitWindowId: explicitWindowId,
+                bundleId: bundleId
+            )
             let point = CGPoint(x: xValue, y: yValue)
             targetElement = nil
             baseline = driver.captureVerificationSnapshot(
@@ -159,8 +203,23 @@ public final class RPCDispatcher: Sendable {
                 targetElement: nil
             )
             _ = try driver.activateApp(bundleId: bundleId)
-            try driver.verifyCoordinateScope(bundleId: bundleId, point: point)
-            try InputDriver.click(at: point, button: button, doubleClick: doubleClick)
+            let focusGuard = try makeFocusGuard(
+                bundleId: bundleId,
+                pinnedWindowId: pinnedWindowId
+            )
+            try driver.verifyCoordinateScope(
+                bundleId: bundleId,
+                point: point,
+                windowId: pinnedWindowId
+            )
+            try InputDriver.click(
+                at: point,
+                button: button,
+                doubleClick: doubleClick,
+                doubleClickInterval: doubleClickInterval,
+                eventPoster: eventPoster,
+                focusGuard: focusGuard
+            )
         }
 
         let verified = PostActionVerifier.waitForChange(baseline: baseline) {
@@ -181,6 +240,7 @@ public final class RPCDispatcher: Sendable {
         guard let value = params.string(forKey: "value") else {
             throw HelperError(code: .invalidParams, message: "value is required")
         }
+        let explicitWindowId = try optionalWindowId(params)
 
         try driver.ensureSessionUnlocked()
         try driver.ensureAccessibilityPermission()
@@ -188,6 +248,11 @@ public final class RPCDispatcher: Sendable {
         guard let element = driver.resolveElement(bundleId: bundleId, refId: refId) else {
             throw HelperError(code: .notFound, message: "element '\(refId)' not found in '\(bundleId)'")
         }
+        _ = try resolvePinnedWindowId(
+            explicitWindowId: explicitWindowId,
+            bundleId: bundleId,
+            refId: refId
+        )
 
         let isRedactedField = driver.elementIsRedacted(element)
         let baseline = driver.captureVerificationSnapshot(bundleId: bundleId, targetElement: element)
@@ -224,6 +289,7 @@ public final class RPCDispatcher: Sendable {
             throw HelperError(code: .invalidParams, message: "text is required")
         }
         let restorePreviousApp = params.bool(forKey: "restorePreviousApp") ?? false
+        let explicitWindowId = try optionalWindowId(params)
 
         try driver.ensureSessionUnlocked()
         try driver.ensureAccessibilityPermission()
@@ -235,9 +301,21 @@ public final class RPCDispatcher: Sendable {
             }
         }
 
+        let pinnedWindowId = try resolvePinnedWindowId(
+            explicitWindowId: explicitWindowId,
+            bundleId: bundleId
+        )
         _ = try driver.activateApp(bundleId: bundleId)
+        let focusGuard = try makeFocusGuard(
+            bundleId: bundleId,
+            pinnedWindowId: pinnedWindowId
+        )
         let baseline = driver.captureVerificationSnapshot(bundleId: bundleId, targetElement: nil)
-        try InputDriver.typeText(text)
+        try InputDriver.typeText(
+            text,
+            eventPoster: eventPoster,
+            focusGuard: focusGuard
+        )
 
         let verified = PostActionVerifier.waitForChange(baseline: baseline) {
             driver.captureVerificationSnapshot(bundleId: bundleId, targetElement: nil)
@@ -257,6 +335,7 @@ public final class RPCDispatcher: Sendable {
         let modifiers = params.stringArray(forKey: "modifiers") ?? []
         let allowSystemShortcut = params.bool(forKey: "allowSystemShortcut") ?? false
         let restorePreviousApp = params.bool(forKey: "restorePreviousApp") ?? false
+        let explicitWindowId = try optionalWindowId(params)
 
         try SafetyGuards.ensureShortcutAllowed(
             key: key,
@@ -273,9 +352,22 @@ public final class RPCDispatcher: Sendable {
             }
         }
 
+        let pinnedWindowId = try resolvePinnedWindowId(
+            explicitWindowId: explicitWindowId,
+            bundleId: bundleId
+        )
         _ = try driver.activateApp(bundleId: bundleId)
+        let focusGuard = try makeFocusGuard(
+            bundleId: bundleId,
+            pinnedWindowId: pinnedWindowId
+        )
         let baseline = driver.captureVerificationSnapshot(bundleId: bundleId, targetElement: nil)
-        try InputDriver.pressKey(key: key, modifiers: modifiers)
+        try InputDriver.pressKey(
+            key: key,
+            modifiers: modifiers,
+            eventPoster: eventPoster,
+            focusGuard: focusGuard
+        )
 
         let verified = PostActionVerifier.waitForChange(baseline: baseline) {
             driver.captureVerificationSnapshot(bundleId: bundleId, targetElement: nil)
@@ -304,6 +396,7 @@ public final class RPCDispatcher: Sendable {
         let xValue = params.double(forKey: "x")
         let yValue = params.double(forKey: "y")
         let restorePreviousApp = params.bool(forKey: "restorePreviousApp") ?? false
+        let explicitWindowId = try optionalWindowId(params)
 
         try driver.ensureSessionUnlocked()
         try driver.ensureAccessibilityPermission()
@@ -315,6 +408,11 @@ public final class RPCDispatcher: Sendable {
             }
         }
 
+        let pinnedWindowId = try resolvePinnedWindowId(
+            explicitWindowId: explicitWindowId,
+            bundleId: bundleId,
+            refId: refId
+        )
         let targetElement: AXUIElement?
         let point: CGPoint
 
@@ -334,16 +432,28 @@ public final class RPCDispatcher: Sendable {
             targetElement = element
             point = elementPoint
             _ = try driver.activateApp(bundleId: bundleId)
-            try driver.verifyCoordinateScope(bundleId: bundleId, point: elementPoint)
+            try driver.verifyCoordinateScope(
+                bundleId: bundleId,
+                point: elementPoint,
+                windowId: pinnedWindowId
+            )
         } else {
             targetElement = nil
             _ = try driver.activateApp(bundleId: bundleId)
             if let xValue, let yValue, xValue.isFinite, yValue.isFinite {
                 let explicitPoint = CGPoint(x: xValue, y: yValue)
-                try driver.verifyCoordinateScope(bundleId: bundleId, point: explicitPoint)
+                try driver.verifyCoordinateScope(
+                    bundleId: bundleId,
+                    point: explicitPoint,
+                    windowId: pinnedWindowId
+                )
                 point = explicitPoint
             } else if let centerPoint = driver.focusedWindowCenter(bundleId: bundleId) {
-                try driver.verifyCoordinateScope(bundleId: bundleId, point: centerPoint)
+                try driver.verifyCoordinateScope(
+                    bundleId: bundleId,
+                    point: centerPoint,
+                    windowId: pinnedWindowId
+                )
                 point = centerPoint
             } else {
                 throw HelperError(
@@ -353,11 +463,21 @@ public final class RPCDispatcher: Sendable {
             }
         }
 
+        let focusGuard = try makeFocusGuard(
+            bundleId: bundleId,
+            pinnedWindowId: pinnedWindowId
+        )
         let baseline = driver.captureVerificationSnapshot(
             bundleId: bundleId,
             targetElement: targetElement
         )
-        try InputDriver.scroll(at: point, deltaX: deltaX, deltaY: deltaY)
+        try InputDriver.scroll(
+            at: point,
+            deltaX: deltaX,
+            deltaY: deltaY,
+            eventPoster: eventPoster,
+            focusGuard: focusGuard
+        )
 
         let verified = PostActionVerifier.waitForChange(baseline: baseline) {
             driver.captureVerificationSnapshot(bundleId: bundleId, targetElement: targetElement)
@@ -366,6 +486,71 @@ public final class RPCDispatcher: Sendable {
         let summary = "scrolled (\(Int(deltaX.rounded())), \(Int(deltaY.rounded()))) in \(bundleId)"
         return try JSONValue.fromEncodable(
             ActionResult(performed: true, verified: verified, summary: summary)
+        )
+    }
+
+    private func optionalWindowId(_ params: JSONValue) throws -> CGWindowID? {
+        guard let dictionary = params.objectValue, let rawValue = dictionary["windowId"] else {
+            return nil
+        }
+        if case .null = rawValue {
+            return nil
+        }
+        guard let intValue = params.int(forKey: "windowId"),
+              intValue > 0,
+              let windowId = UInt32(exactly: intValue) else {
+            throw HelperError(
+                code: .invalidParams,
+                message: "windowId must be a positive 32-bit unsigned integer"
+            )
+        }
+        return CGWindowID(windowId)
+    }
+
+    private func resolvePinnedWindowId(
+        explicitWindowId: CGWindowID?,
+        bundleId: String,
+        refId: String? = nil
+    ) throws -> CGWindowID? {
+        let cachedWindowId = driver.pinnedWindowId(for: bundleId)
+        if refId != nil,
+           let explicitWindowId,
+           let cachedWindowId,
+           explicitWindowId != cachedWindowId {
+            throw HelperError(
+                code: .outOfScope,
+                message: "windowId \(explicitWindowId) does not match captured windowId \(cachedWindowId) for '\(bundleId)'"
+            )
+        }
+        return explicitWindowId ?? cachedWindowId
+    }
+
+    private func makeFocusGuard(
+        bundleId: String,
+        pinnedWindowId: CGWindowID?
+    ) throws -> InputFocusGuard {
+        guard let targetApp = driver.resolveAppHandle(bundleId: bundleId) else {
+            throw HelperError(
+                code: .notFound,
+                message: "running application not found for bundleId '\(bundleId)'"
+            )
+        }
+        let pidProvider: @Sendable () -> pid_t? = frontmostPidProvider ?? { [driver] in
+            driver.currentFrontmostPid()
+        }
+        let windowProvider: @Sendable () -> CGWindowID? = frontmostWindowProvider ?? { [driver] in
+            driver.currentFrontmostWindowId()
+        }
+        let bundleProvider: @Sendable (pid_t) -> String? = frontmostBundleIdProvider ?? { [driver] pid in
+            driver.resolveBundleId(for: pid)
+        }
+        return InputFocusGuard(
+            targetBundleId: targetApp.bundleId,
+            targetPid: targetApp.processIdentifier,
+            pinnedWindowId: pinnedWindowId,
+            frontmostPidProvider: pidProvider,
+            frontmostWindowProvider: windowProvider,
+            bundleIdForPidProvider: bundleProvider
         )
     }
 

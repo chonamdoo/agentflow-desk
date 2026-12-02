@@ -110,11 +110,13 @@ final class ProtocolTests: XCTestCase {
             windowTitle: "Doc",
             sessionLocked: false,
             nodes: [node],
-            screenshotPngBase64: "iVBORw0KGgo="
+            screenshotPngBase64: "iVBORw0KGgo=",
+            windowId: 101
         )
         let data = try WireCodec.encode(state)
         let decoded = try WireCodec.decode(AppStateResult.self, from: data)
         XCTAssertEqual(decoded, state)
+        XCTAssertEqual(decoded.windowId, 101)
     }
 
     func testPermissionPaneURLs() {

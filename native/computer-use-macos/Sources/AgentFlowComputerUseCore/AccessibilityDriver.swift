@@ -13,6 +13,25 @@ public struct AppHandle: Sendable, Equatable {
     }
 }
 
+public struct WindowBoundsEntry: Sendable, Equatable {
+    public let windowId: CGWindowID
+    public let ownerPid: pid_t
+    public let bounds: CGRect
+    public let title: String
+
+    public init(
+        windowId: CGWindowID,
+        ownerPid: pid_t,
+        bounds: CGRect,
+        title: String = ""
+    ) {
+        self.windowId = windowId
+        self.ownerPid = ownerPid
+        self.bounds = bounds
+        self.title = title
+    }
+}
+
 public final class AccessibilityDriver: @unchecked Sendable {
     private static let defaultMaxDepth = 6
     private static let maxDepthLimit = 12
@@ -23,6 +42,7 @@ public final class AccessibilityDriver: @unchecked Sendable {
 
     private let lock = NSLock()
     private var elementRefsByBundleId: [String: [String: AXUIElement]] = [:]
+    private var pinnedWindowIdByBundleId: [String: CGWindowID] = [:]
     private let isTrustedProvider: @Sendable () -> Bool
     private let isSessionLockedProvider: @Sendable () -> Bool
     private let runningAppProvider: (@Sendable (String) -> AppHandle?)?
@@ -33,6 +53,10 @@ public final class AccessibilityDriver: @unchecked Sendable {
     private let focusedWindowCenterProvider: (@Sendable (String) -> CGPoint?)?
     private let elementCenterProvider: (@Sendable (AXUIElement) -> CGPoint?)?
     private let pressElementProvider: (@Sendable (AXUIElement) -> Bool)?
+    private let frontmostWindowProvider: (@Sendable () -> CGWindowID?)?
+    private let bundleIdForPidProvider: (@Sendable (pid_t) -> String?)?
+    private let windowEntriesProvider: (@Sendable () -> [WindowBoundsEntry])?
+    private let hitWindowIdProvider: (@Sendable (CGPoint) -> CGWindowID?)?
     private let configuredActivationTimeout: TimeInterval
     private let configuredActivationPollInterval: TimeInterval
 
@@ -50,7 +74,11 @@ public final class AccessibilityDriver: @unchecked Sendable {
         elementCenterProvider: (@Sendable (AXUIElement) -> CGPoint?)? = nil,
         pressElementProvider: (@Sendable (AXUIElement) -> Bool)? = nil,
         activationTimeout: TimeInterval = AccessibilityDriver.activationTimeout,
-        activationPollInterval: TimeInterval = AccessibilityDriver.activationPollInterval
+        activationPollInterval: TimeInterval = AccessibilityDriver.activationPollInterval,
+        frontmostWindowProvider: (@Sendable () -> CGWindowID?)? = nil,
+        bundleIdForPidProvider: (@Sendable (pid_t) -> String?)? = nil,
+        windowEntriesProvider: (@Sendable () -> [WindowBoundsEntry])? = nil,
+        hitWindowIdProvider: (@Sendable (CGPoint) -> CGWindowID?)? = nil
     ) {
         self.isTrustedProvider = isTrustedProvider
         self.isSessionLockedProvider = isSessionLockedProvider
@@ -62,6 +90,10 @@ public final class AccessibilityDriver: @unchecked Sendable {
         self.focusedWindowCenterProvider = focusedWindowCenterProvider
         self.elementCenterProvider = elementCenterProvider
         self.pressElementProvider = pressElementProvider
+        self.frontmostWindowProvider = frontmostWindowProvider
+        self.bundleIdForPidProvider = bundleIdForPidProvider
+        self.windowEntriesProvider = windowEntriesProvider
+        self.hitWindowIdProvider = hitWindowIdProvider
         self.configuredActivationTimeout = activationTimeout
         self.configuredActivationPollInterval = activationPollInterval
     }
@@ -201,7 +233,72 @@ public final class AccessibilityDriver: @unchecked Sendable {
     }
 
     public func frontmostBundleId() -> String? {
-        NSWorkspace.shared.frontmostApplication?.bundleIdentifier
+        if let activePid = currentFrontmostPid(), let resolved = resolveBundleId(for: activePid) {
+            return resolved
+        }
+        return NSWorkspace.shared.frontmostApplication?.bundleIdentifier
+    }
+
+    public func currentFrontmostPid() -> pid_t? {
+        frontmostPidProvider()
+    }
+
+    public func resolveBundleId(for pid: pid_t) -> String? {
+        if let bundleIdForPidProvider {
+            return bundleIdForPidProvider(pid)
+        }
+        return NSRunningApplication(processIdentifier: pid)?.bundleIdentifier
+    }
+
+    public func currentFrontmostWindowId() -> CGWindowID? {
+        if let frontmostWindowProvider {
+            return frontmostWindowProvider()
+        }
+        guard let activePid = frontmostPidProvider() else {
+            return nil
+        }
+        return onScreenLayerZeroWindows().first(where: { $0.ownerPid == activePid })?.windowId
+    }
+
+    public func onScreenLayerZeroWindows() -> [WindowBoundsEntry] {
+        if let windowEntriesProvider {
+            return windowEntriesProvider().filter { entry in
+                entry.bounds.width > 1 && entry.bounds.height > 1
+            }
+        }
+        guard let rawList = CGWindowListCopyWindowInfo(
+            [.optionOnScreenOnly, .excludeDesktopElements],
+            kCGNullWindowID
+        ) as? [[String: Any]] else {
+            return []
+        }
+        var entries: [WindowBoundsEntry] = []
+        for entry in rawList {
+            let layer = (entry[kCGWindowLayer as String] as? NSNumber)?.intValue ?? 0
+            guard layer == 0 else {
+                continue
+            }
+            guard let pidValue = (entry[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value,
+                  let windowNumber = (entry[kCGWindowNumber as String] as? NSNumber)?.uint32Value else {
+                continue
+            }
+            guard let boundsDict = entry[kCGWindowBounds as String] as? NSDictionary,
+                  let bounds = CGRect(dictionaryRepresentation: boundsDict),
+                  bounds.width > 1,
+                  bounds.height > 1 else {
+                continue
+            }
+            let title = (entry[kCGWindowName as String] as? String) ?? ""
+            entries.append(
+                WindowBoundsEntry(
+                    windowId: windowNumber,
+                    ownerPid: pidValue,
+                    bounds: bounds,
+                    title: title
+                )
+            )
+        }
+        return entries
     }
 
     public static func waitUntilFrontmost(
@@ -278,7 +375,11 @@ public final class AccessibilityDriver: @unchecked Sendable {
         return ActivateAppResult(activated: true, bundleId: appHandle.bundleId)
     }
 
-    public func verifyCoordinateScope(bundleId: String, point: CGPoint) throws {
+    public func verifyCoordinateScope(
+        bundleId: String,
+        point: CGPoint,
+        windowId: CGWindowID? = nil
+    ) throws {
         try SafetyGuards.ensureAppAllowed(bundleId: bundleId)
         guard let targetApp = resolveAppHandle(bundleId: bundleId) else {
             throw HelperError(
@@ -302,7 +403,13 @@ public final class AccessibilityDriver: @unchecked Sendable {
             )
         }
 
-        guard isPointWithinAppWindowBounds(point: point, targetPid: targetPid) else {
+        guard isPointWithinAppWindowBounds(point: point, targetPid: targetPid, windowId: windowId) else {
+            if let windowId {
+                throw HelperError(
+                    code: .outOfScope,
+                    message: "coordinate (\(point.x), \(point.y)) is outside pinned windowId \(windowId) of '\(bundleId)'"
+                )
+            }
             throw HelperError(
                 code: .outOfScope,
                 message: "coordinate (\(point.x), \(point.y)) is outside '\(bundleId)' window bounds"
@@ -355,7 +462,8 @@ public final class AccessibilityDriver: @unchecked Sendable {
     public func getAppState(
         bundleId: String,
         maxDepth: Int?,
-        includeScreenshot: Bool
+        includeScreenshot: Bool,
+        windowId requestedWindowId: CGWindowID? = nil
     ) async throws -> AppStateResult {
         try SafetyGuards.ensureAppAllowed(bundleId: bundleId)
         try ensureSessionUnlocked()
@@ -372,8 +480,29 @@ public final class AccessibilityDriver: @unchecked Sendable {
             1,
             min(maxDepth ?? Self.defaultMaxDepth, Self.maxDepthLimit)
         )
-        let appElement = AXUIElementCreateApplication(app.processIdentifier)
-        let rootWindow = focusedOrPrimaryWindow(for: appElement)
+        let targetPid = app.processIdentifier
+        let appElement = AXUIElementCreateApplication(targetPid)
+        let rootWindow: AXUIElement?
+        let resolvedWindowId: CGWindowID?
+
+        if let requestedWindowId {
+            let matchingEntry = try resolveRequestedWindowEntry(
+                windowId: requestedWindowId,
+                targetPid: targetPid,
+                bundleId: bundleId
+            )
+            rootWindow = matchingAXWindow(for: appElement, entry: matchingEntry)
+            resolvedWindowId = matchingEntry.windowId
+        } else {
+            rootWindow = focusedOrPrimaryWindow(for: appElement)
+            let initialTitle = rootWindow.flatMap { copyStringAttribute($0, kAXTitleAttribute) } ?? ""
+            resolvedWindowId = resolveWindowId(
+                for: rootWindow,
+                pid: targetPid,
+                windowTitle: initialTitle
+            )
+        }
+
         let windowTitle = rootWindow.flatMap { copyStringAttribute($0, kAXTitleAttribute) } ?? ""
 
         var nodes: [AccessibilityNode] = []
@@ -391,12 +520,13 @@ public final class AccessibilityDriver: @unchecked Sendable {
             )
         }
 
-        storeElementRefs(refMap, for: bundleId)
+        storeElementRefs(refMap, for: bundleId, windowId: resolvedWindowId)
 
         let screenshotBase64: String?
         if includeScreenshot {
             screenshotBase64 = await WindowCapture.captureWindowPNGBase64(
-                pid: app.processIdentifier,
+                pid: targetPid,
+                windowId: resolvedWindowId,
                 windowTitle: windowTitle
             )
         } else {
@@ -409,7 +539,8 @@ public final class AccessibilityDriver: @unchecked Sendable {
             windowTitle: windowTitle,
             sessionLocked: false,
             nodes: nodes,
-            screenshotPngBase64: screenshotBase64
+            screenshotPngBase64: screenshotBase64,
+            windowId: resolvedWindowId
         )
     }
 
@@ -420,10 +551,22 @@ public final class AccessibilityDriver: @unchecked Sendable {
         }
     }
 
-    func storeElementRefs(_ refMap: [String: AXUIElement], for bundleId: String) {
+    public func pinnedWindowId(for bundleId: String) -> CGWindowID? {
+        let cacheKey = bundleId.lowercased()
+        return lock.withLock {
+            pinnedWindowIdByBundleId[cacheKey]
+        }
+    }
+
+    func storeElementRefs(
+        _ refMap: [String: AXUIElement],
+        for bundleId: String,
+        windowId: CGWindowID? = nil
+    ) {
         let cacheKey = bundleId.lowercased()
         lock.withLock {
             elementRefsByBundleId[cacheKey] = refMap
+            pinnedWindowIdByBundleId[cacheKey] = windowId
         }
     }
 
@@ -673,38 +816,139 @@ public final class AccessibilityDriver: @unchecked Sendable {
         return hitPid
     }
 
-    private func isPointWithinAppWindowBounds(point: CGPoint, targetPid: pid_t) -> Bool {
+    private func isPointWithinAppWindowBounds(
+        point: CGPoint,
+        targetPid: pid_t,
+        windowId: CGWindowID? = nil
+    ) -> Bool {
+        if let windowId {
+            if let hitWindowIdProvider {
+                guard hitWindowIdProvider(point) == windowId else {
+                    return false
+                }
+                if let windowEntriesProvider {
+                    return windowEntriesProvider().contains { entry in
+                        entry.windowId == windowId
+                            && entry.ownerPid == targetPid
+                            && entry.bounds.width > 1
+                            && entry.bounds.height > 1
+                            && entry.bounds.contains(point)
+                    }
+                }
+                if let windowBoundsProvider {
+                    return windowBoundsProvider(targetPid).contains { bounds in
+                        bounds.width > 1 && bounds.height > 1 && bounds.contains(point)
+                    }
+                }
+                return true
+            }
+            if windowEntriesProvider == nil && windowBoundsProvider != nil {
+                return false
+            }
+            let entries = onScreenLayerZeroWindows()
+            guard let topmost = entries.first(where: { $0.bounds.contains(point) }) else {
+                return false
+            }
+            return topmost.ownerPid == targetPid && topmost.windowId == windowId
+        }
+
+        if let windowEntriesProvider {
+            let entries = windowEntriesProvider().filter {
+                $0.bounds.width > 1 && $0.bounds.height > 1
+            }
+            guard let topmost = entries.first(where: { $0.bounds.contains(point) }) else {
+                return false
+            }
+            return topmost.ownerPid == targetPid
+        }
+
         if let windowBoundsProvider {
             return windowBoundsProvider(targetPid).contains { bounds in
                 bounds.width > 1 && bounds.height > 1 && bounds.contains(point)
             }
         }
-        guard let rawList = CGWindowListCopyWindowInfo(
-            [.optionOnScreenOnly, .excludeDesktopElements],
-            kCGNullWindowID
-        ) as? [[String: Any]] else {
+
+        let entries = onScreenLayerZeroWindows()
+        guard let topmost = entries.first(where: { $0.bounds.contains(point) }) else {
             return false
         }
-        for entry in rawList {
-            let layer = (entry[kCGWindowLayer as String] as? NSNumber)?.intValue ?? 0
-            guard layer == 0 else {
-                continue
+        return topmost.ownerPid == targetPid
+    }
+
+    private func resolveRequestedWindowEntry(
+        windowId: CGWindowID,
+        targetPid: pid_t,
+        bundleId: String
+    ) throws -> WindowBoundsEntry {
+        let allEntries = onScreenLayerZeroWindows()
+        guard let matched = allEntries.first(where: { $0.windowId == windowId }) else {
+            throw HelperError(
+                code: .outOfScope,
+                message: "windowId \(windowId) was not found for '\(bundleId)'"
+            )
+        }
+        guard matched.ownerPid == targetPid else {
+            throw HelperError(
+                code: .outOfScope,
+                message: "windowId \(windowId) does not belong to '\(bundleId)'"
+            )
+        }
+        return matched
+    }
+
+    private func matchingAXWindow(
+        for appElement: AXUIElement,
+        entry: WindowBoundsEntry
+    ) -> AXUIElement? {
+        let windows = copyElementArrayAttribute(appElement, kAXWindowsAttribute)
+        if let frameMatch = windows.first(where: { window in
+            guard let frame = elementFrame(window) else {
+                return false
             }
-            guard let pidValue = (entry[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value,
-                  pidValue == targetPid else {
-                continue
+            return framesApproximatelyMatch(frame, entry.bounds)
+        }) {
+            return frameMatch
+        }
+        if !entry.title.isEmpty,
+           let titleMatch = windows.first(where: {
+               copyStringAttribute($0, kAXTitleAttribute) == entry.title
+           }) {
+            return titleMatch
+        }
+        return focusedOrPrimaryWindow(for: appElement)
+    }
+
+    private func resolveWindowId(
+        for window: AXUIElement?,
+        pid: pid_t,
+        windowTitle: String
+    ) -> CGWindowID? {
+        let appWindows = onScreenLayerZeroWindows().filter { $0.ownerPid == pid }
+        guard !appWindows.isEmpty else {
+            return nil
+        }
+        if let window, let frame = elementFrame(window) {
+            let frameMatches = appWindows.filter { framesApproximatelyMatch(frame, $0.bounds) }
+            if !windowTitle.isEmpty,
+               let exact = frameMatches.first(where: { $0.title == windowTitle }) {
+                return exact.windowId
             }
-            guard let boundsDict = entry[kCGWindowBounds as String] as? NSDictionary,
-                  let bounds = CGRect(dictionaryRepresentation: boundsDict),
-                  bounds.width > 1,
-                  bounds.height > 1 else {
-                continue
-            }
-            if bounds.contains(point) {
-                return true
+            if let firstFrameMatch = frameMatches.first {
+                return firstFrameMatch.windowId
             }
         }
-        return false
+        if !windowTitle.isEmpty,
+           let titleMatch = appWindows.first(where: { $0.title == windowTitle }) {
+            return titleMatch.windowId
+        }
+        return appWindows.first?.windowId
+    }
+
+    private func framesApproximatelyMatch(_ lhs: CGRect, _ rhs: CGRect) -> Bool {
+        abs(lhs.origin.x - rhs.origin.x) <= 2
+            && abs(lhs.origin.y - rhs.origin.y) <= 2
+            && abs(lhs.size.width - rhs.size.width) <= 2
+            && abs(lhs.size.height - rhs.size.height) <= 2
     }
 
     private func copyBoolAttribute(_ element: AXUIElement, _ attribute: String) -> Bool? {

@@ -394,6 +394,7 @@ public struct AppStateResult: Codable, Sendable, Equatable {
     public let bundleId: String
     public let appName: String
     public let windowTitle: String
+    public let windowId: UInt32?
     public let sessionLocked: Bool
     public let nodes: [AccessibilityNode]
     public let screenshotPngBase64: String?
@@ -404,11 +405,13 @@ public struct AppStateResult: Codable, Sendable, Equatable {
         windowTitle: String,
         sessionLocked: Bool,
         nodes: [AccessibilityNode],
-        screenshotPngBase64: String? = nil
+        screenshotPngBase64: String? = nil,
+        windowId: UInt32? = nil
     ) {
         self.bundleId = bundleId
         self.appName = appName
         self.windowTitle = windowTitle
+        self.windowId = windowId
         self.sessionLocked = sessionLocked
         self.nodes = nodes
         self.screenshotPngBase64 = screenshotPngBase64
