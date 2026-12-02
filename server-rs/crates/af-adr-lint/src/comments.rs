@@ -2,6 +2,16 @@ use std::collections::BTreeSet;
 
 use crate::Violation;
 use crate::lexer::{CommentKind, CommentSpan, ContainerKind, Language, LexedFile};
+use crate::text::{first_added_in_span, is_word_end, is_word_start};
+
+struct DocCheckContext<'a> {
+    path: &'a str,
+    lexed: &'a LexedFile,
+    start_byte: usize,
+    end_byte: usize,
+    is_inner: bool,
+    line_no: usize,
+}
 
 pub fn check_comments_and_doc_attrs(
     path: &str,
@@ -30,7 +40,7 @@ pub fn check_comments_and_doc_attrs(
             }
 
             let first_added = (group_start..=group_end).find_map(|idx| {
-                first_added_line_in_span(
+                first_added_in_span(
                     lexed.comments[idx].start_line,
                     lexed.comments[idx].end_line,
                     added_lines,
@@ -41,12 +51,14 @@ pub fn check_comments_and_doc_attrs(
                 let first = &lexed.comments[group_start];
                 let last = &lexed.comments[group_end];
                 check_doc_comment(
-                    path,
-                    lexed,
-                    first.start_byte,
-                    last.end_byte,
-                    false,
-                    line_no,
+                    &DocCheckContext {
+                        path,
+                        lexed,
+                        start_byte: first.start_byte,
+                        end_byte: last.end_byte,
+                        is_inner: false,
+                        line_no,
+                    },
                     violations,
                 );
             }
@@ -56,7 +68,7 @@ pub fn check_comments_and_doc_attrs(
         }
 
         if let Some(line_no) =
-            first_added_line_in_span(comment.start_line, comment.end_line, added_lines)
+            first_added_in_span(comment.start_line, comment.end_line, added_lines)
         {
             if is_comment_lint_suppression(lexed.language, &comment.content) {
                 violations.push(Violation {
@@ -67,16 +79,18 @@ pub fn check_comments_and_doc_attrs(
                 });
             } else if comment.kind.is_doc() {
                 check_doc_comment(
-                    path,
-                    lexed,
-                    comment.start_byte,
-                    comment.end_byte,
-                    comment.kind.is_inner_doc(),
-                    line_no,
+                    &DocCheckContext {
+                        path,
+                        lexed,
+                        start_byte: comment.start_byte,
+                        end_byte: comment.end_byte,
+                        is_inner: comment.kind.is_inner_doc(),
+                        line_no,
+                    },
                     violations,
                 );
             } else {
-                check_inline_or_block_comment(path, comment, line_no, violations);
+                check_inline_or_block_comment(path, lexed.language, comment, line_no, violations);
             }
         }
 
@@ -90,11 +104,12 @@ pub fn check_comments_and_doc_attrs(
 
 fn check_inline_or_block_comment(
     path: &str,
+    language: Language,
     comment: &CommentSpan,
     line_no: usize,
     violations: &mut Vec<Violation>,
 ) {
-    if is_allowed_non_doc_comment(&comment.content) {
+    if is_allowed_non_doc_comment(language, comment) {
         return;
     }
     violations.push(Violation {
@@ -105,67 +120,59 @@ fn check_inline_or_block_comment(
     });
 }
 
-fn check_doc_comment(
-    path: &str,
-    lexed: &LexedFile,
-    start_byte: usize,
-    end_byte: usize,
-    is_inner: bool,
-    line_no: usize,
-    violations: &mut Vec<Violation>,
-) {
-    if lexed.is_in_body(start_byte) {
+fn check_doc_comment(ctx: &DocCheckContext<'_>, violations: &mut Vec<Violation>) {
+    if ctx.lexed.is_in_body(ctx.start_byte) {
         violations.push(Violation {
             rule: "ADR-0001-NO-COMMENTS",
-            path: path.to_string(),
-            line: line_no,
+            path: ctx.path.to_string(),
+            line: ctx.line_no,
             message: "doc comment is forbidden inside function/init/getter/closure body"
                 .to_string(),
         });
         return;
     }
 
-    if is_inner {
-        if lexed.innermost_container(start_byte) == Some(ContainerKind::PrivateMod) {
+    if ctx.is_inner {
+        if ctx.lexed.innermost_container(ctx.start_byte) == Some(ContainerKind::PrivateMod) {
             violations.push(Violation {
                 rule: "ADR-0001-NO-COMMENTS",
-                path: path.to_string(),
-                line: line_no,
+                path: ctx.path.to_string(),
+                line: ctx.line_no,
                 message: "inner doc comment is forbidden inside non-pub module".to_string(),
             });
         }
         return;
     }
 
-    let Some(decl) = find_following_declaration(lexed, end_byte) else {
+    let Some(decl) = find_following_declaration(ctx.lexed, ctx.end_byte) else {
         violations.push(Violation {
             rule: "ADR-0001-NO-COMMENTS",
-            path: path.to_string(),
-            line: line_no,
+            path: ctx.path.to_string(),
+            line: ctx.line_no,
             message: "dangling doc comment without a following declaration is forbidden"
                 .to_string(),
         });
         return;
     };
 
-    match lexed.language {
+    match ctx.lexed.language {
         Language::Rust => {
-            if is_allowed_rust_doc_target(lexed, &decl) {
+            if is_allowed_rust_doc_target(ctx.lexed, &decl) {
                 return;
             }
             violations.push(Violation {
                 rule: "ADR-0001-NO-COMMENTS",
-                path: path.to_string(),
-                line: line_no,
+                path: ctx.path.to_string(),
+                line: ctx.line_no,
                 message: "doc comment in Rust is only allowed on pub items, pub enum variants, pub trait items, impl Trait for items, or #[macro_export] macros".to_string(),
             });
         }
         Language::TsJs { .. } | Language::Kotlin | Language::Swift => {
-            if has_explicit_non_public_visibility(lexed.language, decl.remainder) {
+            if has_explicit_non_public_visibility(ctx.lexed.language, decl.remainder) {
                 violations.push(Violation {
                     rule: "ADR-0001-NO-COMMENTS",
-                    path: path.to_string(),
-                    line: line_no,
+                    path: ctx.path.to_string(),
+                    line: ctx.line_no,
                     message: "doc comment is forbidden on private/fileprivate/internal declaration"
                         .to_string(),
                 });
@@ -282,6 +289,9 @@ fn consume_at_annotation(src: &str, start: usize) -> Option<usize> {
         return None;
     }
     let mut pos = start + 1;
+    if bytes.get(pos) == Some(&b'[') {
+        return consume_bracket_group(src, pos);
+    }
     let name_start = pos;
     while pos < bytes.len() {
         let b = bytes[pos];
@@ -293,6 +303,9 @@ fn consume_at_annotation(src: &str, start: usize) -> Option<usize> {
     }
     if pos == name_start {
         return None;
+    }
+    if bytes.get(pos) == Some(&b'[') && bytes.get(pos.saturating_sub(1)) == Some(&b':') {
+        return consume_bracket_group(src, pos);
     }
     let mut paren_check = pos;
     while paren_check < bytes.len() && matches!(bytes[paren_check], b' ' | b'\t') {
@@ -325,6 +338,38 @@ fn consume_at_annotation(src: &str, start: usize) -> Option<usize> {
         }
     }
     Some(pos)
+}
+
+fn consume_bracket_group(src: &str, open_pos: usize) -> Option<usize> {
+    let bytes = src.as_bytes();
+    if bytes.get(open_pos) != Some(&b'[') {
+        return None;
+    }
+    let mut pos = open_pos + 1;
+    let mut depth = 1usize;
+    let mut quote: Option<u8> = None;
+    while pos < bytes.len() && depth > 0 {
+        let b = bytes[pos];
+        if let Some(q) = quote {
+            if b == b'\\' {
+                pos += 2;
+                continue;
+            }
+            if b == q {
+                quote = None;
+            }
+            pos += 1;
+            continue;
+        }
+        match b {
+            b'"' | b'\'' => quote = Some(b),
+            b'[' => depth += 1,
+            b']' => depth -= 1,
+            _ => {}
+        }
+        pos += 1;
+    }
+    if depth == 0 { Some(pos) } else { None }
 }
 
 fn is_allowed_rust_doc_target(lexed: &LexedFile, decl: &FollowingDecl<'_>) -> bool {
@@ -363,6 +408,7 @@ fn has_explicit_non_public_visibility(language: Language, remainder: &str) -> bo
     let bytes = trimmed.as_bytes();
     let mut pos = 0usize;
     let mut saw_public_or_open = false;
+    let mut saw_swift_setter_restriction = false;
 
     while pos < bytes.len() {
         while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
@@ -392,10 +438,8 @@ fn has_explicit_non_public_visibility(language: Language, remainder: &str) -> bo
                 saw_public_or_open = true;
             }
             "private" | "fileprivate" | "internal" => {
-                if matches!(language, Language::Swift)
-                    && saw_public_or_open
-                    && is_swift_setter_modifier(trimmed, pos)
-                {
+                if matches!(language, Language::Swift) && is_swift_setter_modifier(trimmed, pos) {
+                    saw_swift_setter_restriction = true;
                     pos = skip_paren_group(trimmed, pos);
                     continue;
                 }
@@ -411,7 +455,7 @@ fn has_explicit_non_public_visibility(language: Language, remainder: &str) -> bo
         }
     }
 
-    false
+    saw_swift_setter_restriction && !saw_public_or_open
 }
 
 fn is_swift_setter_modifier(src: &str, pos: usize) -> bool {
@@ -509,9 +553,17 @@ fn check_rust_doc_attributes(
 
         let start_line = lexed.line_of_offset(attr_start);
         let end_line = lexed.line_of_offset(attr_end.saturating_sub(1));
-        if let Some(line_no) = first_added_line_in_span(start_line, end_line, added_lines) {
+        if let Some(line_no) = first_added_in_span(start_line, end_line, added_lines) {
             check_doc_comment(
-                path, lexed, attr_start, attr_end, is_inner, line_no, violations,
+                &DocCheckContext {
+                    path,
+                    lexed,
+                    start_byte: attr_start,
+                    end_byte: attr_end,
+                    is_inner,
+                    line_no,
+                },
+                violations,
             );
         }
 
@@ -534,8 +586,11 @@ pub fn is_comment_lint_suppression(language: Language, content: &str) -> bool {
     }
 }
 
-fn is_allowed_non_doc_comment(content: &str) -> bool {
-    let trimmed = content.trim();
+fn is_allowed_non_doc_comment(language: Language, comment: &CommentSpan) -> bool {
+    if matches!(language, Language::TsJs { .. }) && is_ts_triple_slash_reference(&comment.raw) {
+        return true;
+    }
+    let trimmed = comment.content.trim();
     if trimmed.is_empty() {
         return false;
     }
@@ -547,6 +602,14 @@ fn is_allowed_non_doc_comment(content: &str) -> bool {
         return true;
     }
     false
+}
+
+fn is_ts_triple_slash_reference(raw: &str) -> bool {
+    let Some(after_slashes) = raw.strip_prefix("///") else {
+        return false;
+    };
+    let trimmed = after_slashes.trim();
+    trimmed.starts_with("<reference ") && trimmed.ends_with("/>")
 }
 
 fn is_license_header(text: &str) -> bool {
@@ -903,22 +966,6 @@ fn is_section_token(tok: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
 }
 
-fn is_word_start(bytes: &[u8], pos: usize) -> bool {
-    pos == 0 || !(bytes[pos - 1].is_ascii_alphanumeric() || bytes[pos - 1] == b'_')
-}
-
-fn is_word_end(bytes: &[u8], pos: usize) -> bool {
-    pos >= bytes.len() || !(bytes[pos].is_ascii_alphanumeric() || bytes[pos] == b'_')
-}
-
 fn only_ws_between(src: &str, start: usize, end: usize) -> bool {
     start <= end && end <= src.len() && src[start..end].bytes().all(|b| b.is_ascii_whitespace())
-}
-
-fn first_added_line_in_span(
-    start_line: usize,
-    end_line: usize,
-    added_lines: &BTreeSet<usize>,
-) -> Option<usize> {
-    added_lines.range(start_line..=end_line).next().copied()
 }

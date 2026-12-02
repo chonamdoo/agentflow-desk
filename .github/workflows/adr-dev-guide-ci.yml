@@ -41,8 +41,20 @@ jobs:
             server-rs -> target
             experiments/desk-gpui -> target
 
+      - name: Setup Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: "24"
+
+      - name: Install app dependencies for boundary lints and provider twins
+        run: |
+          corepack enable
+          pnpm --dir app install --frozen-lockfile
+          pnpm --dir app --filter @codeden/providers build
+
       - name: Run 8-stage ADR Development Guide CI gate
         env:
+          CI: "true"
           BASE_REF: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}
         run: |
           if [ -z "${BASE_REF:-}" ] || [ "$BASE_REF" = "0000000000000000000000000000000000000000" ]; then

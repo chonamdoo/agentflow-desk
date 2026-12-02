@@ -1230,3 +1230,401 @@ fn real_git_repo_mobile_kotlin_and_swift_first_class_enforcement() {
     assert!(stderr.contains("[ADR-0001-LINT-SUPPRESSION]"));
     assert!(stderr.contains("[ADR-0003-UI-COPY]"));
 }
+
+#[test]
+fn m1_ts_arrows_in_parens_and_kotlin_swift_trailing_closures_reject_body_docs() {
+    for ts_case in [
+        "export const B = forwardRef((p, ref) => {\n  /** prose inside forwardRef */\n  return null;\n});",
+        "export const C = memo(() => {\n  /** prose inside memo */\n  return null;\n});",
+        "export default defineConfig(() => {\n  /** prose inside defineConfig */\n  return {};\n});",
+    ] {
+        let diff = make_added_file_diff("app/apps/web/src/components/view.tsx", ts_case);
+        assert!(
+            has_rule(&lint_diff_text(&diff, false), "ADR-0001-NO-COMMENTS"),
+            "expected body doc rejection for TS case:\n{ts_case}"
+        );
+    }
+
+    let kt_lazy = make_added_file_diff(
+        "mobile/android/app/src/main/java/ViewModel.kt",
+        "class Holder {\n    val x = lazy {\n        /** prose inside lazy */\n        1\n    }\n}",
+    );
+    assert!(has_rule(
+        &lint_diff_text(&kt_lazy, false),
+        "ADR-0001-NO-COMMENTS"
+    ));
+
+    let swift_vstack = make_added_file_diff(
+        "mobile/ios/AgentFlowApp/HomeView.swift",
+        "public func render() {\n    VStack {\n        /** prose inside VStack */\n        let _ = 1\n    }\n}",
+    );
+    assert!(has_rule(
+        &lint_diff_text(&swift_vstack, false),
+        "ADR-0001-NO-COMMENTS"
+    ));
+}
+
+#[test]
+fn m2_jsx_text_apostrophes_and_urls_pass_while_real_comments_still_fail() {
+    let clean_jsx = make_added_file_diff(
+        "app/apps/web/src/routes/help.tsx",
+        r#"export function Help() {
+  return (
+    <div>
+      <p>Don't lose your session</p>
+      <a>https://x.io</a>
+    </div>
+  );
+}"#,
+    );
+    let clean_v = lint_diff_text(&clean_jsx, false);
+    assert!(clean_v.is_empty(), "unexpected JSX violations: {clean_v:?}");
+
+    let jsx_then_comment = make_added_file_diff(
+        "app/apps/web/src/routes/help.tsx",
+        r#"export function Help() {
+  return (
+    <div>
+      <p>Don't lose your session</p>
+      <a>https://x.io</a>
+      {/* explanatory jsx comment */}
+    </div>
+  );
+}
+// trailing explanatory comment"#,
+    );
+    let comment_v = lint_diff_text(&jsx_then_comment, false);
+    let comment_count = comment_v
+        .iter()
+        .filter(|v| v.rule == "ADR-0001-NO-COMMENTS")
+        .count();
+    assert_eq!(
+        comment_count, 2,
+        "expected 2 real comments caught: {comment_v:?}"
+    );
+
+    let jsx_bad_copy = make_added_file_diff(
+        "app/apps/web/src/routes/help.tsx",
+        r#"export function Help() {
+  return (
+    <div>
+      <p>Don't use CodeDen</p>
+      <span>상태 뿌리</span>
+    </div>
+  );
+}"#,
+    );
+    let bad_copy_v = lint_diff_text(&jsx_bad_copy, false);
+    assert!(has_rule(&bad_copy_v, "ADR-0008-NO-EXTERNAL-REF-NAMES"));
+    assert!(has_rule(&bad_copy_v, "ADR-0003-UI-COPY"));
+}
+
+#[test]
+fn m3_unconditional_lint_suppression_ban_and_formatter_only_exemptions() {
+    for bad_rs in [
+        "#[allow(clippy::too_many_arguments)]\npub fn f() {}",
+        "#[expect(clippy::too_many_arguments)]\npub fn f() {}",
+        "#[allow(dead_code)]\nfn f() {}",
+        "#[allow(clippy::all)]\npub fn f() {}",
+        "#[allow(clippy::too_many_arguments, dead_code)]\npub fn f() {}",
+    ] {
+        let diff = make_added_file_diff("server-rs/crates/sample/src/lib.rs", bad_rs);
+        assert!(
+            has_rule(&lint_diff_text(&diff, false), "ADR-0001-LINT-SUPPRESSION"),
+            "expected unconditional suppression ban for: {bad_rs}"
+        );
+    }
+
+    for bad_ts in [
+        "// biome-ignore lint/style/useConst: external contract\nexport let a = 1;",
+        "// biome-ignore lint/suspicious/noExplicitAny: x\nexport const b: any = 1;",
+    ] {
+        let diff = make_added_file_diff("app/apps/web/src/lib/a.ts", bad_ts);
+        assert!(
+            has_rule(&lint_diff_text(&diff, false), "ADR-0001-LINT-SUPPRESSION"),
+            "expected unconditional biome-ignore ban for: {bad_ts}"
+        );
+    }
+
+    for bad_kt in [
+        "@Suppress(\"TooManyFunctions\")\nclass A",
+        "@[Suppress(\"UNUSED\") Composable]\nfun view() {}",
+    ] {
+        let diff = make_added_file_diff("mobile/android/app/src/main/java/A.kt", bad_kt);
+        assert!(
+            has_rule(&lint_diff_text(&diff, false), "ADR-0001-LINT-SUPPRESSION"),
+            "expected unconditional Kotlin @Suppress ban for: {bad_kt}"
+        );
+    }
+
+    for bad_py in [
+        "x = 1  # noqa: F401",
+        "x = 1  # type: ignore[assignment]",
+        "x = 1  # pyright: ignore[reportGeneralTypeIssues]",
+        "x = 1  # pyre-ignore",
+    ] {
+        let diff = make_added_file_diff("scripts/tool.py", bad_py);
+        assert!(
+            has_rule(&lint_diff_text(&diff, false), "ADR-0001-LINT-SUPPRESSION"),
+            "expected Python suppression ban for: {bad_py}"
+        );
+    }
+
+    let ok_rustfmt = make_added_file_diff(
+        "server-rs/crates/sample/src/lib.rs",
+        "#[rustfmt::skip]\npub const TABLE: [u8; 4] = [1, 2, 3, 4];",
+    );
+    assert!(lint_diff_text(&ok_rustfmt, false).is_empty());
+
+    let ok_prettier = make_added_file_diff(
+        "app/apps/web/src/lib/a.ts",
+        "// prettier-ignore\nexport const MATRIX = [1, 0, 0, 1];",
+    );
+    assert!(lint_diff_text(&ok_prettier, false).is_empty());
+}
+
+#[test]
+fn m4_ts_test_skip_receiver_scoping_avoids_false_positives() {
+    let ok_test_calls = make_added_file_diff(
+        "app/apps/web/src/math.test.ts",
+        r#"it("adds two numbers", () => {
+  const rows = q.skip("cursor");
+  const fitted = model.fit(rows);
+  fitAddon.fit();
+  const opts = { skip: 10 };
+  expect(fitted.length + opts.skip).toBeGreaterThan(0);
+});"#,
+    );
+    let ok_v = lint_diff_text(&ok_test_calls, false);
+    assert!(ok_v.is_empty(), "unexpected false positives: {ok_v:?}");
+
+    for bad_ts in [
+        "it.skip(\"a\", () => {});",
+        "test.only(\"a\", () => {});",
+        "test.concurrent.skip(\"a\", () => {});",
+        "fit(\"a\", () => {});",
+        "xit(\"a\", () => {});",
+        "test(\"a\", { skip: true }, () => {});",
+    ] {
+        let diff = make_added_file_diff("app/apps/web/src/math.test.ts", bad_ts);
+        assert!(
+            has_rule(&lint_diff_text(&diff, false), "ADR-0001-NO-SKIPPED-TESTS"),
+            "expected TS skip violation for: {bad_ts}"
+        );
+    }
+}
+
+#[test]
+fn m5_direct_ledger_write_tracks_distant_const_and_covers_desk_gpui() {
+    let mut lines = vec!["const LEDGER: &str = \"ledger.jsonl\";".to_string()];
+    for idx in 0..25 {
+        lines.push(format!("pub fn pad_{idx}() -> usize {{ {idx} }}"));
+    }
+    lines.push("pub fn write_bad(dir: &std::path::Path) {".to_string());
+    lines.push("    let target = dir.join(LEDGER);".to_string());
+    lines.push("    let _ = std::fs::write(&target, \"{}\");".to_string());
+    lines.push("}".to_string());
+    let distant_diff = make_added_file_diff(
+        "server-rs/crates/af-desk-server/src/distant.rs",
+        &lines.join("\n"),
+    );
+    assert!(has_rule(
+        &lint_diff_text(&distant_diff, false),
+        "AGENTS-NO-DIRECT-LEDGER-WRITE"
+    ));
+
+    let gpui_ledger = make_added_file_diff(
+        "experiments/desk-gpui/crates/desk-gpui/src/bad_ledger.rs",
+        "pub fn write_bad(dir: &std::path::Path) {\n    let _ = std::fs::write(dir.join(\".agent-flow/ledger.jsonl\"), \"x\");\n}",
+    );
+    assert!(has_rule(
+        &lint_diff_text(&gpui_ledger, false),
+        "AGENTS-NO-DIRECT-LEDGER-WRITE"
+    ));
+}
+
+#[test]
+fn minors_short_hex_ts_refs_swift_setter_kotlin_multi_annot_net_use_effect_and_test_paths() {
+    for (path, body) in [
+        ("app/apps/web/src/routes/home.css", ".btn { color: #fff; }"),
+        (
+            "app/apps/web/src/routes/home.tsx",
+            "export const c = \"#ffff\";",
+        ),
+    ] {
+        let diff = make_added_file_diff(path, body);
+        assert!(
+            has_rule(&lint_diff_text(&diff, false), "ADR-0008-DESIGN-SYSTEM-SSOT"),
+            "expected short hex rejection for {path}: {body}"
+        );
+    }
+
+    let ok_ts_ref = make_added_file_diff(
+        "app/apps/web/src/vite-env.d.ts",
+        "/// <reference types=\"vite/client\" />\nexport {};",
+    );
+    assert!(lint_diff_text(&ok_ts_ref, false).is_empty());
+
+    let ok_swift_setter = make_added_file_diff(
+        "mobile/ios/AgentFlowApp/State.swift",
+        "public struct State {\n    /// Public readable value.\n    private(set) public var count: Int = 0\n}",
+    );
+    assert!(lint_diff_text(&ok_swift_setter, false).is_empty());
+
+    let bad_swift_internal_setter = make_added_file_diff(
+        "mobile/ios/AgentFlowApp/State.swift",
+        "public struct State {\n    /// Internal getter.\n    private(set) var count: Int = 0\n}",
+    );
+    assert!(has_rule(
+        &lint_diff_text(&bad_swift_internal_setter, false),
+        "ADR-0001-NO-COMMENTS"
+    ));
+
+    let bad_kt_multi_annot = make_added_file_diff(
+        "mobile/android/app/src/main/java/Ui.kt",
+        "/** Secret */\n@[JvmStatic Composable] private fun Secret() {}",
+    );
+    assert!(has_rule(
+        &lint_diff_text(&bad_kt_multi_annot, false),
+        "ADR-0001-NO-COMMENTS"
+    ));
+
+    let ok_kt_multi_annot = make_added_file_diff(
+        "mobile/android/app/src/main/java/Ui.kt",
+        "/** Public */\n@[JvmStatic Composable] fun PublicView() {}",
+    );
+    assert!(lint_diff_text(&ok_kt_multi_annot, false).is_empty());
+
+    let edit_existing_effect = concat!(
+        "diff --git a/app/apps/web/src/routes/home.tsx b/app/apps/web/src/routes/home.tsx\n",
+        "--- a/app/apps/web/src/routes/home.tsx\n",
+        "+++ b/app/apps/web/src/routes/home.tsx\n",
+        "@@ -1,4 +1,4 @@\n",
+        " export function Home({ a, b }: { a: number; b: number }) {\n",
+        "-  useEffect(() => { run(a); }, [a]);\n",
+        "+    useEffect(() => { run(a, b); }, [a, b]);\n",
+        "   return null;\n",
+        " }\n",
+    );
+    assert!(
+        lint_diff_text(edit_existing_effect, false).is_empty(),
+        "re-indenting/updating existing useEffect should pass"
+    );
+
+    let net_new_effect = concat!(
+        "diff --git a/app/apps/web/src/routes/home.tsx b/app/apps/web/src/routes/home.tsx\n",
+        "--- a/app/apps/web/src/routes/home.tsx\n",
+        "+++ b/app/apps/web/src/routes/home.tsx\n",
+        "@@ -1,4 +1,5 @@\n",
+        " export function Home({ a, b }: { a: number; b: number }) {\n",
+        "-  useEffect(() => { run(a); }, [a]);\n",
+        "+  useEffect(() => { run(a, b); }, [a, b]);\n",
+        "+  useEffect(() => { run(b); }, [b]);\n",
+        "   return null;\n",
+        " }\n",
+    );
+    assert!(has_rule(
+        &lint_diff_text(net_new_effect, false),
+        "ADR-0001-NO-NEW-USEEFFECT"
+    ));
+
+    let latest_kt = make_added_file_diff(
+        "mobile/android/app/src/main/java/Latest.kt",
+        "fun label() = \"CodeDen\"",
+    );
+    assert!(has_rule(
+        &lint_diff_text(&latest_kt, false),
+        "ADR-0008-NO-EXTERNAL-REF-NAMES"
+    ));
+
+    let prod_regressions = make_added_file_diff(
+        "experiments/desk-gpui/crates/desk-gpui/src/sync_regressions.rs",
+        "pub fn label() -> &'static str { \"CodeDen\" }",
+    );
+    assert!(has_rule(
+        &lint_diff_text(&prod_regressions, false),
+        "ADR-0008-NO-EXTERNAL-REF-NAMES"
+    ));
+}
+
+#[test]
+fn b1_check_adr_ci_fails_closed_under_ci_true_and_strict_when_vitest_missing() {
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let script_src = manifest_dir
+        .parent()
+        .and_then(Path::parent)
+        .and_then(Path::parent)
+        .expect("repo root")
+        .join("tools/check-adr-ci.sh");
+    let script_body = fs::read_to_string(&script_src).expect("read tools/check-adr-ci.sh");
+
+    let sandbox = TempDir::new("ci-stage7");
+    sandbox.write("tools/check-adr-ci.sh", &script_body);
+    sandbox.write("tools/lint-diff.sh", "#!/bin/sh\nexit 0\n");
+    sandbox.write("target/release/af-provider-exec", "tiny-bin");
+    sandbox.write(
+        "bin/cargo",
+        "#!/bin/sh\nif [ \"$1\" = \"tree\" ]; then echo 'af-provider-exec v0.1.0'; fi\nexit 0\n",
+    );
+    sandbox.write("bin/rustfmt", "#!/bin/sh\nexit 0\n");
+    sandbox.write("bin/node", "#!/bin/sh\nexit 0\n");
+    sandbox.write("bin/pnpm", "#!/bin/sh\nexit 0\n");
+    sandbox.write(
+        "bin/git",
+        "#!/bin/sh\nfor a in \"$@\"; do\n  if [ \"$a\" = \"merge-base\" ]; then echo deadbeef; exit 0; fi\n  if [ \"$a\" = \"diff\" ]; then exit 0; fi\ndone\nexit 0\n",
+    );
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for rel in [
+            "tools/check-adr-ci.sh",
+            "tools/lint-diff.sh",
+            "bin/cargo",
+            "bin/rustfmt",
+            "bin/node",
+            "bin/pnpm",
+            "bin/git",
+        ] {
+            let p = sandbox.path().join(rel);
+            fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).expect("chmod +x");
+        }
+    }
+
+    let path_env = format!("{}:/usr/bin:/bin", sandbox.path().join("bin").display());
+    let script_path = sandbox.path().join("tools/check-adr-ci.sh");
+
+    let ci_fail = Command::new("bash")
+        .arg(&script_path)
+        .args(["--base", "main"])
+        .env("PATH", &path_env)
+        .env("CI", "true")
+        .env_remove("CARGO_TARGET_DIR")
+        .output()
+        .expect("run check-adr-ci with CI=true");
+    assert_eq!(ci_fail.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&ci_fail.stderr).contains("app/node_modules/vitest missing"));
+
+    let strict_fail = Command::new("bash")
+        .arg(&script_path)
+        .args(["--base", "main", "--strict"])
+        .env("PATH", &path_env)
+        .env_remove("CI")
+        .env_remove("CARGO_TARGET_DIR")
+        .output()
+        .expect("run check-adr-ci with --strict");
+    assert_eq!(strict_fail.status.code(), Some(1));
+
+    let local_ok = Command::new("bash")
+        .arg(&script_path)
+        .args(["--base", "main"])
+        .env("PATH", &path_env)
+        .env_remove("CI")
+        .env_remove("CARGO_TARGET_DIR")
+        .output()
+        .expect("run check-adr-ci locally");
+    assert_eq!(local_ok.status.code(), Some(0));
+    let local_stdout = String::from_utf8_lossy(&local_ok.stdout);
+    assert!(local_stdout.contains("PASS (local): 7/8 stages ran; Stage 7 skipped"));
+    assert!(!local_stdout.contains("all 8 stages passed"));
+}

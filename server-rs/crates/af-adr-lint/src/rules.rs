@@ -6,6 +6,7 @@ use crate::comments::check_comments_and_doc_attrs;
 use crate::diff::{FileDiff, FileStatus, HunkLine};
 use crate::lexer::{Language, LexedFile, lex_source};
 use crate::manifests::check_cargo_toml_diff;
+use crate::text::{first_added_in_span, is_word_end, is_word_start, split_top_level};
 
 pub struct RuleContext {
     pub allow_legacy_ts: bool,
@@ -54,6 +55,11 @@ pub fn check_file_diff(
         return;
     }
 
+    if path.ends_with(".py") {
+        check_python_lint_suppression(path, file_diff, violations);
+        return;
+    }
+
     let Some(language) = Language::from_path(path) else {
         return;
     };
@@ -75,7 +81,7 @@ pub fn check_file_diff(
         }
         Language::TsJs { .. } => {
             check_ts_skipped_tests(path, &lexed, &added_lines, violations);
-            check_no_new_use_effect(path, &lexed, &added_lines, violations);
+            check_no_new_use_effect(path, &lexed, file_diff, &added_lines, violations);
         }
         Language::Kotlin => {
             check_kotlin_lint_suppression(path, &lexed, &added_lines, violations);
@@ -321,7 +327,11 @@ fn classify_rust_lint_attr(compact: &str) -> (bool, bool) {
         if let Some(args) =
             strip_attr_call(target, "allow").or_else(|| strip_attr_call(target, "expect"))
         {
-            for arg in args.split(',').filter(|a| !a.is_empty()) {
+            let items: Vec<&str> = args.split(',').filter(|a| !a.is_empty()).collect();
+            if items.is_empty() {
+                has_other = true;
+            }
+            for arg in items {
                 if arg == "unsafe_code" || arg.ends_with("::unsafe_code") {
                     has_unsafe = true;
                 } else {
@@ -355,7 +365,7 @@ fn strip_attr_call<'a>(item: &'a str, name: &str) -> Option<&'a str> {
 
 fn extract_rust_attr_items(compact: &str) -> Vec<&str> {
     if let Some(cfg_args) = strip_attr_call(compact, "cfg_attr") {
-        let parts = split_top_level_parens(cfg_args);
+        let parts = split_top_level(cfg_args, b',');
         if parts.len() >= 2 {
             return parts[1..].to_vec();
         }
@@ -383,7 +393,7 @@ fn check_rust_skipped_tests(
             .collect();
 
         if let Some(cfg_args) = strip_attr_call(&compact, "cfg_attr") {
-            let parts = split_top_level_parens(cfg_args);
+            let parts = split_top_level(cfg_args, b',');
             let has_ignore = parts.iter().skip(1).any(|item| {
                 *item == "ignore"
                     || item.starts_with("ignore=")
@@ -485,19 +495,75 @@ fn scan_rust_attributes<'a>(code_no_strings: &'a str, code_only: &'a str) -> Vec
     out
 }
 
+const TS_TEST_RUNNERS: [&str; 7] = [
+    "it", "test", "describe", "suite", "bench", "context", "specify",
+];
+
+fn check_python_lint_suppression(
+    path: &str,
+    file_diff: &FileDiff,
+    violations: &mut Vec<Violation>,
+) {
+    for (line_no, text) in file_diff.added_lines() {
+        let Some(comment) = extract_python_line_comment(text) else {
+            continue;
+        };
+        let lower = comment.to_ascii_lowercase();
+        let compact: String = lower.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+        let has_suppression = contains_word(&lower, "noqa")
+            || compact.contains("type:ignore")
+            || compact.contains("pyright:ignore")
+            || compact.contains("pyre-ignore");
+        if has_suppression {
+            violations.push(Violation {
+                rule: "ADR-0001-LINT-SUPPRESSION",
+                path: path.to_string(),
+                line: line_no,
+                message: "Python lint/type suppression comment is forbidden".to_string(),
+            });
+        }
+    }
+}
+
+fn extract_python_line_comment(line: &str) -> Option<&str> {
+    let bytes = line.as_bytes();
+    let mut quote: Option<u8> = None;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'"' | b'\'' => quote = Some(b),
+            b'#' => return Some(&line[i + 1..]),
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
 fn check_ts_skipped_tests(
     path: &str,
     lexed: &LexedFile,
     added_lines: &BTreeSet<usize>,
     violations: &mut Vec<Violation>,
 ) {
-    let in_test_file = is_test_path(path);
     for &line_no in added_lines {
         let Some(view) = lexed.line_view(line_no) else {
             continue;
         };
         let code = &view.code_no_strings;
-        if has_ts_skip_pattern(code, in_test_file) {
+        if has_ts_skip_pattern(code) {
             violations.push(Violation {
                 rule: "ADR-0001-NO-SKIPPED-TESTS",
                 path: path.to_string(),
@@ -508,7 +574,7 @@ fn check_ts_skipped_tests(
     }
 }
 
-fn has_ts_skip_pattern(code: &str, in_test_file: bool) -> bool {
+fn has_ts_skip_pattern(code: &str) -> bool {
     for pat in [
         ".skip(",
         ".only(",
@@ -523,26 +589,92 @@ fn has_ts_skip_pattern(code: &str, in_test_file: bool) -> bool {
         ".only.for",
         ".todo.for",
     ] {
-        if code.contains(pat) {
+        if has_test_runner_member_pattern(code, pat) {
             return true;
         }
     }
 
     for fn_name in ["xit", "xdescribe", "xtest", "fit", "fdescribe", "ftest"] {
-        if contains_word_call(code, fn_name) {
+        if contains_unqualified_word_call(code, fn_name) {
             return true;
         }
     }
 
-    let is_test_call_line = in_test_file
-        || contains_word_call(code, "test")
-        || contains_word_call(code, "it")
-        || contains_word_call(code, "describe")
-        || contains_word_call(code, "suite");
+    let is_test_call_line = TS_TEST_RUNNERS
+        .iter()
+        .any(|runner| contains_unqualified_word_call(code, runner));
     if is_test_call_line && has_ts_option_skip_or_todo(code) {
         return true;
     }
 
+    false
+}
+
+fn has_test_runner_member_pattern(code: &str, pat: &str) -> bool {
+    let mut offset = 0usize;
+    while let Some(rel) = code[offset..].find(pat) {
+        let dot_pos = offset + rel;
+        if let Some(root) = find_member_chain_root(code, dot_pos)
+            && TS_TEST_RUNNERS.contains(&root)
+        {
+            return true;
+        }
+        offset = dot_pos + 1;
+    }
+    false
+}
+
+fn find_member_chain_root(code: &str, dot_pos: usize) -> Option<&str> {
+    let bytes = code.as_bytes();
+    let mut cursor = dot_pos;
+
+    loop {
+        while cursor > 0 && bytes[cursor - 1].is_ascii_whitespace() {
+            cursor -= 1;
+        }
+        let end = cursor;
+        while cursor > 0 && (bytes[cursor - 1].is_ascii_alphanumeric() || bytes[cursor - 1] == b'_')
+        {
+            cursor -= 1;
+        }
+        if cursor == end {
+            return None;
+        }
+        let root = &code[cursor..end];
+
+        let mut before = cursor;
+        while before > 0 && bytes[before - 1].is_ascii_whitespace() {
+            before -= 1;
+        }
+        if before > 0 && bytes[before - 1] == b'.' {
+            cursor = before - 1;
+            continue;
+        }
+        return Some(root);
+    }
+}
+
+fn contains_unqualified_word_call(haystack: &str, word: &str) -> bool {
+    let h = haystack.as_bytes();
+    let w = word.as_bytes();
+    if w.is_empty() || h.len() < w.len() + 1 {
+        return false;
+    }
+    let mut i = 0usize;
+    while i + w.len() <= h.len() {
+        if &h[i..i + w.len()] == w && is_word_start(h, i) && is_word_end(h, i + w.len()) {
+            let mut before = i;
+            while before > 0 && h[before - 1].is_ascii_whitespace() {
+                before -= 1;
+            }
+            let preceded_by_dot = before > 0 && h[before - 1] == b'.';
+            let rest = haystack[i + w.len()..].trim_start();
+            if !preceded_by_dot && rest.starts_with('(') {
+                return true;
+            }
+        }
+        i += 1;
+    }
     false
 }
 
@@ -618,12 +750,7 @@ fn check_kotlin_lint_suppression(
             continue;
         };
         let annotations = find_kotlin_annotations(&view.code_no_strings);
-        if annotations.iter().any(|name| {
-            matches!(
-                name.as_str(),
-                "Suppress" | "SuppressLint" | "SuppressWarnings"
-            )
-        }) {
+        if annotations.iter().any(|name| name.starts_with("Suppress")) {
             violations.push(Violation {
                 rule: "ADR-0001-LINT-SUPPRESSION",
                 path: path.to_string(),
@@ -675,6 +802,11 @@ fn find_kotlin_annotations(code: &str) -> Vec<String> {
             continue;
         }
         let start = i + 1;
+        if bytes.get(start) == Some(&b'[') {
+            let end = collect_kotlin_bracket_annotations(code, start, &mut names);
+            i = end.max(i + 1);
+            continue;
+        }
         let mut cursor = start;
         while cursor < bytes.len() {
             let b = bytes[cursor];
@@ -683,6 +815,11 @@ fn find_kotlin_annotations(code: &str) -> Vec<String> {
             } else {
                 break;
             }
+        }
+        if bytes.get(cursor) == Some(&b'[') && bytes.get(cursor.saturating_sub(1)) == Some(&b':') {
+            let end = collect_kotlin_bracket_annotations(code, cursor, &mut names);
+            i = end.max(i + 1);
+            continue;
         }
         if cursor > start {
             let raw = &code[start..cursor];
@@ -698,6 +835,57 @@ fn find_kotlin_annotations(code: &str) -> Vec<String> {
         i = cursor.max(i + 1);
     }
     names
+}
+
+fn collect_kotlin_bracket_annotations(
+    code: &str,
+    open_bracket: usize,
+    names: &mut Vec<String>,
+) -> usize {
+    let bytes = code.as_bytes();
+    let mut i = open_bracket + 1;
+    let mut paren_depth = 0usize;
+    let mut bracket_depth = 1usize;
+
+    while i < bytes.len() && bracket_depth > 0 {
+        let b = bytes[i];
+        match b {
+            b'[' => {
+                bracket_depth += 1;
+                i += 1;
+            }
+            b']' => {
+                bracket_depth -= 1;
+                i += 1;
+            }
+            b'(' => {
+                paren_depth += 1;
+                i += 1;
+            }
+            b')' => {
+                paren_depth = paren_depth.saturating_sub(1);
+                i += 1;
+            }
+            c if paren_depth == 0
+                && bracket_depth == 1
+                && (c.is_ascii_alphabetic() || c == b'_') =>
+            {
+                let start = i;
+                while i < bytes.len()
+                    && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'.')
+                {
+                    i += 1;
+                }
+                let raw = &code[start..i];
+                let simple = raw.rsplit('.').next().unwrap_or(raw);
+                if !simple.is_empty() {
+                    names.push(simple.to_string());
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    i
 }
 
 fn has_kotlin_config_disabled(code: &str) -> bool {
@@ -793,26 +981,24 @@ fn check_ui_copy(
     }
 
     if matches!(lexed.language, Language::TsJs { is_jsx: true }) {
-        for &line_no in added_lines {
+        for jsx in &lexed.jsx_texts {
+            let Some(line_no) = first_added_in_span(jsx.start_line, jsx.end_line, added_lines)
+            else {
+                continue;
+            };
             if reported_lines.contains(&line_no) {
                 continue;
             }
-            let Some(view) = lexed.line_view(line_no) else {
-                continue;
-            };
-            for text in extract_jsx_text_segments(&view.code_no_strings) {
-                if let Some(term) = find_forbidden_ui_copy_term(text) {
-                    reported_lines.insert(line_no);
-                    violations.push(Violation {
-                        rule: "ADR-0003-UI-COPY",
-                        path: path.to_string(),
-                        line: line_no,
-                        message: format!(
-                            "raw internal term {term:?} is forbidden in user-facing UI text"
-                        ),
-                    });
-                    break;
-                }
+            if let Some(term) = find_forbidden_ui_copy_term(&jsx.value) {
+                reported_lines.insert(line_no);
+                violations.push(Violation {
+                    rule: "ADR-0003-UI-COPY",
+                    path: path.to_string(),
+                    line: line_no,
+                    message: format!(
+                        "raw internal term {term:?} is forbidden in user-facing UI text"
+                    ),
+                });
             }
         }
     }
@@ -859,26 +1045,24 @@ fn check_external_ref_names(
     }
 
     if matches!(lexed.language, Language::TsJs { is_jsx: true }) {
-        for &line_no in added_lines {
+        for jsx in &lexed.jsx_texts {
+            let Some(line_no) = first_added_in_span(jsx.start_line, jsx.end_line, added_lines)
+            else {
+                continue;
+            };
             if reported_lines.contains(&line_no) {
                 continue;
             }
-            let Some(view) = lexed.line_view(line_no) else {
-                continue;
-            };
-            for text in extract_jsx_text_segments(&view.code_no_strings) {
-                if let Some(brand) = find_external_ref_name(text) {
-                    reported_lines.insert(line_no);
-                    violations.push(Violation {
-                        rule: "ADR-0008-NO-EXTERNAL-REF-NAMES",
-                        path: path.to_string(),
-                        line: line_no,
-                        message: format!(
-                            "external reference product name {brand:?} is forbidden in UI text"
-                        ),
-                    });
-                    break;
-                }
+            if let Some(brand) = find_external_ref_name(&jsx.value) {
+                reported_lines.insert(line_no);
+                violations.push(Violation {
+                    rule: "ADR-0008-NO-EXTERNAL-REF-NAMES",
+                    path: path.to_string(),
+                    line: line_no,
+                    message: format!(
+                        "external reference product name {brand:?} is forbidden in UI text"
+                    ),
+                });
             }
         }
     }
@@ -1078,7 +1262,7 @@ fn contains_hex_color(text: &str) -> bool {
                 let hex_len = end - (i + 1);
                 let next_ok = end >= bytes.len()
                     || !(bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_');
-                if (hex_len == 6 || hex_len == 8) && next_ok {
+                if matches!(hex_len, 3 | 4 | 6 | 8) && next_ok {
                     return true;
                 }
             }
@@ -1327,7 +1511,7 @@ fn check_no_direct_ledger_write(
     added_lines: &BTreeSet<usize>,
     violations: &mut Vec<Violation>,
 ) {
-    if !is_server_crate_src_path(path) || is_test_path(path) {
+    if !is_ledger_guarded_crate_src_path(path) || is_test_path(path) {
         return;
     }
 
@@ -1339,7 +1523,9 @@ fn check_no_direct_ledger_write(
         .filter(|&line_no| !lexed.is_line_in_test(line_no))
         .collect();
 
-    if ledger_lines.is_empty() {
+    let ledger_idents = collect_ledger_identifiers(lexed, &ledger_lines);
+
+    if ledger_lines.is_empty() && ledger_idents.is_empty() {
         return;
     }
 
@@ -1354,7 +1540,8 @@ fn check_no_direct_ledger_write(
 
         if has_direct_file_write_call(&view.code_no_strings)
             && !is_readonly_open_options(&view.code_no_strings)
-            && has_line_within(&ledger_lines, line_no, 6)
+            && (has_line_within(&ledger_lines, line_no, 6)
+                || window_references_ledger_ident(lexed, line_no, 6, &ledger_idents))
             && reported.insert(line_no)
         {
             violations.push(Violation {
@@ -1376,7 +1563,9 @@ fn check_no_direct_ledger_write(
                             && !is_readonly_open_options(&v.code_no_strings)
                     })
             });
-            if nearby_write && reported.insert(line_no) {
+            let distant_write = extract_rust_binding_name(&view.code_no_strings)
+                .is_some_and(|name| file_has_write_referencing_ident(lexed, name));
+            if (nearby_write || distant_write) && reported.insert(line_no) {
                 violations.push(Violation {
                     rule: "AGENTS-NO-DIRECT-LEDGER-WRITE",
                     path: path.to_string(),
@@ -1386,6 +1575,172 @@ fn check_no_direct_ledger_write(
             }
         }
     }
+}
+
+fn collect_ledger_identifiers(
+    lexed: &LexedFile,
+    ledger_lines: &BTreeSet<usize>,
+) -> BTreeSet<String> {
+    let mut bindings: Vec<(usize, usize, String)> = Vec::new();
+    for line_no in 1..=lexed.lines.len() {
+        if lexed.is_line_in_test(line_no) {
+            continue;
+        }
+        let Some(view) = lexed.line_view(line_no) else {
+            continue;
+        };
+        let Some(name) = extract_rust_binding_name(&view.code_no_strings) else {
+            continue;
+        };
+        let mut end_line = line_no;
+        while end_line < lexed.lines.len() && end_line < line_no + 6 {
+            let cur = lexed
+                .line_view(end_line)
+                .map(|v| v.code_no_strings.as_str())
+                .unwrap_or("");
+            if cur.contains(';') {
+                break;
+            }
+            end_line += 1;
+        }
+        bindings.push((line_no, end_line, name.to_string()));
+    }
+
+    let mut idents = BTreeSet::new();
+    for (start_line, end_line, name) in &bindings {
+        if ledger_lines.range(*start_line..=*end_line).next().is_some() {
+            idents.insert(name.clone());
+        }
+    }
+
+    for _ in 0..4 {
+        let before = idents.len();
+        for (start_line, end_line, name) in &bindings {
+            if idents.contains(name) {
+                continue;
+            }
+            let references_known = (*start_line..=*end_line).any(|ln| {
+                lexed.line_view(ln).is_some_and(|v| {
+                    let rhs = if ln == *start_line {
+                        v.code_no_strings
+                            .split_once('=')
+                            .map(|(_, r)| r)
+                            .unwrap_or("")
+                    } else {
+                        v.code_no_strings.as_str()
+                    };
+                    idents.iter().any(|ident| contains_word(rhs, ident))
+                })
+            });
+            if references_known {
+                idents.insert(name.clone());
+            }
+        }
+        if idents.len() == before {
+            break;
+        }
+    }
+
+    idents
+}
+
+fn extract_rust_binding_name(line_code: &str) -> Option<&str> {
+    let trimmed = line_code.trim_start();
+    let mut rest = trimmed;
+    if let Some(after_pub) = rest.strip_prefix("pub")
+        && after_pub
+            .bytes()
+            .next()
+            .is_some_and(|b| b.is_ascii_whitespace() || b == b'(')
+    {
+        rest = after_pub.trim_start();
+        if rest.starts_with('(')
+            && let Some(close) = rest.find(')')
+        {
+            rest = rest[close + 1..].trim_start();
+        }
+    }
+
+    let after_kw = if let Some(r) = strip_keyword(rest, "const") {
+        r
+    } else if let Some(r) = strip_keyword(rest, "static") {
+        strip_keyword(r, "mut").unwrap_or(r)
+    } else if let Some(r) = strip_keyword(rest, "let") {
+        strip_keyword(r, "mut").unwrap_or(r)
+    } else {
+        return None;
+    };
+
+    let bytes = after_kw.as_bytes();
+    if bytes
+        .first()
+        .is_none_or(|b| !(b.is_ascii_alphabetic() || *b == b'_'))
+    {
+        return None;
+    }
+    let mut end = 1usize;
+    while end < bytes.len() && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_') {
+        end += 1;
+    }
+    let name = &after_kw[..end];
+    if name == "_" { None } else { Some(name) }
+}
+
+fn strip_keyword<'a>(input: &'a str, kw: &str) -> Option<&'a str> {
+    let rest = input.strip_prefix(kw)?;
+    if rest.bytes().next().is_some_and(|b| b.is_ascii_whitespace()) {
+        Some(rest.trim_start())
+    } else {
+        None
+    }
+}
+
+fn window_references_ledger_ident(
+    lexed: &LexedFile,
+    target_line: usize,
+    radius: usize,
+    ledger_idents: &BTreeSet<String>,
+) -> bool {
+    if ledger_idents.is_empty() {
+        return false;
+    }
+    let start = target_line.saturating_sub(radius).max(1);
+    let end = (target_line + radius).min(lexed.lines.len());
+    (start..=end).any(|ln| {
+        !lexed.is_line_in_test(ln)
+            && lexed.line_view(ln).is_some_and(|v| {
+                ledger_idents
+                    .iter()
+                    .any(|ident| contains_word(&v.code_no_strings, ident))
+            })
+    })
+}
+
+fn file_has_write_referencing_ident(lexed: &LexedFile, ident: &str) -> bool {
+    for line_no in 1..=lexed.lines.len() {
+        if lexed.is_line_in_test(line_no) {
+            continue;
+        }
+        let Some(view) = lexed.line_view(line_no) else {
+            continue;
+        };
+        if has_direct_file_write_call(&view.code_no_strings)
+            && !is_readonly_open_options(&view.code_no_strings)
+        {
+            let start = line_no.saturating_sub(6).max(1);
+            let end = (line_no + 6).min(lexed.lines.len());
+            let matches_ident = (start..=end).any(|ln| {
+                !lexed.is_line_in_test(ln)
+                    && lexed
+                        .line_view(ln)
+                        .is_some_and(|v| contains_word(&v.code_no_strings, ident))
+            });
+            if matches_ident {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn has_direct_file_write_call(code_no_strings: &str) -> bool {
@@ -1415,6 +1770,7 @@ fn has_line_within(lines: &BTreeSet<usize>, target: usize, radius: usize) -> boo
 fn check_no_new_use_effect(
     path: &str,
     lexed: &LexedFile,
+    file_diff: &FileDiff,
     added_lines: &BTreeSet<usize>,
     violations: &mut Vec<Violation>,
 ) {
@@ -1422,11 +1778,40 @@ fn check_no_new_use_effect(
         return;
     }
 
+    let mut removed_lines_buf = String::new();
+    for hunk in &file_diff.hunks {
+        for line in &hunk.lines {
+            if let HunkLine::Removed { text } = line {
+                removed_lines_buf.push_str(text);
+                removed_lines_buf.push('\n');
+            }
+        }
+    }
+    let removed_calls = if removed_lines_buf.is_empty() {
+        0
+    } else {
+        let removed_lexed = lex_source(lexed.language, &removed_lines_buf);
+        count_word_calls(&removed_lexed.code_no_strings, "useEffect")
+    };
+
+    let mut added_call_lines: Vec<usize> = Vec::new();
     for &line_no in added_lines {
         let Some(view) = lexed.line_view(line_no) else {
             continue;
         };
-        if contains_word_call(&view.code_no_strings, "useEffect") {
+        let count = count_word_calls(&view.code_no_strings, "useEffect");
+        for _ in 0..count {
+            added_call_lines.push(line_no);
+        }
+    }
+
+    if added_call_lines.len() <= removed_calls {
+        return;
+    }
+
+    let mut reported_lines = BTreeSet::new();
+    for &line_no in added_call_lines.iter().skip(removed_calls) {
+        if reported_lines.insert(line_no) {
             violations.push(Violation {
                 rule: "ADR-0001-NO-NEW-USEEFFECT",
                 path: path.to_string(),
@@ -1435,6 +1820,26 @@ fn check_no_new_use_effect(
             });
         }
     }
+}
+
+fn count_word_calls(haystack: &str, word: &str) -> usize {
+    let h = haystack.as_bytes();
+    let w = word.as_bytes();
+    if w.is_empty() || h.len() < w.len() + 1 {
+        return 0;
+    }
+    let mut count = 0usize;
+    let mut i = 0usize;
+    while i + w.len() <= h.len() {
+        if &h[i..i + w.len()] == w && is_word_start(h, i) && is_word_end(h, i + w.len()) {
+            let rest = haystack[i + w.len()..].trim_start();
+            if rest.starts_with('(') {
+                count += 1;
+            }
+        }
+        i += 1;
+    }
+    count
 }
 
 fn check_provider_registry(
@@ -1530,8 +1935,11 @@ fn is_raw_provider_match_line(line_code: &str, next_line_code: &str, raw_lit: &s
     false
 }
 
-fn is_server_crate_src_path(path: &str) -> bool {
-    let Some(rest) = path.strip_prefix("server-rs/crates/") else {
+fn is_ledger_guarded_crate_src_path(path: &str) -> bool {
+    let rest = path
+        .strip_prefix("server-rs/crates/")
+        .or_else(|| path.strip_prefix("experiments/desk-gpui/crates/"));
+    let Some(rest) = rest else {
         return false;
     };
     let Some((_, after_crate)) = rest.split_once('/') else {
@@ -1621,33 +2029,45 @@ fn is_android_strings_xml(path: &str) -> bool {
 }
 
 fn is_test_path(path: &str) -> bool {
-    let lower = path.to_ascii_lowercase();
-    let file_name = Path::new(&lower)
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("");
+    let segments: Vec<&str> = path.split('/').collect();
+    if segments.len() > 1 {
+        let dir_segments = &segments[..segments.len() - 1];
+        for seg in dir_segments {
+            if matches!(
+                *seg,
+                "tests" | "test" | "androidTest" | "__tests__" | "e2e" | "fixtures"
+            ) {
+                return true;
+            }
+            if path.starts_with("mobile/ios/") && seg.ends_with("Tests") {
+                return true;
+            }
+        }
+    }
 
-    if lower.contains("/tests/")
-        || lower.starts_with("tests/")
-        || lower.contains("/test/")
-        || lower.contains("/androidtest/")
-        || lower.contains("/__tests__/")
-        || lower.contains("/e2e/")
-        || lower.contains("/fixtures/")
-        || lower.contains("tests/")
+    let file_name = segments.last().copied().unwrap_or("");
+    if file_name.ends_with("_test.rs")
+        || file_name.ends_with("_tests.rs")
+        || file_name.ends_with("Test.kt")
+        || file_name.ends_with("Tests.kt")
+        || file_name.ends_with("Test.swift")
+        || file_name.ends_with("Tests.swift")
     {
         return true;
     }
 
-    file_name.ends_with("_test.rs")
-        || file_name.ends_with("_tests.rs")
-        || file_name.contains("_regressions")
-        || file_name.contains(".test.")
-        || file_name.contains(".spec.")
-        || file_name.ends_with("test.kt")
-        || file_name.ends_with("tests.kt")
-        || file_name.ends_with("test.swift")
-        || file_name.ends_with("tests.swift")
+    for marker in [".test.", ".spec."] {
+        if let Some((_, ext)) = file_name.rsplit_once(marker)
+            && matches!(
+                ext,
+                "ts" | "tsx" | "js" | "jsx" | "mts" | "cts" | "mjs" | "cjs"
+            )
+        {
+            return true;
+        }
+    }
+
+    false
 }
 
 fn is_env_lookup_line(lexed: &LexedFile, line_no: usize) -> bool {
@@ -1714,26 +2134,6 @@ fn contains_issue_reference(text: &str) -> bool {
     false
 }
 
-fn split_top_level_parens(input: &str) -> Vec<&str> {
-    let bytes = input.as_bytes();
-    let mut parts = Vec::new();
-    let mut start = 0usize;
-    let mut depth = 0usize;
-    for (i, &b) in bytes.iter().enumerate() {
-        match b {
-            b'(' | b'[' | b'{' => depth += 1,
-            b')' | b']' | b'}' => depth = depth.saturating_sub(1),
-            b',' if depth == 0 => {
-                parts.push(&input[start..i]);
-                start = i + 1;
-            }
-            _ => {}
-        }
-    }
-    parts.push(&input[start..]);
-    parts
-}
-
 fn contains_word(haystack: &str, word: &str) -> bool {
     let h = haystack.as_bytes();
     let w = word.as_bytes();
@@ -1766,25 +2166,6 @@ fn contains_word_prefix(haystack: &str, prefix: &str) -> bool {
     false
 }
 
-fn contains_word_call(haystack: &str, word: &str) -> bool {
-    let h = haystack.as_bytes();
-    let w = word.as_bytes();
-    if w.is_empty() || h.len() < w.len() + 1 {
-        return false;
-    }
-    let mut i = 0usize;
-    while i + w.len() <= h.len() {
-        if &h[i..i + w.len()] == w && is_word_start(h, i) && is_word_end(h, i + w.len()) {
-            let rest = haystack[i + w.len()..].trim_start();
-            if rest.starts_with('(') {
-                return true;
-            }
-        }
-        i += 1;
-    }
-    false
-}
-
 fn contains_word_brace(haystack: &str, word: &str) -> bool {
     let h = haystack.as_bytes();
     let w = word.as_bytes();
@@ -1811,20 +2192,4 @@ fn starts_with_keyword(text: &str, kw: &str) -> bool {
     rest.bytes()
         .next()
         .is_none_or(|b| !(b.is_ascii_alphanumeric() || b == b'_'))
-}
-
-fn is_word_start(bytes: &[u8], pos: usize) -> bool {
-    pos == 0 || !(bytes[pos - 1].is_ascii_alphanumeric() || bytes[pos - 1] == b'_')
-}
-
-fn is_word_end(bytes: &[u8], pos: usize) -> bool {
-    pos >= bytes.len() || !(bytes[pos].is_ascii_alphanumeric() || bytes[pos] == b'_')
-}
-
-fn first_added_in_span(
-    start_line: usize,
-    end_line: usize,
-    added_lines: &BTreeSet<usize>,
-) -> Option<usize> {
-    added_lines.range(start_line..=end_line).next().copied()
 }

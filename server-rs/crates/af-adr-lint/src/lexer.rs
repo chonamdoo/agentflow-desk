@@ -114,6 +114,7 @@ pub struct LexedFile {
     pub line_views: Vec<LineView>,
     pub comments: Vec<CommentSpan>,
     pub strings: Vec<StringLiteral>,
+    pub jsx_texts: Vec<StringLiteral>,
     pub body_ranges: Vec<ByteRange>,
     pub containers: Vec<ContainerSpan>,
     pub test_ranges: Vec<ByteRange>,
@@ -173,6 +174,7 @@ pub fn lex_source(language: Language, source: &str) -> LexedFile {
     let code_no_strings = String::from_utf8(scanner.code_no_strings).unwrap_or_default();
     let comments = scanner.comments;
     let strings = scanner.strings;
+    let jsx_texts = scanner.jsx_texts;
     let lines: Vec<String> = normalized.split('\n').map(str::to_string).collect();
     let code_only_lines: Vec<&str> = code_only.split('\n').collect();
     let code_no_str_lines: Vec<&str> = code_no_strings.split('\n').collect();
@@ -202,6 +204,7 @@ pub fn lex_source(language: Language, source: &str) -> LexedFile {
         line_views,
         comments,
         strings,
+        jsx_texts,
         body_ranges,
         containers,
         test_ranges,
@@ -222,6 +225,14 @@ fn compute_line_starts(src: &str) -> Vec<usize> {
 enum InterpMode {
     JsTemplate {
         brace_depth: usize,
+    },
+    JsxExpr {
+        brace_depth: usize,
+        saved_jsx_depth: usize,
+    },
+    JsxAttrExpr {
+        brace_depth: usize,
+        saved_jsx_depth: usize,
     },
     KotlinString {
         brace_depth: usize,
@@ -244,8 +255,10 @@ struct Scanner<'a> {
     code_no_strings: Vec<u8>,
     comments: Vec<CommentSpan>,
     strings: Vec<StringLiteral>,
+    jsx_texts: Vec<StringLiteral>,
     brace_depth: usize,
     paren_depth: usize,
+    jsx_depth: usize,
     interp_stack: Vec<InterpMode>,
     prev_sig_token: String,
     prev_non_ws_byte: Option<u8>,
@@ -265,8 +278,10 @@ impl<'a> Scanner<'a> {
             code_no_strings: Vec::with_capacity(len),
             comments: Vec::new(),
             strings: Vec::new(),
+            jsx_texts: Vec::new(),
             brace_depth: 0,
             paren_depth: 0,
+            jsx_depth: 0,
             interp_stack: Vec::new(),
             prev_sig_token: String::new(),
             prev_non_ws_byte: None,
@@ -299,6 +314,9 @@ impl<'a> Scanner<'a> {
                     }
                 }
                 Language::TsJs { is_jsx } => {
+                    if is_jsx && b == b'<' && self.try_scan_jsx_open_tag() {
+                        continue;
+                    }
                     if b == b'"' || b == b'\'' {
                         self.scan_js_quoted_string(b);
                         continue;
@@ -348,6 +366,26 @@ impl<'a> Scanner<'a> {
                 self.interp_stack.pop();
                 self.push_code_byte(b);
                 self.scan_js_template_body();
+                true
+            }
+            InterpMode::JsxExpr {
+                brace_depth,
+                saved_jsx_depth,
+            } if b == b'}' && self.brace_depth == brace_depth => {
+                self.interp_stack.pop();
+                self.push_code_byte(b);
+                self.jsx_depth = saved_jsx_depth;
+                self.scan_jsx_text();
+                true
+            }
+            InterpMode::JsxAttrExpr {
+                brace_depth,
+                saved_jsx_depth,
+            } if b == b'}' && self.brace_depth == brace_depth => {
+                self.interp_stack.pop();
+                self.push_code_byte(b);
+                self.jsx_depth = saved_jsx_depth;
+                self.scan_jsx_open_tag_tail();
                 true
             }
             InterpMode::KotlinString { brace_depth }
@@ -826,6 +864,163 @@ impl<'a> Scanner<'a> {
         true
     }
 
+    fn try_scan_jsx_open_tag(&mut self) -> bool {
+        if !can_start_jsx_tag(&self.prev_sig_token, self.prev_non_ws_byte) {
+            return false;
+        }
+        if !is_valid_jsx_open_tag(self.bytes, self.pos) {
+            return false;
+        }
+        self.scan_jsx_open_tag();
+        true
+    }
+
+    fn scan_jsx_open_tag(&mut self) {
+        self.push_code_byte(b'<');
+        if self.peek(0) == Some(b'>') {
+            self.push_code_byte(b'>');
+            self.prev_sig_token = ">".to_string();
+            self.prev_non_ws_byte = Some(b'>');
+            self.jsx_depth += 1;
+            self.scan_jsx_text();
+            return;
+        }
+        while self.pos < self.bytes.len() {
+            let b = self.bytes[self.pos];
+            if b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-' | b':') {
+                self.push_code_byte(b);
+            } else {
+                break;
+            }
+        }
+        self.scan_jsx_open_tag_tail();
+    }
+
+    fn scan_jsx_open_tag_tail(&mut self) {
+        while self.pos < self.bytes.len() {
+            let b = self.bytes[self.pos];
+            if b == b'/' && self.peek(1) == Some(b'/') {
+                self.scan_line_comment();
+                continue;
+            }
+            if b == b'/' && self.peek(1) == Some(b'*') {
+                self.scan_block_comment();
+                continue;
+            }
+            if b == b'"' || b == b'\'' {
+                self.scan_js_quoted_string(b);
+                continue;
+            }
+            if b == b'{' {
+                let saved_jsx_depth = self.jsx_depth;
+                self.jsx_depth = 0;
+                self.push_code_byte(b'{');
+                self.interp_stack.push(InterpMode::JsxAttrExpr {
+                    brace_depth: self.brace_depth,
+                    saved_jsx_depth,
+                });
+                self.prev_sig_token = "{".to_string();
+                self.prev_non_ws_byte = Some(b'{');
+                return;
+            }
+            if b == b'/' && self.peek(1) == Some(b'>') {
+                self.push_code_byte(b'/');
+                self.push_code_byte(b'>');
+                self.prev_sig_token = ">".to_string();
+                self.prev_non_ws_byte = Some(b'>');
+                if self.jsx_depth > 0 {
+                    self.scan_jsx_text();
+                }
+                return;
+            }
+            if b == b'>' {
+                self.push_code_byte(b'>');
+                self.prev_sig_token = ">".to_string();
+                self.prev_non_ws_byte = Some(b'>');
+                self.jsx_depth += 1;
+                self.scan_jsx_text();
+                return;
+            }
+            self.push_code_byte(b);
+        }
+    }
+
+    fn scan_jsx_text(&mut self) {
+        let mut chunk_start = self.pos;
+        let mut chunk_start_line = self.line;
+
+        while self.pos < self.bytes.len() && self.jsx_depth > 0 {
+            let b = self.bytes[self.pos];
+            if b == b'{' {
+                self.flush_jsx_text_chunk(chunk_start, chunk_start_line, self.pos);
+                let saved_jsx_depth = self.jsx_depth;
+                self.jsx_depth = 0;
+                self.push_code_byte(b'{');
+                self.interp_stack.push(InterpMode::JsxExpr {
+                    brace_depth: self.brace_depth,
+                    saved_jsx_depth,
+                });
+                self.prev_sig_token = "{".to_string();
+                self.prev_non_ws_byte = Some(b'{');
+                return;
+            }
+            if b == b'<' && self.peek(1) == Some(b'/') {
+                self.flush_jsx_text_chunk(chunk_start, chunk_start_line, self.pos);
+                self.push_code_byte(b'<');
+                self.push_code_byte(b'/');
+                while self.pos < self.bytes.len() {
+                    let cur = self.bytes[self.pos];
+                    self.push_code_byte(cur);
+                    if cur == b'>' {
+                        break;
+                    }
+                }
+                self.jsx_depth = self.jsx_depth.saturating_sub(1);
+                self.prev_sig_token = ">".to_string();
+                self.prev_non_ws_byte = Some(b'>');
+                chunk_start = self.pos;
+                chunk_start_line = self.line;
+                continue;
+            }
+            if b == b'<'
+                && self
+                    .peek(1)
+                    .is_some_and(|n| n == b'>' || n.is_ascii_alphabetic() || n == b'_')
+                && is_valid_jsx_open_tag(self.bytes, self.pos)
+            {
+                self.flush_jsx_text_chunk(chunk_start, chunk_start_line, self.pos);
+                self.scan_jsx_open_tag();
+                if self.jsx_depth == 0 {
+                    return;
+                }
+                chunk_start = self.pos;
+                chunk_start_line = self.line;
+                continue;
+            }
+            self.push_string_byte(b);
+        }
+
+        self.flush_jsx_text_chunk(chunk_start, chunk_start_line, self.pos);
+    }
+
+    fn flush_jsx_text_chunk(&mut self, start_byte: usize, start_line: usize, end_byte: usize) {
+        if end_byte <= start_byte || end_byte > self.src.len() {
+            return;
+        }
+        let raw_slice = &self.src[start_byte..end_byte];
+        if raw_slice.trim().is_empty() {
+            return;
+        }
+        self.jsx_texts.push(StringLiteral {
+            start_byte,
+            end_byte,
+            start_line,
+            end_line: self.line,
+            raw: raw_slice.to_string(),
+            value: raw_slice.to_string(),
+        });
+    }
+
     fn scan_kotlin_raw_string(&mut self) {
         let start_byte = self.pos;
         let start_line = self.line;
@@ -1101,6 +1296,119 @@ fn can_start_js_regex(prev_token: &str, is_jsx: bool, prev_byte: Option<u8>) -> 
     )
 }
 
+fn can_start_jsx_tag(prev_token: &str, prev_byte: Option<u8>) -> bool {
+    if prev_token.is_empty() {
+        return true;
+    }
+    if matches!(
+        prev_token,
+        "return"
+            | "throw"
+            | "case"
+            | "yield"
+            | "await"
+            | "else"
+            | "do"
+            | "default"
+            | "export"
+            | "=>"
+    ) {
+        return true;
+    }
+    matches!(
+        prev_byte,
+        Some(
+            b'(' | b'['
+                | b'{'
+                | b','
+                | b';'
+                | b':'
+                | b'?'
+                | b'!'
+                | b'='
+                | b'>'
+                | b'&'
+                | b'|'
+                | b'^'
+                | b'+'
+                | b'-'
+        )
+    )
+}
+
+fn is_valid_jsx_open_tag(bytes: &[u8], start: usize) -> bool {
+    if bytes.get(start) != Some(&b'<') {
+        return false;
+    }
+    if bytes.get(start + 1) == Some(&b'>') {
+        return true;
+    }
+    let Some(&first) = bytes.get(start + 1) else {
+        return false;
+    };
+    if !(first.is_ascii_alphabetic() || first == b'_') {
+        return false;
+    }
+    let mut i = start + 2;
+    while i < bytes.len()
+        && (bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'_' | b'.' | b'-' | b':'))
+    {
+        i += 1;
+    }
+    let mut checked_extends = false;
+    let mut brace_depth = 0usize;
+    let mut quote: Option<u8> = None;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if brace_depth > 0 {
+            match b {
+                b'"' | b'\'' | b'`' => quote = Some(b),
+                b'{' => brace_depth += 1,
+                b'}' => brace_depth -= 1,
+                _ => {}
+            }
+            i += 1;
+            continue;
+        }
+        if b.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        if !checked_extends {
+            checked_extends = true;
+            if bytes[i..].starts_with(b"extends")
+                && bytes
+                    .get(i + 7)
+                    .is_some_and(|n| !(n.is_ascii_alphanumeric() || *n == b'_'))
+            {
+                return false;
+            }
+        }
+        match b {
+            b'>' => return true,
+            b'/' if bytes.get(i + 1) == Some(&b'>') => return true,
+            b',' | b';' => return false,
+            b'"' | b'\'' => quote = Some(b),
+            b'{' => brace_depth += 1,
+            _ => {}
+        }
+        i += 1;
+    }
+    false
+}
+
 fn classify_line_comment(language: Language, raw: &str) -> (CommentKind, String) {
     let supports_triple_doc = matches!(language, Language::Rust | Language::Swift);
     if supports_triple_doc && raw.starts_with("///") && !raw.starts_with("////") {
@@ -1312,12 +1620,21 @@ fn analyze_scopes(
             }
             Tok::Punct(b'{', offset) => {
                 let already_in_body = stack.iter().any(|f| f.is_body);
+                let inside_parens_lambda =
+                    paren_depth > 0 && matches!(language, Language::Kotlin | Language::Swift);
                 let frame = if already_in_body {
                     ScopeFrame {
                         open_offset: offset,
                         is_body: false,
                         container_kind: None,
                         test_attr_start: pending_test_attr.take(),
+                    }
+                } else if inside_parens_lambda {
+                    ScopeFrame {
+                        open_offset: offset,
+                        is_body: true,
+                        container_kind: None,
+                        test_attr_start: None,
                     }
                 } else {
                     match pending {
@@ -1347,20 +1664,12 @@ fn analyze_scopes(
                             test_attr_start: pending_test_attr.take(),
                         },
                         PendingDecl::None => {
-                            let is_swift_closure = matches!(language, Language::Swift)
-                                && previous_non_newline(&tokens, idx).is_some_and(|t| {
-                                    matches!(
-                                        t,
-                                        Tok::Punct(b'=', _)
-                                            | Tok::Punct(b'(', _)
-                                            | Tok::Punct(b',', _)
-                                            | Tok::Punct(b')', _)
-                                    )
-                                });
+                            let is_trailing_closure =
+                                matches!(language, Language::Kotlin | Language::Swift);
                             ScopeFrame {
                                 open_offset: offset,
-                                is_body: is_swift_closure,
-                                container_kind: if is_swift_closure {
+                                is_body: is_trailing_closure,
+                                container_kind: if is_trailing_closure {
                                     None
                                 } else {
                                     Some(ContainerKind::Other)
@@ -1371,14 +1680,20 @@ fn analyze_scopes(
                     }
                 };
                 stack.push(frame);
-                pending = PendingDecl::None;
-                pending_pub = false;
-                rust_closure_pipe_open = false;
+                if !inside_parens_lambda {
+                    pending = PendingDecl::None;
+                    pending_pub = false;
+                    rust_closure_pipe_open = false;
+                }
                 idx += 1;
                 continue;
             }
             Tok::Punct(b'}', offset) => {
+                let mut closed_inside_parens = false;
                 if let Some(frame) = stack.pop() {
+                    closed_inside_parens = frame.is_body
+                        && paren_depth > 0
+                        && matches!(language, Language::Kotlin | Language::Swift);
                     if frame.is_body {
                         body_ranges.push(ByteRange {
                             start: frame.open_offset + 1,
@@ -1401,9 +1716,11 @@ fn analyze_scopes(
                         });
                     }
                 }
-                pending = PendingDecl::None;
-                pending_pub = false;
-                rust_closure_pipe_open = false;
+                if !closed_inside_parens {
+                    pending = PendingDecl::None;
+                    pending_pub = false;
+                    rust_closure_pipe_open = false;
+                }
                 idx += 1;
                 continue;
             }
@@ -1415,7 +1732,21 @@ fn analyze_scopes(
                 idx += 1;
                 continue;
             }
+            Tok::Punct(b',', _)
+                if matches!(language, Language::TsJs { .. })
+                    && matches!(pending, PendingDecl::Body) =>
+            {
+                pending = PendingDecl::None;
+                idx += 1;
+                continue;
+            }
             _ => {}
+        }
+
+        if matches!(language, Language::TsJs { .. }) && bracket_depth == 0 {
+            update_ts_pending(&tokens, idx, paren_depth, &mut pending);
+            idx += 1;
+            continue;
         }
 
         if paren_depth > 0 || bracket_depth > 0 {
@@ -1433,9 +1764,7 @@ fn analyze_scopes(
                     &mut rust_closure_pipe_open,
                 );
             }
-            Language::TsJs { .. } => {
-                update_ts_pending(&tokens, idx, &mut pending);
-            }
+            Language::TsJs { .. } => {}
             Language::Kotlin => {
                 update_kotlin_pending(&tokens, idx, &mut pending);
             }
@@ -1543,12 +1872,19 @@ fn update_rust_pending(
     }
 }
 
-fn update_ts_pending(tokens: &[Tok<'_>], idx: usize, pending: &mut PendingDecl) {
+fn update_ts_pending(
+    tokens: &[Tok<'_>],
+    idx: usize,
+    paren_depth: usize,
+    pending: &mut PendingDecl,
+) {
     match tokens[idx] {
         Tok::Ident("class", _)
         | Tok::Ident("interface", _)
         | Tok::Ident("enum", _)
-        | Tok::Ident("namespace", _) => {
+        | Tok::Ident("namespace", _)
+            if paren_depth == 0 =>
+        {
             *pending = PendingDecl::Container(ContainerKind::Class);
         }
         Tok::Ident("function", _)

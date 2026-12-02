@@ -5,6 +5,7 @@ pub mod diff;
 pub mod lexer;
 pub mod manifests;
 pub mod rules;
+pub mod text;
 
 use std::collections::BTreeMap;
 use std::fmt;

@@ -6,6 +6,11 @@ REPO_ROOT="$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)"
 
 BASE_REF="main"
 ALLOW_LEGACY_TS=0
+STRICT_MODE=0
+
+if [ "${CI:-}" = "true" ]; then
+  STRICT_MODE=1
+fi
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
@@ -21,8 +26,12 @@ while [ "$#" -gt 0 ]; do
       ALLOW_LEGACY_TS=1
       shift
       ;;
+    --strict)
+      STRICT_MODE=1
+      shift
+      ;;
     -h|--help)
-      echo "Usage: bash tools/check-adr-ci.sh [--base <git-ref>] [--allow-legacy-ts]"
+      echo "Usage: bash tools/check-adr-ci.sh [--base <git-ref>] [--allow-legacy-ts] [--strict]"
       exit 0
       ;;
     *)
@@ -111,32 +120,40 @@ if [ -z "${AF_PROVIDERS_DIST:-}" ] && [ ! -f "$REPO_ROOT/app/packages/providers/
   fi
 fi
 
-if [ -z "${AF_PROVIDERS_DIST:-}" ] && [ ! -f "$REPO_ROOT/app/packages/providers/dist/index.js" ] && [ "${CI:-}" = "true" ]; then
-  if command -v pnpm >/dev/null 2>&1; then
-    pnpm --dir "$REPO_ROOT/app" install --frozen-lockfile
-    pnpm --dir "$REPO_ROOT/app" --filter @codeden/providers build
-  elif command -v corepack >/dev/null 2>&1; then
-    corepack enable
-    pnpm --dir "$REPO_ROOT/app" install --frozen-lockfile
-    pnpm --dir "$REPO_ROOT/app" --filter @codeden/providers build
-  fi
-fi
-
 cargo test --manifest-path "$REPO_ROOT/Cargo.toml" -p af-provider-exec
 
 echo "[stage 7/8] Node af boundary & single-core lints"
-if command -v node >/dev/null 2>&1; then
-  if [ -d "$REPO_ROOT/app/node_modules/vitest" ]; then
-    node "$REPO_ROOT/app/scripts/lint-af-boundaries.mjs"
-    node "$REPO_ROOT/app/scripts/lint-single-core.mjs"
-  else
-    echo "[stage 7/8] skipping node boundary lints (app/node_modules/vitest not installed)"
+STAGE7_SKIPPED=0
+STAGE7_SKIP_REASON=""
+if ! command -v node >/dev/null 2>&1; then
+  if [ "$STRICT_MODE" -eq 1 ]; then
+    echo "check-adr-ci.sh: Stage 7 failed (node unavailable under CI=true/--strict)" >&2
+    exit 1
   fi
+  STAGE7_SKIPPED=1
+  STAGE7_SKIP_REASON="node unavailable"
+  echo "[stage 7/8] SKIPPED (local only): node unavailable (CI=true/--strict fails closed)"
+elif [ "$STRICT_MODE" -eq 1 ] && ! command -v pnpm >/dev/null 2>&1; then
+  echo "check-adr-ci.sh: Stage 7 failed (pnpm unavailable under CI=true/--strict)" >&2
+  exit 1
+elif [ ! -d "$REPO_ROOT/app/node_modules/vitest" ]; then
+  if [ "$STRICT_MODE" -eq 1 ]; then
+    echo "check-adr-ci.sh: Stage 7 failed (app/node_modules/vitest missing under CI=true/--strict; run 'pnpm --dir app install --frozen-lockfile')" >&2
+    exit 1
+  fi
+  STAGE7_SKIPPED=1
+  STAGE7_SKIP_REASON="app/node_modules/vitest not installed"
+  echo "[stage 7/8] SKIPPED (local only): app/node_modules/vitest not installed (CI=true/--strict fails closed)"
 else
-  echo "[stage 7/8] skipping node boundary lints (node unavailable)"
+  node "$REPO_ROOT/app/scripts/lint-af-boundaries.mjs"
+  node "$REPO_ROOT/app/scripts/lint-single-core.mjs"
 fi
 
 echo "[stage 8/8] provider_conformance test suite"
 cargo test --manifest-path "$REPO_ROOT/server-rs/Cargo.toml" -p af-desk-server --test provider_conformance
 
-echo "check-adr-ci.sh: all 8 stages passed"
+if [ "$STAGE7_SKIPPED" -eq 1 ]; then
+  echo "PASS (local): 7/8 stages ran; Stage 7 skipped (${STAGE7_SKIP_REASON}; CI=true fails closed)"
+else
+  echo "check-adr-ci.sh: all 8 stages passed"
+fi
