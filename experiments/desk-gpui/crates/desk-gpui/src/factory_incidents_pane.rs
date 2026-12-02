@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -755,6 +756,15 @@ impl VisionEditorState {
     }
 }
 
+pub(crate) fn is_project_vision_save_in_flight(
+    vision_saving: bool,
+    active_project_id: Option<&str>,
+    in_flight_vision_saves: &HashSet<String>,
+) -> bool {
+    vision_saving
+        || active_project_id.is_some_and(|pid| in_flight_vision_saves.contains(pid))
+}
+
 pub(crate) fn can_start_vision_save(
     loading: bool,
     busy: bool,
@@ -978,6 +988,7 @@ pub struct FactoryIncidentsPane {
     loading: bool,
     busy: bool,
     vision_saving: bool,
+    in_flight_vision_saves: HashSet<String>,
     error_message: Option<FactoryBannerError>,
     status_message: Option<String>,
     admit_work_key: ComposerBuffer,
@@ -1018,6 +1029,7 @@ impl FactoryIncidentsPane {
             loading: false,
             busy: false,
             vision_saving: false,
+            in_flight_vision_saves: HashSet::new(),
             error_message: None,
             status_message: None,
             admit_work_key: ComposerBuffer::new(),
@@ -1621,11 +1633,19 @@ impl FactoryIncidentsPane {
         .detach();
     }
 
+    fn is_active_project_vision_saving(&self) -> bool {
+        is_project_vision_save_in_flight(
+            self.vision_saving,
+            self.active_project_id.as_deref(),
+            &self.in_flight_vision_saves,
+        )
+    }
+
     fn save_vision(&mut self, cx: &mut Context<Self>) {
         if !can_start_vision_save(
             self.loading,
             self.busy,
-            self.vision_saving,
+            self.is_active_project_vision_saving(),
             self.vision_editor.is_composing(),
         ) {
             return;
@@ -1637,9 +1657,13 @@ impl FactoryIncidentsPane {
             self.record_error("활성 프로젝트를 먼저 선택해 주세요.", cx);
             return;
         };
+        if self.in_flight_vision_saves.contains(&pid) {
+            return;
+        }
         let submitted_pid = pid.clone();
         let submitted_text = self.vision_text().to_string();
         let req_text = submitted_text.clone();
+        self.in_flight_vision_saves.insert(submitted_pid.clone());
         self.vision_saving = true;
         self.vision_save_generation = self.vision_save_generation.wrapping_add(1);
         let save_gen = self.vision_save_generation;
@@ -1656,7 +1680,9 @@ impl FactoryIncidentsPane {
         cx.spawn(async move |this, cx| {
             if let Ok(res) = rx.recv().await {
                 let _ = this.update(cx, |pane, cx| {
+                    pane.in_flight_vision_saves.remove(&submitted_pid);
                     if pane.vision_save_generation != save_gen {
+                        cx.notify();
                         return;
                     }
                     pane.vision_saving = false;
@@ -2926,10 +2952,11 @@ impl FactoryIncidentsPane {
     ) -> gpui::Div {
         let vision_text = self.vision_text();
         let summary = analyze_vision_markdown(vision_text);
+        let project_vision_saving = self.is_active_project_vision_saving();
         let can_save = can_start_vision_save(
             self.loading,
             self.busy,
-            self.vision_saving,
+            project_vision_saving,
             self.vision_editor.is_composing(),
         );
         let (cta_bg, cta_fg) = primary_action_style(palette, can_save);
@@ -3030,7 +3057,7 @@ impl FactoryIncidentsPane {
                                                     },
                                                 ))
                                             })
-                                            .child(if self.vision_saving {
+                                            .child(if project_vision_saving {
                                                 "저장 중…"
                                             } else {
                                                 "비전 저장"
@@ -4601,6 +4628,38 @@ mod tests {
         );
         assert_eq!(exact_match, Some("비전 문서를 저장했습니다."));
         assert_eq!(vision_raw, "A 최종본");
+
+        let mut in_flight = std::collections::HashSet::new();
+        in_flight.insert("proj-a".to_string());
+        assert!(super::is_project_vision_save_in_flight(
+            false,
+            Some("proj-a"),
+            &in_flight
+        ));
+        assert!(!super::can_start_vision_save(
+            false,
+            false,
+            super::is_project_vision_save_in_flight(false, Some("proj-a"), &in_flight),
+            false
+        ));
+        assert!(!super::is_project_vision_save_in_flight(
+            false,
+            Some("proj-b"),
+            &in_flight
+        ));
+        assert!(super::can_start_vision_save(
+            false,
+            false,
+            super::is_project_vision_save_in_flight(false, Some("proj-b"), &in_flight),
+            false
+        ));
+        in_flight.remove("proj-a");
+        assert!(super::can_start_vision_save(
+            false,
+            false,
+            super::is_project_vision_save_in_flight(false, Some("proj-a"), &in_flight),
+            false
+        ));
     }
 
     #[test]
