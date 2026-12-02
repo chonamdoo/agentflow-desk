@@ -1,0 +1,608 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DiffSource {
+    Staged,
+    Base(String),
+    Range(String),
+    DiffFile(PathBuf),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileStatus {
+    Added,
+    Modified,
+    Deleted,
+    Renamed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HunkLine {
+    Context { line_no: usize, text: String },
+    Added { line_no: usize, text: String },
+    Removed { text: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiffHunk {
+    pub new_start: usize,
+    pub new_count: usize,
+    pub lines: Vec<HunkLine>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileDiff {
+    pub old_path: Option<String>,
+    pub new_path: Option<String>,
+    pub status: FileStatus,
+    pub is_binary: bool,
+    pub hunks: Vec<DiffHunk>,
+}
+
+impl FileDiff {
+    pub fn target_path(&self) -> Option<&str> {
+        self.new_path.as_deref().or(self.old_path.as_deref())
+    }
+
+    pub fn added_line_numbers(&self) -> BTreeSet<usize> {
+        let mut set = BTreeSet::new();
+        for hunk in &self.hunks {
+            for line in &hunk.lines {
+                if let HunkLine::Added { line_no, .. } = line {
+                    set.insert(*line_no);
+                }
+            }
+        }
+        set
+    }
+
+    pub fn added_lines(&self) -> Vec<(usize, &str)> {
+        let mut entries = Vec::new();
+        for hunk in &self.hunks {
+            for line in &hunk.lines {
+                if let HunkLine::Added { line_no, text } = line {
+                    entries.push((*line_no, text.as_str()));
+                }
+            }
+        }
+        entries
+    }
+
+    pub fn has_added_lines(&self) -> bool {
+        self.hunks.iter().any(|hunk| {
+            hunk.lines
+                .iter()
+                .any(|line| matches!(line, HunkLine::Added { .. }))
+        })
+    }
+
+    pub fn synthesize_content(&self) -> String {
+        let mut max_line = 0usize;
+        let mut by_line: BTreeMap<usize, &str> = BTreeMap::new();
+        for hunk in &self.hunks {
+            for line in &hunk.lines {
+                match line {
+                    HunkLine::Added { line_no, text } | HunkLine::Context { line_no, text } => {
+                        max_line = max_line.max(*line_no);
+                        by_line.insert(*line_no, text.as_str());
+                    }
+                    HunkLine::Removed { .. } => {}
+                }
+            }
+        }
+        if max_line == 0 {
+            return String::new();
+        }
+        let mut out = String::new();
+        for line_no in 1..=max_line {
+            if let Some(text) = by_line.get(&line_no) {
+                out.push_str(text);
+            }
+            if line_no < max_line {
+                out.push('\n');
+            }
+        }
+        out
+    }
+}
+
+pub fn load_diff_text(repo_root: &Path, source: &DiffSource) -> Result<String, String> {
+    match source {
+        DiffSource::Staged => run_git(
+            repo_root,
+            &[
+                "-c",
+                "core.quotepath=false",
+                "diff",
+                "--cached",
+                "--unified=3",
+                "--no-ext-diff",
+                "--no-color",
+            ],
+        ),
+        DiffSource::Base(git_ref) => {
+            validate_git_ref_arg(git_ref, "--base")?;
+            let merge_base = run_git(
+                repo_root,
+                &[
+                    "-c",
+                    "core.quotepath=false",
+                    "merge-base",
+                    git_ref.as_str(),
+                    "HEAD",
+                ],
+            )?;
+            let base_sha = merge_base.trim();
+            if base_sha.is_empty() {
+                return Err(format!(
+                    "git merge-base returned empty output for {git_ref}"
+                ));
+            }
+            run_git(
+                repo_root,
+                &[
+                    "-c",
+                    "core.quotepath=false",
+                    "diff",
+                    "--unified=3",
+                    "--no-ext-diff",
+                    "--no-color",
+                    base_sha,
+                ],
+            )
+        }
+        DiffSource::Range(range) => {
+            validate_git_ref_arg(range, "--diff")?;
+            run_git(
+                repo_root,
+                &[
+                    "-c",
+                    "core.quotepath=false",
+                    "diff",
+                    "--unified=3",
+                    "--no-ext-diff",
+                    "--no-color",
+                    range.as_str(),
+                ],
+            )
+        }
+        DiffSource::DiffFile(path) => fs::read_to_string(path)
+            .map_err(|err| format!("failed to read {}: {err}", path.display())),
+    }
+}
+
+pub fn load_file_content(
+    repo_root: &Path,
+    source: &DiffSource,
+    file_diff: &FileDiff,
+) -> Option<String> {
+    if file_diff.status == FileStatus::Deleted || file_diff.is_binary {
+        return None;
+    }
+    let rel_path = file_diff.new_path.as_deref()?;
+    let candidate = match source {
+        DiffSource::Staged => run_git(
+            repo_root,
+            &[
+                "-c",
+                "core.quotepath=false",
+                "show",
+                &format!(":{rel_path}"),
+            ],
+        )
+        .ok(),
+        DiffSource::Base(_) => fs::read_to_string(repo_root.join(rel_path)).ok(),
+        DiffSource::Range(range) => load_range_target_content(repo_root, range, rel_path)
+            .or_else(|| fs::read_to_string(repo_root.join(rel_path)).ok()),
+        DiffSource::DiffFile(_) => fs::read_to_string(repo_root.join(rel_path)).ok(),
+    };
+
+    if let Some(content) = candidate
+        && content_matches_added_lines(&content, file_diff)
+    {
+        return Some(content);
+    }
+
+    let synthesized = file_diff.synthesize_content();
+    if synthesized.is_empty() {
+        None
+    } else {
+        Some(synthesized)
+    }
+}
+
+fn load_range_target_content(repo_root: &Path, range: &str, rel_path: &str) -> Option<String> {
+    let right_ref = if let Some((_, right)) = range.split_once("...") {
+        if right.is_empty() { "HEAD" } else { right }
+    } else if let Some((_, right)) = range.split_once("..") {
+        if right.is_empty() { "HEAD" } else { right }
+    } else {
+        return None;
+    };
+    run_git(
+        repo_root,
+        &[
+            "-c",
+            "core.quotepath=false",
+            "show",
+            &format!("{right_ref}:{rel_path}"),
+        ],
+    )
+    .ok()
+}
+
+fn content_matches_added_lines(content: &str, file_diff: &FileDiff) -> bool {
+    let lines: Vec<&str> = content.split('\n').map(strip_cr).collect();
+    for (line_no, expected) in file_diff.added_lines() {
+        let Some(actual) = line_no.checked_sub(1).and_then(|idx| lines.get(idx)) else {
+            return false;
+        };
+        if *actual != expected {
+            return false;
+        }
+    }
+    true
+}
+
+fn validate_git_ref_arg(value: &str, flag: &str) -> Result<(), String> {
+    if value.is_empty() || value.starts_with('-') {
+        return Err(format!("invalid {flag} value: {value:?}"));
+    }
+    Ok(())
+}
+
+fn run_git(repo_root: &Path, args: &[&str]) -> Result<String, String> {
+    let output = Command::new("git")
+        .current_dir(repo_root)
+        .args(args)
+        .output()
+        .map_err(|err| format!("failed to execute git: {err}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!(
+            "git {} failed (exit {:?}): {}",
+            args.join(" "),
+            output.status.code(),
+            stderr.trim()
+        ));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+pub fn parse_unified_diff(input: &str) -> Vec<FileDiff> {
+    let mut files: Vec<FileDiff> = Vec::new();
+    let mut current: Option<FileDiff> = None;
+    let mut current_hunk: Option<DiffHunk> = None;
+    let mut new_line_no = 0usize;
+    let mut remaining_old = 0usize;
+    let mut remaining_new = 0usize;
+
+    let flush_hunk = |file: &mut Option<FileDiff>, hunk: &mut Option<DiffHunk>| {
+        if let (Some(f), Some(h)) = (file.as_mut(), hunk.take()) {
+            f.hunks.push(h);
+        }
+    };
+
+    let flush_file =
+        |files: &mut Vec<FileDiff>, file: &mut Option<FileDiff>, hunk: &mut Option<DiffHunk>| {
+            flush_hunk(file, hunk);
+            if let Some(f) = file.take() {
+                files.push(f);
+            }
+        };
+
+    for raw_line in input.split('\n') {
+        let line = strip_cr(raw_line);
+
+        if let Some(rest) = line.strip_prefix("diff --git ") {
+            flush_file(&mut files, &mut current, &mut current_hunk);
+            let (old_path, new_path) = parse_diff_git_paths(rest);
+            current = Some(FileDiff {
+                old_path,
+                new_path,
+                status: FileStatus::Modified,
+                is_binary: false,
+                hunks: Vec::new(),
+            });
+            remaining_old = 0;
+            remaining_new = 0;
+            continue;
+        }
+
+        if let Some(in_hunk) = current_hunk.as_mut()
+            && (remaining_old > 0 || remaining_new > 0)
+        {
+            if let Some(added) = line.strip_prefix('+') {
+                in_hunk.lines.push(HunkLine::Added {
+                    line_no: new_line_no,
+                    text: added.to_string(),
+                });
+                new_line_no += 1;
+                remaining_new = remaining_new.saturating_sub(1);
+                continue;
+            }
+            if let Some(removed) = line.strip_prefix('-') {
+                in_hunk.lines.push(HunkLine::Removed {
+                    text: removed.to_string(),
+                });
+                remaining_old = remaining_old.saturating_sub(1);
+                continue;
+            }
+            if let Some(context) = line.strip_prefix(' ') {
+                in_hunk.lines.push(HunkLine::Context {
+                    line_no: new_line_no,
+                    text: context.to_string(),
+                });
+                new_line_no += 1;
+                remaining_old = remaining_old.saturating_sub(1);
+                remaining_new = remaining_new.saturating_sub(1);
+                continue;
+            }
+            if line.starts_with("\\ No newline at end of file") {
+                continue;
+            }
+            if line.is_empty() {
+                in_hunk.lines.push(HunkLine::Context {
+                    line_no: new_line_no,
+                    text: String::new(),
+                });
+                new_line_no += 1;
+                remaining_old = remaining_old.saturating_sub(1);
+                remaining_new = remaining_new.saturating_sub(1);
+                continue;
+            }
+        }
+
+        if let Some(header_rest) = line.strip_prefix("--- ") {
+            let starts_standalone_file = current
+                .as_ref()
+                .is_none_or(|f| !f.hunks.is_empty() || current_hunk.is_some());
+            if starts_standalone_file {
+                flush_file(&mut files, &mut current, &mut current_hunk);
+                current = Some(FileDiff {
+                    old_path: None,
+                    new_path: None,
+                    status: FileStatus::Modified,
+                    is_binary: false,
+                    hunks: Vec::new(),
+                });
+            }
+            if let Some(file) = current.as_mut() {
+                let parsed = parse_header_path(header_rest, "a/");
+                if parsed.is_none() {
+                    file.status = FileStatus::Added;
+                }
+                file.old_path = parsed;
+            }
+            continue;
+        }
+
+        if let Some(header_rest) = line.strip_prefix("+++ ") {
+            if let Some(file) = current.as_mut() {
+                let parsed = parse_header_path(header_rest, "b/");
+                if parsed.is_none() {
+                    file.status = FileStatus::Deleted;
+                }
+                file.new_path = parsed;
+            }
+            continue;
+        }
+
+        if line.starts_with("@@ ") {
+            flush_hunk(&mut current, &mut current_hunk);
+            if let Some((old_count, new_start, new_count)) = parse_hunk_header(line) {
+                new_line_no = new_start;
+                remaining_old = old_count;
+                remaining_new = new_count;
+                current_hunk = Some(DiffHunk {
+                    new_start,
+                    new_count,
+                    lines: Vec::new(),
+                });
+            }
+            continue;
+        }
+
+        let Some(file) = current.as_mut() else {
+            continue;
+        };
+
+        if line.starts_with("new file mode ") {
+            file.status = FileStatus::Added;
+        } else if line.starts_with("deleted file mode ") {
+            file.status = FileStatus::Deleted;
+            file.new_path = None;
+        } else if let Some(from) = line.strip_prefix("rename from ") {
+            file.status = FileStatus::Renamed;
+            file.old_path = Some(unquote_git_path(from));
+        } else if let Some(to) = line.strip_prefix("rename to ") {
+            file.status = FileStatus::Renamed;
+            file.new_path = Some(unquote_git_path(to));
+        } else if line.starts_with("Binary files ") && line.ends_with(" differ") {
+            file.is_binary = true;
+            update_binary_paths(file, line);
+        } else if line == "GIT binary patch" {
+            file.is_binary = true;
+        }
+    }
+
+    flush_file(&mut files, &mut current, &mut current_hunk);
+    files
+}
+
+fn update_binary_paths(file: &mut FileDiff, line: &str) {
+    let Some(body) = line
+        .strip_prefix("Binary files ")
+        .and_then(|s| s.strip_suffix(" differ"))
+    else {
+        return;
+    };
+    let Some((left, right)) = body.split_once(" and ") else {
+        return;
+    };
+    let old_p = parse_header_path(left, "a/");
+    let new_p = parse_header_path(right, "b/");
+    if old_p.is_none() {
+        file.status = FileStatus::Added;
+    } else if new_p.is_none() {
+        file.status = FileStatus::Deleted;
+    }
+    file.old_path = old_p;
+    file.new_path = new_p;
+}
+
+fn parse_diff_git_paths(rest: &str) -> (Option<String>, Option<String>) {
+    if rest.starts_with('"')
+        && let Some((first, after_first)) = take_quoted_token(rest)
+    {
+        let after_first = after_first.trim_start();
+        let second = if after_first.starts_with('"') {
+            take_quoted_token(after_first).map(|(s, _)| s)
+        } else {
+            Some(after_first.to_string())
+        };
+        return (
+            strip_prefix_path(&first, "a/"),
+            second.and_then(|s| strip_prefix_path(&s, "b/")),
+        );
+    }
+    if let Some((left, right)) = rest.split_once(" b/") {
+        return (strip_prefix_path(left, "a/"), Some(right.to_string()));
+    }
+    (None, None)
+}
+
+fn parse_header_path(raw: &str, prefix: &str) -> Option<String> {
+    let trimmed = raw.split('\t').next().unwrap_or(raw).trim();
+    if trimmed == "/dev/null" {
+        return None;
+    }
+    let unquoted = unquote_git_path(trimmed);
+    strip_prefix_path(&unquoted, prefix)
+}
+
+fn strip_prefix_path(path: &str, prefix: &str) -> Option<String> {
+    if path == "/dev/null" {
+        return None;
+    }
+    Some(path.strip_prefix(prefix).unwrap_or(path).to_string())
+}
+
+fn unquote_git_path(raw: &str) -> String {
+    if raw.starts_with('"') && raw.ends_with('"') && raw.len() >= 2 {
+        return unescape_c_quoted(&raw[1..raw.len() - 1]);
+    }
+    raw.to_string()
+}
+
+fn take_quoted_token(s: &str) -> Option<(String, &str)> {
+    let bytes = s.as_bytes();
+    if bytes.first() != Some(&b'"') {
+        return None;
+    }
+    let mut i = 1;
+    let mut escaped = false;
+    while i < bytes.len() {
+        if escaped {
+            escaped = false;
+        } else if bytes[i] == b'\\' {
+            escaped = true;
+        } else if bytes[i] == b'"' {
+            let inner = &s[1..i];
+            return Some((unescape_c_quoted(inner), &s[i + 1..]));
+        }
+        i += 1;
+    }
+    None
+}
+
+fn unescape_c_quoted(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            match bytes[i + 1] {
+                b'\\' => {
+                    out.push(b'\\');
+                    i += 2;
+                }
+                b'"' => {
+                    out.push(b'"');
+                    i += 2;
+                }
+                b't' => {
+                    out.push(b'\t');
+                    i += 2;
+                }
+                b'n' => {
+                    out.push(b'\n');
+                    i += 2;
+                }
+                b'r' => {
+                    out.push(b'\r');
+                    i += 2;
+                }
+                b'0'..=b'7' => {
+                    let mut val = 0u8;
+                    let mut consumed = 0;
+                    while consumed < 3 && i + 1 + consumed < bytes.len() {
+                        let b = bytes[i + 1 + consumed];
+                        if (b'0'..=b'7').contains(&b) {
+                            val = val.wrapping_mul(8).wrapping_add(b - b'0');
+                            consumed += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    out.push(val);
+                    i += 1 + consumed;
+                }
+                other => {
+                    out.push(other);
+                    i += 2;
+                }
+            }
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn parse_hunk_header(line: &str) -> Option<(usize, usize, usize)> {
+    let rest = line.strip_prefix("@@ ")?;
+    let end = rest.find(" @@")?;
+    let ranges = &rest[..end];
+    let mut parts = ranges.split_whitespace();
+    let old_part = parts.next()?.strip_prefix('-')?;
+    let new_part = parts.next()?.strip_prefix('+')?;
+    let old_count = parse_range_count(old_part)?;
+    let (new_start, new_count) = parse_range_start_count(new_part)?;
+    Some((old_count, new_start, new_count))
+}
+
+fn parse_range_count(part: &str) -> Option<usize> {
+    if let Some((_, count)) = part.split_once(',') {
+        count.parse().ok()
+    } else {
+        part.parse::<usize>().ok()?;
+        Some(1)
+    }
+}
+
+fn parse_range_start_count(part: &str) -> Option<(usize, usize)> {
+    if let Some((start, count)) = part.split_once(',') {
+        Some((start.parse().ok()?, count.parse().ok()?))
+    } else {
+        Some((part.parse().ok()?, 1))
+    }
+}
+
+pub fn strip_cr(line: &str) -> &str {
+    line.strip_suffix('\r').unwrap_or(line)
+}

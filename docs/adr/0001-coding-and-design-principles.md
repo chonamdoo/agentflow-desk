@@ -49,7 +49,7 @@ Fable 5.2로 설계를 완료한 `agentflow-desk`(TypeScript/React 웹·CLI·서
 - **허용 예외 (5가지만 엄격히 인정, 불명확하면 제거)**:
   1. 법적·라이선스 헤더
   2. 우리가 바꿀 수 없는 외부 의존성·OS/커널·벤더·프로토콜로 인해 강제되는 비자명한 동작(우리 코드 내부의 의외성은 리팩터링 대상이지 주석 대상이 아님)
-  3. 포매터 무시(`prettier-ignore`, `rustfmt::skip`) 및 규칙 자체의 결함·과잉·스타일 전용 린트 억제에 한정한 지시어(`#[allow(...)]`, `eslint-disable`, `biome-ignore`, `@ts-ignore`, `@ts-expect-error`, `# noqa` 등으로 **정확성·안전성·버그 탐지 규칙을 억제하는 것은 금지**)
+  3. 포매터 무시(`prettier-ignore`, `rustfmt::skip`) 지시어만 허용한다. **모든 린트·타입 억제 지시어**(`#[allow(...)]`, `#[expect(...)]`, `eslint-disable`, `biome-ignore`, `@ts-ignore`, `@ts-expect-error`, `@ts-nocheck`, `@Suppress*`, `swiftlint:disable`, `# noqa`, `# type: ignore`, `# pyright: ignore`, `# pyre-ignore` 등)는 스타일·정확성·안전성 구분 없이 전면 금지한다.
   4. 공개 API 계약을 정의하는 문서 주석
   5. 코드로 표현 불가능한 제약을 연결하는 이슈·RFC·SPEC 링크
 - **제약 주석의 승격(Encoding)**: `do not remove`, `IMPORTANT`, `too risky`, `fine for now` 같은 제약·우회 주석은 실제 호출 경로를 검증한 뒤 가능한 가장 저렴한 타입·런타임 검사·테스트·린트로 승격하고 주석을 삭제한다.
