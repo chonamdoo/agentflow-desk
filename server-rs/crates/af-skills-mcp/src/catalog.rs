@@ -261,6 +261,14 @@ impl SkillCatalog {
         &self.ordered_uris
     }
 
+    /// Returns all published entries in deterministic catalog order.
+    pub fn entries(&self) -> Vec<&PublishedSkillEntry> {
+        self.ordered_uris
+            .iter()
+            .filter_map(|uri| self.allowlist_by_uri.get(uri))
+            .collect()
+    }
+
     /// Returns one page of entries and an optional next cursor.
     pub fn paginate(&self, cursor: Option<&str>) -> Result<SkillPage<'_>, RpcErr> {
         let (start, end, next_cursor) =

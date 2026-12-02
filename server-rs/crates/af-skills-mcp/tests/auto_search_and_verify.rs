@@ -1,0 +1,281 @@
+#![forbid(unsafe_code)]
+
+use std::fs;
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use af_skills_mcp::wire::{ProtocolMode, SkillsWireState};
+use serde_json::{Value, json};
+
+static SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn desk_skills_bin() -> PathBuf {
+    PathBuf::from(env!("CARGO_BIN_EXE_desk-skills"))
+}
+
+struct TempDir {
+    root: PathBuf,
+}
+
+impl TempDir {
+    fn new(label: &str) -> Self {
+        let id = SEQ.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "af-skills-mcp-auto-{label}-{}-{id}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).expect("mkdir");
+        Self { root }
+    }
+
+    fn write(&self, rel: &str, content: &str) {
+        let path = self.root.join(rel);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).expect("parent");
+        }
+        fs::write(path, content).expect("write");
+    }
+
+    fn git(&self, args: &[&str]) {
+        let out = Command::new("git")
+            .current_dir(&self.root)
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "Test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.com")
+            .env("GIT_COMMITTER_NAME", "Test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.com")
+            .output()
+            .expect("git");
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+#[test]
+fn mcp_search_skills_ranks_by_stacks_and_records_server_side_receipts() {
+    let dir = TempDir::new("mcp-receipts");
+    let log_path = dir.root.join("receipts.jsonl");
+    let wire = SkillsWireState::from_embedded_with_mode(None, ProtocolMode::Unified)
+        .expect("wire")
+        .with_receipt_log(log_path.clone());
+
+    let search = wire
+        .dispatch_request(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "search_skills",
+                "arguments": {
+                    "stacks": ["kotlin", "android", "compose"],
+                    "taskKind": "code_review",
+                    "limit": 5
+                }
+            }
+        }))
+        .expect("search response");
+
+    assert_eq!(search["result"]["isError"], false);
+    let skills = search["result"]["structuredContent"]["skills"]
+        .as_array()
+        .expect("skills array");
+    assert_eq!(skills.len(), 5);
+    let ids: Vec<&str> = skills.iter().filter_map(|s| s["id"].as_str()).collect();
+    assert!(ids.contains(&"android-code-review"), "{ids:?}");
+    assert!(ids.contains(&"code-review"), "{ids:?}");
+
+    let top_uri = skills[0]["uri"].as_str().expect("uri");
+    let top_digest = skills[0]["digest"].as_str().expect("digest");
+    assert!(skills[0]["pinnedRef"].as_str().expect("pinnedRef").contains("@sha256:"));
+
+    let fetched = wire
+        .dispatch_request(&json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "skills_get",
+                "arguments": {
+                    "uri": top_uri,
+                    "expectedDigest": top_digest
+                }
+            }
+        }))
+        .expect("skills_get response");
+    assert_eq!(fetched["result"]["isError"], false);
+
+    let read = wire
+        .dispatch_request(&json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "resources/read",
+            "params": { "uri": top_uri }
+        }))
+        .expect("resources/read response");
+    assert!(read["result"]["contents"][0]["text"].is_string());
+
+    let receipts = wire.invocation_receipts();
+    assert!(receipts.iter().any(|r| r.method == "tools/call:search_skills"));
+    assert!(receipts.iter().any(|r| r.method == "tools/call:skills_get" && r.uri.as_deref() == Some(top_uri)));
+    assert!(receipts.iter().any(|r| r.method == "resources/read" && r.uri.as_deref() == Some(top_uri)));
+
+    let raw_log = fs::read_to_string(&log_path).expect("receipt log written");
+    let lines: Vec<Value> = raw_log
+        .lines()
+        .map(|l| serde_json::from_str::<Value>(l).expect("jsonl"))
+        .collect();
+    assert_eq!(lines.len(), receipts.len());
+    assert!(lines.iter().all(|l| l["sha256"].is_string() && l["timestamp"].is_string()));
+}
+
+#[test]
+fn mcp_search_skills_rejects_invalid_arguments_fail_closed() {
+    let wire = SkillsWireState::from_embedded_with_mode(None, ProtocolMode::Unified).expect("wire");
+    let bad_calls = [
+        json!({"unknown": 1}),
+        json!({"query": 123}),
+        json!({"stacks": "rust"}),
+        json!({"stacks": [42]}),
+        json!({"taskKind": "invalid_kind"}),
+        json!({"limit": 0}),
+        json!({"limit": 99}),
+    ];
+    for (idx, arguments) in bad_calls.into_iter().enumerate() {
+        let resp = wire
+            .dispatch_request(&json!({
+                "jsonrpc": "2.0",
+                "id": idx + 1,
+                "method": "tools/call",
+                "params": { "name": "search_skills", "arguments": arguments }
+            }))
+            .expect("error response");
+        assert_eq!(resp["error"]["code"], -32602, "case {idx}: {resp}");
+    }
+}
+
+#[test]
+fn cli_resolve_and_verify_work_offline_on_real_git_workspace() {
+    let ws = TempDir::new("cli-resolve-verify");
+    ws.write(
+        "app/build.gradle.kts",
+        "plugins { id(\"com.android.application\") }\nandroid { buildFeatures { compose = true } }\n",
+    );
+    ws.write("app/src/main/AndroidManifest.xml", "<manifest />");
+    ws.write("app/src/main/Main.kt", "fun main() { println(\"ok\") }\n");
+    ws.git(&["init"]);
+    ws.git(&["add", "."]);
+    ws.git(&["commit", "-m", "initial"]);
+
+    let resolve_out = Command::new(desk_skills_bin())
+        .args([
+            "resolve",
+            "--workspace",
+            ws.root.to_str().expect("utf8"),
+            "--task",
+            "coding",
+            "--json",
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .expect("run resolve");
+    assert!(
+        resolve_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&resolve_out.stderr)
+    );
+    let resolved: Value = serde_json::from_slice(&resolve_out.stdout).expect("resolve json");
+    let skills = resolved["skills"].as_array().expect("skills");
+    assert!(!skills.is_empty());
+    let first_pin = skills[0]["pinnedRef"].as_str().expect("pinnedRef");
+    assert!(first_pin.contains("@sha256:"));
+
+    ws.write(
+        "app/src/main/Main.kt",
+        "fun main() { GlobalScope.launch { println(\"bad\") } }\n",
+    );
+    let blocked_out = Command::new(desk_skills_bin())
+        .args([
+            "verify",
+            "--workspace",
+            ws.root.to_str().expect("utf8"),
+            "--task",
+            "coding",
+            "--loaded-receipt",
+            first_pin,
+            "--json",
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .expect("run verify blocked");
+    assert_eq!(blocked_out.status.code(), Some(1));
+    let blocked: Value = serde_json::from_slice(&blocked_out.stdout).expect("blocked json");
+    assert_eq!(blocked["verdict"], "blocked");
+    assert_eq!(blocked["exitCode"], 1);
+
+    ws.write("app/src/main/Main.kt", "fun main() { println(\"clean\") }\n");
+    ws.write(
+        "app/src/test/MainTest.kt",
+        "@Test\nfun works() { assert(true) }\n",
+    );
+    ws.git(&["add", "app/src/test/MainTest.kt"]);
+
+    let verified_out = Command::new(desk_skills_bin())
+        .args([
+            "verify",
+            "--workspace",
+            ws.root.to_str().expect("utf8"),
+            "--task",
+            "coding",
+            "--loaded-receipt",
+            first_pin,
+            "--require-receipt",
+            "--require-tests",
+            "--json",
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .expect("run verify clean");
+    assert!(
+        verified_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&verified_out.stdout)
+    );
+    let verified: Value = serde_json::from_slice(&verified_out.stdout).expect("verified json");
+    assert_eq!(verified["verdict"], "verified");
+    assert_eq!(verified["exitCode"], 0);
+    assert_eq!(verified["loadedReceipt"].as_array().expect("receipts").len(), 1);
+
+    let no_receipt_out = Command::new(desk_skills_bin())
+        .args([
+            "verify",
+            "--workspace",
+            ws.root.to_str().expect("utf8"),
+            "--task",
+            "coding",
+            "--json",
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .expect("run verify no receipt");
+    assert!(no_receipt_out.status.success());
+    let no_receipt: Value = serde_json::from_slice(&no_receipt_out.stdout).expect("json");
+    assert_eq!(no_receipt["verdict"], "advisory_only");
+
+    let bad_usage = Command::new(desk_skills_bin())
+        .args(["resolve", "--workspace", ws.root.to_str().expect("utf8"), "--task", "bogus"])
+        .stdin(Stdio::null())
+        .output()
+        .expect("bad usage");
+    assert_eq!(bad_usage.status.code(), Some(2));
+}

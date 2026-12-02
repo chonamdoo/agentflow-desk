@@ -11,10 +11,17 @@ use af_desk_db::{
     normalize_autonomy_level, normalize_provider_id, read_settings_json,
 };
 use af_redact::redact_sensitive_text_untruncated;
+use af_skill_bundle::auto_resolve::{
+    AutoSkillTaskKind, DEFAULT_MAX_AUTO_SKILLS, MAX_AUTO_SKILLS_LIMIT,
+};
+use af_skill_bundle::verify::LoadedSkillReceiptEntry;
 use serde_json::{Value, json};
 use tokio::sync::oneshot;
 
-use crate::agent_instructions::project_instructions_path;
+use crate::agent_instructions::{
+    AutoSkillsPolicy, MAX_AUTO_SKILLS_PROMPT_BYTES, format_resumed_turn_prompt_with_auto_skills,
+    project_instructions_path, resolve_workspace_auto_skills_injection,
+};
 use crate::agy_account::{resolve_agy_account_env, resolve_user_home_dir};
 use crate::agy_acp::AcpTurnPlan;
 use crate::bot_chat_runner::{
@@ -2154,14 +2161,134 @@ async fn load_effective_session_autonomy(
     )
 }
 
-async fn resolve_session_turn_instructions(
+fn text_indicates_code_review(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    lower.contains("code review")
+        || lower.contains("code-review")
+        || lower.contains("code_review")
+        || lower.contains("review pr")
+        || lower.contains("pr review")
+        || lower.contains("review diff")
+        || lower.contains("review changes")
+        || lower.contains("코드 리뷰")
+        || lower.contains("코드리뷰")
+        || lower.contains("리뷰해")
+}
+
+/// Infers the automatic stack-aware skill loading policy for a Desk session turn, defaulting ON for coding/review sessions with caller opt-out and owner-pin merge support.
+pub fn infer_session_auto_skills_policy(
+    session: &SessionRecord,
+    settings: &Value,
+    turn_prompt: Option<&str>,
+) -> AutoSkillsPolicy {
+    let role_lower = session.role.trim().to_ascii_lowercase();
+    let meta_obj = session.start_meta.as_ref().and_then(Value::as_object);
+
+    let settings_enabled = settings
+        .get("skills")
+        .and_then(|s| s.get("autoLoad"))
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+
+    let explicit_auto = meta_obj
+        .and_then(|m| m.get("autoSkills"))
+        .and_then(Value::as_bool);
+    let explicit_disable = meta_obj
+        .and_then(|m| m.get("disableAutoSkills"))
+        .and_then(Value::as_bool)
+        == Some(true);
+    let mode_off = meta_obj
+        .and_then(|m| m.get("autoSkillsMode"))
+        .and_then(Value::as_str)
+        .is_some_and(|mode| matches!(mode.trim().to_ascii_lowercase().as_str(), "off" | "disabled" | "pinned_only"));
+
+    let enabled = if role_lower == "orchestrator" || explicit_disable || mode_off {
+        false
+    } else if let Some(explicit) = explicit_auto {
+        explicit
+    } else {
+        settings_enabled
+    };
+
+    let mut pinned_skill_ids = Vec::new();
+    let mut seen_pins = HashSet::new();
+    if let Some(meta) = meta_obj {
+        for key in ["pinnedSkills", "skills"] {
+            if let Some(arr) = meta.get(key).and_then(Value::as_array) {
+                for item in arr {
+                    if let Some(slug) = item.as_str().map(str::trim).filter(|s| !s.is_empty())
+                        && seen_pins.insert(slug.to_string())
+                    {
+                        pinned_skill_ids.push(slug.to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    let explicit_task_kind = meta_obj
+        .and_then(|m| m.get("taskKind"))
+        .and_then(Value::as_str)
+        .and_then(AutoSkillTaskKind::parse);
+    let task_kind = explicit_task_kind.unwrap_or_else(|| {
+        if role_lower.contains("review")
+            || turn_prompt.is_some_and(text_indicates_code_review)
+            || text_indicates_code_review(&session.purpose)
+        {
+            AutoSkillTaskKind::CodeReview
+        } else {
+            AutoSkillTaskKind::Coding
+        }
+    });
+
+    let max_skills = meta_obj
+        .and_then(|m| m.get("maxAutoSkills"))
+        .and_then(Value::as_u64)
+        .and_then(|v| usize::try_from(v).ok())
+        .map(|v| v.clamp(1, MAX_AUTO_SKILLS_LIMIT))
+        .unwrap_or(DEFAULT_MAX_AUTO_SKILLS);
+
+    let query_hint = turn_prompt
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            let p = session.purpose.trim();
+            (!p.is_empty() && !p.eq_ignore_ascii_case("session")).then_some(p)
+        })
+        .map(ToString::to_string);
+
+    AutoSkillsPolicy {
+        enabled,
+        task_kind,
+        max_skills,
+        byte_budget: MAX_AUTO_SKILLS_PROMPT_BYTES,
+        pinned_skill_ids,
+        query_hint,
+    }
+}
+
+/// Prepared per-turn instructions, effective prompt, and host-pinned `slug@sha256` skill receipts surviving resume and compaction.
+#[derive(Debug, Clone)]
+pub struct PreparedSessionTurnContext {
+    pub instructions: TurnInstructions,
+    pub effective_prompt: String,
+    pub loaded_receipt: Vec<LoadedSkillReceiptEntry>,
+}
+
+/// Prepares per-turn instructions and prompt reinforcement so stack-matched `slug@sha256` skills survive Turn 1, resumed turns, and mid-task `/compact` across Claude, Codex, and Agy.
+pub async fn prepare_session_turn_context(
     db: &Arc<DeskDb>,
     data_dir: &Path,
     session: &SessionRecord,
     cwd: &str,
-) -> TurnInstructions {
+    prompt: &str,
+) -> PreparedSessionTurnContext {
     let Ok(official) = SupportedProvider::from_id(&session.provider) else {
-        return TurnInstructions::empty();
+        return PreparedSessionTurnContext {
+            instructions: TurnInstructions::empty(),
+            effective_prompt: prompt.to_string(),
+            loaded_receipt: Vec::new(),
+        };
     };
     let inst_policy = official.descriptor().instructions;
     let has_resume = session
@@ -2169,54 +2296,100 @@ async fn resolve_session_turn_instructions(
         .as_deref()
         .map(str::trim)
         .is_some_and(|s| !s.is_empty());
-    if !inst_policy.channel.resolves_role_context(has_resume) {
-        return TurnInstructions::empty();
-    }
-    let (role_prompt, project_dir) = match session.role.trim().to_ascii_lowercase().as_str() {
-        "pm" => {
-            let (project_name, project_dir) = resolve_session_project_metadata(
-                db,
-                data_dir,
-                session.project_id.as_deref(),
-                cwd,
-            )
-            .await;
-            let prompt = build_role_system_prompt(&RolePromptContext {
-                role: "pm",
-                project_name: project_name.as_deref(),
-                cwd,
-                projects: &[],
-            });
-            (prompt, project_dir)
-        }
-        "orchestrator" => {
-            let projects: Vec<(String, String)> = run_db(db, |d| d.list_projects(false))
-                .await
-                .unwrap_or_default()
-                .into_iter()
-                .map(|p| (p.name, p.path))
-                .collect();
-            let prompt = build_role_system_prompt(&RolePromptContext {
-                role: "orchestrator",
-                project_name: None,
-                cwd,
-                projects: &projects,
-            });
-            (prompt, None)
-        }
-        _ => {
-            let (_, project_dir) = resolve_session_project_metadata(
-                db,
-                data_dir,
-                session.project_id.as_deref(),
-                cwd,
-            )
-            .await;
-            (None, project_dir)
-        }
+    let role_lower = session.role.trim().to_ascii_lowercase();
+    let (_, workspace_dir) = if role_lower == "orchestrator" {
+        (None, None)
+    } else {
+        resolve_session_project_metadata(db, data_dir, session.project_id.as_deref(), cwd).await
     };
-    let shared_instructions = EffectiveInstructions::load(data_dir, project_dir.as_deref());
-    TurnInstructions::compose(role_prompt, shared_instructions)
+
+    let auto_injection = workspace_dir.as_ref().and_then(|dir| {
+        let settings = read_settings_json(data_dir);
+        let policy = infer_session_auto_skills_policy(session, &settings, Some(prompt));
+        resolve_workspace_auto_skills_injection(data_dir, dir, &policy)
+    });
+
+    let base_instructions = if inst_policy.channel.resolves_role_context(has_resume) {
+        let (role_prompt, project_dir) = match role_lower.as_str() {
+            "pm" => {
+                let (project_name, project_dir) = resolve_session_project_metadata(
+                    db,
+                    data_dir,
+                    session.project_id.as_deref(),
+                    cwd,
+                )
+                .await;
+                let role = build_role_system_prompt(&RolePromptContext {
+                    role: "pm",
+                    project_name: project_name.as_deref(),
+                    cwd,
+                    projects: &[],
+                });
+                (role, project_dir)
+            }
+            "orchestrator" => {
+                let projects: Vec<(String, String)> = run_db(db, |d| d.list_projects(false))
+                    .await
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|p| (p.name, p.path))
+                    .collect();
+                let role = build_role_system_prompt(&RolePromptContext {
+                    role: "orchestrator",
+                    project_name: None,
+                    cwd,
+                    projects: &projects,
+                });
+                (role, None)
+            }
+            _ => (None, workspace_dir.clone()),
+        };
+        let shared_instructions = EffectiveInstructions::load(data_dir, project_dir.as_deref());
+        TurnInstructions::compose(role_prompt, shared_instructions)
+    } else {
+        TurnInstructions::empty()
+    };
+
+    let Some(injection) = auto_injection else {
+        return PreparedSessionTurnContext {
+            instructions: base_instructions,
+            effective_prompt: prompt.to_string(),
+            loaded_receipt: Vec::new(),
+        };
+    };
+
+    if inst_policy.channel.needs_role_prompt(has_resume) {
+        PreparedSessionTurnContext {
+            instructions: base_instructions.with_section(&injection.prompt_section),
+            effective_prompt: prompt.to_string(),
+            loaded_receipt: injection.loaded_receipt,
+        }
+    } else {
+        PreparedSessionTurnContext {
+            instructions: base_instructions,
+            effective_prompt: format_resumed_turn_prompt_with_auto_skills(prompt, &injection),
+            loaded_receipt: injection.loaded_receipt,
+        }
+    }
+}
+
+/// Resolves role prompt, shared `INSTRUCTIONS.md`, and automatic stack-aware bundled skills along with host-pinned `slug@sha256` receipts without mutating the DB.
+pub async fn resolve_session_turn_instructions_with_receipts(
+    db: &Arc<DeskDb>,
+    data_dir: &Path,
+    session: &SessionRecord,
+    cwd: &str,
+    turn_prompt: Option<&str>,
+) -> (TurnInstructions, Vec<LoadedSkillReceiptEntry>) {
+    let prepared = prepare_session_turn_context(
+        db,
+        data_dir,
+        session,
+        cwd,
+        turn_prompt.unwrap_or_default(),
+    )
+    .await;
+    (prepared.instructions, prepared.loaded_receipt)
 }
 
 #[cfg(test)]
@@ -2226,8 +2399,9 @@ async fn resolve_role_prompt_for_session(
     session: &SessionRecord,
     cwd: &str,
 ) -> Option<String> {
-    resolve_session_turn_instructions(db, data_dir, session, cwd)
+    resolve_session_turn_instructions_with_receipts(db, data_dir, session, cwd, None)
         .await
+        .0
         .as_deref()
         .map(ToString::to_string)
 }
@@ -3218,8 +3392,10 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
             }
         };
 
-        let instructions =
-            resolve_session_turn_instructions(&db, &data_dir, &session, preferred_cwd).await;
+        let prepared_turn =
+            prepare_session_turn_context(&db, &data_dir, &session, preferred_cwd, &prompt).await;
+        let instructions = prepared_turn.instructions;
+        let effective_prompt = prepared_turn.effective_prompt;
         let handoff_context =
             match resolve_handoff_context_for_session(&db, &session, &turn_id).await {
                 Ok(context) => context,
@@ -3253,7 +3429,7 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
         };
         let transport = provider
             .launch(&TurnRequest {
-                prompt: &prompt,
+                prompt: &effective_prompt,
                 resume_token: session.resume_token.as_deref(),
                 model: session.model.as_deref(),
                 effort: session.effort.as_deref(),

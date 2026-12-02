@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use af_skill_bundle::registry::ReviewedRelease;
 use serde_json::{Value, json};
@@ -7,6 +7,7 @@ use serde_json::{Value, json};
 use crate::beta_sep2640;
 use crate::catalog::{RpcErr, SkillCatalog};
 use crate::mcp_standard;
+use crate::receipts::{SkillInvocationReceipt, SkillReceiptSink};
 #[cfg(feature = "sep2640-beta")]
 use crate::store_native;
 use crate::store_source::StoreSource;
@@ -97,6 +98,7 @@ pub struct SkillsWireState {
     source: Source,
     mode: ProtocolMode,
     ttl_ms: Option<u64>,
+    receipts: SkillReceiptSink,
 }
 
 impl SkillsWireState {
@@ -116,6 +118,7 @@ impl SkillsWireState {
             source: Source::Embedded(catalog),
             mode,
             ttl_ms: None,
+            receipts: SkillReceiptSink::in_memory(),
         })
     }
 
@@ -132,6 +135,7 @@ impl SkillsWireState {
             source: Source::Store(store),
             mode,
             ttl_ms: None,
+            receipts: SkillReceiptSink::in_memory(),
         })
     }
 
@@ -165,6 +169,7 @@ impl SkillsWireState {
             source: Source::Embedded(catalog),
             mode,
             ttl_ms: None,
+            receipts: SkillReceiptSink::in_memory(),
         })
     }
 
@@ -181,6 +186,17 @@ impl SkillsWireState {
     pub fn with_ttl_ms(mut self, ttl_ms: u64) -> Self {
         self.ttl_ms = Some(clamp_ttl_ms(ttl_ms));
         self
+    }
+
+    /// Configures a JSONL file path where server-side skill invocation receipts are appended.
+    pub fn with_receipt_log(mut self, path: PathBuf) -> Self {
+        self.receipts = SkillReceiptSink::with_jsonl_path(path);
+        self
+    }
+
+    /// Returns all server-recorded skill invocation receipts observed by this instance.
+    pub fn invocation_receipts(&self) -> Vec<SkillInvocationReceipt> {
+        self.receipts.snapshot()
     }
 
     /// Switches protocol mode after validating compile-time feature support.
@@ -284,10 +300,105 @@ impl SkillsWireState {
             Source::Store(store) => self.dispatch_store(store, method, params)?,
         };
         #[cfg(feature = "sep2640-beta")]
-        if self.native_enabled() && beta_sep2640::declares_native_protocol(params) {
-            return Ok(beta_sep2640::finalize_native_result(method, result));
+        let final_result = if self.native_enabled() && beta_sep2640::declares_native_protocol(params) {
+            beta_sep2640::finalize_native_result(method, result)
+        } else {
+            result
+        };
+        #[cfg(not(feature = "sep2640-beta"))]
+        let final_result = result;
+        self.record_invocation_receipt(method, params, &final_result);
+        Ok(final_result)
+    }
+
+    fn record_invocation_receipt(&self, method: &str, params: &Value, result: &Value) {
+        match method {
+            "tools/call" => {
+                let tool_name = params.get("name").and_then(Value::as_str).unwrap_or_default();
+                let structured = result.get("structuredContent");
+                if tool_name == "search_skills" {
+                    if let Some(items) = structured
+                        .and_then(|s| s.get("skills"))
+                        .and_then(Value::as_array)
+                    {
+                        for item in items {
+                            let slug = item.get("id").and_then(Value::as_str).unwrap_or_default();
+                            if slug.is_empty() {
+                                continue;
+                            }
+                            let uri = item.get("uri").and_then(Value::as_str);
+                            let sha256 = item.get("digest").and_then(Value::as_str);
+                            self.receipts
+                                .record("tools/call:search_skills", slug, uri, sha256);
+                        }
+                    }
+                } else if tool_name == "skills_get"
+                    && let Some(skill) = structured.and_then(|s| s.get("skill"))
+                {
+                    let slug = skill.get("id").and_then(Value::as_str).unwrap_or_default();
+                    let uri = skill.get("uri").and_then(Value::as_str);
+                    let sha256 = skill
+                        .get("files")
+                        .and_then(Value::as_array)
+                        .and_then(|arr| arr.first())
+                        .and_then(|f| f.get("digest"))
+                        .and_then(Value::as_str);
+                    if !slug.is_empty() {
+                        self.receipts
+                            .record("tools/call:skills_get", slug, uri, sha256);
+                    }
+                }
+            }
+            "skills/get" => {
+                let slug = result
+                    .pointer("/skill/id")
+                    .or_else(|| result.pointer("/skill/name"))
+                    .or_else(|| result.get("name"))
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let uri = result
+                    .pointer("/skill/uri")
+                    .or_else(|| result.get("uri"))
+                    .or_else(|| params.get("uri"))
+                    .and_then(Value::as_str);
+                let sha256 = result
+                    .pointer("/skill/files/0/digest")
+                    .or_else(|| result.get("digest"))
+                    .and_then(Value::as_str);
+                if !slug.is_empty() {
+                    self.receipts.record("skills/get", slug, uri, sha256);
+                }
+            }
+            "resources/read" => {
+                let uri = params.get("uri").and_then(Value::as_str);
+                if let Some(uri_str) = uri {
+                    let (slug, sha256) = self.lookup_resource_receipt_meta(uri_str);
+                    self.receipts
+                        .record("resources/read", &slug, Some(uri_str), sha256.as_deref());
+                }
+            }
+            _ => {}
         }
-        Ok(result)
+    }
+
+    fn lookup_resource_receipt_meta(&self, uri: &str) -> (String, Option<String>) {
+        if let Source::Embedded(catalog) = &self.source {
+            for entry in catalog.entries() {
+                if let Some(file) = entry
+                    .files
+                    .iter()
+                    .find(|f| f.uri == uri || f.native_uri == uri)
+                {
+                    return (entry.id.clone(), Some(file.digest.clone()));
+                }
+            }
+        }
+        let fallback_slug = uri
+            .strip_prefix("skill://desk/")
+            .and_then(|rest| rest.split('/').next())
+            .unwrap_or("unknown")
+            .to_string();
+        (fallback_slug, None)
     }
 
     #[cfg(feature = "sep2640-beta")]

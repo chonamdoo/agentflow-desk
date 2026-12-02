@@ -3,6 +3,12 @@ use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 
+use af_skill_bundle::auto_resolve::{
+    AutoSkillResolution, AutoSkillTaskKind, DEFAULT_MAX_AUTO_SKILLS, MAX_AUTO_SKILLS_LIMIT,
+    ResolvedAutoSkill, detect_workspace_stacks, resolve_auto_skills,
+};
+use af_skill_bundle::registry::reviewed_releases;
+use af_skill_bundle::verify::LoadedSkillReceiptEntry;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -44,6 +50,237 @@ pub const DEFAULT_AGENTFLOW_INSTRUCTIONS_MD: &str = r#"# AgentFlow 기본 공통
 const MAX_INSTRUCTIONS_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_DIFF_DP_CELLS: usize = 4_000_000;
 const DIFF_CONTEXT_LINES: usize = 3;
+
+/// Default prompt byte cap for auto-loaded stack skills injected into a Desk session turn.
+pub const MAX_AUTO_SKILLS_PROMPT_BYTES: usize = 24_576;
+/// Header marker used for the host-injected auto-loaded stack skills prompt section.
+pub const AUTO_SKILLS_SECTION_HEADER: &str = "[Auto-Loaded Stack Skills]";
+
+/// Caller-configurable policy controlling automatic stack-aware skill injection for a session turn.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AutoSkillsPolicy {
+    pub enabled: bool,
+    pub task_kind: AutoSkillTaskKind,
+    pub max_skills: usize,
+    pub byte_budget: usize,
+    pub pinned_skill_ids: Vec<String>,
+    pub query_hint: Option<String>,
+}
+
+impl Default for AutoSkillsPolicy {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            task_kind: AutoSkillTaskKind::Coding,
+            max_skills: DEFAULT_MAX_AUTO_SKILLS,
+            byte_budget: MAX_AUTO_SKILLS_PROMPT_BYTES,
+            pinned_skill_ids: Vec::new(),
+            query_hint: None,
+        }
+    }
+}
+
+/// Resolved stack-matched skills, host-pinned `slug@sha256` receipts, and bounded prompt section.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AutoSkillsInjection {
+    pub resolution: AutoSkillResolution,
+    pub loaded_receipt: Vec<LoadedSkillReceiptEntry>,
+    pub prompt_section: String,
+}
+
+fn truncate_utf8_bytes(text: &str, max_bytes: usize) -> &str {
+    if text.len() <= max_bytes {
+        return text;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    if let Some(last_nl) = text[..end].rfind('\n')
+        && last_nl >= end / 2
+    {
+        return &text[..last_nl];
+    }
+    &text[..end]
+}
+
+fn format_auto_skills_prompt_section(
+    resolution: &AutoSkillResolution,
+    loaded_receipt: &[LoadedSkillReceiptEntry],
+    byte_budget: usize,
+) -> String {
+    let budget = byte_budget.max(512);
+    let stacks_text = if resolution.detected_stacks.is_empty() {
+        "none (core baseline)".to_string()
+    } else {
+        resolution
+            .detected_stacks
+            .iter()
+            .map(|s| s.as_str())
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+
+    let mut out = format!(
+        "{AUTO_SKILLS_SECTION_HEADER}\nDetected stacks: {stacks_text}\nTask kind: {}\nLoaded receipt (host-pinned slug@sha256):",
+        resolution.task_kind.as_str()
+    );
+    for entry in loaded_receipt {
+        let line = format!("\n- {} ({})", entry.pinned_ref, entry.source);
+        if out.len().saturating_add(line.len()) <= budget {
+            out.push_str(&line);
+        }
+    }
+
+    let skill_count = resolution.skills.len().max(1);
+    for (idx, skill) in resolution.skills.iter().enumerate() {
+        let remaining = budget.saturating_sub(out.len());
+        if remaining < 128 {
+            break;
+        }
+        let header = format!("\n\n### Skill: {}\n", skill.pinned_ref());
+        if header.len() >= remaining {
+            break;
+        }
+        let skills_left = skill_count.saturating_sub(idx).max(1);
+        let fair_share = remaining.saturating_sub(header.len()) / skills_left;
+        let max_body = remaining
+            .saturating_sub(header.len())
+            .min(fair_share.max(1024));
+        let body = if skill.instructions_md.len() <= max_body {
+            skill.instructions_md.as_str().to_string()
+        } else {
+            let suffix = "\n[truncated to prompt budget]";
+            let cut = truncate_utf8_bytes(
+                &skill.instructions_md,
+                max_body.saturating_sub(suffix.len()),
+            );
+            format!("{cut}{suffix}")
+        };
+        if out.len() + header.len() + body.len() > budget {
+            let allowed = budget.saturating_sub(out.len() + header.len());
+            if allowed < 64 {
+                break;
+            }
+            out.push_str(&header);
+            out.push_str(truncate_utf8_bytes(&body, allowed));
+            break;
+        }
+        out.push_str(&header);
+        out.push_str(&body);
+    }
+
+    out
+}
+
+/// Resolves stack-matched embedded skills for `workspace_dir` offline, merges owner-pinned skills without duplicates, and formats a bounded prompt section with host `slug@sha256` receipts.
+pub fn resolve_workspace_auto_skills_injection(
+    data_dir: &Path,
+    workspace_dir: &Path,
+    policy: &AutoSkillsPolicy,
+) -> Option<AutoSkillsInjection> {
+    if !policy.enabled && policy.pinned_skill_ids.is_empty() {
+        return None;
+    }
+    if is_symlink_path(workspace_dir).unwrap_or(true) || !workspace_dir.is_dir() {
+        return None;
+    }
+    let releases = reviewed_releases().ok()?;
+    let clamped_max = policy.max_skills.clamp(1, MAX_AUTO_SKILLS_LIMIT);
+
+    let local_skill_names: HashSet<String> = discover_skills_readonly(data_dir, Some(workspace_dir))
+        .into_iter()
+        .filter_map(|item| item.get("name").and_then(Value::as_str).map(str::to_string))
+        .collect();
+
+    let mut seen_ids: HashSet<String> = HashSet::new();
+    let mut merged_skills: Vec<ResolvedAutoSkill> = Vec::new();
+    let mut loaded_receipt: Vec<LoadedSkillReceiptEntry> = Vec::new();
+
+    for raw_pin in &policy.pinned_skill_ids {
+        let pin = raw_pin.trim();
+        if pin.is_empty() || !seen_ids.insert(pin.to_string()) {
+            continue;
+        }
+        let Some(found) = releases
+            .iter()
+            .find(|r| !r.release.revoked && r.id == pin)
+        else {
+            continue;
+        };
+        let resolved = ResolvedAutoSkill {
+            id: found.id.clone(),
+            version: found.release.version.clone(),
+            name: found.parsed.name.clone(),
+            description: found.parsed.description.clone(),
+            sha256: found.release.tree.sha256.clone(),
+            score: u32::MAX,
+            reasons: vec!["owner_pin".to_string()],
+            matched_stacks: Vec::new(),
+            body_bytes: found.parsed.body_bytes,
+            instructions_md: found.parsed.instructions_md.clone(),
+        };
+        loaded_receipt.push(LoadedSkillReceiptEntry::from_resolved(&resolved, "owner_pin"));
+        merged_skills.push(resolved);
+    }
+
+    let (detected_stacks, truncated_by_budget) = if policy.enabled {
+        let auto = resolve_auto_skills(
+            workspace_dir,
+            policy.task_kind,
+            policy.query_hint.as_deref(),
+            clamped_max,
+        )
+        .ok()?;
+        let target_cap = clamped_max.max(merged_skills.len());
+        for skill in auto.skills {
+            if merged_skills.len() >= target_cap {
+                break;
+            }
+            if local_skill_names.contains(&skill.id) || !seen_ids.insert(skill.id.clone()) {
+                continue;
+            }
+            loaded_receipt.push(LoadedSkillReceiptEntry::from_resolved(
+                &skill,
+                "host_pre_turn_injection",
+            ));
+            merged_skills.push(skill);
+        }
+        (auto.detected_stacks, auto.truncated_by_budget)
+    } else {
+        (detect_workspace_stacks(workspace_dir), false)
+    };
+
+    if merged_skills.is_empty() {
+        return None;
+    }
+
+    let total_body_bytes = merged_skills.iter().map(|s| s.body_bytes).sum();
+    let resolution = AutoSkillResolution {
+        task_kind: policy.task_kind,
+        detected_stacks,
+        skills: merged_skills,
+        total_body_bytes,
+        byte_budget: policy.byte_budget,
+        truncated_by_budget,
+    };
+    let prompt_section =
+        format_auto_skills_prompt_section(&resolution, &loaded_receipt, policy.byte_budget);
+
+    Some(AutoSkillsInjection {
+        resolution,
+        loaded_receipt,
+        prompt_section,
+    })
+}
+
+/// Frames a resumed turn prompt with host-pinned auto-loaded stack skills so mid-session compaction cannot erase active skill rules.
+pub fn format_resumed_turn_prompt_with_auto_skills(
+    prompt: &str,
+    injection: &AutoSkillsInjection,
+) -> String {
+    format!("{}\n\n[User Message]\n{prompt}", injection.prompt_section)
+}
 
 /// Errors returned when loading global instructions for manual CLI synchronization.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
