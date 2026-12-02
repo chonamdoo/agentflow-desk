@@ -17,7 +17,8 @@ use desk_protocol::{
     BotApprovalCard, BotBrowserScreenshotEvent, BotBrowserStepEvent, BotBrowserWallEvent,
     BotBundlePreviewRequest, BotCapability, BotCapabilityInput, BotChannelBinding,
     BotChannelBindingMode, BotChatMessage, BotImportPreviewResponse, BotIntegrationRecord,
-    BotLinkPreviewRequest, BotPatchRequest, BotProviderBinding, BotProviderPreference,
+    BotLinkPreviewRequest, BotMessagesPage, BotPatchRequest, BotProviderBinding,
+    BotProviderPreference,
     BotRoutineSummary, BotRunSummary, BotSummary, BotTemplatePreviewRequest, BotTemplatesResponse,
     ActiveComputerSessionDto, CommitRoomCardRequest, ComputerStatusDto, ConnectionState,
     CreateBotRequest, CreateBotRoutineRequest,
@@ -36,7 +37,8 @@ use desk_protocol::{
     ProjectSettingsPatch, ProviderAccountsListResponse, ProviderFailoverEvent, QaNodesResponse,
     QaPlatform, QaRequest, RateLimitsResponse, RealtimeClient, RealtimeHandle, RealtimeNotice,
     RefreshProviderModelsResponse, ResumableSessionEntry, ResumeRecoveryResponse,
-    RoomCardCommitResult, RoomDetail, RoomMemberRef, RoomMessage, RoomProgressEvent, RoomSummary,
+    RoomCardCommitResult, RoomDetail, RoomMemberRef, RoomMessage, RoomMessagesPage,
+    RoomProgressEvent, RoomSummary,
     RuntimeResponse,
     ScheduleCalendarResponse, SecretsListResponse, SelfImprovementProjectState,
     SelfImprovementProposalExport, SelfImprovementSettings, SendExecuteRequest,
@@ -45,7 +47,7 @@ use desk_protocol::{
     SetNetworkPasswordRequest, SetNetworkPasswordResponse, SettingsDocument, SetupCompleteResponse,
     SetupLoginCommandResponse, SetupStatusResponse, StartSessionOutcome,
     StartSessionRequest, TailscalePairRequest, TailscalePairResponse, TailscaleStatus,
-    TailscaleVpnProbe, ToolCallItemFields, TurnStatus,
+    TailscaleVpnProbe, ToolCallItemFields, ToolOutputBlobResponse, TurnStatus,
     UnifiedConnectorsResponse, UpdateNotesResponse, UpdateProviderAccountRequest,
     UpdateRoomRequest, UpdateSessionRequest, UpdateStatusResponse, UpsertBotBindingRequest,
     UpsertConnectorRequest, UsageBreakdownRequest, UsageBreakdownResponse, UsageBudgetsResponse,
@@ -323,6 +325,11 @@ pub enum BackendMsg {
     SelectRoom(String),
     RoomsLoaded(Result<Vec<RoomSummary>, String>),
     RoomDetailLoaded(Result<RoomDetail, String>),
+    RoomMessagesPageLoaded {
+        room_id: String,
+        before_seq: Option<String>,
+        result: Result<Box<RoomMessagesPage>, String>,
+    },
     RoomCreated(Result<RoomSummary, String>),
     RoomActionResult(Result<RoomDetail, String>),
     RoomCardCommitted {
@@ -438,6 +445,16 @@ pub enum BackendMsg {
         bot_id: String,
         messages: Vec<BotChatMessage>,
         requested_at: Instant,
+    },
+    BotMessagesPageLoaded {
+        bot_id: String,
+        before_seq: Option<String>,
+        requested_at: Instant,
+        result: Result<Box<BotMessagesPage>, String>,
+    },
+    ToolOutputBlobLoaded {
+        blob_id: String,
+        result: Result<Box<ToolOutputBlobResponse>, String>,
     },
     BotBrowserCapabilities {
         bot_id: String,
@@ -5521,8 +5538,102 @@ impl BackendController {
         };
         let tx = self.ui_tx.clone();
         self.runtime.spawn(async move {
-            let res = client.get_room(&room_id).await.map_err(|e| e.to_string());
-            let _ = tx.send(BackendMsg::RoomDetailLoaded(res)).await;
+            let (res, page_res) = tokio::join!(
+                client.get_room(&room_id),
+                client.list_room_messages_page(&room_id, None, 40),
+            );
+            let _ = tx
+                .send(BackendMsg::RoomDetailLoaded(res.map_err(|e| e.to_string())))
+                .await;
+            if let Ok(page) = page_res {
+                let _ = tx
+                    .send(BackendMsg::RoomMessagesPageLoaded {
+                        room_id,
+                        before_seq: None,
+                        result: Ok(Box::new(page)),
+                    })
+                    .await;
+            }
+        });
+    }
+
+    pub fn load_room_messages_page(
+        &self,
+        room_id: String,
+        before_seq: Option<String>,
+        limit: usize,
+    ) {
+        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let res = client
+                .list_room_messages_page(&room_id, before_seq.as_deref(), limit)
+                .await
+                .map(Box::new)
+                .map_err(|e| e.to_string());
+            let _ = tx
+                .send(BackendMsg::RoomMessagesPageLoaded {
+                    room_id,
+                    before_seq,
+                    result: res,
+                })
+                .await;
+        });
+    }
+
+    pub fn load_bot_messages_page(
+        &self,
+        bot_id: String,
+        conversation_id: Option<String>,
+        before_seq: Option<String>,
+        limit: usize,
+    ) {
+        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        let requested_at = Instant::now();
+        self.runtime.spawn(async move {
+            let res = client
+                .list_bot_messages_page(
+                    &bot_id,
+                    conversation_id.as_deref(),
+                    before_seq.as_deref(),
+                    limit,
+                )
+                .await
+                .map(Box::new)
+                .map_err(|e| e.to_string());
+            let _ = tx
+                .send(BackendMsg::BotMessagesPageLoaded {
+                    bot_id,
+                    before_seq,
+                    requested_at,
+                    result: res,
+                })
+                .await;
+        });
+    }
+
+    pub fn load_tool_output_blob(&self, blob_id: String) {
+        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let res = client
+                .get_tool_output_blob(&blob_id)
+                .await
+                .map(Box::new)
+                .map_err(|e| e.to_string());
+            let _ = tx
+                .send(BackendMsg::ToolOutputBlobLoaded {
+                    blob_id,
+                    result: res,
+                })
+                .await;
         });
     }
 
@@ -6210,14 +6321,28 @@ async fn fetch_and_emit_bot_messages(
     tx: &async_channel::Sender<BackendMsg>,
 ) {
     let requested_at = Instant::now();
-    if let Ok(messages) = client.list_bot_messages(bot_id).await {
-        let _ = tx
-            .send(BackendMsg::BotMessagesLoaded {
-                bot_id: bot_id.to_string(),
-                messages,
-                requested_at,
-            })
-            .await;
+    match client.list_bot_messages_page(bot_id, None, None, 40).await {
+        Ok(page) => {
+            let _ = tx
+                .send(BackendMsg::BotMessagesPageLoaded {
+                    bot_id: bot_id.to_string(),
+                    before_seq: None,
+                    requested_at,
+                    result: Ok(Box::new(page)),
+                })
+                .await;
+        }
+        Err(_) => {
+            if let Ok(messages) = client.list_bot_messages(bot_id).await {
+                let _ = tx
+                    .send(BackendMsg::BotMessagesLoaded {
+                        bot_id: bot_id.to_string(),
+                        messages,
+                        requested_at,
+                    })
+                    .await;
+            }
+        }
     }
 }
 
@@ -6847,7 +6972,7 @@ pub fn map_realtime_notice_to_backend_msg(notice: RealtimeNotice, connection: u6
             chain_id,
             state,
             turn_seq,
-            message,
+            message: message.map(|m| *m),
         }),
         RealtimeNotice::RoomUpdated {
             room_id,
@@ -9580,14 +9705,14 @@ Idle: 2
             chain_id: Some("c-1".to_string()),
             state: Some("TURN_ACTIVE".to_string()),
             turn_seq: Some(2),
-            message: Some(RoomMessage {
+            message: Some(Box::new(RoomMessage {
                 message_id: "m-1".to_string(),
                 room_id: "r-1".to_string(),
                 sender_bot_id: Some("bot-a".to_string()),
                 sender_role: "assistant".to_string(),
                 content: "응답".to_string(),
                 ..Default::default()
-            }),
+            })),
         };
         assert!(matches!(
             map_realtime_notice_to_backend_msg(msg_notice, 3),

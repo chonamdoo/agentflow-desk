@@ -941,6 +941,212 @@ pub struct BotChatMessage {
     pub tool_calls: Vec<Value>,
     #[serde(default)]
     pub created_at: Option<Value>,
+    #[serde(
+        default,
+        deserialize_with = "crate::rooms::deserialize_opt_cursor_string"
+    )]
+    pub page_seq: Option<String>,
+    #[serde(default)]
+    pub content_revision: Option<u64>,
+    #[serde(default, alias = "blobRef")]
+    pub tool_output_blob_id: Option<String>,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub truncated: bool,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BotMessagesPageWire {
+    #[serde(default)]
+    messages: Option<Vec<BotChatMessage>>,
+    #[serde(default)]
+    items: Option<Vec<BotChatMessage>>,
+    #[serde(default)]
+    has_more: Option<bool>,
+    #[serde(default)]
+    has_more_before: Option<bool>,
+    #[serde(default, deserialize_with = "crate::rooms::deserialize_opt_cursor_string")]
+    next_before_seq: Option<String>,
+    #[serde(default, deserialize_with = "crate::rooms::deserialize_opt_cursor_string")]
+    oldest_seq: Option<String>,
+}
+
+/// Paginated response from `GET /api/bots/:id/messages`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", from = "BotMessagesPageWire")]
+pub struct BotMessagesPage {
+    pub messages: Vec<BotChatMessage>,
+    pub has_more: bool,
+    pub next_before_seq: Option<String>,
+}
+
+impl From<BotMessagesPageWire> for BotMessagesPage {
+    fn from(wire: BotMessagesPageWire) -> Self {
+        let messages = match (wire.messages, wire.items) {
+            (Some(msgs), Some(items)) => {
+                if !msgs.is_empty() || items.is_empty() {
+                    msgs
+                } else {
+                    items
+                }
+            }
+            (Some(msgs), None) => msgs,
+            (None, Some(items)) => items,
+            (None, None) => Vec::new(),
+        };
+        Self {
+            messages,
+            has_more: wire.has_more.or(wire.has_more_before).unwrap_or(false),
+            next_before_seq: wire.next_before_seq.or(wire.oldest_seq),
+        }
+    }
+}
+
+/// Full tool output payload returned by `GET /api/bots/tool-output/:blobId`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ToolOutputBlobResponse {
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub blob_id: String,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub content: String,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub byte_len: u64,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub truncated: bool,
+}
+
+fn bot_message_order_key(msg: &BotChatMessage) -> Option<(u128, u64)> {
+    if let Some(ps) = msg
+        .page_seq
+        .as_deref()
+        .and_then(|s| s.trim().parse::<u128>().ok())
+    {
+        return Some((ps, msg.seq.unwrap_or(0)));
+    }
+    msg.seq.map(|s| (u128::from(s), s))
+}
+
+/// Returns `true` when `incoming` is at least as fresh as `existing` according to `contentRevision`.
+/// Prevents stale older GET responses from overwriting newer streamed revisions.
+pub fn should_replace_bot_message(existing: &BotChatMessage, incoming: &BotChatMessage) -> bool {
+    match (existing.content_revision, incoming.content_revision) {
+        (Some(old_rev), Some(new_rev)) => {
+            if new_rev < old_rev {
+                return false;
+            }
+            if new_rev > old_rev {
+                return true;
+            }
+            if incoming.content.trim().is_empty() && !existing.content.trim().is_empty() {
+                return false;
+            }
+            let existing_streaming = existing
+                .status
+                .as_deref()
+                .is_some_and(|s| s.eq_ignore_ascii_case("streaming") || s.eq_ignore_ascii_case("running"));
+            let incoming_terminal = incoming
+                .status
+                .as_deref()
+                .is_some_and(|s| !s.eq_ignore_ascii_case("streaming") && !s.eq_ignore_ascii_case("running"));
+            existing_streaming
+                || (incoming_terminal && incoming.status.as_deref() != existing.status.as_deref())
+                || incoming.content.len() >= existing.content.len()
+        }
+        (Some(old_rev), None) if old_rev > 0 => false,
+        (None, Some(_)) => {
+            !incoming.content.trim().is_empty() || existing.content.trim().is_empty()
+        }
+        _ => {
+            if incoming.content.is_empty() && !existing.content.is_empty() {
+                false
+            } else {
+                incoming.content.len() >= existing.content.len()
+                    || incoming.status.as_deref() != existing.status.as_deref()
+            }
+        }
+    }
+}
+
+/// Merges a 1:1 bot chat page into existing messages while guarding against stale `contentRevision` overwrites.
+/// Returns `(merged_messages, prepended_count)` for scroll-anchor-preserving `ListState::splice`.
+pub fn merge_bot_chat_messages_preserving_revision(
+    existing: &[BotChatMessage],
+    incoming: &[BotChatMessage],
+    incoming_is_older_page: bool,
+) -> (Vec<BotChatMessage>, usize) {
+    let first_existing_key = existing.iter().filter_map(bot_message_order_key).min();
+    let mut existing_ids: std::collections::HashSet<String> =
+        std::collections::HashSet::with_capacity(existing.len());
+    let mut merged: Vec<BotChatMessage> = Vec::with_capacity(existing.len() + incoming.len());
+    let mut index_by_id: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::with_capacity(existing.len() + incoming.len());
+
+    let mut prepended_prefix: Vec<BotChatMessage> = Vec::new();
+    let mut trailing_suffix: Vec<BotChatMessage> = Vec::new();
+
+    for msg in existing {
+        existing_ids.insert(msg.message_id.clone());
+        let ix = merged.len();
+        index_by_id.insert(msg.message_id.clone(), ix);
+        merged.push(msg.clone());
+    }
+
+    let mut prepended_count = 0usize;
+    let mut seen_new_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for msg in incoming {
+        if let Some(&ix) = index_by_id.get(&msg.message_id) {
+            if should_replace_bot_message(&merged[ix], msg) {
+                let mut next = msg.clone();
+                if next.page_seq.is_none() {
+                    next.page_seq = merged[ix].page_seq.clone();
+                }
+                if next.tool_output_blob_id.is_none() {
+                    next.tool_output_blob_id = merged[ix].tool_output_blob_id.clone();
+                }
+                next.truncated = next.truncated || merged[ix].truncated;
+                merged[ix] = next;
+            } else {
+                if merged[ix].page_seq.is_none() && msg.page_seq.is_some() {
+                    merged[ix].page_seq = msg.page_seq.clone();
+                }
+                if merged[ix].tool_output_blob_id.is_none() && msg.tool_output_blob_id.is_some() {
+                    merged[ix].tool_output_blob_id = msg.tool_output_blob_id.clone();
+                }
+                merged[ix].truncated = merged[ix].truncated || msg.truncated;
+            }
+            continue;
+        }
+        if !seen_new_ids.insert(msg.message_id.clone()) {
+            continue;
+        }
+        let is_before_existing = match (bot_message_order_key(msg), first_existing_key) {
+            (Some(in_key), Some(first_key)) => in_key < first_key,
+            _ => incoming_is_older_page && !existing.is_empty(),
+        };
+        if is_before_existing {
+            prepended_count += 1;
+            prepended_prefix.push(msg.clone());
+        } else {
+            trailing_suffix.push(msg.clone());
+        }
+    }
+
+    let mut combined = Vec::with_capacity(prepended_prefix.len() + merged.len() + trailing_suffix.len());
+    combined.extend(prepended_prefix);
+    combined.extend(merged);
+    combined.extend(trailing_suffix);
+
+    let all_have_order_key = combined.iter().all(|m| bot_message_order_key(m).is_some());
+    if all_have_order_key {
+        combined.sort_by(|a, b| {
+            bot_message_order_key(a)
+                .cmp(&bot_message_order_key(b))
+                .then_with(|| a.message_id.cmp(&b.message_id))
+        });
+    }
+
+    (combined, prepended_count)
 }
 
 /// Request payload for `POST /api/bots/:id/messages`.
@@ -1452,6 +1658,58 @@ impl DeskClient {
             .bots_send_json(Method::GET, url, Option::<&()>::None)
             .await?;
         Ok(envelope.messages)
+    }
+
+    /// Calls `GET /api/bots/:id/messages?limit=&beforeSeq=&conversationId=` for cursor-paged history.
+    pub async fn list_bot_messages_page(
+        &self,
+        bot_id: &str,
+        conversation_id: Option<&str>,
+        before_seq: Option<&str>,
+        limit: usize,
+    ) -> Result<BotMessagesPage, DeskError> {
+        let clamped_limit = if limit == 0 { 40 } else { limit.clamp(1, 100) };
+        let validated_cursor = match before_seq.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(raw) => Some(crate::rooms::validate_decimal_cursor(raw)?),
+            None => None,
+        };
+        let mut url = self.bot_scoped_url(bot_id, Some("messages"))?;
+        {
+            let mut pairs = url.query_pairs_mut();
+            pairs.append_pair("limit", &clamped_limit.to_string());
+            if let Some(cursor) = validated_cursor.as_deref() {
+                pairs.append_pair("beforeSeq", cursor);
+            }
+            if let Some(conv_id) = conversation_id.map(str::trim).filter(|s| !s.is_empty()) {
+                pairs.append_pair("conversationId", conv_id);
+            }
+        }
+        self.bots_send_json(Method::GET, url, Option::<&()>::None)
+            .await
+    }
+
+    /// Calls `GET /api/bots/tool-output/:blobId` to load a truncated tool output blob on demand.
+    pub async fn get_tool_output_blob(
+        &self,
+        blob_id: &str,
+    ) -> Result<ToolOutputBlobResponse, DeskError> {
+        let trimmed = blob_id.trim();
+        if trimmed.is_empty()
+            || trimmed == "."
+            || trimmed == ".."
+            || trimmed.contains('/')
+            || trimmed.contains('\\')
+        {
+            return Err(DeskError::InvalidConfig(
+                "blob_id must be a non-empty single path segment".to_string(),
+            ));
+        }
+        let encoded = percent_encode_path_segment(trimmed);
+        let url = self
+            .config()
+            .http_url(&format!("api/bots/tool-output/{encoded}"))?;
+        self.bots_send_json(Method::GET, url, Option::<&()>::None)
+            .await
     }
 
     /// Calls `POST /api/bots/:id/messages` to send a persistent multi-turn chat message.
@@ -2666,5 +2924,103 @@ mod tests {
         });
         let detail: BotDetail = serde_json::from_value(detail_json).expect("detail");
         assert_eq!(detail.subagent_config, Some(config));
+    }
+
+    #[test]
+    fn bot_messages_page_cursors_tool_blob_and_content_revision_guard() {
+        let page_str: BotMessagesPage = serde_json::from_value(serde_json::json!({
+            "messages": [
+                {
+                    "messageId": "bm-1",
+                    "role": "assistant",
+                    "content": "초기 출력",
+                    "pageSeq": "101",
+                    "contentRevision": 2,
+                    "toolOutputBlobId": "blob-abc",
+                    "truncated": true
+                }
+            ],
+            "hasMore": true,
+            "nextBeforeSeq": "101"
+        }))
+        .expect("decode bot page string cursor");
+        assert!(page_str.has_more);
+        assert_eq!(page_str.next_before_seq.as_deref(), Some("101"));
+        assert_eq!(page_str.messages[0].page_seq.as_deref(), Some("101"));
+        assert_eq!(page_str.messages[0].content_revision, Some(2));
+        assert_eq!(
+            page_str.messages[0].tool_output_blob_id.as_deref(),
+            Some("blob-abc")
+        );
+        assert!(page_str.messages[0].truncated);
+
+        let page_int: BotMessagesPage = serde_json::from_value(serde_json::json!({
+            "items": [
+                { "messageId": "bm-2", "role": "user", "content": "질문", "pageSeq": 102 }
+            ],
+            "hasMoreBefore": false,
+            "oldestSeq": 102
+        }))
+        .expect("decode bot page int cursor");
+        assert!(!page_int.has_more);
+        assert_eq!(page_int.next_before_seq.as_deref(), Some("102"));
+        assert_eq!(page_int.messages[0].page_seq.as_deref(), Some("102"));
+
+        let blob: ToolOutputBlobResponse = serde_json::from_value(serde_json::json!({
+            "blobId": "blob-abc",
+            "content": "전체 도구 출력 로그",
+            "byteLen": 65536,
+            "truncated": true
+        }))
+        .expect("decode tool output blob");
+        assert_eq!(blob.blob_id, "blob-abc");
+        assert_eq!(blob.byte_len, 65536);
+        assert!(blob.truncated);
+
+        let newer_streamed = vec![BotChatMessage {
+            message_id: "bm-live".to_string(),
+            role: "assistant".to_string(),
+            content: "최신 스트리밍 본문 완료".to_string(),
+            page_seq: Some("200".to_string()),
+            content_revision: Some(5),
+            ..Default::default()
+        }];
+        let stale_get = vec![
+            BotChatMessage {
+                message_id: "bm-old".to_string(),
+                role: "user".to_string(),
+                content: "이전 질문".to_string(),
+                page_seq: Some("199".to_string()),
+                content_revision: Some(1),
+                ..Default::default()
+            },
+            BotChatMessage {
+                message_id: "bm-live".to_string(),
+                role: "assistant".to_string(),
+                content: "오래된 초안".to_string(),
+                page_seq: Some("200".to_string()),
+                content_revision: Some(3),
+                ..Default::default()
+            },
+        ];
+        let (merged, prepended) =
+            merge_bot_chat_messages_preserving_revision(&newer_streamed, &stale_get, true);
+        assert_eq!(prepended, 1);
+        assert_eq!(merged.len(), 2);
+        assert_eq!(merged[0].message_id, "bm-old");
+        assert_eq!(merged[1].content, "최신 스트리밍 본문 완료");
+        assert_eq!(merged[1].content_revision, Some(5));
+
+        let unversioned_stale = BotChatMessage {
+            message_id: "bm-live".to_string(),
+            role: "assistant".to_string(),
+            content: "미버전 구 본문".to_string(),
+            content_revision: None,
+            ..Default::default()
+        };
+        assert!(!should_replace_bot_message(
+            &newer_streamed[0],
+            &unversioned_stale
+        ));
     }
 }

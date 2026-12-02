@@ -17,8 +17,9 @@ use desk_protocol::{
     ResumableSessionEntry, StartSessionRequest,
 };
 use gpui::{
-    AnyElement, App, Bounds, ClipboardItem, Context, Div, ElementId, ElementInputHandler,
-    Entity, EntityInputHandler, ExternalPaths, FocusHandle, Focusable, FontWeight, Hsla,
+    AnyElement, App, Bounds, ClickEvent, ClipboardItem, Context, Div, ElementId,
+    ElementInputHandler, Entity, EntityInputHandler, ExternalPaths, FocusHandle, Focusable,
+    FontWeight, Hsla,
     InteractiveElement, IntoElement, KeyDownEvent, ListAlignment, ListState, MouseButton,
     MouseDownEvent, ParentElement, Pixels, Point, Rgba, ScrollHandle, ScrollWheelEvent,
     SharedString, Styled,
@@ -1350,6 +1351,8 @@ pub struct ThreadPane {
     pub on_open_image_preview: Option<OpenImagePreviewHandler>,
     pub on_open_loopback_url: Option<OpenLoopbackUrlHandler>,
     pub workspace_root: Option<PathBuf>,
+    pub session_context_tokens: Option<u64>,
+    compact_suggestion_dismissed_sessions: std::collections::VecDeque<String>,
     pub(crate) streaming_md_cache: Arc<Mutex<StreamingMarkdownCache>>,
     pub layout_probe: Option<crate::bots_pane::LayoutProbe>,
 }
@@ -1358,7 +1361,13 @@ impl ThreadPane {
     pub(crate) fn reopen_draft(&mut self, id: u64) -> bool {
         let Some(server) = self.send_server.as_ref() else { return false };
         let origin = Origin { server: server.clone(), chat: Chat::New(id) };
-        if !self.new_task_draft || !self.send_ready || !self.saved_inputs.get(&origin).is_some_and(|saved| saved.project == self.draft_project) {
+        if !self.new_task_draft
+            || !self.send_ready
+            || self
+                .saved_inputs
+                .get(&origin)
+                .is_none_or(|saved| saved.project != self.draft_project)
+        {
             return false;
         }
         self.select_chat(origin.chat);
@@ -1464,8 +1473,31 @@ impl ThreadPane {
             on_open_image_preview: None,
             on_open_loopback_url: None,
             workspace_root: None,
+            session_context_tokens: None,
+            compact_suggestion_dismissed_sessions: std::collections::VecDeque::new(),
             streaming_md_cache: Arc::new(Mutex::new(StreamingMarkdownCache::default())),
             layout_probe: None,
+        }
+    }
+
+    pub fn set_session_context_tokens(
+        &mut self,
+        tokens: Option<u64>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.session_context_tokens != tokens {
+            self.session_context_tokens = tokens;
+            cx.notify();
+        }
+    }
+
+    pub fn dismiss_compact_suggestion(&mut self, cx: &mut Context<Self>) {
+        if let Some(sid) = self.session_id.clone() {
+            record_dismissed_compact_session(
+                &mut self.compact_suggestion_dismissed_sessions,
+                sid,
+            );
+            cx.notify();
         }
     }
 
@@ -4864,6 +4896,42 @@ impl Render for ThreadPane {
             );
         }
 
+        let is_turn_active = self.sending() || can_interrupt_session(&self.session_status);
+        let compact_dismissed = self.session_id.as_deref().is_some_and(|sid| {
+            self.compact_suggestion_dismissed_sessions
+                .iter()
+                .any(|dismissed| dismissed == sid)
+        });
+        if !self.new_task_draft
+            && self.session_id.is_some()
+            && should_show_compact_suggestion(
+                is_turn_active,
+                self.session_context_tokens,
+                compact_dismissed,
+            )
+            && let Some(tokens) = self.session_context_tokens
+        {
+            let on_new_task_click = self.on_open_new_session.clone();
+            let card = render_idle_compact_suggestion_card(
+                tokens,
+                *palette,
+                cx.listener(move |_this, _, _, _cx| {
+                    (on_new_task_click)();
+                }),
+                cx.listener(|this, _, _, cx| {
+                    this.dismiss_compact_suggestion(cx);
+                }),
+            );
+            root = root.child(
+                div()
+                    .w_full()
+                    .flex_shrink_0()
+                    .pt_2()
+                    .bg(rgb(palette.bg))
+                    .child(centered_reading_row(card)),
+            );
+        }
+
         let mut out = root.child(
             div()
                 .w_full()
@@ -6668,6 +6736,125 @@ impl ThreadTurnProgressTracker {
     }
 }
 
+pub const LONG_CONTEXT_COMPACT_THRESHOLD_TOKENS: u64 = 150_000;
+const MAX_DISMISSED_COMPACT_SESSIONS: usize = 64;
+
+fn record_dismissed_compact_session(
+    dismissed: &mut std::collections::VecDeque<String>,
+    session_id: String,
+) {
+    dismissed.retain(|existing| existing != &session_id);
+    dismissed.push_back(session_id);
+    while dismissed.len() > MAX_DISMISSED_COMPACT_SESSIONS {
+        dismissed.pop_front();
+    }
+}
+
+pub fn should_show_compact_suggestion(
+    is_turn_active: bool,
+    context_tokens: Option<u64>,
+    dismissed: bool,
+) -> bool {
+    !is_turn_active
+        && !dismissed
+        && context_tokens.is_some_and(|tokens| tokens >= LONG_CONTEXT_COMPACT_THRESHOLD_TOKENS)
+}
+
+pub fn format_context_tokens_korean(tokens: u64) -> String {
+    if tokens >= 1_000_000 {
+        format!("{:.1}M 토큰", tokens as f64 / 1_000_000.0)
+    } else if tokens >= 1_000 {
+        format!("{}K 토큰", tokens / 1_000)
+    } else {
+        format!("{tokens} 토큰")
+    }
+}
+
+pub fn render_idle_compact_suggestion_card(
+    context_tokens: u64,
+    palette: ThemePalette,
+    on_new_task: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    on_dismiss: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Div {
+    let token_badge = format_context_tokens_korean(context_tokens);
+    div()
+        .w_full()
+        .rounded(px(radius::MD))
+        .bg(palette.tint_bg(palette.ember))
+        .border_1()
+        .border_color(palette.tint_border(palette.ember))
+        .px(px(12.0))
+        .py(px(9.0))
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .justify_between()
+        .gap(px(10.0))
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(180.0))
+                .flex()
+                .flex_col()
+                .gap(px(2.0))
+                .child(
+                    div()
+                        .text_size(px(12.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(palette.fg))
+                        .child("컨텍스트가 길어졌습니다 · 대화를 정리해 보세요"),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(rgb(palette.fg3))
+                        .child(format!(
+                            "현재 누적 {token_badge} · 응답 품질을 유지하려면 핵심만 남기고 새 작업으로 이어갈 수 있습니다."
+                        )),
+                ),
+        )
+        .child(
+            div()
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .child(
+                    div()
+                        .id("thread-compact-suggestion-new-task")
+                        .flex_shrink_0()
+                        .whitespace_nowrap()
+                        .px(px(10.0))
+                        .py(px(5.0))
+                        .rounded(px(radius::SM))
+                        .bg(rgb(palette.ember))
+                        .text_size(px(11.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(palette.ember_ink))
+                        .cursor_pointer()
+                        .on_click(on_new_task)
+                        .child("새 작업으로 이어가기"),
+                )
+                .child(
+                    div()
+                        .id("thread-compact-suggestion-dismiss")
+                        .flex_shrink_0()
+                        .whitespace_nowrap()
+                        .px(px(8.0))
+                        .py(px(5.0))
+                        .rounded(px(radius::SM))
+                        .bg(rgb(palette.s2))
+                        .border_1()
+                        .border_color(rgba(palette.line2))
+                        .text_size(px(11.0))
+                        .text_color(rgb(palette.fg2))
+                        .cursor_pointer()
+                        .on_click(on_dismiss)
+                        .child("닫기"),
+                ),
+        )
+}
+
 fn thread_now_epoch_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -7996,5 +8183,32 @@ mod tests {
         }
         assert_eq!(ids.len(), 320);
         assert_eq!(counter.get(), 320);
+    }
+
+    #[test]
+    fn idle_compact_suggestion_triggers_only_when_idle_above_150k_and_not_dismissed() {
+        assert!(!should_show_compact_suggestion(false, None, false));
+        assert!(!should_show_compact_suggestion(false, Some(149_999), false));
+        assert!(should_show_compact_suggestion(
+            false,
+            Some(LONG_CONTEXT_COMPACT_THRESHOLD_TOKENS),
+            false
+        ));
+        assert!(should_show_compact_suggestion(false, Some(220_000), false));
+        assert!(!should_show_compact_suggestion(true, Some(220_000), false));
+        assert!(!should_show_compact_suggestion(false, Some(220_000), true));
+
+        assert_eq!(format_context_tokens_korean(850), "850 토큰");
+        assert_eq!(format_context_tokens_korean(150_000), "150K 토큰");
+        assert_eq!(format_context_tokens_korean(1_250_000), "1.2M 토큰");
+
+        let mut dismissed = std::collections::VecDeque::new();
+        record_dismissed_compact_session(&mut dismissed, "sess-a".to_string());
+        assert!(dismissed.iter().any(|id| id == "sess-a"));
+        assert!(!dismissed.iter().any(|id| id == "sess-b"));
+        for i in 0..70 {
+            record_dismissed_compact_session(&mut dismissed, format!("sess-{i}"));
+        }
+        assert!(dismissed.len() <= MAX_DISMISSED_COMPACT_SESSIONS);
     }
 }

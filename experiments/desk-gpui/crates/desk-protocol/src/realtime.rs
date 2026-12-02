@@ -225,7 +225,7 @@ pub enum RealtimeNotice {
         chain_id: Option<String>,
         state: Option<String>,
         turn_seq: Option<i64>,
-        message: Option<RoomMessage>,
+        message: Option<Box<RoomMessage>>,
     },
     RoomUpdated {
         room_id: String,
@@ -1171,7 +1171,7 @@ fn parse_room_event(event_type: &str, payload: &Value) -> Option<RealtimeNotice>
                     .get("turnSeq")
                     .or_else(|| payload.get("turn_seq"))
                     .and_then(Value::as_i64),
-                message: parsed_message,
+                message: parsed_message.map(Box::new),
             })
         }
         "room.updated" | "room.completed" | "room.halted" | "room.halted_loop"

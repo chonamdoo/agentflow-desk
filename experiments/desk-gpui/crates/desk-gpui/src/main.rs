@@ -403,9 +403,54 @@ fn apply_account_search_action(
     }
 }
 
+fn prompt_context_token_sum(totals: &desk_protocol::TokenCountsSummary) -> u64 {
+    let prompt_side = totals
+        .input_tokens
+        .max(0)
+        .saturating_add(totals.cache_read_tokens.max(0))
+        .saturating_add(totals.cache_write_tokens.max(0)) as u64;
+    if prompt_side > 0 {
+        prompt_side
+    } else {
+        totals.total_tokens.max(0) as u64
+    }
+}
+
+fn estimate_latest_turn_context_tokens(
+    prev: Option<&UsageSessionSummary>,
+    prev_latest: Option<u64>,
+    current: &UsageSessionSummary,
+) -> Option<u64> {
+    if let Some(explicit) = current.latest_turn_context_tokens {
+        return Some(explicit);
+    }
+    let cur_turns = current.turns.max(current.totals.turns).max(0) as u64;
+    let cur_sum = prompt_context_token_sum(&current.totals);
+    if cur_sum == 0 {
+        return None;
+    }
+    if let Some(prev) = prev {
+        let prev_turns = prev.turns.max(prev.totals.turns).max(0) as u64;
+        let prev_sum = prompt_context_token_sum(&prev.totals);
+        if cur_turns > prev_turns && cur_sum >= prev_sum {
+            let delta_turns = cur_turns - prev_turns;
+            let delta_sum = cur_sum - prev_sum;
+            return Some(delta_sum / delta_turns);
+        }
+        if cur_turns == prev_turns
+            && cur_sum == prev_sum
+            && let Some(kept) = prev_latest
+        {
+            return Some(kept);
+        }
+    }
+    Some(cur_sum / cur_turns.max(1))
+}
+
 #[derive(Debug, Default)]
 struct BoundedSessionUsageCache {
     entries: HashMap<String, UsageSessionSummary>,
+    latest_turn_context: HashMap<String, u64>,
     order: VecDeque<String>,
     max_entries: usize,
 }
@@ -414,6 +459,7 @@ impl BoundedSessionUsageCache {
     fn new(max_entries: usize) -> Self {
         Self {
             entries: HashMap::new(),
+            latest_turn_context: HashMap::new(),
             order: VecDeque::new(),
             max_entries: max_entries.max(1),
         }
@@ -423,13 +469,28 @@ impl BoundedSessionUsageCache {
         self.entries.get(session_id)
     }
 
+    fn latest_context_tokens(&self, session_id: &str) -> Option<u64> {
+        self.latest_turn_context.get(session_id).copied()
+    }
+
     fn insert(&mut self, session_id: String, summary: UsageSessionSummary) {
+        let estimated = estimate_latest_turn_context_tokens(
+            self.entries.get(&session_id),
+            self.latest_turn_context.get(&session_id).copied(),
+            &summary,
+        );
         self.order.retain(|id| id != &session_id);
         self.order.push_back(session_id.clone());
+        if let Some(tokens) = estimated {
+            self.latest_turn_context.insert(session_id.clone(), tokens);
+        } else {
+            self.latest_turn_context.remove(&session_id);
+        }
         self.entries.insert(session_id, summary);
         while self.entries.len() > self.max_entries {
             if let Some(oldest) = self.order.pop_front() {
                 self.entries.remove(&oldest);
+                self.latest_turn_context.remove(&oldest);
             } else {
                 break;
             }
@@ -438,6 +499,8 @@ impl BoundedSessionUsageCache {
 
     fn prune_missing(&mut self, valid_ids: &HashSet<String>) {
         self.entries.retain(|id, _| valid_ids.contains(id));
+        self.latest_turn_context
+            .retain(|id, _| valid_ids.contains(id));
         self.order.retain(|id| valid_ids.contains(id));
     }
 }
@@ -2310,6 +2373,9 @@ impl DeskApp {
             let backend_for_room_send_opts = backend.clone();
             let backend_for_room_halt_bot = backend.clone();
             let backend_for_room_card_commit = backend.clone();
+            let backend_for_bot_page = backend.clone();
+            let backend_for_room_page = backend.clone();
+            let backend_for_tool_blob = backend.clone();
             pane.on_refresh_models = Some(Arc::new(move |pid| {
                 backend_for_bots_refresh_models.refresh_provider_models(pid);
             }));
@@ -2339,6 +2405,21 @@ impl DeskApp {
                     },
                     click.bot_id,
                 );
+            }));
+            pane.on_load_bot_messages_page =
+                Some(Arc::new(move |bot_id, conversation_id, before_seq, limit| {
+                    backend_for_bot_page.load_bot_messages_page(
+                        bot_id,
+                        conversation_id,
+                        before_seq,
+                        limit,
+                    );
+                }));
+            pane.on_load_room_messages_page = Some(Arc::new(move |room_id, before_seq, limit| {
+                backend_for_room_page.load_room_messages_page(room_id, before_seq, limit);
+            }));
+            pane.on_load_tool_output_blob = Some(Arc::new(move |blob_id| {
+                backend_for_tool_blob.load_tool_output_blob(blob_id);
             }));
             pane
         });
@@ -6311,6 +6392,31 @@ impl DeskApp {
                 }
                 cx.notify();
             }
+            BackendMsg::RoomMessagesPageLoaded {
+                room_id,
+                before_seq,
+                result,
+            } => {
+                match result {
+                    Ok(page) => {
+                        self.bots_pane.update(cx, |pane, cx| {
+                            pane.apply_room_messages_page(&room_id, before_seq.as_deref(), *page, cx);
+                        });
+                    }
+                    Err(err) => {
+                        let friendly = crate::bots_pane::humanize_history_page_error(&err);
+                        self.bots_pane.update(cx, |pane, cx| {
+                            pane.set_room_messages_page_load_failed(
+                                &room_id,
+                                before_seq.as_deref(),
+                                cx,
+                            );
+                            pane.set_error(Some(friendly), cx);
+                        });
+                    }
+                }
+                cx.notify();
+            }
             BackendMsg::RoomCardCommitted {
                 card_id,
                 fallback_bot_id,
@@ -7471,6 +7577,52 @@ impl DeskApp {
                 self.bots_pane.update(cx, |pane, cx| {
                     pane.set_messages(&bot_id, requested_at, messages, cx)
                 });
+            }
+            BackendMsg::BotMessagesPageLoaded {
+                bot_id,
+                before_seq,
+                requested_at,
+                result,
+            } => match result {
+                Ok(page) => {
+                    let has_more = page.has_more;
+                    let next_before_seq = page.next_before_seq;
+                    let messages: Vec<BotChatMessageView> = page
+                        .messages
+                        .into_iter()
+                        .map(bot_chat_msg_to_view)
+                        .collect();
+                    self.bots_pane.update(cx, |pane, cx| {
+                        pane.apply_bot_messages_page(
+                            &bot_id,
+                            crate::bots_pane::BotMessagesPageUpdate {
+                                requested_at,
+                                before_seq,
+                                messages,
+                                has_more,
+                                next_before_seq,
+                            },
+                            cx,
+                        );
+                    });
+                }
+                Err(err) => {
+                    let friendly = crate::bots_pane::humanize_history_page_error(&err);
+                    self.bots_pane.update(cx, |pane, cx| {
+                        pane.set_bot_messages_page_load_failed(
+                            &bot_id,
+                            before_seq.as_deref(),
+                            cx,
+                        );
+                        pane.set_error(Some(friendly), cx);
+                    });
+                }
+            },
+            BackendMsg::ToolOutputBlobLoaded { blob_id, result } => {
+                self.bots_pane.update(cx, |pane, cx| {
+                    pane.set_tool_output_blob_result(blob_id, result.map(|blob| *blob), cx);
+                });
+                cx.notify();
             }
             BackendMsg::BotBrowserCapabilities {
                 bot_id,
@@ -8636,6 +8788,7 @@ impl DeskApp {
                 {
                     self.status_bar_session_usage_cache
                         .insert(session_id.clone(), summary.clone());
+                    self.sync_thread_context_tokens(cx);
                 }
                 self.reports_pane.update(cx, |pane, cx| {
                     pane.apply_session_usage_result(
@@ -8662,6 +8815,7 @@ impl DeskApp {
                 if let Ok(summary) = result {
                     self.status_bar_session_usage_cache
                         .insert(session_id, summary);
+                    self.sync_thread_context_tokens(cx);
                     cx.notify();
                 }
             }
@@ -9532,6 +9686,11 @@ fn bot_chat_msg_to_view(msg: BotChatMessage) -> BotChatMessageView {
         created_label,
         work_titles,
         tool_events,
+        page_seq: msg.page_seq,
+        content_revision: msg.content_revision,
+        tool_output_blob_id: msg.tool_output_blob_id,
+        truncated: msg.truncated,
+        local_stream_active: false,
     }
 }
 
@@ -9599,6 +9758,17 @@ impl DeskApp {
         });
         self.bots_pane.update(cx, |pane, _| {
             pane.workspace_root = project_workspace_root;
+        });
+        self.sync_thread_context_tokens(cx);
+    }
+
+    fn sync_thread_context_tokens(&self, cx: &mut Context<Self>) {
+        let tokens = self
+            .active_session_id
+            .as_deref()
+            .and_then(|sid| self.status_bar_session_usage_cache.latest_context_tokens(sid));
+        self.thread_pane.update(cx, |pane, cx| {
+            pane.set_session_context_tokens(tokens, cx);
         });
     }
 
@@ -16265,6 +16435,7 @@ mod tests {
                 ..Default::default()
             },
             turns: 4,
+            latest_turn_context_tokens: None,
         };
         let today_usage = TokenCountsSummary {
             total_tokens: 1_250_000,
@@ -16453,6 +16624,79 @@ mod tests {
         assert!(usage_cache.get("s-1").is_none());
         assert!(usage_cache.get("s-2").is_some());
         assert!(usage_cache.get("s-4").is_some());
+
+        let mut ctx_cache = BoundedSessionUsageCache::new(8);
+        ctx_cache.insert(
+            "ten-short-turns".to_string(),
+            UsageSessionSummary {
+                session_id: "ten-short-turns".to_string(),
+                totals: TokenCountsSummary {
+                    input_tokens: 100_000,
+                    cache_read_tokens: 200_000,
+                    output_tokens: 40_000,
+                    total_tokens: 340_000,
+                    turns: 10,
+                    ..Default::default()
+                },
+                turns: 10,
+                latest_turn_context_tokens: None,
+            },
+        );
+        let ten_turn_ctx = ctx_cache.latest_context_tokens("ten-short-turns");
+        assert_eq!(ten_turn_ctx, Some(30_000));
+        assert!(!thread_pane::should_show_compact_suggestion(
+            false,
+            ten_turn_ctx,
+            false
+        ));
+
+        ctx_cache.insert(
+            "single-large-turn".to_string(),
+            UsageSessionSummary {
+                session_id: "single-large-turn".to_string(),
+                totals: TokenCountsSummary {
+                    input_tokens: 40_000,
+                    cache_read_tokens: 125_000,
+                    output_tokens: 2_000,
+                    total_tokens: 167_000,
+                    turns: 1,
+                    ..Default::default()
+                },
+                turns: 1,
+                latest_turn_context_tokens: None,
+            },
+        );
+        let single_turn_ctx = ctx_cache.latest_context_tokens("single-large-turn");
+        assert_eq!(single_turn_ctx, Some(165_000));
+        assert!(thread_pane::should_show_compact_suggestion(
+            false,
+            single_turn_ctx,
+            false
+        ));
+
+        ctx_cache.insert(
+            "ten-short-turns".to_string(),
+            UsageSessionSummary {
+                session_id: "ten-short-turns".to_string(),
+                totals: TokenCountsSummary {
+                    input_tokens: 160_000,
+                    cache_read_tokens: 300_000,
+                    output_tokens: 45_000,
+                    total_tokens: 505_000,
+                    turns: 11,
+                    ..Default::default()
+                },
+                turns: 11,
+                latest_turn_context_tokens: None,
+            },
+        );
+        let jumped_turn_ctx = ctx_cache.latest_context_tokens("ten-short-turns");
+        assert_eq!(jumped_turn_ctx, Some(160_000));
+        assert!(thread_pane::should_show_compact_suggestion(
+            false,
+            jumped_turn_ctx,
+            false
+        ));
 
         let mut verdicts = HashMap::new();
         for i in 0..(MAX_QA_VERDICTS_CACHE_ENTRIES + 20) {

@@ -112,13 +112,14 @@ pub use bots::{
     BotCapability, BotCapabilityInput, BotChatMessage, BotChatSendRequest, BotChatSendResponse,
     BotChatWorkRef, BotDeliverableSummary, BotDetail, BotEphemeralSession, BotGuard,
     BotImportPreviewMeta, BotImportPreviewResponse, BotIntegrationAuthKind, BotIntegrationRecord,
-    BotIntegrationsResponse, BotLinkPreviewRequest, BotMemoryNote,
+    BotIntegrationsResponse, BotLinkPreviewRequest, BotMemoryNote, BotMessagesPage,
     BotPatchRequest, BotProviderBinding, BotProviderPreference, BotRoutineSummary, BotRunRequest,
     BotRunSummary, BotSummary, BotTemplateBundledSkill, BotTemplateCategory,
     BotTemplateIntegration, BotTemplateListing, BotTemplatePreviewRequest,
     BotTemplatePreviewResponse, BotTemplateTrigger, BotTemplatesResponse, BotUsageSummary,
     BotVaultCredentialRef, BotsStatus, CommitPackInstallRequest, CommitPackInstallResponse,
     CreateBotRequest, CreateBotRoutineRequest, CreateInstallApprovalRequest,
+    ToolOutputBlobResponse, merge_bot_chat_messages_preserving_revision, should_replace_bot_message,
     ForcedInstallDefaults, ImportBundleFile, InstallApprovalApproveResponse,
     InstallApprovalCreateResponse, InstallApprovalRecord, InstallIntentPreview,
     InstallLossReport, InstallPackPreviewPayload, InstallPreviewFinding, McpSlotMapping,
@@ -238,8 +239,8 @@ pub use resilience::{
 pub use rooms::{
     AdvanceRoomRequest, CommitRoomCardRequest, CreateRoomRequest, RoomActionKind,
     RoomActionProposalOption, RoomCardCommitResult, RoomDetail, RoomMemberRef, RoomMessage,
-    RoomMode, RoomOwnerCard, RoomOwnerCardStatus, RoomSendMode, RoomSummary,
-    SendRoomMessageRequest, UpdateRoomRequest,
+    RoomMessagesPage, RoomMode, RoomOwnerCard, RoomOwnerCardStatus, RoomSendMode, RoomSummary,
+    SendRoomMessageRequest, UpdateRoomRequest, merge_room_messages_page,
 };
 pub use routine_framing::{
     ALLOWED_IMAGE_MIMES, FIRING_FRAME, MOST_PARTS, OpenPart, SanitizedAttachmentPart,

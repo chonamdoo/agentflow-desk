@@ -103,6 +103,8 @@ pub struct RoomMessage {
     pub content: String,
     pub hop: Option<u32>,
     pub turn_seq: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seq_order: Option<i64>,
     pub handoff_to: Option<String>,
     pub handoff_summary: Option<String>,
     pub in_room_handoff: bool,
@@ -112,6 +114,10 @@ pub struct RoomMessage {
     pub status: Option<String>,
     pub tool_events: Vec<Value>,
     pub created_at: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_output_blob_id: Option<String>,
+    #[serde(default)]
+    pub truncated: bool,
 }
 
 #[derive(Deserialize)]
@@ -171,6 +177,10 @@ struct RoomMessageWire {
     tool_calls: Vec<Value>,
     #[serde(default)]
     created_at: Option<Value>,
+    #[serde(default, alias = "blobRef")]
+    tool_output_blob_id: Option<String>,
+    #[serde(default, deserialize_with = "null_as_default")]
+    truncated: bool,
 }
 
 impl<'de> Deserialize<'de> for RoomMessage {
@@ -208,6 +218,7 @@ impl<'de> Deserialize<'de> for RoomMessage {
             content,
             hop: raw.hop.or(raw.hop_index),
             turn_seq: raw.turn_seq.or(raw.seq_order),
+            seq_order: raw.seq_order,
             handoff_to: raw.handoff_to,
             handoff_summary: raw.handoff_summary,
             in_room_handoff: raw.in_room_handoff,
@@ -217,11 +228,17 @@ impl<'de> Deserialize<'de> for RoomMessage {
             status: raw.status,
             tool_events,
             created_at: raw.created_at,
+            tool_output_blob_id: raw.tool_output_blob_id,
+            truncated: raw.truncated,
         })
     }
 }
 
 impl RoomMessage {
+    /// Returns the canonical message ordering sequence (`seqOrder`, falling back to `turnSeq`).
+    pub fn effective_seq_order(&self) -> Option<i64> {
+        self.seq_order.or(self.turn_seq)
+    }
     /// Returns `true` when this message was sent by the user/owner.
     pub fn is_user_sender(&self) -> bool {
         matches!(
@@ -477,6 +494,163 @@ impl RoomSendMode {
     }
 }
 
+pub(crate) fn deserialize_opt_cursor_string<'de, D>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let val = Option::<Value>::deserialize(deserializer)?;
+    match val {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(raw)) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(trimmed.to_string()))
+            }
+        }
+        Some(Value::Number(num)) => {
+            if let Some(u) = num.as_u64() {
+                Ok(Some(u.to_string()))
+            } else if let Some(i) = num.as_i64() {
+                if i >= 0 {
+                    Ok(Some(i.to_string()))
+                } else {
+                    Ok(None)
+                }
+            } else {
+                Ok(None)
+            }
+        }
+        Some(_) => Ok(None),
+    }
+}
+
+pub(crate) fn validate_decimal_cursor(raw: &str) -> Result<String, DeskError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(DeskError::InvalidConfig(format!(
+            "beforeSeq cursor must be a non-empty decimal integer: {raw}"
+        )));
+    }
+    Ok(trimmed.to_string())
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RoomMessagesPageWire {
+    #[serde(default)]
+    messages: Option<Vec<RoomMessage>>,
+    #[serde(default)]
+    items: Option<Vec<RoomMessage>>,
+    #[serde(default)]
+    has_more: Option<bool>,
+    #[serde(default)]
+    has_more_before: Option<bool>,
+    #[serde(default, deserialize_with = "deserialize_opt_cursor_string")]
+    next_before_seq: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_opt_cursor_string")]
+    oldest_seq: Option<String>,
+    #[serde(default)]
+    total_count: Option<u64>,
+}
+
+/// Paginated response from `GET /api/bots/rooms/:id/messages`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", from = "RoomMessagesPageWire")]
+pub struct RoomMessagesPage {
+    pub messages: Vec<RoomMessage>,
+    pub has_more: bool,
+    pub next_before_seq: Option<String>,
+    pub total_count: Option<u64>,
+}
+
+impl From<RoomMessagesPageWire> for RoomMessagesPage {
+    fn from(wire: RoomMessagesPageWire) -> Self {
+        let messages = match (wire.messages, wire.items) {
+            (Some(msgs), Some(items)) => {
+                if !msgs.is_empty() || items.is_empty() {
+                    msgs
+                } else {
+                    items
+                }
+            }
+            (Some(msgs), None) => msgs,
+            (None, Some(items)) => items,
+            (None, None) => Vec::new(),
+        };
+        Self {
+            messages,
+            has_more: wire.has_more.or(wire.has_more_before).unwrap_or(false),
+            next_before_seq: wire.next_before_seq.or(wire.oldest_seq),
+            total_count: wire.total_count,
+        }
+    }
+}
+
+fn room_message_sort_key(msg: &RoomMessage) -> (bool, i64, bool, i64, &str) {
+    (
+        msg.seq_order.is_none(),
+        msg.seq_order.unwrap_or(i64::MAX),
+        msg.turn_seq.is_none(),
+        msg.turn_seq.unwrap_or(i64::MAX),
+        msg.message_id.as_str(),
+    )
+}
+
+/// Merges a room messages page into existing messages in chronological order without duplicates.
+/// Returns `(merged_messages, prepended_count)` for scroll-anchor-preserving `ListState::splice`.
+pub fn merge_room_messages_page(
+    existing: &[RoomMessage],
+    incoming: &[RoomMessage],
+) -> (Vec<RoomMessage>, usize) {
+    let first_existing_seq = existing.iter().filter_map(|m| m.seq_order).min();
+    let mut by_id: std::collections::HashMap<String, RoomMessage> =
+        std::collections::HashMap::with_capacity(existing.len() + incoming.len());
+    let mut existing_ids: std::collections::HashSet<String> =
+        std::collections::HashSet::with_capacity(existing.len());
+
+    for msg in existing {
+        existing_ids.insert(msg.message_id.clone());
+        by_id.insert(msg.message_id.clone(), msg.clone());
+    }
+
+    let mut prepended_count = 0usize;
+    for msg in incoming {
+        let is_new = !existing_ids.contains(&msg.message_id) && !by_id.contains_key(&msg.message_id);
+        if is_new
+            && let (Some(in_seq), Some(first_seq)) = (msg.seq_order, first_existing_seq)
+            && in_seq < first_seq
+        {
+            prepended_count += 1;
+        }
+        if let Some(prev) = by_id.get_mut(&msg.message_id) {
+            let keep_prev_content =
+                msg.content.trim().is_empty() && !prev.content.trim().is_empty();
+            let mut next = msg.clone();
+            if keep_prev_content {
+                next.content = prev.content.clone();
+            }
+            if next.seq_order.is_none() {
+                next.seq_order = prev.seq_order;
+            }
+            if next.tool_output_blob_id.is_none() {
+                next.tool_output_blob_id = prev.tool_output_blob_id.clone();
+            }
+            next.truncated = next.truncated || prev.truncated;
+            *prev = next;
+        } else {
+            by_id.insert(msg.message_id.clone(), msg.clone());
+        }
+    }
+
+    let mut merged: Vec<RoomMessage> = by_id.into_values().collect();
+    merged.sort_by(|a, b| room_message_sort_key(a).cmp(&room_message_sort_key(b)));
+    (merged, prepended_count)
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RoomSummary {
@@ -503,6 +677,8 @@ pub struct RoomSummary {
     pub interrupt_requested: bool,
     pub in_room_handoff: bool,
     pub halt_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub has_more_before: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -557,6 +733,8 @@ struct RoomSummaryWire {
     halt_reason: Option<String>,
     #[serde(default)]
     halted_reason: Option<String>,
+    #[serde(default, alias = "hasMore")]
+    has_more_before: Option<bool>,
 }
 
 impl<'de> Deserialize<'de> for RoomSummary {
@@ -589,6 +767,7 @@ impl<'de> Deserialize<'de> for RoomSummary {
             interrupt_requested: raw.interrupt_requested,
             in_room_handoff: raw.in_room_handoff,
             halt_reason: raw.halt_reason.or(raw.halted_reason),
+            has_more_before: raw.has_more_before,
         })
     }
 }
@@ -975,6 +1154,41 @@ impl DeskClient {
             .send_room_request(Method::GET, Some(room_id), &[], None, None)
             .await?;
         Ok(env.into_detail())
+    }
+
+    /// Calls `GET /api/bots/rooms/:roomId/messages?limit=&beforeSeq=` (falling back to `/api/rooms` on 404).
+    pub async fn list_room_messages_page(
+        &self,
+        room_id: &str,
+        before_seq: Option<&str>,
+        limit: usize,
+    ) -> Result<RoomMessagesPage, DeskError> {
+        let clamped_limit = if limit == 0 { 40 } else { limit.clamp(1, 100) };
+        let validated_cursor = match before_seq.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(raw) => Some(validate_decimal_cursor(raw)?),
+            None => None,
+        };
+        let limit_str = clamped_limit.to_string();
+        for (ix, prefix) in ["api/bots/rooms", "api/rooms"].into_iter().enumerate() {
+            let mut url = self.build_room_url(prefix, Some(room_id), &["messages"])?;
+            {
+                let mut pairs = url.query_pairs_mut();
+                pairs.append_pair("limit", &limit_str);
+                if let Some(cursor) = validated_cursor.as_deref() {
+                    pairs.append_pair("beforeSeq", cursor);
+                }
+            }
+            let response = self
+                .authorized_request(Method::GET, url)?
+                .send()
+                .await
+                .map_err(|err| DeskError::Transport(err.to_string()))?;
+            if response.status().as_u16() == 404 && ix == 0 {
+                continue;
+            }
+            return decode_json_response(response).await;
+        }
+        unreachable!("loop returns on final fallback attempt")
     }
 
     /// Calls `POST /api/rooms/:roomId/messages`.
@@ -1488,6 +1702,75 @@ mod tests {
         assert_eq!(
             artifact_parsed.committed_ref.as_deref(),
             Some("docs/research/q4.md")
+        );
+    }
+
+    #[test]
+    fn decodes_room_messages_page_string_and_integer_cursors_and_merges_prepended_rows() {
+        let page_str: RoomMessagesPage = serde_json::from_value(serde_json::json!({
+            "messages": [
+                { "messageId": "m-1", "roomId": "r1", "senderRole": "user", "content": "첫 질문", "seqOrder": 1 },
+                { "messageId": "m-2", "roomId": "r1", "senderRole": "assistant", "content": "응답", "seqOrder": 2 }
+            ],
+            "hasMore": true,
+            "nextBeforeSeq": "1",
+            "totalCount": 52
+        }))
+        .expect("decode string cursor page");
+        assert!(page_str.has_more);
+        assert_eq!(page_str.next_before_seq.as_deref(), Some("1"));
+        assert_eq!(page_str.total_count, Some(52));
+
+        let page_int: RoomMessagesPage = serde_json::from_value(serde_json::json!({
+            "items": [],
+            "hasMoreBefore": true,
+            "oldestSeq": 42
+        }))
+        .expect("decode integer cursor page");
+        assert!(page_int.has_more);
+        assert_eq!(page_int.next_before_seq.as_deref(), Some("42"));
+
+        let existing = vec![
+            RoomMessage {
+                message_id: "m-3".to_string(),
+                room_id: "r1".to_string(),
+                sender_role: "user".to_string(),
+                content: "세 번째".to_string(),
+                seq_order: Some(3),
+                ..Default::default()
+            },
+            RoomMessage {
+                message_id: "m-4".to_string(),
+                room_id: "r1".to_string(),
+                sender_role: "assistant".to_string(),
+                content: "네 번째".to_string(),
+                seq_order: Some(4),
+                ..Default::default()
+            },
+        ];
+        let (merged, prepended) = merge_room_messages_page(&existing, &page_str.messages);
+        assert_eq!(prepended, 2);
+        let ids: Vec<&str> = merged.iter().map(|m| m.message_id.as_str()).collect();
+        assert_eq!(ids, vec!["m-1", "m-2", "m-3", "m-4"]);
+
+        let (deduped, prepended_again) = merge_room_messages_page(&merged, &page_str.messages);
+        assert_eq!(prepended_again, 0);
+        assert_eq!(deduped.len(), 4);
+
+        let optimistic = RoomMessage {
+            message_id: "m-optimistic".to_string(),
+            room_id: "r1".to_string(),
+            sender_role: "user".to_string(),
+            content: "전송 중".to_string(),
+            seq_order: None,
+            turn_seq: None,
+            ..Default::default()
+        };
+        let (with_opt, opt_prepended) = merge_room_messages_page(&merged, &[optimistic]);
+        assert_eq!(opt_prepended, 0);
+        assert_eq!(
+            with_opt.last().map(|m| m.message_id.as_str()),
+            Some("m-optimistic")
         );
     }
 }

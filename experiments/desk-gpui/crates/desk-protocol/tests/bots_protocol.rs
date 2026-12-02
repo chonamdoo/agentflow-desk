@@ -1452,3 +1452,172 @@ async fn delete_bot_sends_percent_encoded_delete_and_maps_errors() {
 
     server.await.unwrap();
 }
+
+#[tokio::test]
+async fn transcript_paging_and_tool_output_blob_round_trip() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let server = tokio::spawn(async move {
+        for _ in 0..3 {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut reader = BufReader::new(&mut stream);
+            let mut request_line = String::new();
+            reader.read_line(&mut request_line).await.unwrap();
+            let parts: Vec<&str> = request_line.split_whitespace().collect();
+            let method = parts[0].to_string();
+            let target = parts[1].to_string();
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).await.unwrap();
+                if line.trim_end_matches(['\r', '\n']).is_empty() {
+                    break;
+                }
+            }
+            let (status, payload) = match (method.as_str(), target.as_str()) {
+                ("GET", "/api/bots/rooms/room-42/messages?limit=40&beforeSeq=100") => (
+                    200,
+                    json!({
+                        "roomId": "room-42",
+                        "messages": [
+                            {
+                                "messageId": "rm-60",
+                                "roomId": "room-42",
+                                "senderBotId": "bot-9",
+                                "senderRole": "assistant",
+                                "content": "이전 방 대화",
+                                "turnSeq": 12,
+                                "seqOrder": 60,
+                                "toolOutputBlobId": "blob-abc",
+                                "truncated": true
+                            }
+                        ],
+                        "items": [
+                            {
+                                "messageId": "rm-60",
+                                "roomId": "room-42",
+                                "senderBotId": "bot-9",
+                                "senderRole": "assistant",
+                                "content": "이전 방 대화",
+                                "turnSeq": 12,
+                                "seqOrder": 60,
+                                "toolOutputBlobId": "blob-abc",
+                                "truncated": true
+                            }
+                        ],
+                        "hasMore": true,
+                        "nextBeforeSeq": "60",
+                        "totalCount": 120
+                    }),
+                ),
+                (
+                    "GET",
+                    "/api/bots/bot-9/messages?limit=40&beforeSeq=50&conversationId=conv-7",
+                ) => (
+                    200,
+                    json!({
+                        "ok": true,
+                        "botId": "bot-9",
+                        "conversationId": "conv-7",
+                        "messages": [
+                            {
+                                "messageId": "bm-49",
+                                "role": "assistant",
+                                "content": "이전 1:1 답변",
+                                "pageSeq": 49,
+                                "contentRevision": 4,
+                                "toolOutputBlobId": "blob-abc",
+                                "truncated": true
+                            }
+                        ],
+                        "items": [
+                            {
+                                "messageId": "bm-49",
+                                "role": "assistant",
+                                "content": "이전 1:1 답변",
+                                "pageSeq": "49",
+                                "contentRevision": 4,
+                                "toolOutputBlobId": "blob-abc",
+                                "truncated": true
+                            }
+                        ],
+                        "hasMore": true,
+                        "nextBeforeSeq": 49
+                    }),
+                ),
+                ("GET", "/api/bots/tool-output/blob-abc") => (
+                    200,
+                    json!({
+                        "blobId": "blob-abc",
+                        "ownerKind": "bot_chat_message",
+                        "ownerId": "bm-49",
+                        "sourceBytes": 120000,
+                        "byteLen": 26,
+                        "storedBytes": 26,
+                        "truncated": false,
+                        "content": "전체 도구 출력 본문",
+                        "bodySha256": "deadbeef",
+                        "createdAt": 1764679000000_i64
+                    }),
+                ),
+                other => (500, json!({ "unexpected": format!("{other:?}") })),
+            };
+            write_json(&mut stream, status, &payload).await.unwrap();
+        }
+    });
+
+    let client = make_client(&format!("http://{addr}"), TEST_TOKEN);
+
+    assert!(
+        client
+            .list_room_messages_page("room-42", Some("not-a-number"), 40)
+            .await
+            .is_err()
+    );
+    assert!(
+        client
+            .list_bot_messages_page("bot-9", None, Some("12;drop"), 40)
+            .await
+            .is_err()
+    );
+    assert!(client.get_tool_output_blob("../secret").await.is_err());
+    assert!(client.get_tool_output_blob("a/b").await.is_err());
+
+    let room_page = client
+        .list_room_messages_page("room-42", Some("100"), 40)
+        .await
+        .unwrap();
+    assert!(room_page.has_more);
+    assert_eq!(room_page.next_before_seq.as_deref(), Some("60"));
+    assert_eq!(room_page.total_count, Some(120));
+    assert_eq!(room_page.messages.len(), 1);
+    assert_eq!(room_page.messages[0].seq_order, Some(60));
+    assert_eq!(
+        room_page.messages[0].tool_output_blob_id.as_deref(),
+        Some("blob-abc")
+    );
+    assert!(room_page.messages[0].truncated);
+
+    let bot_page = client
+        .list_bot_messages_page("bot-9", Some("conv-7"), Some("50"), 40)
+        .await
+        .unwrap();
+    assert!(bot_page.has_more);
+    assert_eq!(bot_page.next_before_seq.as_deref(), Some("49"));
+    assert_eq!(bot_page.messages.len(), 1);
+    assert_eq!(bot_page.messages[0].page_seq.as_deref(), Some("49"));
+    assert_eq!(bot_page.messages[0].content_revision, Some(4));
+    assert_eq!(
+        bot_page.messages[0].tool_output_blob_id.as_deref(),
+        Some("blob-abc")
+    );
+    assert!(bot_page.messages[0].truncated);
+
+    let blob = client.get_tool_output_blob("blob-abc").await.unwrap();
+    assert_eq!(blob.blob_id, "blob-abc");
+    assert_eq!(blob.content, "전체 도구 출력 본문");
+    assert_eq!(blob.byte_len, 26);
+    assert!(!blob.truncated);
+
+    server.await.unwrap();
+}
