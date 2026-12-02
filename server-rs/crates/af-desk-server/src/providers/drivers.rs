@@ -143,6 +143,7 @@ impl ProviderCli {
         for key in &spec.env_remove {
             cmd.env_remove(key);
         }
+        crate::publish_credential::strip_publish_credential_env(&mut cmd);
         cmd.envs(&spec.env)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())

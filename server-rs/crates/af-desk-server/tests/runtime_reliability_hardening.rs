@@ -57,6 +57,7 @@ async fn spawn_test_server(root: &Path, fake_cli: Option<PathBuf>) -> RunningSer
     let cfg = Config {
         host: "127.0.0.1".to_string(),
         port: 0,
+        attach_port: None,
         token: TEST_TOKEN.to_string(),
         host_mode: HostMode::Normal,
         headless_host: true,

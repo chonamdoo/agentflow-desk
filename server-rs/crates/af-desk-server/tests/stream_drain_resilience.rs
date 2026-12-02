@@ -63,6 +63,7 @@ fn make_config(
         migrations_dir: Some(migrations_dir()),
         version: "0.2.3-p0".to_string(),
         instance_id: "p0-stream-drain".to_string(),
+        attach_port: None,
         headless_host: false,
         host_mode,
         resume_cmd: None,

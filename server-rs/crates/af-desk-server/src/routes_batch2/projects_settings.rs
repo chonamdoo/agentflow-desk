@@ -68,7 +68,9 @@ pub async fn handle(
             if let Some(parent) = target_dir.parent() {
                 let _ = fs::create_dir_all(parent);
             }
-            let out = Command::new("git")
+            let mut git_cmd = Command::new("git");
+            crate::publish_credential::strip_publish_credential_env(&mut git_cmd);
+            let out = git_cmd
                 .args(["clone", "--", url, &target_dir.display().to_string()])
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
@@ -195,6 +197,15 @@ pub async fn handle(
                         Ok(v) => v,
                         Err(r) => return Some(*r),
                     };
+                    if body.get("autonomyMode").is_some() || body.get("autonomy_mode").is_some() {
+                        return Some(json_error_opts(
+                            StatusCode::BAD_REQUEST,
+                            "use_autonomy_endpoint",
+                            "Use PUT /api/projects/:id/autonomy to change Dark Factory autonomy mode",
+                            ctx.csp_host,
+                            ctx.skip_csp,
+                        ));
+                    }
                     if let Some(val) = body.get("autonomy") {
                         let valid = val.is_null()
                             || val

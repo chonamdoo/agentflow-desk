@@ -11,7 +11,8 @@ use af_skill_bundle::store::signing::ReleaseEnvelope;
 use af_skill_bundle::store::{ChannelState, ReleaseManifest, SKILL_MD, SkillStore};
 
 use crate::catalog::{
-    PublishedSkillEntry, RpcErr, SkillCatalog, canonical_skill_uri, native_skill_uri,
+    PublishedSkillEntry, PublishedSkillFile, RpcErr, SkillCatalog, canonical_skill_uri,
+    native_skill_uri,
 };
 
 pub const LIST_PAGE_SIZE: usize = 50;
@@ -320,16 +321,29 @@ impl StoreSnapshot<'_> {
 fn legacy_entry(skill: VerifiedSkill) -> Option<PublishedSkillEntry> {
     let raw_text = String::from_utf8(skill.skill_md).ok()?;
     let skill_md = skill.manifest.file(SKILL_MD)?;
+    let uri = canonical_skill_uri(&skill.name, &skill.version);
+    let native_uri = native_skill_uri(&skill.version, &skill.name);
+    let digest = format!("sha256:{}", skill_md.sha256);
+    let files = vec![PublishedSkillFile {
+        rel_path: SKILL_MD.to_string(),
+        uri: uri.clone(),
+        native_uri: native_uri.clone(),
+        mime_type: "text/markdown".to_string(),
+        raw_text: raw_text.clone(),
+        byte_len: skill_md.size,
+        digest: digest.clone(),
+    }];
     Some(PublishedSkillEntry {
-        uri: canonical_skill_uri(&skill.name, &skill.version),
-        native_uri: native_skill_uri(&skill.version, &skill.name),
+        uri,
+        native_uri,
         id: skill.name.clone(),
         version: skill.version,
         name: skill.name,
         description: skill.frontmatter.description,
         raw_text,
         byte_len: skill_md.size,
-        digest: format!("sha256:{}", skill_md.sha256),
+        digest,
         manifest: skill.frontmatter.fields,
+        files,
     })
 }

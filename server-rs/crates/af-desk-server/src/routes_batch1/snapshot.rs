@@ -29,9 +29,15 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
                 let inbox = db.list_inbox(Some("open"), None, 500)?;
                 let accounts = db.list_provider_accounts().unwrap_or_default();
                 let automations_enabled = settings
-                    .get("factory")
-                    .and_then(|f| f.get("automations"))
+                    .get("automations")
+                    .and_then(|a| a.get("enabled"))
                     .and_then(Value::as_bool)
+                    .or_else(|| {
+                        settings
+                            .get("factory")
+                            .and_then(|f| f.get("automations"))
+                            .and_then(Value::as_bool)
+                    })
                     .unwrap_or(false);
                 let automations = if automations_enabled {
                     db.list_automations()?

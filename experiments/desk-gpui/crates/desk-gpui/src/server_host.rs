@@ -10,6 +10,7 @@ use std::sync::{Arc, Once};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use crate::cli::DEFAULT_SERVER_PORT;
 use anyhow::{Context, Result, bail};
 use desk_protocol::{
     DeskClient, DiscoveredDesk, ProcessIdentity, discover_local_desk,
@@ -29,7 +30,6 @@ const LOG_FILENAME: &str = "gpui-server.log";
 const LOG_ROTATE_LIMIT_BYTES: u64 = 5 * 1024 * 1024;
 const LOG_TAIL_MAX_LINES: usize = 40;
 const LOG_TAIL_MAX_BYTES: usize = 4096;
-const DEFAULT_SERVER_PORT: u16 = 4317;
 const PORT_CANDIDATES: [u16; 2] = [DEFAULT_SERVER_PORT, 0];
 
 #[cfg(windows)]
@@ -55,6 +55,7 @@ static BUNDLED_AF_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::Ato
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServerLaunchOptions {
     pub home: Option<PathBuf>,
+    pub port: Option<u16>,
     pub server_entry: Option<PathBuf>,
     pub node_bin: Option<PathBuf>,
     pub autostart: bool,
@@ -64,6 +65,7 @@ impl Default for ServerLaunchOptions {
     fn default() -> Self {
         Self {
             home: None,
+            port: None,
             server_entry: None,
             node_bin: None,
             autostart: true,
@@ -486,6 +488,13 @@ fn resolve_web_dir() -> Option<PathBuf> {
     resolve_web_dir_with(current_exe.as_deref(), current_dir.as_deref())
 }
 
+fn port_candidates_for(opts: &ServerLaunchOptions) -> Vec<u16> {
+    match opts.port {
+        Some(port) => vec![port],
+        None => PORT_CANDIDATES.to_vec(),
+    }
+}
+
 /// Ensures a local AgentFlow Desk server is reachable, reusing an existing server when available
 /// or starting a managed standalone Rust `af-desk-server` (or legacy Node `cli.js` when explicitly
 /// requested via `--server-entry` / `AFDESK_SERVER_ENTRY` ending in `.js`/`.mjs`) when
@@ -521,6 +530,7 @@ pub async fn ensure_local_desk_running(
 
     let explicit_entry = non_empty_path(opts.server_entry.as_deref());
     let env_entry = std::env::var_os("AFDESK_SERVER_ENTRY").map(PathBuf::from);
+    let port_candidates = port_candidates_for(opts);
     if should_use_legacy_node(explicit_entry, env_entry.as_deref()) {
         let node_bin = resolve_node_binary(opts.node_bin.as_deref())?;
         let server_entry = resolve_server_entry(explicit_entry)?;
@@ -530,7 +540,7 @@ pub async fn ensure_local_desk_running(
                 node_bin: &node_bin,
                 server_entry: &server_entry,
             },
-            &PORT_CANDIDATES,
+            &port_candidates,
             STARTUP_TIMEOUT,
             STARTUP_POLL_INTERVAL,
         )
@@ -547,7 +557,7 @@ pub async fn ensure_local_desk_running(
             migrations_dir: migrations_dir.as_deref(),
             web_dir: web_dir.as_deref(),
         },
-        &PORT_CANDIDATES,
+        &port_candidates,
         STARTUP_TIMEOUT,
         STARTUP_POLL_INTERVAL,
     )
@@ -2598,6 +2608,7 @@ mod tests {
         let home = temp_dir("no-autostart");
         let opts = ServerLaunchOptions {
             home: Some(home.clone()),
+            port: None,
             server_entry: None,
             node_bin: None,
             autostart: false,
@@ -3384,6 +3395,58 @@ exit 1
         );
         assert_eq!(fs::read_link(&expected_afx).unwrap(), PathBuf::from("af"));
         assert_eq!(fs::read_to_string(&calls_log).unwrap().lines().count(), 1);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn port_candidates_for_honors_explicit_port_without_primary_fallback() {
+        let explicit = ServerLaunchOptions {
+            port: Some(4517),
+            ..Default::default()
+        };
+        let explicit_candidates = port_candidates_for(&explicit);
+        assert_eq!(explicit_candidates, vec![4517]);
+        assert!(!explicit_candidates.contains(&DEFAULT_SERVER_PORT));
+
+        let ephemeral = ServerLaunchOptions {
+            port: Some(0),
+            ..Default::default()
+        };
+        assert_eq!(port_candidates_for(&ephemeral), vec![0]);
+
+        assert_eq!(
+            port_candidates_for(&ServerLaunchOptions::default()),
+            vec![DEFAULT_SERVER_PORT, 0]
+        );
+    }
+
+    #[tokio::test]
+    async fn ensure_local_desk_running_passes_explicit_port_without_falling_back_to_default() {
+        let root = temp_dir("explicit-port");
+        let home = root.join("home");
+        let fake_server = root.join("af-desk-server");
+        write_executable(
+            &fake_server,
+            "#!/bin/sh\necho \"received_args: $*\" >&2\nexit 7\n",
+        );
+
+        let opts = ServerLaunchOptions {
+            home: Some(home),
+            port: Some(4517),
+            server_entry: Some(fake_server),
+            node_bin: None,
+            autostart: true,
+        };
+        let err = ensure_local_desk_running(&opts)
+            .await
+            .expect_err("fake server exits early");
+        let msg = err.to_string();
+        assert!(msg.contains("--port 4517"), "missing explicit port: {msg}");
+        assert!(
+            !msg.contains(&format!("--port {DEFAULT_SERVER_PORT}")),
+            "must not fall back to primary port: {msg}"
+        );
 
         let _ = fs::remove_dir_all(&root);
     }

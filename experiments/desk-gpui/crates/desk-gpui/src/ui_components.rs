@@ -1,5 +1,7 @@
 #[path = "ui_components/factory_stop.rs"]
 pub(crate) mod factory_stop;
+#[path = "ui_components/self_improvement.rs"]
+pub(crate) mod self_improvement;
 
 use std::ops::Range;
 use std::rc::Rc;

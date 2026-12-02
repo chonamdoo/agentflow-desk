@@ -97,6 +97,7 @@ async fn project_config_schema_and_diagnostics_http_e2e() {
         token: TEST_TOKEN.to_string(),
         version: "0.7.10-684".to_string(),
         host_mode: HostMode::Normal,
+        attach_port: None,
         headless_host: true,
         instance_id: "inst-684".to_string(),
         legacy_upstream: None,

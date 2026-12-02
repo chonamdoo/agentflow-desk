@@ -225,6 +225,7 @@ async fn server_json_only_removed_when_pid_matches_and_never_written_in_strangle
         migrations_dir: Some(migrations_dir()),
         version: "0.7.10-test".to_string(),
         instance_id: "gap-srv-json".to_string(),
+        attach_port: None,
         headless_host: false,
         host_mode: HostMode::Normal,
         resume_cmd: None,
@@ -259,6 +260,7 @@ async fn server_json_only_removed_when_pid_matches_and_never_written_in_strangle
         migrations_dir: Some(migrations_dir()),
         version: "0.7.10-test".to_string(),
         instance_id: "gap-strangler".to_string(),
+        attach_port: None,
         headless_host: false,
         host_mode: HostMode::Normal,
         resume_cmd: None,
@@ -367,6 +369,7 @@ async fn gap_closure_bots_channels_usage_workbench_studios_qa_and_factory() {
         migrations_dir: Some(migrations_dir()),
         version: "0.7.10-test".to_string(),
         instance_id: "gap-inst".to_string(),
+        attach_port: None,
         headless_host: false,
         host_mode: HostMode::Normal,
         resume_cmd: None,
@@ -1196,6 +1199,16 @@ printf '%s\n' '{"result":"Fixture bot reply"}'
     .await;
     assert_eq!(st, StatusCode::BAD_REQUEST);
     assert_eq!(trav_err["error"]["code"], "invalid_path");
+
+    let (st, _) = http_req(
+        port,
+        token,
+        Method::PATCH,
+        "/api/settings",
+        Some(json!({ "factory": { "enabled": true } })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
 
     let (st, f_admit) = http_req(
         port,

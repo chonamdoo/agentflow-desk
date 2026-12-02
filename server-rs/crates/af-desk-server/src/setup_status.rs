@@ -540,6 +540,7 @@ pub(crate) struct CommandRun {
 
 pub(crate) async fn run_cli_command(program: &Path, args: &[&str], env: &SetupProbeEnv) -> CommandRun {
     let mut cmd = Command::new(program);
+    crate::publish_credential::strip_publish_credential_env(&mut cmd);
     cmd.args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())

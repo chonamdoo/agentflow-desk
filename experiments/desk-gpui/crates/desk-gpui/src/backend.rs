@@ -35,7 +35,9 @@ use desk_protocol::{
     QaPlatform, QaRequest, RateLimitsResponse, RealtimeClient, RealtimeHandle, RealtimeNotice,
     RefreshProviderModelsResponse, ResumableSessionEntry, ResumeRecoveryResponse, RoomDetail,
     RoomMemberRef, RoomMessage, RoomProgressEvent, RoomSummary, RuntimeResponse,
-    ScheduleCalendarResponse, SecretsListResponse, SendExecuteRequest, SendRoomMessageRequest,
+    ScheduleCalendarResponse, SecretsListResponse, SelfImprovementProjectState,
+    SelfImprovementProposalExport, SelfImprovementSettings, SendExecuteRequest,
+    SendRoomMessageRequest,
     ServerTranscriptSearchQuery, ServerTranscriptSearchResponse, SessionSnapshot, SessionStatus,
     SetNetworkPasswordRequest, SetNetworkPasswordResponse, SettingsDocument, SetupCompleteResponse,
     SetupLoginCommandResponse, SetupStatusResponse, StartSessionOutcome,
@@ -461,6 +463,23 @@ pub enum BackendMsg {
     UsageLimitsLoaded(u64, u64, Result<RateLimitsResponse, String>),
     UsageRefreshFinished(u64, u64, Result<(), String>),
     FactorySettingsLoaded { connection: u64, request: u64, result: Result<FactorySettings, String> },
+    SelfImprovementSettingsLoaded {
+        connection: u64,
+        request: u64,
+        result: Result<SelfImprovementSettings, String>,
+    },
+    SelfImprovementProjectLoaded {
+        connection: u64,
+        request: u64,
+        project_id: String,
+        result: Result<SelfImprovementProjectState, String>,
+    },
+    SelfImprovementDraftExported {
+        connection: u64,
+        request: u64,
+        project_id: String,
+        result: Result<SelfImprovementProposalExport, String>,
+    },
     ProviderFailoverToast(u64, ProviderFailoverEvent),
     ProviderLimitReached(u64, ProviderLimitReachedNotice),
     ProviderAccountCreated(u64, Result<(), String>),
@@ -741,6 +760,9 @@ pub struct BackendController {
     tailscale_op_gen: Arc<AtomicU64>,
     network_status_gen: Arc<AtomicU64>,
     factory_settings_gen: AtomicU64,
+    self_improvement_settings_gen: AtomicU64,
+    self_improvement_project_gen: AtomicU64,
+    self_improvement_export_gen: AtomicU64,
     settings_order: Mutex<SettingsOrder>,
     quota_requests: QuotaRequests,
     composition_lists: Mutex<CompositionListRequests>,
@@ -839,6 +861,7 @@ pub enum ResolvedConnection {
 fn launch_options_from_args(args: &Args) -> ServerLaunchOptions {
     ServerLaunchOptions {
         home: args.home.clone(),
+        port: args.port,
         server_entry: args.server_entry.clone(),
         node_bin: args.node_bin.clone(),
         autostart: !args.no_autostart,
@@ -971,6 +994,9 @@ impl BackendController {
             tailscale_op_gen,
             network_status_gen,
             factory_settings_gen: AtomicU64::new(0),
+            self_improvement_settings_gen: AtomicU64::new(0),
+            self_improvement_project_gen: AtomicU64::new(0),
+            self_improvement_export_gen: AtomicU64::new(0),
             settings_order: Default::default(),
             quota_requests: Default::default(),
             composition_lists: Default::default(),
@@ -1092,6 +1118,21 @@ impl BackendController {
     pub(crate) fn accepts_factory_settings(&self, connection: u64, request: u64) -> bool {
         connection == self.connection_generation()
             && request == self.factory_settings_gen.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn accepts_self_improvement_settings(&self, connection: u64, request: u64) -> bool {
+        connection == self.connection_generation()
+            && request == self.self_improvement_settings_gen.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn accepts_self_improvement_project(&self, connection: u64, request: u64) -> bool {
+        connection == self.connection_generation()
+            && request == self.self_improvement_project_gen.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn accepts_self_improvement_export(&self, connection: u64, request: u64) -> bool {
+        connection == self.connection_generation()
+            && request == self.self_improvement_export_gen.load(Ordering::Acquire)
     }
 
     pub fn connect_client(&self, client: DeskClient) {
@@ -2138,6 +2179,224 @@ impl BackendController {
             let _ = tx.send(BackendMsg::FactorySettingsLoaded { connection, request, result: res }).await;
         });
         true
+    }
+
+    pub fn refresh_self_improvement_settings(&self) {
+        let connection = self.connection_generation();
+        let Some((client, request, mut turn)) =
+            self.ordered_settings_client(connection, Some(&self.self_improvement_settings_gen))
+        else {
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            turn.wait().await;
+            let res = client
+                .get_self_improvement_settings()
+                .await
+                .map_err(|e| e.to_string());
+            let _ = tx
+                .send(BackendMsg::SelfImprovementSettingsLoaded {
+                    connection,
+                    request,
+                    result: res,
+                })
+                .await;
+        });
+    }
+
+    pub fn update_self_improvement_settings(
+        &self,
+        connection: u64,
+        enabled: Option<bool>,
+        capture_review_lessons: Option<bool>,
+    ) -> bool {
+        let Some((client, request, mut turn)) =
+            self.ordered_settings_client(connection, Some(&self.self_improvement_settings_gen))
+        else {
+            return false;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            turn.wait().await;
+            let res = client
+                .update_self_improvement_settings(enabled, capture_review_lessons)
+                .await
+                .map_err(|e| e.to_string());
+            let _ = tx
+                .send(BackendMsg::SelfImprovementSettingsLoaded {
+                    connection,
+                    request,
+                    result: res,
+                })
+                .await;
+        });
+        true
+    }
+
+    pub fn refresh_self_improvement_project(&self, project_id: String) {
+        let connection = self.connection_generation();
+        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+            return;
+        };
+        let request = self
+            .self_improvement_project_gen
+            .fetch_add(1, Ordering::AcqRel)
+            + 1;
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let res = client
+                .get_self_improvement_state(&project_id)
+                .await
+                .map_err(|e| e.to_string());
+            let _ = tx
+                .send(BackendMsg::SelfImprovementProjectLoaded {
+                    connection,
+                    request,
+                    project_id,
+                    result: res,
+                })
+                .await;
+        });
+    }
+
+    pub fn refresh_self_improvement_proposals(&self, connection: u64, project_id: String) {
+        if self.connection_generation() != connection {
+            return;
+        }
+        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+            return;
+        };
+        let request = self
+            .self_improvement_project_gen
+            .fetch_add(1, Ordering::AcqRel)
+            + 1;
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let res = client
+                .refresh_self_improvement(&project_id)
+                .await
+                .map_err(|e| e.to_string());
+            let _ = tx
+                .send(BackendMsg::SelfImprovementProjectLoaded {
+                    connection,
+                    request,
+                    project_id,
+                    result: res,
+                })
+                .await;
+        });
+    }
+
+    pub fn dismiss_self_improvement_proposal(
+        &self,
+        connection: u64,
+        project_id: String,
+        proposal_id: String,
+    ) {
+        if self.connection_generation() != connection {
+            return;
+        }
+        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+            return;
+        };
+        let request = self
+            .self_improvement_project_gen
+            .fetch_add(1, Ordering::AcqRel)
+            + 1;
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let res = match client
+                .dismiss_self_improvement_proposal(&project_id, &proposal_id)
+                .await
+            {
+                Ok(_) => client
+                    .get_self_improvement_state(&project_id)
+                    .await
+                    .map_err(|e| e.to_string()),
+                Err(e) => Err(e.to_string()),
+            };
+            let _ = tx
+                .send(BackendMsg::SelfImprovementProjectLoaded {
+                    connection,
+                    request,
+                    project_id,
+                    result: res,
+                })
+                .await;
+        });
+    }
+
+    pub fn export_self_improvement_proposal(
+        &self,
+        connection: u64,
+        project_id: String,
+        proposal_id: String,
+    ) {
+        if self.connection_generation() != connection {
+            return;
+        }
+        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+            return;
+        };
+        let request = self
+            .self_improvement_export_gen
+            .fetch_add(1, Ordering::AcqRel)
+            + 1;
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let res = client
+                .export_self_improvement_proposal(&project_id, &proposal_id)
+                .await
+                .map_err(|e| e.to_string());
+            let _ = tx
+                .send(BackendMsg::SelfImprovementDraftExported {
+                    connection,
+                    request,
+                    project_id,
+                    result: res,
+                })
+                .await;
+        });
+    }
+
+    pub fn forget_self_improvement_lesson(
+        &self,
+        connection: u64,
+        project_id: String,
+        lesson_id: String,
+    ) {
+        if self.connection_generation() != connection {
+            return;
+        }
+        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+            return;
+        };
+        let request = self
+            .self_improvement_project_gen
+            .fetch_add(1, Ordering::AcqRel)
+            + 1;
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let res = match client
+                .delete_self_improvement_lesson(&project_id, &lesson_id)
+                .await
+            {
+                Ok(_) => client
+                    .get_self_improvement_state(&project_id)
+                    .await
+                    .map_err(|e| e.to_string()),
+                Err(e) => Err(e.to_string()),
+            };
+            let _ = tx
+                .send(BackendMsg::SelfImprovementProjectLoaded {
+                    connection,
+                    request,
+                    project_id,
+                    result: res,
+                })
+                .await;
+        });
     }
 
 
@@ -8989,5 +9248,36 @@ Idle: 2
             }
             _ => panic!("expected AgentConfigCliSynced"),
         }
+    }
+
+    #[test]
+    fn self_improvement_project_and_export_reject_stale_connection_and_request() {
+        let rt = Arc::new(
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("rt"),
+        );
+        let (tx, _rx) = async_channel::bounded(8);
+        let backend = BackendController::new(rt, tx);
+
+        let conn1 = backend.connection_generation();
+        let p_req1 = backend.self_improvement_project_gen.fetch_add(1, Ordering::AcqRel) + 1;
+        let e_req1 = backend.self_improvement_export_gen.fetch_add(1, Ordering::AcqRel) + 1;
+        assert!(backend.accepts_self_improvement_project(conn1, p_req1));
+        assert!(backend.accepts_self_improvement_export(conn1, e_req1));
+
+        let p_req2 = backend.self_improvement_project_gen.fetch_add(1, Ordering::AcqRel) + 1;
+        let e_req2 = backend.self_improvement_export_gen.fetch_add(1, Ordering::AcqRel) + 1;
+        assert!(!backend.accepts_self_improvement_project(conn1, p_req1));
+        assert!(backend.accepts_self_improvement_project(conn1, p_req2));
+        assert!(!backend.accepts_self_improvement_export(conn1, e_req1));
+        assert!(backend.accepts_self_improvement_export(conn1, e_req2));
+
+        let conn2 = backend.realtime_gen.fetch_add(1, Ordering::AcqRel) + 1;
+        assert!(!backend.accepts_self_improvement_project(conn1, p_req2));
+        assert!(backend.accepts_self_improvement_project(conn2, p_req2));
+        assert!(!backend.accepts_self_improvement_export(conn1, e_req2));
+        assert!(backend.accepts_self_improvement_export(conn2, e_req2));
     }
 }

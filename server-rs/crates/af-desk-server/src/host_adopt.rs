@@ -1,0 +1,2420 @@
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::fmt;
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+
+use af_desk_db::rusqlite::{Connection, OpenFlags, OptionalExtension, params};
+use chrono::{DateTime, Duration as ChronoDuration, SecondsFormat, Utc};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+use crate::config::{HostMode, LOCK_HOME_ENV_VAR, paths_refer_to_same_dir, trim_ecma_whitespace};
+use crate::lock::DeskServerLock;
+
+const BOT_RUNTIME_STATE_FILENAME: &str = "bot-runtime-state.json";
+const AGENTFLOW_DB_FILENAME: &str = "agentflow.db";
+const INSTALL_TOKEN_FILENAME: &str = "install-token";
+const REMOTE_ACCESS_FILENAME: &str = "remote-access.json";
+const SERVER_JSON_FILENAME: &str = "server.json";
+const SQLITE_HEADER_MAGIC: &[u8; 16] = b"SQLite format 3\0";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostAdoptErrorCode {
+    ServerLockHeld,
+    GlobalHoldNotDrained,
+    AdoptStagingFailed,
+    AdoptVerificationFailed,
+}
+
+impl HostAdoptErrorCode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ServerLockHeld => "server_lock_held",
+            Self::GlobalHoldNotDrained => "global_hold_not_drained",
+            Self::AdoptStagingFailed => "adopt_staging_failed",
+            Self::AdoptVerificationFailed => "adopt_verification_failed",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct HostAdoptError {
+    pub code: HostAdoptErrorCode,
+    pub message: String,
+}
+
+impl HostAdoptError {
+    pub fn new(code: HostAdoptErrorCode, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+        }
+    }
+}
+
+impl fmt::Display for HostAdoptError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.message)
+    }
+}
+
+impl std::error::Error for HostAdoptError {}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdoptGlobalHold {
+    pub mode: Option<String>,
+    pub drained: Option<bool>,
+}
+
+pub type ModeWriter = Box<dyn FnOnce(HostMode) -> Result<(), String> + Send>;
+pub type StageCommitHook = Box<dyn FnOnce(&Path) -> Result<(), String> + Send>;
+
+pub struct AdoptRestoredHostOptions {
+    pub home_dir: PathBuf,
+    pub lock_home: Option<PathBuf>,
+    pub global_hold: Option<AdoptGlobalHold>,
+    pub mode_file: Option<PathBuf>,
+    pub write_mode: Option<ModeWriter>,
+    pub min_policy_epochs: BTreeMap<String, i64>,
+    pub min_estop_active: bool,
+    pub min_estop_epoch: i64,
+    pub now_ms: Option<i64>,
+    pub on_before_stage_commit: Option<StageCommitHook>,
+}
+
+impl AdoptRestoredHostOptions {
+    pub fn new(home_dir: PathBuf, global_hold: Option<AdoptGlobalHold>) -> Self {
+        Self {
+            home_dir,
+            lock_home: None,
+            global_hold,
+            mode_file: None,
+            write_mode: None,
+            min_policy_epochs: BTreeMap::new(),
+            min_estop_active: false,
+            min_estop_epoch: 0,
+            now_ms: None,
+            on_before_stage_commit: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SqliteRestoreSanitizationReport {
+    pub sanitized_desk_db: bool,
+    pub bumped_bot_epochs: BTreeMap<String, i64>,
+    pub bumped_room_epochs: BTreeMap<String, i64>,
+    pub voided_approvals: u64,
+    pub voided_tickets: u64,
+    pub uncertain_vault_uses: u64,
+    pub paused_routines: u64,
+    pub estopped_runs: u64,
+    pub uncertain_run_steps: u64,
+    pub cancelled_delegations: u64,
+    pub estopped_rooms: u64,
+    pub halted_room_chains: u64,
+    pub saturated_guard_ledgers: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QaAdoptSanitizationReport {
+    pub unknown_attempts: u64,
+    pub cleared_leases: u64,
+    pub voided_requests: u64,
+    pub revoked_nodes: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AdoptRestoredHostResult {
+    pub ok: bool,
+    pub mode: HostMode,
+    pub db_path: PathBuf,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sqlite_sanitization: Option<SqliteRestoreSanitizationReport>,
+    pub qa_sanitization: QaAdoptSanitizationReport,
+    pub install_token_reissued: bool,
+    pub runner_token_reissued: bool,
+    pub sessions_wiped: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub remote_access_reset_backup: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RestoreSafetyBot {
+    pub bot_id: String,
+    pub policy_epoch: i64,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RestoreSafetyRecord {
+    pub status: String,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RestoreSafetySnapshot {
+    #[serde(default)]
+    pub bots: Vec<RestoreSafetyBot>,
+    #[serde(default)]
+    pub approvals: Vec<RestoreSafetyRecord>,
+    #[serde(default)]
+    pub tickets: Vec<RestoreSafetyRecord>,
+    #[serde(default)]
+    pub vault_uses: Vec<RestoreSafetyRecord>,
+    #[serde(default)]
+    pub routines: Vec<RestoreSafetyRecord>,
+}
+
+pub fn apply_post_restore_safety_state(
+    snapshot: RestoreSafetySnapshot,
+    live_policy_epochs: &BTreeMap<String, i64>,
+) -> Result<RestoreSafetySnapshot, HostAdoptError> {
+    for (bot_id, epoch) in live_policy_epochs {
+        if *epoch < 0 {
+            return Err(HostAdoptError::new(
+                HostAdoptErrorCode::AdoptStagingFailed,
+                format!("Invalid policy epoch for {bot_id}: {epoch}"),
+            ));
+        }
+    }
+
+    let bots = snapshot
+        .bots
+        .into_iter()
+        .map(|mut bot| {
+            let live_epoch = live_policy_epochs.get(&bot.bot_id).copied().unwrap_or(0);
+            bot.policy_epoch = bot.policy_epoch.max(live_epoch) + 1;
+            bot
+        })
+        .collect();
+
+    let approvals = snapshot
+        .approvals
+        .into_iter()
+        .map(|mut rec| {
+            if rec.status == "pending" {
+                rec.status = "void".to_string();
+            }
+            rec
+        })
+        .collect();
+
+    let tickets = snapshot
+        .tickets
+        .into_iter()
+        .map(|mut rec| {
+            if rec.status == "pending" {
+                rec.status = "void".to_string();
+            }
+            rec
+        })
+        .collect();
+
+    let vault_uses = snapshot
+        .vault_uses
+        .into_iter()
+        .map(|mut rec| {
+            if rec.status == "pending" || rec.status == "claimed" {
+                rec.status = "uncertain".to_string();
+            }
+            rec
+        })
+        .collect();
+
+    let routines = snapshot
+        .routines
+        .into_iter()
+        .map(|mut rec| {
+            rec.status = "paused".to_string();
+            rec
+        })
+        .collect();
+
+    Ok(RestoreSafetySnapshot {
+        bots,
+        approvals,
+        tickets,
+        vault_uses,
+        routines,
+    })
+}
+
+pub fn assert_global_hold_drained(hold: Option<&AdoptGlobalHold>) -> Result<(), HostAdoptError> {
+    match hold {
+        Some(h) if h.mode.as_deref() == Some("pause") && h.drained == Some(true) => Ok(()),
+        other => {
+            let mode = other.and_then(|h| h.mode.as_deref()).unwrap_or("null");
+            let drained = other
+                .and_then(|h| h.drained)
+                .map(|b| b.to_string())
+                .unwrap_or_else(|| "null".to_string());
+            Err(HostAdoptError::new(
+                HostAdoptErrorCode::GlobalHoldNotDrained,
+                format!(
+                    "Refusing host adopt: global hold must be {{ mode: \"pause\", drained: true }} (got mode={mode}, drained={drained})"
+                ),
+            ))
+        }
+    }
+}
+
+struct StageDirGuard {
+    path: PathBuf,
+}
+
+impl StageDirGuard {
+    fn create(parent: &Path) -> Result<Self, HostAdoptError> {
+        let name = format!(".af-adopt-stage-{}-{}", std::process::id(), Uuid::new_v4());
+        let path = parent.join(name);
+        fs::create_dir(&path).map_err(|err| {
+            HostAdoptError::new(
+                HostAdoptErrorCode::AdoptStagingFailed,
+                format!("Failed to create adopt staging directory: {err}"),
+            )
+        })?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if let Err(err) = fs::set_permissions(&path, fs::Permissions::from_mode(0o700)) {
+                let _ = fs::remove_dir_all(&path);
+                return Err(HostAdoptError::new(
+                    HostAdoptErrorCode::AdoptStagingFailed,
+                    format!(
+                        "Failed to set permissions on adopt staging directory '{}': {err}",
+                        path.display()
+                    ),
+                ));
+            }
+        }
+        Ok(Self { path })
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for StageDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+#[derive(Default)]
+struct DbSafetySnapshot {
+    epochs: BTreeMap<String, i64>,
+    estop_active: bool,
+    estop_epoch: i64,
+}
+
+fn absolutize_dir(path: &Path) -> PathBuf {
+    if path.is_relative() {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(path))
+            .unwrap_or_else(|_| path.to_path_buf())
+    } else {
+        path.to_path_buf()
+    }
+}
+
+pub fn resolve_adopt_lock_home(explicit: Option<&Path>, home_dir: &Path) -> PathBuf {
+    if let Some(dir) = explicit
+        && !dir.as_os_str().is_empty()
+    {
+        return absolutize_dir(dir);
+    }
+    if let Ok(env_lock) = std::env::var(LOCK_HOME_ENV_VAR) {
+        let trimmed = trim_ecma_whitespace(&env_lock);
+        if !trimmed.is_empty() {
+            return absolutize_dir(Path::new(trimmed));
+        }
+    }
+    absolutize_dir(home_dir)
+}
+
+fn acquire_adopt_locks(
+    abs_lock_home: &Path,
+    abs_home: &Path,
+) -> Result<Vec<DeskServerLock>, HostAdoptError> {
+    let mut locks = Vec::with_capacity(2);
+    let primary = DeskServerLock::acquire(abs_lock_home)
+        .map_err(|err| HostAdoptError::new(HostAdoptErrorCode::ServerLockHeld, err.to_string()))?;
+    locks.push(primary);
+    if !paths_refer_to_same_dir(abs_lock_home, abs_home) {
+        let secondary = DeskServerLock::acquire(abs_home).map_err(|err| {
+            HostAdoptError::new(HostAdoptErrorCode::ServerLockHeld, err.to_string())
+        })?;
+        locks.push(secondary);
+    }
+    Ok(locks)
+}
+
+pub fn adopt_restored_host(
+    opts: AdoptRestoredHostOptions,
+) -> Result<AdoptRestoredHostResult, HostAdoptError> {
+    assert_global_hold_drained(opts.global_hold.as_ref())?;
+
+    let abs_home = absolutize_dir(&opts.home_dir);
+    let abs_lock_home = resolve_adopt_lock_home(opts.lock_home.as_deref(), &abs_home);
+
+    fs::create_dir_all(&abs_home).map_err(|err| {
+        HostAdoptError::new(
+            HostAdoptErrorCode::AdoptStagingFailed,
+            format!(
+                "Failed to prepare home directory '{}': {err}",
+                abs_home.display()
+            ),
+        )
+    })?;
+    if !paths_refer_to_same_dir(&abs_lock_home, &abs_home) {
+        fs::create_dir_all(&abs_lock_home).map_err(|err| {
+            HostAdoptError::new(
+                HostAdoptErrorCode::AdoptStagingFailed,
+                format!(
+                    "Failed to prepare lock home directory '{}': {err}",
+                    abs_lock_home.display()
+                ),
+            )
+        })?;
+    }
+
+    let _locks = acquire_adopt_locks(&abs_lock_home, &abs_home)?;
+
+    let now_dt = opts
+        .now_ms
+        .and_then(DateTime::<Utc>::from_timestamp_millis)
+        .unwrap_or_else(Utc::now);
+    let now_ms = now_dt.timestamp_millis();
+    let now_iso = now_dt.to_rfc3339_opts(SecondsFormat::Millis, true);
+
+    let stage_dir = StageDirGuard::create(&abs_home)?;
+
+    let db_path = abs_home.join(AGENTFLOW_DB_FILENAME);
+    let runtime_state_path = abs_home.join(BOT_RUNTIME_STATE_FILENAME);
+    let token_path = abs_home.join(INSTALL_TOKEN_FILENAME);
+    let runner_lock_path = abs_home.join("runner").join("runner.json");
+    let remote_access_path = abs_home.join(REMOTE_ACCESS_FILENAME);
+    let server_json_path = abs_home.join(SERVER_JSON_FILENAME);
+
+    let pre_state = if db_path.is_file() {
+        read_db_safety_snapshot(&db_path)?
+    } else {
+        DbSafetySnapshot::default()
+    };
+
+    let merged_epochs = merge_epoch_maps(&pre_state.epochs, &opts.min_policy_epochs)?;
+    let merged_estop_active = pre_state.estop_active || opts.min_estop_active;
+    let merged_estop_epoch = pre_state.estop_epoch.max(opts.min_estop_epoch.max(0));
+
+    let staged_runtime_state_path = if runtime_state_path.is_file() {
+        let raw = fs::read_to_string(&runtime_state_path).map_err(|err| {
+            HostAdoptError::new(
+                HostAdoptErrorCode::AdoptStagingFailed,
+                format!("Failed to read {BOT_RUNTIME_STATE_FILENAME}: {err}"),
+            )
+        })?;
+        let parsed: RestoreSafetySnapshot = serde_json::from_str(&raw).map_err(|err| {
+            HostAdoptError::new(
+                HostAdoptErrorCode::AdoptStagingFailed,
+                format!("Invalid {BOT_RUNTIME_STATE_FILENAME}: {err}"),
+            )
+        })?;
+        let sanitized = apply_post_restore_safety_state(parsed, &merged_epochs)?;
+        let encoded = format!(
+            "{}\n",
+            serde_json::to_string_pretty(&sanitized).map_err(|err| {
+                HostAdoptError::new(
+                    HostAdoptErrorCode::AdoptStagingFailed,
+                    format!("Failed to encode sanitized runtime state: {err}"),
+                )
+            })?
+        );
+        let staged_path = stage_dir.path().join(BOT_RUNTIME_STATE_FILENAME);
+        atomic_write_file_durable(&staged_path, encoded.as_bytes(), 0o600)?;
+        Some(staged_path)
+    } else {
+        None
+    };
+
+    let mut sqlite_sanitization = None;
+    let mut qa_sanitization = QaAdoptSanitizationReport::default();
+    let staged_db_path = if db_path.is_file() {
+        let staged_path = stage_dir.path().join(AGENTFLOW_DB_FILENAME);
+        create_sqlite_online_snapshot(&db_path, &staged_path)?;
+        sqlite_sanitization = Some(sanitize_and_verify_restored_desk_db(
+            &staged_path,
+            &merged_epochs,
+            merged_estop_active,
+            merged_estop_epoch,
+            now_ms,
+        )?);
+        qa_sanitization = sanitize_and_verify_qa_tables(&staged_path, &now_iso)?;
+        fsync_file(&staged_path)?;
+        Some(staged_path)
+    } else {
+        None
+    };
+
+    if let Some(hook) = opts.on_before_stage_commit {
+        let target = staged_db_path
+            .as_deref()
+            .unwrap_or_else(|| stage_dir.path());
+        hook(target)
+            .map_err(|msg| HostAdoptError::new(HostAdoptErrorCode::AdoptStagingFailed, msg))?;
+    }
+
+    if let Some(staged_path) = staged_db_path {
+        checkpoint_and_clear_source_db_sidecars(&db_path)?;
+        fs::rename(&staged_path, &db_path).map_err(|err| {
+            HostAdoptError::new(
+                HostAdoptErrorCode::AdoptStagingFailed,
+                format!("Failed to commit staged database: {err}"),
+            )
+        })?;
+        remove_sqlite_sidecars_strict(&db_path)?;
+        fsync_directory(&abs_home)?;
+    }
+
+    if let Some(staged_runtime) = staged_runtime_state_path {
+        fs::rename(&staged_runtime, &runtime_state_path).map_err(|err| {
+            HostAdoptError::new(
+                HostAdoptErrorCode::AdoptStagingFailed,
+                format!("Failed to commit staged runtime state: {err}"),
+            )
+        })?;
+        fsync_directory(&abs_home)?;
+    }
+
+    let fresh_install_token = generate_secure_token()?;
+    atomic_write_file_durable(
+        &token_path,
+        format!("{fresh_install_token}\n").as_bytes(),
+        0o600,
+    )?;
+    reissue_runner_lock_token(&runner_lock_path, &now_iso)?;
+
+    let (sessions_wiped, remote_access_reset_backup) =
+        wipe_remote_access_sessions(&remote_access_path, now_dt)?;
+    let _ = fs::remove_file(&server_json_path);
+
+    if let Some(write_mode) = opts.write_mode {
+        write_mode(HostMode::BootHold)
+            .map_err(|msg| HostAdoptError::new(HostAdoptErrorCode::AdoptStagingFailed, msg))?;
+    } else if let Some(mode_file) = opts.mode_file {
+        atomic_write_file_durable(&mode_file, b"boot-hold\n", 0o644)?;
+    }
+
+    Ok(AdoptRestoredHostResult {
+        ok: true,
+        mode: HostMode::BootHold,
+        db_path,
+        sqlite_sanitization,
+        qa_sanitization,
+        install_token_reissued: true,
+        runner_token_reissued: true,
+        sessions_wiped,
+        remote_access_reset_backup,
+    })
+}
+
+fn merge_epoch_maps(
+    base: &BTreeMap<String, i64>,
+    extra: &BTreeMap<String, i64>,
+) -> Result<BTreeMap<String, i64>, HostAdoptError> {
+    let mut merged = base.clone();
+    for (bot_id, value) in extra {
+        if *value < 0 {
+            return Err(HostAdoptError::new(
+                HostAdoptErrorCode::AdoptStagingFailed,
+                format!("Invalid minPolicyEpochs value for {bot_id}: {value}"),
+            ));
+        }
+        let next = merged.get(bot_id).copied().unwrap_or(0).max(*value);
+        merged.insert(bot_id.clone(), next);
+    }
+    Ok(merged)
+}
+
+fn generate_secure_token() -> Result<String, HostAdoptError> {
+    let mut bytes = [0u8; 32];
+    getrandom::fill(&mut bytes).map_err(|err| {
+        HostAdoptError::new(
+            HostAdoptErrorCode::AdoptStagingFailed,
+            format!("Failed to generate secure token: {err}"),
+        )
+    })?;
+    Ok(encode_hex(&bytes))
+}
+
+fn encode_hex(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+fn fsync_file(path: &Path) -> Result<(), HostAdoptError> {
+    let file = File::open(path).map_err(|err| {
+        HostAdoptError::new(
+            HostAdoptErrorCode::AdoptStagingFailed,
+            format!("Failed to open '{}' for fsync: {err}", path.display()),
+        )
+    })?;
+    file.sync_all().map_err(|err| {
+        HostAdoptError::new(
+            HostAdoptErrorCode::AdoptStagingFailed,
+            format!("Failed to fsync '{}': {err}", path.display()),
+        )
+    })
+}
+
+fn fsync_directory(dir: &Path) -> Result<(), HostAdoptError> {
+    let file = File::open(dir).map_err(|err| {
+        HostAdoptError::new(
+            HostAdoptErrorCode::AdoptStagingFailed,
+            format!(
+                "Failed to open directory '{}' for fsync: {err}",
+                dir.display()
+            ),
+        )
+    })?;
+    if let Err(err) = file.sync_all() {
+        let ignore = matches!(
+            err.raw_os_error(),
+            Some(libc::EINVAL | libc::EBADF | libc::EISDIR)
+        );
+        if !ignore {
+            return Err(HostAdoptError::new(
+                HostAdoptErrorCode::AdoptStagingFailed,
+                format!("Failed to fsync directory '{}': {err}", dir.display()),
+            ));
+        }
+    }
+    Ok(())
+}
+
+pub fn atomic_write_file_durable(
+    target_path: &Path,
+    content: &[u8],
+    mode: u32,
+) -> Result<(), HostAdoptError> {
+    let dir = target_path.parent().unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(dir).map_err(|err| {
+        HostAdoptError::new(
+            HostAdoptErrorCode::AdoptStagingFailed,
+            format!("Failed to create directory '{}': {err}", dir.display()),
+        )
+    })?;
+    let file_name = target_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("file");
+    let tmp_path = dir.join(format!(
+        "{file_name}.adopt-{}-{}.tmp",
+        std::process::id(),
+        Uuid::new_v4()
+    ));
+
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(mode);
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+    #[cfg(not(unix))]
+    let _ = mode;
+
+    let mut file = options.open(&tmp_path).map_err(|err| {
+        HostAdoptError::new(
+            HostAdoptErrorCode::AdoptStagingFailed,
+            format!("Failed to create temp file '{}': {err}", tmp_path.display()),
+        )
+    })?;
+
+    if let Err(err) = file.write_all(content).and_then(|()| file.sync_all()) {
+        drop(file);
+        let _ = fs::remove_file(&tmp_path);
+        return Err(HostAdoptError::new(
+            HostAdoptErrorCode::AdoptStagingFailed,
+            format!("Failed to write temp file '{}': {err}", tmp_path.display()),
+        ));
+    }
+    drop(file);
+
+    if let Err(err) = fs::rename(&tmp_path, target_path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(HostAdoptError::new(
+            HostAdoptErrorCode::AdoptStagingFailed,
+            format!("Failed to commit '{}': {err}", target_path.display()),
+        ));
+    }
+    fsync_directory(dir)
+}
+
+fn remove_sqlite_sidecars_strict(db_path: &Path) -> Result<(), HostAdoptError> {
+    let base = db_path.as_os_str().to_string_lossy();
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let sidecar = PathBuf::from(format!("{base}{suffix}"));
+        if let Err(err) = fs::remove_file(&sidecar)
+            && err.kind() != std::io::ErrorKind::NotFound
+        {
+            return Err(HostAdoptError::new(
+                HostAdoptErrorCode::AdoptStagingFailed,
+                format!(
+                    "Failed to remove SQLite sidecar '{}': {err}",
+                    sidecar.display()
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn checkpoint_and_clear_source_db_sidecars(db_path: &Path) -> Result<(), HostAdoptError> {
+    if db_path.is_file() {
+        let conn = Connection::open(db_path).map_err(sqlite_stage_err)?;
+        conn.execute_batch(
+            "PRAGMA busy_timeout = 5000;
+             PRAGMA wal_checkpoint(TRUNCATE);
+             PRAGMA journal_mode = DELETE;",
+        )
+        .map_err(sqlite_stage_err)?;
+    }
+    remove_sqlite_sidecars_strict(db_path)
+}
+
+fn remove_sqlite_sidecars(db_path: &Path) {
+    let _ = remove_sqlite_sidecars_strict(db_path);
+}
+
+fn verify_sqlite_header(path: &Path) -> Result<(), HostAdoptError> {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+    let mut file = options.open(path).map_err(|err| {
+        HostAdoptError::new(
+            HostAdoptErrorCode::AdoptStagingFailed,
+            format!("Failed to open database '{}': {err}", path.display()),
+        )
+    })?;
+    let meta = file.metadata().map_err(|err| {
+        HostAdoptError::new(
+            HostAdoptErrorCode::AdoptStagingFailed,
+            format!("Failed to stat database '{}': {err}", path.display()),
+        )
+    })?;
+    if !meta.is_file() || meta.len() < SQLITE_HEADER_MAGIC.len() as u64 {
+        return Err(HostAdoptError::new(
+            HostAdoptErrorCode::AdoptVerificationFailed,
+            "Restored database is not a valid SQLite file",
+        ));
+    }
+    let mut header = [0u8; 16];
+    file.read_exact(&mut header).map_err(|err| {
+        HostAdoptError::new(
+            HostAdoptErrorCode::AdoptStagingFailed,
+            format!("Failed to read SQLite header: {err}"),
+        )
+    })?;
+    if &header != SQLITE_HEADER_MAGIC {
+        return Err(HostAdoptError::new(
+            HostAdoptErrorCode::AdoptVerificationFailed,
+            "Restored database header does not match SQLite format",
+        ));
+    }
+    Ok(())
+}
+
+fn create_sqlite_online_snapshot(source_db: &Path, target_db: &Path) -> Result<(), HostAdoptError> {
+    let conn = Connection::open_with_flags(source_db, OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(
+        |err| {
+            HostAdoptError::new(
+                HostAdoptErrorCode::AdoptStagingFailed,
+                format!("Failed to open source database: {err}"),
+            )
+        },
+    )?;
+    conn.execute_batch("PRAGMA busy_timeout = 5000;")
+        .map_err(|err| {
+            HostAdoptError::new(
+                HostAdoptErrorCode::AdoptStagingFailed,
+                format!("Failed to configure source database: {err}"),
+            )
+        })?;
+    let escaped = target_db.to_string_lossy().replace('\'', "''");
+    conn.execute_batch(&format!("VACUUM INTO '{escaped}';"))
+        .map_err(|err| {
+            HostAdoptError::new(
+                HostAdoptErrorCode::AdoptStagingFailed,
+                format!("Failed to snapshot database into staging: {err}"),
+            )
+        })
+}
+
+fn list_sqlite_tables(conn: &Connection) -> Result<HashSet<String>, HostAdoptError> {
+    let mut stmt = conn
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
+        .map_err(sqlite_stage_err)?;
+    let rows = stmt
+        .query_map([], |row| row.get::<_, String>(0))
+        .map_err(sqlite_stage_err)?;
+    let mut tables = HashSet::new();
+    for row in rows {
+        tables.insert(row.map_err(sqlite_stage_err)?);
+    }
+    Ok(tables)
+}
+
+fn list_sqlite_columns(conn: &Connection, table: &str) -> Result<HashSet<String>, HostAdoptError> {
+    let safe_table = table.replace('"', "");
+    let mut stmt = conn
+        .prepare(&format!("PRAGMA table_info(\"{safe_table}\")"))
+        .map_err(sqlite_stage_err)?;
+    let rows = stmt
+        .query_map([], |row| row.get::<_, String>(1))
+        .map_err(sqlite_stage_err)?;
+    let mut cols = HashSet::new();
+    for row in rows {
+        cols.insert(row.map_err(sqlite_stage_err)?);
+    }
+    Ok(cols)
+}
+
+fn require_sqlite_columns(
+    conn: &Connection,
+    table: &str,
+    required: &[&str],
+) -> Result<HashSet<String>, HostAdoptError> {
+    let cols = list_sqlite_columns(conn, table)?;
+    for col in required {
+        if !cols.contains(*col) {
+            return Err(HostAdoptError::new(
+                HostAdoptErrorCode::AdoptVerificationFailed,
+                format!(
+                    "Post-restore sanitization failed closed: table {table} missing required column {col}"
+                ),
+            ));
+        }
+    }
+    Ok(cols)
+}
+
+fn assert_quick_check_ok(conn: &Connection) -> Result<(), HostAdoptError> {
+    let mut stmt = conn
+        .prepare("PRAGMA quick_check")
+        .map_err(sqlite_verify_err)?;
+    let rows: Vec<String> = stmt
+        .query_map([], |row| row.get::<_, String>(0))
+        .map_err(sqlite_verify_err)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(sqlite_verify_err)?;
+    if rows.len() != 1 || rows[0] != "ok" {
+        return Err(HostAdoptError::new(
+            HostAdoptErrorCode::AdoptVerificationFailed,
+            "Restored database failed SQLite PRAGMA quick_check",
+        ));
+    }
+    Ok(())
+}
+
+fn read_db_safety_snapshot(db_path: &Path) -> Result<DbSafetySnapshot, HostAdoptError> {
+    let conn = Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .map_err(sqlite_stage_err)?;
+    conn.execute_batch("PRAGMA busy_timeout = 5000;")
+        .map_err(sqlite_stage_err)?;
+    let tables = list_sqlite_tables(&conn)?;
+    let mut snapshot = DbSafetySnapshot::default();
+
+    if tables.contains("bots") {
+        let mut stmt = conn
+            .prepare("SELECT bot_id, policy_epoch FROM bots")
+            .map_err(sqlite_stage_err)?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+            })
+            .map_err(sqlite_stage_err)?;
+        for row in rows {
+            let (bot_id, epoch) = row.map_err(sqlite_stage_err)?;
+            if epoch >= 0 {
+                let next = snapshot
+                    .epochs
+                    .get(&bot_id)
+                    .copied()
+                    .unwrap_or(0)
+                    .max(epoch);
+                snapshot.epochs.insert(bot_id, next);
+            }
+        }
+    }
+
+    if tables.contains("desk_flags") {
+        let estop: Option<String> = conn
+            .query_row(
+                "SELECT value FROM desk_flags WHERE key = 'estop'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(sqlite_stage_err)?;
+        if estop.as_deref() == Some("1") {
+            snapshot.estop_active = true;
+        }
+        let epoch_raw: Option<String> = conn
+            .query_row(
+                "SELECT value FROM desk_flags WHERE key = 'estop_epoch'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(sqlite_stage_err)?;
+        if let Some(parsed) = epoch_raw.and_then(|s| s.parse::<i64>().ok())
+            && parsed >= 0
+        {
+            snapshot.estop_epoch = snapshot.estop_epoch.max(parsed);
+        }
+    }
+
+    Ok(snapshot)
+}
+
+fn restore_saturation_day_keys(now_ms: i64) -> [String; 3] {
+    let now = DateTime::<Utc>::from_timestamp_millis(now_ms).unwrap_or_else(Utc::now);
+    let yesterday = now - ChronoDuration::days(1);
+    let tomorrow = now + ChronoDuration::days(1);
+    [
+        yesterday.format("%Y-%m-%d").to_string(),
+        now.format("%Y-%m-%d").to_string(),
+        tomorrow.format("%Y-%m-%d").to_string(),
+    ]
+}
+
+struct SanitizationContext<'a> {
+    now_ms: i64,
+    saturation_days: [String; 3],
+    live_epochs: &'a BTreeMap<String, i64>,
+    live_estop_active: bool,
+    live_estop_epoch: i64,
+    unified_next_epochs: BTreeMap<String, i64>,
+    expected_room_epochs: BTreeMap<String, i64>,
+    expected_estop_active: bool,
+    expected_estop_epoch: i64,
+    report: SqliteRestoreSanitizationReport,
+}
+
+fn sanitize_and_verify_restored_desk_db(
+    staged_db_path: &Path,
+    live_epochs: &BTreeMap<String, i64>,
+    live_estop_active: bool,
+    live_estop_epoch: i64,
+    now_ms: i64,
+) -> Result<SqliteRestoreSanitizationReport, HostAdoptError> {
+    verify_sqlite_header(staged_db_path)?;
+
+    let mut ctx = SanitizationContext {
+        now_ms,
+        saturation_days: restore_saturation_day_keys(now_ms),
+        live_epochs,
+        live_estop_active,
+        live_estop_epoch,
+        unified_next_epochs: BTreeMap::new(),
+        expected_room_epochs: BTreeMap::new(),
+        expected_estop_active: live_estop_active,
+        expected_estop_epoch: live_estop_epoch + 1,
+        report: SqliteRestoreSanitizationReport {
+            sanitized_desk_db: true,
+            ..Default::default()
+        },
+    };
+
+    {
+        let conn = Connection::open(staged_db_path).map_err(sqlite_stage_err)?;
+        conn.execute_batch(
+            "PRAGMA foreign_keys = ON;
+             PRAGMA busy_timeout = 5000;
+             PRAGMA journal_mode = DELETE;",
+        )
+        .map_err(sqlite_stage_err)?;
+        assert_quick_check_ok(&conn)?;
+        let tables = list_sqlite_tables(&conn)?;
+
+        conn.execute_batch("BEGIN IMMEDIATE;")
+            .map_err(sqlite_stage_err)?;
+        let tx_res = (|| -> Result<(), HostAdoptError> {
+            sanitize_core_tables(&conn, &tables, &mut ctx)?;
+            sanitize_p45_tables(&conn, &tables, &mut ctx)?;
+            Ok(())
+        })();
+        match tx_res {
+            Ok(()) => {
+                conn.execute_batch("COMMIT;").map_err(sqlite_stage_err)?;
+                let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+            }
+            Err(err) => {
+                let _ = conn.execute_batch("ROLLBACK;");
+                return Err(err);
+            }
+        }
+    }
+
+    remove_sqlite_sidecars(staged_db_path);
+
+    let verify_conn = Connection::open_with_flags(staged_db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .map_err(sqlite_verify_err)?;
+    verify_conn
+        .execute_batch("PRAGMA busy_timeout = 5000;")
+        .map_err(sqlite_verify_err)?;
+    assert_quick_check_ok(&verify_conn)?;
+    let verify_tables = list_sqlite_tables(&verify_conn)?;
+    verify_core_tables_read_only(&verify_conn, &verify_tables, &ctx)?;
+    verify_p45_tables_read_only(&verify_conn, &verify_tables, &ctx)?;
+
+    Ok(ctx.report)
+}
+
+fn sanitize_core_tables(
+    conn: &Connection,
+    tables: &HashSet<String>,
+    ctx: &mut SanitizationContext<'_>,
+) -> Result<(), HostAdoptError> {
+    let mut bot_ids_in_bots = BTreeSet::new();
+    let mut bot_ids_in_ticket_epochs = BTreeSet::new();
+    let mut observed_epochs: BTreeMap<String, i64> = BTreeMap::new();
+
+    if tables.contains("bots") {
+        require_sqlite_columns(conn, "bots", &["bot_id", "policy_epoch"])?;
+        let mut stmt = conn
+            .prepare("SELECT bot_id, policy_epoch FROM bots")
+            .map_err(sqlite_stage_err)?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+            })
+            .map_err(sqlite_stage_err)?;
+        for row in rows {
+            let (bot_id, epoch) = row.map_err(sqlite_stage_err)?;
+            if epoch < 0 {
+                return Err(HostAdoptError::new(
+                    HostAdoptErrorCode::AdoptVerificationFailed,
+                    format!("Invalid bots.policy_epoch for {bot_id}"),
+                ));
+            }
+            bot_ids_in_bots.insert(bot_id.clone());
+            let next = observed_epochs
+                .get(&bot_id)
+                .copied()
+                .unwrap_or(0)
+                .max(epoch);
+            observed_epochs.insert(bot_id, next);
+        }
+    }
+
+    if tables.contains("action_ticket_bot_epochs") {
+        require_sqlite_columns(
+            conn,
+            "action_ticket_bot_epochs",
+            &["bot_id", "policy_epoch"],
+        )?;
+        let mut stmt = conn
+            .prepare("SELECT bot_id, policy_epoch FROM action_ticket_bot_epochs")
+            .map_err(sqlite_stage_err)?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+            })
+            .map_err(sqlite_stage_err)?;
+        for row in rows {
+            let (bot_id, epoch) = row.map_err(sqlite_stage_err)?;
+            if epoch < 0 {
+                return Err(HostAdoptError::new(
+                    HostAdoptErrorCode::AdoptVerificationFailed,
+                    format!("Invalid action_ticket_bot_epochs.policy_epoch for {bot_id}"),
+                ));
+            }
+            bot_ids_in_ticket_epochs.insert(bot_id.clone());
+            let next = observed_epochs
+                .get(&bot_id)
+                .copied()
+                .unwrap_or(0)
+                .max(epoch);
+            observed_epochs.insert(bot_id, next);
+        }
+    }
+
+    for (bot_id, max_backup_epoch) in observed_epochs {
+        let live_epoch = ctx.live_epochs.get(&bot_id).copied().unwrap_or(0);
+        let next_epoch = max_backup_epoch.max(live_epoch) + 1;
+        ctx.unified_next_epochs.insert(bot_id.clone(), next_epoch);
+        ctx.report.bumped_bot_epochs.insert(bot_id, next_epoch);
+    }
+
+    if tables.contains("bots") && !bot_ids_in_bots.is_empty() {
+        let bot_cols = list_sqlite_columns(conn, "bots")?;
+        if bot_cols.contains("updated_at") {
+            let mut stmt = conn
+                .prepare("UPDATE bots SET policy_epoch = ?1, updated_at = ?2 WHERE bot_id = ?3")
+                .map_err(sqlite_stage_err)?;
+            for bot_id in &bot_ids_in_bots {
+                if let Some(&next_epoch) = ctx.unified_next_epochs.get(bot_id) {
+                    stmt.execute(params![next_epoch, ctx.now_ms, bot_id])
+                        .map_err(sqlite_stage_err)?;
+                }
+            }
+        } else {
+            let mut stmt = conn
+                .prepare("UPDATE bots SET policy_epoch = ?1 WHERE bot_id = ?2")
+                .map_err(sqlite_stage_err)?;
+            for bot_id in &bot_ids_in_bots {
+                if let Some(&next_epoch) = ctx.unified_next_epochs.get(bot_id) {
+                    stmt.execute(params![next_epoch, bot_id])
+                        .map_err(sqlite_stage_err)?;
+                }
+            }
+        }
+    }
+
+    if tables.contains("action_ticket_bot_epochs") && !bot_ids_in_ticket_epochs.is_empty() {
+        let mut stmt = conn
+            .prepare("UPDATE action_ticket_bot_epochs SET policy_epoch = ?1 WHERE bot_id = ?2")
+            .map_err(sqlite_stage_err)?;
+        for bot_id in &bot_ids_in_ticket_epochs {
+            if let Some(&next_epoch) = ctx.unified_next_epochs.get(bot_id) {
+                stmt.execute(params![next_epoch, bot_id])
+                    .map_err(sqlite_stage_err)?;
+            }
+        }
+    }
+
+    if tables.contains("bot_guard_ledger") {
+        require_sqlite_columns(
+            conn,
+            "bot_guard_ledger",
+            &["bot_id", "guard", "day_key", "used"],
+        )?;
+        if tables.contains("bot_guards") {
+            require_sqlite_columns(
+                conn,
+                "bot_guards",
+                &["bot_id", "guard", "mode", "daily_cap"],
+            )?;
+            let changed = conn
+                .execute(
+                    "UPDATE bot_guard_ledger
+                     SET used = MAX(
+                       used,
+                       COALESCE(
+                         (SELECT daily_cap FROM bot_guards
+                          WHERE bot_guards.bot_id = bot_guard_ledger.bot_id
+                            AND bot_guards.guard = bot_guard_ledger.guard
+                            AND bot_guards.daily_cap IS NOT NULL),
+                         2147483647
+                       )
+                     )",
+                    [],
+                )
+                .map_err(sqlite_stage_err)?;
+            ctx.report.saturated_guard_ledgers += changed as u64;
+
+            let guards: Vec<(String, String, i64)> = {
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT bot_id, guard, daily_cap FROM bot_guards
+                         WHERE mode = 'daily_allowance' AND daily_cap IS NOT NULL",
+                    )
+                    .map_err(sqlite_stage_err)?;
+                let rows = stmt
+                    .query_map([], |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, i64>(2)?,
+                        ))
+                    })
+                    .map_err(sqlite_stage_err)?;
+                rows.collect::<Result<Vec<_>, _>>()
+                    .map_err(sqlite_stage_err)?
+            };
+            let mut upsert = conn
+                .prepare(
+                    "INSERT INTO bot_guard_ledger (bot_id, guard, day_key, used)
+                     VALUES (?1, ?2, ?3, ?4)
+                     ON CONFLICT(bot_id, guard, day_key)
+                     DO UPDATE SET used = MAX(used, excluded.used)",
+                )
+                .map_err(sqlite_stage_err)?;
+            for (bot_id, guard, cap) in guards {
+                for day_key in &ctx.saturation_days {
+                    let up = upsert
+                        .execute(params![bot_id, guard, day_key, cap])
+                        .map_err(sqlite_stage_err)?;
+                    ctx.report.saturated_guard_ledgers += up as u64;
+                }
+            }
+        } else {
+            let changed = conn
+                .execute(
+                    "UPDATE bot_guard_ledger SET used = MAX(used, 2147483647)",
+                    [],
+                )
+                .map_err(sqlite_stage_err)?;
+            ctx.report.saturated_guard_ledgers += changed as u64;
+        }
+    }
+
+    if tables.contains("bot_approvals") {
+        require_sqlite_columns(conn, "bot_approvals", &["status"])?;
+        let changed = conn
+            .execute(
+                "UPDATE bot_approvals SET status = 'void' WHERE status IN ('pending', 'approved')",
+                [],
+            )
+            .map_err(sqlite_stage_err)?;
+        ctx.report.voided_approvals += changed as u64;
+    }
+
+    if tables.contains("p4_room_approvals") {
+        require_sqlite_columns(conn, "p4_room_approvals", &["status"])?;
+        let changed = conn
+            .execute(
+                "UPDATE p4_room_approvals SET status = 'void' WHERE status = 'approved'",
+                [],
+            )
+            .map_err(sqlite_stage_err)?;
+        ctx.report.voided_approvals += changed as u64;
+    }
+
+    if tables.contains("af_delegation_approvals") {
+        require_sqlite_columns(conn, "af_delegation_approvals", &["consumed_at"])?;
+        let changed = conn
+            .execute(
+                "DELETE FROM af_delegation_approvals WHERE consumed_at IS NULL",
+                [],
+            )
+            .map_err(sqlite_stage_err)?;
+        ctx.report.voided_approvals += changed as u64;
+    }
+
+    if tables.contains("af_delegations") {
+        require_sqlite_columns(conn, "af_delegations", &["status"])?;
+        let changed = conn
+            .execute(
+                "UPDATE af_delegations SET status = 'CANCELLED'
+                 WHERE status NOT IN ('DONE_VERIFIED', 'FAILED', 'CANCELLED')",
+                [],
+            )
+            .map_err(sqlite_stage_err)?;
+        ctx.report.cancelled_delegations += changed as u64;
+    }
+
+    if tables.contains("p4_rooms") {
+        require_sqlite_columns(
+            conn,
+            "p4_rooms",
+            &[
+                "room_id",
+                "state",
+                "policy_epoch",
+                "turn_owner",
+                "turn_deadline",
+                "active_chain_id",
+                "active_turn_body",
+                "active_turn_envelope_xml",
+                "pending_bot_id",
+                "pending_from_bot_id",
+                "pending_delivery_body",
+                "pending_delivery_envelope_xml",
+                "pending_pipeline_targets_json",
+                "pending_pipeline_index",
+                "ingress_queue_json",
+            ],
+        )?;
+        let rooms: Vec<(String, i64)> = {
+            let mut stmt = conn
+                .prepare("SELECT room_id, policy_epoch FROM p4_rooms")
+                .map_err(sqlite_stage_err)?;
+            let rows = stmt
+                .query_map([], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+                })
+                .map_err(sqlite_stage_err)?;
+            rows.collect::<Result<Vec<_>, _>>()
+                .map_err(sqlite_stage_err)?
+        };
+        let mut update_room = conn
+            .prepare(
+                "UPDATE p4_rooms
+                 SET state = 'ESTOPPED',
+                     policy_epoch = ?1,
+                     turn_owner = NULL,
+                     turn_deadline = NULL,
+                     active_chain_id = NULL,
+                     active_turn_body = NULL,
+                     active_turn_envelope_xml = NULL,
+                     pending_bot_id = NULL,
+                     pending_from_bot_id = NULL,
+                     pending_delivery_body = NULL,
+                     pending_delivery_envelope_xml = NULL,
+                     pending_pipeline_targets_json = '[]',
+                     pending_pipeline_index = 0,
+                     ingress_queue_json = '[]'
+                 WHERE room_id = ?2",
+            )
+            .map_err(sqlite_stage_err)?;
+        for (room_id, epoch) in rooms {
+            if epoch < 1 {
+                return Err(HostAdoptError::new(
+                    HostAdoptErrorCode::AdoptVerificationFailed,
+                    format!("Invalid p4_rooms.policy_epoch for {room_id}"),
+                ));
+            }
+            let next_epoch = epoch + 1;
+            ctx.expected_room_epochs.insert(room_id.clone(), next_epoch);
+            ctx.report
+                .bumped_room_epochs
+                .insert(room_id.clone(), next_epoch);
+            let changed = update_room
+                .execute(params![next_epoch, room_id])
+                .map_err(sqlite_stage_err)?;
+            ctx.report.estopped_rooms += changed as u64;
+        }
+    }
+
+    if tables.contains("p4_room_chains") {
+        require_sqlite_columns(conn, "p4_room_chains", &["status"])?;
+        let changed = conn
+            .execute(
+                "UPDATE p4_room_chains SET status = 'halted' WHERE status = 'open'",
+                [],
+            )
+            .map_err(sqlite_stage_err)?;
+        ctx.report.halted_room_chains += changed as u64;
+    }
+
+    if tables.contains("action_ticket_approvals") {
+        require_sqlite_columns(conn, "action_ticket_approvals", &["status"])?;
+        let changed = conn
+            .execute(
+                "UPDATE action_ticket_approvals SET status = 'void' WHERE status = 'pending'",
+                [],
+            )
+            .map_err(sqlite_stage_err)?;
+        ctx.report.voided_approvals += changed as u64;
+    }
+
+    if tables.contains("action_tickets") {
+        require_sqlite_columns(conn, "action_tickets", &["status"])?;
+        let changed = conn
+            .execute(
+                "UPDATE action_tickets SET status = 'void' WHERE status = 'pending'",
+                [],
+            )
+            .map_err(sqlite_stage_err)?;
+        ctx.report.voided_tickets += changed as u64;
+    }
+
+    if tables.contains("bot_runs") {
+        require_sqlite_columns(conn, "bot_runs", &["state"])?;
+        let backup_estop_active = if tables.contains("desk_flags") {
+            conn.query_row(
+                "SELECT value FROM desk_flags WHERE key = 'estop'",
+                [],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(sqlite_stage_err)?
+            .as_deref()
+                == Some("1")
+        } else {
+            false
+        };
+        let effective_estop = ctx.live_estop_active || backup_estop_active;
+        let target_state = if effective_estop {
+            "ESTOPPED"
+        } else {
+            "NEEDS_YOU"
+        };
+        let changed = conn
+            .execute(
+                "UPDATE bot_runs SET state = ?1
+                 WHERE state NOT IN ('DONE','NEEDS_YOU','FAILED','CANCELLED','ESTOPPED','QUIET_SKIP')",
+                params![target_state],
+            )
+            .map_err(sqlite_stage_err)?;
+        if effective_estop {
+            ctx.report.estopped_runs += changed as u64;
+        }
+    }
+
+    if tables.contains("bot_run_steps") {
+        let step_cols = require_sqlite_columns(conn, "bot_run_steps", &["state"])?;
+        if step_cols.contains("side_effect") {
+            let changed = conn
+                .execute(
+                    "UPDATE bot_run_steps SET state = 'uncertain'
+                     WHERE state = 'executing' AND side_effect = 1",
+                    [],
+                )
+                .map_err(sqlite_stage_err)?;
+            ctx.report.uncertain_run_steps += changed as u64;
+            conn.execute(
+                "UPDATE bot_run_steps SET state = 'failed'
+                 WHERE state = 'executing' AND side_effect = 0",
+                [],
+            )
+            .map_err(sqlite_stage_err)?;
+        } else {
+            let changed = conn
+                .execute(
+                    "UPDATE bot_run_steps SET state = 'uncertain' WHERE state = 'executing'",
+                    [],
+                )
+                .map_err(sqlite_stage_err)?;
+            ctx.report.uncertain_run_steps += changed as u64;
+        }
+    }
+
+    for use_table in ["vault_uses", "credential_uses"] {
+        if tables.contains(use_table) {
+            require_sqlite_columns(conn, use_table, &["status"])?;
+            let changed = conn
+                .execute(
+                    &format!(
+                        "UPDATE \"{use_table}\" SET status = 'uncertain' WHERE status IN ('pending', 'claimed')"
+                    ),
+                    [],
+                )
+                .map_err(sqlite_stage_err)?;
+            ctx.report.uncertain_vault_uses += changed as u64;
+        }
+    }
+
+    if tables.contains("trigger_routine_state") {
+        require_sqlite_columns(conn, "trigger_routine_state", &["state"])?;
+        let changed = conn
+            .execute(
+                "UPDATE trigger_routine_state SET state = 'paused' WHERE state != 'paused'",
+                [],
+            )
+            .map_err(sqlite_stage_err)?;
+        ctx.report.paused_routines += changed as u64;
+    }
+
+    for routine_table in ["bot_routines", "routines", "automations"] {
+        if !tables.contains(routine_table) {
+            continue;
+        }
+        let cols = list_sqlite_columns(conn, routine_table)?;
+        if !cols.contains("status") && !cols.contains("enabled") && !cols.contains("state") {
+            return Err(HostAdoptError::new(
+                HostAdoptErrorCode::AdoptVerificationFailed,
+                format!(
+                    "Post-restore sanitization failed closed: table {routine_table} lacks status/enabled/state column"
+                ),
+            ));
+        }
+        if cols.contains("status") {
+            let changed = conn
+                .execute(
+                    &format!(
+                        "UPDATE \"{routine_table}\" SET status = 'paused' WHERE status != 'paused'"
+                    ),
+                    [],
+                )
+                .map_err(sqlite_stage_err)?;
+            ctx.report.paused_routines += changed as u64;
+        }
+        if cols.contains("state") {
+            let changed = conn
+                .execute(
+                    &format!(
+                        "UPDATE \"{routine_table}\" SET state = 'paused' WHERE state != 'paused'"
+                    ),
+                    [],
+                )
+                .map_err(sqlite_stage_err)?;
+            ctx.report.paused_routines += changed as u64;
+        }
+        if cols.contains("enabled") {
+            let changed = conn
+                .execute(
+                    &format!("UPDATE \"{routine_table}\" SET enabled = 0 WHERE enabled != 0"),
+                    [],
+                )
+                .map_err(sqlite_stage_err)?;
+            ctx.report.paused_routines += changed as u64;
+        }
+    }
+
+    Ok(())
+}
+
+fn sanitize_p45_tables(
+    conn: &Connection,
+    tables: &HashSet<String>,
+    ctx: &mut SanitizationContext<'_>,
+) -> Result<(), HostAdoptError> {
+    if tables.contains("workflow_handoffs") {
+        conn.execute(
+            "UPDATE workflow_handoffs SET state = 'expired', updated_at = ?1
+             WHERE state IN ('queued', 'dispatched')",
+            params![ctx.now_ms],
+        )
+        .map_err(sqlite_stage_err)?;
+    }
+    if tables.contains("workflow_runs") {
+        conn.execute(
+            "UPDATE workflow_runs SET status = 'NEEDS_YOU', updated_at = ?1
+             WHERE status IN ('PENDING', 'RUNNING', 'WAITING_HANDOFF')",
+            params![ctx.now_ms],
+        )
+        .map_err(sqlite_stage_err)?;
+    }
+    if tables.contains("bot_pages") {
+        conn.execute(
+            "UPDATE bot_pages
+             SET visibility = 'private',
+                 approved_version = NULL,
+                 share_approval_id = NULL,
+                 share_approval_digest = NULL,
+                 updated_at = ?1
+             WHERE visibility != 'private'",
+            params![ctx.now_ms],
+        )
+        .map_err(sqlite_stage_err)?;
+    }
+    if tables.contains("bot_worktrees") {
+        conn.execute(
+            "UPDATE bot_worktrees SET status = 'RESTORE_QUARANTINE', updated_at = ?1
+             WHERE status IN ('PREPARING', 'ACTIVE', 'RELEASING')",
+            params![ctx.now_ms],
+        )
+        .map_err(sqlite_stage_err)?;
+    }
+    if tables.contains("bot_external_effects") {
+        conn.execute(
+            "UPDATE bot_external_effects
+             SET state = 'released', pending_cost_micros = 0, confirmed_cost_micros = 0, updated_at = ?1
+             WHERE state = 'reserved'",
+            params![ctx.now_ms],
+        )
+        .map_err(sqlite_stage_err)?;
+        conn.execute(
+            "UPDATE bot_external_effects SET state = 'uncertain', updated_at = ?1
+             WHERE state = 'submitted'",
+            params![ctx.now_ms],
+        )
+        .map_err(sqlite_stage_err)?;
+    }
+    if tables.contains("bot_occurrences") {
+        conn.execute(
+            "UPDATE bot_occurrences SET state = 'failed', updated_at = ?1
+             WHERE state IN ('pending', 'claimed')",
+            params![ctx.now_ms],
+        )
+        .map_err(sqlite_stage_err)?;
+    }
+    if tables.contains("bot_outbox_deliveries") {
+        conn.execute(
+            "UPDATE bot_outbox_deliveries
+             SET consumer_lease_owner = NULL, lease_until = NULL, state = 'failed', updated_at = ?1
+             WHERE state IN ('pending', 'claimed')",
+            params![ctx.now_ms],
+        )
+        .map_err(sqlite_stage_err)?;
+    }
+    if tables.contains("bot_watch_cursors") {
+        let cols = list_sqlite_columns(conn, "bot_watch_cursors")?;
+        if cols.contains("watch_disabled") {
+            conn.execute(
+                "UPDATE bot_watch_cursors SET watch_disabled = 1, updated_at = ?1",
+                params![ctx.now_ms],
+            )
+            .map_err(sqlite_stage_err)?;
+        }
+    }
+    if tables.contains("p45_install_intents") {
+        conn.execute(
+            "UPDATE p45_install_intents SET state = 'rejected', updated_at = ?1
+             WHERE state = 'previewed'",
+            params![ctx.now_ms],
+        )
+        .map_err(sqlite_stage_err)?;
+    }
+    if tables.contains("bot_worktree_followups") {
+        conn.execute(
+            "UPDATE bot_worktree_followups SET status = 'cancelled'
+             WHERE status IN ('queued', 'dispatching')",
+            [],
+        )
+        .map_err(sqlite_stage_err)?;
+    }
+    if tables.contains("bot_skill_script_approvals") {
+        conn.execute("DELETE FROM bot_skill_script_approvals", [])
+            .map_err(sqlite_stage_err)?;
+    }
+    if tables.contains("owner_install_approvals") {
+        let changed = conn
+            .execute(
+                "UPDATE owner_install_approvals SET status = 'void'
+                 WHERE status IN ('pending', 'approved')",
+                [],
+            )
+            .map_err(sqlite_stage_err)?;
+        ctx.report.voided_approvals += changed as u64;
+    }
+    if tables.contains("bot_mcp_tasks") {
+        conn.execute(
+            "UPDATE bot_mcp_tasks SET send_intent_state = 'reconcile_required', updated_at = ?1
+             WHERE terminal_at IS NULL",
+            params![ctx.now_ms],
+        )
+        .map_err(sqlite_stage_err)?;
+    }
+    if tables.contains("external_connectors") {
+        conn.execute(
+            "UPDATE external_connectors SET state = 'paused', updated_at = ?1
+             WHERE state IN ('connected', 'reconnecting')",
+            params![ctx.now_ms],
+        )
+        .map_err(sqlite_stage_err)?;
+    }
+    if tables.contains("outbound_send_approvals") {
+        conn.execute(
+            "UPDATE outbound_send_approvals SET status = 'void' WHERE status = 'pending'",
+            [],
+        )
+        .map_err(sqlite_stage_err)?;
+    }
+
+    if tables.contains("desk_flags") {
+        let flag_cols = require_sqlite_columns(conn, "desk_flags", &["key", "value"])?;
+        let backup_estop: Option<String> = conn
+            .query_row(
+                "SELECT value FROM desk_flags WHERE key = 'estop'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(sqlite_stage_err)?;
+        let backup_epoch_raw: Option<String> = conn
+            .query_row(
+                "SELECT value FROM desk_flags WHERE key = 'estop_epoch'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(sqlite_stage_err)?;
+        let backup_estop_epoch = backup_epoch_raw
+            .and_then(|s| s.parse::<i64>().ok())
+            .filter(|v| *v >= 0)
+            .unwrap_or(0);
+        let merged_estop_active = ctx.live_estop_active || backup_estop.as_deref() == Some("1");
+        let next_estop_epoch = ctx.live_estop_epoch.max(backup_estop_epoch) + 1;
+        ctx.expected_estop_active = merged_estop_active;
+        ctx.expected_estop_epoch = next_estop_epoch;
+
+        let generation_id = Uuid::new_v4().to_string();
+        let next_epoch_str = next_estop_epoch.to_string();
+        if flag_cols.contains("updated_at") {
+            let mut upsert = conn
+                .prepare(
+                    "INSERT INTO desk_flags (key, value, updated_at)
+                     VALUES (?1, ?2, ?3)
+                     ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+                )
+                .map_err(sqlite_stage_err)?;
+            upsert
+                .execute(params!["post_restore_sanitized", "1", ctx.now_ms])
+                .map_err(sqlite_stage_err)?;
+            upsert
+                .execute(params![
+                    "post_restore_generation",
+                    generation_id,
+                    ctx.now_ms
+                ])
+                .map_err(sqlite_stage_err)?;
+            upsert
+                .execute(params!["estop_epoch", next_epoch_str, ctx.now_ms])
+                .map_err(sqlite_stage_err)?;
+            if merged_estop_active {
+                upsert
+                    .execute(params!["estop", "1", ctx.now_ms])
+                    .map_err(sqlite_stage_err)?;
+            }
+        } else {
+            let mut upsert = conn
+                .prepare(
+                    "INSERT INTO desk_flags (key, value)
+                     VALUES (?1, ?2)
+                     ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                )
+                .map_err(sqlite_stage_err)?;
+            upsert
+                .execute(params!["post_restore_sanitized", "1"])
+                .map_err(sqlite_stage_err)?;
+            upsert
+                .execute(params!["post_restore_generation", generation_id])
+                .map_err(sqlite_stage_err)?;
+            upsert
+                .execute(params!["estop_epoch", next_epoch_str])
+                .map_err(sqlite_stage_err)?;
+            if merged_estop_active {
+                upsert
+                    .execute(params!["estop", "1"])
+                    .map_err(sqlite_stage_err)?;
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn assert_zero_rows(
+    conn: &Connection,
+    tables: &HashSet<String>,
+    table: &str,
+    sql: &str,
+    error_message: &str,
+) -> Result<(), HostAdoptError> {
+    if !tables.contains(table) {
+        return Ok(());
+    }
+    let count: i64 = conn
+        .query_row(sql, [], |r| r.get(0))
+        .map_err(sqlite_verify_err)?;
+    if count != 0 {
+        return Err(HostAdoptError::new(
+            HostAdoptErrorCode::AdoptVerificationFailed,
+            error_message,
+        ));
+    }
+    Ok(())
+}
+
+fn verify_core_tables_read_only(
+    conn: &Connection,
+    tables: &HashSet<String>,
+    ctx: &SanitizationContext<'_>,
+) -> Result<(), HostAdoptError> {
+    if tables.contains("bots") && !ctx.unified_next_epochs.is_empty() {
+        let mut stmt = conn
+            .prepare("SELECT bot_id, policy_epoch FROM bots")
+            .map_err(sqlite_verify_err)?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+            })
+            .map_err(sqlite_verify_err)?;
+        for row in rows {
+            let (bot_id, epoch) = row.map_err(sqlite_verify_err)?;
+            if let Some(&expected) = ctx.unified_next_epochs.get(&bot_id)
+                && epoch != expected
+            {
+                return Err(HostAdoptError::new(
+                    HostAdoptErrorCode::AdoptVerificationFailed,
+                    format!(
+                        "Post-restore verification failed: bots.policy_epoch mismatch for {bot_id}"
+                    ),
+                ));
+            }
+        }
+    }
+
+    if tables.contains("action_ticket_bot_epochs") && !ctx.unified_next_epochs.is_empty() {
+        let mut stmt = conn
+            .prepare("SELECT bot_id, policy_epoch FROM action_ticket_bot_epochs")
+            .map_err(sqlite_verify_err)?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+            })
+            .map_err(sqlite_verify_err)?;
+        for row in rows {
+            let (bot_id, epoch) = row.map_err(sqlite_verify_err)?;
+            if let Some(&expected) = ctx.unified_next_epochs.get(&bot_id)
+                && epoch != expected
+            {
+                return Err(HostAdoptError::new(
+                    HostAdoptErrorCode::AdoptVerificationFailed,
+                    format!(
+                        "Post-restore verification failed: action_ticket_bot_epochs mismatch for {bot_id}"
+                    ),
+                ));
+            }
+        }
+    }
+
+    if tables.contains("bot_guard_ledger") && tables.contains("bot_guards") {
+        let guards: Vec<(String, String, i64)> = {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT bot_id, guard, daily_cap FROM bot_guards
+                     WHERE mode = 'daily_allowance' AND daily_cap IS NOT NULL",
+                )
+                .map_err(sqlite_verify_err)?;
+            let rows = stmt
+                .query_map([], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, i64>(2)?,
+                    ))
+                })
+                .map_err(sqlite_verify_err)?;
+            rows.collect::<Result<Vec<_>, _>>()
+                .map_err(sqlite_verify_err)?
+        };
+        let mut check = conn
+            .prepare("SELECT used FROM bot_guard_ledger WHERE bot_id = ?1 AND guard = ?2 AND day_key = ?3")
+            .map_err(sqlite_verify_err)?;
+        for (bot_id, guard, cap) in guards {
+            for day_key in &ctx.saturation_days {
+                let used: Option<i64> = check
+                    .query_row(params![bot_id, guard, day_key], |r| r.get(0))
+                    .optional()
+                    .map_err(sqlite_verify_err)?;
+                if used.is_none_or(|v| v < cap) {
+                    return Err(HostAdoptError::new(
+                        HostAdoptErrorCode::AdoptVerificationFailed,
+                        format!(
+                            "Post-restore verification failed: bot_guard_ledger not saturated for {bot_id}/{guard}/{day_key}"
+                        ),
+                    ));
+                }
+            }
+        }
+    }
+
+    assert_zero_rows(
+        conn,
+        tables,
+        "bot_approvals",
+        "SELECT COUNT(*) FROM bot_approvals WHERE status IN ('pending', 'approved')",
+        "Post-restore verification failed: open bot_approvals remain",
+    )?;
+    assert_zero_rows(
+        conn,
+        tables,
+        "p4_room_approvals",
+        "SELECT COUNT(*) FROM p4_room_approvals WHERE status = 'approved'",
+        "Post-restore verification failed: open p4_room_approvals remain",
+    )?;
+    assert_zero_rows(
+        conn,
+        tables,
+        "af_delegation_approvals",
+        "SELECT COUNT(*) FROM af_delegation_approvals WHERE consumed_at IS NULL",
+        "Post-restore verification failed: unconsumed af_delegation_approvals remain",
+    )?;
+    assert_zero_rows(
+        conn,
+        tables,
+        "af_delegations",
+        "SELECT COUNT(*) FROM af_delegations WHERE status NOT IN ('DONE_VERIFIED', 'FAILED', 'CANCELLED')",
+        "Post-restore verification failed: non-terminal af_delegations remain",
+    )?;
+    assert_zero_rows(
+        conn,
+        tables,
+        "p4_rooms",
+        "SELECT COUNT(*) FROM p4_rooms WHERE state != 'ESTOPPED' OR pending_bot_id IS NOT NULL OR active_chain_id IS NOT NULL",
+        "Post-restore verification failed: active or pending p4_rooms remain",
+    )?;
+    if tables.contains("p4_rooms") && !ctx.expected_room_epochs.is_empty() {
+        let mut stmt = conn
+            .prepare("SELECT room_id, policy_epoch FROM p4_rooms")
+            .map_err(sqlite_verify_err)?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+            })
+            .map_err(sqlite_verify_err)?;
+        for row in rows {
+            let (room_id, epoch) = row.map_err(sqlite_verify_err)?;
+            if let Some(&expected) = ctx.expected_room_epochs.get(&room_id)
+                && epoch != expected
+            {
+                return Err(HostAdoptError::new(
+                    HostAdoptErrorCode::AdoptVerificationFailed,
+                    format!(
+                        "Post-restore verification failed: p4_rooms.policy_epoch mismatch for {room_id}"
+                    ),
+                ));
+            }
+        }
+    }
+    assert_zero_rows(
+        conn,
+        tables,
+        "p4_room_chains",
+        "SELECT COUNT(*) FROM p4_room_chains WHERE status = 'open'",
+        "Post-restore verification failed: open p4_room_chains remain",
+    )?;
+    assert_zero_rows(
+        conn,
+        tables,
+        "action_ticket_approvals",
+        "SELECT COUNT(*) FROM action_ticket_approvals WHERE status = 'pending'",
+        "Post-restore verification failed: open action_ticket_approvals remain",
+    )?;
+    assert_zero_rows(
+        conn,
+        tables,
+        "action_tickets",
+        "SELECT COUNT(*) FROM action_tickets WHERE status = 'pending'",
+        "Post-restore verification failed: open action_tickets remain",
+    )?;
+    assert_zero_rows(
+        conn,
+        tables,
+        "bot_runs",
+        "SELECT COUNT(*) FROM bot_runs WHERE state NOT IN ('DONE','NEEDS_YOU','FAILED','CANCELLED','ESTOPPED','QUIET_SKIP')",
+        "Post-restore verification failed: non-terminal bot_runs remain",
+    )?;
+    assert_zero_rows(
+        conn,
+        tables,
+        "bot_run_steps",
+        "SELECT COUNT(*) FROM bot_run_steps WHERE state = 'executing'",
+        "Post-restore verification failed: executing bot_run_steps remain",
+    )?;
+    for use_table in ["vault_uses", "credential_uses"] {
+        assert_zero_rows(
+            conn,
+            tables,
+            use_table,
+            &format!("SELECT COUNT(*) FROM \"{use_table}\" WHERE status IN ('pending', 'claimed')"),
+            &format!("Post-restore verification failed: in-flight {use_table} remain"),
+        )?;
+    }
+    assert_zero_rows(
+        conn,
+        tables,
+        "trigger_routine_state",
+        "SELECT COUNT(*) FROM trigger_routine_state WHERE state != 'paused'",
+        "Post-restore verification failed: unpaused trigger_routine_state remain",
+    )?;
+    for routine_table in ["bot_routines", "routines", "automations"] {
+        if !tables.contains(routine_table) {
+            continue;
+        }
+        let cols = list_sqlite_columns(conn, routine_table)?;
+        if cols.contains("status") {
+            assert_zero_rows(
+                conn,
+                tables,
+                routine_table,
+                &format!("SELECT COUNT(*) FROM \"{routine_table}\" WHERE status != 'paused'"),
+                &format!(
+                    "Post-restore verification failed: unpaused rows remain in {routine_table}"
+                ),
+            )?;
+        }
+        if cols.contains("state") {
+            assert_zero_rows(
+                conn,
+                tables,
+                routine_table,
+                &format!("SELECT COUNT(*) FROM \"{routine_table}\" WHERE state != 'paused'"),
+                &format!(
+                    "Post-restore verification failed: unpaused state rows remain in {routine_table}"
+                ),
+            )?;
+        }
+        if cols.contains("enabled") {
+            assert_zero_rows(
+                conn,
+                tables,
+                routine_table,
+                &format!("SELECT COUNT(*) FROM \"{routine_table}\" WHERE enabled != 0"),
+                &format!(
+                    "Post-restore verification failed: enabled rows remain in {routine_table}"
+                ),
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn verify_p45_tables_read_only(
+    conn: &Connection,
+    tables: &HashSet<String>,
+    ctx: &SanitizationContext<'_>,
+) -> Result<(), HostAdoptError> {
+    assert_zero_rows(
+        conn,
+        tables,
+        "workflow_handoffs",
+        "SELECT COUNT(*) FROM workflow_handoffs WHERE state IN ('queued', 'dispatched')",
+        "Post-restore verification failed: active workflow_handoffs remain",
+    )?;
+    assert_zero_rows(
+        conn,
+        tables,
+        "bot_pages",
+        "SELECT COUNT(*) FROM bot_pages WHERE visibility != 'private'",
+        "Post-restore verification failed: non-private bot_pages remain",
+    )?;
+    assert_zero_rows(
+        conn,
+        tables,
+        "bot_worktrees",
+        "SELECT COUNT(*) FROM bot_worktrees WHERE status IN ('PREPARING', 'ACTIVE', 'RELEASING')",
+        "Post-restore verification failed: unquarantined bot_worktrees remain",
+    )?;
+    assert_zero_rows(
+        conn,
+        tables,
+        "bot_external_effects",
+        "SELECT COUNT(*) FROM bot_external_effects WHERE state IN ('reserved', 'submitted')",
+        "Post-restore verification failed: reserved or submitted bot_external_effects remain",
+    )?;
+    assert_zero_rows(
+        conn,
+        tables,
+        "bot_skill_script_approvals",
+        "SELECT COUNT(*) FROM bot_skill_script_approvals",
+        "Post-restore verification failed: bot_skill_script_approvals remain",
+    )?;
+    assert_zero_rows(
+        conn,
+        tables,
+        "owner_install_approvals",
+        "SELECT COUNT(*) FROM owner_install_approvals WHERE status IN ('pending', 'approved')",
+        "Post-restore verification failed: open owner_install_approvals remain",
+    )?;
+    assert_zero_rows(
+        conn,
+        tables,
+        "workflow_runs",
+        "SELECT COUNT(*) FROM workflow_runs WHERE status IN ('PENDING', 'RUNNING', 'WAITING_HANDOFF')",
+        "Post-restore verification failed: active workflow_runs remain",
+    )?;
+    assert_zero_rows(
+        conn,
+        tables,
+        "bot_occurrences",
+        "SELECT COUNT(*) FROM bot_occurrences WHERE state IN ('pending', 'claimed')",
+        "Post-restore verification failed: active bot_occurrences remain",
+    )?;
+    assert_zero_rows(
+        conn,
+        tables,
+        "bot_outbox_deliveries",
+        "SELECT COUNT(*) FROM bot_outbox_deliveries WHERE state IN ('pending', 'claimed')",
+        "Post-restore verification failed: active bot_outbox_deliveries remain",
+    )?;
+    assert_zero_rows(
+        conn,
+        tables,
+        "p45_install_intents",
+        "SELECT COUNT(*) FROM p45_install_intents WHERE state = 'previewed'",
+        "Post-restore verification failed: previewed p45_install_intents remain",
+    )?;
+    assert_zero_rows(
+        conn,
+        tables,
+        "bot_worktree_followups",
+        "SELECT COUNT(*) FROM bot_worktree_followups WHERE status IN ('queued', 'dispatching')",
+        "Post-restore verification failed: active bot_worktree_followups remain",
+    )?;
+    if tables.contains("bot_watch_cursors") {
+        let cols = list_sqlite_columns(conn, "bot_watch_cursors")?;
+        if cols.contains("watch_disabled") {
+            assert_zero_rows(
+                conn,
+                tables,
+                "bot_watch_cursors",
+                "SELECT COUNT(*) FROM bot_watch_cursors WHERE watch_disabled != 1",
+                "Post-restore verification failed: enabled bot_watch_cursors remain",
+            )?;
+        }
+    }
+    assert_zero_rows(
+        conn,
+        tables,
+        "bot_mcp_tasks",
+        "SELECT COUNT(*) FROM bot_mcp_tasks WHERE terminal_at IS NULL AND (send_intent_state IS NULL OR send_intent_state != 'reconcile_required')",
+        "Post-restore verification failed: unreconciled bot_mcp_tasks remain",
+    )?;
+
+    if tables.contains("desk_flags") {
+        let sanitized: Option<String> = conn
+            .query_row(
+                "SELECT value FROM desk_flags WHERE key = 'post_restore_sanitized'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(sqlite_verify_err)?;
+        if sanitized.as_deref() != Some("1") {
+            return Err(HostAdoptError::new(
+                HostAdoptErrorCode::AdoptVerificationFailed,
+                "Post-restore verification failed: post_restore_sanitized flag not set",
+            ));
+        }
+        let epoch: Option<String> = conn
+            .query_row(
+                "SELECT value FROM desk_flags WHERE key = 'estop_epoch'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(sqlite_verify_err)?;
+        if epoch.as_deref() != Some(ctx.expected_estop_epoch.to_string().as_str()) {
+            return Err(HostAdoptError::new(
+                HostAdoptErrorCode::AdoptVerificationFailed,
+                "Post-restore verification failed: estop_epoch mismatch",
+            ));
+        }
+        if ctx.expected_estop_active {
+            let estop: Option<String> = conn
+                .query_row(
+                    "SELECT value FROM desk_flags WHERE key = 'estop'",
+                    [],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(sqlite_verify_err)?;
+            if estop.as_deref() != Some("1") {
+                return Err(HostAdoptError::new(
+                    HostAdoptErrorCode::AdoptVerificationFailed,
+                    "Post-restore verification failed: live estop flag not preserved",
+                ));
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn sanitize_and_verify_qa_tables(
+    staged_db_path: &Path,
+    now_iso: &str,
+) -> Result<QaAdoptSanitizationReport, HostAdoptError> {
+    let mut report = QaAdoptSanitizationReport::default();
+
+    {
+        let conn = Connection::open(staged_db_path).map_err(sqlite_stage_err)?;
+        conn.execute_batch(
+            "PRAGMA foreign_keys = ON;
+             PRAGMA busy_timeout = 5000;
+             PRAGMA journal_mode = DELETE;",
+        )
+        .map_err(sqlite_stage_err)?;
+        let tables = list_sqlite_tables(&conn)?;
+
+        conn.execute_batch("BEGIN IMMEDIATE;")
+            .map_err(sqlite_stage_err)?;
+        let tx_res = (|| -> Result<(), HostAdoptError> {
+            if tables.contains("qa_requests") {
+                let draft_voided = conn
+                    .execute(
+                        "UPDATE qa_requests
+                         SET state = 'closed', approved_by = NULL, approved_at = NULL, updated_at = ?1
+                         WHERE state = 'draft'",
+                        params![now_iso],
+                    )
+                    .map_err(sqlite_stage_err)?;
+                report.voided_requests += draft_voided as u64;
+
+                if tables.contains("qa_attempts") {
+                    let open_approved_voided = conn
+                        .execute(
+                            "UPDATE qa_requests
+                             SET state = 'closed', updated_at = ?1
+                             WHERE state = 'approved'
+                               AND (
+                                 EXISTS (
+                                   SELECT 1 FROM qa_attempts
+                                   WHERE qa_attempts.request_id = qa_requests.request_id
+                                     AND qa_attempts.state IN ('queued', 'leased', 'running')
+                                 )
+                                 OR NOT EXISTS (
+                                   SELECT 1 FROM qa_attempts
+                                   WHERE qa_attempts.request_id = qa_requests.request_id
+                                 )
+                               )",
+                            params![now_iso],
+                        )
+                        .map_err(sqlite_stage_err)?;
+                    report.voided_requests += open_approved_voided as u64;
+                }
+            }
+
+            if tables.contains("qa_attempts") {
+                let attempts_updated = conn
+                    .execute(
+                        "UPDATE qa_attempts
+                         SET state = 'unknown',
+                             verdict = 'unknown',
+                             code = COALESCE(code, 'adopt_sanitized'),
+                             lease_id = NULL,
+                             leased_by_node_id = NULL,
+                             lease_granted_at = NULL,
+                             lease_expires_mono_ms = NULL,
+                             updated_at = ?1
+                         WHERE state IN ('queued', 'leased', 'running')",
+                        params![now_iso],
+                    )
+                    .map_err(sqlite_stage_err)?;
+                report.unknown_attempts = attempts_updated as u64;
+
+                let leases_cleared = conn
+                    .execute(
+                        "UPDATE qa_attempts
+                         SET lease_id = NULL,
+                             leased_by_node_id = NULL,
+                             lease_granted_at = NULL,
+                             lease_expires_mono_ms = NULL,
+                             updated_at = ?1
+                         WHERE lease_id IS NOT NULL
+                            OR leased_by_node_id IS NOT NULL
+                            OR lease_granted_at IS NOT NULL
+                            OR lease_expires_mono_ms IS NOT NULL",
+                        params![now_iso],
+                    )
+                    .map_err(sqlite_stage_err)?;
+                report.cleared_leases = report.unknown_attempts + leases_cleared as u64;
+            }
+
+            if tables.contains("qa_job_leases") {
+                let active_leases_released = conn
+                    .execute(
+                        "UPDATE qa_job_leases
+                         SET state = 'released', released_at = COALESCE(released_at, ?1)
+                         WHERE state = 'active'",
+                        params![now_iso],
+                    )
+                    .map_err(sqlite_stage_err)?;
+                report.cleared_leases += active_leases_released as u64;
+            }
+
+            if tables.contains("qa_nodes") {
+                let nodes_updated = conn
+                    .execute(
+                        "UPDATE qa_nodes SET state = 'revoked', updated_at = ?1 WHERE state != 'revoked'",
+                        params![now_iso],
+                    )
+                    .map_err(sqlite_stage_err)?;
+                report.revoked_nodes = nodes_updated as u64;
+            }
+
+            Ok(())
+        })();
+
+        match tx_res {
+            Ok(()) => conn.execute_batch("COMMIT;").map_err(sqlite_stage_err)?,
+            Err(err) => {
+                let _ = conn.execute_batch("ROLLBACK;");
+                return Err(err);
+            }
+        }
+    }
+
+    let verify_conn = Connection::open_with_flags(staged_db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .map_err(sqlite_verify_err)?;
+    verify_conn
+        .execute_batch("PRAGMA busy_timeout = 5000;")
+        .map_err(sqlite_verify_err)?;
+    assert_quick_check_ok(&verify_conn)?;
+    let tables = list_sqlite_tables(&verify_conn)?;
+
+    assert_zero_rows(
+        &verify_conn,
+        &tables,
+        "qa_attempts",
+        "SELECT COUNT(*) FROM qa_attempts WHERE state IN ('queued', 'leased', 'running')",
+        "QA adopt verification failed: unfinished qa_attempts remain",
+    )?;
+    assert_zero_rows(
+        &verify_conn,
+        &tables,
+        "qa_attempts",
+        "SELECT COUNT(*) FROM qa_attempts WHERE lease_id IS NOT NULL OR leased_by_node_id IS NOT NULL OR lease_granted_at IS NOT NULL OR lease_expires_mono_ms IS NOT NULL",
+        "QA adopt verification failed: active qa_attempts leases remain",
+    )?;
+    assert_zero_rows(
+        &verify_conn,
+        &tables,
+        "qa_job_leases",
+        "SELECT COUNT(*) FROM qa_job_leases WHERE state = 'active'",
+        "QA adopt verification failed: active qa_job_leases remain",
+    )?;
+    assert_zero_rows(
+        &verify_conn,
+        &tables,
+        "qa_requests",
+        "SELECT COUNT(*) FROM qa_requests WHERE state = 'draft'",
+        "QA adopt verification failed: draft qa_requests remain",
+    )?;
+    assert_zero_rows(
+        &verify_conn,
+        &tables,
+        "qa_nodes",
+        "SELECT COUNT(*) FROM qa_nodes WHERE state != 'revoked'",
+        "QA adopt verification failed: active qa_nodes remain",
+    )?;
+
+    Ok(report)
+}
+
+fn reissue_runner_lock_token(runner_lock_path: &Path, now_iso: &str) -> Result<(), HostAdoptError> {
+    let fresh_token = generate_secure_token()?;
+    let fresh_runner_id = Uuid::new_v4().to_string();
+
+    let mut payload = match fs::read_to_string(runner_lock_path) {
+        Ok(raw) => {
+            let parsed: Value = serde_json::from_str(&raw).map_err(|err| {
+                HostAdoptError::new(
+                    HostAdoptErrorCode::AdoptStagingFailed,
+                    format!(
+                        "Failed to parse runner lock '{}': {err}",
+                        runner_lock_path.display()
+                    ),
+                )
+            })?;
+            parsed.as_object().cloned().ok_or_else(|| {
+                HostAdoptError::new(
+                    HostAdoptErrorCode::AdoptStagingFailed,
+                    format!(
+                        "Runner lock '{}' must contain a JSON object",
+                        runner_lock_path.display()
+                    ),
+                )
+            })?
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => serde_json::Map::new(),
+        Err(err) => {
+            return Err(HostAdoptError::new(
+                HostAdoptErrorCode::AdoptStagingFailed,
+                format!(
+                    "Failed to read runner lock '{}': {err}",
+                    runner_lock_path.display()
+                ),
+            ));
+        }
+    };
+
+    payload.insert("token".to_string(), json!(fresh_token));
+    payload.insert("runnerId".to_string(), json!(fresh_runner_id));
+    payload.insert("startedAt".to_string(), json!(now_iso));
+
+    let encoded = format!(
+        "{}\n",
+        serde_json::to_string_pretty(&Value::Object(payload)).map_err(|err| {
+            HostAdoptError::new(
+                HostAdoptErrorCode::AdoptStagingFailed,
+                format!("Failed to serialize runner lock: {err}"),
+            )
+        })?
+    );
+    atomic_write_file_durable(runner_lock_path, encoded.as_bytes(), 0o600)
+}
+
+fn count_live_session_entries(items: &[Value], now: DateTime<Utc>) -> usize {
+    items
+        .iter()
+        .filter(|item| {
+            let Some(exp_str) = item.get("expiresAt").and_then(Value::as_str) else {
+                return true;
+            };
+            DateTime::parse_from_rfc3339(exp_str)
+                .map(|dt| dt.with_timezone(&Utc) > now)
+                .unwrap_or(true)
+        })
+        .count()
+}
+
+fn backup_corrupt_file(path: &Path, raw: &[u8], now_ms: i64) -> Result<PathBuf, HostAdoptError> {
+    let file_name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(REMOTE_ACCESS_FILENAME);
+    let backup_path = path.with_file_name(format!("{file_name}.corrupt-{now_ms}.bak"));
+    atomic_write_file_durable(&backup_path, raw, 0o600)?;
+    Ok(backup_path)
+}
+
+fn wipe_remote_access_sessions(
+    remote_access_path: &Path,
+    now: DateTime<Utc>,
+) -> Result<(usize, Option<PathBuf>), HostAdoptError> {
+    if !remote_access_path.is_file() {
+        return Ok((0, None));
+    }
+
+    let raw_bytes = fs::read(remote_access_path).map_err(|err| {
+        HostAdoptError::new(
+            HostAdoptErrorCode::AdoptStagingFailed,
+            format!("Failed to read {REMOTE_ACCESS_FILENAME}: {err}"),
+        )
+    })?;
+
+    let parsed_obj = std::str::from_utf8(&raw_bytes)
+        .ok()
+        .and_then(|text| serde_json::from_str::<Value>(text).ok())
+        .and_then(|val| val.as_object().cloned());
+
+    let (mut obj, reset_backup) = match parsed_obj {
+        Some(obj) => (obj, None),
+        None => {
+            let backup_path =
+                backup_corrupt_file(remote_access_path, &raw_bytes, now.timestamp_millis())?;
+            let mut fresh = serde_json::Map::new();
+            fresh.insert("enabled".to_string(), json!(false));
+            fresh.insert("hasPassword".to_string(), json!(false));
+            fresh.insert("devices".to_string(), Value::Array(Vec::new()));
+            fresh.insert("sessions".to_string(), Value::Array(Vec::new()));
+            (fresh, Some(backup_path))
+        }
+    };
+
+    let mut wiped = 0usize;
+    for key in ["devices", "sessions"] {
+        if let Some(arr) = obj.get(key).and_then(Value::as_array) {
+            wiped += count_live_session_entries(arr, now);
+            obj.insert(key.to_string(), Value::Array(Vec::new()));
+        }
+    }
+
+    let encoded = format!(
+        "{}\n",
+        serde_json::to_string_pretty(&Value::Object(obj)).map_err(|err| {
+            HostAdoptError::new(
+                HostAdoptErrorCode::AdoptStagingFailed,
+                format!("Failed to encode {REMOTE_ACCESS_FILENAME}: {err}"),
+            )
+        })?
+    );
+    atomic_write_file_durable(remote_access_path, encoded.as_bytes(), 0o600)?;
+    Ok((wiped, reset_backup))
+}
+
+fn sqlite_stage_err(err: af_desk_db::rusqlite::Error) -> HostAdoptError {
+    HostAdoptError::new(HostAdoptErrorCode::AdoptStagingFailed, err.to_string())
+}
+
+fn sqlite_verify_err(err: af_desk_db::rusqlite::Error) -> HostAdoptError {
+    HostAdoptError::new(HostAdoptErrorCode::AdoptVerificationFailed, err.to_string())
+}

@@ -3,6 +3,7 @@
 pub mod bot_home_skills;
 pub mod bot_policy;
 pub mod bot_turn_context;
+pub mod factory;
 pub mod migrate;
 pub mod models;
 pub mod project_config;
@@ -12,6 +13,7 @@ pub mod qa_summary_read;
 pub mod read;
 pub mod read_bots;
 pub mod rooms;
+pub mod self_improvement;
 pub mod session_lifecycle;
 pub mod settings;
 pub mod skill_release;
@@ -22,6 +24,9 @@ pub mod write_realtime;
 pub mod write_sessions;
 pub mod write_usage;
 
+pub use factory::{
+    FACTORY_AUTONOMY_MODES, is_factory_autonomy_mode, normalize_factory_autonomy_mode,
+};
 pub use migrate::{DbError, DeskDb};
 pub use models::*;
 pub use projection::ProjectionReader;
@@ -32,9 +37,11 @@ pub use write_usage::{
 };
 pub use rusqlite;
 pub use settings::{
-    KNOWN_PROVIDER_IDS, SettingsData, is_known_provider_id, is_provider_disabled,
-    is_setup_completed, normalize_autonomy_level, normalize_provider_id, read_disabled_providers,
-    read_settings_json, resolve_enabled_provider, resolve_session_body_with_enabled_provider,
+    KNOWN_PROVIDER_IDS, SELF_IMPROVEMENT_PROPOSAL_MODE_DRAFT_ONLY, SelfImprovementSettingsData,
+    SettingsData, is_known_provider_id, is_provider_disabled, is_setup_completed,
+    normalize_autonomy_level, normalize_provider_id, read_disabled_providers,
+    read_self_improvement_settings, read_settings_json, resolve_enabled_provider,
+    resolve_session_body_with_enabled_provider,
 };
 pub use validation::{
     MAX_CONCURRENT_JOBS_CAP, MAX_PAGE_LIMIT, bound_max_concurrent_jobs, build_utf8_safe_snippet,

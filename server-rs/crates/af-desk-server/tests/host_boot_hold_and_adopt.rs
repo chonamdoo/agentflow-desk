@@ -1,0 +1,1244 @@
+#![forbid(unsafe_code)]
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+use af_desk_db::DeskDb;
+use af_desk_db::rusqlite::{Connection, OpenFlags, params};
+use af_desk_server::boot_hold::{
+    BOOT_HOLD_ALLOWED_STARTUP_STEPS, NORMAL_ONLY_STARTUP_STEPS, StartupStep,
+};
+use af_desk_server::config::{Config, HostMode};
+use af_desk_server::host_adopt::{
+    AdoptGlobalHold, AdoptRestoredHostOptions, HostAdoptErrorCode, adopt_restored_host,
+};
+use af_desk_server::lock::DeskServerLock;
+use af_desk_server::server::{RunningServer, spawn_server_with_trust_anchors};
+use af_skill_bundle::store::keys::VerifyingKey;
+use af_skills_sync::TrustAnchors;
+use bytes::Bytes;
+use chrono::{Duration as ChronoDuration, SecondsFormat, Utc};
+use http_body_util::{BodyExt, Full};
+use hyper::{Method, Request, StatusCode};
+use hyper_util::rt::TokioIo;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use tokio::net::TcpStream;
+
+const TEST_TOKEN: &str = "boot-hold-adopt-test-token-0123456789abcdef";
+const CHANNEL: &str = "stable";
+static SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn migrations_dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../app/apps/server/drizzle")
+}
+
+fn desk_skills_bin() -> &'static Path {
+    static BIN: OnceLock<PathBuf> = OnceLock::new();
+    BIN.get_or_init(|| {
+        let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_string());
+        let output = Command::new(cargo)
+            .args([
+                "build",
+                "-p",
+                "af-skills-mcp",
+                "--bin",
+                "desk-skills",
+                "--message-format=json",
+            ])
+            .current_dir(env!("CARGO_MANIFEST_DIR"))
+            .output()
+            .expect("cargo build desk-skills");
+        assert!(output.status.success());
+        String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .filter(|m| m["reason"] == "compiler-artifact" && m["target"]["name"] == "desk-skills")
+            .find_map(|m| m["executable"].as_str().map(PathBuf::from))
+            .expect("desk-skills executable")
+    })
+}
+
+fn run_desk_skills(args: &[&str]) {
+    let output = Command::new(desk_skills_bin())
+        .args(args)
+        .env_clear()
+        .stdin(Stdio::null())
+        .output()
+        .expect("run desk-skills");
+    assert!(
+        output.status.success(),
+        "desk-skills {args:?}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+fn path_str(path: &Path) -> &str {
+    path.to_str().expect("utf-8 path")
+}
+
+fn sha256_file(path: &Path) -> String {
+    let bytes = fs::read(path).expect("read file for sha256");
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    format!("{:x}", hasher.finalize())
+}
+
+fn sha256_hex(text: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(text.as_bytes());
+    format!("{:x}", hasher.finalize())
+}
+
+const FAKE_AF: &str = r#"#!/bin/sh
+dir=$(dirname "$0")
+if [ "$1" = "state-root" ]; then
+  printf '{"resolved":"%s/state-root"}\n' "$dir"
+  exit 0
+fi
+printf 'ARGV %s\n' "$*" >> "$dir/calls.log"
+case "$3" in
+  put)
+    mkdir -p "$dir/applied"
+    rm -rf "$dir/applied/$4"
+    cp -R "$6" "$dir/applied/$4"
+    cp "$8" "$dir/applied/$4.signature.json"
+    printf '{"change":"skill_user","verb":"put","name":"%s","status":"put"}\n' "$4"
+    ;;
+  remove)
+    rm -rf "$dir/applied/$4"
+    printf '{"change":"skill_user","verb":"remove","name":"%s","status":"removed"}\n' "$4"
+    ;;
+  trust-key)
+    cp "$5" "$dir/trusted.pub"
+    printf '{"change":"skill_user","verb":"trust-key add","status":"added"}\n'
+    ;;
+esac
+"#;
+
+struct TestEnv {
+    root: PathBuf,
+    home: PathBuf,
+    lock_home: PathBuf,
+    store: PathBuf,
+    fake_af: PathBuf,
+    private_key: PathBuf,
+    public_key: VerifyingKey,
+}
+
+impl TestEnv {
+    fn new(label: &str) -> Self {
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "af-desk-cd3-test-{label}-{}-{seq}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let home = root.join("home");
+        let lock_home = root.join("lock");
+        let fake_dir = root.join("fake");
+        fs::create_dir_all(&home).expect("create home");
+        fs::create_dir_all(&lock_home).expect("create lock_home");
+        fs::create_dir_all(&fake_dir).expect("create fake_dir");
+
+        let fake_af = fake_dir.join("af");
+        fs::write(&fake_af, FAKE_AF).expect("write fake af");
+        fs::set_permissions(&fake_af, fs::Permissions::from_mode(0o755)).expect("chmod fake af");
+        fs::write(
+            home.join("tools.lock.json"),
+            json!({"schema": 1, "af": {"path": path_str(&fake_af)}}).to_string(),
+        )
+        .expect("write tools.lock.json");
+
+        let private_key = root.join("dev.key");
+        let public_file = root.join("dev.pub");
+        run_desk_skills(&[
+            "key",
+            "generate",
+            "--out-private",
+            path_str(&private_key),
+            "--out-public",
+            path_str(&public_file),
+        ]);
+
+        Self {
+            store: root.join("store"),
+            public_key: VerifyingKey::read(&public_file).expect("read public key"),
+            root,
+            home,
+            lock_home,
+            fake_af,
+            private_key,
+        }
+    }
+
+    fn calls_log(&self) -> String {
+        let log_path = self.fake_af.parent().expect("fake dir").join("calls.log");
+        fs::read_to_string(log_path).unwrap_or_default()
+    }
+
+    fn publish_and_activate_skill(&self, name: &str, version: &str) {
+        let dir = self.root.join(format!("src-{name}-{version}")).join(name);
+        fs::create_dir_all(&dir).expect("skill dir");
+        fs::write(
+            dir.join("SKILL.md"),
+            format!("---\nname: {name}\ndescription: Skill {name}\n---\n# {name} {version}\n"),
+        )
+        .expect("SKILL.md");
+        run_desk_skills(&[
+            "release",
+            "add",
+            "--store",
+            path_str(&self.store),
+            "--from",
+            path_str(&dir),
+            "--version",
+            version,
+        ]);
+        run_desk_skills(&[
+            "release",
+            "sign",
+            "--store",
+            path_str(&self.store),
+            "--skill",
+            name,
+            "--version",
+            version,
+            "--key",
+            path_str(&self.private_key),
+        ]);
+        run_desk_skills(&[
+            "channel",
+            "set",
+            "--store",
+            path_str(&self.store),
+            "--channel",
+            CHANNEL,
+            "--set",
+            &format!("{name}@{version}"),
+            "--expect-revision",
+            "0",
+            "--key",
+            path_str(&self.private_key),
+        ]);
+        let sync_cfg = json!({
+            "transport": "stdio",
+            "command": path_str(desk_skills_bin()),
+            "args": ["--store", path_str(&self.store), "--channel", CHANNEL],
+            "channel": CHANNEL,
+        });
+        fs::write(self.home.join("skills-sync.json"), sync_cfg.to_string())
+            .expect("write skills-sync.json");
+    }
+
+    fn seed_mobile_session(&self) {
+        let exp =
+            (Utc::now() + ChronoDuration::hours(24)).to_rfc3339_opts(SecondsFormat::Millis, true);
+        let token_hash = sha256_hex("cds_mobile_boot_hold_test_token_0123456789abcdef");
+        let payload = json!({
+            "enabled": true,
+            "port": 4317,
+            "hasPassword": false,
+            "devices": [
+                {
+                    "id": "dev-mobile-1",
+                    "label": "Owner iPhone",
+                    "tokenHash": token_hash,
+                    "scope": "mobile:standard",
+                    "boundHost": "vm.tail.ts.net",
+                    "expiresAt": exp,
+                }
+            ]
+        });
+        fs::write(
+            self.home.join("remote-access.json"),
+            serde_json::to_string_pretty(&payload).expect("serialize remote-access.json"),
+        )
+        .expect("write remote-access.json");
+    }
+
+    fn seed_queued_session_and_due_routine(&self) {
+        let db = DeskDb::open(&self.home.join("agentflow.db"), Some(&migrations_dir()))
+            .expect("open db");
+        let now_ms = Utc::now().timestamp_millis();
+        let now_iso = Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO sessions (
+                    id, role, started_by, purpose, work_key, scope, title, provider,
+                    autonomy, status, cwd, root_thread_id, created_at, updated_at
+                 ) VALUES (
+                    'sess-queued-1', 'worker', 'user', 'test', 'wk-1', 'local', 'Queued Session',
+                    'claude', 'balanced', 'queued', ?1, 'thread-1', ?2, ?2
+                 )",
+                params![path_str(&self.home), now_iso],
+            )?;
+            conn.execute(
+                "INSERT INTO turns (session_id, id, thread_id, status, started_at)
+                 VALUES ('sess-queued-1', 'turn-queued-1', 'thread-1', 'queued', ?1)",
+                params![now_iso],
+            )?;
+            conn.execute(
+                "INSERT INTO bots (bot_id, slug, display_name, kind, role, soul_sha256, policy_epoch, created_at, updated_at)
+                 VALUES ('bot-sched-1', 'sched-bot', 'Sched Bot', 'specialist', 'ops', ?1, 1, ?2, ?2)",
+                params!["f".repeat(64), now_ms],
+            )?;
+            conn.execute(
+                "INSERT INTO trigger_routine_state (routine_id, state)
+                 VALUES ('rt-due-1', 'enabled')",
+                [],
+            )?;
+            Ok(())
+        })
+        .expect("seed queued session and due routine");
+        db.close().expect("close db");
+    }
+
+    async fn spawn(&self, headless_host: bool, host_mode: HostMode) -> RunningServer {
+        let config = Config {
+            port: 0,
+            host: "127.0.0.1".to_string(),
+            token: TEST_TOKEN.to_string(),
+            allowed_origins: Vec::new(),
+            legacy_upstream: None,
+            shadow_log: None,
+            lock_home: self.lock_home.clone(),
+            data_dir: Some(self.home.clone()),
+            web_dir: None,
+            migrations_dir: Some(migrations_dir()),
+            version: "0.7.10-test".to_string(),
+            instance_id: format!("inst-{:?}", host_mode),
+            headless_host,
+            host_mode,
+            resume_cmd: None,
+            attach_port: None,
+        };
+        spawn_server_with_trust_anchors(
+            config,
+            None,
+            TrustAnchors::from_keys(vec![self.public_key.clone()]),
+        )
+        .await
+        .expect("spawn server")
+    }
+}
+
+impl Drop for TestEnv {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+async fn send_json_request(
+    port: u16,
+    method: Method,
+    path: &str,
+    body: Option<Value>,
+) -> (StatusCode, Value) {
+    let stream = TcpStream::connect(("127.0.0.1", port))
+        .await
+        .expect("connect server");
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+        .await
+        .expect("http1 handshake");
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+
+    let mut builder = Request::builder()
+        .method(method)
+        .uri(path)
+        .header("host", format!("127.0.0.1:{port}"))
+        .header("authorization", format!("Bearer {TEST_TOKEN}"))
+        .header("accept", "application/json");
+    let payload = if let Some(val) = body {
+        builder = builder.header("content-type", "application/json");
+        Bytes::from(serde_json::to_vec(&val).expect("encode body"))
+    } else {
+        Bytes::new()
+    };
+    let req = builder.body(Full::new(payload)).expect("build request");
+    let resp = sender.send_request(req).await.expect("send request");
+    let status = resp.status();
+    let bytes = resp
+        .into_body()
+        .collect()
+        .await
+        .expect("collect body")
+        .to_bytes();
+    let parsed: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    (status, parsed)
+}
+
+fn seed_adopt_home(home_dir: &Path) -> (String, String, String) {
+    fs::create_dir_all(home_dir.join("runner")).expect("create runner dir");
+    let old_install_token = "old-install-token-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let token_path = home_dir.join("install-token");
+    fs::write(&token_path, format!("{old_install_token}\n")).expect("write old token");
+    fs::set_permissions(&token_path, fs::Permissions::from_mode(0o600)).expect("chmod token");
+
+    let old_runner_token = "old-runner-token-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    let runner_lock_path = home_dir.join("runner").join("runner.json");
+    fs::write(
+        &runner_lock_path,
+        serde_json::to_string_pretty(&json!({
+            "pid": 999_999,
+            "port": 4999,
+            "token": old_runner_token,
+            "version": "0.7.10",
+            "protocolVersion": 1,
+            "runnerId": "old-runner-id",
+            "startedAt": "2026-11-26T00:00:00.000Z",
+            "providers": [],
+        }))
+        .expect("encode runner lock"),
+    )
+    .expect("write runner lock");
+
+    let future_exp =
+        (Utc::now() + ChronoDuration::days(30)).to_rfc3339_opts(SecondsFormat::Millis, true);
+    fs::write(
+        home_dir.join("remote-access.json"),
+        serde_json::to_string_pretty(&json!({
+            "enabled": true,
+            "port": 4317,
+            "hasPassword": false,
+            "devices": [
+                {
+                    "id": "dev-1",
+                    "label": "iPhone",
+                    "tokenHash": sha256_hex("cds_mobile_old_1"),
+                    "scope": "mobile:standard",
+                    "boundHost": "vm.tail.ts.net",
+                    "expiresAt": future_exp,
+                }
+            ],
+            "sessions": [
+                {
+                    "id": "sess-1",
+                    "label": "Desktop Attach",
+                    "tokenHash": sha256_hex("cds_desktop_old_1"),
+                    "scope": "desktop:attach",
+                    "boundHost": "127.0.0.1:4327",
+                    "expiresAt": future_exp,
+                },
+                {
+                    "id": "sess-2",
+                    "label": "QA Mac",
+                    "tokenHash": sha256_hex("cds_qa_old_1"),
+                    "scope": "qa:node",
+                    "boundHost": "vm.tail.ts.net",
+                    "expiresAt": future_exp,
+                }
+            ]
+        }))
+        .expect("encode remote-access"),
+    )
+    .expect("write remote-access");
+
+    let db_path = home_dir.join("agentflow.db");
+    let db = DeskDb::open(&db_path, Some(&migrations_dir())).expect("open adopt db");
+    let bot_id = "bot-adopt-1".to_string();
+    let now_ms = Utc::now().timestamp_millis();
+    let now_iso = "2026-11-26T00:00:00.000Z";
+    let payload_sha = "a".repeat(64);
+    let commit_sha = "b".repeat(40);
+
+    db.with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO bots (bot_id, slug, display_name, kind, role, soul_sha256, policy_epoch, created_at, updated_at)
+             VALUES (?1, 'adopt-bot', 'Adopt Bot', 'specialist', 'qa-assistant', ?2, 7, ?3, ?3)",
+            params![bot_id, "f".repeat(64), now_ms],
+        )?;
+        conn.execute(
+            "INSERT INTO desk_flags (key, value, updated_at) VALUES ('estop', '1', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+            params![now_ms],
+        )?;
+        conn.execute(
+            "INSERT INTO desk_flags (key, value, updated_at) VALUES ('estop_epoch', '5', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+            params![now_ms],
+        )?;
+        conn.execute(
+            "INSERT INTO bot_approvals (
+                approval_id, bot_id, run_id, action_id, action_class, reversible, tainted,
+                payload_sha256, policy_epoch, status, created_at, expires_at
+             ) VALUES (
+                'app-pending-1', ?1, 'run-adopt-1', 'act-1', 'write_scoped', 0, 1,
+                ?2, 7, 'pending', ?3, ?4
+             )",
+            params![bot_id, payload_sha, now_ms, now_ms + 60_000],
+        )?;
+        conn.execute(
+            "INSERT INTO trigger_routine_state (routine_id, state)
+             VALUES ('rt-adopt-1', 'enabled')",
+            [],
+        )?;
+
+        conn.execute(
+            "INSERT INTO qa_requests (
+                request_id, project_id, af_run, card_key, commit_sha, suite_id, suite_version,
+                required_platforms_json, payload_sha256, state, created_at, updated_at
+             ) VALUES (
+                'qa-req-draft', 'proj-1', 'run-1', 'card:1', ?1, 'p0-smoke', 'v1',
+                '[\"android\"]', ?2, 'draft', ?3, ?3
+             )",
+            params![commit_sha, payload_sha, now_iso],
+        )?;
+        conn.execute(
+            "INSERT INTO qa_requests (
+                request_id, project_id, af_run, card_key, commit_sha, suite_id, suite_version,
+                required_platforms_json, payload_sha256, state, approved_by, approved_at, created_at, updated_at
+             ) VALUES (
+                'qa-req-running', 'proj-1', 'run-2', 'card:2', ?1, 'p0-smoke', 'v1',
+                '[\"android\",\"ios\"]', ?2, 'approved', 'desktop_owner:local', ?3, ?3, ?3
+             )",
+            params![commit_sha, payload_sha, now_iso],
+        )?;
+        conn.execute(
+            "INSERT INTO qa_requests (
+                request_id, project_id, af_run, card_key, commit_sha, suite_id, suite_version,
+                required_platforms_json, payload_sha256, state, approved_by, approved_at, created_at, updated_at
+             ) VALUES (
+                'qa-req-finished', 'proj-1', 'run-3', 'card:3', ?1, 'p0-smoke', 'v1',
+                '[\"android\"]', ?2, 'approved', 'desktop_owner:local', ?3, ?3, ?3
+             )",
+            params![commit_sha, payload_sha, now_iso],
+        )?;
+
+        conn.execute(
+            "INSERT INTO qa_attempts (
+                request_id, platform, attempt, cause, state, lease_id, leased_by_node_id,
+                lease_granted_at, lease_expires_mono_ms, created_at, updated_at
+             ) VALUES (
+                'qa-req-running', 'android', 1, 'initial', 'running', 'lease-active-1', 'node-1',
+                ?1, 123456, ?1, ?1
+             )",
+            params![now_iso],
+        )?;
+        conn.execute(
+            "INSERT INTO qa_attempts (
+                request_id, platform, attempt, cause, state, lease_id, leased_by_node_id,
+                lease_granted_at, lease_expires_mono_ms, created_at, updated_at
+             ) VALUES (
+                'qa-req-running', 'ios', 1, 'initial', 'leased', 'lease-active-2', 'node-1',
+                ?1, 123456, ?1, ?1
+             )",
+            params![now_iso],
+        )?;
+        conn.execute(
+            "INSERT INTO qa_attempts (
+                request_id, platform, attempt, cause, state, verdict, created_at, updated_at
+             ) VALUES (
+                'qa-req-finished', 'android', 1, 'initial', 'reported', 'PASS', ?1, ?1
+             )",
+            params![now_iso],
+        )?;
+        conn.execute(
+            "INSERT INTO qa_job_leases (
+                lease_id, request_id, platform, attempt, node_id, granted_at,
+                expires_mono_ms, last_heartbeat_at, state
+             ) VALUES (
+                'lease-active-1', 'qa-req-running', 'android', 1, 'node-1', ?1,
+                123456, ?1, 'active'
+             )",
+            params![now_iso],
+        )?;
+        conn.execute(
+            "INSERT INTO qa_nodes (
+                node_id, session_id, label, platforms_json, project_ids_json, state, created_at, updated_at
+             ) VALUES (
+                'node-1', 'sess-qa-node', 'QA Mac', '[\"android\",\"ios\"]', '[\"proj-1\"]', 'active', ?1, ?1
+             )",
+            params![now_iso],
+        )?;
+        Ok(())
+    })
+    .expect("seed adopt db");
+    db.close().expect("close adopt db");
+
+    (
+        bot_id,
+        old_install_token.to_string(),
+        old_runner_token.to_string(),
+    )
+}
+
+#[tokio::test]
+async fn boot_hold_startup_matches_allowlist_suppresses_background_tasks_and_normal_resumes_sync() {
+    let env = TestEnv::new("boot-hold-allowlist");
+    env.publish_and_activate_skill("alpha", "1.0.0");
+    env.seed_mobile_session();
+    env.seed_queued_session_and_due_routine();
+
+    let server = env.spawn(true, HostMode::BootHold).await;
+
+    assert_eq!(
+        server.executed_startup_steps(),
+        BOOT_HOLD_ALLOWED_STARTUP_STEPS,
+        "boot-hold executed steps must equal exact allowlist"
+    );
+    for forbidden in NORMAL_ONLY_STARTUP_STEPS {
+        assert!(
+            !server.executed_startup_steps().contains(forbidden),
+            "boot-hold must not run {forbidden:?}"
+        );
+    }
+    assert!(
+        !server.has_qa_browser(),
+        "QaBrowserManager must not start in boot-hold"
+    );
+    assert_eq!(
+        server.mobile_session_count(),
+        1,
+        "mobile sessions must still load in boot-hold"
+    );
+    assert!(
+        env.home.join("server.json").is_file(),
+        "server.json must be written in boot-hold"
+    );
+
+    tokio::time::sleep(Duration::from_millis(350)).await;
+
+    assert!(
+        env.calls_log().is_empty(),
+        "skills_sync::spawn_loop must NOT run during boot-hold; calls={}",
+        env.calls_log()
+    );
+    assert_eq!(
+        server.active_turn_count(),
+        0,
+        "queued sessions must not auto-start in boot-hold"
+    );
+
+    let (status_code, status_body) =
+        send_json_request(server.port(), Method::GET, "/api/skills/sync/status", None).await;
+    assert_eq!(status_code, StatusCode::OK);
+    assert_eq!(status_body["channel"], CHANNEL);
+
+    let (prop_code, _prop_body) = send_json_request(
+        server.port(),
+        Method::GET,
+        "/api/skills/sync/proposals",
+        None,
+    )
+    .await;
+    assert_eq!(prop_code, StatusCode::OK);
+
+    let (run_code, run_body) =
+        send_json_request(server.port(), Method::POST, "/api/skills/sync/run", None).await;
+    assert_eq!(run_code, StatusCode::CONFLICT);
+    assert_eq!(run_body["error"]["code"], "host_boot_hold");
+
+    let (trust_code, trust_body) = send_json_request(
+        server.port(),
+        Method::POST,
+        "/api/skills/sync/trust-key",
+        Some(json!({"keyId": "k1", "human": true})),
+    )
+    .await;
+    assert_eq!(trust_code, StatusCode::CONFLICT);
+    assert_eq!(trust_body["error"]["code"], "host_boot_hold");
+
+    let (host_code, host_body) =
+        send_json_request(server.port(), Method::GET, "/api/host/status", None).await;
+    assert_eq!(host_code, StatusCode::OK);
+    assert_eq!(host_body["mode"], "boot-hold");
+    assert_eq!(host_body["canResume"], true);
+    assert_eq!(host_body["headlessHost"], true);
+
+    server.shutdown().await;
+
+    let db_check = Connection::open_with_flags(
+        env.home.join("agentflow.db"),
+        OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .expect("open db readonly");
+    let turn_status: String = db_check
+        .query_row(
+            "SELECT status FROM turns WHERE session_id = 'sess-queued-1' AND id = 'turn-queued-1'",
+            [],
+            |r| r.get(0),
+        )
+        .expect("read queued turn");
+    assert_eq!(turn_status, "queued");
+    let run_count: i64 = db_check
+        .query_row("SELECT COUNT(*) FROM bot_runs", [], |r| r.get(0))
+        .expect("count bot_runs");
+    assert_eq!(
+        run_count, 0,
+        "routine scheduler must not create runs in boot-hold"
+    );
+    drop(db_check);
+
+    let normal_server = env.spawn(true, HostMode::Normal).await;
+    assert!(normal_server.has_qa_browser());
+    assert!(
+        normal_server
+            .executed_startup_steps()
+            .contains(&StartupStep::SpawnSkillsSyncLoop)
+    );
+    assert!(
+        normal_server
+            .executed_startup_steps()
+            .contains(&StartupStep::SpawnRoutineScheduler)
+    );
+    assert!(
+        normal_server
+            .executed_startup_steps()
+            .contains(&StartupStep::StartQaBrowser)
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        if env.calls_log().contains("skill user put alpha") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        env.calls_log().contains("skill user put alpha"),
+        "normal mode must spawn skills_sync loop and apply alpha; calls={}",
+        env.calls_log()
+    );
+    normal_server.shutdown().await;
+}
+
+#[tokio::test]
+async fn non_headless_local_mac_normal_startup_behavior_unchanged() {
+    let env = TestEnv::new("local-mac-normal");
+    let server = env.spawn(false, HostMode::Normal).await;
+    assert_eq!(server.current_host_mode(), HostMode::Normal);
+    assert!(server.has_qa_browser());
+    for required in [
+        StartupStep::WriteServerJson,
+        StartupStep::LoadMobileSessions,
+        StartupStep::ReconcileTailscaleServe,
+        StartupStep::BuildSkillsSync,
+        StartupStep::StartQaBrowser,
+        StartupStep::SpawnRoutineScheduler,
+        StartupStep::SpawnSkillsSyncLoop,
+    ] {
+        assert!(
+            server.executed_startup_steps().contains(&required),
+            "local mac normal startup missing {required:?}"
+        );
+    }
+    server.shutdown().await;
+}
+
+#[test]
+fn adopt_refuses_when_server_lock_held() {
+    let env = TestEnv::new("adopt-lock-held");
+    seed_adopt_home(&env.home);
+    let _lock = DeskServerLock::acquire(&env.home).expect("acquire server lock");
+
+    let err = adopt_restored_host(AdoptRestoredHostOptions::new(
+        env.home.clone(),
+        Some(AdoptGlobalHold {
+            mode: Some("pause".to_string()),
+            drained: Some(true),
+        }),
+    ))
+    .expect_err("must refuse when server lock is held");
+    assert_eq!(err.code, HostAdoptErrorCode::ServerLockHeld);
+}
+
+#[test]
+fn adopt_refuses_when_global_hold_not_drained() {
+    let env = TestEnv::new("adopt-hold-not-drained");
+    seed_adopt_home(&env.home);
+
+    let invalid_holds = [
+        None,
+        Some(AdoptGlobalHold {
+            mode: None,
+            drained: None,
+        }),
+        Some(AdoptGlobalHold {
+            mode: Some("pause".to_string()),
+            drained: Some(false),
+        }),
+        Some(AdoptGlobalHold {
+            mode: Some("cancel".to_string()),
+            drained: Some(true),
+        }),
+        Some(AdoptGlobalHold {
+            mode: Some("pause".to_string()),
+            drained: None,
+        }),
+    ];
+
+    for hold in invalid_holds {
+        let err = adopt_restored_host(AdoptRestoredHostOptions::new(env.home.clone(), hold))
+            .expect_err("must refuse invalid global hold");
+        assert_eq!(err.code, HostAdoptErrorCode::GlobalHoldNotDrained);
+    }
+}
+
+#[test]
+fn adopt_enospc_leaves_adopting_and_db_intact_and_retry_succeeds_idempotently() {
+    let env = TestEnv::new("adopt-enospc-retry");
+    let mode_file = env.root.join("mode");
+    fs::write(&mode_file, "adopting\n").expect("write mode adopting");
+    let (bot_id, old_install_token, old_runner_token) = seed_adopt_home(&env.home);
+    let db_path = env.home.join("agentflow.db");
+    let original_db_hash = sha256_file(&db_path);
+
+    let mut failing_opts = AdoptRestoredHostOptions::new(
+        env.home.clone(),
+        Some(AdoptGlobalHold {
+            mode: Some("pause".to_string()),
+            drained: Some(true),
+        }),
+    );
+    failing_opts.mode_file = Some(mode_file.clone());
+    failing_opts.on_before_stage_commit = Some(Box::new(|_| {
+        Err("ENOSPC: no space left on device".to_string())
+    }));
+
+    let err = adopt_restored_host(failing_opts).expect_err("must fail on simulated ENOSPC");
+    assert_eq!(err.code, HostAdoptErrorCode::AdoptStagingFailed);
+    assert!(err.message.contains("ENOSPC"));
+
+    assert_eq!(
+        fs::read_to_string(&mode_file).expect("read mode").trim(),
+        "adopting"
+    );
+    assert_eq!(sha256_file(&db_path), original_db_hash);
+    assert_eq!(
+        fs::read_to_string(env.home.join("install-token"))
+            .expect("read token")
+            .trim(),
+        old_install_token
+    );
+    assert!(!env.home.join("desk.server.lock").exists());
+
+    let mut retry_opts = AdoptRestoredHostOptions::new(
+        env.home.clone(),
+        Some(AdoptGlobalHold {
+            mode: Some("pause".to_string()),
+            drained: Some(true),
+        }),
+    );
+    retry_opts.mode_file = Some(mode_file.clone());
+    retry_opts.min_policy_epochs.insert(bot_id.clone(), 12);
+    retry_opts.min_estop_active = true;
+    retry_opts.min_estop_epoch = 9;
+
+    let res = adopt_restored_host(retry_opts).expect("retry adopt must succeed");
+    assert!(res.ok);
+    assert_eq!(res.mode, HostMode::BootHold);
+    assert!(res.install_token_reissued);
+    assert!(res.runner_token_reissued);
+    assert_eq!(res.sessions_wiped, 3);
+    assert_eq!(
+        fs::read_to_string(&mode_file).expect("read mode").trim(),
+        "boot-hold"
+    );
+
+    let new_install_token = fs::read_to_string(env.home.join("install-token"))
+        .expect("read new token")
+        .trim()
+        .to_string();
+    assert_ne!(new_install_token, old_install_token);
+    assert!(new_install_token.len() >= 32);
+    assert!(!new_install_token.starts_with("cds_"));
+
+    let runner_json: Value = serde_json::from_str(
+        &fs::read_to_string(env.home.join("runner").join("runner.json")).expect("read runner"),
+    )
+    .expect("parse runner");
+    let new_runner_token = runner_json["token"].as_str().expect("runner token");
+    assert_ne!(new_runner_token, old_runner_token);
+    assert!(new_runner_token.len() >= 32);
+
+    let remote_json: Value = serde_json::from_str(
+        &fs::read_to_string(env.home.join("remote-access.json")).expect("read remote-access"),
+    )
+    .expect("parse remote-access");
+    assert_eq!(remote_json["devices"].as_array().expect("devices").len(), 0);
+    assert_eq!(
+        remote_json["sessions"].as_array().expect("sessions").len(),
+        0
+    );
+
+    let verify = Connection::open_with_flags(&db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .expect("open sanitized db");
+    let policy_epoch: i64 = verify
+        .query_row(
+            "SELECT policy_epoch FROM bots WHERE bot_id = ?1",
+            [&bot_id],
+            |r| r.get(0),
+        )
+        .expect("read bot epoch");
+    assert!(policy_epoch > 12, "expected > 12, got {policy_epoch}");
+
+    let estop_val: String = verify
+        .query_row(
+            "SELECT value FROM desk_flags WHERE key = 'estop'",
+            [],
+            |r| r.get(0),
+        )
+        .expect("read estop");
+    assert_eq!(estop_val, "1");
+
+    let estop_epoch: i64 = verify
+        .query_row(
+            "SELECT value FROM desk_flags WHERE key = 'estop_epoch'",
+            [],
+            |r| r.get::<_, String>(0),
+        )
+        .expect("read estop_epoch")
+        .parse()
+        .expect("parse estop_epoch");
+    assert!(estop_epoch > 9, "expected > 9, got {estop_epoch}");
+
+    let (android_state, android_verdict, android_lease): (String, Option<String>, Option<String>) =
+        verify
+            .query_row(
+                "SELECT state, verdict, lease_id FROM qa_attempts WHERE request_id = 'qa-req-running' AND platform = 'android' AND attempt = 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .expect("read android attempt");
+    assert_eq!(android_state, "unknown");
+    assert_eq!(android_verdict.as_deref(), Some("unknown"));
+    assert!(android_lease.is_none());
+
+    let (finished_state, finished_verdict): (String, Option<String>) = verify
+        .query_row(
+            "SELECT state, verdict FROM qa_attempts WHERE request_id = 'qa-req-finished' AND platform = 'android' AND attempt = 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .expect("read finished attempt");
+    assert_eq!(finished_state, "reported");
+    assert_eq!(finished_verdict.as_deref(), Some("PASS"));
+
+    let lease_state: String = verify
+        .query_row(
+            "SELECT state FROM qa_job_leases WHERE lease_id = 'lease-active-1'",
+            [],
+            |r| r.get(0),
+        )
+        .expect("read lease");
+    assert_eq!(lease_state, "released");
+
+    let draft_state: String = verify
+        .query_row(
+            "SELECT state FROM qa_requests WHERE request_id = 'qa-req-draft'",
+            [],
+            |r| r.get(0),
+        )
+        .expect("read draft req");
+    assert_eq!(draft_state, "closed");
+
+    let node_state: String = verify
+        .query_row(
+            "SELECT state FROM qa_nodes WHERE node_id = 'node-1'",
+            [],
+            |r| r.get(0),
+        )
+        .expect("read qa node");
+    assert_eq!(node_state, "revoked");
+
+    let approval_status: String = verify
+        .query_row(
+            "SELECT status FROM bot_approvals WHERE approval_id = 'app-pending-1'",
+            [],
+            |r| r.get(0),
+        )
+        .expect("read bot approval");
+    assert_eq!(approval_status, "void");
+
+    let routine_state: String = verify
+        .query_row(
+            "SELECT state FROM trigger_routine_state WHERE routine_id = 'rt-adopt-1'",
+            [],
+            |r| r.get(0),
+        )
+        .expect("read routine");
+    assert_eq!(routine_state, "paused");
+    drop(verify);
+
+    fs::write(&mode_file, "adopting\n").expect("reset adopting");
+    let mut second_opts = AdoptRestoredHostOptions::new(
+        env.home.clone(),
+        Some(AdoptGlobalHold {
+            mode: Some("pause".to_string()),
+            drained: Some(true),
+        }),
+    );
+    second_opts.mode_file = Some(mode_file.clone());
+    let second_res = adopt_restored_host(second_opts).expect("idempotent second adopt");
+    assert_eq!(second_res.mode, HostMode::BootHold);
+    assert_eq!(
+        fs::read_to_string(&mode_file).expect("read mode").trim(),
+        "boot-hold"
+    );
+}
+
+#[test]
+fn adopt_preserves_estop_and_monotonic_policy_epoch_and_sanitizes_runtime_state() {
+    let env = TestEnv::new("adopt-monotonic");
+    let (bot_id, _, _) = seed_adopt_home(&env.home);
+    let runtime_state_path = env.home.join("bot-runtime-state.json");
+    fs::write(
+        &runtime_state_path,
+        serde_json::to_string_pretty(&json!({
+            "bots": [{ "botId": bot_id, "policyEpoch": 4 }],
+            "approvals": [{ "approvalId": "a1", "status": "pending" }],
+            "tickets": [{ "ticketId": "t1", "status": "pending" }],
+            "vaultUses": [{ "useId": "v1", "status": "claimed" }],
+            "routines": [{ "routineId": "r1", "status": "active" }],
+        }))
+        .expect("encode runtime state"),
+    )
+    .expect("write runtime state");
+
+    let mut min_epochs = BTreeMap::new();
+    min_epochs.insert(bot_id.clone(), 15);
+    let mut opts = AdoptRestoredHostOptions::new(
+        env.home.clone(),
+        Some(AdoptGlobalHold {
+            mode: Some("pause".to_string()),
+            drained: Some(true),
+        }),
+    );
+    opts.min_policy_epochs = min_epochs;
+    opts.min_estop_active = false;
+    opts.min_estop_epoch = 2;
+
+    let res = adopt_restored_host(opts).expect("adopt must succeed");
+    assert!(res.ok);
+
+    let sanitized: Value =
+        serde_json::from_str(&fs::read_to_string(&runtime_state_path).expect("read runtime state"))
+            .expect("parse runtime state");
+    assert_eq!(sanitized["bots"][0]["policyEpoch"], 16);
+    assert_eq!(sanitized["approvals"][0]["status"], "void");
+    assert_eq!(sanitized["tickets"][0]["status"], "void");
+    assert_eq!(sanitized["vaultUses"][0]["status"], "uncertain");
+    assert_eq!(sanitized["routines"][0]["status"], "paused");
+
+    let verify = Connection::open_with_flags(
+        env.home.join("agentflow.db"),
+        OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .expect("open db");
+    let estop_val: String = verify
+        .query_row(
+            "SELECT value FROM desk_flags WHERE key = 'estop'",
+            [],
+            |r| r.get(0),
+        )
+        .expect("read estop");
+    assert_eq!(estop_val, "1", "estop must never be lowered");
+    let estop_epoch: i64 = verify
+        .query_row(
+            "SELECT value FROM desk_flags WHERE key = 'estop_epoch'",
+            [],
+            |r| r.get::<_, String>(0),
+        )
+        .expect("read estop_epoch")
+        .parse()
+        .expect("parse estop_epoch");
+    assert!(estop_epoch >= 6, "estop_epoch must never decrease");
+}
+
+#[test]
+fn adopt_removes_stale_server_json_when_no_exclusive_lock() {
+    let env = TestEnv::new("adopt-stale-server-json");
+    let mode_file = env.root.join("mode");
+    fs::write(&mode_file, "adopting\n").expect("write mode");
+    seed_adopt_home(&env.home);
+    let server_json = env.home.join("server.json");
+    fs::write(
+        &server_json,
+        json!({"pid": 999_999_999, "port": 4317, "version": "0.7.10"}).to_string(),
+    )
+    .expect("write stale server.json");
+
+    let mut opts = AdoptRestoredHostOptions::new(
+        env.home.clone(),
+        Some(AdoptGlobalHold {
+            mode: Some("pause".to_string()),
+            drained: Some(true),
+        }),
+    );
+    opts.mode_file = Some(mode_file.clone());
+
+    let res = adopt_restored_host(opts).expect("adopt must succeed");
+    assert_eq!(res.mode, HostMode::BootHold);
+    assert!(!server_json.exists(), "stale server.json must be removed");
+}
+
+#[test]
+fn adopt_refuses_when_separate_lock_home_is_held() {
+    let env = TestEnv::new("adopt-separate-lock-home");
+    seed_adopt_home(&env.home);
+    let _server_lock = DeskServerLock::acquire(&env.lock_home).expect("acquire lock_home lock");
+
+    let mut opts = AdoptRestoredHostOptions::new(
+        env.home.clone(),
+        Some(AdoptGlobalHold {
+            mode: Some("pause".to_string()),
+            drained: Some(true),
+        }),
+    );
+    opts.lock_home = Some(env.lock_home.clone());
+
+    let err = adopt_restored_host(opts)
+        .expect_err("must refuse adopt when separate lock_home is held by live server");
+    assert_eq!(err.code, HostAdoptErrorCode::ServerLockHeld);
+}
+
+#[test]
+fn adopt_wal_uncheckpointed_frames_are_captured_sanitized_and_cleared_before_commit() {
+    let env = TestEnv::new("adopt-wal-sidecars");
+    let mode_file = env.root.join("mode");
+    fs::write(&mode_file, "adopting\n").expect("write mode");
+    let (bot_id, _, _) = seed_adopt_home(&env.home);
+    let db_path = env.home.join("agentflow.db");
+
+    {
+        let conn = Connection::open(&db_path).expect("open wal db");
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA wal_autocheckpoint = 0;",
+        )
+        .expect("enable wal without autocheckpoint");
+        let now_ms = Utc::now().timestamp_millis();
+        conn.execute(
+            "UPDATE bots SET policy_epoch = 20 WHERE bot_id = ?1",
+            params![bot_id],
+        )
+        .expect("bump epoch in wal");
+        conn.execute(
+            "INSERT INTO bot_approvals (
+                approval_id, bot_id, run_id, action_id, action_class, reversible, tainted,
+                payload_sha256, policy_epoch, status, created_at, expires_at
+             ) VALUES (
+                'app-wal-only', ?1, 'run-wal', 'act-wal', 'write_scoped', 0, 1,
+                ?2, 20, 'pending', ?3, ?4
+             )",
+            params![bot_id, "c".repeat(64), now_ms, now_ms + 60_000],
+        )
+        .expect("insert wal-only pending approval");
+
+        let wal_path = env.home.join("agentflow.db-wal");
+        assert!(wal_path.is_file(), "WAL file must exist before adopt");
+        let wal_bytes = fs::read(&wal_path).expect("read wal bytes");
+        assert!(
+            !wal_bytes.is_empty(),
+            "WAL must contain uncheckpointed frames"
+        );
+
+        drop(conn);
+        fs::write(&wal_path, &wal_bytes).expect("preserve uncheckpointed WAL frames");
+    }
+
+    let mut opts = AdoptRestoredHostOptions::new(
+        env.home.clone(),
+        Some(AdoptGlobalHold {
+            mode: Some("pause".to_string()),
+            drained: Some(true),
+        }),
+    );
+    opts.mode_file = Some(mode_file.clone());
+
+    let res = adopt_restored_host(opts).expect("adopt WAL db must succeed");
+    assert_eq!(res.mode, HostMode::BootHold);
+    assert!(!env.home.join("agentflow.db-wal").exists());
+    assert!(!env.home.join("agentflow.db-shm").exists());
+    assert!(!env.home.join("agentflow.db-journal").exists());
+
+    let verify =
+        Connection::open_with_flags(&db_path, OpenFlags::SQLITE_OPEN_READ_ONLY).expect("open db");
+    let epoch: i64 = verify
+        .query_row(
+            "SELECT policy_epoch FROM bots WHERE bot_id = ?1",
+            [&bot_id],
+            |r| r.get(0),
+        )
+        .expect("read policy_epoch");
+    assert!(
+        epoch >= 21,
+        "WAL epoch 20 must be preserved and bumped, got {epoch}"
+    );
+    let open_approvals: i64 = verify
+        .query_row(
+            "SELECT COUNT(*) FROM bot_approvals WHERE status IN ('pending', 'approved')",
+            [],
+            |r| r.get(0),
+        )
+        .expect("count open approvals");
+    assert_eq!(open_approvals, 0, "WAL approval must be sanitized to void");
+}
+
+#[test]
+fn adopt_preserves_corrupt_remote_access_backup_and_fails_on_corrupt_runner_lock() {
+    let env = TestEnv::new("adopt-corrupt-files");
+    seed_adopt_home(&env.home);
+    let corrupt_remote = b"{not valid json!!!";
+    fs::write(env.home.join("remote-access.json"), corrupt_remote).expect("write corrupt remote");
+
+    let mut opts = AdoptRestoredHostOptions::new(
+        env.home.clone(),
+        Some(AdoptGlobalHold {
+            mode: Some("pause".to_string()),
+            drained: Some(true),
+        }),
+    );
+    opts.now_ms = Some(1_796_000_000_000);
+
+    let res = adopt_restored_host(opts).expect("adopt must preserve corrupt remote-access backup");
+    let backup_path = res
+        .remote_access_reset_backup
+        .expect("must report backup path for corrupt remote-access.json");
+    assert!(backup_path.is_file());
+    assert_eq!(fs::read(&backup_path).expect("read backup"), corrupt_remote);
+    let mode = fs::metadata(&backup_path)
+        .expect("backup metadata")
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(mode, 0o600);
+
+    let reset_remote: Value = serde_json::from_str(
+        &fs::read_to_string(env.home.join("remote-access.json")).expect("read reset remote"),
+    )
+    .expect("parse reset remote");
+    assert_eq!(reset_remote["enabled"], false);
+    assert_eq!(
+        reset_remote["devices"].as_array().expect("devices").len(),
+        0
+    );
+    assert_eq!(
+        reset_remote["sessions"].as_array().expect("sessions").len(),
+        0
+    );
+
+    fs::write(
+        env.home.join("runner").join("runner.json"),
+        "{corrupt runner",
+    )
+    .expect("write corrupt runner");
+    let err = adopt_restored_host(AdoptRestoredHostOptions::new(
+        env.home.clone(),
+        Some(AdoptGlobalHold {
+            mode: Some("pause".to_string()),
+            drained: Some(true),
+        }),
+    ))
+    .expect_err("corrupt runner.json must fail fast instead of being silently swallowed");
+    assert_eq!(err.code, HostAdoptErrorCode::AdoptStagingFailed);
+}

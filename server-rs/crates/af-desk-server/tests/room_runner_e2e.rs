@@ -49,6 +49,7 @@ impl Fixture {
                 ),
                 version: "room-runner-e2e".to_string(),
                 instance_id: "room-runner-e2e".to_string(),
+                attach_port: None,
                 headless_host: false,
                 host_mode: HostMode::Normal,
                 resume_cmd: None,

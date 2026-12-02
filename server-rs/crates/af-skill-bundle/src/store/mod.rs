@@ -1,7 +1,7 @@
 pub mod channel;
 pub mod frontmatter;
 mod fsio;
-mod gate;
+pub(crate) mod gate;
 pub mod intake;
 pub mod keys;
 pub mod manifest_yaml;

@@ -111,6 +111,7 @@ async fn bot_runtime_4axis_http_routes_enforced() {
         migrations_dir: Some(migrations_dir()),
         version: "0.2.0-test".to_string(),
         instance_id: "4axis-inst".to_string(),
+        attach_port: None,
         headless_host: false,
         host_mode: HostMode::Normal,
         resume_cmd: None,
@@ -416,6 +417,7 @@ async fn af_cli_section_7_1_tools_lock_human_surface_redaction_and_timeouts() {
         timeout_override: None,
         kill_grace_override: None,
         state_root_override: Some(&state_root),
+        publish_credential: None,
     })
     .await
     .expect("invoke background af");
@@ -441,6 +443,7 @@ async fn af_cli_section_7_1_tools_lock_human_surface_redaction_and_timeouts() {
         timeout_override: None,
         kill_grace_override: None,
         state_root_override: Some(&state_root),
+        publish_credential: None,
     })
     .await
     .expect("invoke human af");
@@ -482,6 +485,7 @@ async fn af_cli_section_7_1_tools_lock_human_surface_redaction_and_timeouts() {
         timeout_override: Some(Duration::from_millis(80)),
         kill_grace_override: Some(Duration::from_millis(80)),
         state_root_override: Some(&state_root),
+        publish_credential: None,
     })
     .await
     .expect("timed out call returns timed_out=true");
@@ -504,6 +508,7 @@ async fn af_cli_section_7_1_tools_lock_human_surface_redaction_and_timeouts() {
         timeout_override: None,
         kill_grace_override: None,
         state_root_override: Some(Path::new("relative/override")),
+        publish_credential: None,
     })
     .await
     .expect_err("relative state_root_override must fail closed");
@@ -582,6 +587,7 @@ async fn af_cli_section_7_1_tools_lock_human_surface_redaction_and_timeouts() {
             timeout_override: None,
             kill_grace_override: None,
             state_root_override: None,
+            publish_credential: None,
         },
         Some(other_af.to_str().unwrap()),
         None,
@@ -600,6 +606,7 @@ async fn af_cli_section_7_1_tools_lock_human_surface_redaction_and_timeouts() {
             timeout_override: None,
             kill_grace_override: None,
             state_root_override: None,
+            publish_credential: None,
         },
         Some(probed_af.to_str().unwrap()),
         None,
@@ -628,6 +635,7 @@ async fn af_cli_section_7_1_tools_lock_human_surface_redaction_and_timeouts() {
         timeout_override: None,
         kill_grace_override: None,
         state_root_override: Some(&state_root),
+        publish_credential: None,
     })
     .await
     .expect_err("af-calls.jsonl write failure must propagate");
@@ -660,6 +668,7 @@ async fn phase2_turns_skills_and_materialize_http_end_to_end() {
         migrations_dir: Some(migrations_dir()),
         version: "0.2.0-test".to_string(),
         instance_id: "4axis-p2".to_string(),
+        attach_port: None,
         headless_host: false,
         host_mode: HostMode::Normal,
         resume_cmd: None,
