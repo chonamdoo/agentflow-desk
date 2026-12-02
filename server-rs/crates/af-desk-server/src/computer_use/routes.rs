@@ -5,8 +5,8 @@ use hyper::Response;
 
 use crate::computer_use::ComputerRouteError;
 use crate::computer_use::protocol::{
-    ComputerActionRequest, ComputerTakeoverRequest, OpenPermissionsRequest,
-    PermissionResetScope, ResetPermissionsRequest,
+    ComputerActionRequest, ComputerTakeoverRequest, OpenPermissionsRequest, PermissionResetScope,
+    ResetPermissionsRequest,
 };
 use crate::routes_batch4::Batch4HttpContext;
 use crate::routes_wave0::{json_error_opts, json_response_opts};
@@ -151,15 +151,27 @@ fn route_error_response(
     ctx: &Batch4HttpContext<'_>,
 ) -> Response<Full<Bytes>> {
     match err {
-        ComputerRouteError::BadRequest { code, message } => {
-            json_error_opts(StatusCode::BAD_REQUEST, code, &message, ctx.csp_host, ctx.skip_csp)
-        }
-        ComputerRouteError::NotFound { code, message } => {
-            json_error_opts(StatusCode::NOT_FOUND, code, &message, ctx.csp_host, ctx.skip_csp)
-        }
-        ComputerRouteError::Conflict { code, message } => {
-            json_error_opts(StatusCode::CONFLICT, code, &message, ctx.csp_host, ctx.skip_csp)
-        }
+        ComputerRouteError::BadRequest { code, message } => json_error_opts(
+            StatusCode::BAD_REQUEST,
+            code,
+            &message,
+            ctx.csp_host,
+            ctx.skip_csp,
+        ),
+        ComputerRouteError::NotFound { code, message } => json_error_opts(
+            StatusCode::NOT_FOUND,
+            code,
+            &message,
+            ctx.csp_host,
+            ctx.skip_csp,
+        ),
+        ComputerRouteError::Conflict { code, message } => json_error_opts(
+            StatusCode::CONFLICT,
+            code,
+            &message,
+            ctx.csp_host,
+            ctx.skip_csp,
+        ),
         ComputerRouteError::Internal { code, message } => json_error_opts(
             StatusCode::INTERNAL_SERVER_ERROR,
             code,

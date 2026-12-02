@@ -19,18 +19,18 @@ use crate::providers::drivers::{ProcessGroupGuard, reap_child_process_group};
 use crate::session_runner::{
     CliInvocation, CliProgressSignal, CliTurnError, CliUsageSnapshot, FileEvidenceSink,
     MAX_CLI_STDERR_BYTES, MAX_CLI_STDOUT_BYTES, MIN_PROGRESS_HEARTBEAT_INTERVAL, ParsedCliOutput,
-    ProviderCliOutput, ToolProfile, TurnPermissionPolicy, UsageSnapshotSink,
-    append_capped_chunk, finalize_capped_stream_bytes, format_auth_required_message,
-    format_usage_limit_message, pgid_reap_grace_duration, push_activity_event,
-    summarize_tool_input, text_indicates_auth_error, text_indicates_rate_limit,
-    turn_timeout_duration,
+    ProviderCliOutput, ToolProfile, TurnPermissionPolicy, UsageSnapshotSink, append_capped_chunk,
+    finalize_capped_stream_bytes, format_auth_required_message, format_usage_limit_message,
+    pgid_reap_grace_duration, push_activity_event, summarize_tool_input, text_indicates_auth_error,
+    text_indicates_rate_limit, turn_timeout_duration,
 };
 
 /// Arguments that start the agy agent as an ACP v1 stdio JSON-RPC server with one process per session.
 pub const AGY_ACP_ARGS: [&str; 3] = ["acp", "--stdio", "--process-per-session"];
 /// Environment keys removed from the agy ACP child so it uses the user's cached subscription login.
-pub const AGY_ACP_STRIP_ENV_KEYS: [&str; 4] = [
+pub const AGY_ACP_STRIP_ENV_KEYS: [&str; 5] = [
     "AGY_ACP_FORCE_FILE_STORAGE",
+    "AGY_CLI_FORCE_FILE_TOKEN_STORAGE",
     "AGY_ACP_CCPA_PROJECT",
     "AGY_ACP_ENABLE_OAUTH",
     "CHROME_CRASHPAD_PIPE_NAME",
@@ -128,13 +128,15 @@ pub fn build_agy_acp_invocation(
     ) {
         args.push(SANDBOX_ARG.to_string());
     }
+    let env_remove = AGY_ACP_STRIP_ENV_KEYS
+        .iter()
+        .filter(|key| !env.contains_key(**key))
+        .map(ToString::to_string)
+        .collect();
     CliInvocation {
         args,
         env,
-        env_remove: AGY_ACP_STRIP_ENV_KEYS
-            .iter()
-            .map(ToString::to_string)
-            .collect(),
+        env_remove,
         acp_turn: Some(plan),
     }
 }
@@ -307,7 +309,8 @@ fn extract_rpc_error_data_text(data: Option<&Value>) -> Option<String> {
     let mut parts = Vec::new();
     let mut remaining_chars = MAX_ACP_ERROR_CHARS;
     collect_rpc_error_data_parts(value, &mut parts, &mut remaining_chars, 0);
-    (!parts.is_empty()).then(|| truncate_utf8_chars(&parts.join("; "), MAX_ACP_ERROR_CHARS).to_string())
+    (!parts.is_empty())
+        .then(|| truncate_utf8_chars(&parts.join("; "), MAX_ACP_ERROR_CHARS).to_string())
 }
 
 fn tail_chars(text: &str, max_chars: usize) -> &str {
@@ -421,7 +424,9 @@ pub(crate) fn classify_acp_error_text(raw: &str) -> CliTurnError {
     if text_indicates_context_full(&lower) {
         return CliTurnError::new(
             "context_full",
-            format!("AGY 대화 맥락이 너무 길어 이어갈 수 없습니다: {reason}\n새 대화를 시작해 다시 시도해주세요."),
+            format!(
+                "AGY 대화 맥락이 너무 길어 이어갈 수 없습니다: {reason}\n새 대화를 시작해 다시 시도해주세요."
+            ),
         );
     }
     if text_indicates_quota(&lower) {
@@ -764,7 +769,10 @@ fn markdown_code_ranges(text: &str) -> Vec<(usize, usize)> {
             }
         }
         if bytes[idx] == b'`' {
-            let tick_len = bytes[idx..].iter().take_while(|byte| **byte == b'`').count();
+            let tick_len = bytes[idx..]
+                .iter()
+                .take_while(|byte| **byte == b'`')
+                .count();
             let span_limit = text[idx + tick_len..]
                 .find("\n\n")
                 .map_or(text.len(), |n| idx + tick_len + n);
@@ -989,7 +997,9 @@ impl AgentCapabilities {
                 .pointer("/agentCapabilities/loadSession")
                 .and_then(Value::as_bool)
                 == Some(true),
-            can_resume: is_advertised(init.pointer("/agentCapabilities/sessionCapabilities/resume")),
+            can_resume: is_advertised(
+                init.pointer("/agentCapabilities/sessionCapabilities/resume"),
+            ),
             can_close: is_advertised(init.pointer("/agentCapabilities/sessionCapabilities/close")),
         }
     }
@@ -1253,7 +1263,9 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
             Some("current_mode_update" | "config_option_update") => {
                 self.sync_setup(update);
             }
-            Some("agent_message_chunk") if self.capture_updates => self.absorb_message_chunk(update),
+            Some("agent_message_chunk") if self.capture_updates => {
+                self.absorb_message_chunk(update)
+            }
             Some("tool_call" | "tool_call_update") if self.capture_updates => {
                 self.absorb_tool_call(update);
             }
@@ -1290,7 +1302,9 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
     }
 
     fn mark_incomplete_file_stream(&self) {
-        if self.capture_updates && let Some(files) = &self.file_sink {
+        if self.capture_updates
+            && let Some(files) = &self.file_sink
+        {
             files.lock().expect("file evidence").mark_truncated();
         }
     }
@@ -1327,9 +1341,7 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
         };
         let mut detail = summarize_tool_input(update.get("rawInput"));
         if detail.is_empty()
-            && let Some(path) = update
-                .pointer("/locations/0/path")
-                .and_then(Value::as_str)
+            && let Some(path) = update.pointer("/locations/0/path").and_then(Value::as_str)
         {
             detail = path.to_string();
         }
@@ -1400,10 +1412,9 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
                 "refusal",
                 "AGY가 이번 요청에 대한 응답을 거절했습니다.",
             ))),
-            "cancelled" => Err(self.attach_usage(CliTurnError::new(
-                "cancelled",
-                "AGY 응답이 취소되었습니다.",
-            ))),
+            "cancelled" => {
+                Err(self.attach_usage(CliTurnError::new("cancelled", "AGY 응답이 취소되었습니다.")))
+            }
             _ => {
                 if let Some(executor_error) = self.executor_error_frame() {
                     return Err(self.attach_usage(classify_acp_error_text(&executor_error)));
@@ -1457,7 +1468,10 @@ async fn read_bounded_line<R: AsyncRead + Unpin>(
         reader.consume(take);
         if newline.is_some() {
             let mut line = std::mem::take(partial);
-            while line.last().is_some_and(|byte| *byte == b'\n' || *byte == b'\r') {
+            while line
+                .last()
+                .is_some_and(|byte| *byte == b'\n' || *byte == b'\r')
+            {
                 line.pop();
             }
             return Ok(Some(line));
@@ -1543,14 +1557,17 @@ impl<W: AsyncWrite + Unpin, R: AsyncRead + Unpin> AcpConnection<W, R> {
                 return Err(AcpFailure::Exited);
             };
             let Ok(message) = serde_json::from_slice::<Value>(&raw) else {
-                if !raw.trim_ascii().is_empty() { state.mark_incomplete_file_stream(); }
+                if !raw.trim_ascii().is_empty() {
+                    state.mark_incomplete_file_stream();
+                }
                 continue;
             };
             if let Some(incoming_method) = message.get("method").and_then(Value::as_str) {
                 let incoming_params = message.get("params").cloned().unwrap_or(Value::Null);
                 match message.get("id").filter(|request_id| !request_id.is_null()) {
                     Some(request_id) => {
-                        let reply = state.answer_request(request_id, incoming_method, &incoming_params);
+                        let reply =
+                            state.answer_request(request_id, incoming_method, &incoming_params);
                         self.write_line(&reply).await?;
                     }
                     None => state.handle_notification(incoming_method, &incoming_params),
@@ -1636,11 +1653,14 @@ impl<W: AsyncWrite + Unpin, R: AsyncRead + Unpin> AcpConnection<W, R> {
             {
                 return;
             }
-            while let Ok(Some(raw)) = read_bounded_line(&mut self.reader, &mut self.partial).await
+            while let Ok(Some(raw)) = read_bounded_line(&mut self.reader, &mut self.partial)
+                .await
                 .inspect_err(|_| state.mark_incomplete_file_stream())
             {
                 let Ok(message) = serde_json::from_slice::<Value>(&raw) else {
-                    if !raw.trim_ascii().is_empty() { state.mark_incomplete_file_stream(); }
+                    if !raw.trim_ascii().is_empty() {
+                        state.mark_incomplete_file_stream();
+                    }
                     continue;
                 };
                 if let Some(method) = message.get("method").and_then(Value::as_str) {
@@ -1660,7 +1680,9 @@ impl<W: AsyncWrite + Unpin, R: AsyncRead + Unpin> AcpConnection<W, R> {
             }
         })
         .await;
-        if !self.partial.is_empty() { state.mark_incomplete_file_stream(); }
+        if !self.partial.is_empty() {
+            state.mark_incomplete_file_stream();
+        }
     }
 
     async fn close_session<F: FnMut(CliProgressSignal)>(&mut self, state: &mut TurnState<F>) {
@@ -2225,7 +2247,12 @@ async fn drain_bounded_stderr<R: AsyncRead + Unpin>(mut pipe: R) -> String {
         if read == 0 {
             break;
         }
-        append_capped_chunk(&mut kept, &mut truncated, MAX_CLI_STDERR_BYTES, &chunk[..read]);
+        append_capped_chunk(
+            &mut kept,
+            &mut truncated,
+            MAX_CLI_STDERR_BYTES,
+            &chunk[..read],
+        );
     }
     finalize_capped_stream_bytes(&kept, MAX_CLI_STDERR_BYTES, truncated, "stderr")
 }
@@ -2291,7 +2318,10 @@ where
         command.process_group(0);
     }
     let mut child = command.spawn().map_err(|err| {
-        CliTurnError::new("cli_spawn_failed", format!("Failed to start agy acp: {err}"))
+        CliTurnError::new(
+            "cli_spawn_failed",
+            format!("Failed to start agy acp: {err}"),
+        )
     })?;
     let child_pgid = child.id();
     let reap_grace = pgid_reap_grace_duration();
@@ -2369,10 +2399,7 @@ where
         Err(TurnInterrupt::Cancelled) => {
             reap_child_process_group(child_pgid, reap_grace).await;
             pgid_guard.disarm();
-            Err(state.attach_usage(CliTurnError::new(
-                "cancelled",
-                "AGY 응답이 취소되었습니다.",
-            )))
+            Err(state.attach_usage(CliTurnError::new("cancelled", "AGY 응답이 취소되었습니다.")))
         }
         Err(TurnInterrupt::TimedOut) => {
             reap_child_process_group(child_pgid, reap_grace).await;
@@ -2410,19 +2437,67 @@ mod tests {
     fn invocation_uses_acp_stdio_args_sandbox_for_readonly_strips_env_and_preserves_agy_home() {
         let mut account_env = BTreeMap::new();
         account_env.insert("AGY_HOME".to_string(), "/tmp/agy-home".to_string());
-        let write_inv = build_agy_acp_invocation(plan(ToolProfile::WriteWorker), Some(&account_env));
-        assert_eq!(write_inv.args, strings(&["acp", "--stdio", "--process-per-session"]));
-        assert!(!write_inv.args.iter().any(|arg| arg == "-p" || arg == "--print" || arg == "--sandbox"));
-        assert_eq!(write_inv.env.get("AGY_HOME").map(String::as_str), Some("/tmp/agy-home"));
+        let write_inv =
+            build_agy_acp_invocation(plan(ToolProfile::WriteWorker), Some(&account_env));
         assert_eq!(
-            write_inv.env.get("AGY_CLI_DISABLE_AUTO_UPDATE").map(String::as_str),
+            write_inv.args,
+            strings(&["acp", "--stdio", "--process-per-session"])
+        );
+        assert!(
+            !write_inv
+                .args
+                .iter()
+                .any(|arg| arg == "-p" || arg == "--print" || arg == "--sandbox")
+        );
+        assert_eq!(
+            write_inv.env.get("AGY_HOME").map(String::as_str),
+            Some("/tmp/agy-home")
+        );
+        assert_eq!(
+            write_inv
+                .env
+                .get("AGY_CLI_DISABLE_AUTO_UPDATE")
+                .map(String::as_str),
             Some("true")
         );
         assert!(!write_inv.env.contains_key("GEMINI_API_KEY"));
         for key in AGY_ACP_STRIP_ENV_KEYS {
             assert!(write_inv.env_remove.iter().any(|removed| removed == key));
         }
-        assert!(!write_inv.env_remove.iter().any(|removed| removed == "AGY_HOME"));
+        assert!(
+            !write_inv
+                .env_remove
+                .iter()
+                .any(|removed| removed == "AGY_HOME")
+        );
+
+        let mut isolated_env = BTreeMap::new();
+        isolated_env.insert("AGY_HOME".to_string(), "/tmp/agy-isolated".to_string());
+        isolated_env.insert(
+            crate::agy_account::AGY_CLI_FORCE_FILE_TOKEN_STORAGE_ENV.to_string(),
+            "1".to_string(),
+        );
+        let isolated_inv =
+            build_agy_acp_invocation(plan(ToolProfile::WriteWorker), Some(&isolated_env));
+        assert_eq!(
+            isolated_inv
+                .env
+                .get("AGY_CLI_FORCE_FILE_TOKEN_STORAGE")
+                .map(String::as_str),
+            Some("1")
+        );
+        assert!(
+            !isolated_inv
+                .env_remove
+                .iter()
+                .any(|removed| removed == "AGY_CLI_FORCE_FILE_TOKEN_STORAGE")
+        );
+        assert!(
+            isolated_inv
+                .env_remove
+                .iter()
+                .any(|removed| removed == "AGY_ACP_FORCE_FILE_STORAGE")
+        );
         assert_eq!(write_inv.acp_turn, Some(plan(ToolProfile::WriteWorker)));
 
         for ro_profile in [ToolProfile::NoTools, ToolProfile::ReadOnlyExplorer] {
@@ -2713,11 +2788,17 @@ mod tests {
             selected("reject-1")
         );
         assert_eq!(
-            permission_outcome(ToolProfile::ReadOnlyExplorer, &permission_params("t2", "search")),
+            permission_outcome(
+                ToolProfile::ReadOnlyExplorer,
+                &permission_params("t2", "search")
+            ),
             selected("allow-1")
         );
         assert_eq!(
-            permission_outcome(ToolProfile::ReadOnlyExplorer, &permission_params("t3", "edit")),
+            permission_outcome(
+                ToolProfile::ReadOnlyExplorer,
+                &permission_params("t3", "edit")
+            ),
             selected("reject-1")
         );
         assert_eq!(
@@ -2728,7 +2809,10 @@ mod tests {
             selected("reject-1")
         );
         assert_eq!(
-            permission_outcome(ToolProfile::WriteWorker, &permission_params("t4", "execute")),
+            permission_outcome(
+                ToolProfile::WriteWorker,
+                &permission_params("t4", "execute")
+            ),
             selected("allow-1")
         );
         assert_eq!(
@@ -2828,13 +2912,22 @@ mod tests {
         assert_eq!(quota.resets_at.as_deref(), Some("2026-12-01T09:30:00.000Z"));
         let short_iso = classify_acp_error_text("rate limit exceeded until 2026-12-01T09:30Z");
         assert_eq!(short_iso.code, "usage_limit_reached");
-        assert_eq!(short_iso.resets_at.as_deref(), Some("2026-12-01T09:30:00.000Z"));
+        assert_eq!(
+            short_iso.resets_at.as_deref(),
+            Some("2026-12-01T09:30:00.000Z")
+        );
         assert_eq!(
             classify_acp_error_text("prompt is too long for the context window").code,
             "context_full"
         );
-        assert_eq!(classify_acp_error_text("request timed out").code, "cli_timeout");
-        assert_eq!(classify_acp_error_text("model backend crashed").code, "cli_failed");
+        assert_eq!(
+            classify_acp_error_text("request timed out").code,
+            "cli_timeout"
+        );
+        assert_eq!(
+            classify_acp_error_text("model backend crashed").code,
+            "cli_failed"
+        );
         assert_eq!(extract_iso_reset_timestamp("no timestamp"), None);
         assert_eq!(extract_iso_reset_timestamp("12026-12-01T09:30:00Z"), None);
     }
@@ -2920,7 +3013,8 @@ mod tests {
         let agent_task = tokio::spawn(async move {
             let mut lines = BufReader::new(agent_read).lines();
             let mut log = Vec::new();
-            while let Some(message) = fake_agent_reply(&mut lines, &mut agent_write, &mut log).await {
+            while let Some(message) = fake_agent_reply(&mut lines, &mut agent_write, &mut log).await
+            {
                 if message["method"] == "session/close" {
                     break;
                 }
@@ -2938,7 +3032,10 @@ mod tests {
         let mut conn = AcpConnection::new(client_write, client_read, Duration::from_secs(30));
         let turn_plan = AcpTurnPlan {
             prompt: "후속 질문".to_string(),
-            fallback_prompt: Some("[Previous Conversation Handoff]\nUser: 처음\n\n[User Message]\n후속 질문".to_string()),
+            fallback_prompt: Some(
+                "[Previous Conversation Handoff]\nUser: 처음\n\n[User Message]\n후속 질문"
+                    .to_string(),
+            ),
             resume_session_id: Some("old-1".to_string()),
             model: Some("gemini-4-neon-high".to_string()),
             effort: None,
@@ -2974,17 +3071,32 @@ mod tests {
         assert_eq!(log[0]["params"]["protocolVersion"], 1);
         assert_eq!(log[0]["params"]["clientInfo"]["name"], "agentflow-desk");
         assert_eq!(log[0]["params"]["clientCapabilities"]["terminal"], false);
-        assert_eq!(log[4]["params"], json!({"sessionId":"new-1","configId":"model","value":"gemini-4-neon"}));
-        assert_eq!(log[5]["params"], json!({"sessionId":"new-1","configId":"thought_level","value":"high"}));
-        assert_eq!(log[6]["params"], json!({"sessionId":"new-1","modeId":"plan"}));
+        assert_eq!(
+            log[4]["params"],
+            json!({"sessionId":"new-1","configId":"model","value":"gemini-4-neon"})
+        );
+        assert_eq!(
+            log[5]["params"],
+            json!({"sessionId":"new-1","configId":"thought_level","value":"high"})
+        );
+        assert_eq!(
+            log[6]["params"],
+            json!({"sessionId":"new-1","modeId":"plan"})
+        );
         assert!(
             log[7]["params"]["prompt"][0]["text"]
                 .as_str()
                 .is_some_and(|text| text.starts_with("[Previous Conversation Handoff]"))
         );
-        let permission_reply = log.iter().find(|message| message["id"] == 900).expect("permission reply");
+        let permission_reply = log
+            .iter()
+            .find(|message| message["id"] == 900)
+            .expect("permission reply");
         assert_eq!(permission_reply["result"]["outcome"]["optionId"], "no");
-        let unknown_reply = log.iter().find(|message| message["id"] == 901).expect("unknown reply");
+        let unknown_reply = log
+            .iter()
+            .find(|message| message["id"] == 901)
+            .expect("unknown reply");
         assert_eq!(unknown_reply["error"]["code"], -32601);
 
         let output = state.finish(&stop).expect("output");
@@ -3003,16 +3115,36 @@ mod tests {
         assert_eq!(usage.reported_cost_usd, Some(0.25));
         assert_eq!(usage.model.as_deref(), Some("gemini-4-neon-high"));
         assert_eq!(sink.lock().expect("sink").as_ref(), Some(&usage));
-        assert!(progress.iter().any(|signal| signal.has_output && !signal.heartbeat));
+        assert!(
+            progress
+                .iter()
+                .any(|signal| signal.has_output && !signal.heartbeat)
+        );
     }
 
     #[test]
     fn stop_reasons_map_refusal_and_cancelled_to_errors() {
         let sink: UsageSnapshotSink = Arc::new(std::sync::Mutex::new(None));
-        let refusal = TurnState::new(ToolProfile::NoTools, Arc::clone(&sink), Duration::from_secs(1), |_| {});
-        assert_eq!(refusal.finish("refusal").err().map(|err| err.code), Some("refusal"));
-        let cancelled = TurnState::new(ToolProfile::NoTools, Arc::clone(&sink), Duration::from_secs(1), |_| {});
-        assert_eq!(cancelled.finish("cancelled").err().map(|err| err.code), Some("cancelled"));
+        let refusal = TurnState::new(
+            ToolProfile::NoTools,
+            Arc::clone(&sink),
+            Duration::from_secs(1),
+            |_| {},
+        );
+        assert_eq!(
+            refusal.finish("refusal").err().map(|err| err.code),
+            Some("refusal")
+        );
+        let cancelled = TurnState::new(
+            ToolProfile::NoTools,
+            Arc::clone(&sink),
+            Duration::from_secs(1),
+            |_| {},
+        );
+        assert_eq!(
+            cancelled.finish("cancelled").err().map(|err| err.code),
+            Some("cancelled")
+        );
         let mut blank = TurnState::new(
             ToolProfile::NoTools,
             Arc::clone(&sink),
@@ -3046,7 +3178,12 @@ mod tests {
     #[test]
     fn turn_state_caps_accumulated_text_and_seen_tool_calls() {
         let sink: UsageSnapshotSink = Arc::new(std::sync::Mutex::new(None));
-        let mut state = TurnState::new(ToolProfile::WriteWorker, sink, Duration::from_secs(1), |_| {});
+        let mut state = TurnState::new(
+            ToolProfile::WriteWorker,
+            sink,
+            Duration::from_secs(1),
+            |_| {},
+        );
         state.session_id = Some("s-cap".to_string());
         state.capture_updates = true;
         let chunk = "a".repeat(300_000);
@@ -3078,7 +3215,12 @@ mod tests {
             );
         }
         assert!(state.seen_tool_calls.len() <= MAX_SEEN_TOOL_CALLS);
-        assert!(state.seen_tool_calls.iter().all(|id| id.len() <= MAX_TOOL_CALL_ID_CHARS));
+        assert!(
+            state
+                .seen_tool_calls
+                .iter()
+                .all(|id| id.len() <= MAX_TOOL_CALL_ID_CHARS)
+        );
         assert!(state.tool_events.len() <= 32);
         let output = state.finish("end_turn").expect("bounded output");
         assert!(output.parsed.text.len() <= MAX_CLI_STDOUT_BYTES);
@@ -3113,7 +3255,9 @@ mod tests {
                     let id = msg["id"].clone();
                     methods.push(method.clone());
                     let reply = match method.as_str() {
-                        "initialize" => json!({"jsonrpc":"2.0","id":id,"result":{"protocolVersion":1}}),
+                        "initialize" => {
+                            json!({"jsonrpc":"2.0","id":id,"result":{"protocolVersion":1}})
+                        }
                         "session/new" => {
                             if reject_set_mode {
                                 json!({"jsonrpc":"2.0","id":id,"result":{"sessionId":"ro-1","modes":{"availableModes":[{"id":"default"},{"id":"plan"}]}}})
@@ -3144,9 +3288,14 @@ mod tests {
                 |_| {},
             );
             let mut conn = AcpConnection::new(client_write, client_read, Duration::from_secs(10));
-            let err = drive_turn(&mut conn, &mut state, &plan(ToolProfile::ReadOnlyExplorer), "/tmp")
-                .await
-                .expect_err("missing or rejected plan mode must fail closed");
+            let err = drive_turn(
+                &mut conn,
+                &mut state,
+                &plan(ToolProfile::ReadOnlyExplorer),
+                "/tmp",
+            )
+            .await
+            .expect_err("missing or rejected plan mode must fail closed");
             drop(conn);
             let methods = agent_task.await.expect("agent");
             assert!(!methods.iter().any(|method| method == "session/prompt"));
@@ -3468,9 +3617,14 @@ mod tests {
                 |_| {},
             );
             let mut conn = AcpConnection::new(client_write, client_read, Duration::from_secs(10));
-            let stop = drive_turn(&mut conn, &mut state, &plan(ToolProfile::ReadOnlyExplorer), "/tmp")
-                .await
-                .expect("empty ack plus buffered plan notification must confirm plan");
+            let stop = drive_turn(
+                &mut conn,
+                &mut state,
+                &plan(ToolProfile::ReadOnlyExplorer),
+                "/tmp",
+            )
+            .await
+            .expect("empty ack plus buffered plan notification must confirm plan");
             assert_eq!(stop, "end_turn");
             assert_eq!(state.active_mode.as_deref(), Some("plan"));
             drop(conn);
@@ -3493,7 +3647,8 @@ mod tests {
         state.session_id = Some("stall-1".to_string());
         let mut conn = AcpConnection::new(client_write, client_read, Duration::from_secs(5));
         let start = tokio::time::Instant::now();
-        conn.cancel_session(&mut state, Duration::from_millis(80)).await;
+        conn.cancel_session(&mut state, Duration::from_millis(80))
+            .await;
         assert!(start.elapsed() < Duration::from_millis(500));
         assert!(state.cancelling);
     }
@@ -3521,7 +3676,10 @@ mod tests {
         );
         let reply: Value = serde_json::from_str(&raw).expect("valid reply");
         assert_eq!(reply["id"], 42);
-        assert_eq!(reply["result"]["outcome"], json!({ "outcome": "cancelled" }));
+        assert_eq!(
+            reply["result"]["outcome"],
+            json!({ "outcome": "cancelled" })
+        );
     }
 
     #[tokio::test]
@@ -3533,34 +3691,53 @@ mod tests {
             }}
         });
         for oversized in [false, true] {
-            let mut state = TurnState::new(ToolProfile::WriteWorker, UsageSnapshotSink::default(),
-                Duration::from_secs(1), |_| {});
+            let mut state = TurnState::new(
+                ToolProfile::WriteWorker,
+                UsageSnapshotSink::default(),
+                Duration::from_secs(1),
+                |_| {},
+            );
             state.session_id = Some("s".to_owned());
             state.capture_updates = true;
             let sink = FileEvidenceSink::default();
             state.file_sink = Some(sink.clone());
             let (read, mut peer) = tokio::io::duplex(8192);
             let mut conn = AcpConnection::new(tokio::io::sink(), read, Duration::from_secs(1));
-            peer.write_all(format!("{observed}\n{{\"jsonrpc\":\"").as_bytes()).await.unwrap();
+            peer.write_all(format!("{observed}\n{{\"jsonrpc\":\"").as_bytes())
+                .await
+                .unwrap();
             if oversized {
                 let sender = tokio::spawn(async move {
                     let chunk = [b'x'; 8192];
                     for _ in 0..=MAX_ACP_LINE_BYTES / chunk.len() {
-                        if peer.write_all(&chunk).await.is_err() { break; }
+                        if peer.write_all(&chunk).await.is_err() {
+                            break;
+                        }
                     }
                 });
-                assert!(matches!(conn.request("session/prompt", json!({}), &mut state).await,
-                    Err(AcpFailure::Protocol(_))));
+                assert!(matches!(
+                    conn.request("session/prompt", json!({}), &mut state).await,
+                    Err(AcpFailure::Protocol(_))
+                ));
                 drop(conn);
                 sender.await.unwrap();
             } else {
-                assert!(tokio::time::timeout(Duration::from_millis(10),
-                    conn.request("session/prompt", json!({}), &mut state)).await.is_err());
+                assert!(
+                    tokio::time::timeout(
+                        Duration::from_millis(10),
+                        conn.request("session/prompt", json!({}), &mut state)
+                    )
+                    .await
+                    .is_err()
+                );
                 assert!(!conn.partial.is_empty());
                 drop(peer);
-                conn.cancel_session(&mut state, Duration::from_millis(10)).await;
+                conn.cancel_session(&mut state, Duration::from_millis(10))
+                    .await;
             }
-            let evidence = std::mem::take(&mut *sink.lock().unwrap()).finish(false).unwrap();
+            let evidence = std::mem::take(&mut *sink.lock().unwrap())
+                .finish(false)
+                .unwrap();
             assert_eq!(evidence["truncated"], true);
             assert_eq!(evidence["files"].as_array().unwrap().len(), 1);
             assert_eq!(evidence["files"][0]["path"], "observed.rs");
@@ -3771,10 +3948,8 @@ done
             let mut req_plan = plan(ToolProfile::WriteWorker);
             req_plan.model = model.map(ToString::to_string);
             req_plan.effort = effort.map(ToString::to_string);
-            let (outcome, log) = run_model_selection_turn(
-                req_plan,
-                thought_only_setup.clone(),
-                |method, params| {
+            let (outcome, log) =
+                run_model_selection_turn(req_plan, thought_only_setup.clone(), |method, params| {
                     if method == "session/set_config_option" {
                         (
                             json!({
@@ -3788,15 +3963,18 @@ done
                     } else {
                         (json!({}), None)
                     }
-                },
-            )
-            .await;
+                })
+                .await;
             assert_eq!(outcome.ok().as_deref(), Some("end_turn"));
             let config_calls: Vec<&Value> = log
                 .iter()
                 .filter(|msg| msg["method"] == "session/set_config_option")
                 .collect();
-            assert_eq!(config_calls.len(), 1, "expected 1 call, got {config_calls:?}");
+            assert_eq!(
+                config_calls.len(),
+                1,
+                "expected 1 call, got {config_calls:?}"
+            );
             assert_eq!(
                 config_calls[0]["params"],
                 json!({
@@ -3848,7 +4026,11 @@ done
             .iter()
             .filter(|msg| msg["method"] == "session/set_config_option")
             .collect();
-        assert_eq!(config_calls.len(), 1, "expected 1 call, got {config_calls:?}");
+        assert_eq!(
+            config_calls.len(),
+            1,
+            "expected 1 call, got {config_calls:?}"
+        );
         assert_eq!(
             config_calls[0]["params"],
             json!({
@@ -3905,7 +4087,10 @@ done
             resolve_model_selection("MODEL_PLACEHOLDER_M532-high", None, &raw_models, &levels),
             ModelSelection::Direct("MODEL_PLACEHOLDER_M532-high")
         );
-        assert_eq!(effective_model(&plan(ToolProfile::WriteWorker), &setup), None);
+        assert_eq!(
+            effective_model(&plan(ToolProfile::WriteWorker), &setup),
+            None
+        );
     }
 
     #[tokio::test]
@@ -4095,7 +4280,8 @@ done
     }
 
     #[tokio::test]
-    async fn model_selection_reapplies_thought_level_after_model_update_without_thought_confirmation() {
+    async fn model_selection_reapplies_thought_level_after_model_update_without_thought_confirmation()
+     {
         let setup = json!({
             "sessionId": "m-reapply-level",
             "configOptions": [
@@ -4219,7 +4405,11 @@ done
     async fn run_scripted_turn<F>(
         turn_plan: AcpTurnPlan,
         mut handler: F,
-    ) -> (Result<String, AcpFailure>, TurnState<fn(CliProgressSignal)>, Vec<Value>)
+    ) -> (
+        Result<String, AcpFailure>,
+        TurnState<fn(CliProgressSignal)>,
+        Vec<Value>,
+    )
     where
         F: FnMut(&str, &Value, &Value) -> (Value, Vec<Value>) + Send + 'static,
     {
@@ -4269,7 +4459,8 @@ done
     }
 
     #[tokio::test]
-    async fn buffered_single_option_placeholder_update_before_model_selection_is_caught_or_recovered() {
+    async fn buffered_single_option_placeholder_update_before_model_selection_is_caught_or_recovered()
+     {
         for requested_model in [None, Some("gemini-4-neon")] {
             let (client, agent) = tokio::io::duplex(1 << 16);
             let (client_read, client_write) = tokio::io::split(client);
@@ -4283,7 +4474,10 @@ done
                     let method = msg["method"].as_str().unwrap_or_default().to_string();
                     let id = msg["id"].clone();
                     let (reply, post_notif) = match method.as_str() {
-                        "initialize" => (json!({ "jsonrpc": "2.0", "id": id, "result": { "protocolVersion": 1 } }), None),
+                        "initialize" => (
+                            json!({ "jsonrpc": "2.0", "id": id, "result": { "protocolVersion": 1 } }),
+                            None,
+                        ),
                         "session/new" => (
                             json!({
                                 "jsonrpc": "2.0",
@@ -4627,8 +4821,10 @@ done
         }
 
         assert!(
-            extract_executor_error_frame("```\nunclosed code block\n⚠ agent executor error: mid-fence crash")
-                .is_some()
+            extract_executor_error_frame(
+                "```\nunclosed code block\n⚠ agent executor error: mid-fence crash"
+            )
+            .is_some()
         );
 
         let mut truncated_state = TurnState::new(
@@ -4730,8 +4926,10 @@ done
                                 .write_all(format!("{reply}\n{pre_prompt_perm}\n").as_bytes())
                                 .await
                                 .expect("write new session");
-                            let early_reply = lines.next_line().await.expect("line").expect("early reply");
-                            replies.push(serde_json::from_str::<Value>(&early_reply).expect("json"));
+                            let early_reply =
+                                lines.next_line().await.expect("line").expect("early reply");
+                            replies
+                                .push(serde_json::from_str::<Value>(&early_reply).expect("json"));
                         }
                         "session/set_mode" => {
                             let reply = json!({ "jsonrpc": "2.0", "id": id, "result": { "modeId": "plan" } });
@@ -4792,8 +4990,11 @@ done
                                     .expect("write req");
                             }
                             for _ in 0..4 {
-                                let reply_line = lines.next_line().await.expect("line").expect("reply");
-                                replies.push(serde_json::from_str::<Value>(&reply_line).expect("json"));
+                                let reply_line =
+                                    lines.next_line().await.expect("line").expect("reply");
+                                replies.push(
+                                    serde_json::from_str::<Value>(&reply_line).expect("json"),
+                                );
                             }
                             let done = json!({
                                 "jsonrpc": "2.0",
@@ -4878,7 +5079,9 @@ done
             "/goal build the feature with /plan",
         );
         let guarded = guard_non_user_slash_commands(sample);
-        assert!(guarded.contains("Use `/goal` safely, avoid `/plan` and `/compact` and `/schedule` in background."));
+        assert!(guarded.contains(
+            "Use `/goal` safely, avoid `/plan` and `/compact` and `/schedule` in background."
+        ));
         assert!(guarded.contains("/Users/dev/project/README.md"));
         assert!(guarded.contains("https://example.com/plan"));
         assert!(guarded.contains("```\n/goal inside fence\n```"));
@@ -5255,9 +5458,12 @@ done
                 { "optionId": "reject-1", "kind": "reject_once" }
             ]
         });
-        let inactive_rep: Value =
-            serde_json::from_str(&state.answer_request(&json!(1), "session/request_permission", &valid_req))
-                .unwrap();
+        let inactive_rep: Value = serde_json::from_str(&state.answer_request(
+            &json!(1),
+            "session/request_permission",
+            &valid_req,
+        ))
+        .unwrap();
         assert_eq!(
             inactive_rep["result"]["outcome"],
             json!({ "outcome": "selected", "optionId": "reject-1" })
@@ -5272,17 +5478,23 @@ done
                 { "optionId": "reject-1", "kind": "reject_once" }
             ]
         });
-        let foreign_rep: Value =
-            serde_json::from_str(&state.answer_request(&json!(2), "session/request_permission", &foreign_req))
-                .unwrap();
+        let foreign_rep: Value = serde_json::from_str(&state.answer_request(
+            &json!(2),
+            "session/request_permission",
+            &foreign_req,
+        ))
+        .unwrap();
         assert_eq!(
             foreign_rep["result"]["outcome"],
             json!({ "outcome": "selected", "optionId": "reject-1" })
         );
 
-        let active_rep: Value =
-            serde_json::from_str(&state.answer_request(&json!(3), "session/request_permission", &valid_req))
-                .unwrap();
+        let active_rep: Value = serde_json::from_str(&state.answer_request(
+            &json!(3),
+            "session/request_permission",
+            &valid_req,
+        ))
+        .unwrap();
         assert_eq!(
             active_rep["result"]["outcome"],
             json!({ "outcome": "selected", "optionId": "allow-1" })
@@ -5291,18 +5503,17 @@ done
 
     #[tokio::test]
     async fn lookup_mcp_tools_are_rejected_on_no_tools_and_allowed_only_on_readonly_explorer() {
-        let server = RoutingMcpServer::start(RoutingToolset::Room(
-            crate::agy_routing::RoomRouteSpec {
+        let server =
+            RoutingMcpServer::start(RoutingToolset::Room(crate::agy_routing::RoomRouteSpec {
                 enable_room_route: true,
                 handoff_targets: vec!["bot-b".to_string()],
                 allow_complete: false,
                 allow_summary: false,
                 allow_readonly_lookup: true,
                 allow_action_proposal: true,
-            },
-        ))
-        .await
-        .expect("start mcp server");
+            }))
+            .await
+            .expect("start mcp server");
 
         let make_perm_req = |tool_name: &str| {
             json!({

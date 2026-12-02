@@ -20,8 +20,8 @@ use serde_json::{Map, Value, json};
 use subtle::ConstantTimeEq;
 use uuid::Uuid;
 
-use crate::computer_use::{ComputerRouteError, compute_action_payload_sha256};
 use crate::computer_use::protocol::ComputerActionRequest;
+use crate::computer_use::{ComputerRouteError, compute_action_payload_sha256};
 use crate::qa_browser::{QaError, mobile};
 use crate::routes_batch1::run_db;
 use crate::routes_batch4::{Batch4HttpContext, sync_db_events_and_notify};
@@ -97,6 +97,7 @@ pub fn mcp_tools_list_payload() -> Value {
                     "properties": {
                         "botId": { "type": "string" },
                         "bundleId": { "type": "string" },
+                        "windowId": { "type": "integer", "minimum": 1, "maximum": 4294967295u64 },
                         "maxDepth": { "type": "integer", "minimum": 1 },
                         "includeScreenshot": { "type": "boolean" },
                         "approvalId": { "type": "string" }
@@ -112,6 +113,7 @@ pub fn mcp_tools_list_payload() -> Value {
                     "properties": {
                         "botId": { "type": "string" },
                         "bundleId": { "type": "string" },
+                        "windowId": { "type": "integer", "minimum": 1, "maximum": 4294967295u64 },
                         "refId": { "type": "string" },
                         "x": { "type": "number" },
                         "y": { "type": "number" },
@@ -131,6 +133,7 @@ pub fn mcp_tools_list_payload() -> Value {
                     "properties": {
                         "botId": { "type": "string" },
                         "bundleId": { "type": "string" },
+                        "windowId": { "type": "integer", "minimum": 1, "maximum": 4294967295u64 },
                         "refId": { "type": "string" },
                         "value": { "type": "string" },
                         "approvalId": { "type": "string" }
@@ -146,6 +149,7 @@ pub fn mcp_tools_list_payload() -> Value {
                     "properties": {
                         "botId": { "type": "string" },
                         "bundleId": { "type": "string" },
+                        "windowId": { "type": "integer", "minimum": 1, "maximum": 4294967295u64 },
                         "text": { "type": "string" },
                         "restorePreviousApp": { "type": "boolean" },
                         "approvalId": { "type": "string" }
@@ -161,6 +165,7 @@ pub fn mcp_tools_list_payload() -> Value {
                     "properties": {
                         "botId": { "type": "string" },
                         "bundleId": { "type": "string" },
+                        "windowId": { "type": "integer", "minimum": 1, "maximum": 4294967295u64 },
                         "key": { "type": "string" },
                         "modifiers": { "type": "array", "items": { "type": "string" } },
                         "allowSystemShortcut": { "type": "boolean" },
@@ -178,6 +183,7 @@ pub fn mcp_tools_list_payload() -> Value {
                     "properties": {
                         "botId": { "type": "string" },
                         "bundleId": { "type": "string" },
+                        "windowId": { "type": "integer", "minimum": 1, "maximum": 4294967295u64 },
                         "refId": { "type": "string" },
                         "x": { "type": "number" },
                         "y": { "type": "number" },
@@ -1368,10 +1374,8 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_nanos();
-        let dir = std::env::temp_dir().join(format!(
-            "af-mcp-qa-{label}-{}-{nanos}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("af-mcp-qa-{label}-{}-{nanos}", std::process::id()));
         fs::create_dir_all(&dir).expect("create temp dir");
         dir
     }
@@ -1436,7 +1440,11 @@ mod tests {
             .iter()
             .filter_map(|item| item["name"].as_str())
             .collect();
-        for tool in ["qa_mobile_devices", "qa_mobile_screenshot", "qa_mobile_boot"] {
+        for tool in [
+            "qa_mobile_devices",
+            "qa_mobile_screenshot",
+            "qa_mobile_boot",
+        ] {
             assert!(names.contains(&tool), "missing MCP QA tool {tool}");
         }
         assert_eq!(encode_base64(b""), "");
@@ -1517,7 +1525,10 @@ mod tests {
         )
         .await;
         assert_eq!(st, StatusCode::BAD_REQUEST);
-        assert_eq!(bad_android_boot["error"]["data"]["code"], "invalid_qa_device_id");
+        assert_eq!(
+            bad_android_boot["error"]["data"]["code"],
+            "invalid_qa_device_id"
+        );
 
         let (st, bad_ios_id) = call_mcp(
             &db,
@@ -1704,8 +1715,13 @@ mod tests {
             .to_string();
         db.issue_mcp_token("scoped-bot-a-token", "bot", &bot_id, None)
             .expect("issue scoped token");
-        db.issue_mcp_token("unbound-session-token", "session", "nonexistent-session", None)
-            .expect("issue unbound token");
+        db.issue_mcp_token(
+            "unbound-session-token",
+            "session",
+            "nonexistent-session",
+            None,
+        )
+        .expect("issue unbound token");
 
         let (st, impersonate_cu) = call_mcp_with_token(
             &db,

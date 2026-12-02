@@ -140,11 +140,7 @@ impl Drop for BotActionArbiterGuard<'_> {
                 .takeover
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            reg.finish_bot_action(
-                &self.bot_id,
-                self.active_app.take(),
-                self.summary.take(),
-            );
+            reg.finish_bot_action(&self.bot_id, self.active_app.take(), self.summary.take());
         }
         let _ = self.manager.status_tx.send(ComputerStreamUpdate {
             bot_id: Some(self.bot_id.clone()),
@@ -414,9 +410,7 @@ impl ComputerUseManager {
         let estop_active = run_db(db, |d| d.is_estop_active()).await?;
         let helper_bin = self.helper_binary();
         let helper_available = helper_bin.is_some();
-        let helper_path = helper_bin
-            .as_ref()
-            .map(|p| p.to_string_lossy().to_string());
+        let helper_path = helper_bin.as_ref().map(|p| p.to_string_lossy().to_string());
 
         let (platform, accessibility_granted, screen_recording_granted, session_locked) =
             if let Some(ref bin) = helper_bin {
@@ -1092,10 +1086,7 @@ fn annotate_untrusted_result(mut result: Value) -> Value {
     result
 }
 
-fn load_bot_policy_context(
-    db: &DeskDb,
-    bot_id: &str,
-) -> Result<LoadedBotPolicyContext, DbError> {
+fn load_bot_policy_context(db: &DeskDb, bot_id: &str) -> Result<LoadedBotPolicyContext, DbError> {
     let bot = db.get_bot(bot_id)?;
     let canonical_bot_id = bot
         .get("botId")
@@ -1130,9 +1121,8 @@ fn load_bot_policy_context(
 
         let mut capabilities = Vec::new();
         {
-            let mut stmt = conn.prepare(
-                "SELECT capability, scope_json FROM bot_capabilities WHERE bot_id = ?1",
-            )?;
+            let mut stmt = conn
+                .prepare("SELECT capability, scope_json FROM bot_capabilities WHERE bot_id = ?1")?;
             let rows = stmt.query_map([&canonical_bot_id], |r| {
                 Ok(BotCapability {
                     bot_id: canonical_bot_id.clone(),
@@ -1325,8 +1315,7 @@ fn canonical_json_string(value: &Value) -> String {
             let parts: Vec<String> = sorted
                 .into_iter()
                 .map(|(k, v)| {
-                    let key_str =
-                        serde_json::to_string(k).unwrap_or_else(|_| "\"\"".to_string());
+                    let key_str = serde_json::to_string(k).unwrap_or_else(|_| "\"\"".to_string());
                     format!("{key_str}:{}", canonical_json_string(v))
                 })
                 .collect();
@@ -1357,7 +1346,10 @@ fn outcome_unknown_response(reason: &str) -> ComputerActionResponse {
     }
 }
 
-fn helper_error_to_action_response(err: HelperClientError, is_write: bool) -> ComputerActionResponse {
+fn helper_error_to_action_response(
+    err: HelperClientError,
+    is_write: bool,
+) -> ComputerActionResponse {
     match err {
         HelperClientError::CancelledBeforeSend(reason) => denied_response(&reason),
         HelperClientError::CancelledAfterSend(reason) if is_write => {
@@ -1391,9 +1383,7 @@ fn helper_error_to_action_response(err: HelperClientError, is_write: bool) -> Co
         HelperClientError::Unauthorized(msg) => {
             denied_response(&format!("helper_unauthorized:{msg}"))
         }
-        HelperClientError::Rpc { code, message } => {
-            denied_response(&format!("{code}:{message}"))
-        }
+        HelperClientError::Rpc { code, message } => denied_response(&format!("{code}:{message}")),
     }
 }
 
@@ -1433,9 +1423,7 @@ mod tests {
     use crate::computer_use::helper_client::{
         HelperClient, HelperClientError, HelperSpawnConfig, prepare_helper_runtime_files,
     };
-    use crate::computer_use::protocol::{
-        AxNodeSnapshot, ComputerActionRequest, TakeoverMode,
-    };
+    use crate::computer_use::protocol::{AxNodeSnapshot, ComputerActionRequest, TakeoverMode};
     use crate::computer_use::safety::{
         BLOCKED_BUNDLE_IDS, MAX_TEXT_INPUT_CHARS, is_blocked_bundle_id, is_dangerous_shortcut,
         validate_action_safety,
@@ -1452,10 +1440,8 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_nanos();
-        let dir = std::env::temp_dir().join(format!(
-            "af-cu-test-{label}-{}-{nanos}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("af-cu-test-{label}-{}-{nanos}", std::process::id()));
         fs::create_dir_all(&dir).expect("create temp test dir");
         dir
     }
@@ -1465,8 +1451,8 @@ mod tests {
     }
 
     fn open_test_db(dir: &Path) -> Arc<DeskDb> {
-        let db = DeskDb::open(&dir.join("agentflow.db"), Some(&migrations_dir()))
-            .expect("open test db");
+        let db =
+            DeskDb::open(&dir.join("agentflow.db"), Some(&migrations_dir())).expect("open test db");
         Arc::new(db)
     }
 
@@ -1478,16 +1464,17 @@ mod tests {
                 "autonomyLevel": autonomy_level
             }))
             .expect("create bot");
-        created["botId"]
-            .as_str()
-            .expect("botId string")
-            .to_string()
+        created["botId"].as_str().expect("botId string").to_string()
     }
 
     fn write_mock_helper_script(dir: &Path, mode: &str, pid_file: Option<&Path>) -> PathBuf {
         let script_path = dir.join(format!("mock_helper_{mode}.py"));
         let pid_literal = pid_file
-            .map(|p| p.to_string_lossy().replace('\\', "\\\\").replace('"', "\\\""))
+            .map(|p| {
+                p.to_string_lossy()
+                    .replace('\\', "\\\\")
+                    .replace('"', "\\\"")
+            })
             .unwrap_or_default();
         let script = format!(
             r#"#!/usr/bin/env python3
@@ -1726,9 +1713,8 @@ if __name__ == "__main__":
     fn safety_blocks_password_managers_high_risk_apps_shortcut_supersets_and_oversized_text() {
         for bundle in BLOCKED_BUNDLE_IDS {
             assert!(is_blocked_bundle_id(bundle));
-            let read_err =
-                validate_action_safety("get_app_state", &json!({ "bundleId": bundle }))
-                    .expect_err("read blocked app");
+            let read_err = validate_action_safety("get_app_state", &json!({ "bundleId": bundle }))
+                .expect_err("read blocked app");
             assert_eq!(read_err.code, "blocked_app");
             let write_err = validate_action_safety("click", &json!({ "bundleId": bundle }))
                 .expect_err("write blocked app");
@@ -1743,7 +1729,10 @@ if __name__ == "__main__":
         let dangerous_cases: [(&str, Vec<String>); 10] = [
             ("q", vec!["cmd".to_string()]),
             ("q", vec!["cmd".to_string(), "shift".to_string()]),
-            ("q", vec!["cmd".to_string(), "opt".to_string(), "shift".to_string()]),
+            (
+                "q",
+                vec!["cmd".to_string(), "opt".to_string(), "shift".to_string()],
+            ),
             ("esc", vec!["cmd".to_string(), "option".to_string()]),
             ("q", vec!["cmd".to_string(), "ctrl".to_string()]),
             ("delete", vec!["cmd".to_string()]),
@@ -2326,6 +2315,73 @@ if __name__ == "__main__":
                 }
                 other => panic!("expected invalid_computer_params, got {other:?}"),
             }
+        }
+
+        for bad_window_id in [json!(0), json!(-1), json!(4294967296u64), json!("42")] {
+            let err_win = mgr
+                .execute_action(
+                    &db,
+                    &realtime,
+                    &bot_id,
+                    ComputerActionRequest {
+                        method: "get_app_state".to_string(),
+                        params: json!({ "bundleId": "com.apple.Safari", "windowId": bad_window_id }),
+                        approval_id: None,
+                    },
+                )
+                .await
+                .expect_err("out-of-range or non-integer windowId must be rejected");
+            match err_win {
+                ComputerRouteError::BadRequest { code, .. } => {
+                    assert_eq!(code, "invalid_computer_params");
+                }
+                other => panic!("expected invalid_computer_params, got {other:?}"),
+            }
+        }
+        for (tool, valid_args) in [
+            (
+                "computer_get_app_state",
+                json!({ "bundleId": "com.apple.TextEdit", "windowId": 42 }),
+            ),
+            (
+                "computer_click",
+                json!({ "bundleId": "com.apple.TextEdit", "windowId": 1, "x": 10.0, "y": 20.0 }),
+            ),
+            (
+                "computer_set_value",
+                json!({ "bundleId": "com.apple.TextEdit", "windowId": u32::MAX, "refId": "n1", "value": "hi" }),
+            ),
+            (
+                "computer_type_text",
+                json!({ "bundleId": "com.apple.TextEdit", "windowId": 7, "text": "hello" }),
+            ),
+            (
+                "computer_press_key",
+                json!({ "bundleId": "com.apple.TextEdit", "windowId": 9, "key": "a" }),
+            ),
+            (
+                "computer_scroll",
+                json!({ "bundleId": "com.apple.TextEdit", "windowId": 11, "deltaX": 0.0, "deltaY": -10.0 }),
+            ),
+        ] {
+            let schema =
+                af_desk_db::tool_schema::builtin_tool_input_schema(tool).expect("tool schema");
+            assert!(
+                af_desk_db::tool_schema::validate_args(&valid_args, &schema).is_ok(),
+                "{tool} must accept valid UInt32 windowId"
+            );
+            let mut zero_args = valid_args.clone();
+            zero_args["windowId"] = json!(0);
+            assert!(
+                af_desk_db::tool_schema::validate_args(&zero_args, &schema).is_err(),
+                "{tool} must reject windowId=0"
+            );
+            let mut overflow_args = valid_args.clone();
+            overflow_args["windowId"] = json!(u64::from(u32::MAX) + 1);
+            assert!(
+                af_desk_db::tool_schema::validate_args(&overflow_args, &schema).is_err(),
+                "{tool} must reject windowId > u32::MAX"
+            );
         }
 
         let _ = fs::remove_dir_all(&temp);
@@ -3005,7 +3061,10 @@ if __name__ == "__main__":
         )
         .await;
         assert_eq!(st, StatusCode::OK);
-        assert_eq!(mcp_list["result"]["structuredContent"]["status"], "executed");
+        assert_eq!(
+            mcp_list["result"]["structuredContent"]["status"],
+            "executed"
+        );
 
         let (st, mcp_blocked, _) = http_req(
             port,

@@ -48,10 +48,10 @@ fn parse_modifiers(modifiers: &[String]) -> NormalizedModifiers {
     let mut flags = NormalizedModifiers::default();
     for raw in modifiers {
         match raw.trim().to_ascii_lowercase().as_str() {
-            "cmd" | "command" | "meta" | "super" => flags.cmd = true,
-            "shift" => flags.shift = true,
-            "opt" | "option" | "alt" => flags.opt = true,
-            "ctrl" | "control" => flags.ctrl = true,
+            "cmd" | "command" | "meta" | "super" | "⌘" => flags.cmd = true,
+            "shift" | "⇧" => flags.shift = true,
+            "opt" | "option" | "alt" | "⌥" => flags.opt = true,
+            "ctrl" | "control" | "⌃" => flags.ctrl = true,
             _ => {}
         }
     }
@@ -63,6 +63,7 @@ fn normalize_key(key: &str) -> String {
     match lower.as_str() {
         "escape" => "esc".to_string(),
         "backspace" | "del" | "forwarddelete" => "delete".to_string(),
+        "shutdown" => "power".to_string(),
         other => other.to_string(),
     }
 }
@@ -147,4 +148,46 @@ fn validate_text_payload(field: &str, text: &str) -> Result<(), SafetyViolation>
         });
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn safety_parser_matches_unicode_modifiers_and_shutdown_key_alias() {
+        let shutdown_err = validate_action_safety(
+            "press_key",
+            &json!({ "key": "shutdown", "modifiers": ["⌘", "⌥"] }),
+        )
+        .expect_err("Cmd+Opt+Shutdown must be blocked");
+        assert_eq!(shutdown_err.code, "blocked_shortcut");
+
+        for (key, modifiers) in [
+            ("q", vec!["⌘"]),
+            ("Q", vec!["⌘", "⇧"]),
+            ("escape", vec!["⌘", "⌥"]),
+            ("delete", vec!["⌘", "⇧"]),
+            ("eject", vec!["⌃"]),
+            ("SHUTDOWN", vec!["command", "option"]),
+        ] {
+            let err =
+                validate_action_safety("press_key", &json!({ "key": key, "modifiers": modifiers }))
+                    .expect_err("dangerous unicode shortcut must be blocked");
+            assert_eq!(err.code, "blocked_shortcut");
+        }
+
+        assert!(
+            validate_action_safety("press_key", &json!({ "key": "c", "modifiers": ["⌘"] })).is_ok()
+        );
+        assert!(
+            validate_action_safety(
+                "press_key",
+                &json!({ "key": "shutdown", "modifiers": ["⌘", "⌥"], "allowSystemShortcut": true })
+            )
+            .is_ok()
+        );
+    }
 }

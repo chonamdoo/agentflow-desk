@@ -4,6 +4,8 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+pub const AGY_CLI_FORCE_FILE_TOKEN_STORAGE_ENV: &str = "AGY_CLI_FORCE_FILE_TOKEN_STORAGE";
+
 /// Resolved `AGY_HOME` environment details without reading or copying credential files.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -63,10 +65,20 @@ fn legacy_candidates(home_dir: &Path, env_agy_home: Option<&str>) -> Vec<(PathBu
     out
 }
 
-fn build_resolved(path: PathBuf, legacy_fallback_used: bool) -> AgyResolvedEnv {
+fn build_resolved(
+    path: PathBuf,
+    legacy_fallback_used: bool,
+    force_file_token_storage: bool,
+) -> AgyResolvedEnv {
     let agy_home = path.display().to_string();
     let mut env = BTreeMap::new();
     env.insert("AGY_HOME".to_string(), agy_home.clone());
+    if force_file_token_storage {
+        env.insert(
+            AGY_CLI_FORCE_FILE_TOKEN_STORAGE_ENV.to_string(),
+            "1".to_string(),
+        );
+    }
     AgyResolvedEnv {
         agy_home,
         env,
@@ -84,23 +96,13 @@ pub fn resolve_agy_account_env(
     let is_legacy_alias = account
         .and_then(|acc| acc.get("id").and_then(Value::as_str))
         .is_some_and(is_legacy_agy_alias);
-    let is_isolated = account
-        .and_then(|acc| acc.get("profileIsolation").and_then(Value::as_str))
+    let is_isolated = account.and_then(|acc| acc.get("profileIsolation").and_then(Value::as_str))
         == Some("isolated_dir");
 
     if is_isolated && !is_legacy_alias {
-        let isolated_path = resolve_isolated_profile_path(data_dir, account.unwrap_or(&Value::Null));
-        if is_agy_dir_initialized(&isolated_path) {
-            return build_resolved(isolated_path, false);
-        }
-        let candidates = legacy_candidates(home_dir, env_agy_home);
-        if let Some((initialized_legacy, _)) = candidates
-            .into_iter()
-            .find(|(cand, _)| is_agy_dir_initialized(cand))
-        {
-            return build_resolved(initialized_legacy, true);
-        }
-        return build_resolved(isolated_path, false);
+        let isolated_path =
+            resolve_isolated_profile_path(data_dir, account.unwrap_or(&Value::Null));
+        return build_resolved(isolated_path, false, true);
     }
 
     let candidates = legacy_candidates(home_dir, env_agy_home);
@@ -108,17 +110,17 @@ pub fn resolve_agy_account_env(
         .iter()
         .find(|(cand, _)| is_agy_dir_initialized(cand))
     {
-        return build_resolved(initialized.clone(), *is_legacy);
+        return build_resolved(initialized.clone(), *is_legacy, false);
     }
     if let Some((existing_dir, is_legacy)) = candidates.iter().find(|(cand, _)| cand.is_dir()) {
-        return build_resolved(existing_dir.clone(), *is_legacy);
+        return build_resolved(existing_dir.clone(), *is_legacy, false);
     }
     let default_path = env_agy_home
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(|| home_dir.join(".gemini").join("antigravity-cli"));
-    build_resolved(default_path, false)
+    build_resolved(default_path, false, false)
 }
 
 #[cfg(test)]
@@ -141,8 +143,7 @@ mod tests {
     }
 
     #[test]
-    fn isolated_dir_uses_own_profile_when_initialized_and_falls_back_to_legacy_when_uninitialized()
-    {
+    fn isolated_dir_fails_closed_without_host_fallback_and_forces_file_token_storage() {
         let root = temp_root("isolated");
         let data_dir = root.join("data");
         let home_dir = root.join("home");
@@ -157,18 +158,35 @@ mod tests {
             "profileIsolation": "isolated_dir",
             "profileDir": "profiles/acc-agy-1"
         });
-
-        let fallback = resolve_agy_account_env(&data_dir, &home_dir, None, Some(&account));
-        assert_eq!(fallback.agy_home, legacy_dir.display().to_string());
-        assert_eq!(fallback.env.get("AGY_HOME"), Some(&fallback.agy_home));
-        assert!(fallback.legacy_fallback_used);
-
         let isolated = data_dir.join("profiles/acc-agy-1");
+
+        let uninitialized = resolve_agy_account_env(&data_dir, &home_dir, None, Some(&account));
+        assert_eq!(uninitialized.agy_home, isolated.display().to_string());
+        assert_eq!(
+            uninitialized.env.get("AGY_HOME"),
+            Some(&uninitialized.agy_home)
+        );
+        assert_eq!(
+            uninitialized
+                .env
+                .get(AGY_CLI_FORCE_FILE_TOKEN_STORAGE_ENV)
+                .map(String::as_str),
+            Some("1")
+        );
+        assert!(!uninitialized.legacy_fallback_used);
+
         fs::create_dir_all(&isolated).expect("isolated dir");
         fs::write(isolated.join("settings.json"), "{}").expect("write settings");
 
         let direct = resolve_agy_account_env(&data_dir, &home_dir, None, Some(&account));
         assert_eq!(direct.agy_home, isolated.display().to_string());
+        assert_eq!(
+            direct
+                .env
+                .get(AGY_CLI_FORCE_FILE_TOKEN_STORAGE_ENV)
+                .map(String::as_str),
+            Some("1")
+        );
         assert!(!direct.legacy_fallback_used);
 
         let _ = fs::remove_dir_all(&root);
@@ -195,6 +213,7 @@ mod tests {
         );
         assert_eq!(r1.agy_home, dot_agy.display().to_string());
         assert!(r1.legacy_fallback_used);
+        assert!(!r1.env.contains_key(AGY_CLI_FORCE_FILE_TOKEN_STORAGE_ENV));
 
         fs::create_dir_all(&cfg_agy).expect("cfg agy");
         fs::write(cfg_agy.join("installation_id"), "cfg-id").expect("cfg marker");

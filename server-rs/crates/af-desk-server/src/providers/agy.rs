@@ -6,13 +6,11 @@ use std::time::Instant;
 use serde_json::{Value, json};
 use tokio::process::Command;
 
-use crate::agy_acp::{
-    AGY_ACP_ARGS, AGY_ACP_ENV_DEFAULTS, AGY_ACP_STRIP_ENV_KEYS, AcpTurnPlan,
-};
+use crate::agy_acp::{AGY_ACP_ARGS, AGY_ACP_ENV_DEFAULTS, AGY_ACP_STRIP_ENV_KEYS, AcpTurnPlan};
 use crate::model_discovery::{ChildDiscoveryEnv, DISCOVERY_TIMEOUT, apply_child_discovery_env};
 use crate::providers::drivers::{
-    JsonStreamIngestor, StreamingUsageTracker, frame_prompt, json_f64, json_i64,
-    non_empty_trimmed, parse_json_values_fwd, parse_single_json_payload,
+    JsonStreamIngestor, StreamingUsageTracker, frame_prompt, json_f64, json_i64, non_empty_trimmed,
+    parse_json_values_fwd, parse_single_json_payload,
 };
 use crate::providers::{
     AccountEnvSpec, ApiKeyEnv, BotRouting, Capabilities, CliSyncSpec, DiscoveryContext,
@@ -178,7 +176,12 @@ impl TurnLauncher for AgyAdapter {
             args.push(SANDBOX_ARG.to_string());
         }
         let mut env_remove = request.account_env.env_remove.clone();
-        env_remove.extend(AGY_ACP_STRIP_ENV_KEYS.iter().map(ToString::to_string));
+        env_remove.extend(
+            AGY_ACP_STRIP_ENV_KEYS
+                .iter()
+                .filter(|key| !env.contains_key(**key))
+                .map(ToString::to_string),
+        );
 
         TurnTransport::AcpSession {
             spawn: ProcessSpec {

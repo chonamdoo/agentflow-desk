@@ -280,32 +280,6 @@ fn strip_vendor_reasoning_from_text(raw: &str) -> String {
     text.trim().to_string()
 }
 
-fn escape_xml_attr(value: &str) -> String {
-    value
-        .replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-        .replace('\'', "&apos;")
-}
-
-fn escape_xml_text(value: &str) -> String {
-    value
-        .replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-}
-
-fn format_memory_pack_entry(note_id: &str, provenance: &str, title: &str, body: &str) -> String {
-    format!(
-        "<memory_note id=\"{}\" provenance=\"{}\" title=\"{}\">{}</memory_note>\n",
-        escape_xml_attr(note_id),
-        escape_xml_attr(provenance),
-        escape_xml_attr(title),
-        escape_xml_text(body)
-    )
-}
-
 struct BotMetaRow {
     bot_id: String,
     state: String,
@@ -697,7 +671,7 @@ fn build_scoped_memory_pack_on_conn(
             .then_with(|| compare_utf16_code_units(&a.note_id, &b.note_id))
     });
 
-    let mut rendered = String::new();
+    let mut entries = String::new();
     let mut pack_seeds = Vec::new();
     let mut note_ids = Vec::new();
     let mut total_bytes = 0usize;
@@ -706,31 +680,39 @@ fn build_scoped_memory_pack_on_conn(
         if note_ids.len() >= MEMORY_INJECT_MAX_NOTES {
             break;
         }
-        let entry =
-            format_memory_pack_entry(&cand.note_id, &cand.provenance, &cand.title, &cand.body);
+        let entry = crate::read_bots::format_memory_pack_entry(
+            &cand.note_id,
+            &cand.provenance,
+            &cand.title,
+            &cand.body,
+        );
         let entry_bytes = entry.len();
-        if total_bytes + entry_bytes > MEMORY_INJECT_MAX_BYTES {
+        let next_entries_bytes = total_bytes + entry_bytes;
+        let next_wrapped_bytes =
+            next_entries_bytes + crate::read_bots::UNTRUSTED_MEMORY_PACK_OVERHEAD_BYTES;
+        if next_wrapped_bytes > MEMORY_INJECT_MAX_BYTES {
             continue;
         }
-        let next_total = total_bytes + entry_bytes;
-        let next_tokens = next_total.div_ceil(3) as i64;
+        let next_tokens = next_wrapped_bytes.div_ceil(3) as i64;
         if let Some(cap) = effective_cap
             && next_tokens > cap
         {
             continue;
         }
-        total_bytes = next_total;
-        rendered.push_str(&entry);
+        total_bytes = next_entries_bytes;
+        entries.push_str(&entry);
         pack_seeds.push(format!("{}:{}", cand.note_id, cand.body_sha256));
         note_ids.push(cand.note_id);
     }
 
+    let rendered = crate::read_bots::wrap_untrusted_memory_pack(&entries);
+    let rendered_bytes = rendered.len();
     Ok(ScopedMemorySummary {
         memory_pack_sha256: sha256_lower_hex(pack_seeds.join("\n").as_bytes()),
         rendered_sha256: sha256_lower_hex(rendered.as_bytes()),
         rendered_text: rendered,
         note_ids,
-        estimated_tokens: total_bytes.div_ceil(3) as i64,
+        estimated_tokens: rendered_bytes.div_ceil(3) as i64,
     })
 }
 

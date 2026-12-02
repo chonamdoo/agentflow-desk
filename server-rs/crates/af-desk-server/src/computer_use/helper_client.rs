@@ -122,12 +122,8 @@ impl ManagedChildPid {
     }
 }
 
-const HELPER_BUNDLE_REL_SEGMENTS: [&str; 4] = [
-    "Helpers",
-    "AgentFlowComputerUse.app",
-    "Contents",
-    "MacOS",
-];
+const HELPER_BUNDLE_REL_SEGMENTS: [&str; 4] =
+    ["Helpers", "AgentFlowComputerUse.app", "Contents", "MacOS"];
 
 fn helper_binary_under(base: &Path) -> PathBuf {
     let mut path = base.to_path_buf();
@@ -815,10 +811,8 @@ mod tests {
 
     #[test]
     fn discover_helper_binary_finds_contents_helpers_from_resources_bin_server() {
-        let root = std::env::temp_dir().join(format!(
-            "af-helper-discover-{}",
-            Uuid::new_v4().simple()
-        ));
+        let root =
+            std::env::temp_dir().join(format!("af-helper-discover-{}", Uuid::new_v4().simple()));
         let server_exe = root
             .join("AgentFlow.app")
             .join("Contents")

@@ -91,6 +91,7 @@ pub fn builtin_tool_input_schema(tool_name: &str) -> Option<Value> {
             "required": ["bundleId"],
             "properties": {
                 "bundleId": { "type": "string", "minLength": 1 },
+                "windowId": { "type": "integer", "minimum": 1, "maximum": 4294967295u64 },
                 "maxDepth": { "type": "integer", "minimum": 1, "maximum": 32 },
                 "includeScreenshot": { "type": "boolean" }
             },
@@ -101,6 +102,7 @@ pub fn builtin_tool_input_schema(tool_name: &str) -> Option<Value> {
             "required": ["bundleId"],
             "properties": {
                 "bundleId": { "type": "string", "minLength": 1 },
+                "windowId": { "type": "integer", "minimum": 1, "maximum": 4294967295u64 },
                 "refId": { "type": "string", "minLength": 1 },
                 "x": { "type": "number" },
                 "y": { "type": "number" },
@@ -115,6 +117,7 @@ pub fn builtin_tool_input_schema(tool_name: &str) -> Option<Value> {
             "required": ["bundleId", "refId", "value"],
             "properties": {
                 "bundleId": { "type": "string", "minLength": 1 },
+                "windowId": { "type": "integer", "minimum": 1, "maximum": 4294967295u64 },
                 "refId": { "type": "string", "minLength": 1 },
                 "value": { "type": "string" }
             },
@@ -125,6 +128,7 @@ pub fn builtin_tool_input_schema(tool_name: &str) -> Option<Value> {
             "required": ["bundleId", "text"],
             "properties": {
                 "bundleId": { "type": "string", "minLength": 1 },
+                "windowId": { "type": "integer", "minimum": 1, "maximum": 4294967295u64 },
                 "text": { "type": "string", "minLength": 1, "maxLength": 4096 },
                 "restorePreviousApp": { "type": "boolean" }
             },
@@ -135,6 +139,7 @@ pub fn builtin_tool_input_schema(tool_name: &str) -> Option<Value> {
             "required": ["bundleId", "key"],
             "properties": {
                 "bundleId": { "type": "string", "minLength": 1 },
+                "windowId": { "type": "integer", "minimum": 1, "maximum": 4294967295u64 },
                 "key": { "type": "string", "minLength": 1 },
                 "modifiers": {
                     "type": "array",
@@ -151,6 +156,7 @@ pub fn builtin_tool_input_schema(tool_name: &str) -> Option<Value> {
             "required": ["bundleId", "deltaX", "deltaY"],
             "properties": {
                 "bundleId": { "type": "string", "minLength": 1 },
+                "windowId": { "type": "integer", "minimum": 1, "maximum": 4294967295u64 },
                 "refId": { "type": "string", "minLength": 1 },
                 "x": { "type": "number" },
                 "y": { "type": "number" },
@@ -261,7 +267,9 @@ fn json_values_equal(a: &Value, b: &Value) -> bool {
 
 fn parse_non_negative_usize(val: &Value, keyword: &str) -> Result<usize, String> {
     let Some(n) = val.as_u64() else {
-        return Err(format!("schema keyword '{keyword}' must be a non-negative integer"));
+        return Err(format!(
+            "schema keyword '{keyword}' must be a non-negative integer"
+        ));
     };
     usize::try_from(n).map_err(|_| format!("schema keyword '{keyword}' exceeds platform size"))
 }
@@ -292,7 +300,11 @@ fn validate_type(
             let mut names = Vec::with_capacity(allowed.len());
             for item in allowed {
                 let Some(name) = item.as_str() else {
-                    push_issue(issues, path, "schema keyword 'type' array must contain strings");
+                    push_issue(
+                        issues,
+                        path,
+                        "schema keyword 'type' array must contain strings",
+                    );
                     return false;
                 };
                 match matches_type_name(val, name) {
@@ -336,7 +348,10 @@ fn validate_enum(
         push_issue(issues, path, "schema keyword 'enum' must be an array");
         return;
     };
-    if !variants.iter().any(|allowed| json_values_equal(val, allowed)) {
+    if !variants
+        .iter()
+        .any(|allowed| json_values_equal(val, allowed))
+    {
         push_issue(issues, path, "value is not one of the allowed enum values");
     }
 }
@@ -390,7 +405,11 @@ fn validate_number_bounds(
             return;
         };
         if compare_json_numbers(n, min_num) == Some(Ordering::Less) {
-            push_issue(issues, path, format!("value {n} is less than minimum {min_num}"));
+            push_issue(
+                issues,
+                path,
+                format!("value {n} is less than minimum {min_num}"),
+            );
         }
     }
     if let Some(max_val) = schema.get("maximum") {
@@ -480,7 +499,10 @@ fn validate_array_constraints(
                     push_issue(
                         issues,
                         path,
-                        format!("array length {} is less than minItems {min_items}", arr.len()),
+                        format!(
+                            "array length {} is less than minItems {min_items}",
+                            arr.len()
+                        ),
                     );
                 }
             }
@@ -510,8 +532,7 @@ fn validate_array_constraints(
                 }
             }
             Value::Array(tuple_schemas) => {
-                for (index, (item, item_schema)) in
-                    arr.iter().zip(tuple_schemas.iter()).enumerate()
+                for (index, (item, item_schema)) in arr.iter().zip(tuple_schemas.iter()).enumerate()
                 {
                     let item_path = child_index_path(path, index);
                     validate_node(item, item_schema, &item_path, depth + 1, issues);
@@ -557,7 +578,11 @@ fn validate_object_constraints(
     let properties = match schema.get("properties") {
         Some(Value::Object(map)) => Some(map),
         Some(_) => {
-            push_issue(issues, path, "schema keyword 'properties' must be an object");
+            push_issue(
+                issues,
+                path,
+                "schema keyword 'properties' must be an object",
+            );
             return;
         }
         None => None,

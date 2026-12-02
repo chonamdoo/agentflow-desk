@@ -2519,14 +2519,11 @@ fn contains_api_token_prefix(text: &str) -> Option<&'static str> {
         {
             return Some("api_token_prefix");
         }
-        if rest.starts_with(b"glpat-")
-            && count_following_bytes(bytes, i + 6, is_token_char) >= 16
-        {
+        if rest.starts_with(b"glpat-") && count_following_bytes(bytes, i + 6, is_token_char) >= 16 {
             return Some("api_token_prefix");
         }
-        for prefix in [b"xoxb-", b"xoxp-", b"xoxa-", b"xoxr-"] {
-            if rest.starts_with(prefix)
-                && count_following_bytes(bytes, i + 5, is_token_char) >= 10
+        for prefix in [b"xoxb-", b"xoxp-", b"xoxa-", b"xoxr-", b"xoxe-"] {
+            if rest.starts_with(prefix) && count_following_bytes(bytes, i + 5, is_token_char) >= 10
             {
                 return Some("api_token_prefix");
             }
@@ -2989,7 +2986,8 @@ fn inspect_text_inner(text: &str, depth: usize) -> SecretVerdict {
             }
         };
         if prefix_ends_with_sensitive_key(prefix) {
-            let trimmed_prefix = prefix.trim_end_matches(|c: char| c.is_whitespace() || c == '\u{feff}');
+            let trimmed_prefix =
+                prefix.trim_end_matches(|c: char| c.is_whitespace() || c == '\u{feff}');
             if let Some(before_sep) = trimmed_prefix.strip_suffix(['=', ':']) {
                 let key_tok = before_sep
                     .trim_end()
@@ -4245,8 +4243,14 @@ mod tests {
                 "metrics": { "total_tokens": 1650, "redacted": "[REDACTED]" }
             }
         }"#;
-        assert_eq!(inspect_json_for_persistence(clean_json), SecretVerdict::Clean);
-        assert_eq!(inspect_text_for_persistence(clean_json), SecretVerdict::Clean);
+        assert_eq!(
+            inspect_json_for_persistence(clean_json),
+            SecretVerdict::Clean
+        );
+        assert_eq!(
+            inspect_text_for_persistence(clean_json),
+            SecretVerdict::Clean
+        );
     }
 
     #[test]
@@ -4280,7 +4284,10 @@ mod tests {
                 reason: "input_size_exceeded"
             }
         );
-        let oversized_json = format!("{{\"k\":\"{}\"}}", "a".repeat(MAX_PERSISTENCE_INSPECT_BYTES));
+        let oversized_json = format!(
+            "{{\"k\":\"{}\"}}",
+            "a".repeat(MAX_PERSISTENCE_INSPECT_BYTES)
+        );
         assert_eq!(
             inspect_json_for_persistence(&oversized_json),
             SecretVerdict::Indeterminate {
@@ -4308,11 +4315,17 @@ mod tests {
         ];
         for case in sensitive_json_cases {
             assert!(
-                matches!(inspect_json_for_persistence(case), SecretVerdict::Sensitive { .. }),
+                matches!(
+                    inspect_json_for_persistence(case),
+                    SecretVerdict::Sensitive { .. }
+                ),
                 "expected Sensitive for json: {case}"
             );
             assert!(
-                matches!(inspect_text_for_persistence(case), SecretVerdict::Sensitive { .. }),
+                matches!(
+                    inspect_text_for_persistence(case),
+                    SecretVerdict::Sensitive { .. }
+                ),
                 "expected Sensitive for text: {case}"
             );
         }
@@ -4421,5 +4434,19 @@ mod tests {
         let clean_input = "Normal architectural decision summary with no credentials.";
         let clean = RedactedText::try_from_clean(clean_input).expect("clean text accepted");
         assert_eq!(clean.as_str(), clean_input);
+    }
+
+    #[test]
+    fn persistence_inspection_detects_slack_xoxe_tokens() {
+        let token = "xoxe-1-My0yLTMtNC01LTYtNy04LTktMC";
+        assert_eq!(
+            inspect_text_for_persistence(token),
+            SecretVerdict::Sensitive {
+                reason: "api_token_prefix"
+            }
+        );
+        let safe = RedactedText::redact(token);
+        assert!(!safe.as_str().contains("xoxe-1-My0y"));
+        assert!(inspect_text_clean(safe.as_str()).is_ok());
     }
 }

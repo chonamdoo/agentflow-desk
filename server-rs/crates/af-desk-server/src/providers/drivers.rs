@@ -13,7 +13,9 @@ use tokio::sync::oneshot;
 
 use crate::agy_account::resolve_user_home_dir;
 use crate::agy_acp::{AcpTurnRequest, run_agy_acp_turn};
-use crate::providers::claude::{ingest_claude_value, is_claude_terminal_record, parse_claude_output};
+use crate::providers::claude::{
+    ingest_claude_value, is_claude_terminal_record, parse_claude_output,
+};
 use crate::providers::codex::{
     codex_object_has_assistant_message, ingest_codex_value, parse_codex_output,
 };
@@ -179,9 +181,7 @@ where
             spawn,
             dialect,
             startup_timeout,
-        } => {
-            run_one_shot(cli, spawn, *dialect, *startup_timeout, handles, on_progress).await
-        }
+        } => run_one_shot(cli, spawn, *dialect, *startup_timeout, handles, on_progress).await,
         TurnTransport::AcpSession { spawn, plan } => {
             run_agy_acp_turn(
                 cli.command_from_spec(spawn),
@@ -290,34 +290,29 @@ where
         Ok(Err(err)) => {
             reap_child_process_group(child_pgid, reap_grace).await;
             pgid_guard.disarm();
-            let mut cli_err = if err.kind() == ErrorKind::TimedOut
-                && err.to_string() == "cli_startup_timeout"
-            {
-                CliTurnError::new(
-                    "cli_startup_timeout",
-                    "Codex CLI startup timed out before emitting output",
-                )
-            } else if err.kind() == ErrorKind::TimedOut
-                && err.to_string() == "cli_inactivity_timeout"
-            {
-                CliTurnError::new(
-                    "turn_timeout",
-                    format!(
-                        "Turn timed out after {}s of inactivity",
-                        inactivity_timeout.as_secs()
-                    ),
-                )
-            } else {
-                CliTurnError::new(
-                    "cli_wait_failed",
-                    format!("Failed waiting on provider CLI: {err}"),
-                )
-            };
-            cli_err.usage = usage_sink
-                .lock()
-                .ok()
-                .and_then(|g| g.clone())
-                .map(Box::new);
+            let mut cli_err =
+                if err.kind() == ErrorKind::TimedOut && err.to_string() == "cli_startup_timeout" {
+                    CliTurnError::new(
+                        "cli_startup_timeout",
+                        "Codex CLI startup timed out before emitting output",
+                    )
+                } else if err.kind() == ErrorKind::TimedOut
+                    && err.to_string() == "cli_inactivity_timeout"
+                {
+                    CliTurnError::new(
+                        "turn_timeout",
+                        format!(
+                            "Turn timed out after {}s of inactivity",
+                            inactivity_timeout.as_secs()
+                        ),
+                    )
+                } else {
+                    CliTurnError::new(
+                        "cli_wait_failed",
+                        format!("Failed waiting on provider CLI: {err}"),
+                    )
+                };
+            cli_err.usage = usage_sink.lock().ok().and_then(|g| g.clone()).map(Box::new);
             return Err(cli_err);
         }
         Err(_) => {
@@ -327,11 +322,7 @@ where
                 "turn_timeout",
                 format!("Turn timed out after {}s", timeout.as_secs()),
             );
-            cli_err.usage = usage_sink
-                .lock()
-                .ok()
-                .and_then(|g| g.clone())
-                .map(Box::new);
+            cli_err.usage = usage_sink.lock().ok().and_then(|g| g.clone()).map(Box::new);
             return Err(cli_err);
         }
     };
@@ -489,6 +480,12 @@ pub(crate) fn resolve_account_env_for_spec(
         spec.profile_dir.env_var_name().to_string(),
         resolved.display().to_string(),
     );
+    if spec.profile_dir == crate::providers::ProfileDirEnv::AgyHome {
+        env.insert(
+            crate::agy_account::AGY_CLI_FORCE_FILE_TOKEN_STORAGE_ENV.to_string(),
+            "1".to_string(),
+        );
+    }
     env
 }
 
@@ -520,8 +517,14 @@ pub(crate) fn bind_api_key_env_for_spec(
 fn parse_node_version_tuple(name: &str) -> (u64, u64, u64) {
     let trimmed = name.trim().strip_prefix('v').unwrap_or(name.trim());
     let mut parts = trimmed.split('.');
-    let major = parts.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
-    let minor = parts.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+    let major = parts
+        .next()
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(0);
+    let minor = parts
+        .next()
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(0);
     let patch = parts
         .next()
         .and_then(|s| {
@@ -1134,9 +1137,11 @@ impl StreamingUsageTracker {
         if self.ingestor.captures_claude_terminal() {
             let terminal = match value {
                 Value::Array(items) => items.into_iter().rev().find(is_claude_terminal_record),
-                Value::Object(_) | Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => {
-                    is_claude_terminal_record(&value).then_some(value)
-                }
+                Value::Object(_)
+                | Value::Null
+                | Value::Bool(_)
+                | Value::Number(_)
+                | Value::String(_) => is_claude_terminal_record(&value).then_some(value),
             };
             if let Some(result) = terminal {
                 self.claude_terminal = Some(result);
@@ -1224,7 +1229,10 @@ impl StreamingUsageTracker {
         if lines.len() <= 1 {
             return;
         }
-        let line_deltas: Vec<isize> = lines.iter().map(|line| Self::line_brace_delta(line)).collect();
+        let line_deltas: Vec<isize> = lines
+            .iter()
+            .map(|line| Self::line_brace_delta(line))
+            .collect();
         let mut sub_buf: Vec<u8> = Vec::new();
         let mut parsed_chronological: Vec<Value> = Vec::new();
         let mut end = lines.len();
@@ -1781,9 +1789,7 @@ where
     }
 
     #[cfg(unix)]
-    if !reaped_after_exit
-        && let Some(pgid) = child_pgid
-    {
+    if !reaped_after_exit && let Some(pgid) = child_pgid {
         reap_process_group_async(pgid, reap_grace).await;
     }
 
@@ -1841,9 +1847,7 @@ fn format_tool_activity_label(tool_name: &str, input: Option<&Value>) -> Option<
             }
             Some("파일 읽는 중…".to_string())
         }
-        "websearch" | "web_search" | "webfetch" | "web_fetch" => {
-            Some("웹 검색 중…".to_string())
-        }
+        "websearch" | "web_search" | "webfetch" | "web_fetch" => Some("웹 검색 중…".to_string()),
         "grep" | "glob" | "search" | "find_by_name" | "grep_search" => {
             Some("코드 검색 중…".to_string())
         }

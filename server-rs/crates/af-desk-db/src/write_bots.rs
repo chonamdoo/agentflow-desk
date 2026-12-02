@@ -17,11 +17,10 @@ use crate::bot_policy::{
 use crate::migrate::{DbError, DeskDb};
 use crate::read_bots::{
     BotProviderPreference, BotSubagentConfig, BotSubagentSpec, REWRITE_AND_EXECUTE, SINGLE_PASS,
-    SUBAGENT_DEFAULT_MAX_CONCURRENCY, SUBAGENT_MAX_SLOTS, SUBAGENT_MODE_AUTO,
-    SUBAGENT_MODE_MANUAL, SUBAGENT_MODE_OFF, bot_provider_preference_on_conn,
-    bot_references_account_on_conn, bot_requires_owner_only_chat_on_conn,
-    bot_requires_owner_only_chat_with_disabled_on_conn, bot_uses_auto_or_failover_pool_on_conn,
-    get_bot_on_conn,
+    SUBAGENT_DEFAULT_MAX_CONCURRENCY, SUBAGENT_MAX_SLOTS, SUBAGENT_MODE_AUTO, SUBAGENT_MODE_MANUAL,
+    SUBAGENT_MODE_OFF, bot_provider_preference_on_conn, bot_references_account_on_conn,
+    bot_requires_owner_only_chat_on_conn, bot_requires_owner_only_chat_with_disabled_on_conn,
+    bot_uses_auto_or_failover_pool_on_conn, get_bot_on_conn,
 };
 use crate::settings::{is_known_provider_id, is_provider_disabled, normalize_provider_id};
 use crate::skill_release::{SkillReleaseBinding, lookup_reserved_host_tool};
@@ -918,7 +917,7 @@ fn update_bot_chat_message_on_conn(
     message_id: &str,
     content: &str,
     tool_events_json: Option<&str>,
-) -> Result<(String, String), DbError> {
+) -> Result<(String, String, i64), DbError> {
     check_secret_verdict(inspect_chat_markdown_for_persistence(content))?;
     let conv_id: String = conn
         .query_row(
@@ -968,9 +967,10 @@ fn update_bot_chat_message_on_conn(
          SET content = ?2,
              tool_events_json = COALESCE(?3, tool_events_json),
              content_revision = content_revision + 1
-         WHERE message_id = ?1 AND role = 'assistant' RETURNING bot_id, conversation_id",
+         WHERE message_id = ?1 AND role = 'assistant'
+         RETURNING bot_id, conversation_id, content_revision",
         params![message_id, content, spilled_tools_json.as_deref()],
-        |row| Ok((row.get(0)?, row.get(1)?)),
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
     )
     .optional()?
     .ok_or_else(|| DbError::NotFound {
@@ -1440,9 +1440,8 @@ fn ensure_bot_channel_bindings_allow_auth_on_conn(
 fn collect_active_open_channel_binding_bots_on_conn(
     conn: &Connection,
 ) -> Result<Vec<(String, Option<String>)>, DbError> {
-    let mut stmt = conn.prepare(
-        "SELECT bot_id, owner_only_chat, allowlist_json FROM bot_channel_bindings",
-    )?;
+    let mut stmt =
+        conn.prepare("SELECT bot_id, owner_only_chat, allowlist_json FROM bot_channel_bindings")?;
     let rows = stmt
         .query_map([], |r| {
             Ok((
@@ -1483,13 +1482,10 @@ pub(crate) fn ensure_open_channel_bindings_for_account_change_on_conn(
     include_auto_pool: bool,
 ) -> Result<(), DbError> {
     for (canonical_id, binding_id) in collect_active_open_channel_binding_bots_on_conn(conn)? {
-        let relevant = bot_references_account_on_conn(
-            conn,
-            &canonical_id,
-            binding_id.as_deref(),
-            account_id,
-        )? || (include_auto_pool
-            && bot_uses_auto_or_failover_pool_on_conn(conn, &canonical_id)?);
+        let relevant =
+            bot_references_account_on_conn(conn, &canonical_id, binding_id.as_deref(), account_id)?
+                || (include_auto_pool
+                    && bot_uses_auto_or_failover_pool_on_conn(conn, &canonical_id)?);
         if relevant && bot_requires_owner_only_chat_on_conn(conn, data_dir, &canonical_id)? {
             return Err(subscription_owner_only_error(
                 "Subscription login bots require ownerOnlyChat=true on all channel bindings",
@@ -3406,7 +3402,7 @@ impl DeskDb {
                 if phase != "failed" {
                     ensure_not_estopped_on_conn(tx)?;
                 }
-                let (bot_id, conversation_id) = update_bot_chat_message_on_conn(
+                let (bot_id, conversation_id, content_revision) = update_bot_chat_message_on_conn(
                     tx,
                     message_id,
                     content,
@@ -3421,6 +3417,7 @@ impl DeskDb {
                         "conversationId": conversation_id,
                         "messageId": message_id,
                         "phase": phase,
+                        "contentRevision": content_revision,
                         "toolEvents": tool_events,
                     }),
                 )?;
@@ -6994,7 +6991,11 @@ fn ensure_tool_step_on_conn(
     Ok(sid)
 }
 
-fn deduplicate_bot_label(requested: &str, existing_lower: &HashSet<String>, separator: &str) -> String {
+fn deduplicate_bot_label(
+    requested: &str,
+    existing_lower: &HashSet<String>,
+    separator: &str,
+) -> String {
     let base = requested.trim();
     if !existing_lower.contains(&base.to_lowercase()) {
         return base.to_string();
@@ -7228,7 +7229,12 @@ mod bot_name_dedup_tests {
             )
             .expect("duplicate lookup preserves toolEvents");
         assert_eq!(dup["duplicate"], true);
-        assert_eq!(dup["assistantMessage"]["toolEvents"].as_array().map(Vec::len), Some(2));
+        assert_eq!(
+            dup["assistantMessage"]["toolEvents"]
+                .as_array()
+                .map(Vec::len),
+            Some(2)
+        );
         assert_eq!(dup["toolEvents"].as_array().map(Vec::len), Some(2));
 
         drop(db);
@@ -7238,7 +7244,9 @@ mod bot_name_dedup_tests {
             .list_bot_chat_messages(&bot_id, Some("conv-tools-1"))
             .expect("list messages after reopen");
         assert_eq!(messages.len(), 2);
-        let reloaded_events = messages[1]["toolEvents"].as_array().expect("reloaded toolEvents");
+        let reloaded_events = messages[1]["toolEvents"]
+            .as_array()
+            .expect("reloaded toolEvents");
         assert_eq!(reloaded_events.len(), 2);
         assert_eq!(reloaded_events[0]["name"], "WebSearch");
         assert_eq!(reloaded_events[0]["detail"], "Rust GPUI layout");
@@ -7284,7 +7292,10 @@ mod bot_name_dedup_tests {
         assert_eq!(created["subagentConfig"]["mode"], "manual");
         assert_eq!(created["subagentConfig"]["maxConcurrency"], 3);
         assert_eq!(created["subagentConfig"]["failoverOnLimit"], false);
-        assert_eq!(created["subagentConfig"]["subAgents"][0]["harness"], "claude");
+        assert_eq!(
+            created["subagentConfig"]["subAgents"][0]["harness"],
+            "claude"
+        );
         assert_eq!(created["subagentConfig"]["subAgents"][0]["effort"], "high");
         assert_eq!(created["subagentConfig"]["subAgents"][1]["harness"], "agy");
 
@@ -7685,7 +7696,10 @@ mod bot_name_dedup_tests {
                 ..
             }
         ));
-        assert_eq!(db.get_bot("b-api").expect("bot")["bindingId"], "bind-api-unit");
+        assert_eq!(
+            db.get_bot("b-api").expect("bot")["bindingId"],
+            "bind-api-unit"
+        );
 
         let err = db
             .upsert_provider_binding(
@@ -7865,14 +7879,8 @@ mod bot_name_dedup_tests {
         db.patch_settings_json(&dir, &json!({ "providers": { "disabled": [] } }))
             .expect("clear disabled providers");
 
-        db.upsert_bot_channel_binding(
-            "b-api",
-            "conn-slack-unit",
-            "owner_chat",
-            true,
-            &json!({}),
-        )
-        .expect("tighten channel binding to ownerOnlyChat=true");
+        db.upsert_bot_channel_binding("b-api", "conn-slack-unit", "owner_chat", true, &json!({}))
+            .expect("tighten channel binding to ownerOnlyChat=true");
         db.upsert_bot_channel_binding(
             "b-api-manual",
             "conn-slack-unit",
@@ -7918,7 +7926,9 @@ mod bot_name_dedup_tests {
                 "label": "New Sub",
                 "authMode": "subscription_cli"
             }))
-            .expect_err("creating enabled subscription account must fail while open auto bot exists");
+            .expect_err(
+                "creating enabled subscription account must fail while open auto bot exists",
+            );
         assert!(matches!(
             err,
             crate::DbError::Forbidden {

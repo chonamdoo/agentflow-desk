@@ -37,7 +37,10 @@ fn room_message_index_used_and_bot_stream_survives_full_vacuum() {
     let auto_vac: i64 = db
         .with_conn(|conn| Ok(conn.query_row("PRAGMA auto_vacuum;", [], |r| r.get(0))?))
         .expect("check auto_vacuum");
-    assert_eq!(auto_vac, 2, "brand-new DB must initialize with auto_vacuum=INCREMENTAL");
+    assert_eq!(
+        auto_vac, 2,
+        "brand-new DB must initialize with auto_vacuum=INCREMENTAL"
+    );
 
     let bot = db
         .create_bot(&json!({
@@ -49,7 +52,10 @@ fn room_message_index_used_and_bot_stream_survives_full_vacuum() {
     assert_eq!(bot["botId"], "bot-stream-1");
 
     let run = db
-        .create_bot_run("bot-stream-1", &json!({ "domain": "research", "prompt": "test" }))
+        .create_bot_run(
+            "bot-stream-1",
+            &json!({ "domain": "research", "prompt": "test" }),
+        )
         .expect("create bot run");
     let run_id = run["runId"].as_str().expect("runId").to_string();
 
@@ -93,7 +99,10 @@ fn room_message_index_used_and_bot_stream_survives_full_vacuum() {
         .list_bot_run_events_in_range("bot-stream-1", 0, after_head, 100)
         .expect("list after vacuum");
     let after_ids: Vec<i64> = after_events.iter().map(|e| e.rowid).collect();
-    assert_eq!(before_head, after_head, "bot_stream head must survive VACUUM");
+    assert_eq!(
+        before_head, after_head,
+        "bot_stream head must survive VACUUM"
+    );
     assert_eq!(before_ids, after_ids, "bot_stream IDs must survive VACUUM");
 
     db.create_or_upsert_p4_room(&json!({
@@ -240,10 +249,20 @@ fn history_purge_temp_blob_ttl_estop_and_tier1_ledger_isolation() {
     fs::write(&expired_shot, b"shot").expect("write shot");
 
     let past_ms = now_millis() - 10_000;
-    db.register_temp_blob("tb-1", "chat-attachments/old.png", "chat_attachment", past_ms)
-        .expect("register expired attach");
-    db.register_temp_blob("tb-2", "chat-attachments/sealed.png", "chat_attachment", past_ms)
-        .expect("register sealed attach");
+    db.register_temp_blob(
+        "tb-1",
+        "chat-attachments/old.png",
+        "chat_attachment",
+        past_ms,
+    )
+    .expect("register expired attach");
+    db.register_temp_blob(
+        "tb-2",
+        "chat-attachments/sealed.png",
+        "chat_attachment",
+        past_ms,
+    )
+    .expect("register sealed attach");
     db.pin_temp_blob("tb-2", "deliverable.sealed", "deliv-1")
         .expect("pin sealed deliverable");
     db.register_temp_blob(
@@ -269,7 +288,10 @@ fn history_purge_temp_blob_ttl_estop_and_tier1_ledger_isolation() {
     assert_eq!(gc_estop.skipped_pinned, 1);
     assert!(!expired_attach.exists());
     assert!(pinned_attach.exists(), "pinned sealed file must survive");
-    assert!(expired_shot.exists(), "estop=1 must preserve bot_screenshot");
+    assert!(
+        expired_shot.exists(),
+        "estop=1 must preserve bot_screenshot"
+    );
     assert_eq!(
         fs::read(&ledger_file).expect("read tier1 ledger"),
         ledger_bytes,
@@ -345,7 +367,10 @@ fn chain_pass_prevents_double_charge_and_tool_blobs_and_paging_work() {
     let over = db
         .reserve_chain_pass(&chain_id, "pass-2", 700)
         .expect("over budget reserve");
-    assert!(matches!(over, ChainPassReserveOutcome::BudgetExceeded { .. }));
+    assert!(matches!(
+        over,
+        ChainPassReserveOutcome::BudgetExceeded { .. }
+    ));
 
     let s1 = db
         .settle_chain_pass(&chain_id, "pass-1", 350)
@@ -377,7 +402,12 @@ fn chain_pass_prevents_double_charge_and_tool_blobs_and_paging_work() {
         .expect("fetch blob");
     assert_eq!(fetched["byteLen"], TOOL_OUTPUT_STORED_MAX_BYTES as i64);
     assert_eq!(fetched["truncated"], true);
-    assert!(!fetched["content"].as_str().unwrap_or("").contains("sk-ant-api03"));
+    assert!(
+        !fetched["content"]
+            .as_str()
+            .unwrap_or("")
+            .contains("sk-ant-api03")
+    );
 
     let summary = RedactedText::redact("Clean summary without secrets");
     db.upsert_prompt_checkpoint("chain", &chain_id, 5, "hash123", 1, &summary)
@@ -444,7 +474,10 @@ fn chain_pass_prevents_double_charge_and_tool_blobs_and_paging_work() {
 
 #[test]
 fn temp_blob_gc_avoids_starvation_checkpoint_rolls_tail_and_archived_bot_filter_precedes_cap() {
-    let root = std::env::temp_dir().join(format!("desk-ret-gc-roll-{}", af_desk_db::write::new_uuid()));
+    let root = std::env::temp_dir().join(format!(
+        "desk-ret-gc-roll-{}",
+        af_desk_db::write::new_uuid()
+    ));
     fs::create_dir_all(&root).expect("create root");
     let db_path = root.join("agentflow.db");
     let db = DeskDb::open(&db_path, Some(&migrations_dir())).expect("open db");
@@ -655,7 +688,153 @@ fn temp_blob_gc_avoids_starvation_checkpoint_rolls_tail_and_archived_bot_filter_
     let rows_intact: i64 = after_release
         .query_row("SELECT COUNT(*) FROM t", [], |r| r.get(0))
         .expect("count intact rows");
-    assert_eq!(rows_intact, 2, "live DB and WAL frames must remain completely intact on abort");
+    assert_eq!(
+        rows_intact, 2,
+        "live DB and WAL frames must remain completely intact on abort"
+    );
 
     let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn prompt_checkpoint_cas_is_monotonic_and_rejects_stale_regression() {
+    let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("open in-memory db");
+    let sum50 = RedactedText::redact("Authoritative summary at seq 50");
+    let advanced_initial = db
+        .upsert_prompt_checkpoint("conversation", "conv-cas", 50, "hash-50", 1, &sum50)
+        .expect("commit seq 50");
+    assert!(advanced_initial);
+
+    let sum30 = RedactedText::redact("Stale summary at seq 30");
+    let advanced_stale = db
+        .upsert_prompt_checkpoint("conversation", "conv-cas", 30, "hash-30", 1, &sum30)
+        .expect("attempt stale seq 30");
+    assert!(!advanced_stale);
+
+    let after_stale = db
+        .get_prompt_checkpoint("conversation", "conv-cas")
+        .expect("read checkpoint")
+        .expect("checkpoint present");
+    assert_eq!(after_stale.through_seq, 50);
+    assert_eq!(after_stale.summary, "Authoritative summary at seq 50");
+    assert_eq!(after_stale.source_hash, "hash-50");
+
+    let sum50_dup = RedactedText::redact("Equal seq 50 overwrite attempt");
+    let advanced_equal = db
+        .upsert_prompt_checkpoint("conversation", "conv-cas", 50, "hash-50-dup", 1, &sum50_dup)
+        .expect("attempt equal seq 50");
+    assert!(!advanced_equal);
+    let after_equal = db
+        .get_prompt_checkpoint("conversation", "conv-cas")
+        .expect("read checkpoint")
+        .expect("checkpoint present");
+    assert_eq!(after_equal.summary, "Authoritative summary at seq 50");
+
+    let sum60 = RedactedText::redact("Newer summary at seq 60");
+    let advanced_newer = db
+        .upsert_prompt_checkpoint("conversation", "conv-cas", 60, "hash-60", 1, &sum60)
+        .expect("commit seq 60");
+    assert!(advanced_newer);
+    let after_newer = db
+        .get_prompt_checkpoint("conversation", "conv-cas")
+        .expect("read checkpoint")
+        .expect("checkpoint present");
+    assert_eq!(after_newer.through_seq, 60);
+    assert_eq!(after_newer.summary, "Newer summary at seq 60");
+}
+
+#[test]
+fn list_prior_bot_chat_messages_enforces_dc1_filter_and_revisions_emitted_consistently() {
+    let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("open in-memory db");
+    db.create_bot(&json!({
+        "botId": "bot-dc1-rev",
+        "displayName": "DC1 Bot",
+        "role": "researcher"
+    }))
+    .expect("create bot");
+
+    db.with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO bot_conversations (conversation_id, bot_id, title, created_at, updated_at)
+             VALUES ('conv-dc1', 'bot-dc1-rev', 'DC1 Conv', 1000, 1000)",
+            [],
+        )?;
+        conn.execute(
+            "INSERT INTO bot_chat_messages (message_id, conversation_id, bot_id, seq, role, content, created_at)
+             VALUES ('m-normal-1', 'conv-dc1', 'bot-dc1-rev', 1, 'user', 'Normal user message', 1001)",
+            [],
+        )?;
+        conn.execute(
+            "INSERT INTO bot_chat_messages (message_id, conversation_id, bot_id, seq, role, content, linked_approval_id, created_at)
+             VALUES ('m-apr-2', 'conv-dc1', 'bot-dc1-rev', 2, 'assistant', 'Approval bridge row', 'apr-123', 1002)",
+            [],
+        )?;
+        conn.execute(
+            "INSERT INTO bot_chat_messages (message_id, conversation_id, bot_id, seq, role, content, linked_run_id, created_at)
+             VALUES ('m-run-3', 'conv-dc1', 'bot-dc1-rev', 3, 'assistant', 'Coding run bridge row', 'run-456', 1003)",
+            [],
+        )?;
+        conn.execute(
+            "INSERT INTO bot_chat_messages (message_id, conversation_id, bot_id, seq, role, content, created_at)
+             VALUES ('m-normal-4', 'conv-dc1', 'bot-dc1-rev', 4, 'assistant', 'Normal assistant reply', 1004)",
+            [],
+        )?;
+        Ok(())
+    })
+    .expect("seed dc1 rows");
+
+    let prior = db
+        .list_prior_bot_chat_messages("bot-dc1-rev", "conv-dc1", 10, 20)
+        .expect("list prior messages");
+    let seqs: Vec<i64> = prior.iter().filter_map(|m| m["seq"].as_i64()).collect();
+    assert_eq!(seqs, vec![4, 1]);
+
+    db.update_bot_chat_message_content_with_phase_and_tool_events(
+        "m-normal-4",
+        "Updated reply v1",
+        "streaming",
+        &[],
+    )
+    .expect("update v1");
+    db.update_bot_chat_message_content_with_phase_and_tool_events(
+        "m-normal-4",
+        "Updated reply v2",
+        "completed",
+        &[],
+    )
+    .expect("update v2");
+
+    let listed = db
+        .list_bot_chat_messages("bot-dc1-rev", Some("conv-dc1"))
+        .expect("list legacy bot messages");
+    let updated_row = listed
+        .iter()
+        .find(|m| m["messageId"].as_str() == Some("m-normal-4"))
+        .expect("find m-normal-4");
+    assert_eq!(updated_row["contentRevision"], 2);
+    let user_row = listed
+        .iter()
+        .find(|m| m["messageId"].as_str() == Some("m-normal-1"))
+        .expect("find m-normal-1");
+    assert_eq!(user_row["contentRevision"], 0);
+
+    let event_revs: Vec<i64> = db
+        .with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT payload FROM events
+                 WHERE type = 'bot.chat.message'
+                 ORDER BY seq ASC",
+            )?;
+            let rows = stmt
+                .query_map([], |r| r.get::<_, String>(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(rows
+                .into_iter()
+                .filter_map(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+                .filter(|v| v["messageId"].as_str() == Some("m-normal-4"))
+                .filter_map(|v| v["contentRevision"].as_i64())
+                .collect())
+        })
+        .expect("query event revisions");
+    assert_eq!(event_revs, vec![1, 2]);
 }

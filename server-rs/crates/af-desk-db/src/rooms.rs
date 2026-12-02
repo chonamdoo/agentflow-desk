@@ -147,7 +147,11 @@ fn room_meta_key(room_id: &str, suffix: &str) -> String {
     format!("room:{room_id}:{suffix}")
 }
 
-fn load_room_meta(conn: &Connection, room_id: &str, suffix: &str) -> Result<Option<String>, DbError> {
+fn load_room_meta(
+    conn: &Connection,
+    room_id: &str,
+    suffix: &str,
+) -> Result<Option<String>, DbError> {
     let key = room_meta_key(room_id, suffix);
     conn.query_row(
         "SELECT value FROM p4_room_meta WHERE key = ?1 LIMIT 1",
@@ -219,9 +223,8 @@ fn load_room_row(conn: &Connection, room_id: &str) -> Result<RoomRow, DbError> {
 }
 
 fn load_room_members(conn: &Connection, room_id: &str) -> Result<Vec<String>, DbError> {
-    let mut stmt = conn.prepare(
-        "SELECT bot_id FROM p4_room_members WHERE room_id = ?1 ORDER BY ordinal ASC",
-    )?;
+    let mut stmt =
+        conn.prepare("SELECT bot_id FROM p4_room_members WHERE room_id = ?1 ORDER BY ordinal ASC")?;
     let rows = stmt
         .query_map([room_id], |r| r.get::<_, String>(0))?
         .collect::<Result<Vec<_>, _>>()?;
@@ -442,7 +445,8 @@ fn serialize_room_summary(
 ) -> Result<Value, DbError> {
     let members = load_room_members(conn, &row.room_id)?;
     let handoffs = load_room_handoffs(conn, row.active_chain_id.as_deref())?;
-    let chain_state = load_chain_state(conn, row.active_chain_id.as_deref(), row.chain_token_budget)?;
+    let chain_state =
+        load_chain_state(conn, row.active_chain_id.as_deref(), row.chain_token_budget)?;
     let starter_prompt = load_room_meta(conn, &row.room_id, "starter_prompt")?;
     let halt_reason = load_effective_halt_reason(conn, row)?;
     let in_room_handoff = row.mode == "pipeline" && (row.hops > 0 || !handoffs.is_empty());
@@ -1066,21 +1070,20 @@ fn execute_pipeline_handoff_tx(
     now_ms: i64,
 ) -> Result<Option<String>, DbError> {
     let chain_id = ensure_active_chain_tx(tx, room, now_ms)?;
-    let (
-        current_hop,
-        max_hops,
-        visits_raw,
-        edges_raw,
-        briefs_raw,
-    ): (i64, i64, String, String, String) = tx.query_row(
+    let (current_hop, max_hops, visits_raw, edges_raw, briefs_raw): (
+        i64,
+        i64,
+        String,
+        String,
+        String,
+    ) = tx.query_row(
         "SELECT hop, max_hops, bot_visit_counts_json, seen_edges_json, seen_briefs_json
          FROM p4_room_chains WHERE chain_id = ?1 LIMIT 1",
         [&chain_id],
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
     )?;
 
-    let mut visits: BTreeMap<String, i64> =
-        serde_json::from_str(&visits_raw).unwrap_or_default();
+    let mut visits: BTreeMap<String, i64> = serde_json::from_str(&visits_raw).unwrap_or_default();
     let mut seen_edges: Vec<String> = serde_json::from_str(&edges_raw).unwrap_or_default();
     let mut seen_briefs: Vec<String> = serde_json::from_str(&briefs_raw).unwrap_or_default();
 
@@ -1148,10 +1151,7 @@ fn execute_pipeline_handoff_tx(
         ],
     )?;
 
-    let next_idx = members
-        .iter()
-        .position(|m| m == to_bot)
-        .unwrap_or(0) as i64;
+    let next_idx = members.iter().position(|m| m == to_bot).unwrap_or(0) as i64;
     let changed = tx.execute(
         "UPDATE p4_rooms
          SET state = 'TURN_ACTIVE',
@@ -1161,7 +1161,14 @@ fn execute_pipeline_handoff_tx(
              turn_seq = turn_seq + 1,
              updated_at = ?4
          WHERE room_id = ?5 AND turn_seq = ?6",
-        params![to_bot, next_idx, next_hop, now_ms, room.room_id, room.turn_seq],
+        params![
+            to_bot,
+            next_idx,
+            next_hop,
+            now_ms,
+            room.room_id,
+            room.turn_seq
+        ],
     )?;
     if changed != 1 {
         return Err(DbError::Conflict {
@@ -1693,7 +1700,10 @@ impl DeskDb {
                 if rec.kind != "action_proposal" {
                     return Err(DbError::InvalidInput {
                         code: "card_not_action_proposal",
-                        message: format!("Card {card_id} has kind '{}' and cannot be committed", rec.kind),
+                        message: format!(
+                            "Card {card_id} has kind '{}' and cannot be committed",
+                            rec.kind
+                        ),
                     });
                 }
                 match rec.status.as_str() {
@@ -1724,7 +1734,13 @@ impl DeskDb {
                     "UPDATE p4_room_owner_cards
                      SET status = ?1, committed_action = ?2, committed_ref = ?3
                      WHERE room_id = ?4 AND card_id = ?5 AND status = 'pending'",
-                    params![next_status, committed_action, committed_ref, room_id, card_id],
+                    params![
+                        next_status,
+                        committed_action,
+                        committed_ref,
+                        room_id,
+                        card_id
+                    ],
                 )?;
                 if changed != 1 {
                     return Err(DbError::Conflict {
@@ -2374,7 +2390,7 @@ impl DeskDb {
                 if !start_new_round {
                     ensure_room_mutable(&room.state)?;
                 }
-                if !(steer_in_flight || interrupt_stop_and_send) {
+                if !steer_in_flight {
                     verify_turn_seq_cas(body, room.turn_seq)?;
                 }
                 let members = load_room_members(tx, room_id)?;
@@ -3296,7 +3312,10 @@ mod tests {
             Some(first_chain.as_str())
         );
         assert_eq!(followup["message"]["senderRole"], "user");
-        assert_eq!(followup["message"]["content"], "Now compare Redis vs SQLite.");
+        assert_eq!(
+            followup["message"]["content"],
+            "Now compare Redis vs SQLite."
+        );
 
         let patched = db
             .update_p4_room(
@@ -3401,16 +3420,33 @@ mod tests {
         assert_eq!(steered["turnOwner"], "bot-b");
         assert_eq!(steered["state"], "TURN_ACTIVE");
 
+        let stale_stop = db.send_p4_room_message(
+            "room-interrupt-1",
+            &json!({
+                "content": "Stale stop_and_send must not halt newer turn.",
+                "sendMode": "stop_and_send",
+                "turnSeq": stale_seq
+            }),
+        );
+        assert!(matches!(
+            stale_stop,
+            Err(DbError::Conflict {
+                code: "turn_seq_conflict",
+                ..
+            })
+        ));
+
+        let current_seq = steered["turnSeq"].as_i64().expect("current turnSeq");
         let restarted = db
             .send_p4_room_message(
                 "room-interrupt-1",
                 &json!({
                     "content": "Reset topic: mobile launch plan.",
                     "sendMode": "stop_and_send",
-                    "turnSeq": stale_seq
+                    "turnSeq": current_seq
                 }),
             )
-            .expect("stop_and_send must open a fresh chain");
+            .expect("stop_and_send with matching turnSeq must open a fresh chain");
         assert_eq!(restarted["steered"], false);
         assert_ne!(restarted["activeChainId"], chain_one);
         assert_eq!(restarted["standupNextIndex"], 0);
@@ -3692,14 +3728,12 @@ mod tests {
                 },
             )
             .expect("create expired card");
-        let expired_id = expired_card["cardId"].as_str().expect("expired id").to_string();
-        let expired_err = db.settle_p4_room_owner_card(
-            "room-cards-1",
-            &expired_id,
-            "committed",
-            "dismiss",
-            None,
-        );
+        let expired_id = expired_card["cardId"]
+            .as_str()
+            .expect("expired id")
+            .to_string();
+        let expired_err =
+            db.settle_p4_room_owner_card("room-cards-1", &expired_id, "committed", "dismiss", None);
         assert!(matches!(
             expired_err,
             Err(DbError::Gone {

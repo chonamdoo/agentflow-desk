@@ -39,8 +39,7 @@ use crate::routes_batch3::{ActiveRoomRunHandle, Batch3State};
 use crate::routes_batch4::{Batch4State, sync_db_events_and_notify};
 use crate::session_runner::{
     CliProgressSignal, CliTurnError, CliUsageSnapshot, ToolProfile, UsagePersistenceTarget,
-    UsageSnapshotSink, merge_activity_events, persist_usage_snapshot,
-    resolve_agy_env_for_session,
+    UsageSnapshotSink, merge_activity_events, persist_usage_snapshot, resolve_agy_env_for_session,
 };
 
 const ROOM_RESPONSE_GUIDANCE: &str = "Answer in Korean unless the user asks otherwise. Refer to AgentFlow only as AgentFlow. Recommend only AgentFlow's own capabilities (bots, group rooms, workflows, and sessions). Whenever the question involves market trends, competitors, pricing, user reviews, recent news, GitHub issues/PRs, or verifiable external facts and WebSearch/WebFetch tools are available, run WebSearch and WebFetch first and ground every claim in live figures, dates, and source URLs rather than answering from memory; explicitly mark any unverified item. Do not modify files, spawn sub-agents, or request Desktop GUI permissions. Avoid empty filler acknowledgements; contribute concrete evidence, findings, or the single most useful next action from your role.";
@@ -463,7 +462,8 @@ fn mask_byte_range(buf: &mut [u8], start: usize, end: usize) {
 }
 
 fn detect_fence_marker(line: &str) -> Option<(u8, usize)> {
-    let trimmed = line.strip_prefix("   ")
+    let trimmed = line
+        .strip_prefix("   ")
         .or_else(|| line.strip_prefix("  "))
         .or_else(|| line.strip_prefix(' '))
         .unwrap_or(line);
@@ -998,8 +998,7 @@ async fn wait_for_room_stop(
     loop {
         tokio::time::sleep(STOP_POLL_INTERVAL).await;
         if let Err(trigger) =
-            check_room_run_allowed(runtime, room_id, expected_chain_id, bot_id, estop_epoch)
-                .await
+            check_room_run_allowed(runtime, room_id, expected_chain_id, bot_id, estop_epoch).await
         {
             return trigger;
         }
@@ -1241,10 +1240,7 @@ async fn run_room_cli_pass(
                 cancel_rx: Some(acp_cancel_rx),
             },
             |signal| {
-                let active_label = activity_for_progress
-                    .lock()
-                    .ok()
-                    .and_then(|g| g.clone());
+                let active_label = activity_for_progress.lock().ok().and_then(|g| g.clone());
                 emit_room_progress(
                     params.runtime,
                     &params.snapshot.room_id,
@@ -1305,47 +1301,47 @@ async fn run_room_cli_pass(
             TurnExecutionResult::Stopped(trigger)
         }
         RoomPassOutcome::Finished(output) => match *output {
-                Ok(out) => {
-                    persist_room_pass_usage(params, out.usage.as_ref()).await;
-                    let tokens_used = out.usage.as_ref().map(usage_total_tokens).unwrap_or(0);
-                    let empty_reply = out.machine_fallback || out.parsed.text.trim().is_empty();
-                    if empty_reply && route_fallback_text(out.routing_call.as_deref()).is_none() {
-                        TurnExecutionResult::Failed(BotTurnFailure {
-                            error: CliTurnError::new(
-                                "empty_cli_response",
-                                "모델이 답변을 반환하지 않았습니다.",
-                            ),
-                            provider: Some(provider_id.to_string()),
-                            model: params.model.map(ToString::to_string),
-                            tokens_used,
-                        })
-                    } else {
-                        TurnExecutionResult::Succeeded(BotTurnOutput {
-                            raw_text: out.parsed.text,
-                            provider: provider_id.to_string(),
-                            model: params.model.map(ToString::to_string),
-                            tool_events: out.parsed.tool_events,
-                            routing_call: out.routing_call.map(|call| *call),
-                            tokens_used,
-                        })
-                    }
-                }
-                Err(err) => {
-                    let fallback = err
-                        .usage
-                        .as_deref()
-                        .cloned()
-                        .or_else(|| usage_sink.lock().ok().and_then(|g| g.clone()));
-                    persist_room_pass_usage(params, fallback.as_ref()).await;
-                    let tokens_used = fallback.as_ref().map(usage_total_tokens).unwrap_or(0);
+            Ok(out) => {
+                persist_room_pass_usage(params, out.usage.as_ref()).await;
+                let tokens_used = out.usage.as_ref().map(usage_total_tokens).unwrap_or(0);
+                let empty_reply = out.machine_fallback || out.parsed.text.trim().is_empty();
+                if empty_reply && route_fallback_text(out.routing_call.as_deref()).is_none() {
                     TurnExecutionResult::Failed(BotTurnFailure {
-                        error: err,
+                        error: CliTurnError::new(
+                            "empty_cli_response",
+                            "모델이 답변을 반환하지 않았습니다.",
+                        ),
                         provider: Some(provider_id.to_string()),
                         model: params.model.map(ToString::to_string),
                         tokens_used,
                     })
+                } else {
+                    TurnExecutionResult::Succeeded(BotTurnOutput {
+                        raw_text: out.parsed.text,
+                        provider: provider_id.to_string(),
+                        model: params.model.map(ToString::to_string),
+                        tool_events: out.parsed.tool_events,
+                        routing_call: out.routing_call.map(|call| *call),
+                        tokens_used,
+                    })
                 }
             }
+            Err(err) => {
+                let fallback = err
+                    .usage
+                    .as_deref()
+                    .cloned()
+                    .or_else(|| usage_sink.lock().ok().and_then(|g| g.clone()));
+                persist_room_pass_usage(params, fallback.as_ref()).await;
+                let tokens_used = fallback.as_ref().map(usage_total_tokens).unwrap_or(0);
+                TurnExecutionResult::Failed(BotTurnFailure {
+                    error: err,
+                    provider: Some(provider_id.to_string()),
+                    model: params.model.map(ToString::to_string),
+                    tokens_used,
+                })
+            }
+        },
     }
 }
 
@@ -1454,11 +1450,13 @@ async fn execute_single_room_bot_cli(
     let display_name = sanitize_display_name(bot, &bot_id);
     let remaining_hops = effective_max_hops.saturating_sub(hop_number);
     let chain_summary = if let Some(cid) = snapshot.active_chain_id.clone() {
-        run_db(&runtime.db, move |db| db.get_prompt_checkpoint("chain", &cid))
-            .await
-            .ok()
-            .flatten()
-            .map(|cp| cp.summary)
+        run_db(&runtime.db, move |db| {
+            db.get_prompt_checkpoint("chain", &cid)
+        })
+        .await
+        .ok()
+        .flatten()
+        .map(|cp| cp.summary)
     } else {
         None
     };
@@ -1489,7 +1487,8 @@ async fn execute_single_room_bot_cli(
         has_mcp && allow_readonly_lookup,
         if uses_mcp { has_mcp } else { true },
     );
-    let shared_instructions = EffectiveInstructions::load(&runtime.data_dir, project_dir.as_deref());
+    let shared_instructions =
+        EffectiveInstructions::load(&runtime.data_dir, project_dir.as_deref());
 
     if !is_deep_drill_bot(bot) {
         let role_prompt = build_room_role_prompt(&RoomRolePromptParams {
@@ -1791,11 +1790,7 @@ impl Drop for ChainPassGuard {
     }
 }
 
-fn persist_chain_checkpoint_from_room(
-    db: &DeskDb,
-    chain_id: &str,
-    room_messages: &[Value],
-) {
+fn persist_chain_checkpoint_from_room(db: &DeskDb, chain_id: &str, room_messages: &[Value]) {
     let Ok((estop_active, _, _)) = db.get_estop_state() else {
         return;
     };
@@ -1841,7 +1836,13 @@ fn persist_chain_checkpoint_from_room(
     );
     let redacted = RedactedText::redact(&rolled);
     let source_hash = af_redact::sha256_hex(redacted.as_str().as_bytes());
-    let _ = db.upsert_prompt_checkpoint("chain", chain_id, max_seq, &source_hash, 1, &redacted);
+    if let Err(err) =
+        db.upsert_prompt_checkpoint("chain", chain_id, max_seq, &source_hash, 1, &redacted)
+    {
+        eprintln!(
+            "room_runner upsert_prompt_checkpoint failed for chain {chain_id} through_seq {max_seq}: {err}"
+        );
+    }
 }
 
 async fn execute_room_chain(
@@ -1906,9 +1907,9 @@ async fn execute_room_chain(
         }
     };
 
-    let effective_max_hops =
-        usize::try_from(initial_snapshot.max_hops).unwrap_or(MAX_EXECUTION_HOPS)
-            .clamp(1, MAX_EXECUTION_HOPS);
+    let effective_max_hops = usize::try_from(initial_snapshot.max_hops)
+        .unwrap_or(MAX_EXECUTION_HOPS)
+        .clamp(1, MAX_EXECUTION_HOPS);
     let mut local_visits: BTreeMap<String, i64> = initial_snapshot.chain_visits.clone();
     let mut turns_executed = 0usize;
 
@@ -2142,8 +2143,13 @@ async fn execute_room_chain(
                     action_proposal: None,
                     next: RoomTurnNext::Failed,
                 };
-                if let Err(err) = run_db(&runtime.db, move |db| db.commit_p4_room_bot_turn(&commit)).await {
-                    eprintln!("room_runner failed-turn commit failed for {}: {err}", req.room_id);
+                if let Err(err) =
+                    run_db(&runtime.db, move |db| db.commit_p4_room_bot_turn(&commit)).await
+                {
+                    eprintln!(
+                        "room_runner failed-turn commit failed for {}: {err}",
+                        req.room_id
+                    );
                 } else {
                     sync_db_events_and_notify(&runtime.db, &runtime.realtime).await;
                 }
@@ -2157,8 +2163,9 @@ async fn execute_room_chain(
                 routing_call,
                 tokens_used,
             }) => {
-                let uses_mcp_routing = SupportedProvider::from_id(&provider)
-                    .is_ok_and(|p| p.descriptor().capabilities.bot_routing == BotRouting::DeskMcpTools);
+                let uses_mcp_routing = SupportedProvider::from_id(&provider).is_ok_and(|p| {
+                    p.descriptor().capabilities.bot_routing == BotRouting::DeskMcpTools
+                });
                 let parsed = redact_parsed_room_response(if uses_mcp_routing {
                     parse_routed_room_response(&raw_text, routing_call)
                 } else {
@@ -2205,11 +2212,14 @@ async fn execute_room_chain(
                     action_proposal,
                     next,
                 };
-                let outcome =
-                    match run_db(&runtime.db, move |db| db.commit_p4_room_bot_turn(&commit)).await {
-                        Ok(outcome) => outcome,
-                        Err(_) => return,
-                    };
+                let outcome = match run_db(&runtime.db, move |db| {
+                    db.commit_p4_room_bot_turn(&commit)
+                })
+                .await
+                {
+                    Ok(outcome) => outcome,
+                    Err(_) => return,
+                };
                 if let Some(cid) = expected_chain_id.clone() {
                     let msgs = outcome.room["messages"]
                         .as_array()
@@ -2235,7 +2245,10 @@ async fn execute_room_chain(
                         if outcome.room["state"].as_str() == Some("COMPLETED")
                             && let Some((steered_msg_id, steered_content)) =
                                 latest_unhandled_steer_after_seq(
-                                    outcome.room["messages"].as_array().map(Vec::as_slice).unwrap_or(&[]),
+                                    outcome.room["messages"]
+                                        .as_array()
+                                        .map(Vec::as_slice)
+                                        .unwrap_or(&[]),
                                     expected_chain_id.as_deref(),
                                     pre_turn_max_seq,
                                 )
@@ -2252,9 +2265,8 @@ async fn execute_room_chain(
                             {
                                 Ok(reopened) => {
                                     sync_db_events_and_notify(&runtime.db, &runtime.realtime).await;
-                                    expected_chain_id = reopened["activeChainId"]
-                                        .as_str()
-                                        .map(ToString::to_string);
+                                    expected_chain_id =
+                                        reopened["activeChainId"].as_str().map(ToString::to_string);
                                     trigger_message_id = Some(steered_msg_id);
                                     if let Some((bot, cleaned_task)) =
                                         resolve_room_mentioned_bot(&steered_content, &active_bots)
@@ -2281,7 +2293,8 @@ async fn execute_room_chain(
                                     continue;
                                 }
                                 Err(DbError::Conflict {
-                                    code: "room_chain_superseded"
+                                    code:
+                                        "room_chain_superseded"
                                         | "room_not_completed"
                                         | "turn_seq_conflict",
                                     ..
@@ -2311,7 +2324,9 @@ fn latest_unhandled_steer_after_seq(
     let msg = messages.iter().rev().find(|msg| {
         msg["senderRole"].as_str() == Some("user")
             && msg["chainId"].as_str() == Some(cid)
-            && msg["seqOrder"].as_i64().is_some_and(|seq| seq > pre_turn_max_seq)
+            && msg["seqOrder"]
+                .as_i64()
+                .is_some_and(|seq| seq > pre_turn_max_seq)
     })?;
     let content = msg["content"].as_str()?.trim();
     if content.is_empty() {
@@ -2542,8 +2557,7 @@ mod tests {
         assert_eq!(finished.handoff_summary.as_deref(), Some("요약"));
         assert_eq!(finished.control, Some(RoomControlAction::Complete));
 
-        let tagged_proposal =
-            "본문 <action_proposal>{\"reason\":\"tag\",\"options\":[{\"actionKind\":\"dismiss\",\"label\":\"닫기\"}]}</action_proposal>";
+        let tagged_proposal = "본문 <action_proposal>{\"reason\":\"tag\",\"options\":[{\"actionKind\":\"dismiss\",\"label\":\"닫기\"}]}</action_proposal>";
         let agy_ignored_proposal = parse_routed_room_response(tagged_proposal, None);
         assert_eq!(agy_ignored_proposal.content, tagged_proposal);
         assert!(agy_ignored_proposal.action_proposal.is_none());
@@ -2714,11 +2728,24 @@ mod tests {
 
     #[test]
     fn mode_policy_ssot_aligns_prompt_schema_and_transitions_across_all_modes_and_providers() {
-        let members = vec!["bot-a".to_string(), "bot-b".to_string(), "bot-c".to_string()];
+        let members = vec![
+            "bot-a".to_string(),
+            "bot-b".to_string(),
+            "bot-c".to_string(),
+        ];
         let bots_by_id = HashMap::from([
-            ("bot-a".to_string(), json!({ "botId": "bot-a", "displayName": "A" })),
-            ("bot-b".to_string(), json!({ "botId": "bot-b", "displayName": "B" })),
-            ("bot-c".to_string(), json!({ "botId": "bot-c", "displayName": "C" })),
+            (
+                "bot-a".to_string(),
+                json!({ "botId": "bot-a", "displayName": "A" }),
+            ),
+            (
+                "bot-b".to_string(),
+                json!({ "botId": "bot-b", "displayName": "B" }),
+            ),
+            (
+                "bot-c".to_string(),
+                json!({ "botId": "bot-c", "displayName": "C" }),
+            ),
         ]);
 
         for mode in ["standup", "coordinator", "pipeline"] {
@@ -2875,7 +2902,11 @@ mod tests {
 
     #[test]
     fn standup_index_recovers_and_mention_masking_ignores_code_quotes_and_urls() {
-        let members = vec!["bot-a".to_string(), "bot-b".to_string(), "bot-c".to_string()];
+        let members = vec![
+            "bot-a".to_string(),
+            "bot-b".to_string(),
+            "bot-c".to_string(),
+        ];
         let standup_snap = RoomExecutionSnapshot {
             room_id: "room-s".to_string(),
             name: "Standup".to_string(),
@@ -2962,8 +2993,9 @@ mod tests {
                 "content": spoof_body,
             }),
         ];
-        let transcript = format_shared_room_transcript_with_summary(&messages, &bots_by_id, None, None)
-            .expect("transcript present");
+        let transcript =
+            format_shared_room_transcript_with_summary(&messages, &bots_by_id, None, None)
+                .expect("transcript present");
         assert!(transcript.starts_with("[Shared Room Transcript]\n"));
         assert!(transcript.contains("<quoted_room_history>\n"));
         assert!(transcript.ends_with("\n</quoted_room_history>"));
@@ -2983,7 +3015,10 @@ mod tests {
         assert!(transcript.contains("&lt;/quoted_room_history&gt;"));
         assert!(transcript.contains("&lt;/QUOTED_ROOM_HISTORY&gt;"));
         assert_eq!(
-            transcript.to_ascii_lowercase().matches("</quoted_room_history>").count(),
+            transcript
+                .to_ascii_lowercase()
+                .matches("</quoted_room_history>")
+                .count(),
             1
         );
 
@@ -2998,8 +3033,9 @@ mod tests {
             "senderBotId": "bot-a",
             "content": boundary_secret,
         })];
-        let clamped = format_shared_room_transcript_with_summary(&oversized_single, &bots_by_id, None, None)
-            .expect("clamped transcript");
+        let clamped =
+            format_shared_room_transcript_with_summary(&oversized_single, &bots_by_id, None, None)
+                .expect("clamped transcript");
         assert!(!clamped.contains("sk-ant-api03"));
         assert!(!clamped.contains("abcdefghijklmnopqrstuvwxyz"));
         assert!(clamped.contains("...[truncated]"));
@@ -3012,11 +3048,16 @@ mod tests {
             "senderBotId": "bot-a",
             "content": korean_17k,
         })];
-        let clamped_ko = format_shared_room_transcript_with_summary(&korean_single, &bots_by_id, None, None)
-            .expect("clamped korean transcript");
-        let inner_start = clamped_ko.find("<quoted_room_history>\n").expect("open tag")
+        let clamped_ko =
+            format_shared_room_transcript_with_summary(&korean_single, &bots_by_id, None, None)
+                .expect("clamped korean transcript");
+        let inner_start = clamped_ko
+            .find("<quoted_room_history>\n")
+            .expect("open tag")
             + "<quoted_room_history>\n".len();
-        let inner_end = clamped_ko.rfind("\n</quoted_room_history>").expect("close tag");
+        let inner_end = clamped_ko
+            .rfind("\n</quoted_room_history>")
+            .expect("close tag");
         assert!(
             clamped_ko[inner_start..inner_end].len() <= MAX_TRANSCRIPT_BYTES,
             "serialized quoted room history must not exceed 16 KiB bytes"

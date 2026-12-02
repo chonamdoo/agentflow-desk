@@ -42,8 +42,8 @@ pub fn roll_checkpoint_summary(
     if all_lines.is_empty() {
         return String::new();
     }
-    let joined_len: usize = all_lines.iter().map(|l| l.len()).sum::<usize>()
-        + all_lines.len().saturating_sub(1);
+    let joined_len: usize =
+        all_lines.iter().map(|l| l.len()).sum::<usize>() + all_lines.len().saturating_sub(1);
     if joined_len <= max_bytes {
         return all_lines.join("\n");
     }
@@ -201,7 +201,10 @@ impl DeskDb {
                  LIMIT ?3",
             )?;
             let mut rows = stmt
-                .query_map(params![room_id, before_seq, fetch_limit], map_room_message_row)?
+                .query_map(
+                    params![room_id, before_seq, fetch_limit],
+                    map_room_message_row,
+                )?
                 .collect::<Result<Vec<_>, _>>()?;
             let has_more = rows.len() > cap;
             if has_more {
@@ -227,10 +230,7 @@ impl DeskDb {
                                 .map(|(id, _)| Value::String(id.clone()))
                                 .unwrap_or(Value::Null),
                         );
-                        obj.insert(
-                            "truncated".to_string(),
-                            Value::Bool(blob_hit.is_some()),
-                        );
+                        obj.insert("truncated".to_string(), Value::Bool(blob_hit.is_some()));
                     }
                 }
             }
@@ -435,7 +435,7 @@ impl DeskDb {
         source_hash: &str,
         mask_version: i64,
         summary: &RedactedText,
-    ) -> Result<(), DbError> {
+    ) -> Result<bool, DbError> {
         let max_bytes = match kind {
             "chain" => CHAIN_SUMMARY_MAX_BYTES,
             "conversation" => CONVERSATION_SUMMARY_MAX_BYTES,
@@ -458,7 +458,7 @@ impl DeskDb {
         let now = now_millis();
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
-                tx.execute(
+                let changed = tx.execute(
                     "INSERT INTO prompt_checkpoint (
                         kind, scope_id, through_seq, source_hash, mask_version, summary, updated_at
                      ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
@@ -467,10 +467,19 @@ impl DeskDb {
                         source_hash = excluded.source_hash,
                         mask_version = excluded.mask_version,
                         summary = excluded.summary,
-                        updated_at = excluded.updated_at",
-                    params![kind, scope_id, through_seq, source_hash, mask_version, bounded, now],
+                        updated_at = excluded.updated_at
+                     WHERE excluded.through_seq > prompt_checkpoint.through_seq",
+                    params![
+                        kind,
+                        scope_id,
+                        through_seq,
+                        source_hash,
+                        mask_version,
+                        bounded,
+                        now
+                    ],
                 )?;
-                Ok(())
+                Ok(changed > 0)
             })
         })
     }
@@ -525,15 +534,18 @@ impl DeskDb {
                  ORDER BY seq ASC",
             )?;
             let rows = stmt
-                .query_map(params![bot_id, conversation_id, after_seq, before_seq], |r| {
-                    Ok(json!({
-                        "messageId": r.get::<_, String>(0)?,
-                        "seq": r.get::<_, i64>(1)?,
-                        "role": r.get::<_, String>(2)?,
-                        "content": r.get::<_, String>(3)?,
-                        "createdAt": r.get::<_, i64>(4)?,
-                    }))
-                })?
+                .query_map(
+                    params![bot_id, conversation_id, after_seq, before_seq],
+                    |r| {
+                        Ok(json!({
+                            "messageId": r.get::<_, String>(0)?,
+                            "seq": r.get::<_, i64>(1)?,
+                            "role": r.get::<_, String>(2)?,
+                            "content": r.get::<_, String>(3)?,
+                            "createdAt": r.get::<_, i64>(4)?,
+                        }))
+                    },
+                )?
                 .collect::<Result<Vec<_>, _>>()?;
             Ok(rows)
         })

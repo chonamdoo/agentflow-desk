@@ -171,9 +171,9 @@ impl Fixture {
         .await;
         match res {
             Ok(room) => room,
-            Err(_) => panic!(
-                "room {room_id} did not reach expected state {expected_state}; last={last}"
-            ),
+            Err(_) => {
+                panic!("room {room_id} did not reach expected state {expected_state}; last={last}")
+            }
         }
     }
 
@@ -438,8 +438,7 @@ fi
 "#,
     )
     .expect("write fake room provider");
-    fs::set_permissions(path, fs::Permissions::from_mode(0o755))
-        .expect("chmod fake room provider");
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).expect("chmod fake room provider");
 }
 
 #[tokio::test]
@@ -770,7 +769,10 @@ async fn stop_cancels_active_slow_cli_cleanly_and_blocks_second_bot() {
         |r| r.get(0),
     )
     .expect("query unsettled chain_pass rows");
-    assert_eq!(leaked_passes, 0, "cancelled room turn must settle chain_pass without leaking budget");
+    assert_eq!(
+        leaked_passes, 0,
+        "cancelled room turn must settle chain_pass without leaking budget"
+    );
 
     fixture.finish().await;
 }
@@ -808,9 +810,7 @@ async fn anti_loop_halts_cyclic_handoffs_and_sanitizes_errors_and_secrets() {
         .wait_for_room_state("room-loop-4", "HALTED_LOOP")
         .await;
     assert!(
-        halted["haltReason"]
-            .as_str()
-            .is_some_and(|r| !r.is_empty()),
+        halted["haltReason"].as_str().is_some_and(|r| !r.is_empty()),
         "expected non-empty haltReason on anti-loop halt: {halted}"
     );
     assert!(
@@ -1130,9 +1130,7 @@ async fn pipeline_with_deep_drill_runs_two_passes_silently_and_hands_off_cleanly
     assert!(
         msgs[2]["toolEvents"].as_array().is_some_and(|evs| {
             evs.iter().any(|ev| {
-                ev["kind"] == "tool"
-                    && ev["name"] == "WebSearch"
-                    && ev["detail"] == "pricing risks"
+                ev["kind"] == "tool" && ev["name"] == "WebSearch" && ev["detail"] == "pricing risks"
             })
         }),
         "expected persisted toolEvents on bot 2 room message: {}",
@@ -1488,6 +1486,21 @@ async fn steer_vs_stop_and_send_per_bot_halt_and_budget_resume_work_end_to_end()
         "invalid stop_and_send must not kill the active CLI run before DB validation"
     );
 
+    let (st, stale_stop) = fixture
+        .request(
+            Method::POST,
+            "/api/bots/rooms/room-stop-send-2/messages",
+            json!({
+                "content": "Stale stop_and_send must not halt active turn",
+                "sendMode": "stop_and_send",
+                "turnSeq": 0
+            }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{stale_stop}");
+    assert_eq!(stale_stop["error"]["code"], "turn_seq_conflict");
+
+    let slow_turn_seq = slow_sent["turnSeq"].as_i64().expect("slow turnSeq");
     let (st, restarted) = fixture
         .request(
             Method::POST,
@@ -1495,7 +1508,7 @@ async fn steer_vs_stop_and_send_per_bot_halt_and_budget_resume_work_end_to_end()
             json!({
                 "content": "Fresh topic after stop_and_send",
                 "sendMode": "stop_and_send",
-                "turnSeq": 0
+                "turnSeq": slow_turn_seq
             }),
         )
         .await;
@@ -1609,15 +1622,13 @@ async fn steer_vs_stop_and_send_per_bot_halt_and_budget_resume_work_end_to_end()
                 .request(Method::GET, "/api/rooms/room-steer-final-e2e", Value::Null)
                 .await;
             assert_eq!(st, StatusCode::OK, "{room}");
-            let has_followup = room["messages"]
-                .as_array()
-                .is_some_and(|msgs| {
-                    msgs.iter().any(|m| {
-                        m["content"]
-                            .as_str()
-                            .is_some_and(|c| c.contains("FINAL_TURN_STEER_FOLLOWUP_REPLY"))
-                    })
-                });
+            let has_followup = room["messages"].as_array().is_some_and(|msgs| {
+                msgs.iter().any(|m| {
+                    m["content"]
+                        .as_str()
+                        .is_some_and(|c| c.contains("FINAL_TURN_STEER_FOLLOWUP_REPLY"))
+                })
+            });
             if room["state"] == "COMPLETED" && has_followup {
                 return room;
             }
@@ -1711,7 +1722,10 @@ async fn action_proposal_cards_and_commit_endpoint_work_for_both_agy_and_non_agy
     assert_eq!(st, StatusCode::OK, "{committed}");
     assert_eq!(committed["provenance"], "user");
     assert_eq!(committed["card"]["status"], "committed");
-    assert_eq!(committed["card"]["committedAction"], "save_research_artifact");
+    assert_eq!(
+        committed["card"]["committedAction"],
+        "save_research_artifact"
+    );
     let rel_path = committed["execution"]["artifactPath"]
         .as_str()
         .expect("artifactPath");
