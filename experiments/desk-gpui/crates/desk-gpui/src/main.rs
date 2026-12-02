@@ -11225,11 +11225,10 @@ impl DeskApp {
         let settings = self.factory_settings.as_ref();
         let view_generation = self.quota_connection_generation.load(Ordering::Acquire);
         let enabled = settings.is_some_and(|s| s.enabled);
-        let lessons_auto_inject = settings.is_some_and(|s| s.lessons_auto_inject);
         let busy = self.factory_settings_busy || settings.is_none();
         let status_label = workflow_progress::factory_setting(settings);
-        let status_tone = StatusTone::Idle;
-        let status_badge = status_pill(palette, "●", status_label, status_tone);
+        let status_tone = workflow_progress::factory_setting_tone(settings);
+        let status_badge = status_pill(palette, "●", status_label, status_tone).flex_shrink_0();
 
         let (enable_bg, enable_fg) = primary_action_style(palette, !busy);
         let toggle_button = div()
@@ -11272,9 +11271,9 @@ impl DeskApp {
                 cx.notify();
             }))
             .child(if enabled {
-                "팩토리 끄기"
+                "다크 팩토리 끄기"
             } else {
-                "팩토리 켜기"
+                "다크 팩토리 켜기"
             });
 
         let mut card = div()
@@ -11308,14 +11307,17 @@ impl DeskApp {
                             .child(
                                 div()
                                     .flex()
+                                    .flex_wrap()
                                     .items_center()
                                     .gap(px(8.0))
                                     .child(
                                         div()
+                                            .flex_shrink_0()
+                                            .whitespace_nowrap()
                                             .text_size(px(13.0))
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(rgb(palette.text_primary))
-                                            .child("팩토리 및 리뷰 교훈"),
+                                            .child("다크 팩토리"),
                                     )
                                     .child(status_badge),
                             )
@@ -11323,86 +11325,11 @@ impl DeskApp {
                                 div()
                                     .text_size(px(11.5))
                                     .text_color(rgb(palette.text_tertiary))
-                                    .child("팩토리 사용 여부를 설정합니다. 이 설정은 자기 개선 작업의 실행 기록이 아닙니다."),
+                                    .child("프로젝트의 자율 작업 파이프라인(소프트웨어·다크 팩토리) 사용 여부를 설정합니다."),
                             ),
                     )
                     .child(toggle_button),
             );
-
-        if enabled {
-            let lessons_toggle = div()
-                .id("settings-toggle-lessons-inject")
-                .flex_shrink_0()
-                .px(px(11.0))
-                .py(px(4.5))
-                .rounded(px(radius::PILL))
-                .bg(if lessons_auto_inject {
-                    palette.tint_bg(palette.done)
-                } else {
-                    rgb(palette.surface_elevated)
-                })
-                .border_1()
-                .border_color(if lessons_auto_inject {
-                    palette.tint_border(palette.done)
-                } else {
-                    rgba(palette.border_strong)
-                })
-                .when(!busy, |d| {
-                    d.cursor_pointer()
-                        .hover(|s| s.shadow(palette.lift_2()))
-                        .active(|s| s.shadow(palette.lift_1()))
-                })
-                .when(busy, |d| d.opacity(0.6))
-                .text_size(px(11.0))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(if lessons_auto_inject {
-                    rgb(palette.done)
-                } else {
-                    rgb(palette.text_secondary)
-                })
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    if this.factory_settings_busy {
-                        return;
-                    }
-                    this.factory_settings_busy = this.backend.update_factory_settings(view_generation, None, Some(!lessons_auto_inject));
-                    this.factory_settings_error = None;
-                    cx.notify();
-                }))
-                .child(if lessons_auto_inject { "켜짐" } else { "꺼짐" });
-
-            card = card
-                .child(div().w_full().h(px(1.0)).bg(rgba(palette.line)))
-                .child(
-                    div()
-                        .w_full()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(12.0))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .flex()
-                                .flex_col()
-                                .gap(px(2.0))
-                                .child(
-                                    div()
-                                        .text_size(px(12.5))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(rgb(palette.text_primary))
-                                        .child("리뷰 교훈 자동 반영"),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(11.5))
-                                        .text_color(rgb(palette.text_tertiary))
-                                        .child("다음 작업에 리뷰 교훈을 반영할 수 있도록 허용합니다."),
-                                ),
-                        )
-                        .child(lessons_toggle),
-                );
-        }
 
         if let Some(err) = self.factory_settings_error.as_ref() {
             card = card.child(

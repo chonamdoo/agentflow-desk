@@ -6,7 +6,9 @@ use hyper::Response;
 use crate::routes_wave0::json_error_opts;
 
 pub fn is_boot_hold_blocked_start_path(method: &str, path: &str) -> bool {
-    if !method.eq_ignore_ascii_case("POST") {
+    let is_post = method.eq_ignore_ascii_case("POST");
+    let is_put = method.eq_ignore_ascii_case("PUT");
+    if !is_post && !is_put {
         return false;
     }
 
@@ -14,6 +16,17 @@ pub fn is_boot_hold_blocked_start_path(method: &str, path: &str) -> bool {
         .strip_prefix("/api")
         .filter(|rest| rest.starts_with('/'))
         .unwrap_or(path);
+
+    if is_put {
+        let Some(rest) = normalized.strip_prefix('/') else {
+            return false;
+        };
+        let segments: Vec<&str> = rest.split('/').collect();
+        if segments.iter().any(|segment| segment.is_empty()) {
+            return false;
+        }
+        return matches!(segments.as_slice(), ["projects", _, "autonomy"]);
+    }
 
     if normalized == "/sessions" || normalized == "/sessions/" {
         return true;
@@ -39,6 +52,7 @@ pub fn is_boot_hold_blocked_start_path(method: &str, path: &str) -> bool {
     matches!(
         segments.as_slice(),
         ["automations", _, "run"]
+            | ["projects", _, "factory", "tick" | "scout" | "admit" | "resume"]
             | [
                 "sessions",
                 _,

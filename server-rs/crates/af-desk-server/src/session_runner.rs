@@ -102,7 +102,11 @@ pub fn resolve_effective_session_autonomy(
         return session.autonomy.clone();
     }
     normalize_autonomy_level(project_autonomy)
-        .or_else(|| normalize_autonomy_level(project_autonomy_mode))
+        .or_else(|| {
+            project_autonomy_mode
+                .filter(|mode| !af_desk_db::is_factory_autonomy_mode(mode))
+                .and_then(|mode| normalize_autonomy_level(Some(mode)))
+        })
         .or_else(|| normalize_autonomy_level(settings_autonomy_default))
         .or_else(|| normalize_autonomy_level(Some(&session.autonomy)))
         .unwrap_or("auto")

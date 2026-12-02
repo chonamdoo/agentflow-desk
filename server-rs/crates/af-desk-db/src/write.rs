@@ -302,7 +302,7 @@ impl DeskDb {
                         default_model, default_effort, autonomy, autonomy_mode, vision_path,
                         factory_limits, kill_switch, timezone, agent_ci_env, execution_backend,
                         pinned, sort_order, github, remote_warning, created_at, updated_at, archived_at
-                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 'assisted', '.codeden/VISION.md', NULL, 0, NULL, 1, ?12, 0, ?13, ?14, NULL, ?15, ?15, NULL)",
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 'assisted', '.agent-flow/VISION.md', NULL, 0, NULL, 1, ?12, 0, ?13, ?14, NULL, ?15, ?15, NULL)",
                     params![
                         proj_id,
                         kind,

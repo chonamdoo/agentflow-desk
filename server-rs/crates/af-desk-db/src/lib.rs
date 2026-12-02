@@ -3,6 +3,7 @@
 pub mod bot_home_skills;
 pub mod bot_policy;
 pub mod bot_turn_context;
+pub mod factory;
 pub mod migrate;
 pub mod models;
 pub mod project_config;
@@ -22,6 +23,9 @@ pub mod write_realtime;
 pub mod write_sessions;
 pub mod write_usage;
 
+pub use factory::{
+    FACTORY_AUTONOMY_MODES, is_factory_autonomy_mode, normalize_factory_autonomy_mode,
+};
 pub use migrate::{DbError, DeskDb};
 pub use models::*;
 pub use projection::ProjectionReader;

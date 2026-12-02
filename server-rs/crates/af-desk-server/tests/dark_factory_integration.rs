@@ -1,0 +1,630 @@
+#![forbid(unsafe_code)]
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use af_desk_server::boot_hold::is_boot_hold_blocked_start_path;
+use af_desk_server::config::{Config, HostMode};
+use af_desk_server::server::spawn_server;
+use http_body_util::{BodyExt, Full};
+use hyper::{Method, Request, StatusCode};
+use hyper_util::rt::TokioIo;
+use serde_json::{Value, json};
+use tokio::net::TcpStream;
+
+fn unique_temp_dir(label: &str) -> PathBuf {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("af-dark-factory-{label}-{nanos}"));
+    fs::create_dir_all(&dir).expect("create temp dir");
+    dir
+}
+
+fn migrations_dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../app/apps/server/drizzle")
+}
+
+async fn http_req(
+    port: u16,
+    token: &str,
+    method: Method,
+    path: &str,
+    body: Option<Value>,
+) -> (StatusCode, Value) {
+    let stream = TcpStream::connect(("127.0.0.1", port))
+        .await
+        .expect("connect");
+    let io = TokioIo::new(stream);
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(io)
+        .await
+        .expect("handshake");
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let bytes = body
+        .map(|v| serde_json::to_vec(&v).expect("serialize body"))
+        .unwrap_or_default();
+    let req = Request::builder()
+        .method(method)
+        .uri(path)
+        .header("host", format!("127.0.0.1:{port}"))
+        .header("authorization", format!("Bearer {token}"))
+        .header("content-type", "application/json")
+        .body(Full::new(bytes::Bytes::from(bytes)))
+        .expect("build request");
+    let resp = sender.send_request(req).await.expect("send request");
+    let status = resp.status();
+    let raw = resp
+        .into_body()
+        .collect()
+        .await
+        .expect("collect body")
+        .to_bytes();
+    let parsed = serde_json::from_slice::<Value>(&raw).unwrap_or(Value::Null);
+    (status, parsed)
+}
+
+fn test_config(root: &Path, token: &str, host_mode: HostMode) -> Config {
+    let lock_home = root.join("home");
+    let data_dir = root.join("data");
+    fs::create_dir_all(&lock_home).expect("lock home");
+    fs::create_dir_all(&data_dir).expect("data dir");
+    Config {
+        port: 0,
+        host: "127.0.0.1".to_string(),
+        token: token.to_string(),
+        allowed_origins: Vec::new(),
+        legacy_upstream: None,
+        shadow_log: None,
+        lock_home,
+        data_dir: Some(data_dir),
+        web_dir: None,
+        migrations_dir: Some(migrations_dir()),
+        version: "0.2.0-test".to_string(),
+        instance_id: "df-inst".to_string(),
+        headless_host: host_mode == HostMode::BootHold,
+        host_mode,
+        resume_cmd: None,
+    }
+}
+
+#[tokio::test]
+async fn boot_hold_blocks_factory_mutations_and_allows_reads_and_kill_switch() {
+    assert!(is_boot_hold_blocked_start_path(
+        "PUT",
+        "/api/projects/p1/autonomy"
+    ));
+    for sub in ["tick", "scout", "admit", "resume"] {
+        assert!(is_boot_hold_blocked_start_path(
+            "POST",
+            &format!("/api/projects/p1/factory/{sub}")
+        ));
+    }
+    assert!(!is_boot_hold_blocked_start_path(
+        "GET",
+        "/api/projects/p1/factory"
+    ));
+    assert!(!is_boot_hold_blocked_start_path(
+        "POST",
+        "/api/projects/p1/kill-switch"
+    ));
+    assert!(!is_boot_hold_blocked_start_path(
+        "POST",
+        "/api/factory/kill-switch"
+    ));
+
+    let root = unique_temp_dir("boot-hold");
+    let repo = root.join("repo");
+    fs::create_dir_all(repo.join(".git")).expect("mkdir git");
+    let token = "df-boot-hold-token-0123456789abcdef";
+
+    let normal_srv = spawn_server(test_config(&root, token, HostMode::Normal), None)
+        .await
+        .expect("spawn normal");
+    let (st, created) = http_req(
+        normal_srv.port(),
+        token,
+        Method::POST,
+        "/api/projects",
+        Some(json!({ "name": "BH Proj", "path": repo })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let pid = created["project"]["id"].as_str().expect("pid").to_string();
+    normal_srv.shutdown().await;
+
+    let hold_srv = spawn_server(test_config(&root, token, HostMode::BootHold), None)
+        .await
+        .expect("spawn boot-hold");
+    let port = hold_srv.port();
+
+    let (st, err) = http_req(
+        port,
+        token,
+        Method::PUT,
+        &format!("/api/projects/{pid}/autonomy"),
+        Some(json!({ "mode": "dark_factory" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+    assert_eq!(err["error"]["code"], "host_boot_hold");
+
+    for sub in ["tick", "scout", "admit", "resume"] {
+        let (st, err) = http_req(
+            port,
+            token,
+            Method::POST,
+            &format!("/api/projects/{pid}/factory/{sub}"),
+            Some(json!({ "workKey": "issue-1" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CONFLICT, "sub={sub}");
+        assert_eq!(err["error"]["code"], "host_boot_hold", "sub={sub}");
+    }
+
+    let (st, _) = http_req(
+        port,
+        token,
+        Method::GET,
+        &format!("/api/projects/{pid}/factory"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, _) = http_req(
+        port,
+        token,
+        Method::GET,
+        &format!("/api/projects/{pid}/vision"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, proj_stop) = http_req(
+        port,
+        token,
+        Method::POST,
+        &format!("/api/projects/{pid}/kill-switch"),
+        Some(json!({ "active": true })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(proj_stop["killSwitch"], true);
+    assert_eq!(proj_stop["state"], "stopped");
+
+    let (st, global_stop) = http_req(
+        port,
+        token,
+        Method::POST,
+        "/api/factory/kill-switch",
+        Some(json!({ "active": true })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(global_stop["killSwitch"], true);
+
+    hold_srv.shutdown().await;
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn vision_endpoint_resolves_disk_order_and_blocks_traversal_and_symlinks() {
+    let root = unique_temp_dir("vision-security");
+    let repo = root.join("repo");
+    let outside = root.join("outside");
+    fs::create_dir_all(repo.join(".git")).expect("mkdir git");
+    fs::create_dir_all(&outside).expect("mkdir outside");
+    let secret = outside.join("secret.md");
+    fs::write(&secret, "TOP SECRET").expect("write secret");
+
+    let token = "df-vision-token-0123456789abcdef";
+    let srv = spawn_server(test_config(&root, token, HostMode::Normal), None)
+        .await
+        .expect("spawn server");
+    let port = srv.port();
+
+    let (st, created) = http_req(
+        port,
+        token,
+        Method::POST,
+        "/api/projects",
+        Some(json!({ "name": "Vision Proj", "path": repo })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    assert_eq!(created["project"]["visionPath"], ".agent-flow/VISION.md");
+    let pid = created["project"]["id"].as_str().expect("pid").to_string();
+
+    let (st, empty_vis) = http_req(
+        port,
+        token,
+        Method::GET,
+        &format!("/api/projects/{pid}/vision"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(empty_vis["exists"], false);
+    assert_eq!(empty_vis["path"], ".agent-flow/VISION.md");
+    assert_eq!(empty_vis["vision"], "");
+
+    fs::write(repo.join("Vision.md"), "# Root Vision").expect("write root Vision.md");
+    let (st, root_vis) = http_req(
+        port,
+        token,
+        Method::GET,
+        &format!("/api/projects/{pid}/vision"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(root_vis["exists"], true);
+    assert_eq!(root_vis["path"], "Vision.md");
+    assert_eq!(root_vis["vision"], "# Root Vision");
+
+    fs::remove_file(repo.join("Vision.md")).expect("remove root Vision.md");
+    let (st, written) = http_req(
+        port,
+        token,
+        Method::PUT,
+        &format!("/api/projects/{pid}/vision"),
+        Some(json!({ "vision": "# Configured Vision\n- Ship safely" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(written["exists"], true);
+    assert_eq!(written["path"], ".agent-flow/VISION.md");
+    assert_eq!(
+        fs::read_to_string(repo.join(".agent-flow/VISION.md")).expect("disk vision"),
+        "# Configured Vision\n- Ship safely"
+    );
+
+    let (st, trav_err) = http_req(
+        port,
+        token,
+        Method::PUT,
+        &format!("/api/projects/{pid}/vision"),
+        Some(json!({ "path": "../outside/secret.md", "vision": "pwned" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    assert_eq!(trav_err["error"]["code"], "invalid_path");
+    assert_eq!(fs::read_to_string(&secret).expect("secret"), "TOP SECRET");
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+
+        fs::remove_file(repo.join(".agent-flow/VISION.md")).expect("remove vision");
+        symlink(&secret, repo.join(".agent-flow/VISION.md")).expect("symlink vision");
+
+        let (st, sym_get) = http_req(
+            port,
+            token,
+            Method::GET,
+            &format!("/api/projects/{pid}/vision"),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+        assert_eq!(sym_get["error"]["code"], "symlink_rejected");
+
+        let (st, sym_put) = http_req(
+            port,
+            token,
+            Method::PUT,
+            &format!("/api/projects/{pid}/vision"),
+            Some(json!({ "vision": "overwrite attempt" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+        assert_eq!(sym_put["error"]["code"], "symlink_rejected");
+        assert_eq!(fs::read_to_string(&secret).expect("secret"), "TOP SECRET");
+    }
+
+    srv.shutdown().await;
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn autonomy_kill_switch_gates_tick_scout_hygiene_and_snapshot_automations() {
+    let root = unique_temp_dir("factory-lifecycle");
+    let repo = root.join("repo");
+    fs::create_dir_all(repo.join(".git")).expect("mkdir git");
+    let token = "df-lifecycle-token-0123456789abcdef";
+    let srv = spawn_server(test_config(&root, token, HostMode::Normal), None)
+        .await
+        .expect("spawn server");
+    let port = srv.port();
+
+    let (st, created) = http_req(
+        port,
+        token,
+        Method::POST,
+        "/api/projects",
+        Some(json!({ "name": "Lifecycle Proj", "path": repo })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let pid = created["project"]["id"].as_str().expect("pid").to_string();
+
+    let (st, bad_mode) = http_req(
+        port,
+        token,
+        Method::PUT,
+        &format!("/api/projects/{pid}/autonomy"),
+        Some(json!({ "mode": "supervised" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    assert_eq!(bad_mode["error"]["code"], "invalid_autonomy_mode");
+
+    let (st, disabled_err) = http_req(
+        port,
+        token,
+        Method::PUT,
+        &format!("/api/projects/{pid}/autonomy"),
+        Some(json!({ "mode": "dark_factory" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+    assert_eq!(disabled_err["error"]["code"], "factory_disabled");
+
+    let (st, downgrade_ok) = http_req(
+        port,
+        token,
+        Method::PUT,
+        &format!("/api/projects/{pid}/autonomy"),
+        Some(json!({ "mode": "manual" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(downgrade_ok["mode"], "manual");
+
+    let (st, _) = http_req(
+        port,
+        token,
+        Method::PATCH,
+        "/api/settings",
+        Some(json!({
+            "factory": { "enabled": true },
+            "automations": { "enabled": true }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, snap_auto) = http_req(port, token, Method::GET, "/api/snapshot", None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(snap_auto["features"]["automations"], true);
+
+    let (st, vis_err) = http_req(
+        port,
+        token,
+        Method::PUT,
+        &format!("/api/projects/{pid}/autonomy"),
+        Some(json!({ "mode": "software_factory" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+    assert_eq!(vis_err["error"]["code"], "vision_required");
+
+    let (st, _) = http_req(
+        port,
+        token,
+        Method::PUT,
+        &format!("/api/projects/{pid}/vision"),
+        Some(json!({ "vision": "# Goals\n- Keep quality bar high" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, sf_ok) = http_req(
+        port,
+        token,
+        Method::PUT,
+        &format!("/api/projects/{pid}/autonomy"),
+        Some(json!({ "mode": "software_factory", "limits": { "maxConcurrent": 2 } })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(sf_ok["mode"], "software_factory");
+    assert_eq!(sf_ok["state"], "idle");
+
+    let (st, scout_denied) = http_req(
+        port,
+        token,
+        Method::POST,
+        &format!("/api/projects/{pid}/factory/scout"),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+    assert_eq!(scout_denied["error"]["code"], "not_dark_factory_mode");
+
+    let (st, df_ok) = http_req(
+        port,
+        token,
+        Method::PUT,
+        &format!("/api/projects/{pid}/autonomy"),
+        Some(json!({ "mode": "dark_factory" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(df_ok["mode"], "dark_factory");
+
+    let (st, snap) = http_req(port, token, Method::GET, "/api/snapshot", None).await;
+    assert_eq!(st, StatusCode::OK);
+    let snap_proj = snap["projects"]
+        .as_array()
+        .expect("projects")
+        .iter()
+        .find(|p| p["id"] == pid)
+        .expect("project in snapshot");
+    assert_eq!(snap_proj["autonomyMode"], "dark_factory");
+
+    let (st, scout_honest) = http_req(
+        port,
+        token,
+        Method::POST,
+        &format!("/api/projects/{pid}/factory/scout"),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(scout_honest["state"], "idle");
+    assert_eq!(scout_honest["executed"], false);
+
+    let (st, _) = http_req(
+        port,
+        token,
+        Method::POST,
+        &format!("/api/projects/{pid}/factory/admit"),
+        Some(json!({
+            "id": "item-hygiene",
+            "workKey": "issue-42",
+            "stage": "reviewing",
+            "mergeChecks": [
+                { "prNumber": 7, "state": "closed", "merged": false },
+                { "prNumber": 8, "state": "open" }
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    let (st, _) = http_req(
+        port,
+        token,
+        Method::POST,
+        &format!("/api/projects/{pid}/factory/admit"),
+        Some(json!({
+            "id": "item-held",
+            "workKey": "issue-43",
+            "stage": "held"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    let (st, factory_state) = http_req(
+        port,
+        token,
+        Method::GET,
+        &format!("/api/projects/{pid}/factory"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(factory_state["held"].as_array().map(Vec::len), Some(1));
+    assert_eq!(factory_state["held"][0]["id"], "item-held");
+    let hygiene_item = factory_state["items"]
+        .as_array()
+        .expect("items")
+        .iter()
+        .find(|i| i["id"] == "item-hygiene")
+        .expect("hygiene item");
+    let checks = hygiene_item["item"]["mergeChecks"].as_array().expect("checks");
+    assert_eq!(checks.len(), 1);
+    assert_eq!(checks[0]["prNumber"], 8);
+
+    let (st, stop_res) = http_req(
+        port,
+        token,
+        Method::POST,
+        &format!("/api/projects/{pid}/kill-switch"),
+        Some(json!({ "active": true })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(stop_res["killSwitch"], true);
+    assert_eq!(stop_res["state"], "stopped");
+
+    let (st, snap_stopped) = http_req(port, token, Method::GET, "/api/snapshot", None).await;
+    assert_eq!(st, StatusCode::OK);
+    let stopped_proj = snap_stopped["projects"]
+        .as_array()
+        .expect("projects")
+        .iter()
+        .find(|p| p["id"] == pid)
+        .expect("project");
+    assert_eq!(stopped_proj["killSwitch"], true);
+
+    let (st, tick_blocked) = http_req(
+        port,
+        token,
+        Method::POST,
+        &format!("/api/projects/{pid}/factory/tick"),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+    assert_eq!(tick_blocked["error"]["code"], "project_kill_switch_active");
+
+    let (st, g_stop) = http_req(
+        port,
+        token,
+        Method::POST,
+        "/api/factory/kill-switch",
+        Some(json!({ "active": true })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let rev = g_stop["revision"].as_u64().expect("rev");
+
+    let (st, resume_blocked) = http_req(
+        port,
+        token,
+        Method::POST,
+        &format!("/api/projects/{pid}/factory/resume"),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+    assert_eq!(
+        resume_blocked["error"]["code"],
+        "factory_global_kill_switch_active"
+    );
+
+    let (st, _) = http_req(
+        port,
+        token,
+        Method::POST,
+        "/api/factory/kill-switch",
+        Some(json!({ "active": false, "expectedRevision": rev })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, resumed) = http_req(
+        port,
+        token,
+        Method::POST,
+        &format!("/api/projects/{pid}/factory/resume"),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(resumed["killSwitch"], false);
+    assert_eq!(resumed["state"], "idle");
+
+    let (st, tick_honest) = http_req(
+        port,
+        token,
+        Method::POST,
+        &format!("/api/projects/{pid}/factory/tick"),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(tick_honest["state"], "idle");
+    assert_eq!(tick_honest["executed"], false);
+
+    srv.shutdown().await;
+    let _ = fs::remove_dir_all(&root);
+}

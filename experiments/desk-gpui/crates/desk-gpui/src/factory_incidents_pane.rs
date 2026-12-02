@@ -2,8 +2,8 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use desk_protocol::{
-    DeskClient, FactoryAdmitRequest, FactoryItemRecord, FactoryProjectState, FactoryScorecard,
-    IncidentRecordEntry, IncidentsStoreResponse, ProjectVisionResponse,
+    DeskClient, FactoryAdmitRequest, FactoryAutonomyMode, FactoryItemRecord, FactoryProjectState,
+    FactoryScorecard, IncidentRecordEntry, IncidentsStoreResponse, ProjectVisionResponse,
 };
 use gpui::{
     App, Bounds, ContentMask, Context, ElementId, ElementInputHandler, Entity, EntityInputHandler,
@@ -116,9 +116,25 @@ pub fn factory_stage_badge(stage: &str) -> (&'static str, StatusTone) {
         "queued" => ("대기열", StatusTone::Idle),
         "scouting" | "building" | "verifying" => ("진행 중", StatusTone::Running),
         "reviewing" => ("검토 중", StatusTone::Needs),
-        "merged" | "shipped" => ("병합됨", StatusTone::Merged),
+        "held" => ("보류", StatusTone::Needs),
+        "merged" | "shipped" => ("머지됨", StatusTone::Merged),
         "rejected" | "failed" | "reverted" => ("반려·실패", StatusTone::Failed),
         _ => ("대기", StatusTone::Idle),
+    }
+}
+
+/// Maps a Factory loop state to a plain Korean label and [`StatusTone`].
+pub fn factory_loop_state_badge(state: Option<&str>) -> (&'static str, StatusTone) {
+    match state.map(str::trim) {
+        Some("running") => ("실행 중", StatusTone::Running),
+        Some("discovering") => ("탐색 중", StatusTone::Running),
+        Some("building") => ("구현 중", StatusTone::Running),
+        Some("verifying") => ("검증 중", StatusTone::Running),
+        Some("draining") => ("남은 작업 처리 중", StatusTone::Needs),
+        Some("stopped") => ("중지됨", StatusTone::Failed),
+        Some("paused") => ("멈춤", StatusTone::Needs),
+        Some("idle") => ("쉬는 중", StatusTone::Idle),
+        _ => ("실행 상태 미확인", StatusTone::Idle),
     }
 }
 
@@ -410,18 +426,19 @@ impl FactoryIncidentsPane {
         .detach();
     }
 
-    fn update_autonomy(&mut self, mode: &'static str, cx: &mut Context<Self>) {
+    fn update_autonomy(&mut self, mode: FactoryAutonomyMode, cx: &mut Context<Self>) {
         let Some(client) = self.client.clone() else {
             return;
         };
         let Some(pid) = self.active_project_id.clone() else {
             return;
         };
+        let mode_wire = mode.as_str();
         self.busy = true;
         let (tx, rx) = async_channel::bounded(1);
         self.runtime.spawn(async move {
             let res = client
-                .set_project_autonomy(&pid, &json!({ "mode": mode }))
+                .set_project_autonomy(&pid, &json!({ "mode": mode_wire }))
                 .await
                 .map_err(|e| e.to_string());
             let _ = tx.send((pid, res)).await;
@@ -435,8 +452,9 @@ impl FactoryIncidentsPane {
                     }
                     match res {
                         Ok(_) => {
-                            pane.autonomy_mode = Some(mode.to_owned());
-                            pane.status_message = Some(format!("자율 수준 변경: {mode}"));
+                            pane.autonomy_mode = Some(mode_wire.to_owned());
+                            pane.status_message =
+                                Some(format!("실행 방식 변경: {}", mode.label_ko()));
                             pane.reload(cx);
                         }
                         Err(err) => pane.error_message = Some(err),
@@ -653,37 +671,6 @@ impl FactoryIncidentsPane {
                             pane.status_message = Some(format!("현장 점검 기록됨 ({state})"));
                             pane.reload(cx);
                         }
-                        Err(err) => pane.error_message = Some(err),
-                    }
-                    cx.notify();
-                });
-            }
-        })
-        .detach();
-    }
-
-    fn delete_lesson(&mut self, lesson_id: String, cx: &mut Context<Self>) {
-        let Some(client) = self.client.clone() else {
-            return;
-        };
-        let Some(pid) = self.active_project_id.clone() else {
-            return;
-        };
-        self.busy = true;
-        let (tx, rx) = async_channel::bounded(1);
-        self.runtime.spawn(async move {
-            let res = client
-                .delete_factory_lesson(&pid, &lesson_id)
-                .await
-                .map_err(|e| e.to_string());
-            let _ = tx.send(res).await;
-        });
-        cx.spawn(async move |this, cx| {
-            if let Ok(res) = rx.recv().await {
-                let _ = this.update(cx, |pane, cx| {
-                    pane.busy = false;
-                    match res {
-                        Ok(_) => pane.reload(cx),
                         Err(err) => pane.error_message = Some(err),
                     }
                     cx.notify();
@@ -1033,31 +1020,19 @@ impl FactoryIncidentsPane {
         let mut col = div().w_full().flex().flex_col().gap(px(12.0));
         let loop_record = self.factory_state.as_ref().and_then(|s| s.loop_state.as_ref()
             .filter(|l| l.project_id == s.project_id));
-        let (loop_label, loop_tone) = match loop_record.map(|l| l.state.as_str()) {
-            Some("running") => ("실행 중", StatusTone::Running),
-            Some("discovering") => ("탐색 중", StatusTone::Running),
-            Some("building") => ("구현 중", StatusTone::Running),
-            Some("verifying") => ("검증 중", StatusTone::Running),
-            Some("draining") => ("남은 작업 처리 중", StatusTone::Running),
-            Some("stopped") => ("중지됨", StatusTone::Failed),
-            Some("paused") => ("일시정지", StatusTone::Needs),
-            Some("idle") => ("쉬는 중", StatusTone::Idle),
-            _ => ("실행 상태 미확인", StatusTone::Idle),
-        };
+        let (loop_label, loop_tone) =
+            factory_loop_state_badge(loop_record.map(|l| l.state.as_str()));
         let (cta_bg, cta_fg) = primary_action_style(palette, !self.busy);
         let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
 
         let mut autonomy_chips = div().flex().flex_wrap().items_center().gap(px(4.0))
             .child(div().text_size(px(type_scale::XS2)).text_color(rgb(palette.fg3)).child("실행 방식 설정"));
-        for (ix, (mode_id, mode_label)) in [
-            ("assisted", "보조"),
-            ("supervised", "감독"),
-            ("dark_factory", "자율 팩토리"),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let active = self.autonomy_mode.as_deref() == Some(mode_id);
+        let current_mode = self
+            .autonomy_mode
+            .as_deref()
+            .and_then(FactoryAutonomyMode::parse);
+        for (ix, mode) in FactoryAutonomyMode::ALL.into_iter().enumerate() {
+            let active = current_mode == Some(mode);
             autonomy_chips = autonomy_chips.child(
                 div()
                     .id(("fi-autonomy", ix))
@@ -1080,9 +1055,9 @@ impl FactoryIncidentsPane {
                     .whitespace_nowrap()
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.update_autonomy(mode_id, cx);
+                        this.update_autonomy(mode, cx);
                     }))
-                    .child(mode_label),
+                    .child(mode.label_ko()),
             );
         }
 
@@ -1227,7 +1202,7 @@ impl FactoryIncidentsPane {
         let sc = self.scorecard.as_ref();
         let metrics = [
             ("완료", sc.map(|s| s.finished.to_string()).unwrap_or_else(|| "0".to_string())),
-            ("병합", sc.map(|s| s.merged.to_string()).unwrap_or_else(|| "0".to_string())),
+            ("머지", sc.map(|s| s.merged.to_string()).unwrap_or_else(|| "0".to_string())),
             ("첫 패스", sc.map(|s| s.first_pass.to_string()).unwrap_or_else(|| "0".to_string())),
             ("실패", sc.map(|s| s.failed.to_string()).unwrap_or_else(|| "0".to_string())),
             (
@@ -1581,71 +1556,6 @@ impl FactoryIncidentsPane {
                         ),
                 );
             }
-        }
-
-        let lessons = self
-            .factory_state
-            .as_ref()
-            .map(|s| s.lessons.as_slice())
-            .unwrap_or(&[]);
-        col = col.child(
-            div()
-                .text_size(px(type_scale::XS2))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(rgb(palette.fg3))
-                .child(format!("학습된 교훈 ({})", lessons.len())),
-        );
-        for (ix, lesson) in lessons.iter().enumerate() {
-            let lid = lesson.id.clone();
-            let summary = lesson
-                .lesson
-                .get("summary")
-                .or_else(|| lesson.lesson.get("text"))
-                .and_then(Value::as_str)
-                .unwrap_or(&lesson.key)
-                .to_string();
-            col = col.child(
-                div()
-                    .id(("fi-lesson", ix))
-                    .w_full()
-                    .p(px(10.0))
-                    .rounded(px(radius::MD))
-                    .bg(rgb(palette.surface_card))
-                    .border_1()
-                    .border_color(rgba(palette.border_subtle))
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(8.0))
-                    .child(
-                        div()
-                            .min_w_0()
-                            .flex_1()
-                            .truncate()
-                            .text_size(px(type_scale::XS2))
-                            .text_color(rgb(palette.fg2))
-                            .child(format!("[{}] {}", lesson.key, summary)),
-                    )
-                    .child(
-                        div()
-                            .id(("fi-lesson-del", ix))
-                            .px(px(8.0))
-                            .py(px(3.5))
-                            .rounded(px(radius::SM))
-                            .bg(danger_bg)
-                            .border_1()
-                            .border_color(danger_border)
-                            .text_size(px(type_scale::XS3))
-                            .text_color(danger_fg)
-                            .whitespace_nowrap()
-                            .cursor_pointer()
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.delete_lesson(lid.clone(), cx);
-                            }))
-                            .child("제거"),
-                    ),
-            );
         }
 
         col
@@ -2430,9 +2340,33 @@ mod tests {
 
     #[test]
     fn factory_stage_and_incident_badges_classify_statuses() {
-        assert_eq!(factory_stage_badge("merged").1, StatusTone::Merged);
+        assert_eq!(factory_stage_badge("merged"), ("머지됨", StatusTone::Merged));
+        assert_eq!(factory_stage_badge("held"), ("보류", StatusTone::Needs));
         assert_eq!(factory_stage_badge("building").1, StatusTone::Running);
+        assert_eq!(
+            factory_loop_state_badge(Some("draining")),
+            ("남은 작업 처리 중", StatusTone::Needs)
+        );
+        assert_eq!(
+            factory_loop_state_badge(Some("paused")),
+            ("멈춤", StatusTone::Needs)
+        );
+        assert_eq!(
+            factory_loop_state_badge(Some("stopped")),
+            ("중지됨", StatusTone::Failed)
+        );
         assert_eq!(incident_action_badge("approve").1, StatusTone::Done);
         assert_eq!(incident_action_badge("report").1, StatusTone::Needs);
+    }
+
+    #[test]
+    fn dark_and_light_palettes_provide_distinct_factory_status_tokens() {
+        for mode in [ThemeMode::Dark, ThemeMode::Light] {
+            let palette = ThemePalette::for_mode(mode);
+            assert_ne!(palette.done, palette.failed);
+            assert_ne!(palette.done, palette.idle);
+            assert_ne!(palette.needs, palette.idle);
+            assert_ne!(palette.surface_card, palette.fg);
+        }
     }
 }

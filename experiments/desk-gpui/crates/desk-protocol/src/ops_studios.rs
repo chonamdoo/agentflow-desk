@@ -176,6 +176,58 @@ enum AutomationRunsWire {
     },
 }
 
+/// Canonical project-level Dark Factory autonomy modes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FactoryAutonomyMode {
+    Manual,
+    #[default]
+    Assisted,
+    SoftwareFactory,
+    DarkFactory,
+}
+
+impl FactoryAutonomyMode {
+    /// All supported Dark Factory autonomy modes in ascending autonomy order.
+    pub const ALL: [Self; 4] = [
+        Self::Manual,
+        Self::Assisted,
+        Self::SoftwareFactory,
+        Self::DarkFactory,
+    ];
+
+    /// Canonical wire string used by `PUT /api/projects/:id/autonomy` and `projects.autonomy_mode`.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Manual => "manual",
+            Self::Assisted => "assisted",
+            Self::SoftwareFactory => "software_factory",
+            Self::DarkFactory => "dark_factory",
+        }
+    }
+
+    /// Parses a wire string into a canonical [`FactoryAutonomyMode`].
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "manual" => Some(Self::Manual),
+            "assisted" => Some(Self::Assisted),
+            "software_factory" => Some(Self::SoftwareFactory),
+            "dark_factory" => Some(Self::DarkFactory),
+            _ => None,
+        }
+    }
+
+    /// Plain Korean label displayed on Dark Factory controls.
+    pub const fn label_ko(self) -> &'static str {
+        match self {
+            Self::Manual => "수동",
+            Self::Assisted => "보조",
+            Self::SoftwareFactory => "소프트웨어 팩토리",
+            Self::DarkFactory => "다크 팩토리",
+        }
+    }
+}
+
 /// Factory loop state returned in `/api/projects/:id/factory`.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -244,6 +296,8 @@ pub struct FactoryProjectState {
     #[serde(default, deserialize_with = "null_as_default")]
     pub items: Vec<FactoryItemRecord>,
     #[serde(default, deserialize_with = "null_as_default")]
+    pub held: Vec<FactoryItemRecord>,
+    #[serde(default, deserialize_with = "null_as_default")]
     pub digests: Vec<FactoryDigestRecord>,
     #[serde(default, deserialize_with = "null_as_default")]
     pub lessons: Vec<FactoryLessonRecord>,
@@ -305,6 +359,10 @@ pub struct ProjectVisionResponse {
     pub ok: Option<bool>,
     #[serde(default, deserialize_with = "null_as_default")]
     pub project_id: String,
+    #[serde(default)]
+    pub path: Option<String>,
+    #[serde(default)]
+    pub exists: Option<bool>,
     #[serde(default)]
     pub vision: Value,
 }
@@ -1538,5 +1596,56 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(res.sha, "abc1234");
+    }
+
+    #[test]
+    fn factory_autonomy_mode_parses_canonical_wire_values_and_labels() {
+        let cases = [
+            (FactoryAutonomyMode::Manual, "manual", "수동"),
+            (FactoryAutonomyMode::Assisted, "assisted", "보조"),
+            (
+                FactoryAutonomyMode::SoftwareFactory,
+                "software_factory",
+                "소프트웨어 팩토리",
+            ),
+            (
+                FactoryAutonomyMode::DarkFactory,
+                "dark_factory",
+                "다크 팩토리",
+            ),
+        ];
+        assert_eq!(FactoryAutonomyMode::ALL.len(), cases.len());
+        for (mode, wire, label) in cases {
+            assert_eq!(mode.as_str(), wire);
+            assert_eq!(mode.label_ko(), label);
+            assert_eq!(FactoryAutonomyMode::parse(wire), Some(mode));
+            let encoded = serde_json::to_value(mode).expect("serialize mode");
+            assert_eq!(encoded, json!(wire));
+            let decoded: FactoryAutonomyMode =
+                serde_json::from_value(encoded).expect("deserialize mode");
+            assert_eq!(decoded, mode);
+        }
+        assert_eq!(FactoryAutonomyMode::parse("supervised"), None);
+        assert_eq!(FactoryAutonomyMode::parse(""), None);
+
+        let state: FactoryProjectState = serde_json::from_value(json!({
+            "projectId": "p1",
+            "items": [{ "id": "i1", "stage": "held", "workKey": "k1" }],
+            "held": [{ "id": "i1", "stage": "held", "workKey": "k1" }]
+        }))
+        .expect("deserialize state with held");
+        assert_eq!(state.held.len(), 1);
+        assert_eq!(state.held[0].id, "i1");
+
+        let vis: ProjectVisionResponse = serde_json::from_value(json!({
+            "projectId": "p1",
+            "path": ".agent-flow/VISION.md",
+            "exists": true,
+            "vision": "# Goals"
+        }))
+        .expect("deserialize vision");
+        assert_eq!(vis.path.as_deref(), Some(".agent-flow/VISION.md"));
+        assert_eq!(vis.exists, Some(true));
+        assert_eq!(vis.vision_text(), "# Goals");
     }
 }
