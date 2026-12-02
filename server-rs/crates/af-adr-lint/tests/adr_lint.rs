@@ -1628,3 +1628,128 @@ fn b1_check_adr_ci_fails_closed_under_ci_true_and_strict_when_vitest_missing() {
     assert!(local_stdout.contains("PASS (local): 7/8 stages ran; Stage 7 skipped"));
     assert!(!local_stdout.contains("all 8 stages passed"));
 }
+
+#[test]
+fn round3_major1_ts_multi_arg_constructor_and_destructured_params_preserve_body() {
+    for ts_case in [
+        "export function f(a: number, b: number) {\n  /** prose */\n  const x = a + b;\n  return x;\n}",
+        "export class C {\n  constructor(private a: number, private b: number) {\n    /** prose */\n    const x = a + b;\n    void x;\n  }\n}",
+        "export function g({ a, b }: { a: number; b: number }) {\n  /** prose */\n  const x = a + b;\n  return x;\n}",
+        "export const B = forwardRef((p, ref) => {\n  /** prose */\n  return null;\n});",
+    ] {
+        let diff = make_added_file_diff("app/apps/web/src/components/sample.tsx", ts_case);
+        assert!(
+            has_rule(&lint_diff_text(&diff, false), "ADR-0001-NO-COMMENTS"),
+            "expected body doc rejection for TS case:\n{ts_case}"
+        );
+    }
+}
+
+#[test]
+fn round3_major2_tsx_generic_type_and_interface_do_not_swallow_following_comments() {
+    let type_generic = make_added_file_diff(
+        "app/apps/web/src/components/types.tsx",
+        "export type Fn = <T>(x: T) => T;\n// narrative comment\n",
+    );
+    assert!(has_rule(
+        &lint_diff_text(&type_generic, false),
+        "ADR-0001-NO-COMMENTS"
+    ));
+
+    let iface_generic = make_added_file_diff(
+        "app/apps/web/src/components/types.tsx",
+        "export interface P {\n  map: <T>(v: T) => T;\n}\n// eslint-disable-next-line\n",
+    );
+    assert!(has_rule(
+        &lint_diff_text(&iface_generic, false),
+        "ADR-0001-LINT-SUPPRESSION"
+    ));
+
+    let generic_const_then_jsx = make_added_file_diff(
+        "app/apps/web/src/components/view.tsx",
+        r#"export type Fn = <T>(x: T) => T;
+export function View() {
+  return (
+    <div>
+      <p>Don't</p>
+      <a>https://x.io</a>
+    </div>
+  );
+}"#,
+    );
+    let v = lint_diff_text(&generic_const_then_jsx, false);
+    assert!(
+        v.is_empty(),
+        "unexpected JSX violations after generic type: {v:?}"
+    );
+}
+
+#[test]
+fn round3_minor1_ts_test_context_skips_and_multiline_options() {
+    for bad_test in [
+        "it(\"a\", (ctx) => {\n  ctx.skip();\n});",
+        "test(\"a\", (t) => {\n  t.skip();\n});",
+        "it(\"a\", function () {\n  this.skip();\n});",
+        "test(\n  \"a\",\n  {\n    skip: true,\n  },\n  () => {},\n);",
+        "test(\n  \"a\",\n  {\n    todo: true,\n  },\n);",
+        "test(\n  \"a\",\n  {\n    skip: isCi,\n  },\n  () => {},\n);",
+    ] {
+        let diff = make_added_file_diff("app/apps/web/src/ctx.test.ts", bad_test);
+        assert!(
+            has_rule(&lint_diff_text(&diff, false), "ADR-0001-NO-SKIPPED-TESTS"),
+            "expected TS test-skip violation for:\n{bad_test}"
+        );
+    }
+
+    let ok_non_test_receivers = make_added_file_diff(
+        "app/apps/web/src/ctx.test.ts",
+        r#"it("keeps non-test receivers clean", () => {
+  const rows = q.skip("cursor");
+  const fitted = model.fit(rows);
+  expect(fitted.length).toBeGreaterThan(0);
+});"#,
+    );
+    assert!(lint_diff_text(&ok_non_test_receivers, false).is_empty());
+}
+
+#[test]
+fn round3_minor2_rust_let_some_pattern_does_not_register_some_as_ledger_ident() {
+    let safe_some_diff = make_added_file_diff(
+        "server-rs/crates/af-desk-server/src/safe_some.rs",
+        r#"pub fn read_then_write_other(other: Option<&str>, other_path: &std::path::Path) {
+    let Some(dir) = find_dir("ledger.jsonl") else {
+        return;
+    };
+    let _ = dir;
+    if let Some(x) = other {
+        let _ = std::fs::write(other_path, x);
+    }
+}"#,
+    );
+    let safe_v = lint_diff_text(&safe_some_diff, false);
+    assert!(
+        safe_v.is_empty(),
+        "unexpected false positive on Some: {safe_v:?}"
+    );
+
+    let bad_unwrapped_dir = make_added_file_diff(
+        "server-rs/crates/af-desk-server/src/bad_some.rs",
+        r#"pub fn write_unwrapped() {
+    let Some(dir) = find_dir("ledger.jsonl") else {
+        return;
+    };
+    let _a = 1;
+    let _b = 2;
+    let _c = 3;
+    let _d = 4;
+    let _e = 5;
+    let _f = 6;
+    let _g = 7;
+    let _ = std::fs::write(dir, "bad");
+}"#,
+    );
+    assert!(has_rule(
+        &lint_diff_text(&bad_unwrapped_dir, false),
+        "AGENTS-NO-DIRECT-LEDGER-WRITE"
+    ));
+}

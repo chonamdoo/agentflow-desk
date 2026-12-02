@@ -552,18 +552,23 @@ fn extract_python_line_comment(line: &str) -> Option<&str> {
     None
 }
 
+const TS_TEST_CONTEXT_RECEIVERS: [&str; 3] = ["ctx", "t", "this"];
+
 fn check_ts_skipped_tests(
     path: &str,
     lexed: &LexedFile,
     added_lines: &BTreeSet<usize>,
     violations: &mut Vec<Violation>,
 ) {
+    let in_test_file = is_test_path(path);
     for &line_no in added_lines {
         let Some(view) = lexed.line_view(line_no) else {
             continue;
         };
         let code = &view.code_no_strings;
-        if has_ts_skip_pattern(code) {
+        if has_ts_skip_pattern(code, in_test_file)
+            || (in_test_file && has_multiline_ts_test_option_skip(lexed, line_no, code))
+        {
             violations.push(Violation {
                 rule: "ADR-0001-NO-SKIPPED-TESTS",
                 path: path.to_string(),
@@ -574,7 +579,7 @@ fn check_ts_skipped_tests(
     }
 }
 
-fn has_ts_skip_pattern(code: &str) -> bool {
+fn has_ts_skip_pattern(code: &str, in_test_file: bool) -> bool {
     for pat in [
         ".skip(",
         ".only(",
@@ -589,9 +594,13 @@ fn has_ts_skip_pattern(code: &str) -> bool {
         ".only.for",
         ".todo.for",
     ] {
-        if has_test_runner_member_pattern(code, pat) {
+        if has_test_runner_member_pattern(code, pat, false) {
             return true;
         }
+    }
+
+    if in_test_file && has_test_runner_member_pattern(code, ".skip(", true) {
+        return true;
     }
 
     for fn_name in ["xit", "xdescribe", "xtest", "fit", "fdescribe", "ftest"] {
@@ -610,14 +619,42 @@ fn has_ts_skip_pattern(code: &str) -> bool {
     false
 }
 
-fn has_test_runner_member_pattern(code: &str, pat: &str) -> bool {
+fn has_multiline_ts_test_option_skip(lexed: &LexedFile, line_no: usize, code: &str) -> bool {
+    if has_object_prop_true(code, "skip") || has_object_prop_true(code, "todo") {
+        return true;
+    }
+    if !has_object_prop_not_false(code, "skip") {
+        return false;
+    }
+    let start = line_no.saturating_sub(6).max(1);
+    for prev in (start..line_no).rev() {
+        let Some(prev_view) = lexed.line_view(prev) else {
+            continue;
+        };
+        let prev_code = &prev_view.code_no_strings;
+        if prev_code.contains("=>") {
+            return false;
+        }
+        if TS_TEST_RUNNERS
+            .iter()
+            .any(|runner| contains_unqualified_word_call(prev_code, runner))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn has_test_runner_member_pattern(code: &str, pat: &str, include_context_receivers: bool) -> bool {
     let mut offset = 0usize;
     while let Some(rel) = code[offset..].find(pat) {
         let dot_pos = offset + rel;
-        if let Some(root) = find_member_chain_root(code, dot_pos)
-            && TS_TEST_RUNNERS.contains(&root)
-        {
-            return true;
+        if let Some(root) = find_member_chain_root(code, dot_pos) {
+            let allowed = TS_TEST_RUNNERS.contains(&root)
+                || (include_context_receivers && TS_TEST_CONTEXT_RECEIVERS.contains(&root));
+            if allowed {
+                return true;
+            }
         }
         offset = dot_pos + 1;
     }
@@ -1538,34 +1575,34 @@ fn check_no_direct_ledger_write(
             continue;
         };
 
-        if has_direct_file_write_call(&view.code_no_strings)
-            && !is_readonly_open_options(&view.code_no_strings)
-            && (has_line_within(&ledger_lines, line_no, 6)
-                || window_references_ledger_ident(lexed, line_no, 6, &ledger_idents))
-            && reported.insert(line_no)
-        {
-            violations.push(Violation {
-                rule: "AGENTS-NO-DIRECT-LEDGER-WRITE",
-                path: path.to_string(),
-                line: line_no,
-                message: "direct write to ledger.jsonl is forbidden; all state changes must go through af verbs".to_string(),
-            });
-            continue;
+        if has_direct_file_write_call(&view.code_no_strings) {
+            let (stmt_start, stmt_end) = statement_line_bounds(lexed, line_no);
+            let stmt_code = join_code_no_strings(lexed, stmt_start, stmt_end);
+            if !is_readonly_open_options(&stmt_code)
+                && (ledger_lines.range(stmt_start..=stmt_end).next().is_some()
+                    || ledger_idents
+                        .iter()
+                        .any(|ident| contains_word(&stmt_code, ident)))
+                && reported.insert(line_no)
+            {
+                violations.push(Violation {
+                    rule: "AGENTS-NO-DIRECT-LEDGER-WRITE",
+                    path: path.to_string(),
+                    line: line_no,
+                    message: "direct write to ledger.jsonl is forbidden; all state changes must go through af verbs".to_string(),
+                });
+                continue;
+            }
         }
 
         if ledger_lines.contains(&line_no) {
-            let start = line_no.saturating_sub(6).max(1);
-            let end = (line_no + 6).min(lexed.lines.len());
-            let nearby_write = (start..=end).any(|candidate| {
-                !lexed.is_line_in_test(candidate)
-                    && lexed.line_view(candidate).is_some_and(|v| {
-                        has_direct_file_write_call(&v.code_no_strings)
-                            && !is_readonly_open_options(&v.code_no_strings)
-                    })
-            });
+            let (stmt_start, stmt_end) = statement_line_bounds(lexed, line_no);
+            let stmt_code = join_code_no_strings(lexed, stmt_start, stmt_end);
+            let same_stmt_write =
+                has_direct_file_write_call(&stmt_code) && !is_readonly_open_options(&stmt_code);
             let distant_write = extract_rust_binding_name(&view.code_no_strings)
                 .is_some_and(|name| file_has_write_referencing_ident(lexed, name));
-            if (nearby_write || distant_write) && reported.insert(line_no) {
+            if (same_stmt_write || distant_write) && reported.insert(line_no) {
                 violations.push(Violation {
                     rule: "AGENTS-NO-DIRECT-LEDGER-WRITE",
                     path: path.to_string(),
@@ -1575,6 +1612,48 @@ fn check_no_direct_ledger_write(
             }
         }
     }
+}
+
+fn statement_line_bounds(lexed: &LexedFile, target_line: usize) -> (usize, usize) {
+    let min_line = target_line.saturating_sub(6).max(1);
+    let max_line = (target_line + 6).min(lexed.lines.len());
+
+    let mut start = target_line;
+    while start > min_line {
+        let prev = lexed
+            .line_view(start - 1)
+            .map(|v| v.code_no_strings.trim())
+            .unwrap_or("");
+        if prev.is_empty() || prev.ends_with(';') || prev.ends_with('{') || prev.ends_with('}') {
+            break;
+        }
+        start -= 1;
+    }
+
+    let mut end = target_line;
+    while end < max_line {
+        let cur = lexed
+            .line_view(end)
+            .map(|v| v.code_no_strings.trim())
+            .unwrap_or("");
+        if cur.ends_with(';') || cur.ends_with('{') || cur.ends_with('}') {
+            break;
+        }
+        end += 1;
+    }
+
+    (start, end)
+}
+
+fn join_code_no_strings(lexed: &LexedFile, start_line: usize, end_line: usize) -> String {
+    let mut out = String::new();
+    for ln in start_line..=end_line {
+        if let Some(view) = lexed.line_view(ln) {
+            out.push_str(&view.code_no_strings);
+            out.push('\n');
+        }
+    }
+    out
 }
 
 fn collect_ledger_identifiers(
@@ -1661,21 +1740,19 @@ fn extract_rust_binding_name(line_code: &str) -> Option<&str> {
         }
     }
 
-    let after_kw = if let Some(r) = strip_keyword(rest, "const") {
-        r
+    let (is_let, after_kw) = if let Some(r) = strip_keyword(rest, "const") {
+        (false, r)
     } else if let Some(r) = strip_keyword(rest, "static") {
-        strip_keyword(r, "mut").unwrap_or(r)
+        (false, strip_keyword(r, "mut").unwrap_or(r))
     } else if let Some(r) = strip_keyword(rest, "let") {
-        strip_keyword(r, "mut").unwrap_or(r)
+        (true, strip_keyword(r, "mut").unwrap_or(r))
     } else {
         return None;
     };
 
     let bytes = after_kw.as_bytes();
-    if bytes
-        .first()
-        .is_none_or(|b| !(b.is_ascii_alphabetic() || *b == b'_'))
-    {
+    let &first = bytes.first()?;
+    if !(first.is_ascii_alphabetic() || first == b'_') {
         return None;
     }
     let mut end = 1usize;
@@ -1683,7 +1760,39 @@ fn extract_rust_binding_name(line_code: &str) -> Option<&str> {
         end += 1;
     }
     let name = &after_kw[..end];
-    if name == "_" { None } else { Some(name) }
+    if name == "_" {
+        return None;
+    }
+    if is_let && first.is_ascii_uppercase() {
+        return unwrap_single_tuple_pattern_binding(&after_kw[end..]);
+    }
+    Some(name)
+}
+
+fn unwrap_single_tuple_pattern_binding(after_ctor: &str) -> Option<&str> {
+    let rest = after_ctor.trim_start().strip_prefix('(')?;
+    let close = rest.find(')')?;
+    let mut inner = rest[..close].trim();
+    if let Some(r) = strip_keyword(inner, "ref") {
+        inner = r;
+    }
+    if let Some(r) = strip_keyword(inner, "mut") {
+        inner = r;
+    }
+    let bytes = inner.as_bytes();
+    let &first = bytes.first()?;
+    if !first.is_ascii_lowercase() && first != b'_' {
+        return None;
+    }
+    if bytes
+        .iter()
+        .all(|b| b.is_ascii_alphanumeric() || *b == b'_')
+        && inner != "_"
+    {
+        Some(inner)
+    } else {
+        None
+    }
 }
 
 fn strip_keyword<'a>(input: &'a str, kw: &str) -> Option<&'a str> {
@@ -1695,27 +1804,6 @@ fn strip_keyword<'a>(input: &'a str, kw: &str) -> Option<&'a str> {
     }
 }
 
-fn window_references_ledger_ident(
-    lexed: &LexedFile,
-    target_line: usize,
-    radius: usize,
-    ledger_idents: &BTreeSet<String>,
-) -> bool {
-    if ledger_idents.is_empty() {
-        return false;
-    }
-    let start = target_line.saturating_sub(radius).max(1);
-    let end = (target_line + radius).min(lexed.lines.len());
-    (start..=end).any(|ln| {
-        !lexed.is_line_in_test(ln)
-            && lexed.line_view(ln).is_some_and(|v| {
-                ledger_idents
-                    .iter()
-                    .any(|ident| contains_word(&v.code_no_strings, ident))
-            })
-    })
-}
-
 fn file_has_write_referencing_ident(lexed: &LexedFile, ident: &str) -> bool {
     for line_no in 1..=lexed.lines.len() {
         if lexed.is_line_in_test(line_no) {
@@ -1724,18 +1812,10 @@ fn file_has_write_referencing_ident(lexed: &LexedFile, ident: &str) -> bool {
         let Some(view) = lexed.line_view(line_no) else {
             continue;
         };
-        if has_direct_file_write_call(&view.code_no_strings)
-            && !is_readonly_open_options(&view.code_no_strings)
-        {
-            let start = line_no.saturating_sub(6).max(1);
-            let end = (line_no + 6).min(lexed.lines.len());
-            let matches_ident = (start..=end).any(|ln| {
-                !lexed.is_line_in_test(ln)
-                    && lexed
-                        .line_view(ln)
-                        .is_some_and(|v| contains_word(&v.code_no_strings, ident))
-            });
-            if matches_ident {
+        if has_direct_file_write_call(&view.code_no_strings) {
+            let (stmt_start, stmt_end) = statement_line_bounds(lexed, line_no);
+            let stmt_code = join_code_no_strings(lexed, stmt_start, stmt_end);
+            if !is_readonly_open_options(&stmt_code) && contains_word(&stmt_code, ident) {
                 return true;
             }
         }
@@ -1759,12 +1839,6 @@ fn is_readonly_open_options(code_no_strings: &str) -> bool {
         && !code_no_strings.contains(".create(true)")
         && !code_no_strings.contains(".create_new(true)")
         && !code_no_strings.contains(".truncate(true)")
-}
-
-fn has_line_within(lines: &BTreeSet<usize>, target: usize, radius: usize) -> bool {
-    let start = target.saturating_sub(radius);
-    let end = target.saturating_add(radius);
-    lines.range(start..=end).next().is_some()
 }
 
 fn check_no_new_use_effect(

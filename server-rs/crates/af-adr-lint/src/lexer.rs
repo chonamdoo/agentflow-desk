@@ -259,6 +259,9 @@ struct Scanner<'a> {
     brace_depth: usize,
     paren_depth: usize,
     jsx_depth: usize,
+    pending_ts_interface: bool,
+    in_ts_interface_depth: Option<usize>,
+    in_ts_type_alias: bool,
     interp_stack: Vec<InterpMode>,
     prev_sig_token: String,
     prev_non_ws_byte: Option<u8>,
@@ -282,6 +285,9 @@ impl<'a> Scanner<'a> {
             brace_depth: 0,
             paren_depth: 0,
             jsx_depth: 0,
+            pending_ts_interface: false,
+            in_ts_interface_depth: None,
+            in_ts_type_alias: false,
             interp_stack: Vec::new(),
             prev_sig_token: String::new(),
             prev_non_ws_byte: None,
@@ -422,7 +428,11 @@ impl<'a> Scanner<'a> {
                     break;
                 }
             }
-            self.prev_sig_token = self.src[start..self.pos].to_string();
+            let ident = &self.src[start..self.pos];
+            if matches!(self.language, Language::TsJs { is_jsx: true }) && self.jsx_depth == 0 {
+                self.update_ts_type_context_ident(ident);
+            }
+            self.prev_sig_token = ident.to_string();
             self.prev_non_ws_byte = self.bytes.get(self.pos.saturating_sub(1)).copied();
             return;
         }
@@ -437,12 +447,24 @@ impl<'a> Scanner<'a> {
 
         if b == b'{' {
             self.brace_depth += 1;
+            if self.pending_ts_interface {
+                self.pending_ts_interface = false;
+                self.in_ts_interface_depth = Some(self.brace_depth);
+            }
         } else if b == b'}' {
             self.brace_depth = self.brace_depth.saturating_sub(1);
+            if let Some(depth) = self.in_ts_interface_depth
+                && self.brace_depth < depth
+            {
+                self.in_ts_interface_depth = None;
+            }
         } else if b == b'(' {
             self.paren_depth += 1;
         } else if b == b')' {
             self.paren_depth = self.paren_depth.saturating_sub(1);
+        } else if b == b';' && self.brace_depth == 0 {
+            self.pending_ts_interface = false;
+            self.in_ts_type_alias = false;
         }
 
         let ch_len = self.src[self.pos..]
@@ -457,6 +479,34 @@ impl<'a> Scanner<'a> {
         if !b.is_ascii_whitespace() {
             self.prev_sig_token = self.src[start..self.pos].to_string();
             self.prev_non_ws_byte = Some(b);
+        }
+    }
+
+    fn update_ts_type_context_ident(&mut self, ident: &str) {
+        if self.prev_non_ws_byte == Some(b'.') {
+            return;
+        }
+        let at_decl_start = self.prev_sig_token.is_empty()
+            || matches!(
+                self.prev_sig_token.as_str(),
+                ";" | "{" | "}" | "export" | "declare"
+            );
+        if self.brace_depth == 0 {
+            match ident {
+                "interface" if at_decl_start => {
+                    self.pending_ts_interface = true;
+                    self.in_ts_type_alias = false;
+                }
+                "type" if at_decl_start => {
+                    self.in_ts_type_alias = true;
+                }
+                "const" | "let" | "var" | "function" | "class" | "return" | "import" | "export"
+                    if self.in_ts_type_alias =>
+                {
+                    self.in_ts_type_alias = false;
+                }
+                _ => {}
+            }
         }
     }
 
@@ -865,6 +915,9 @@ impl<'a> Scanner<'a> {
     }
 
     fn try_scan_jsx_open_tag(&mut self) -> bool {
+        if self.in_ts_interface_depth.is_some() || self.in_ts_type_alias {
+            return false;
+        }
         if !can_start_jsx_tag(&self.prev_sig_token, self.prev_non_ws_byte) {
             return false;
         }
@@ -1355,7 +1408,6 @@ fn is_valid_jsx_open_tag(bytes: &[u8], start: usize) -> bool {
     {
         i += 1;
     }
-    let mut checked_extends = false;
     let mut brace_depth = 0usize;
     let mut quote: Option<u8> = None;
 
@@ -1386,18 +1438,22 @@ fn is_valid_jsx_open_tag(bytes: &[u8], start: usize) -> bool {
             i += 1;
             continue;
         }
-        if !checked_extends {
-            checked_extends = true;
-            if bytes[i..].starts_with(b"extends")
-                && bytes
-                    .get(i + 7)
-                    .is_some_and(|n| !(n.is_ascii_alphanumeric() || *n == b'_'))
-            {
-                return false;
-            }
+        if bytes[i..].starts_with(b"extends")
+            && (i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_'))
+            && bytes
+                .get(i + 7)
+                .is_none_or(|n| !(n.is_ascii_alphanumeric() || *n == b'_'))
+        {
+            return false;
         }
         match b {
-            b'>' => return true,
+            b'>' => {
+                let mut after = i + 1;
+                while after < bytes.len() && bytes[after].is_ascii_whitespace() {
+                    after += 1;
+                }
+                return bytes.get(after) != Some(&b'(');
+            }
             b'/' if bytes.get(i + 1) == Some(&b'>') => return true,
             b',' | b';' => return false,
             b'"' | b'\'' => quote = Some(b),
@@ -1548,7 +1604,7 @@ fn analyze_scopes(
     let mut test_ranges = Vec::new();
 
     let mut stack: Vec<ScopeFrame> = Vec::new();
-    let mut pending = PendingDecl::None;
+    let mut pending_stack: Vec<PendingDecl> = vec![PendingDecl::None];
     let mut pending_pub = false;
     let mut pending_test_attr: Option<usize> = None;
     let mut paren_depth = 0usize;
@@ -1575,11 +1631,13 @@ fn analyze_scopes(
 
         match *tok {
             Tok::Newline(_) => {
-                if matches!(pending, PendingDecl::KotlinFunAfterEq) && paren_depth == 0 {
+                if paren_depth == 0
+                    && matches!(pending_stack.last(), Some(PendingDecl::KotlinFunAfterEq))
+                {
                     let prev_continues =
                         previous_non_newline(&tokens, idx).is_some_and(is_kotlin_expr_continuation);
-                    if !prev_continues {
-                        pending = PendingDecl::None;
+                    if !prev_continues && let Some(top) = pending_stack.last_mut() {
+                        *top = PendingDecl::None;
                     }
                 }
                 idx += 1;
@@ -1589,21 +1647,27 @@ fn analyze_scopes(
                 if matches!(language, Language::TsJs { .. })
                     && paren_depth == 0
                     && in_ts_class_container(&stack)
-                    && matches!(pending, PendingDecl::None)
+                    && matches!(pending_stack.last(), Some(PendingDecl::None))
                     && previous_non_newline(&tokens, idx)
                         .is_some_and(|t| matches!(t, Tok::Ident(_, _) | Tok::Punct(b'>', _)))
                 {
                     ts_method_paren_open = true;
                 }
                 paren_depth += 1;
+                pending_stack.push(PendingDecl::None);
                 idx += 1;
                 continue;
             }
             Tok::Punct(b')', _) => {
                 paren_depth = paren_depth.saturating_sub(1);
+                if pending_stack.len() > 1 {
+                    pending_stack.pop();
+                }
                 if paren_depth == 0 && ts_method_paren_open {
                     ts_method_paren_open = false;
-                    pending = PendingDecl::TsClassMethodCandidate;
+                    if let Some(top) = pending_stack.last_mut() {
+                        *top = PendingDecl::TsClassMethodCandidate;
+                    }
                 }
                 idx += 1;
                 continue;
@@ -1620,8 +1684,7 @@ fn analyze_scopes(
             }
             Tok::Punct(b'{', offset) => {
                 let already_in_body = stack.iter().any(|f| f.is_body);
-                let inside_parens_lambda =
-                    paren_depth > 0 && matches!(language, Language::Kotlin | Language::Swift);
+                let current_pending = pending_stack.last().copied().unwrap_or(PendingDecl::None);
                 let frame = if already_in_body {
                     ScopeFrame {
                         open_offset: offset,
@@ -1629,15 +1692,8 @@ fn analyze_scopes(
                         container_kind: None,
                         test_attr_start: pending_test_attr.take(),
                     }
-                } else if inside_parens_lambda {
-                    ScopeFrame {
-                        open_offset: offset,
-                        is_body: true,
-                        container_kind: None,
-                        test_attr_start: None,
-                    }
                 } else {
-                    match pending {
+                    match current_pending {
                         PendingDecl::Body
                         | PendingDecl::KotlinFunAfterEq
                         | PendingDecl::SwiftVar
@@ -1680,8 +1736,10 @@ fn analyze_scopes(
                     }
                 };
                 stack.push(frame);
-                if !inside_parens_lambda {
-                    pending = PendingDecl::None;
+                if let Some(top) = pending_stack.last_mut() {
+                    *top = PendingDecl::None;
+                }
+                if paren_depth == 0 {
                     pending_pub = false;
                     rust_closure_pipe_open = false;
                 }
@@ -1689,11 +1747,7 @@ fn analyze_scopes(
                 continue;
             }
             Tok::Punct(b'}', offset) => {
-                let mut closed_inside_parens = false;
                 if let Some(frame) = stack.pop() {
-                    closed_inside_parens = frame.is_body
-                        && paren_depth > 0
-                        && matches!(language, Language::Kotlin | Language::Swift);
                     if frame.is_body {
                         body_ranges.push(ByteRange {
                             start: frame.open_offset + 1,
@@ -1716,8 +1770,10 @@ fn analyze_scopes(
                         });
                     }
                 }
-                if !closed_inside_parens {
-                    pending = PendingDecl::None;
+                if let Some(top) = pending_stack.last_mut() {
+                    *top = PendingDecl::None;
+                }
+                if paren_depth == 0 {
                     pending_pub = false;
                     rust_closure_pipe_open = false;
                 }
@@ -1725,7 +1781,9 @@ fn analyze_scopes(
                 continue;
             }
             Tok::Punct(b';', _) if paren_depth == 0 && bracket_depth == 0 => {
-                pending = PendingDecl::None;
+                if let Some(top) = pending_stack.last_mut() {
+                    *top = PendingDecl::None;
+                }
                 pending_pub = false;
                 pending_test_attr = None;
                 rust_closure_pipe_open = false;
@@ -1734,9 +1792,11 @@ fn analyze_scopes(
             }
             Tok::Punct(b',', _)
                 if matches!(language, Language::TsJs { .. })
-                    && matches!(pending, PendingDecl::Body) =>
+                    && matches!(pending_stack.last(), Some(PendingDecl::Body)) =>
             {
-                pending = PendingDecl::None;
+                if let Some(top) = pending_stack.last_mut() {
+                    *top = PendingDecl::None;
+                }
                 idx += 1;
                 continue;
             }
@@ -1744,7 +1804,9 @@ fn analyze_scopes(
         }
 
         if matches!(language, Language::TsJs { .. }) && bracket_depth == 0 {
-            update_ts_pending(&tokens, idx, paren_depth, &mut pending);
+            if let Some(top) = pending_stack.last_mut() {
+                update_ts_pending(&tokens, idx, paren_depth, top);
+            }
             idx += 1;
             continue;
         }
@@ -1754,22 +1816,24 @@ fn analyze_scopes(
             continue;
         }
 
-        match language {
-            Language::Rust => {
-                update_rust_pending(
-                    &tokens,
-                    idx,
-                    &mut pending,
-                    &mut pending_pub,
-                    &mut rust_closure_pipe_open,
-                );
-            }
-            Language::TsJs { .. } => {}
-            Language::Kotlin => {
-                update_kotlin_pending(&tokens, idx, &mut pending);
-            }
-            Language::Swift => {
-                update_swift_pending(&tokens, idx, &mut pending);
+        if let Some(top) = pending_stack.last_mut() {
+            match language {
+                Language::Rust => {
+                    update_rust_pending(
+                        &tokens,
+                        idx,
+                        top,
+                        &mut pending_pub,
+                        &mut rust_closure_pipe_open,
+                    );
+                }
+                Language::TsJs { .. } => {}
+                Language::Kotlin => {
+                    update_kotlin_pending(&tokens, idx, top);
+                }
+                Language::Swift => {
+                    update_swift_pending(&tokens, idx, top);
+                }
             }
         }
 
