@@ -11,6 +11,8 @@ use http_body_util::Full;
 use hyper::Response;
 use serde_json::{Value, json};
 
+use crate::boot_hold::{boot_hold_response, is_boot_hold_blocked_autonomy_mode};
+use crate::config::HostMode;
 use crate::factory::vision::{read_project_vision, write_project_vision};
 use crate::routes_batch1::{db_error_response, parse_query_map, run_db};
 use crate::routes_batch3::Batch3Context;
@@ -263,6 +265,11 @@ async fn handle_project_autonomy_put(
             "mode must be one of manual, assisted, software_factory, or dark_factory",
         );
     };
+    if ctx.host_state.current_mode() == HostMode::BootHold
+        && is_boot_hold_blocked_autonomy_mode(mode)
+    {
+        return boot_hold_response(ctx.csp_host, ctx.skip_csp);
+    }
     let limits = body
         .get("limits")
         .or_else(|| body.get("factoryLimits"))
@@ -407,72 +414,8 @@ async fn handle_project_tick_or_scout(
             "Global factory kill-switch is active",
         );
     }
-    let pid_lookup = project_id.clone();
-    let project = match run_db(ctx.db, move |db| db.get_project(&pid_lookup)).await {
-        Ok(proj) => proj,
-        Err(err) => return db_error_response(err, &b1),
-    };
-    if project.kill_switch {
-        return ctx.err(
-            StatusCode::CONFLICT,
-            "project_kill_switch_active",
-            "Project kill-switch is active; resume the project factory first",
-        );
-    }
-    if action == "scout" && project.autonomy_mode != "dark_factory" {
-        return ctx.err(
-            StatusCode::CONFLICT,
-            "not_dark_factory_mode",
-            "Scout requires project autonomy_mode to be dark_factory",
-        );
-    }
-    if action == "tick"
-        && !matches!(
-            project.autonomy_mode.as_str(),
-            "software_factory" | "dark_factory"
-        )
-    {
-        return ctx.err(
-            StatusCode::CONFLICT,
-            "factory_loop_not_active",
-            "Project must be in software_factory or dark_factory mode to run a factory tick",
-        );
-    }
-
-    let mode = project.autonomy_mode.clone();
     let res = run_db(ctx.db, move |db| {
-        let state = db.get_factory_project_state(&project_id)?;
-        let queued_count = state
-            .get("items")
-            .and_then(Value::as_array)
-            .map(|items| {
-                items
-                    .iter()
-                    .filter(|item| item.get("stage").and_then(Value::as_str) == Some("queued"))
-                    .count()
-            })
-            .unwrap_or(0);
-        let now = now_iso();
-        let loop_payload = json!({
-            "mode": mode,
-            "lastAction": action,
-            "lastCheckedAt": now,
-            "queuedCount": queued_count,
-            "executed": false,
-            "reason": "no_autonomous_worker_attached"
-        });
-        let updated = db.upsert_factory_loop_state(&project_id, "idle", &loop_payload)?;
-        Ok(json!({
-            "ok": true,
-            "projectId": project_id,
-            "state": updated["state"],
-            "action": action,
-            "executed": false,
-            "queuedCount": queued_count,
-            "reason": "no_autonomous_worker_attached",
-            "loop": updated["loop"],
-            "updatedAt": updated["updatedAt"]
-        }))
+        db.record_factory_idle_probe(&project_id, action)
     })
     .await;
     match res {
@@ -509,22 +452,16 @@ async fn handle_project_admit(
         Err(r) => return *r,
     };
     let pid_check = project_id.clone();
-    let project_stopped = run_db(ctx.db, move |db| match db.get_project(&pid_check) {
-        Ok(proj) => Ok(proj.kill_switch),
-        Err(af_desk_db::DbError::NotFound { .. }) => Ok(false),
-        Err(err) => Err(err),
-    })
-    .await;
-    match project_stopped {
-        Ok(true) => {
-            return ctx.err(
-                StatusCode::CONFLICT,
-                "project_kill_switch_active",
-                "Project kill-switch is active; resume the project factory first",
-            );
-        }
-        Ok(false) => {}
+    let project = match run_db(ctx.db, move |db| db.get_project(&pid_check)).await {
+        Ok(proj) => proj,
         Err(err) => return db_error_response(err, &b1),
+    };
+    if project.kill_switch {
+        return ctx.err(
+            StatusCode::CONFLICT,
+            "project_kill_switch_active",
+            "Project kill-switch is active; resume the project factory first",
+        );
     }
     let work_key = body
         .get("workKey")
@@ -603,8 +540,12 @@ async fn handle_vision_put(project_id: String, ctx: &Batch3Context<'_>) -> Respo
         Ok(proj) => proj,
         Err(err) => return db_error_response(err, &b1),
     };
-    let target_rel = override_path.unwrap_or(&project.vision_path);
-    match write_project_vision(Path::new(&project.path), target_rel, content) {
+    match write_project_vision(
+        Path::new(&project.path),
+        &project.vision_path,
+        override_path,
+        content,
+    ) {
         Ok(doc) => json_response_opts(
             StatusCode::OK,
             &json!({

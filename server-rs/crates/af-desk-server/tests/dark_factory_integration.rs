@@ -4,7 +4,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use af_desk_server::boot_hold::is_boot_hold_blocked_start_path;
+use af_desk_server::boot_hold::{
+    is_boot_hold_blocked_autonomy_mode, is_boot_hold_blocked_start_path,
+};
 use af_desk_server::config::{Config, HostMode};
 use af_desk_server::server::spawn_server;
 use http_body_util::{BodyExt, Full};
@@ -92,11 +94,12 @@ fn test_config(root: &Path, token: &str, host_mode: HostMode) -> Config {
 }
 
 #[tokio::test]
-async fn boot_hold_blocks_factory_mutations_and_allows_reads_and_kill_switch() {
-    assert!(is_boot_hold_blocked_start_path(
-        "PUT",
-        "/api/projects/p1/autonomy"
-    ));
+async fn boot_hold_blocks_factory_mutations_and_allows_reads_downgrades_and_kill_switch() {
+    assert!(is_boot_hold_blocked_autonomy_mode("dark_factory"));
+    assert!(is_boot_hold_blocked_autonomy_mode("software_factory"));
+    assert!(is_boot_hold_blocked_autonomy_mode("autopilot"));
+    assert!(!is_boot_hold_blocked_autonomy_mode("manual"));
+    assert!(!is_boot_hold_blocked_autonomy_mode("assisted"));
     for sub in ["tick", "scout", "admit", "resume"] {
         assert!(is_boot_hold_blocked_start_path(
             "POST",
@@ -141,16 +144,31 @@ async fn boot_hold_blocks_factory_mutations_and_allows_reads_and_kill_switch() {
         .expect("spawn boot-hold");
     let port = hold_srv.port();
 
-    let (st, err) = http_req(
-        port,
-        token,
-        Method::PUT,
-        &format!("/api/projects/{pid}/autonomy"),
-        Some(json!({ "mode": "dark_factory" })),
-    )
-    .await;
-    assert_eq!(st, StatusCode::CONFLICT);
-    assert_eq!(err["error"]["code"], "host_boot_hold");
+    for blocked_mode in ["software_factory", "dark_factory"] {
+        let (st, err) = http_req(
+            port,
+            token,
+            Method::PUT,
+            &format!("/api/projects/{pid}/autonomy"),
+            Some(json!({ "mode": blocked_mode })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CONFLICT, "mode={blocked_mode}");
+        assert_eq!(err["error"]["code"], "host_boot_hold", "mode={blocked_mode}");
+    }
+
+    for safe_mode in ["manual", "assisted"] {
+        let (st, ok_down) = http_req(
+            port,
+            token,
+            Method::PUT,
+            &format!("/api/projects/{pid}/autonomy"),
+            Some(json!({ "mode": safe_mode })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "safe_mode={safe_mode}");
+        assert_eq!(ok_down["mode"], safe_mode);
+    }
 
     for sub in ["tick", "scout", "admit", "resume"] {
         let (st, err) = http_req(
@@ -296,6 +314,32 @@ async fn vision_endpoint_resolves_disk_order_and_blocks_traversal_and_symlinks()
     assert_eq!(trav_err["error"]["code"], "invalid_path");
     assert_eq!(fs::read_to_string(&secret).expect("secret"), "TOP SECRET");
 
+    fs::write(repo.join(".git/config"), "[core]\n").expect("write git config");
+    fs::write(repo.join("package.json"), r#"{"name":"demo"}"#).expect("write pkg json");
+    for forbidden_target in [".git/config", "package.json", ".envrc"] {
+        let (st, bad_target) = http_req(
+            port,
+            token,
+            Method::PUT,
+            &format!("/api/projects/{pid}/vision"),
+            Some(json!({ "path": forbidden_target, "vision": "overwrite" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "target={forbidden_target}");
+        assert_eq!(
+            bad_target["error"]["code"], "invalid_vision_path",
+            "target={forbidden_target}"
+        );
+    }
+    assert_eq!(
+        fs::read_to_string(repo.join(".git/config")).expect("git config intact"),
+        "[core]\n"
+    );
+    assert_eq!(
+        fs::read_to_string(repo.join("package.json")).expect("package.json intact"),
+        r#"{"name":"demo"}"#
+    );
+
     #[cfg(unix)]
     {
         use std::os::unix::fs::symlink;
@@ -352,6 +396,17 @@ async fn autonomy_kill_switch_gates_tick_scout_hygiene_and_snapshot_automations(
     .await;
     assert_eq!(st, StatusCode::CREATED);
     let pid = created["project"]["id"].as_str().expect("pid").to_string();
+
+    let (st, patch_bypass) = http_req(
+        port,
+        token,
+        Method::PATCH,
+        &format!("/api/projects/{pid}"),
+        Some(json!({ "autonomyMode": "dark_factory" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    assert_eq!(patch_bypass["error"]["code"], "use_autonomy_endpoint");
 
     let (st, bad_mode) = http_req(
         port,
@@ -429,12 +484,23 @@ async fn autonomy_kill_switch_gates_tick_scout_hygiene_and_snapshot_automations(
         token,
         Method::PUT,
         &format!("/api/projects/{pid}/autonomy"),
-        Some(json!({ "mode": "software_factory", "limits": { "maxConcurrent": 2 } })),
+        Some(json!({ "mode": "autopilot", "limits": { "maxConcurrent": 2 } })),
     )
     .await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(sf_ok["mode"], "software_factory");
     assert_eq!(sf_ok["state"], "idle");
+
+    let (st, missing_admit) = http_req(
+        port,
+        token,
+        Method::POST,
+        "/api/projects/nonexistent-project-id/factory/admit",
+        Some(json!({ "workKey": "ghost-1", "stage": "queued" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+    assert_eq!(missing_admit["error"]["code"], "project_not_found");
 
     let (st, scout_denied) = http_req(
         port,
@@ -613,6 +679,35 @@ async fn autonomy_kill_switch_gates_tick_scout_hygiene_and_snapshot_automations(
     assert_eq!(resumed["killSwitch"], false);
     assert_eq!(resumed["state"], "idle");
 
+    let (st, _) = http_req(
+        port,
+        token,
+        Method::POST,
+        &format!("/api/projects/{pid}/factory/admit"),
+        Some(json!({
+            "id": "item-queued-active",
+            "workKey": "issue-44",
+            "stage": "queued"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    let (st, _) = http_req(
+        port,
+        token,
+        Method::POST,
+        &format!("/api/projects/{pid}/factory/admit"),
+        Some(json!({
+            "id": "item-queued-held",
+            "workKey": "issue-45",
+            "stage": "queued",
+            "held": true
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+
     let (st, tick_honest) = http_req(
         port,
         token,
@@ -624,6 +719,8 @@ async fn autonomy_kill_switch_gates_tick_scout_hygiene_and_snapshot_automations(
     assert_eq!(st, StatusCode::OK);
     assert_eq!(tick_honest["state"], "idle");
     assert_eq!(tick_honest["executed"], false);
+    assert_eq!(tick_honest["queuedCount"], 1);
+    assert_eq!(tick_honest["loop"]["limits"], json!({ "maxConcurrent": 2 }));
 
     srv.shutdown().await;
     let _ = fs::remove_dir_all(&root);

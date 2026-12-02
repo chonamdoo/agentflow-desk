@@ -1,3 +1,4 @@
+use af_desk_db::factory::normalize_factory_autonomy_mode;
 use bytes::Bytes;
 use http::StatusCode;
 use http_body_util::Full;
@@ -5,10 +6,16 @@ use hyper::Response;
 
 use crate::routes_wave0::json_error_opts;
 
+/// Returns `true` when switching to `mode` must be blocked during `boot-hold` (safe downgrades `manual` and `assisted` remain allowed).
+pub fn is_boot_hold_blocked_autonomy_mode(mode: &str) -> bool {
+    !matches!(
+        normalize_factory_autonomy_mode(mode),
+        Some("manual" | "assisted")
+    )
+}
+
 pub fn is_boot_hold_blocked_start_path(method: &str, path: &str) -> bool {
-    let is_post = method.eq_ignore_ascii_case("POST");
-    let is_put = method.eq_ignore_ascii_case("PUT");
-    if !is_post && !is_put {
+    if !method.eq_ignore_ascii_case("POST") {
         return false;
     }
 
@@ -16,17 +23,6 @@ pub fn is_boot_hold_blocked_start_path(method: &str, path: &str) -> bool {
         .strip_prefix("/api")
         .filter(|rest| rest.starts_with('/'))
         .unwrap_or(path);
-
-    if is_put {
-        let Some(rest) = normalized.strip_prefix('/') else {
-            return false;
-        };
-        let segments: Vec<&str> = rest.split('/').collect();
-        if segments.iter().any(|segment| segment.is_empty()) {
-            return false;
-        }
-        return matches!(segments.as_slice(), ["projects", _, "autonomy"]);
-    }
 
     if normalized == "/sessions" || normalized == "/sessions/" {
         return true;

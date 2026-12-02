@@ -211,7 +211,7 @@ impl FactoryAutonomyMode {
         match raw.trim().to_ascii_lowercase().as_str() {
             "manual" => Some(Self::Manual),
             "assisted" => Some(Self::Assisted),
-            "software_factory" => Some(Self::SoftwareFactory),
+            "software_factory" | "autopilot" => Some(Self::SoftwareFactory),
             "dark_factory" => Some(Self::DarkFactory),
             _ => None,
         }
@@ -1625,6 +1625,10 @@ mod tests {
                 serde_json::from_value(encoded).expect("deserialize mode");
             assert_eq!(decoded, mode);
         }
+        assert_eq!(
+            FactoryAutonomyMode::parse("autopilot"),
+            Some(FactoryAutonomyMode::SoftwareFactory)
+        );
         assert_eq!(FactoryAutonomyMode::parse("supervised"), None);
         assert_eq!(FactoryAutonomyMode::parse(""), None);
 

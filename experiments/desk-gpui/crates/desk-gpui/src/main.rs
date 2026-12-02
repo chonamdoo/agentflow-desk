@@ -11325,7 +11325,7 @@ impl DeskApp {
                                 div()
                                     .text_size(px(11.5))
                                     .text_color(rgb(palette.text_tertiary))
-                                    .child("프로젝트의 자율 작업 파이프라인(소프트웨어·다크 팩토리) 사용 여부를 설정합니다."),
+                                    .child("프로젝트의 자율 작업(소프트웨어·다크 팩토리) 사용 여부를 설정합니다."),
                             ),
                     )
                     .child(toggle_button),

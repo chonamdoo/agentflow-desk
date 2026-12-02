@@ -18,7 +18,7 @@ pub fn normalize_factory_autonomy_mode(raw: &str) -> Option<&'static str> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "manual" => Some("manual"),
         "assisted" => Some("assisted"),
-        "software_factory" => Some("software_factory"),
+        "software_factory" | "autopilot" => Some("software_factory"),
         "dark_factory" => Some("dark_factory"),
         _ => None,
     }
@@ -33,6 +33,24 @@ fn is_closed_unmerged_pr_entry(entry: &Value) -> bool {
     let Some(obj) = entry.as_object() else {
         return false;
     };
+    let is_pr_entry = obj.contains_key("prNumber")
+        || obj.contains_key("pr_number")
+        || obj.contains_key("pullRequest")
+        || obj.contains_key("pull_request")
+        || obj.contains_key("prState")
+        || obj
+            .get("kind")
+            .or_else(|| obj.get("type"))
+            .and_then(Value::as_str)
+            .is_some_and(|k| {
+                matches!(
+                    k.trim().to_ascii_lowercase().as_str(),
+                    "pr" | "pull_request" | "pullrequest"
+                )
+            });
+    if !is_pr_entry {
+        return false;
+    }
     let state_closed = obj
         .get("prState")
         .or_else(|| obj.get("state"))
@@ -232,6 +250,102 @@ impl DeskDb {
         })
     }
 
+    /// Atomically validates project kill-switch and autonomy mode, counts non-held queued items, merges telemetry into `factory_loops.loop`, and records `"idle"`.
+    pub fn record_factory_idle_probe(
+        &self,
+        project_id: &str,
+        action: &str,
+    ) -> Result<Value, DbError> {
+        let pid = project_id.to_string();
+        let act = action.to_string();
+        let now = now_iso();
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                let project = get_project_on_conn(tx, &pid)?;
+                if project.kill_switch {
+                    return Err(DbError::Conflict {
+                        code: "project_kill_switch_active",
+                        message: "Project kill-switch is active; resume the project factory first"
+                            .to_string(),
+                    });
+                }
+                if act == "scout" && project.autonomy_mode != "dark_factory" {
+                    return Err(DbError::Conflict {
+                        code: "not_dark_factory_mode",
+                        message: "Scout requires project autonomy_mode to be dark_factory"
+                            .to_string(),
+                    });
+                }
+                if act == "tick"
+                    && !matches!(
+                        project.autonomy_mode.as_str(),
+                        "software_factory" | "dark_factory"
+                    )
+                {
+                    return Err(DbError::Conflict {
+                        code: "factory_loop_not_active",
+                        message:
+                            "Project must be in software_factory or dark_factory mode to run a factory tick"
+                                .to_string(),
+                    });
+                }
+                let queued_count: i64 = tx.query_row(
+                    "SELECT COUNT(*) FROM factory_items \
+                     WHERE project_id = ?1 AND LOWER(stage) = 'queued' \
+                       AND COALESCE(json_extract(item, '$.held'), 0) != 1",
+                    [&pid],
+                    |r| r.get(0),
+                )?;
+                let existing_loop: Option<String> = tx
+                    .query_row(
+                        "SELECT loop FROM factory_loops WHERE project_id = ?1",
+                        [&pid],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                let mut loop_obj = parse_existing_loop_object(existing_loop);
+                if let Some(map) = loop_obj.as_object_mut() {
+                    map.insert(
+                        "mode".to_string(),
+                        Value::String(project.autonomy_mode.clone()),
+                    );
+                    map.insert("lastAction".to_string(), Value::String(act.clone()));
+                    map.insert("lastCheckedAt".to_string(), Value::String(now.clone()));
+                    map.insert("queuedCount".to_string(), Value::from(queued_count));
+                    map.insert("executed".to_string(), Value::Bool(false));
+                    map.insert(
+                        "reason".to_string(),
+                        Value::String("no_autonomous_worker_attached".to_string()),
+                    );
+                }
+                let loop_json = serde_json::to_string(&loop_obj)?;
+                tx.execute(
+                    "INSERT INTO factory_loops (project_id, state, loop, updated_at) \
+                     VALUES (?1, 'idle', ?2, ?3) \
+                     ON CONFLICT(project_id) DO UPDATE SET state = excluded.state, loop = excluded.loop, updated_at = excluded.updated_at",
+                    params![pid, loop_json, now],
+                )?;
+                append_event_on_conn(
+                    tx,
+                    None,
+                    "factory.loop.updated",
+                    &json!({ "projectId": pid, "state": "idle", "action": act }),
+                )?;
+                Ok(json!({
+                    "ok": true,
+                    "projectId": pid,
+                    "state": "idle",
+                    "action": act,
+                    "executed": false,
+                    "queuedCount": queued_count,
+                    "reason": "no_autonomous_worker_attached",
+                    "loop": loop_obj,
+                    "updatedAt": now
+                }))
+            })
+        })
+    }
+
     pub fn get_factory_project_state(&self, project_id: &str) -> Result<Value, DbError> {
         let pid = project_id.to_string();
         self.with_conn(|conn| {
@@ -259,23 +373,49 @@ impl DeskDb {
                 })?
                 .collect::<Result<Vec<_>, _>>()?;
             let mut items = Vec::with_capacity(raw_items.len());
-            let mut held = Vec::new();
             for (id, stage, work_key, raw, created_at, updated_at) in raw_items {
                 let mut item_val = serde_json::from_str::<Value>(&raw).unwrap_or(Value::String(raw));
                 filter_closed_unmerged_merge_checks(&mut item_val);
-                let held_item = is_held_factory_item(&stage, &item_val);
-                let record = json!({
+                items.push(json!({
                     "id": id,
                     "stage": stage,
                     "workKey": work_key,
                     "item": item_val,
                     "createdAt": created_at,
                     "updatedAt": updated_at
-                });
-                if held_item {
-                    held.push(record.clone());
+                }));
+            }
+            let mut held_stmt = conn.prepare(
+                "SELECT id, stage, work_key, item, created_at, updated_at FROM factory_items \
+                 WHERE project_id = ?1 AND (LOWER(stage) = 'held' OR json_extract(item, '$.held') = 1) \
+                 ORDER BY updated_at DESC",
+            )?;
+            let raw_held = held_stmt
+                .query_map([&pid], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, String>(4)?,
+                        r.get::<_, String>(5)?,
+                    ))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            let mut held = Vec::with_capacity(raw_held.len());
+            for (id, stage, work_key, raw, created_at, updated_at) in raw_held {
+                let mut item_val = serde_json::from_str::<Value>(&raw).unwrap_or(Value::String(raw));
+                filter_closed_unmerged_merge_checks(&mut item_val);
+                if is_held_factory_item(&stage, &item_val) {
+                    held.push(json!({
+                        "id": id,
+                        "stage": stage,
+                        "workKey": work_key,
+                        "item": item_val,
+                        "createdAt": created_at,
+                        "updatedAt": updated_at
+                    }));
                 }
-                items.push(record);
             }
             let mut digest_stmt = conn.prepare(
                 "SELECT id, day, digest, created_at FROM factory_digests \
@@ -510,6 +650,7 @@ impl DeskDb {
                     "factory.item.updated",
                     &json!({ "projectId": pid, "itemId": iid, "stage": st }),
                 )?;
+                filter_closed_unmerged_merge_checks(&mut item_obj);
                 Ok(json!({
                     "id": iid,
                     "projectId": pid,
@@ -799,6 +940,11 @@ mod tests {
             }
         ));
 
+        assert_eq!(
+            normalize_factory_autonomy_mode("autopilot"),
+            Some("software_factory")
+        );
+
         let updated = db
             .set_project_factory_mode(
                 &proj.id,
@@ -864,7 +1010,8 @@ mod tests {
                     { "prNumber": 11, "prState": "CLOSED" },
                     { "prNumber": 12, "state": "closed", "merged": true },
                     { "prNumber": 13, "state": "open", "conclusion": "success" },
-                    { "name": "ci/build", "status": "passed" }
+                    { "name": "ci/build", "status": "passed" },
+                    { "name": "ci/gate", "status": "closed" }
                 ]
             }),
         )
@@ -897,15 +1044,76 @@ mod tests {
         let checks = open_item["item"]["mergeChecks"]
             .as_array()
             .expect("mergeChecks array");
-        assert_eq!(checks.len(), 3);
+        assert_eq!(checks.len(), 4);
         assert!(checks.iter().all(|c| c["prNumber"] != 10 && c["prNumber"] != 11));
         assert!(checks.iter().any(|c| c["prNumber"] == 12));
         assert!(checks.iter().any(|c| c["prNumber"] == 13));
         assert!(checks.iter().any(|c| c["name"] == "ci/build"));
+        assert!(checks.iter().any(|c| c["name"] == "ci/gate"));
+
+        let staged = db
+            .update_factory_item_stage(&proj.id, "item-open", "reviewing", &json!({ "note": "ok" }))
+            .expect("stage update filters mergeChecks");
+        assert_eq!(
+            staged["item"]["mergeChecks"].as_array().map(Vec::len),
+            Some(4)
+        );
 
         let held = state["held"].as_array().expect("held array");
         assert_eq!(held.len(), 2);
         assert!(held.iter().any(|i| i["id"] == "item-held-stage"));
         assert!(held.iter().any(|i| i["id"] == "item-held-flag"));
+    }
+
+    #[test]
+    fn record_factory_idle_probe_preserves_limits_excludes_held_and_respects_kill_switch() {
+        let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("open in-memory db");
+        let (proj, _) = db
+            .create_project(&json!({ "name": "Atomic Probe", "path": "/tmp/probe" }))
+            .expect("create project");
+
+        db.set_project_factory_mode(
+            &proj.id,
+            "autopilot",
+            Some(&json!({ "maxConcurrent": 3 })),
+        )
+        .expect("set autopilot -> software_factory");
+        assert_eq!(
+            db.get_project(&proj.id).expect("reload").autonomy_mode,
+            "software_factory"
+        );
+
+        db.upsert_factory_item(&proj.id, Some("q1"), "queued", "k1", &json!({}))
+            .expect("queued normal");
+        db.upsert_factory_item(
+            &proj.id,
+            Some("q2"),
+            "queued",
+            "k2",
+            &json!({ "held": true }),
+        )
+        .expect("queued held");
+
+        let probe = db
+            .record_factory_idle_probe(&proj.id, "tick")
+            .expect("atomic tick probe");
+        assert_eq!(probe["state"], "idle");
+        assert_eq!(probe["queuedCount"], 1);
+        assert_eq!(probe["loop"]["limits"], json!({ "maxConcurrent": 3 }));
+
+        db.set_project_kill_switch(&proj.id, true)
+            .expect("stop project");
+        let err = db
+            .record_factory_idle_probe(&proj.id, "tick")
+            .expect_err("stopped project cannot tick");
+        assert!(matches!(
+            err,
+            DbError::Conflict {
+                code: "project_kill_switch_active",
+                ..
+            }
+        ));
+        let state = db.get_factory_project_state(&proj.id).expect("state");
+        assert_eq!(state["loop"]["state"], "stopped");
     }
 }
