@@ -583,4 +583,18 @@ class HostFeatureRepositoriesTest {
         assertEquals(BotChatRole.USER, fallback.userMessage?.role)
         assertEquals("빌드 확인", fallback.userMessage?.content)
     }
+
+    @Test
+    fun botChatLoadMessagesDoesNotTreatHttp405AsEmptyHistory() = runTest {
+        val api = object : StubApiService() {
+            override suspend fun getBotMessages(
+                botId: String,
+                conversationId: String?,
+                afterSeq: Int?,
+                limit: Int?,
+            ): Response<BotChatMessagesResponseDto> = Response.error(405, "{}".toResponseBody())
+        }
+        val result = BotChatRepositoryImpl(FakeHostRepository(), api).loadMessages("bot-1")
+        assertTrue(result.isFailure)
+    }
 }

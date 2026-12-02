@@ -229,7 +229,7 @@ public struct GlobalHaltView: View {
             } label: {
                 HStack(spacing: 6) {
                     Image(systemName: "faceid")
-                    Text(state.isSubmitting ? "확인 중" : "2단계: Face ID로 전체 봇 다시 켜기")
+                    Text(state.isSubmitting ? "확인 중" : "2단계: Face ID로 전체 정지 해제")
                 }
                 .frame(maxWidth: .infinity)
             }

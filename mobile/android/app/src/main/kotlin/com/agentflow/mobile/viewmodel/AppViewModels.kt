@@ -584,18 +584,25 @@ class BotLiveViewModel @Inject constructor(
         val result = botChat.loadMessages(botId, conversationId)
         if (generation != botGeneration || mutableState.value.bot?.botId != botId) return
         result.onSuccess { thread ->
-            val currentConvId = mutableState.value.conversationId?.takeIf { it.isNotBlank() }
-            val incomingConvId = thread.conversationId?.takeIf { it.isNotBlank() }
-            val conversationChanged = incomingConvId != null && currentConvId != null && incomingConvId != currentConvId
+            val currentConvId = mutableState.value.conversationId?.trim()?.takeIf { it.isNotEmpty() }
+            val resolvedConvId = com.agentflow.mobile.domain.mvi.resolveActiveConversationId(
+                explicitConversationId = thread.conversationId,
+                messages = thread.messages,
+            )
+            val scopedMessages = com.agentflow.mobile.domain.mvi.filterMessagesForConversation(
+                messages = thread.messages,
+                activeConversationId = resolvedConvId,
+            )
+            val conversationChanged = resolvedConvId != null && currentConvId != null && resolvedConvId != currentConvId
             val isFullHistory = terminalRevisions.isEmpty()
-            val replaceConversation = isFullHistory && (conversationChanged || thread.messages.isEmpty())
+            val replaceConversation = isFullHistory && (conversationChanged || scopedMessages.isEmpty())
             if (replaceConversation) {
                 refreshedReplies.clear()
             }
             val incoming = if (replaceConversation) {
-                thread.messages
+                scopedMessages
             } else {
-                thread.messages.filterNot { isAlreadyRefreshed(it.messageId, it.contentRevision) }
+                scopedMessages.filterNot { isAlreadyRefreshed(it.messageId, it.contentRevision) }
             }
             for (message in incoming) {
                 if (message.messageId in terminalRevisions) {
@@ -612,7 +619,7 @@ class BotLiveViewModel @Inject constructor(
             mutableState.value = BotLiveReducer.reduce(
                 mutableState.value,
                 BotLiveUiIntent.HistoryLoaded(
-                    conversationId = if (isFullHistory) thread.conversationId else null,
+                    conversationId = if (isFullHistory) resolvedConvId else null,
                     messages = incoming,
                     replaceConversation = replaceConversation,
                 ),
@@ -1239,7 +1246,7 @@ class GlobalHaltViewModel @Inject constructor(
                 .onFailure { error ->
                     mutableState.value = GlobalHaltReducer.reduce(
                         mutableState.value,
-                        GlobalHaltUiIntent.SubmitFailed(error.message ?: "전체 봇 멈춤 요청 실패"),
+                        GlobalHaltUiIntent.SubmitFailed(error.message ?: "전체 정지 요청 실패"),
                     ).state
                 }
         }
@@ -1251,12 +1258,12 @@ class GlobalHaltViewModel @Inject constructor(
         if (current.isSubmitting) return
         mutableState.value = GlobalHaltReducer.reduce(current, GlobalHaltUiIntent.SubmitStarted).state
         viewModelScope.launch {
-            toggleGlobalHalt.release(current.releaseStepOneConfirmed, "전체 봇 다시 켜기 (2단계)", "mobile_estop_release")
+            toggleGlobalHalt.release(current.releaseStepOneConfirmed, "전체 정지 해제 (2단계)", "mobile_estop_release")
                 .onSuccess { next -> syncFromSnapshot(next) }
                 .onFailure { error ->
                     mutableState.value = GlobalHaltReducer.reduce(
                         mutableState.value,
-                        GlobalHaltUiIntent.SubmitFailed(error.message ?: "전체 봇 멈춤 해제 거부"),
+                        GlobalHaltUiIntent.SubmitFailed(error.message ?: "전체 정지 해제 거부"),
                     ).state
                 }
         }

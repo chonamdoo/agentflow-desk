@@ -527,5 +527,30 @@ class DomainUseCasesAndReducersTest {
         ).state
         assertNull(state.conversationId)
         assertTrue(state.chatMessages.isEmpty())
+
+        val oldConvMsg = BotChatMessage(
+            messageId = "m-old",
+            conversationId = "conv_old",
+            seq = 10,
+            role = BotChatRole.ASSISTANT,
+            content = "이전 대화의 높은 시퀀스 메시지",
+            createdAtEpochMs = 2_000L,
+            contentRevision = 2L,
+        )
+        val newConvMsg = BotChatMessage(
+            messageId = "m-new",
+            conversationId = "conv_new",
+            seq = 1,
+            role = BotChatRole.ASSISTANT,
+            content = "새 대화의 최신 메시지",
+            createdAtEpochMs = 5_000L,
+            contentRevision = 1L,
+        )
+        val multiConvInitial = BotLiveReducer.reduce(
+            BotLiveUiState(conversationId = "conv_old", chatMessages = kotlinx.collections.immutable.persistentListOf(oldConvMsg)),
+            BotLiveUiIntent.HistoryLoaded(null, listOf(oldConvMsg, newConvMsg)),
+        ).state
+        assertEquals("conv_new", multiConvInitial.conversationId)
+        assertEquals(listOf("m-new"), multiConvInitial.chatMessages.map { it.messageId })
     }
 }

@@ -1436,8 +1436,12 @@ extension DtoMapper {
 
     static func mapBotChatThread(_ dto: BotChatMessagesResponseDTO, fallbackBotId: String = "") -> BotChatThread {
         let resolvedBotId = (dto.botId?.isEmpty == false ? dto.botId : nil) ?? fallbackBotId
-        let messages = dto.messages
-            .map { mapBotChatMessage($0, fallbackBotId: resolvedBotId) }
+        let mapped = dto.messages.map { mapBotChatMessage($0, fallbackBotId: resolvedBotId) }
+        let resolvedConv = BotsReducer.resolveActiveConversationId(
+            explicit: dto.conversationId,
+            messages: mapped
+        )
+        let messages = BotsReducer.filterMessages(mapped, forConversationId: resolvedConv)
             .sorted { lhs, rhs in
                 if lhs.seq != rhs.seq { return lhs.seq < rhs.seq }
                 let lDate = lhs.createdAt ?? .distantPast
@@ -1445,8 +1449,6 @@ extension DtoMapper {
                 if lDate != rDate { return lDate < rDate }
                 return lhs.messageId < rhs.messageId
             }
-        let resolvedConv = (dto.conversationId?.isEmpty == false ? dto.conversationId : nil)
-            ?? messages.last(where: { !$0.conversationId.isEmpty })?.conversationId
         return BotChatThread(conversationId: resolvedConv, messages: messages)
     }
 

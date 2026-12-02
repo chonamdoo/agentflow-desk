@@ -1286,6 +1286,56 @@ final class MobileParityV024Tests: XCTestCase {
         )
         XCTAssertEqual(store.state.chatMessagesByBotId["bot-1"], [])
         XCTAssertNil(store.state.chatConversationIdByBotId["bot-1"])
+
+        let oldConvRow = BotChatMessage(
+            messageId: "m-old",
+            conversationId: "conv-old",
+            botId: "bot-1",
+            seq: 10,
+            role: .assistant,
+            content: "이전 대화 응답",
+            createdAt: Date(timeIntervalSince1970: 2_000),
+            contentRevision: 2
+        )
+        let newConvRow = BotChatMessage(
+            messageId: "m-new",
+            conversationId: "conv-new",
+            botId: "bot-1",
+            seq: 1,
+            role: .assistant,
+            content: "새 대화 최신 응답",
+            createdAt: Date(timeIntervalSince1970: 5_000),
+            contentRevision: 1
+        )
+        store.send(
+            .botMessagesLoaded(
+                botId: "bot-1",
+                thread: BotChatThread(conversationId: "conv-old", messages: [oldConvRow])
+            )
+        )
+        store.send(
+            .botMessagesLoaded(
+                botId: "bot-1",
+                thread: BotChatThread(conversationId: nil, messages: [oldConvRow, newConvRow])
+            )
+        )
+        XCTAssertEqual(store.state.chatConversationIdByBotId["bot-1"], "conv-new")
+        XCTAssertEqual(store.state.chatMessagesByBotId["bot-1"]?.map(\.messageId), ["m-new"])
+
+        store.send(.botMessagesFailed(botId: "bot-1", message: "HTTP 500", isNotFound: false))
+        XCTAssertEqual(store.state.detailError, "HTTP 500")
+        XCTAssertEqual(store.state.detailErrorBotId, "bot-1")
+        store.send(.detailFailed("HTTP 500"))
+        XCTAssertEqual(store.state.detailError, "HTTP 500")
+        XCTAssertNil(store.state.detailErrorBotId)
+        store.send(
+            .botMessagesLoaded(
+                botId: "bot-1",
+                thread: BotChatThread(conversationId: "conv-new", messages: [newConvRow])
+            )
+        )
+        XCTAssertNil(store.state.chatMessagesErrorByBotId["bot-1"])
+        XCTAssertEqual(store.state.detailError, "HTTP 500")
         XCTAssertEqual(UserFacingCopy.roomStateLabelKo("estopped"), "전체 정지")
     }
 }

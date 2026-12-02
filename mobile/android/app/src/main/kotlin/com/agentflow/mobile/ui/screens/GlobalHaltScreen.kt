@@ -181,7 +181,7 @@ fun GlobalHaltScreen(
             } else {
                 item {
                     NoticeBox(
-                        "2단계: 지문으로 전체 봇 다시 켜기",
+                        "2단계: 지문으로 전체 정지 해제",
                         "지문 인증 뒤 서버에 해제를 요청합니다. 서버가 거부하면 멈춤 상태가 유지됩니다.",
                         icon = DsIcons.Fingerprint,
                         tone = NoticeTone.WARN,
@@ -189,7 +189,7 @@ fun GlobalHaltScreen(
                 }
                 item {
                     PrimaryActionButton(
-                        "전체 봇 다시 켜기",
+                        "전체 정지 해제",
                         onRequestBiometricRelease,
                         Modifier.fillMaxWidth(),
                         enabled = !state.isSubmitting,

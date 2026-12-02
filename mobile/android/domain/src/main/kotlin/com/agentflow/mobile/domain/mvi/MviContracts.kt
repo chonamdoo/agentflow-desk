@@ -365,20 +365,22 @@ object BotLiveReducer : MviReducer<BotLiveUiState, BotLiveUiIntent, BotLiveUiEff
             )
             BotLiveUiIntent.HistoryLoading -> Reduction(state.copy(isLoadingHistory = true, historyError = null))
             is BotLiveUiIntent.HistoryLoaded -> {
-                val incomingConvId = intent.conversationId?.takeIf { it.isNotBlank() }
-                val conversationChanged = incomingConvId != null &&
+                val resolvedConvId = resolveActiveConversationId(intent.conversationId, intent.messages)
+                val scopedIncoming = filterMessagesForConversation(intent.messages, resolvedConvId)
+                val conversationChanged = resolvedConvId != null &&
                     !state.conversationId.isNullOrBlank() &&
-                    incomingConvId != state.conversationId
+                    resolvedConvId != state.conversationId
                 val resetThread = intent.replaceConversation || conversationChanged
-                val nextMessages = if (resetThread) {
-                    mergeChatMessages(emptyList(), intent.messages)
+                val existingScoped = if (resetThread) {
+                    emptyList()
                 } else {
-                    mergeChatMessages(state.chatMessages, intent.messages)
+                    filterMessagesForConversation(state.chatMessages, resolvedConvId)
                 }
+                val nextMessages = mergeChatMessages(existingScoped, scopedIncoming)
                 val nextConversationId = if (intent.replaceConversation) {
-                    incomingConvId
+                    resolvedConvId
                 } else {
-                    incomingConvId ?: state.conversationId
+                    resolvedConvId ?: state.conversationId
                 }
                 Reduction(
                     state.copy(
@@ -566,6 +568,33 @@ internal fun shouldReplaceMessageContent(
         return true
     }
     return incomingContent.length >= existingContent.length
+}
+
+fun resolveActiveConversationId(
+    explicitConversationId: String?,
+    messages: List<BotChatMessage>,
+): String? {
+    val explicit = explicitConversationId?.trim()?.takeIf { it.isNotEmpty() }
+    if (explicit != null) return explicit
+    val withConv = messages.withIndex().filter { it.value.conversationId.trim().isNotEmpty() }
+    if (withConv.isEmpty()) return null
+    val newest = withConv.maxWith(
+        compareBy<IndexedValue<BotChatMessage>> { it.value.createdAtEpochMs }
+            .thenBy { it.value.seq }
+            .thenBy { it.index },
+    )
+    return newest.value.conversationId.trim()
+}
+
+fun filterMessagesForConversation(
+    messages: List<BotChatMessage>,
+    activeConversationId: String?,
+): List<BotChatMessage> {
+    val target = activeConversationId?.trim()?.takeIf { it.isNotEmpty() } ?: return messages
+    return messages.filter { message ->
+        val messageConv = message.conversationId.trim()
+        messageConv.isEmpty() || messageConv == target
+    }
 }
 
 data class PendingPairingConfirmation(

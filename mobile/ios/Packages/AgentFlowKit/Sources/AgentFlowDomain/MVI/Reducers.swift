@@ -150,6 +150,7 @@ public struct BotsState: Sendable, Equatable {
     public var promptErrors: [String: String]
     /// Rooms / deliverables / run-diff reads that failed; shown, never swallowed.
     public var detailError: String?
+    public var detailErrorBotId: String?
     public var mcpInstalls: [McpInstallSummary]
     public var mcpBusyInstallIds: Set<String>
     public var mcpError: String?
@@ -203,6 +204,7 @@ public struct BotsState: Sendable, Equatable {
         pendingSubmissions: Set<String> = [],
         promptErrors: [String: String] = [:],
         detailError: String? = nil,
+        detailErrorBotId: String? = nil,
         mcpInstalls: [McpInstallSummary] = [],
         mcpBusyInstallIds: Set<String> = [],
         mcpError: String? = nil,
@@ -255,6 +257,7 @@ public struct BotsState: Sendable, Equatable {
         self.pendingSubmissions = pendingSubmissions
         self.promptErrors = promptErrors
         self.detailError = detailError
+        self.detailErrorBotId = detailErrorBotId
         self.mcpInstalls = mcpInstalls
         self.mcpBusyInstallIds = mcpBusyInstallIds
         self.mcpError = mcpError
@@ -423,6 +426,7 @@ public struct BotsReducer: MviReducer {
             next.isLoading = true
             next.errorMessage = nil
             next.detailError = nil
+            next.detailErrorBotId = nil
             return ReduceResult(
                 state: next,
                 effects: [.fetchBots, .fetchRooms, .fetchMcpInstalls, .fetchWorkflowRuns(botId: nil), .fetchConnectors]
@@ -519,6 +523,7 @@ public struct BotsReducer: MviReducer {
 
         case .detailFailed(let message):
             next.detailError = message
+            next.detailErrorBotId = nil
             return ReduceResult(state: next)
 
         case .roomsLoaded(let rooms):
@@ -765,40 +770,45 @@ public struct BotsReducer: MviReducer {
             return ReduceResult(state: next)
 
         case .loadBotMessages(let botId):
-            if let previousError = next.chatMessagesErrorByBotId.removeValue(forKey: botId),
-               next.detailError == previousError
-            {
+            next.chatMessagesErrorByBotId[botId] = nil
+            if next.detailErrorBotId == botId {
                 next.detailError = nil
+                next.detailErrorBotId = nil
             }
             return ReduceResult(state: next, effects: [.fetchBotMessages(botId: botId)])
 
         case .botMessagesLoaded(let botId, let thread):
-            if let previousError = next.chatMessagesErrorByBotId.removeValue(forKey: botId),
-               next.detailError == previousError
-            {
+            next.chatMessagesErrorByBotId[botId] = nil
+            if next.detailErrorBotId == botId {
                 next.detailError = nil
+                next.detailErrorBotId = nil
             }
-            let incomingConvId = thread.conversationId.flatMap { raw -> String? in
-                let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-                return trimmed.isEmpty ? nil : trimmed
-            }
+            let incomingConvId = Self.resolveActiveConversationId(
+                explicit: thread.conversationId,
+                messages: thread.messages
+            )
+            let scopedIncoming = Self.filterMessages(thread.messages, forConversationId: incomingConvId)
             let previousConvId = next.chatConversationIdByBotId[botId].flatMap { raw -> String? in
                 let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
                 return trimmed.isEmpty ? nil : trimmed
             }
-            if thread.messages.isEmpty {
+            if scopedIncoming.isEmpty {
                 next.chatMessagesByBotId[botId] = []
                 next.chatConversationIdByBotId[botId] = incomingConvId
             } else if let incomingConvId, let previousConvId, incomingConvId != previousConvId {
                 next.chatMessagesByBotId[botId] = Self.mergeBotChatMessages(
                     existing: [],
-                    incoming: thread.messages
+                    incoming: scopedIncoming
                 )
                 next.chatConversationIdByBotId[botId] = incomingConvId
             } else {
+                let scopedExisting = Self.filterMessages(
+                    next.chatMessagesByBotId[botId] ?? [],
+                    forConversationId: incomingConvId
+                )
                 next.chatMessagesByBotId[botId] = Self.mergeBotChatMessages(
-                    existing: next.chatMessagesByBotId[botId] ?? [],
-                    incoming: thread.messages
+                    existing: scopedExisting,
+                    incoming: scopedIncoming
                 )
                 if let incomingConvId {
                     next.chatConversationIdByBotId[botId] = incomingConvId
@@ -812,8 +822,13 @@ public struct BotsReducer: MviReducer {
                 if next.chatMessagesByBotId[botId] == nil {
                     next.chatMessagesByBotId[botId] = []
                 }
+                if next.detailErrorBotId == botId {
+                    next.detailError = nil
+                    next.detailErrorBotId = nil
+                }
             } else {
                 next.detailError = message
+                next.detailErrorBotId = botId
             }
             return ReduceResult(state: next)
 
@@ -841,10 +856,10 @@ public struct BotsReducer: MviReducer {
             next.automationsByBotId[botId] = nil
             next.chatMessagesByBotId[botId] = nil
             next.chatConversationIdByBotId[botId] = nil
-            if let previousError = next.chatMessagesErrorByBotId.removeValue(forKey: botId),
-               next.detailError == previousError
-            {
+            next.chatMessagesErrorByBotId[botId] = nil
+            if next.detailErrorBotId == botId {
                 next.detailError = nil
+                next.detailErrorBotId = nil
             }
             next.workflowRuns.removeAll { $0.botId == botId }
             if next.selectedBotId == botId {
@@ -914,6 +929,42 @@ public struct BotsReducer: MviReducer {
             next.lastCreatedRoom = nil
             next.roomActionError = nil
             return ReduceResult(state: next)
+        }
+    }
+
+    public static func resolveActiveConversationId(
+        explicit: String?,
+        messages: [BotChatMessage]
+    ) -> String? {
+        if let explicit {
+            let trimmed = explicit.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty { return trimmed }
+        }
+        let indexed = messages.enumerated().filter {
+            !$0.element.conversationId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
+        guard let newest = indexed.max(by: { lhs, rhs in
+            let lDate = lhs.element.createdAt ?? .distantPast
+            let rDate = rhs.element.createdAt ?? .distantPast
+            if lDate != rDate { return lDate < rDate }
+            if lhs.element.seq != rhs.element.seq { return lhs.element.seq < rhs.element.seq }
+            return lhs.offset < rhs.offset
+        }) else {
+            return nil
+        }
+        return newest.element.conversationId.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    public static func filterMessages(
+        _ messages: [BotChatMessage],
+        forConversationId activeConversationId: String?
+    ) -> [BotChatMessage] {
+        guard let rawTarget = activeConversationId else { return messages }
+        let target = rawTarget.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !target.isEmpty else { return messages }
+        return messages.filter { message in
+            let messageConv = message.conversationId.trimmingCharacters(in: .whitespacesAndNewlines)
+            return messageConv.isEmpty || messageConv == target
         }
     }
 
