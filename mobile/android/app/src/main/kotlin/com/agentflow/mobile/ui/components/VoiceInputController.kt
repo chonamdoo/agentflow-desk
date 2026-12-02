@@ -1,0 +1,755 @@
+package com.agentflow.mobile.ui.components
+
+import android.Manifest
+import android.app.Activity
+import android.content.ActivityNotFoundException
+import android.content.Context
+import android.content.ContextWrapper
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.net.Uri
+import android.os.Build
+import android.os.Bundle
+import android.provider.Settings
+import android.speech.RecognitionListener
+import android.speech.RecognizerIntent
+import android.speech.SpeechRecognizer
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.annotation.RequiresApi
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.Mic
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.Stable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.core.app.ActivityCompat
+import androidx.core.content.ContextCompat
+import com.agentflow.mobile.core.designsystem.icons.DsIcons
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowMotion
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
+import java.util.Locale
+
+internal sealed interface VoiceInputState {
+    data class Idle(val notice: String? = null) : VoiceInputState
+    data class Listening(val partialText: String = "") : VoiceInputState
+    data class PermissionDenied(
+        val canOpenSettings: Boolean,
+        val isPermanentDenial: Boolean,
+        val message: String,
+    ) : VoiceInputState
+    data class Unavailable(val message: String) : VoiceInputState
+    data class Error(val message: String) : VoiceInputState
+}
+
+internal val VoiceInputState.isListening: Boolean
+    get() = this is VoiceInputState.Listening
+
+internal val VoiceInputState.bannerMessage: String?
+    get() = when (this) {
+        is VoiceInputState.Idle -> notice
+        is VoiceInputState.Listening -> null
+        is VoiceInputState.PermissionDenied -> message
+        is VoiceInputState.Unavailable -> message
+        is VoiceInputState.Error -> message
+    }
+
+internal val VoiceInputState.canOpenSettings: Boolean
+    get() = (this as? VoiceInputState.PermissionDenied)?.canOpenSettings == true
+
+internal val VoiceInputState.isErrorTone: Boolean
+    get() = this is VoiceInputState.PermissionDenied || this is VoiceInputState.Error
+
+internal enum class AndroidSpeechBackend {
+    NETWORK_SERVICE,
+    ON_DEVICE_SERVICE,
+    INTENT_ACTIVITY,
+    UNAVAILABLE,
+}
+
+internal fun mergeVoiceTranscript(prefix: String, spoken: String): String {
+    val cleanSpoken = spoken.trim()
+    if (cleanSpoken.isEmpty()) {
+        return prefix
+    }
+    if (prefix.isBlank()) {
+        return cleanSpoken
+    }
+    val trimmedPrefix = prefix.trimEnd { it == ' ' || it == '\t' }
+    return if (trimmedPrefix.endsWith('\n')) {
+        "$trimmedPrefix$cleanSpoken"
+    } else {
+        "$trimmedPrefix $cleanSpoken"
+    }
+}
+
+internal fun resolveVoiceLanguageTag(locale: Locale = Locale.getDefault()): String {
+    if (locale.language.equals("ko", ignoreCase = true)) {
+        return "ko-KR"
+    }
+    val tag = locale.toLanguageTag().trim()
+    return if (tag.isNotEmpty() && !tag.equals("und", ignoreCase = true)) tag else "ko-KR"
+}
+
+internal fun resolveSpeechBackend(
+    sdkInt: Int,
+    isRecognitionAvailable: Boolean,
+    isOnDeviceAvailable: Boolean,
+    hasRecognizeIntentActivity: Boolean,
+): AndroidSpeechBackend {
+    if (isRecognitionAvailable) {
+        return AndroidSpeechBackend.NETWORK_SERVICE
+    }
+    if (sdkInt >= Build.VERSION_CODES.TIRAMISU && isOnDeviceAvailable) {
+        return AndroidSpeechBackend.ON_DEVICE_SERVICE
+    }
+    if (hasRecognizeIntentActivity) {
+        return AndroidSpeechBackend.INTENT_ACTIVITY
+    }
+    return AndroidSpeechBackend.UNAVAILABLE
+}
+
+internal fun resolvePermissionDeniedState(
+    shouldShowRationale: Boolean,
+    hasRequestedBefore: Boolean,
+): VoiceInputState.PermissionDenied {
+    val permanent = !shouldShowRationale && hasRequestedBefore
+    val message = if (permanent) {
+        "마이크 권한이 꺼져 있어요. 설정에서 권한을 켜면 음성으로 입력할 수 있어요."
+    } else {
+        "마이크 권한이 필요해요. 다시 눌러 허용하거나 설정에서 권한을 켤 수 있어요."
+    }
+    return VoiceInputState.PermissionDenied(
+        canOpenSettings = true,
+        isPermanentDenial = permanent,
+        message = message,
+    )
+}
+
+internal fun mapSpeechRecognizerError(errorCode: Int): VoiceInputState = when (errorCode) {
+    SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> VoiceInputState.PermissionDenied(
+        canOpenSettings = true,
+        isPermanentDenial = false,
+        message = "마이크 권한이 꺼져 있어요. 설정에서 권한을 확인해 주세요.",
+    )
+    SpeechRecognizer.ERROR_NO_MATCH,
+    SpeechRecognizer.ERROR_SPEECH_TIMEOUT,
+    -> VoiceInputState.Idle(notice = "음성이 들리지 않았어요. 다시 말씀해 주세요.")
+    SpeechRecognizer.ERROR_AUDIO -> VoiceInputState.Error(
+        message = "마이크에서 소리를 가져오지 못했어요. 다시 시도해 주세요.",
+    )
+    SpeechRecognizer.ERROR_NETWORK,
+    SpeechRecognizer.ERROR_NETWORK_TIMEOUT,
+    -> VoiceInputState.Error(
+        message = "네트워크 연결을 확인한 뒤 다시 시도해 주세요.",
+    )
+    SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> VoiceInputState.Error(
+        message = "음성 인식이 잠시 바빠요. 잠시 후 다시 시도해 주세요.",
+    )
+    SpeechRecognizer.ERROR_SERVER,
+    SpeechRecognizer.ERROR_SERVER_DISCONNECTED,
+    -> VoiceInputState.Error(
+        message = "음성 인식 서비스에 연결하지 못했어요. 잠시 후 다시 시도해 주세요.",
+    )
+    SpeechRecognizer.ERROR_LANGUAGE_NOT_SUPPORTED,
+    SpeechRecognizer.ERROR_LANGUAGE_UNAVAILABLE,
+    -> VoiceInputState.Unavailable(
+        message = "현재 언어의 음성 인식을 사용할 수 없어요.",
+    )
+    else -> VoiceInputState.Error(
+        message = "음성 인식 중 문제가 생겼어요. 다시 시도해 주세요.",
+    )
+}
+
+internal fun createSpeechRecognizerIntent(languageTag: String): Intent =
+    Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
+        .putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+        .putExtra(RecognizerIntent.EXTRA_LANGUAGE, languageTag)
+        .putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
+        .putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
+
+@Stable
+internal class VoiceInputController(
+    private val context: Context,
+    private val readCurrentText: () -> String,
+    private val emitText: (String) -> Unit,
+    private val launchPermissionRequest: (String) -> Unit,
+    private val launchSpeechIntent: (Intent) -> Unit,
+) {
+    var state: VoiceInputState by mutableStateOf(VoiceInputState.Idle())
+        private set
+
+    private var activeRecognizer: SpeechRecognizer? = null
+    private var baseText: String = ""
+    private var hasRequestedPermission: Boolean = false
+    private var isStoppingManually: Boolean = false
+
+    fun toggleListening() {
+        if (state.isListening) {
+            stopListening()
+            return
+        }
+        val granted = ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.RECORD_AUDIO,
+        ) == PackageManager.PERMISSION_GRANTED
+        if (!granted) {
+            hasRequestedPermission = true
+            launchPermissionRequest(Manifest.permission.RECORD_AUDIO)
+            return
+        }
+        startRecognitionSession()
+    }
+
+    fun onPermissionResult(granted: Boolean) {
+        if (granted) {
+            startRecognitionSession()
+            return
+        }
+        val activity = context.findActivity()
+        val shouldShowRationale = activity?.let {
+            ActivityCompat.shouldShowRequestPermissionRationale(it, Manifest.permission.RECORD_AUDIO)
+        } ?: false
+        state = resolvePermissionDeniedState(
+            shouldShowRationale = shouldShowRationale,
+            hasRequestedBefore = hasRequestedPermission,
+        )
+    }
+
+    fun onSpeechIntentResult(resultCode: Int, data: Intent?) {
+        if (resultCode == Activity.RESULT_OK) {
+            val spoken = data?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)?.firstOrNull().orEmpty()
+            if (spoken.isNotBlank()) {
+                emitText(mergeVoiceTranscript(baseText, spoken))
+            }
+        }
+        state = VoiceInputState.Idle()
+    }
+
+    fun stopListening() {
+        isStoppingManually = true
+        destroyRecognizer()
+        isStoppingManually = false
+        if (state.isListening) {
+            state = VoiceInputState.Idle()
+        }
+    }
+
+    fun cancelForManualEdit() {
+        if (!state.isListening) {
+            return
+        }
+        stopListening()
+    }
+
+    fun dismissBanner() {
+        if (!state.isListening) {
+            state = VoiceInputState.Idle()
+        }
+    }
+
+    fun openAppSettings() {
+        val intent = Intent(
+            Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+            Uri.fromParts("package", context.packageName, null),
+        )
+        if (context !is Activity) {
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        try {
+            context.startActivity(intent)
+        } catch (_: ActivityNotFoundException) {
+            state = VoiceInputState.Error("설정 화면을 열지 못했어요. 기기 설정에서 직접 권한을 확인해 주세요.")
+        }
+    }
+
+    fun release() {
+        isStoppingManually = true
+        destroyRecognizer()
+        isStoppingManually = false
+    }
+
+    private fun startRecognitionSession() {
+        destroyRecognizer()
+        val languageTag = resolveVoiceLanguageTag()
+        val intent = createSpeechRecognizerIntent(languageTag)
+        val isRecognitionAvailable = SpeechRecognizer.isRecognitionAvailable(context)
+        val isOnDeviceAvailable = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            isOnDeviceSpeechAvailableApi33(context)
+        } else {
+            false
+        }
+        val hasRecognizeIntentActivity = intent.resolveActivity(context.packageManager) != null
+        val backend = resolveSpeechBackend(
+            sdkInt = Build.VERSION.SDK_INT,
+            isRecognitionAvailable = isRecognitionAvailable,
+            isOnDeviceAvailable = isOnDeviceAvailable,
+            hasRecognizeIntentActivity = hasRecognizeIntentActivity,
+        )
+        baseText = readCurrentText()
+        when (backend) {
+            AndroidSpeechBackend.NETWORK_SERVICE -> startRecognizer(
+                recognizer = SpeechRecognizer.createSpeechRecognizer(context),
+                intent = intent,
+            )
+            AndroidSpeechBackend.ON_DEVICE_SERVICE -> {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    startRecognizer(
+                        recognizer = createOnDeviceRecognizerApi33(context),
+                        intent = intent,
+                    )
+                } else {
+                    state = VoiceInputState.Unavailable("이 기기에서는 음성 인식을 사용할 수 없어요.")
+                }
+            }
+            AndroidSpeechBackend.INTENT_ACTIVITY -> {
+                try {
+                    state = VoiceInputState.Listening()
+                    launchSpeechIntent(intent)
+                } catch (_: ActivityNotFoundException) {
+                    state = VoiceInputState.Unavailable("이 기기에서는 음성 인식을 사용할 수 없어요.")
+                }
+            }
+            AndroidSpeechBackend.UNAVAILABLE -> {
+                state = VoiceInputState.Unavailable("이 기기에서는 음성 인식을 사용할 수 없어요.")
+            }
+        }
+    }
+
+    private fun startRecognizer(recognizer: SpeechRecognizer, intent: Intent) {
+        activeRecognizer = recognizer
+        isStoppingManually = false
+        recognizer.setRecognitionListener(
+            object : RecognitionListener {
+                override fun onReadyForSpeech(params: Bundle?) {
+                    state = VoiceInputState.Listening()
+                }
+
+                override fun onBeginningOfSpeech() = Unit
+
+                override fun onRmsChanged(rmsdB: Float) = Unit
+
+                override fun onBufferReceived(buffer: ByteArray?) = Unit
+
+                override fun onEndOfSpeech() = Unit
+
+                override fun onError(error: Int) {
+                    val wasManualStop = isStoppingManually
+                    destroyRecognizer()
+                    state = if (wasManualStop) {
+                        VoiceInputState.Idle()
+                    } else {
+                        mapSpeechRecognizerError(error)
+                    }
+                }
+
+                override fun onResults(results: Bundle?) {
+                    val spoken = results
+                        ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                        ?.firstOrNull()
+                        .orEmpty()
+                    if (spoken.isNotBlank()) {
+                        emitText(mergeVoiceTranscript(baseText, spoken))
+                    }
+                    destroyRecognizer()
+                    state = VoiceInputState.Idle()
+                }
+
+                override fun onPartialResults(partialResults: Bundle?) {
+                    val spoken = partialResults
+                        ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                        ?.firstOrNull()
+                        .orEmpty()
+                    if (spoken.isNotBlank()) {
+                        emitText(mergeVoiceTranscript(baseText, spoken))
+                        state = VoiceInputState.Listening(partialText = spoken)
+                    }
+                }
+
+                override fun onEvent(eventType: Int, params: Bundle?) = Unit
+            },
+        )
+        try {
+            state = VoiceInputState.Listening()
+            recognizer.startListening(intent)
+        } catch (_: SecurityException) {
+            destroyRecognizer()
+            state = VoiceInputState.PermissionDenied(
+                canOpenSettings = true,
+                isPermanentDenial = false,
+                message = "마이크 권한이 꺼져 있어요. 설정에서 권한을 확인해 주세요.",
+            )
+        } catch (_: RuntimeException) {
+            destroyRecognizer()
+            state = VoiceInputState.Unavailable("지금은 음성 인식을 시작할 수 없어요. 잠시 후 다시 시도해 주세요.")
+        }
+    }
+
+    private fun destroyRecognizer() {
+        val recognizer = activeRecognizer ?: return
+        activeRecognizer = null
+        runCatching { recognizer.stopListening() }
+        runCatching { recognizer.cancel() }
+        runCatching { recognizer.destroy() }
+    }
+}
+
+@RequiresApi(Build.VERSION_CODES.TIRAMISU)
+private fun isOnDeviceSpeechAvailableApi33(context: Context): Boolean =
+    SpeechRecognizer.isOnDeviceRecognitionAvailable(context)
+
+@RequiresApi(Build.VERSION_CODES.TIRAMISU)
+private fun createOnDeviceRecognizerApi33(context: Context): SpeechRecognizer =
+    SpeechRecognizer.createOnDeviceSpeechRecognizer(context)
+
+private tailrec fun Context.findActivity(): Activity? = when (this) {
+    is Activity -> this
+    is ContextWrapper -> baseContext.findActivity()
+    else -> null
+}
+
+@Composable
+internal fun rememberVoiceInputController(
+    currentText: String,
+    onEdit: (String) -> Unit,
+): VoiceInputController {
+    val context = LocalContext.current
+    val latestText by rememberUpdatedState(currentText)
+    val latestOnEdit by rememberUpdatedState(onEdit)
+    val controllerRef = remember { arrayOfNulls<VoiceInputController>(1) }
+
+    val permissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission(),
+    ) { granted ->
+        controllerRef[0]?.onPermissionResult(granted)
+    }
+
+    val speechIntentLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult(),
+    ) { result ->
+        controllerRef[0]?.onSpeechIntentResult(result.resultCode, result.data)
+    }
+
+    val controller = remember(context) {
+        VoiceInputController(
+            context = context,
+            readCurrentText = { latestText },
+            emitText = { latestOnEdit(it) },
+            launchPermissionRequest = { permissionLauncher.launch(it) },
+            launchSpeechIntent = { speechIntentLauncher.launch(it) },
+        ).also { controllerRef[0] = it }
+    }
+
+    DisposableEffect(controller) {
+        onDispose {
+            controller.release()
+        }
+    }
+
+    return controller
+}
+
+@Composable
+internal fun VoiceMicButton(
+    isListening: Boolean,
+    enabled: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val tokens = AgentFlowTokens.colors
+    val interactionSource = remember { MutableInteractionSource() }
+    val pressed by interactionSource.collectIsPressedAsState()
+    val scale by animateFloatAsState(
+        targetValue = if (enabled && pressed) AgentFlowMotion.CHIP_PRESS_SCALE else 1f,
+        animationSpec = AgentFlowMotion.springSpec(),
+        label = "voice-mic-scale",
+    )
+    val buttonLabel = if (isListening) "음성 입력 중지" else "음성 입력 시작"
+    val stateLabel = if (isListening) "듣는 중" else "대기 중"
+    val fillColor = when {
+        isListening -> tokens.ember
+        enabled -> tokens.s3
+        else -> tokens.s2
+    }
+    val iconColor = when {
+        isListening -> tokens.emberInk
+        enabled -> tokens.fg2
+        else -> tokens.fg4
+    }
+
+    Box(
+        modifier = modifier
+            .size(44.dp)
+            .testTag("composer-voice-mic")
+            .graphicsLayer {
+                scaleX = scale
+                scaleY = scale
+            }
+            .clip(CircleShape)
+            .semantics {
+                contentDescription = buttonLabel
+                selected = isListening
+                stateDescription = stateLabel
+            }
+            .then(
+                if (enabled) {
+                    Modifier.clickable(
+                        interactionSource = interactionSource,
+                        indication = null,
+                        role = Role.Button,
+                        onClickLabel = buttonLabel,
+                        onClick = onClick,
+                    )
+                } else {
+                    Modifier
+                },
+            ),
+        contentAlignment = Alignment.Center,
+    ) {
+        if (isListening) {
+            Box(
+                modifier = Modifier
+                    .size(42.dp)
+                    .clip(CircleShape)
+                    .background(tokens.ember.copy(alpha = 0.22f), CircleShape),
+            )
+        }
+        Box(
+            modifier = Modifier
+                .size(36.dp)
+                .clip(CircleShape)
+                .background(fillColor, CircleShape)
+                .then(
+                    if (isListening) {
+                        Modifier
+                    } else {
+                        Modifier.border(1.dp, tokens.line, CircleShape)
+                    },
+                ),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(
+                imageVector = if (isListening) DsIcons.Stop else Icons.Outlined.Mic,
+                contentDescription = null,
+                tint = iconColor,
+                modifier = Modifier.size(if (isListening) 15.dp else 18.dp),
+            )
+        }
+    }
+}
+
+@Composable
+internal fun VoiceListeningStrip(
+    visible: Boolean,
+    onStop: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val tokens = AgentFlowTokens.colors
+    AnimatedVisibility(
+        visible = visible,
+        enter = expandVertically() + fadeIn(),
+        exit = shrinkVertically() + fadeOut(),
+        modifier = modifier.fillMaxWidth(),
+    ) {
+        val pulseTransition = rememberInfiniteTransition(label = "voice-dot-pulse")
+        val dotAlpha by pulseTransition.animateFloat(
+            initialValue = 0.35f,
+            targetValue = 1f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(durationMillis = 650),
+                repeatMode = RepeatMode.Reverse,
+            ),
+            label = "voice-dot-alpha",
+        )
+        val stripShape = RoundedCornerShape(AgentFlowRadius.md)
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(stripShape)
+                .background(tokens.sunk, stripShape)
+                .border(1.dp, tokens.ember.copy(alpha = 0.38f), stripShape)
+                .padding(horizontal = 10.dp, vertical = 6.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(8.dp)
+                        .graphicsLayer { alpha = dotAlpha }
+                        .clip(CircleShape)
+                        .background(tokens.ember, CircleShape),
+                )
+                Text(
+                    text = "듣고 있어요…",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = tokens.fg2,
+                )
+            }
+            Text(
+                text = "중지",
+                style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                color = tokens.ember,
+                modifier = Modifier
+                    .clip(RoundedCornerShape(AgentFlowRadius.sm))
+                    .clickable(role = Role.Button, onClickLabel = "음성 입력 중지", onClick = onStop)
+                    .padding(horizontal = 8.dp, vertical = 4.dp),
+            )
+        }
+    }
+}
+
+@Composable
+internal fun VoiceStatusBanner(
+    state: VoiceInputState,
+    onOpenSettings: () -> Unit,
+    onDismiss: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val message = state.bannerMessage
+    val tokens = AgentFlowTokens.colors
+    AnimatedVisibility(
+        visible = message != null,
+        enter = expandVertically() + fadeIn(),
+        exit = shrinkVertically() + fadeOut(),
+        modifier = modifier.fillMaxWidth(),
+    ) {
+        if (message == null) {
+            return@AnimatedVisibility
+        }
+        val cardShape = RoundedCornerShape(AgentFlowRadius.lg)
+        val borderColor = if (state.isErrorTone) {
+            tokens.failed.copy(alpha = 0.42f)
+        } else {
+            tokens.line2
+        }
+        val accentColor = if (state.isErrorTone) tokens.failed else tokens.ember
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .testTag("composer-voice-banner")
+                .clip(cardShape)
+                .background(tokens.s1, cardShape)
+                .border(1.dp, borderColor, cardShape)
+                .padding(start = 12.dp, end = 6.dp, top = 8.dp, bottom = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Icon(
+                    imageVector = Icons.Outlined.Mic,
+                    contentDescription = null,
+                    tint = accentColor,
+                    modifier = Modifier.size(16.dp),
+                )
+                Text(
+                    text = message,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = tokens.fg2,
+                    modifier = Modifier.weight(1f),
+                )
+                Box(
+                    modifier = Modifier
+                        .size(44.dp)
+                        .clip(CircleShape)
+                        .clickable(role = Role.Button, onClickLabel = "안내 닫기", onClick = onDismiss),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        imageVector = DsIcons.Close,
+                        contentDescription = "안내 닫기",
+                        tint = tokens.fg3,
+                        modifier = Modifier.size(14.dp),
+                    )
+                }
+            }
+            if (state.canOpenSettings) {
+                val pillShape = RoundedCornerShape(AgentFlowRadius.pill)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.End,
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .heightIn(min = 44.dp)
+                            .testTag("composer-voice-open-settings")
+                            .clip(pillShape)
+                            .clickable(
+                                role = Role.Button,
+                                onClickLabel = "설정 열기",
+                                onClick = onOpenSettings,
+                            ),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .clip(pillShape)
+                                .background(tokens.ember, pillShape)
+                                .padding(horizontal = 14.dp, vertical = 7.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                text = "설정 열기",
+                                style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                                color = tokens.emberInk,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

@@ -63,11 +63,16 @@ internal fun UnifiedChatComposer(
     modelEnabled: Boolean = !isSending && modelTargetId.isNotBlank(),
     onLoadModels: (suspend (String) -> Result<List<ChatModelOption>>)? = null,
     onSelectModel: ((ChatModelOption?) -> Unit)? = null,
+    voiceController: VoiceInputController? = null,
     errorBanner: (@Composable () -> Unit)? = null,
 ) {
     val tokens = AgentFlowTokens.colors
+    val activeVoice = voiceController ?: rememberVoiceInputController(
+        currentText = value,
+        onEdit = onEdit,
+    )
     val cardShape = RoundedCornerShape(24.dp)
-    val shadowColor = if (tokens.isDark) Color.Black.copy(alpha = 0.55f) else Color(0xFF12151B).copy(alpha = 0.14f)
+    val shadowColor = if (tokens.isDark) Color.Black.copy(alpha = 0.55f) else tokens.fg.copy(alpha = 0.14f)
     val interactionSource = remember { MutableInteractionSource() }
     val pressed by interactionSource.collectIsPressedAsState()
     val sendScale by animateFloatAsState(
@@ -75,6 +80,10 @@ internal fun UnifiedChatComposer(
         animationSpec = AgentFlowMotion.springSpec(),
         label = "unified-send-scale",
     )
+    val handleSend = {
+        activeVoice.stopListening()
+        onSend()
+    }
 
     Column(
         modifier = modifier
@@ -84,6 +93,11 @@ internal fun UnifiedChatComposer(
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         errorBanner?.invoke()
+        VoiceStatusBanner(
+            state = activeVoice.state,
+            onOpenSettings = activeVoice::openAppSettings,
+            onDismiss = activeVoice::dismissBanner,
+        )
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -103,6 +117,10 @@ internal fun UnifiedChatComposer(
                 .padding(start = 14.dp, end = 10.dp, top = 12.dp, bottom = 8.dp),
             verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
+            VoiceListeningStrip(
+                visible = activeVoice.state.isListening,
+                onStop = activeVoice::stopListening,
+            )
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -121,13 +139,16 @@ internal fun UnifiedChatComposer(
                 }
                 BasicTextField(
                     value = value,
-                    onValueChange = onEdit,
+                    onValueChange = { updated ->
+                        activeVoice.cancelForManualEdit()
+                        onEdit(updated)
+                    },
                     modifier = Modifier.fillMaxWidth(),
                     textStyle = MaterialTheme.typography.bodyMedium.copy(color = tokens.fg),
                     cursorBrush = SolidColor(tokens.fg),
                     maxLines = 5,
                     keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
-                    keyboardActions = KeyboardActions(onSend = { if (canSend) onSend() }),
+                    keyboardActions = KeyboardActions(onSend = { if (canSend) handleSend() }),
                 )
             }
 
@@ -157,54 +178,64 @@ internal fun UnifiedChatComposer(
                     }
                 }
 
-                val sendBg = if (canSend) tokens.action else tokens.s3
-                val sendFg = if (canSend) tokens.actionInk else tokens.fg4
-                Box(
-                    modifier = Modifier
-                        .size(44.dp)
-                        .graphicsLayer {
-                            scaleX = sendScale
-                            scaleY = sendScale
-                        }
-                        .clip(CircleShape)
-                        .then(
-                            if (canSend) {
-                                Modifier.clickable(
-                                    interactionSource = interactionSource,
-                                    indication = null,
-                                    role = Role.Button,
-                                    onClickLabel = "보내기",
-                                    onClick = onSend,
-                                )
-                            } else {
-                                Modifier
-                            },
-                        ),
-                    contentAlignment = Alignment.Center,
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
                 ) {
+                    VoiceMicButton(
+                        isListening = activeVoice.state.isListening,
+                        enabled = !isSending,
+                        onClick = activeVoice::toggleListening,
+                    )
+                    val sendBg = if (canSend) tokens.action else tokens.s3
+                    val sendFg = if (canSend) tokens.actionInk else tokens.fg4
                     Box(
                         modifier = Modifier
-                            .size(36.dp)
+                            .size(44.dp)
+                            .graphicsLayer {
+                                scaleX = sendScale
+                                scaleY = sendScale
+                            }
                             .clip(CircleShape)
-                            .background(sendBg, CircleShape)
                             .then(
-                                if (canSend) Modifier else Modifier.border(1.dp, tokens.line, CircleShape),
+                                if (canSend) {
+                                    Modifier.clickable(
+                                        interactionSource = interactionSource,
+                                        indication = null,
+                                        role = Role.Button,
+                                        onClickLabel = "보내기",
+                                        onClick = handleSend,
+                                    )
+                                } else {
+                                    Modifier
+                                },
                             ),
                         contentAlignment = Alignment.Center,
                     ) {
-                        if (isSending) {
-                            CircularProgressIndicator(
-                                modifier = Modifier.size(16.dp),
-                                strokeWidth = 2.dp,
-                                color = sendFg,
-                            )
-                        } else {
-                            Icon(
-                                imageVector = Icons.Rounded.ArrowUpward,
-                                contentDescription = "보내기",
-                                tint = sendFg,
-                                modifier = Modifier.size(18.dp),
-                            )
+                        Box(
+                            modifier = Modifier
+                                .size(36.dp)
+                                .clip(CircleShape)
+                                .background(sendBg, CircleShape)
+                                .then(
+                                    if (canSend) Modifier else Modifier.border(1.dp, tokens.line, CircleShape),
+                                ),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            if (isSending) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(16.dp),
+                                    strokeWidth = 2.dp,
+                                    color = sendFg,
+                                )
+                            } else {
+                                Icon(
+                                    imageVector = Icons.Rounded.ArrowUpward,
+                                    contentDescription = "보내기",
+                                    tint = sendFg,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                            }
                         }
                     }
                 }

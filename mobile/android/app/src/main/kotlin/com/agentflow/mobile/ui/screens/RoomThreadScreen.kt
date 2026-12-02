@@ -88,6 +88,11 @@ import com.agentflow.mobile.core.model.BotCharacterState
 import com.agentflow.mobile.core.model.BotSummary
 import com.agentflow.mobile.core.model.HostMode
 import com.agentflow.mobile.core.model.MobileScope
+import com.agentflow.mobile.ui.components.VoiceListeningStrip
+import com.agentflow.mobile.ui.components.VoiceMicButton
+import com.agentflow.mobile.ui.components.VoiceStatusBanner
+import com.agentflow.mobile.ui.components.isListening
+import com.agentflow.mobile.ui.components.rememberVoiceInputController
 import com.agentflow.mobile.core.model.RoomMessage
 import com.agentflow.mobile.core.model.RoomProgressState
 import com.agentflow.mobile.core.model.RoomSummary
@@ -641,9 +646,28 @@ private fun RoomComposerBar(
     }
     val inputShape = RoundedCornerShape(AgentFlowRadius.xl)
     val buttonShape = RoundedCornerShape(AgentFlowRadius.pill)
+    val voiceController = rememberVoiceInputController(
+        currentText = input,
+        onEdit = onEdit,
+    )
+    val handleSend = {
+        voiceController.stopListening()
+        onSend()
+    }
 
     Column(modifier = Modifier.fillMaxWidth().background(tokens.s1).navigationBarsPadding()) {
         HorizontalDivider(thickness = 1.dp, color = tokens.line)
+        VoiceStatusBanner(
+            state = voiceController.state,
+            onOpenSettings = voiceController::openAppSettings,
+            onDismiss = voiceController::dismissBanner,
+            modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
+        )
+        VoiceListeningStrip(
+            visible = voiceController.state.isListening,
+            onStop = voiceController::stopListening,
+            modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
+        )
         if (mentionCandidates.isNotEmpty()) {
             Row(
                 modifier = Modifier
@@ -665,8 +689,8 @@ private fun RoomComposerBar(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(start = 16.dp, end = 16.dp, top = 6.dp, bottom = 14.dp),
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                .padding(start = 16.dp, end = 12.dp, top = 6.dp, bottom = 14.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
             verticalAlignment = Alignment.Bottom,
         ) {
             Box(
@@ -692,20 +716,28 @@ private fun RoomComposerBar(
                 }
                 BasicTextField(
                     value = input,
-                    onValueChange = onEdit,
+                    onValueChange = { updated ->
+                        voiceController.cancelForManualEdit()
+                        onEdit(updated)
+                    },
                     modifier = Modifier.fillMaxWidth(),
                     textStyle = MaterialTheme.typography.bodyMedium.copy(color = tokens.fg),
                     cursorBrush = SolidColor(tokens.fg),
                     maxLines = 4,
                     keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
-                    keyboardActions = KeyboardActions(onSend = { if (canSend) onSend() }),
+                    keyboardActions = KeyboardActions(onSend = { if (canSend) handleSend() }),
                 )
             }
+            VoiceMicButton(
+                isListening = voiceController.state.isListening,
+                enabled = !isSending,
+                onClick = voiceController::toggleListening,
+            )
             val sendBg = if (canSend) tokens.action else tokens.s2
             val sendFg = if (canSend) tokens.actionInk else tokens.fg4
             Box(
                 modifier = Modifier
-                    .size(48.dp)
+                    .size(44.dp)
                     .clip(buttonShape)
                     .background(sendBg, buttonShape)
                     .then(
@@ -713,7 +745,7 @@ private fun RoomComposerBar(
                             Modifier.clickable(
                                 role = Role.Button,
                                 onClickLabel = "보내기",
-                                onClick = onSend,
+                                onClick = handleSend,
                             )
                         } else {
                             Modifier.border(1.dp, tokens.line, buttonShape)
@@ -732,7 +764,7 @@ private fun RoomComposerBar(
                         imageVector = Icons.Rounded.ArrowUpward,
                         contentDescription = "보내기",
                         tint = sendFg,
-                        modifier = Modifier.size(20.dp),
+                        modifier = Modifier.size(18.dp),
                     )
                 }
             }

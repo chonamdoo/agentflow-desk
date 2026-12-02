@@ -315,6 +315,7 @@ public struct RoomDetailView: View {
     private let estopActive: Bool
 
     @State private var editSheetPresented = false
+    @StateObject private var voiceController = ComposerVoiceController()
     @FocusState private var composerFocused: Bool
 
     public init(
@@ -670,6 +671,16 @@ public struct RoomDetailView: View {
             && !store.state.composerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
 
         VStack(spacing: AgentFlowSpace.u2) {
+            VoiceStatusBanner(
+                state: voiceController.state,
+                onOpenSettings: { voiceController.openSettings() },
+                onDismiss: { voiceController.dismissBanner() }
+            )
+
+            if voiceController.state.isListening {
+                VoiceListeningStrip(onStop: { voiceController.stopListening() })
+            }
+
             if !suggestionList.isEmpty && canMutate {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 6) {
@@ -692,12 +703,15 @@ public struct RoomDetailView: View {
                 }
             }
 
-            HStack(spacing: AgentFlowSpace.u2) {
+            HStack(spacing: AgentFlowSpace.u1) {
                 TextField(
                     (room?.isCompleted == true) ? "후속 메시지 입력 또는 @봇 호출" : "@봇 호출 또는 메시지 입력",
                     text: Binding(
                         get: { store.state.composerText },
-                        set: { store.send(.updateComposer($0)) }
+                        set: { updated in
+                            voiceController.handleManualEdit(updatedText: updated)
+                            store.send(.updateComposer(updated))
+                        }
                     )
                 )
                 .focused($composerFocused)
@@ -710,7 +724,19 @@ public struct RoomDetailView: View {
                 .disabled(!canMutate || !(room?.canSendMessage ?? true))
                 .accessibilityIdentifier("room-composer-field")
 
+                VoiceMicButton(
+                    isListening: voiceController.state.isListening,
+                    isDisabled: !canMutate || !(room?.canSendMessage ?? true) || store.state.isSending,
+                    identifier: "room-composer-voice-mic",
+                    onTap: {
+                        voiceController.toggleListening(currentText: store.state.composerText) { updated in
+                            store.send(.updateComposer(updated))
+                        }
+                    }
+                )
+
                 Button {
+                    voiceController.stopListening()
                     store.send(.sendMessage(candidates: candidates, now: Date()))
                     composerFocused = false
                 } label: {
@@ -733,6 +759,9 @@ public struct RoomDetailView: View {
         .background(palette.s2, ignoresSafeAreaEdges: .bottom)
         .overlay(alignment: .top) {
             Rectangle().fill(palette.line2).frame(height: 0.5)
+        }
+        .onDisappear {
+            voiceController.stopListening()
         }
     }
 
