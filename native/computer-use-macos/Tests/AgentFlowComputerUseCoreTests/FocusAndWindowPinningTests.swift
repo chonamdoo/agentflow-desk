@@ -1015,4 +1015,128 @@ final class FocusAndWindowPinningTests: XCTestCase {
         try InputDriver.typeText(payload, eventPoster: poster)
         XCTAssertEqual(poster.unicodeChunks, ["0123456789abcde", "😀tail"])
     }
+
+    func testWindowMatchingRejectsEmptyFrameAndTitleAndConflictingNonEmptyTitles() {
+        let targetPid: pid_t = 4242
+        let soleEntry = WindowBoundsEntry(
+            windowId: 101,
+            ownerPid: targetPid,
+            bounds: CGRect(x: 0, y: 0, width: 800, height: 600),
+            title: "Document"
+        )
+
+        let noFrameNoTitle = AccessibilityDriver.selectMatchingWindowId(
+            for: AXWindowDescriptor(frame: nil, title: ""),
+            among: [soleEntry]
+        )
+        XCTAssertNil(noFrameNoTitle)
+
+        let conflictingTitleReverse = AccessibilityDriver.selectMatchingWindowId(
+            for: AXWindowDescriptor(
+                frame: CGRect(x: 0, y: 0, width: 800, height: 600),
+                title: "Save Sheet"
+            ),
+            among: [soleEntry]
+        )
+        XCTAssertNil(conflictingTitleReverse)
+
+        let conflictingTitleForward = AccessibilityDriver.selectMatchingAXWindowIndex(
+            for: soleEntry,
+            among: [
+                AXWindowDescriptor(
+                    frame: CGRect(x: 0, y: 0, width: 800, height: 600),
+                    title: "Save Sheet"
+                )
+            ]
+        )
+        XCTAssertNil(conflictingTitleForward)
+
+        let emptyCGTitleMatchesFrame = AccessibilityDriver.selectMatchingWindowId(
+            for: AXWindowDescriptor(
+                frame: CGRect(x: 0, y: 0, width: 800, height: 600),
+                title: "Document"
+            ),
+            among: [
+                WindowBoundsEntry(
+                    windowId: 101,
+                    ownerPid: targetPid,
+                    bounds: CGRect(x: 0, y: 0, width: 800, height: 600),
+                    title: ""
+                )
+            ]
+        )
+        XCTAssertEqual(emptyCGTitleMatchesFrame, 101)
+    }
+
+    func testScrollReverifiesImmediatelyBeforePostScrollAfterMouseMove() async {
+        let targetPid: pid_t = 4242
+        let pinnedWindowId: CGWindowID = 101
+        let sheetWindowId: CGWindowID = 202
+        let poster = RecordingHIDEventPoster()
+        let windowSequence = SequenceProvider<[WindowBoundsEntry]>([
+            [
+                WindowBoundsEntry(
+                    windowId: pinnedWindowId,
+                    ownerPid: targetPid,
+                    bounds: CGRect(x: 0, y: 0, width: 800, height: 600),
+                    title: "Main"
+                )
+            ],
+            [
+                WindowBoundsEntry(
+                    windowId: pinnedWindowId,
+                    ownerPid: targetPid,
+                    bounds: CGRect(x: 0, y: 0, width: 800, height: 600),
+                    title: "Main"
+                )
+            ],
+            [
+                WindowBoundsEntry(
+                    windowId: sheetWindowId,
+                    ownerPid: targetPid,
+                    bounds: CGRect(x: 0, y: 0, width: 400, height: 300),
+                    title: "Sheet"
+                ),
+                WindowBoundsEntry(
+                    windowId: pinnedWindowId,
+                    ownerPid: targetPid,
+                    bounds: CGRect(x: 0, y: 0, width: 800, height: 600),
+                    title: "Main"
+                )
+            ]
+        ])
+
+        let driver = AccessibilityDriver(
+            isTrustedProvider: { true },
+            isSessionLockedProvider: { false },
+            runningAppProvider: { bundleId in
+                AppHandle(bundleId: bundleId, processIdentifier: targetPid)
+            },
+            activateAppProvider: { _ in true },
+            frontmostPidProvider: { targetPid },
+            hitTestPidProvider: { _ in targetPid },
+            frontmostWindowProvider: { pinnedWindowId },
+            windowEntriesProvider: { windowSequence.next() }
+        )
+        let dispatcher = RPCDispatcher(driver: driver, eventPoster: poster)
+
+        let response = await dispatcher.dispatch(
+            RPCRequest(
+                id: "scroll-after-move-drift",
+                method: "scroll",
+                params: .object([
+                    "bundleId": .string("com.apple.TextEdit"),
+                    "x": .double(100),
+                    "y": .double(100),
+                    "deltaX": .double(0),
+                    "deltaY": .double(-30),
+                    "windowId": .int(Int(pinnedWindowId))
+                ])
+            )
+        )
+
+        XCTAssertFalse(response.ok)
+        XCTAssertEqual(response.error?.code, .outOfScope)
+        XCTAssertEqual(poster.events, [.mouseMove(CGPoint(x: 100, y: 100), .left)])
+    }
 }

@@ -1022,6 +1022,7 @@ public final class AccessibilityDriver: @unchecked Sendable {
                 return false
             }
             return framesApproximatelyMatch(frame, entry.bounds)
+                && !titlesConflict(candidate.title, entry.title)
         }
         if frameMatches.count == 1 {
             return frameMatches[0].offset
@@ -1037,7 +1038,9 @@ public final class AccessibilityDriver: @unchecked Sendable {
             return nil
         }
         if !entry.title.isEmpty {
-            let titleMatches = candidates.enumerated().filter { $0.element.title == entry.title }
+            let titleMatches = candidates.enumerated().filter { _, candidate in
+                candidate.frame == nil && candidate.title == entry.title
+            }
             if titleMatches.count == 1 {
                 return titleMatches[0].offset
             }
@@ -1053,7 +1056,10 @@ public final class AccessibilityDriver: @unchecked Sendable {
             return nil
         }
         if let frame = descriptor.frame {
-            let frameMatches = appWindows.filter { framesApproximatelyMatch(frame, $0.bounds) }
+            let frameMatches = appWindows.filter { entry in
+                framesApproximatelyMatch(frame, entry.bounds)
+                    && !titlesConflict(descriptor.title, entry.title)
+            }
             if frameMatches.count == 1 {
                 return frameMatches[0].windowId
             }
@@ -1064,9 +1070,7 @@ public final class AccessibilityDriver: @unchecked Sendable {
                 }
                 return nil
             }
-            if frameMatches.count > 1 {
-                return nil
-            }
+            return nil
         }
         if !descriptor.title.isEmpty {
             let titleMatches = appWindows.filter { $0.title == descriptor.title }
@@ -1074,10 +1078,11 @@ public final class AccessibilityDriver: @unchecked Sendable {
                 return titleMatches[0].windowId
             }
         }
-        if descriptor.frame == nil && descriptor.title.isEmpty && appWindows.count == 1 {
-            return appWindows[0].windowId
-        }
         return nil
+    }
+
+    private static func titlesConflict(_ lhs: String, _ rhs: String) -> Bool {
+        !lhs.isEmpty && !rhs.isEmpty && lhs != rhs
     }
 
     private func enclosingAXWindow(for element: AXUIElement) -> AXUIElement? {

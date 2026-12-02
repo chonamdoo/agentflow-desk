@@ -106,14 +106,6 @@ public struct CGHIDEventPoster: HIDEventPosting {
         guard let source = CGEventSource(stateID: .hidSystemState) else {
             throw HelperError(code: .internalError, message: "failed to create CGEventSource")
         }
-        if let moveEvent = CGEvent(
-            mouseEventSource: source,
-            mouseType: .mouseMoved,
-            mouseCursorPosition: point,
-            mouseButton: .left
-        ) {
-            moveEvent.post(tap: .cghidEventTap)
-        }
         let wheelY = Int32(clamping: Int(deltaY.rounded()))
         let wheelX = Int32(clamping: Int(deltaX.rounded()))
         guard let scrollEvent = CGEvent(
@@ -126,6 +118,7 @@ public struct CGHIDEventPoster: HIDEventPosting {
         ) else {
             throw HelperError(code: .internalError, message: "failed to create scroll CGEvent")
         }
+        scrollEvent.location = point
         scrollEvent.post(tap: .cghidEventTap)
     }
 }
@@ -341,6 +334,8 @@ public enum InputDriver {
         eventPoster: any HIDEventPosting = CGHIDEventPoster.shared,
         focusGuard: InputFocusGuard? = nil
     ) throws {
+        try focusGuard?.verify(at: point)
+        try eventPoster.postMouseMove(to: point, button: .left)
         try focusGuard?.verify(at: point)
         try eventPoster.postScroll(at: point, deltaX: deltaX, deltaY: deltaY)
     }
