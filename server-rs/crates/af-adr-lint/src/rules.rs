@@ -620,10 +620,13 @@ fn has_ts_skip_pattern(code: &str, in_test_file: bool) -> bool {
 }
 
 fn has_multiline_ts_test_option_skip(lexed: &LexedFile, line_no: usize, code: &str) -> bool {
-    if has_object_prop_true(code, "skip") || has_object_prop_true(code, "todo") {
-        return true;
+    let has_skip_or_todo = has_object_prop_true(code, "skip")
+        || has_object_prop_true(code, "todo")
+        || has_object_prop_not_false(code, "skip");
+    if !has_skip_or_todo {
+        return false;
     }
-    if !has_object_prop_not_false(code, "skip") {
+    if code.contains('=') || has_non_test_runner_call(code) {
         return false;
     }
     let start = line_no.saturating_sub(6).max(1);
@@ -632,7 +635,12 @@ fn has_multiline_ts_test_option_skip(lexed: &LexedFile, line_no: usize, code: &s
             continue;
         };
         let prev_code = &prev_view.code_no_strings;
-        if prev_code.contains("=>") {
+        if prev_code.contains("=>")
+            || prev_code.contains(';')
+            || prev_code.contains('=')
+            || contains_word(prev_code, "function")
+            || has_non_test_runner_call(prev_code)
+        {
             return false;
         }
         if TS_TEST_RUNNERS
@@ -641,6 +649,38 @@ fn has_multiline_ts_test_option_skip(lexed: &LexedFile, line_no: usize, code: &s
         {
             return true;
         }
+    }
+    false
+}
+
+fn has_non_test_runner_call(code: &str) -> bool {
+    let bytes = code.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'(' && i > 0 {
+            let mut end = i;
+            while end > 0 && bytes[end - 1].is_ascii_whitespace() {
+                end -= 1;
+            }
+            let mut start = end;
+            while start > 0
+                && (bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'_')
+            {
+                start -= 1;
+            }
+            if start < end {
+                let ident = &code[start..end];
+                if !TS_TEST_RUNNERS.contains(&ident)
+                    && !matches!(
+                        ident,
+                        "if" | "for" | "while" | "switch" | "catch" | "return"
+                    )
+                {
+                    return true;
+                }
+            }
+        }
+        i += 1;
     }
     false
 }

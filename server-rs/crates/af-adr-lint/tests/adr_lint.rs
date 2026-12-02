@@ -1753,3 +1753,48 @@ fn round3_minor2_rust_let_some_pattern_does_not_register_some_as_ledger_ident() 
         "AGENTS-NO-DIRECT-LEDGER-WRITE"
     ));
 }
+
+#[test]
+fn tsx_jsx_paren_text_and_type_annotation_generics_and_non_test_skip_objects() {
+    let valid_jsx_paren_text = make_added_file_diff(
+        "app/apps/web/src/components/af/banner.tsx",
+        r#"export function Banner(props: { run: string; n: number; ok: boolean }) {
+  const link = <p>(see https://x.io)</p>;
+  const quote = <p>(Don't)</p>;
+  const nested = <div><span>({props.n})</span> won't</div>;
+  const scoped = <span className="opacity-75">({props.run})</span>;
+  const ternary = props.ok ? <p>(a)</p> : <span>(b)</span>;
+  return <div>{link}{quote}{nested}{scoped}{ternary}</div>;
+}"#,
+    );
+    let jsx_v = lint_diff_text(&valid_jsx_paren_text, false);
+    assert!(
+        jsx_v.is_empty(),
+        "valid JSX with leading '(' text should pass: {jsx_v:?}"
+    );
+
+    let type_annotated_generic = make_added_file_diff(
+        "app/apps/web/src/components/af/typed.tsx",
+        "export const cb: <T>(x: T) => T = (x) => x;\n// bad comment after annotated generic\n",
+    );
+    assert!(has_rule(
+        &lint_diff_text(&type_annotated_generic, false),
+        "ADR-0001-NO-COMMENTS"
+    ));
+
+    let fixture_objects = make_added_file_diff(
+        "app/apps/web/src/fixtures.test.ts",
+        r#"describe("fixtures", function () {
+  const filter = { todo: true, done: false };
+  paginate({
+    skip: offset,
+  });
+  expect(filter.todo).toBe(true);
+});"#,
+    );
+    let fixture_v = lint_diff_text(&fixture_objects, false);
+    assert!(
+        fixture_v.is_empty(),
+        "non-test skip/todo object properties should pass: {fixture_v:?}"
+    );
+}

@@ -921,7 +921,8 @@ impl<'a> Scanner<'a> {
         if !can_start_jsx_tag(&self.prev_sig_token, self.prev_non_ws_byte) {
             return false;
         }
-        if !is_valid_jsx_open_tag(self.bytes, self.pos) {
+        let in_type_annotation = self.prev_non_ws_byte == Some(b':');
+        if !is_valid_jsx_open_tag(self.bytes, self.pos, in_type_annotation) {
             return false;
         }
         self.scan_jsx_open_tag();
@@ -1039,7 +1040,7 @@ impl<'a> Scanner<'a> {
                 && self
                     .peek(1)
                     .is_some_and(|n| n == b'>' || n.is_ascii_alphabetic() || n == b'_')
-                && is_valid_jsx_open_tag(self.bytes, self.pos)
+                && is_valid_jsx_open_tag(self.bytes, self.pos, false)
             {
                 self.flush_jsx_text_chunk(chunk_start, chunk_start_line, self.pos);
                 self.scan_jsx_open_tag();
@@ -1389,7 +1390,7 @@ fn can_start_jsx_tag(prev_token: &str, prev_byte: Option<u8>) -> bool {
     )
 }
 
-fn is_valid_jsx_open_tag(bytes: &[u8], start: usize) -> bool {
+fn is_valid_jsx_open_tag(bytes: &[u8], start: usize, reject_generic_call_after_gt: bool) -> bool {
     if bytes.get(start) != Some(&b'<') {
         return false;
     }
@@ -1408,6 +1409,7 @@ fn is_valid_jsx_open_tag(bytes: &[u8], start: usize) -> bool {
     {
         i += 1;
     }
+    let mut has_attributes = false;
     let mut brace_depth = 0usize;
     let mut quote: Option<u8> = None;
 
@@ -1448,16 +1450,69 @@ fn is_valid_jsx_open_tag(bytes: &[u8], start: usize) -> bool {
         }
         match b {
             b'>' => {
-                let mut after = i + 1;
-                while after < bytes.len() && bytes[after].is_ascii_whitespace() {
-                    after += 1;
+                if reject_generic_call_after_gt
+                    && !has_attributes
+                    && is_generic_arrow_sig_after_gt(bytes, i)
+                {
+                    return false;
                 }
-                return bytes.get(after) != Some(&b'(');
+                return true;
             }
             b'/' if bytes.get(i + 1) == Some(&b'>') => return true,
             b',' | b';' => return false,
-            b'"' | b'\'' => quote = Some(b),
-            b'{' => brace_depth += 1,
+            b'"' | b'\'' => {
+                has_attributes = true;
+                quote = Some(b);
+            }
+            b'{' => {
+                has_attributes = true;
+                brace_depth += 1;
+            }
+            _ => {
+                has_attributes = true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+fn is_generic_arrow_sig_after_gt(bytes: &[u8], gt_pos: usize) -> bool {
+    let mut i = gt_pos + 1;
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    if bytes.get(i) != Some(&b'(') {
+        return false;
+    }
+    let mut depth = 0usize;
+    let mut quote: Option<u8> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'"' | b'\'' | b'`' => quote = Some(b),
+            b'(' => depth += 1,
+            b')' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    let mut after = i + 1;
+                    while after < bytes.len() && bytes[after].is_ascii_whitespace() {
+                        after += 1;
+                    }
+                    return bytes[after..].starts_with(b"=>");
+                }
+            }
             _ => {}
         }
         i += 1;
