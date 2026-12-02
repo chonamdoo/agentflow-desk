@@ -1,0 +1,14 @@
+[package]
+name = "af-adr-lint"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "af-adr-lint"
+path = "src/main.rs"
+
+[dependencies]
