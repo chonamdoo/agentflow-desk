@@ -167,8 +167,28 @@ fn capture_migration_parity(conn: &Connection) -> Result<MigrationParitySnapshot
     })
 }
 
-fn fsync_path(path: &Path) -> Result<(), DbError> {
+fn fsync_file(path: &Path) -> Result<(), DbError> {
     fs::File::open(path)?.sync_all()?;
+    Ok(())
+}
+
+#[cfg(unix)]
+fn fsync_dir(dir: &Path) -> Result<(), DbError> {
+    let file = fs::File::open(dir)?;
+    if let Err(err) = file.sync_all() {
+        let ignore = matches!(
+            err.kind(),
+            std::io::ErrorKind::InvalidInput | std::io::ErrorKind::IsADirectory
+        ) || matches!(err.raw_os_error(), Some(9 | 21 | 22));
+        if !ignore {
+            return Err(err.into());
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn fsync_dir(_dir: &Path) -> Result<(), DbError> {
     Ok(())
 }
 
@@ -273,7 +293,7 @@ pub fn migrate_db_to_incremental_auto_vacuum_staged(
             });
         }
         drop(ro);
-        fsync_path(&staging_path)?;
+        fsync_file(&staging_path)?;
         Ok(verified.byte_len)
     })();
 
@@ -286,7 +306,7 @@ pub fn migrate_db_to_incremental_auto_vacuum_staged(
                 }
             }
             fs::rename(&staging_path, db_path)?;
-            fsync_path(parent)?;
+            fsync_dir(parent)?;
             Ok(StagedAutoVacuumOutcome::Migrated {
                 staging_verified_bytes: bytes,
             })
@@ -319,7 +339,7 @@ pub fn vacuum_into_verified_from_path(
     }
     match verify_sqlite_snapshot_readonly(target_path, false) {
         Ok(meta) => {
-            fsync_path(target_path)?;
+            fsync_file(target_path)?;
             Ok(meta)
         }
         Err(err) => {

@@ -442,7 +442,6 @@ const MAX_RETAINED_BACKUPS: usize = 10;
 async fn register_saved_attachments_as_temp_blobs(
     db: &Arc<af_desk_db::DeskDb>,
     data_dir: &std::path::Path,
-    owner_id: &str,
     attachments: &[crate::chat_attachments::SavedChatAttachment],
 ) {
     if attachments.is_empty() {
@@ -474,14 +473,29 @@ async fn register_saved_attachments_as_temp_blobs(
     if items.is_empty() {
         return;
     }
-    let pin_owner = owner_id.to_string();
     let _ = run_db(db, move |d| {
         for (id, relpath) in items {
-            if d.register_temp_blob(&id, &relpath, "chat_attachment", expires_ms)
-                .is_ok()
-            {
-                let _ = d.pin_temp_blob(&id, "chat_message", &pin_owner);
-            }
+            let _ = d.register_temp_blob(&id, &relpath, "chat_attachment", expires_ms);
+        }
+        Ok(())
+    })
+    .await;
+}
+
+async fn pin_saved_attachments(
+    db: &Arc<af_desk_db::DeskDb>,
+    owner_id: &str,
+    attachments: &[crate::chat_attachments::SavedChatAttachment],
+) {
+    let trimmed_owner = owner_id.trim();
+    if trimmed_owner.is_empty() || attachments.is_empty() {
+        return;
+    }
+    let ids: Vec<String> = attachments.iter().map(|att| att.id.clone()).collect();
+    let pin_owner = trimmed_owner.to_string();
+    let _ = run_db(db, move |d| {
+        for id in ids {
+            let _ = d.pin_temp_blob(&id, "chat_message", &pin_owner);
         }
         Ok(())
     })
@@ -746,7 +760,6 @@ async fn handle_rooms_route(
             register_saved_attachments_as_temp_blobs(
                 ctx.db,
                 ctx.data_dir,
-                &room_id,
                 &saved_attachments,
             )
             .await;
@@ -787,6 +800,7 @@ async fn handle_rooms_route(
             let res = run_db(ctx.db, move |db| db.send_p4_room_message(&rid_for_db, &body)).await;
             Some(match res {
                 Ok(v) => {
+                    pin_saved_attachments(ctx.db, &room_id, &saved_attachments).await;
                     sync_db_events_and_notify(ctx.db, ctx.realtime).await;
                     let steered_in_flight =
                         v["steered"].as_bool() == Some(true) && has_active_room_run(ctx.state, &room_id);
@@ -2503,17 +2517,9 @@ async fn handle_bot_subroute(
                     ));
                 }
             };
-            let att_owner_id = body
-                .get("conversationId")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or(&bot_id)
-                .to_string();
             register_saved_attachments_as_temp_blobs(
                 ctx.db,
                 ctx.data_dir,
-                &att_owner_id,
                 &saved_attachments,
             )
             .await;
@@ -2623,6 +2629,9 @@ async fn handle_bot_subroute(
                     .await;
                     return Some(match turn_res {
                         Ok(Ok(v)) => {
+                            if let Some(conv_id) = v.get("conversationId").and_then(Value::as_str) {
+                                pin_saved_attachments(ctx.db, conv_id, &saved_attachments).await;
+                            }
                             let status =
                                 if v.get("duplicate").and_then(Value::as_bool) == Some(true) {
                                     StatusCode::OK
@@ -2679,6 +2688,9 @@ async fn handle_bot_subroute(
             .await;
             return Some(match res {
                 Ok((payload, Some(turn))) => {
+                    if let Some(conv_id) = payload.get("conversationId").and_then(Value::as_str) {
+                        pin_saved_attachments(ctx.db, conv_id, &saved_attachments).await;
+                    }
                     spawn_bot_chat_turn(
                         BotChatRuntime {
                             db: ctx.db.clone(),
@@ -2691,6 +2703,9 @@ async fn handle_bot_subroute(
                     json_response_opts(StatusCode::CREATED, &payload, ctx.csp_host, ctx.skip_csp)
                 }
                 Ok((payload, None)) => {
+                    if let Some(conv_id) = payload.get("conversationId").and_then(Value::as_str) {
+                        pin_saved_attachments(ctx.db, conv_id, &saved_attachments).await;
+                    }
                     json_response_opts(StatusCode::OK, &payload, ctx.csp_host, ctx.skip_csp)
                 }
                 Err(err) => db_error_response(err, &b1),

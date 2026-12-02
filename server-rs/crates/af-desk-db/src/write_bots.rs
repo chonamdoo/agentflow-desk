@@ -3240,6 +3240,17 @@ impl DeskDb {
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
                 ensure_not_estopped_on_conn(tx)?;
+                let conv_purging: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM history_purge WHERE kind = 'bot_conversation' AND owner_id = ?1)",
+                    [&conv_id],
+                    |r| r.get(0),
+                )?;
+                if conv_purging {
+                    return Err(DbError::NotFound {
+                        code: "conversation_not_found",
+                        message: format!("Conversation {conv_id} is queued for purge"),
+                    });
+                }
                 if let Some(cmid) = client_msg_id.as_deref() {
                     let dup: Option<(String, String, i64, String)> = tx
                         .query_row(
@@ -3250,6 +3261,17 @@ impl DeskDb {
                         )
                         .optional()?;
                     if let Some((mid, stored_conv, user_seq, stored_content)) = dup {
+                        let stored_purging: bool = tx.query_row(
+                            "SELECT EXISTS(SELECT 1 FROM history_purge WHERE kind = 'bot_conversation' AND owner_id = ?1)",
+                            [&stored_conv],
+                            |r| r.get(0),
+                        )?;
+                        if stored_purging {
+                            return Err(DbError::NotFound {
+                                code: "conversation_not_found",
+                                message: format!("Conversation {stored_conv} is queued for purge"),
+                            });
+                        }
                         let stored_reply: Option<(String, i64, String, Option<String>)> = tx
                             .query_row(
                                 "SELECT message_id, seq, content, tool_events_json FROM bot_chat_messages \
@@ -3285,17 +3307,6 @@ impl DeskDb {
                             "pendingApprovals": []
                         }));
                     }
-                }
-                let conv_purging: bool = tx.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM history_purge WHERE kind = 'bot_conversation' AND owner_id = ?1)",
-                    [&conv_id],
-                    |r| r.get(0),
-                )?;
-                if conv_purging {
-                    return Err(DbError::NotFound {
-                        code: "conversation_not_found",
-                        message: format!("Conversation {conv_id} is queued for purge"),
-                    });
                 }
                 let changed = tx.execute(
                     "INSERT INTO bot_conversations (conversation_id, bot_id, title, created_at, updated_at) \
@@ -6765,6 +6776,17 @@ impl DeskDb {
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
                 ensure_not_estopped_on_conn(tx)?;
+                let conv_purging: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM history_purge WHERE kind = 'bot_conversation' AND owner_id = ?1)",
+                    [conversation_id],
+                    |r| r.get(0),
+                )?;
+                if conv_purging {
+                    return Err(DbError::NotFound {
+                        code: "conversation_not_found",
+                        message: format!("Conversation {conversation_id} is queued for purge"),
+                    });
+                }
                 if let Some(cmid) = client_message_id {
                     let dup: Option<(String, String, i64, String)> = tx
                         .query_row(
@@ -6775,6 +6797,17 @@ impl DeskDb {
                         )
                         .optional()?;
                     if let Some((mid, stored_conv, user_seq, stored_content)) = dup {
+                        let stored_purging: bool = tx.query_row(
+                            "SELECT EXISTS(SELECT 1 FROM history_purge WHERE kind = 'bot_conversation' AND owner_id = ?1)",
+                            [&stored_conv],
+                            |r| r.get(0),
+                        )?;
+                        if stored_purging {
+                            return Err(DbError::NotFound {
+                                code: "conversation_not_found",
+                                message: format!("Conversation {stored_conv} is queued for purge"),
+                            });
+                        }
                         let stored_reply: Option<(String, i64, String, Option<String>)> = tx
                             .query_row(
                                 "SELECT message_id, seq, content, tool_events_json FROM bot_chat_messages \
@@ -6810,17 +6843,6 @@ impl DeskDb {
                             "pendingApprovals": []
                         }));
                     }
-                }
-                let conv_purging: bool = tx.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM history_purge WHERE kind = 'bot_conversation' AND owner_id = ?1)",
-                    [conversation_id],
-                    |r| r.get(0),
-                )?;
-                if conv_purging {
-                    return Err(DbError::NotFound {
-                        code: "conversation_not_found",
-                        message: format!("Conversation {conversation_id} is queued for purge"),
-                    });
                 }
                 tx.execute(
                     "INSERT INTO bot_conversations (conversation_id, bot_id, title, created_at, updated_at) \

@@ -533,6 +533,19 @@ async fn room_and_bot_cursor_paging_tool_output_blobs_and_verified_backups_work(
         .is_err(),
         "appending to a conversation queued for purge must be rejected"
     );
+    assert!(
+        db.upsert_bot_chat_turn_with_initial_content(
+            "bot-hist-1",
+            &json!({
+                "conversationId": "conv-e2e",
+                "clientMessageId": "cmid-purge-replay",
+                "content": "late replay"
+            }),
+            None,
+        )
+        .is_err(),
+        "duplicate clientMessageId check must not bypass conversation purge guard"
+    );
 
     fixture.finish().await;
 }

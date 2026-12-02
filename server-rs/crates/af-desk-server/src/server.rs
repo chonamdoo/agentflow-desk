@@ -197,10 +197,23 @@ impl ServerState {
                     if startup_disk_guard
                         .ensure_free_space(dir, db_size.saturating_mul(2))
                         .is_ok()
-                    {
-                        af_desk_db::storage_maintenance::migrate_db_to_incremental_auto_vacuum_staged(
+                        && let Err(err) = af_desk_db::storage_maintenance::migrate_db_to_incremental_auto_vacuum_staged(
                             &db_path,
-                        )?;
+                        )
+                    {
+                        if matches!(
+                            err,
+                            af_desk_db::DbError::Conflict {
+                                code: "wal_checkpoint_incomplete",
+                                ..
+                            }
+                        ) {
+                            eprintln!(
+                                "Skipping startup staged auto_vacuum migration until next boot: {err}"
+                            );
+                        } else {
+                            return Err(Box::new(err));
+                        }
                     }
                 }
                 let migrations_dir = config.migrations_dir.clone();
