@@ -920,15 +920,56 @@ fn update_bot_chat_message_on_conn(
     tool_events_json: Option<&str>,
 ) -> Result<(String, String), DbError> {
     check_secret_verdict(inspect_chat_markdown_for_persistence(content))?;
-    if let Some(tools_json) = tool_events_json {
-        inspect_json_str_clean(tools_json)?;
+    let conv_id: String = conn
+        .query_row(
+            "SELECT conversation_id FROM bot_chat_messages WHERE message_id = ?1 AND role = 'assistant'",
+            [message_id],
+            |r| r.get(0),
+        )
+        .optional()?
+        .ok_or_else(|| DbError::NotFound {
+            code: "bot_chat_message_not_found",
+            message: "Assistant message not found".to_string(),
+        })?;
+    let purging: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM history_purge WHERE kind = 'bot_conversation' AND owner_id = ?1)",
+        [&conv_id],
+        |r| r.get(0),
+    )?;
+    if purging {
+        return Err(DbError::NotFound {
+            code: "conversation_not_found",
+            message: "Conversation is queued for purge".to_string(),
+        });
     }
+    let spilled_tools_json = match tool_events_json {
+        Some(raw_tools) => {
+            let final_json = if let Ok(mut parsed) = serde_json::from_str::<Vec<Value>>(raw_tools) {
+                if crate::history_paging::spill_oversized_tool_events_on_conn(
+                    conn,
+                    "bot_chat_message",
+                    message_id,
+                    &mut parsed,
+                )? {
+                    serde_json::to_string(&parsed)?
+                } else {
+                    raw_tools.to_string()
+                }
+            } else {
+                raw_tools.to_string()
+            };
+            inspect_json_str_clean(&final_json)?;
+            Some(final_json)
+        }
+        None => None,
+    };
     conn.query_row(
         "UPDATE bot_chat_messages
          SET content = ?2,
-             tool_events_json = COALESCE(?3, tool_events_json)
+             tool_events_json = COALESCE(?3, tool_events_json),
+             content_revision = content_revision + 1
          WHERE message_id = ?1 AND role = 'assistant' RETURNING bot_id, conversation_id",
-        params![message_id, content, tool_events_json],
+        params![message_id, content, spilled_tools_json.as_deref()],
         |row| Ok((row.get(0)?, row.get(1)?)),
     )
     .optional()?
@@ -3199,6 +3240,17 @@ impl DeskDb {
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
                 ensure_not_estopped_on_conn(tx)?;
+                let conv_purging: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM history_purge WHERE kind = 'bot_conversation' AND owner_id = ?1)",
+                    [&conv_id],
+                    |r| r.get(0),
+                )?;
+                if conv_purging {
+                    return Err(DbError::NotFound {
+                        code: "conversation_not_found",
+                        message: format!("Conversation {conv_id} is queued for purge"),
+                    });
+                }
                 if let Some(cmid) = client_msg_id.as_deref() {
                     let dup: Option<(String, String, i64, String)> = tx
                         .query_row(
@@ -3209,6 +3261,17 @@ impl DeskDb {
                         )
                         .optional()?;
                     if let Some((mid, stored_conv, user_seq, stored_content)) = dup {
+                        let stored_purging: bool = tx.query_row(
+                            "SELECT EXISTS(SELECT 1 FROM history_purge WHERE kind = 'bot_conversation' AND owner_id = ?1)",
+                            [&stored_conv],
+                            |r| r.get(0),
+                        )?;
+                        if stored_purging {
+                            return Err(DbError::NotFound {
+                                code: "conversation_not_found",
+                                message: format!("Conversation {stored_conv} is queued for purge"),
+                            });
+                        }
                         let stored_reply: Option<(String, i64, String, Option<String>)> = tx
                             .query_row(
                                 "SELECT message_id, seq, content, tool_events_json FROM bot_chat_messages \
@@ -6713,6 +6776,17 @@ impl DeskDb {
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
                 ensure_not_estopped_on_conn(tx)?;
+                let conv_purging: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM history_purge WHERE kind = 'bot_conversation' AND owner_id = ?1)",
+                    [conversation_id],
+                    |r| r.get(0),
+                )?;
+                if conv_purging {
+                    return Err(DbError::NotFound {
+                        code: "conversation_not_found",
+                        message: format!("Conversation {conversation_id} is queued for purge"),
+                    });
+                }
                 if let Some(cmid) = client_message_id {
                     let dup: Option<(String, String, i64, String)> = tx
                         .query_row(
@@ -6723,6 +6797,17 @@ impl DeskDb {
                         )
                         .optional()?;
                     if let Some((mid, stored_conv, user_seq, stored_content)) = dup {
+                        let stored_purging: bool = tx.query_row(
+                            "SELECT EXISTS(SELECT 1 FROM history_purge WHERE kind = 'bot_conversation' AND owner_id = ?1)",
+                            [&stored_conv],
+                            |r| r.get(0),
+                        )?;
+                        if stored_purging {
+                            return Err(DbError::NotFound {
+                                code: "conversation_not_found",
+                                message: format!("Conversation {stored_conv} is queued for purge"),
+                            });
+                        }
                         let stored_reply: Option<(String, i64, String, Option<String>)> = tx
                             .query_row(
                                 "SELECT message_id, seq, content, tool_events_json FROM bot_chat_messages \

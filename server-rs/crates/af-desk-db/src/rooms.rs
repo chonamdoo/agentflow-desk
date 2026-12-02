@@ -57,9 +57,27 @@ pub struct RoomExecutionSnapshot {
     pub standup_next_index: i64,
     pub pending_pipeline_index: i64,
     pub active_chain_id: Option<String>,
+    pub active_chain_tokens_used: i64,
+    pub active_chain_token_budget: i64,
     pub members: Vec<String>,
     pub messages: Vec<Value>,
     pub chain_visits: BTreeMap<String, i64>,
+}
+
+/// Structured action proposal emitted by a bot turn and persisted as an owner card.
+#[derive(Debug, Clone)]
+pub struct RoomActionProposalInsert {
+    pub reason: String,
+    pub prompt: Option<String>,
+    pub options_json: String,
+    pub expires_at: Option<i64>,
+}
+
+/// Result returned after settling a room action proposal owner card.
+#[derive(Debug, Clone)]
+pub struct RoomOwnerCardSettlement {
+    pub card: Value,
+    pub room: Value,
 }
 
 /// Next state transition requested after committing a bot turn in a multi-bot room.
@@ -90,6 +108,8 @@ pub struct RoomBotTurnCommit {
     pub handoff_summary: Option<String>,
     pub status: String,
     pub tool_events: Vec<Value>,
+    pub tokens_used: i64,
+    pub action_proposal: Option<RoomActionProposalInsert>,
     pub next: RoomTurnNext,
 }
 
@@ -271,6 +291,37 @@ fn serialize_room_message(input: &MessageWireInput<'_>) -> Value {
     })
 }
 
+pub(crate) fn map_room_message_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
+    let msg_id: String = r.get(0)?;
+    let room_id: String = r.get(1)?;
+    let chain_id: Option<String> = r.get(2)?;
+    let origin_class: String = r.get(3)?;
+    let author_ref: String = r.get(4)?;
+    let taint: i64 = r.get(5)?;
+    let body_text: String = r.get(6)?;
+    let body_sha256: String = r.get(7)?;
+    let envelope_raw: Option<String> = r.get(8)?;
+    let created_at: i64 = r.get(9)?;
+    let seq_order: i64 = r.get(10)?;
+    let meta = envelope_raw
+        .as_deref()
+        .and_then(|raw| serde_json::from_str::<RoomMessageMeta>(raw).ok())
+        .unwrap_or_default();
+    Ok(serialize_room_message(&MessageWireInput {
+        msg_id: &msg_id,
+        room_id: &room_id,
+        chain_id: chain_id.as_deref(),
+        origin_class: &origin_class,
+        author_ref: &author_ref,
+        taint,
+        body_text: &body_text,
+        body_sha256: &body_sha256,
+        created_at,
+        seq_order,
+        meta: &meta,
+    }))
+}
+
 fn load_room_messages(conn: &Connection, room_id: &str) -> Result<Vec<Value>, DbError> {
     let mut stmt = conn.prepare(
         "SELECT msg_id, room_id, chain_id, origin_class, author_ref, taint,
@@ -278,36 +329,7 @@ fn load_room_messages(conn: &Connection, room_id: &str) -> Result<Vec<Value>, Db
          FROM p4_room_messages WHERE room_id = ?1 ORDER BY seq_order ASC",
     )?;
     let rows = stmt
-        .query_map([room_id], |r| {
-            let msg_id: String = r.get(0)?;
-            let room_id: String = r.get(1)?;
-            let chain_id: Option<String> = r.get(2)?;
-            let origin_class: String = r.get(3)?;
-            let author_ref: String = r.get(4)?;
-            let taint: i64 = r.get(5)?;
-            let body_text: String = r.get(6)?;
-            let body_sha256: String = r.get(7)?;
-            let envelope_raw: Option<String> = r.get(8)?;
-            let created_at: i64 = r.get(9)?;
-            let seq_order: i64 = r.get(10)?;
-            let meta = envelope_raw
-                .as_deref()
-                .and_then(|raw| serde_json::from_str::<RoomMessageMeta>(raw).ok())
-                .unwrap_or_default();
-            Ok(serialize_room_message(&MessageWireInput {
-                msg_id: &msg_id,
-                room_id: &room_id,
-                chain_id: chain_id.as_deref(),
-                origin_class: &origin_class,
-                author_ref: &author_ref,
-                taint,
-                body_text: &body_text,
-                body_sha256: &body_sha256,
-                created_at,
-                seq_order,
-                meta: &meta,
-            }))
-        })?
+        .query_map([room_id], map_room_message_row)?
         .collect::<Result<Vec<_>, _>>()?;
     Ok(rows)
 }
@@ -335,26 +357,50 @@ fn load_room_handoffs(conn: &Connection, chain_id: Option<&str>) -> Result<Vec<V
     Ok(rows)
 }
 
-fn load_chain_taint_and_visits(
+struct ChainStateSnapshot {
+    taint: i64,
+    visits: BTreeMap<String, i64>,
+    tokens_used: i64,
+    token_budget: i64,
+}
+
+fn load_chain_state(
     conn: &Connection,
     chain_id: Option<&str>,
-) -> Result<(i64, BTreeMap<String, i64>), DbError> {
+    fallback_budget: i64,
+) -> Result<ChainStateSnapshot, DbError> {
     let Some(cid) = chain_id else {
-        return Ok((0, BTreeMap::new()));
+        return Ok(ChainStateSnapshot {
+            taint: 0,
+            visits: BTreeMap::new(),
+            tokens_used: 0,
+            token_budget: fallback_budget,
+        });
     };
-    let hit: Option<(i64, String)> = conn
+    let hit: Option<(i64, String, i64, i64)> = conn
         .query_row(
-            "SELECT taint, bot_visit_counts_json FROM p4_room_chains WHERE chain_id = ?1 LIMIT 1",
+            "SELECT taint, bot_visit_counts_json, tokens_used, token_budget
+             FROM p4_room_chains WHERE chain_id = ?1 LIMIT 1",
             [cid],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )
         .optional()?;
     match hit {
-        Some((taint, visits_raw)) => {
+        Some((taint, visits_raw, tokens_used, token_budget)) => {
             let visits = serde_json::from_str(&visits_raw).unwrap_or_default();
-            Ok((taint, visits))
+            Ok(ChainStateSnapshot {
+                taint,
+                visits,
+                tokens_used,
+                token_budget,
+            })
         }
-        None => Ok((0, BTreeMap::new())),
+        None => Ok(ChainStateSnapshot {
+            taint: 0,
+            visits: BTreeMap::new(),
+            tokens_used: 0,
+            token_budget: fallback_budget,
+        }),
     }
 }
 
@@ -370,7 +416,7 @@ fn load_effective_halt_reason(conn: &Connection, row: &RoomRow) -> Result<Option
     }
     conn.query_row(
         "SELECT reason FROM p4_room_owner_cards
-         WHERE room_id = ?1 AND kind = 'halted_loop'
+         WHERE room_id = ?1 AND kind IN ('halted_loop', 'halted_budget')
          ORDER BY seq_order DESC LIMIT 1",
         [&row.room_id],
         |r| r.get::<_, String>(0),
@@ -396,7 +442,7 @@ fn serialize_room_summary(
 ) -> Result<Value, DbError> {
     let members = load_room_members(conn, &row.room_id)?;
     let handoffs = load_room_handoffs(conn, row.active_chain_id.as_deref())?;
-    let (taint, _) = load_chain_taint_and_visits(conn, row.active_chain_id.as_deref())?;
+    let chain_state = load_chain_state(conn, row.active_chain_id.as_deref(), row.chain_token_budget)?;
     let starter_prompt = load_room_meta(conn, &row.room_id, "starter_prompt")?;
     let halt_reason = load_effective_halt_reason(conn, row)?;
     let in_room_handoff = row.mode == "pipeline" && (row.hops > 0 || !handoffs.is_empty());
@@ -424,11 +470,13 @@ fn serialize_room_summary(
         "standupNextIndex": row.standup_next_index,
         "pendingPipelineIndex": row.pending_pipeline_index,
         "chainTokenBudget": row.chain_token_budget,
+        "activeChainTokensUsed": chain_state.tokens_used,
+        "activeChainTokenBudget": chain_state.token_budget,
         "activeChainId": row.active_chain_id,
         "activeChainStatus": active_chain_status(&row.state),
         "interruptRequested": row.interrupt_requested,
         "inRoomHandoff": in_room_handoff,
-        "taint": taint,
+        "taint": chain_state.taint,
         "starterPrompt": starter_prompt,
         "haltReason": halt_reason,
         "haltedReason": halt_reason,
@@ -451,27 +499,105 @@ fn serialize_room_summary(
     Ok(obj)
 }
 
+struct OwnerCardRecord {
+    card_id: String,
+    kind: String,
+    room_id: String,
+    chain_id: String,
+    reason: String,
+    bot_id: Option<String>,
+    prompt: Option<String>,
+    status: String,
+    options_json: Option<String>,
+    expires_at: Option<i64>,
+    committed_action: Option<String>,
+    committed_ref: Option<String>,
+    created_at: i64,
+    seq_order: i64,
+}
+
+fn effective_card_status(status: &str, expires_at: Option<i64>, now_ms: i64) -> String {
+    if status == "pending" && expires_at.is_some_and(|exp| now_ms >= exp) {
+        "expired".to_string()
+    } else {
+        status.to_string()
+    }
+}
+
+fn serialize_owner_card(rec: &OwnerCardRecord, now_ms: i64) -> Value {
+    let status = effective_card_status(&rec.status, rec.expires_at, now_ms);
+    json!({
+        "cardId": rec.card_id,
+        "kind": rec.kind,
+        "roomId": rec.room_id,
+        "chainId": rec.chain_id,
+        "reason": rec.reason,
+        "botId": rec.bot_id,
+        "prompt": rec.prompt,
+        "status": status,
+        "optionsJson": rec.options_json,
+        "expiresAt": rec.expires_at,
+        "committedAction": rec.committed_action,
+        "committedRef": rec.committed_ref,
+        "createdAt": rec.created_at,
+        "seqOrder": rec.seq_order,
+    })
+}
+
+fn map_owner_card_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<OwnerCardRecord> {
+    Ok(OwnerCardRecord {
+        card_id: r.get(0)?,
+        kind: r.get(1)?,
+        room_id: r.get(2)?,
+        chain_id: r.get(3)?,
+        reason: r.get(4)?,
+        bot_id: r.get(5)?,
+        prompt: r.get(6)?,
+        status: r.get(7)?,
+        options_json: r.get(8)?,
+        expires_at: r.get(9)?,
+        committed_action: r.get(10)?,
+        committed_ref: r.get(11)?,
+        created_at: r.get(12)?,
+        seq_order: r.get(13)?,
+    })
+}
+
 fn load_room_owner_cards(conn: &Connection, room_id: &str) -> Result<Vec<Value>, DbError> {
+    let now = now_millis();
     let mut stmt = conn.prepare(
-        "SELECT card_id, kind, room_id, chain_id, reason, bot_id, prompt, created_at, seq_order
+        "SELECT card_id, kind, room_id, chain_id, reason, bot_id, prompt,
+                status, options_json, expires_at, committed_action, committed_ref,
+                created_at, seq_order
          FROM p4_room_owner_cards WHERE room_id = ?1 ORDER BY seq_order ASC",
     )?;
     let rows = stmt
-        .query_map([room_id], |r| {
-            Ok(json!({
-                "cardId": r.get::<_, String>(0)?,
-                "kind": r.get::<_, String>(1)?,
-                "roomId": r.get::<_, String>(2)?,
-                "chainId": r.get::<_, String>(3)?,
-                "reason": r.get::<_, String>(4)?,
-                "botId": r.get::<_, Option<String>>(5)?,
-                "prompt": r.get::<_, Option<String>>(6)?,
-                "createdAt": r.get::<_, i64>(7)?,
-                "seqOrder": r.get::<_, i64>(8)?,
-            }))
-        })?
+        .query_map([room_id], map_owner_card_row)?
         .collect::<Result<Vec<_>, _>>()?;
-    Ok(rows)
+    Ok(rows
+        .iter()
+        .map(|rec| serialize_owner_card(rec, now))
+        .collect())
+}
+
+fn load_owner_card_by_id(
+    conn: &Connection,
+    room_id: &str,
+    card_id: &str,
+) -> Result<OwnerCardRecord, DbError> {
+    conn.query_row(
+        "SELECT card_id, kind, room_id, chain_id, reason, bot_id, prompt,
+                status, options_json, expires_at, committed_action, committed_ref,
+                created_at, seq_order
+         FROM p4_room_owner_cards WHERE room_id = ?1 AND card_id = ?2 LIMIT 1",
+        params![room_id, card_id],
+        map_owner_card_row,
+    )
+    .optional()?
+    .ok_or_else(|| DbError::NotFound {
+        code: "card_not_found",
+        message: format!("No card {card_id} in room {room_id}"),
+    })
 }
 
 fn emit_room_message_event_tx(
@@ -678,14 +804,34 @@ fn insert_room_message_tx(
     now_ms: i64,
     meta: &RoomMessageMeta,
 ) -> Result<Value, DbError> {
+    let purging: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM history_purge WHERE kind = 'room' AND owner_id = ?1)",
+        [room_id],
+        |r| r.get(0),
+    )?;
+    if purging {
+        return Err(DbError::NotFound {
+            code: "room_not_found",
+            message: format!("No room {room_id}"),
+        });
+    }
     let msg_id = format!("rmsg_{}", new_uuid());
+    let mut effective_meta = meta.clone();
+    if !effective_meta.tool_events.is_empty() {
+        let _ = crate::history_paging::spill_oversized_tool_events_on_conn(
+            tx,
+            "room_message",
+            &msg_id,
+            &mut effective_meta.tool_events,
+        )?;
+    }
     let seq_order: i64 = tx.query_row(
         "SELECT COALESCE(MAX(seq_order), -1) + 1 FROM p4_room_messages WHERE room_id = ?1",
         [room_id],
         |r| r.get(0),
     )?;
     let body_sha = sha256_lower_hex(body_text.as_bytes());
-    let meta_json = serde_json::to_string(meta)?;
+    let meta_json = serde_json::to_string(&effective_meta)?;
     tx.execute(
         "INSERT INTO p4_room_messages (
             msg_id, room_id, chain_id, origin_class, author_ref, taint,
@@ -716,7 +862,7 @@ fn insert_room_message_tx(
         body_sha256: &body_sha,
         created_at: now_ms,
         seq_order,
-        meta,
+        meta: &effective_meta,
     }))
 }
 
@@ -727,10 +873,14 @@ struct OwnerCardInsert<'a> {
     reason: &'a str,
     bot_id: Option<&'a str>,
     prompt: Option<&'a str>,
+    status: &'a str,
+    options_json: Option<&'a str>,
+    expires_at: Option<i64>,
     now_ms: i64,
 }
 
-fn insert_owner_card_tx(tx: &Connection, card: &OwnerCardInsert<'_>) -> Result<(), DbError> {
+fn insert_owner_card_tx(tx: &Connection, card: &OwnerCardInsert<'_>) -> Result<Value, DbError> {
+    let card_id = format!("card_{}", new_uuid());
     let seq_order: i64 = tx.query_row(
         "SELECT COALESCE(MAX(seq_order), -1) + 1 FROM p4_room_owner_cards WHERE room_id = ?1",
         [card.room_id],
@@ -738,20 +888,116 @@ fn insert_owner_card_tx(tx: &Connection, card: &OwnerCardInsert<'_>) -> Result<(
     )?;
     tx.execute(
         "INSERT INTO p4_room_owner_cards (
-            card_id, kind, room_id, chain_id, reason, bot_id, prompt, created_at, seq_order
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            card_id, kind, room_id, chain_id, reason, bot_id, prompt,
+            status, options_json, expires_at, committed_action, committed_ref,
+            created_at, seq_order
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, NULL, NULL, ?11, ?12)",
         params![
-            format!("card_{}", new_uuid()),
+            card_id,
             card.kind,
             card.room_id,
             card.chain_id,
             card.reason,
             card.bot_id,
             card.prompt,
+            card.status,
+            card.options_json,
+            card.expires_at,
             card.now_ms,
             seq_order,
         ],
     )?;
+    let rec = OwnerCardRecord {
+        card_id,
+        kind: card.kind.to_string(),
+        room_id: card.room_id.to_string(),
+        chain_id: card.chain_id.to_string(),
+        reason: card.reason.to_string(),
+        bot_id: card.bot_id.map(ToString::to_string),
+        prompt: card.prompt.map(ToString::to_string),
+        status: card.status.to_string(),
+        options_json: card.options_json.map(ToString::to_string),
+        expires_at: card.expires_at,
+        committed_action: None,
+        committed_ref: None,
+        created_at: card.now_ms,
+        seq_order,
+    };
+    Ok(serialize_owner_card(&rec, card.now_ms))
+}
+
+fn accumulate_chain_tokens_tx(
+    tx: &Connection,
+    chain_id: &str,
+    delta_tokens: i64,
+) -> Result<(i64, i64), DbError> {
+    if delta_tokens > 0 {
+        tx.execute(
+            "UPDATE p4_room_chains SET tokens_used = tokens_used + ?1 WHERE chain_id = ?2",
+            params![delta_tokens, chain_id],
+        )?;
+    }
+    tx.query_row(
+        "SELECT tokens_used, token_budget FROM p4_room_chains WHERE chain_id = ?1 LIMIT 1",
+        [chain_id],
+        |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
+    )
+    .map_err(DbError::from)
+}
+
+fn halt_room_budget_tx(
+    tx: &Connection,
+    room: &RoomRow,
+    chain_id: &str,
+    reason: &str,
+    bot_id: Option<&str>,
+    now_ms: i64,
+) -> Result<(), DbError> {
+    let changed = tx.execute(
+        "UPDATE p4_rooms
+         SET state = 'HALTED_BUDGET', turn_owner = NULL, turn_seq = turn_seq + 1, updated_at = ?1
+         WHERE room_id = ?2 AND turn_seq = ?3",
+        params![now_ms, room.room_id, room.turn_seq],
+    )?;
+    if changed != 1 {
+        return Err(DbError::Conflict {
+            code: "turn_seq_conflict",
+            message: "Concurrent room update detected".to_string(),
+        });
+    }
+    tx.execute(
+        "UPDATE p4_room_chains SET status = 'halted' WHERE chain_id = ?1",
+        [chain_id],
+    )?;
+    set_room_meta_tx(tx, &room.room_id, "halt_reason", Some(reason))?;
+    insert_owner_card_tx(
+        tx,
+        &OwnerCardInsert {
+            kind: "halted_budget",
+            room_id: &room.room_id,
+            chain_id,
+            reason,
+            bot_id,
+            prompt: None,
+            status: "pending",
+            options_json: None,
+            expires_at: None,
+            now_ms,
+        },
+    )?;
+    append_event_on_conn(
+        tx,
+        None,
+        "room.halted_budget",
+        &json!({
+            "roomId": room.room_id,
+            "chainId": chain_id,
+            "reason": reason,
+            "haltReason": reason,
+            "botId": bot_id,
+        }),
+    )?;
+    emit_room_updated_event_tx(tx, &room.room_id)?;
     Ok(())
 }
 
@@ -789,6 +1035,9 @@ fn halt_room_loop_tx(
             reason,
             bot_id,
             prompt: None,
+            status: "pending",
+            options_json: None,
+            expires_at: None,
             now_ms,
         },
     )?;
@@ -948,20 +1197,29 @@ fn clamp_max_hops(mode: &str, requested: i64) -> i64 {
 }
 
 impl DeskDb {
-    /// Lists multi-bot rooms with optional `botId` filter and archive exclusion.
+    /// Lists multi-bot rooms with optional `botId` filter and bounded archived snapshot cap (recent 7 days, max 100).
     pub fn list_p4_rooms_filtered(
         &self,
         bot_id: Option<&str>,
         include_archived: bool,
     ) -> Result<Vec<Value>, DbError> {
+        const ARCHIVED_SNAPSHOT_MAX_AGE_MS: i64 = 7 * 24 * 60 * 60 * 1000;
+        const ARCHIVED_SNAPSHOT_MAX_COUNT: usize = 100;
         let bot_filter = bot_id.map(ToString::to_string);
+        let archived_cutoff_ms = now_millis().saturating_sub(ARCHIVED_SNAPSHOT_MAX_AGE_MS);
         self.with_conn(|conn| {
             let mut stmt = conn.prepare(
-                "SELECT room_id, name, mode, coordinator_bot_id, state, turn_owner, turn_seq,
-                        turn_deadline, policy_epoch, max_hops, chain_token_budget, active_chain_id,
-                        pending_pipeline_index, standup_next_index, interrupt_requested,
-                        hops, archived_at, preset_id
-                 FROM p4_rooms ORDER BY room_id ASC",
+                "SELECT r.room_id, r.name, r.mode, r.coordinator_bot_id, r.state, r.turn_owner, r.turn_seq,
+                        r.turn_deadline, r.policy_epoch, r.max_hops, r.chain_token_budget, r.active_chain_id,
+                        r.pending_pipeline_index, r.standup_next_index, r.interrupt_requested,
+                        r.hops, r.archived_at, r.preset_id
+                 FROM p4_rooms r
+                 WHERE NOT EXISTS (
+                     SELECT 1 FROM history_purge p WHERE p.kind = 'room' AND p.owner_id = r.room_id
+                 )
+                 ORDER BY CASE WHEN r.state = 'ARCHIVED' THEN 1 ELSE 0 END ASC,
+                          COALESCE(r.archived_at, 0) DESC,
+                          r.room_id ASC",
             )?;
             let rows = stmt
                 .query_map([], |r| {
@@ -989,9 +1247,15 @@ impl DeskDb {
                 .collect::<Result<Vec<_>, _>>()?;
 
             let mut out = Vec::new();
+            let mut archived_count = 0usize;
             for row in rows {
-                if !include_archived && row.state == "ARCHIVED" {
-                    continue;
+                if row.state == "ARCHIVED" {
+                    if !include_archived {
+                        continue;
+                    }
+                    if row.archived_at.is_some_and(|ts| ts < archived_cutoff_ms) {
+                        continue;
+                    }
                 }
                 let serialized = serialize_room_summary(conn, &row, false)?;
                 if let Some(bid) = bot_filter.as_deref() {
@@ -1004,6 +1268,12 @@ impl DeskDb {
                     if !is_coord && !is_member {
                         continue;
                     }
+                }
+                if row.state == "ARCHIVED" {
+                    if archived_count >= ARCHIVED_SNAPSHOT_MAX_COUNT {
+                        continue;
+                    }
+                    archived_count += 1;
                 }
                 out.push(serialized);
             }
@@ -1276,6 +1546,17 @@ impl DeskDb {
     /// Reads full room state including ordered members, messages, handoffs, and linked QA requests.
     pub fn get_p4_room(&self, room_id: &str) -> Result<Value, DbError> {
         self.with_conn(|conn| {
+            let purging: bool = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM history_purge WHERE kind = 'room' AND owner_id = ?1)",
+                [room_id],
+                |r| r.get(0),
+            )?;
+            if purging {
+                return Err(DbError::NotFound {
+                    code: "room_not_found",
+                    message: format!("No room {room_id}"),
+                });
+            }
             let row = load_room_row(conn, room_id)?;
             serialize_room_summary(conn, &row, true)
         })
@@ -1290,8 +1571,8 @@ impl DeskDb {
             let row = load_room_row(conn, room_id)?;
             let members = load_room_members(conn, room_id)?;
             let messages = load_room_messages(conn, room_id)?;
-            let (_, chain_visits) =
-                load_chain_taint_and_visits(conn, row.active_chain_id.as_deref())?;
+            let chain_state =
+                load_chain_state(conn, row.active_chain_id.as_deref(), row.chain_token_budget)?;
             Ok(RoomExecutionSnapshot {
                 room_id: row.room_id,
                 name: row.name,
@@ -1305,10 +1586,181 @@ impl DeskDb {
                 standup_next_index: row.standup_next_index,
                 pending_pipeline_index: row.pending_pipeline_index,
                 active_chain_id: row.active_chain_id,
+                active_chain_tokens_used: chain_state.tokens_used,
+                active_chain_token_budget: chain_state.token_budget,
                 members,
                 messages,
-                chain_visits,
+                chain_visits: chain_state.visits,
             })
+        })
+    }
+
+    /// Accumulates token usage into an active room chain and returns `(tokens_used, token_budget)`.
+    pub fn add_p4_room_chain_tokens(
+        &self,
+        room_id: &str,
+        chain_id: &str,
+        delta_tokens: i64,
+    ) -> Result<(i64, i64), DbError> {
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                let _ = load_room_row(tx, room_id)?;
+                accumulate_chain_tokens_tx(tx, chain_id, delta_tokens)
+            })
+        })
+    }
+
+    /// Creates an `action_proposal` owner card directly on a room and returns its serialized JSON.
+    pub fn create_p4_room_action_proposal_card(
+        &self,
+        room_id: &str,
+        chain_id: Option<&str>,
+        bot_id: Option<&str>,
+        proposal: &RoomActionProposalInsert,
+    ) -> Result<Value, DbError> {
+        let now = now_millis();
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                let mut room = load_room_row(tx, room_id)?;
+                let resolved_chain = match chain_id {
+                    Some(cid) if !cid.trim().is_empty() => cid.to_string(),
+                    _ => ensure_active_chain_tx(tx, &mut room, now)?,
+                };
+                let card = insert_owner_card_tx(
+                    tx,
+                    &OwnerCardInsert {
+                        kind: "action_proposal",
+                        room_id,
+                        chain_id: &resolved_chain,
+                        reason: &proposal.reason,
+                        bot_id,
+                        prompt: proposal.prompt.as_deref(),
+                        status: "pending",
+                        options_json: Some(&proposal.options_json),
+                        expires_at: proposal.expires_at,
+                        now_ms: now,
+                    },
+                )?;
+                append_event_on_conn(
+                    tx,
+                    None,
+                    "room.card_created",
+                    &json!({
+                        "roomId": room_id,
+                        "chainId": resolved_chain,
+                        "card": card,
+                    }),
+                )?;
+                emit_room_updated_event_tx(tx, room_id)?;
+                Ok(card)
+            })
+        })
+    }
+
+    /// Loads one room owner card by `(room_id, card_id)`.
+    pub fn get_p4_room_owner_card(&self, room_id: &str, card_id: &str) -> Result<Value, DbError> {
+        let now = now_millis();
+        self.with_conn(|conn| {
+            let rec = load_owner_card_by_id(conn, room_id, card_id)?;
+            Ok(serialize_owner_card(&rec, now))
+        })
+    }
+
+    /// Atomically settles a pending `action_proposal` card enforcing idempotency (409) and TTL (410).
+    pub fn settle_p4_room_owner_card(
+        &self,
+        room_id: &str,
+        card_id: &str,
+        next_status: &str,
+        committed_action: &str,
+        committed_ref: Option<&str>,
+    ) -> Result<RoomOwnerCardSettlement, DbError> {
+        if !matches!(next_status, "committed" | "dismissed") {
+            return Err(DbError::InvalidInput {
+                code: "invalid_card_status",
+                message: format!("Invalid target card status: {next_status}"),
+            });
+        }
+        let now = now_millis();
+        enum SettleTxOutcome {
+            Settled(Value),
+            Expired,
+        }
+        self.with_conn(|conn| {
+            let outcome = with_write_tx(conn, |tx| {
+                let _ = load_room_row(tx, room_id)?;
+                let rec = load_owner_card_by_id(tx, room_id, card_id)?;
+                if rec.kind != "action_proposal" {
+                    return Err(DbError::InvalidInput {
+                        code: "card_not_action_proposal",
+                        message: format!("Card {card_id} has kind '{}' and cannot be committed", rec.kind),
+                    });
+                }
+                match rec.status.as_str() {
+                    "committed" | "dismissed" => {
+                        return Err(DbError::Conflict {
+                            code: "card_already_settled",
+                            message: format!(
+                                "Card {card_id} is already {} (action={})",
+                                rec.status,
+                                rec.committed_action.as_deref().unwrap_or("none")
+                            ),
+                        });
+                    }
+                    "expired" => return Ok(SettleTxOutcome::Expired),
+                    _ => {}
+                }
+                if rec.expires_at.is_some_and(|exp| now >= exp) {
+                    tx.execute(
+                        "UPDATE p4_room_owner_cards
+                         SET status = 'expired'
+                         WHERE room_id = ?1 AND card_id = ?2 AND status = 'pending'",
+                        params![room_id, card_id],
+                    )?;
+                    emit_room_updated_event_tx(tx, room_id)?;
+                    return Ok(SettleTxOutcome::Expired);
+                }
+                let changed = tx.execute(
+                    "UPDATE p4_room_owner_cards
+                     SET status = ?1, committed_action = ?2, committed_ref = ?3
+                     WHERE room_id = ?4 AND card_id = ?5 AND status = 'pending'",
+                    params![next_status, committed_action, committed_ref, room_id, card_id],
+                )?;
+                if changed != 1 {
+                    return Err(DbError::Conflict {
+                        code: "card_already_settled",
+                        message: format!("Card {card_id} was concurrently settled"),
+                    });
+                }
+                let updated = load_owner_card_by_id(tx, room_id, card_id)?;
+                let card_json = serialize_owner_card(&updated, now);
+                append_event_on_conn(
+                    tx,
+                    None,
+                    "room.card_settled",
+                    &json!({
+                        "roomId": room_id,
+                        "cardId": card_id,
+                        "status": next_status,
+                        "committedAction": committed_action,
+                        "committedRef": committed_ref,
+                        "card": card_json,
+                    }),
+                )?;
+                emit_room_updated_event_tx(tx, room_id)?;
+                Ok(SettleTxOutcome::Settled(card_json))
+            })?;
+            match outcome {
+                SettleTxOutcome::Expired => Err(DbError::Gone {
+                    code: "card_expired",
+                    message: format!("Action proposal card {card_id} has expired"),
+                }),
+                SettleTxOutcome::Settled(card) => {
+                    let row = load_room_row(conn, room_id)?;
+                    let room = serialize_room_summary(conn, &row, true)?;
+                    Ok(RoomOwnerCardSettlement { card, room })
+                }
+            }
         })
     }
 
@@ -1386,6 +1838,90 @@ impl DeskDb {
 
                 let members = load_room_members(tx, &input.room_id)?;
                 let chain_id = ensure_active_chain_tx(tx, &mut room, now)?;
+                let (tokens_used_after, token_budget) =
+                    accumulate_chain_tokens_tx(tx, &chain_id, input.tokens_used)?;
+
+                let insert_optional_proposal = |tx: &Connection| -> Result<(), DbError> {
+                    if let Some(proposal) = &input.action_proposal {
+                        let card = insert_owner_card_tx(
+                            tx,
+                            &OwnerCardInsert {
+                                kind: "action_proposal",
+                                room_id: &input.room_id,
+                                chain_id: &chain_id,
+                                reason: &proposal.reason,
+                                bot_id: Some(&input.bot_id),
+                                prompt: proposal.prompt.as_deref(),
+                                status: "pending",
+                                options_json: Some(&proposal.options_json),
+                                expires_at: proposal.expires_at,
+                                now_ms: now,
+                            },
+                        )?;
+                        append_event_on_conn(
+                            tx,
+                            None,
+                            "room.card_created",
+                            &json!({
+                                "roomId": &input.room_id,
+                                "chainId": &chain_id,
+                                "card": card,
+                            }),
+                        )?;
+                    }
+                    Ok(())
+                };
+
+                if matches!(input.next, RoomTurnNext::NextBot { .. })
+                    && token_budget > 0
+                    && tokens_used_after >= token_budget
+                {
+                    let next_turn_seq = room.turn_seq + 1;
+                    let hop_num = u32::try_from(room.hops + 1).ok();
+                    let msg_meta = RoomMessageMeta {
+                        hop: hop_num,
+                        turn_seq: Some(next_turn_seq),
+                        handoff_to: None,
+                        handoff_summary: input.handoff_summary.clone(),
+                        in_room_handoff: false,
+                        provider: input.provider.clone(),
+                        model: input.model.clone(),
+                        status: Some(input.status.clone()),
+                        tool_events: input.tool_events.clone(),
+                        ..RoomMessageMeta::default()
+                    };
+                    let msg = insert_room_message_tx(
+                        tx,
+                        &input.room_id,
+                        Some(&chain_id),
+                        "bot",
+                        &input.bot_id,
+                        &input.content,
+                        now,
+                        &msg_meta,
+                    )?;
+                    insert_optional_proposal(tx)?;
+                    let reason = format!(
+                        "token_budget_exceeded:{tokens_used_after}>={token_budget}"
+                    );
+                    halt_room_budget_tx(
+                        tx,
+                        &room,
+                        &chain_id,
+                        &reason,
+                        Some(&input.bot_id),
+                        now,
+                    )?;
+                    emit_room_message_event_tx(
+                        tx,
+                        &input.room_id,
+                        Some(&chain_id),
+                        "HALTED_BUDGET",
+                        next_turn_seq,
+                        &msg,
+                    )?;
+                    return Ok((msg, Some(reason), None));
+                }
 
                 match &input.next {
                     RoomTurnNext::NextBot {
@@ -1417,6 +1953,7 @@ impl DeskDb {
                                 now,
                                 &msg_meta,
                             )?;
+                            insert_optional_proposal(tx)?;
                             let halted = execute_pipeline_handoff_tx(
                                 tx,
                                 &mut room,
@@ -1473,6 +2010,7 @@ impl DeskDb {
                                 now,
                                 &msg_meta,
                             )?;
+                            insert_optional_proposal(tx)?;
                             let changed = tx.execute(
                                 "UPDATE p4_rooms
                                  SET state = 'TURN_ACTIVE',
@@ -1538,6 +2076,7 @@ impl DeskDb {
                             now,
                             &msg_meta,
                         )?;
+                        insert_optional_proposal(tx)?;
                         let changed = tx.execute(
                             "UPDATE p4_rooms
                              SET state = 'COMPLETED',
@@ -1608,6 +2147,7 @@ impl DeskDb {
                             now,
                             &msg_meta,
                         )?;
+                        insert_optional_proposal(tx)?;
                         let changed = tx.execute(
                             "UPDATE p4_rooms
                              SET state = 'AWAITING_OWNER',
@@ -1632,6 +2172,9 @@ impl DeskDb {
                                 reason,
                                 bot_id: Some(&input.bot_id),
                                 prompt: prompt.as_deref(),
+                                status: "pending",
+                                options_json: None,
+                                expires_at: None,
                                 now_ms: now,
                             },
                         )?;
@@ -1714,9 +2257,39 @@ impl DeskDb {
         })
     }
 
-    /// Appends a message to a room with `turn_seq` CAS check, follow-up round reactivation, and optional handoff routing.
+    /// Appends a message to a room with `turn_seq` CAS check, `sendMode` interruption handling, follow-up round reactivation, and optional handoff routing.
     pub fn send_p4_room_message(&self, room_id: &str, body: &Value) -> Result<Value, DbError> {
-        let content = body
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum RoomSendMode {
+            Default,
+            Steer,
+            StopAndSend,
+        }
+
+        let send_mode = match body.get("sendMode") {
+            None | Some(Value::Null) => RoomSendMode::Default,
+            Some(Value::String(raw)) => match raw.trim() {
+                "" => RoomSendMode::Default,
+                "steer" => RoomSendMode::Steer,
+                "stop_and_send" => RoomSendMode::StopAndSend,
+                other => {
+                    return Err(DbError::InvalidInput {
+                        code: "invalid_send_mode",
+                        message: format!(
+                            "Invalid sendMode '{other}': expected 'steer' or 'stop_and_send'"
+                        ),
+                    });
+                }
+            },
+            Some(_) => {
+                return Err(DbError::InvalidInput {
+                    code: "invalid_send_mode",
+                    message: "sendMode must be a string".to_string(),
+                });
+            }
+        };
+        let resume_flag = body.get("resume").and_then(Value::as_bool) == Some(true);
+        let raw_content = body
             .get("content")
             .or_else(|| body.get("body"))
             .or_else(|| body.get("bodyText"))
@@ -1724,11 +2297,13 @@ impl DeskDb {
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .ok_or_else(|| DbError::InvalidInput {
+            .map(ToString::to_string);
+        if raw_content.is_none() && !resume_flag {
+            return Err(DbError::InvalidInput {
                 code: "invalid_request",
                 message: "content is required".to_string(),
-            })?
-            .to_string();
+            });
+        }
         let author_bot_id = body
             .get("senderBotId")
             .or_else(|| body.get("botId"))
@@ -1766,26 +2341,42 @@ impl DeskDb {
             .filter(|s| !s.is_empty())
             .map(ToString::to_string);
         let handoff_flag = body.get("handoff").and_then(Value::as_bool) == Some(true);
-        let resume_flag = body.get("resume").and_then(Value::as_bool) == Some(true);
         let brief_text = body
             .get("brief")
             .and_then(Value::as_str)
-            .unwrap_or(&content)
-            .to_string();
+            .map(ToString::to_string)
+            .or_else(|| raw_content.clone())
+            .unwrap_or_default();
         let now = now_millis();
 
         self.with_conn(|conn| {
-            let msg = with_write_tx(conn, |tx| {
+            let (msg, steered_in_flight) = with_write_tx(conn, |tx| {
                 let mut room = load_room_row(tx, room_id)?;
+                let was_awaiting_owner = room.state == "AWAITING_OWNER";
+                let in_flight = matches!(room.state.as_str(), "TURN_ACTIVE" | "ROUTING");
                 let reactivate_completed = origin_class == "owner" && room.state == "COMPLETED";
                 let reactivate_halted = origin_class == "owner"
                     && resume_flag
                     && matches!(room.state.as_str(), "HALTED_LOOP" | "HALTED_BUDGET");
-                let start_new_round = reactivate_completed || reactivate_halted;
+                if raw_content.is_none() && !reactivate_halted {
+                    return Err(DbError::InvalidInput {
+                        code: "invalid_request",
+                        message: "content is required".to_string(),
+                    });
+                }
+                let interrupt_stop_and_send = origin_class == "owner"
+                    && send_mode == RoomSendMode::StopAndSend
+                    && (in_flight || was_awaiting_owner);
+                let steer_in_flight =
+                    origin_class == "owner" && send_mode == RoomSendMode::Steer && in_flight;
+                let start_new_round =
+                    reactivate_completed || reactivate_halted || interrupt_stop_and_send;
                 if !start_new_round {
                     ensure_room_mutable(&room.state)?;
                 }
-                verify_turn_seq_cas(body, room.turn_seq)?;
+                if !(steer_in_flight || interrupt_stop_and_send) {
+                    verify_turn_seq_cas(body, room.turn_seq)?;
+                }
                 let members = load_room_members(tx, room_id)?;
                 let chain_id = if start_new_round
                     || (origin_class == "owner" && room.state == "IDLE" && !handoff_flag)
@@ -1795,29 +2386,55 @@ impl DeskDb {
                     ensure_active_chain_tx(tx, &mut room, now)?
                 };
 
+                if reactivate_halted {
+                    tx.execute(
+                        "UPDATE p4_room_owner_cards
+                         SET status = 'committed', committed_action = 'resume'
+                         WHERE room_id = ?1
+                           AND kind IN ('halted_loop', 'halted_budget')
+                           AND status = 'pending'",
+                        [room_id],
+                    )?;
+                }
+                if origin_class == "owner" && was_awaiting_owner {
+                    tx.execute(
+                        "UPDATE p4_room_owner_cards
+                         SET status = 'committed', committed_action = 'owner_reply'
+                         WHERE room_id = ?1
+                           AND kind = 'ask_owner'
+                           AND status = 'pending'",
+                        [room_id],
+                    )?;
+                }
+
                 let next_turn_seq = room.turn_seq + 1;
-                let msg_meta = RoomMessageMeta {
-                    turn_seq: Some(next_turn_seq),
-                    handoff_to: if room.mode == "pipeline" && (handoff_flag || to_bot_req.is_some())
-                    {
-                        to_bot_req.clone()
-                    } else {
-                        None
-                    },
-                    in_room_handoff: room.mode == "pipeline"
-                        && (handoff_flag || to_bot_req.is_some()),
-                    ..RoomMessageMeta::default()
+                let msg = if let Some(content) = raw_content.as_deref() {
+                    let msg_meta = RoomMessageMeta {
+                        turn_seq: Some(next_turn_seq),
+                        handoff_to: if room.mode == "pipeline"
+                            && (handoff_flag || to_bot_req.is_some())
+                        {
+                            to_bot_req.clone()
+                        } else {
+                            None
+                        },
+                        in_room_handoff: room.mode == "pipeline"
+                            && (handoff_flag || to_bot_req.is_some()),
+                        ..RoomMessageMeta::default()
+                    };
+                    Some(insert_room_message_tx(
+                        tx,
+                        room_id,
+                        Some(&chain_id),
+                        &origin_class,
+                        &author_ref,
+                        content,
+                        now,
+                        &msg_meta,
+                    )?)
+                } else {
+                    None
                 };
-                let msg = insert_room_message_tx(
-                    tx,
-                    room_id,
-                    Some(&chain_id),
-                    &origin_class,
-                    &author_ref,
-                    &content,
-                    now,
-                    &msg_meta,
-                )?;
 
                 if room.mode == "pipeline" && (handoff_flag || to_bot_req.is_some()) {
                     if members.is_empty() {
@@ -1860,14 +2477,16 @@ impl DeskDb {
                                 "UPDATE p4_room_chains SET status = 'closed' WHERE chain_id = ?1",
                                 [&chain_id],
                             )?;
-                            emit_room_message_event_tx(
-                                tx,
-                                room_id,
-                                Some(&chain_id),
-                                "COMPLETED",
-                                next_turn_seq,
-                                &msg,
-                            )?;
+                            if let Some(inserted) = msg.as_ref() {
+                                emit_room_message_event_tx(
+                                    tx,
+                                    room_id,
+                                    Some(&chain_id),
+                                    "COMPLETED",
+                                    next_turn_seq,
+                                    inserted,
+                                )?;
+                            }
                             emit_room_updated_event_tx(tx, room_id)?;
                             emit_room_completed_event_tx(
                                 tx,
@@ -1876,7 +2495,7 @@ impl DeskDb {
                                 next_turn_seq,
                                 room.hops,
                             )?;
-                            return Ok(msg);
+                            return Ok((msg.unwrap_or(Value::Null), false));
                         }
                         members[next_idx].clone()
                     };
@@ -1894,17 +2513,44 @@ impl DeskDb {
                     } else {
                         room.state.as_str()
                     };
-                    emit_room_message_event_tx(
-                        tx,
-                        room_id,
-                        Some(&chain_id),
-                        final_state,
-                        next_turn_seq,
-                        &msg,
-                    )?;
+                    if let Some(inserted) = msg.as_ref() {
+                        emit_room_message_event_tx(
+                            tx,
+                            room_id,
+                            Some(&chain_id),
+                            final_state,
+                            next_turn_seq,
+                            inserted,
+                        )?;
+                    }
                     if halted.is_none() {
                         emit_room_updated_event_tx(tx, room_id)?;
                     }
+                } else if steer_in_flight {
+                    let changed = tx.execute(
+                        "UPDATE p4_rooms
+                         SET turn_seq = turn_seq + 1, updated_at = ?1
+                         WHERE room_id = ?2 AND turn_seq = ?3",
+                        params![now, room.room_id, room.turn_seq],
+                    )?;
+                    if changed != 1 {
+                        return Err(DbError::Conflict {
+                            code: "turn_seq_conflict",
+                            message: "Concurrent room update detected".to_string(),
+                        });
+                    }
+                    if let Some(inserted) = msg.as_ref() {
+                        emit_room_message_event_tx(
+                            tx,
+                            room_id,
+                            Some(&chain_id),
+                            room.state.as_str(),
+                            next_turn_seq,
+                            inserted,
+                        )?;
+                    }
+                    emit_room_updated_event_tx(tx, room_id)?;
+                    return Ok((msg.unwrap_or(Value::Null), true));
                 } else {
                     let next_owner = if start_new_round {
                         members.first().cloned()
@@ -1935,24 +2581,83 @@ impl DeskDb {
                             message: "Concurrent room update detected".to_string(),
                         });
                     }
-                    emit_room_message_event_tx(
-                        tx,
-                        room_id,
-                        Some(&chain_id),
-                        next_state,
-                        next_turn_seq,
-                        &msg,
-                    )?;
+                    if let Some(inserted) = msg.as_ref() {
+                        emit_room_message_event_tx(
+                            tx,
+                            room_id,
+                            Some(&chain_id),
+                            next_state,
+                            next_turn_seq,
+                            inserted,
+                        )?;
+                    }
                     emit_room_updated_event_tx(tx, room_id)?;
                 }
-                Ok(msg)
+                Ok((msg.unwrap_or(Value::Null), false))
             })?;
             let row = load_room_row(conn, room_id)?;
             let mut out = serialize_room_summary(conn, &row, true)?;
             if let Some(map) = out.as_object_mut() {
                 map.insert("message".to_string(), msg);
+                map.insert("steered".to_string(), Value::Bool(steered_in_flight));
             }
             Ok(out)
+        })
+    }
+
+    /// Reopens a completed room on a fresh chain to answer an owner steer message sent during its final turn.
+    pub fn reopen_p4_room_for_steered_followup(
+        &self,
+        room_id: &str,
+        expected_chain_id: Option<&str>,
+    ) -> Result<Value, DbError> {
+        let now = now_millis();
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                let mut room = load_room_row(tx, room_id)?;
+                if room.state != "COMPLETED" {
+                    return Err(DbError::Conflict {
+                        code: "room_not_completed",
+                        message: format!(
+                            "Room {room_id} is in state '{}' and cannot reopen for steered follow-up",
+                            room.state
+                        ),
+                    });
+                }
+                if let Some(expected) = expected_chain_id
+                    && room.active_chain_id.as_deref() != Some(expected)
+                {
+                    return Err(DbError::Conflict {
+                        code: "room_chain_superseded",
+                        message: format!("Room {room_id} moved to a newer chain"),
+                    });
+                }
+                let members = load_room_members(tx, room_id)?;
+                if members.is_empty() {
+                    return Err(DbError::InvalidInput {
+                        code: "room_has_no_members",
+                        message: format!("Room {room_id} has no members"),
+                    });
+                }
+                open_fresh_chain_tx(tx, &mut room, now)?;
+                let next_owner = members.first().cloned();
+                let changed = tx.execute(
+                    "UPDATE p4_rooms
+                     SET state = 'TURN_ACTIVE', turn_owner = ?1, turn_seq = turn_seq + 1, updated_at = ?2
+                     WHERE room_id = ?3 AND turn_seq = ?4",
+                    params![next_owner, now, room.room_id, room.turn_seq],
+                )?;
+                if changed != 1 {
+                    return Err(DbError::Conflict {
+                        code: "turn_seq_conflict",
+                        message: "Concurrent room update detected".to_string(),
+                    });
+                }
+                emit_room_updated_event_tx(tx, room_id)?;
+                Ok(())
+            })?;
+            let row = load_room_row(conn, room_id)?;
+            serialize_room_summary(conn, &row, true)
         })
     }
 
@@ -2355,7 +3060,7 @@ impl DeskDb {
         })
     }
 
-    /// Halts a room immediately with optional CAS `turnSeq` check.
+    /// Halts a room immediately with optional CAS `turnSeq` check and optional `botId` target check.
     pub fn halt_p4_room(&self, room_id: &str, body: &Value) -> Result<Value, DbError> {
         let now = now_millis();
         let target_state = match body.get("state").and_then(Value::as_str) {
@@ -2370,6 +3075,19 @@ impl DeskDb {
             .filter(|s| !s.is_empty())
             .unwrap_or("manual_halt")
             .to_string();
+        let target_bot_id = body
+            .get("botId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let expected_chain_id = body
+            .get("expectedChainId")
+            .or_else(|| body.get("chainId"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
 
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
@@ -2379,6 +3097,25 @@ impl DeskDb {
                     return Err(DbError::Conflict {
                         code: "room_not_active",
                         message: format!("Room {room_id} is archived"),
+                    });
+                }
+                if let Some(expected_chain) = expected_chain_id.as_deref()
+                    && room.active_chain_id.as_deref() != Some(expected_chain)
+                {
+                    return Err(DbError::Conflict {
+                        code: "room_chain_superseded",
+                        message: format!("Room {room_id} moved to a newer chain"),
+                    });
+                }
+                if let Some(requested_bot) = target_bot_id.as_deref()
+                    && room.turn_owner.as_deref() != Some(requested_bot)
+                {
+                    return Err(DbError::Conflict {
+                        code: "bot_not_turn_owner",
+                        message: format!(
+                            "Bot {requested_bot} is not the active turn owner ({})",
+                            room.turn_owner.as_deref().unwrap_or("none")
+                        ),
                     });
                 }
                 let changed = tx.execute(
@@ -2393,11 +3130,34 @@ impl DeskDb {
                         message: "Concurrent room update detected".to_string(),
                     });
                 }
+                let card_bot = target_bot_id.as_deref().or(room.turn_owner.as_deref());
                 if let Some(cid) = room.active_chain_id.as_deref() {
                     tx.execute(
                         "UPDATE p4_room_chains SET status = 'halted' WHERE chain_id = ?1",
                         [cid],
                     )?;
+                    if target_state != "ESTOPPED" {
+                        let card_kind = if target_state == "HALTED_BUDGET" {
+                            "halted_budget"
+                        } else {
+                            "halted_loop"
+                        };
+                        insert_owner_card_tx(
+                            tx,
+                            &OwnerCardInsert {
+                                kind: card_kind,
+                                room_id,
+                                chain_id: cid,
+                                reason: &reason,
+                                bot_id: card_bot,
+                                prompt: None,
+                                status: "pending",
+                                options_json: None,
+                                expires_at: None,
+                                now_ms: now,
+                            },
+                        )?;
+                    }
                 }
                 set_room_meta_tx(tx, room_id, "halt_reason", Some(&reason))?;
                 append_event_on_conn(
@@ -2409,6 +3169,7 @@ impl DeskDb {
                         "state": target_state,
                         "reason": reason,
                         "haltReason": reason,
+                        "botId": card_bot,
                     }),
                 )?;
                 emit_room_updated_event_tx(tx, room_id)?;
@@ -2510,6 +3271,8 @@ mod tests {
                 handoff_summary: Some("Proposed LRU option".to_string()),
                 status: "done".to_string(),
                 tool_events: Vec::new(),
+                tokens_used: 0,
+                action_proposal: None,
                 next: RoomTurnNext::Completed,
             })
             .expect("commit bot turn");
@@ -2578,5 +3341,375 @@ mod tests {
             .expect("advance standup");
         assert_eq!(done["state"], "COMPLETED");
         assert_eq!(done["messages"].as_array().expect("messages").len(), 0);
+    }
+
+    #[test]
+    fn send_mode_steer_and_stop_and_send_handle_in_flight_turns_without_spurious_conflict() {
+        let db = test_db();
+        let created = db
+            .create_or_upsert_p4_room(&json!({
+                "roomId": "room-interrupt-1",
+                "name": "Council",
+                "mode": "standup",
+                "memberBotIds": ["bot-a", "bot-b", "bot-c"],
+                "starterPrompt": "Start standup"
+            }))
+            .expect("create room");
+        let chain_one = created["activeChainId"]
+            .as_str()
+            .expect("chain_one")
+            .to_string();
+        let stale_seq = created["turnSeq"].as_i64().expect("turnSeq");
+
+        let hop1 = db
+            .commit_p4_room_bot_turn(&RoomBotTurnCommit {
+                room_id: "room-interrupt-1".to_string(),
+                expected_chain_id: Some(chain_one.clone()),
+                bot_id: "bot-a".to_string(),
+                content: "Bot A update".to_string(),
+                provider: Some("codex".to_string()),
+                model: None,
+                handoff_summary: None,
+                status: "done".to_string(),
+                tool_events: Vec::new(),
+                tokens_used: 120,
+                action_proposal: None,
+                next: RoomTurnNext::NextBot {
+                    bot_id: "bot-b".to_string(),
+                    brief: "Bot A update".to_string(),
+                    record_handoff: false,
+                },
+            })
+            .expect("hop 1");
+        assert_eq!(hop1.room["standupNextIndex"], 1);
+        assert_eq!(hop1.room["turnOwner"], "bot-b");
+        assert_eq!(hop1.room["activeChainTokensUsed"], 120);
+
+        let steered = db
+            .send_p4_room_message(
+                "room-interrupt-1",
+                &json!({
+                    "content": "Focus on security risks next.",
+                    "sendMode": "steer",
+                    "turnSeq": stale_seq
+                }),
+            )
+            .expect("steer must not 409 on stale turnSeq");
+        assert_eq!(steered["steered"], true);
+        assert_eq!(steered["activeChainId"], chain_one);
+        assert_eq!(steered["standupNextIndex"], 1);
+        assert_eq!(steered["turnOwner"], "bot-b");
+        assert_eq!(steered["state"], "TURN_ACTIVE");
+
+        let restarted = db
+            .send_p4_room_message(
+                "room-interrupt-1",
+                &json!({
+                    "content": "Reset topic: mobile launch plan.",
+                    "sendMode": "stop_and_send",
+                    "turnSeq": stale_seq
+                }),
+            )
+            .expect("stop_and_send must open a fresh chain");
+        assert_eq!(restarted["steered"], false);
+        assert_ne!(restarted["activeChainId"], chain_one);
+        assert_eq!(restarted["standupNextIndex"], 0);
+        assert_eq!(restarted["hops"], 0);
+        assert_eq!(restarted["turnOwner"], "bot-a");
+        assert_eq!(restarted["state"], "TURN_ACTIVE");
+        assert_eq!(restarted["activeChainTokensUsed"], 0);
+
+        let invalid = db.send_p4_room_message(
+            "room-interrupt-1",
+            &json!({ "content": "bad", "sendMode": "unknown_mode" }),
+        );
+        assert!(matches!(
+            invalid,
+            Err(DbError::InvalidInput {
+                code: "invalid_send_mode",
+                ..
+            })
+        ));
+
+        let idle_room = db
+            .create_or_upsert_p4_room(&json!({
+                "roomId": "room-idle-cas",
+                "name": "Idle CAS Room",
+                "mode": "coordinator",
+                "memberBotIds": ["bot-a"]
+            }))
+            .expect("create idle room");
+        assert_eq!(idle_room["state"], "IDLE");
+        let stale_idle_steer = db.send_p4_room_message(
+            "room-idle-cas",
+            &json!({ "content": "stale steer on idle", "sendMode": "steer", "turnSeq": 999 }),
+        );
+        assert!(matches!(
+            stale_idle_steer,
+            Err(DbError::Conflict {
+                code: "turn_seq_conflict",
+                ..
+            })
+        ));
+        let stale_idle_stop = db.send_p4_room_message(
+            "room-idle-cas",
+            &json!({
+                "content": "stale stop_and_send on idle",
+                "sendMode": "stop_and_send",
+                "turnSeq": 999
+            }),
+        );
+        assert!(matches!(
+            stale_idle_stop,
+            Err(DbError::Conflict {
+                code: "turn_seq_conflict",
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn token_budget_halts_chain_and_resume_and_per_bot_halt_work() {
+        let db = test_db();
+        let created = db
+            .create_or_upsert_p4_room(&json!({
+                "roomId": "room-budget-1",
+                "name": "Budgeted Room",
+                "mode": "pipeline",
+                "memberBotIds": ["bot-a", "bot-b"],
+                "chainTokenBudget": 500,
+                "starterPrompt": "Analyze pricing"
+            }))
+            .expect("create room");
+        let chain_one = created["activeChainId"]
+            .as_str()
+            .expect("chain_one")
+            .to_string();
+        assert_eq!(created["activeChainTokensUsed"], 0);
+        assert_eq!(created["activeChainTokenBudget"], 500);
+
+        let mismatch_halt = db.halt_p4_room(
+            "room-budget-1",
+            &json!({ "botId": "bot-b", "reason": "wrong_bot" }),
+        );
+        assert!(matches!(
+            mismatch_halt,
+            Err(DbError::Conflict {
+                code: "bot_not_turn_owner",
+                ..
+            })
+        ));
+
+        let halted_budget = db
+            .commit_p4_room_bot_turn(&RoomBotTurnCommit {
+                room_id: "room-budget-1".to_string(),
+                expected_chain_id: Some(chain_one.clone()),
+                bot_id: "bot-a".to_string(),
+                content: "Heavy analysis completed".to_string(),
+                provider: Some("codex".to_string()),
+                model: None,
+                handoff_summary: None,
+                status: "done".to_string(),
+                tool_events: Vec::new(),
+                tokens_used: 550,
+                action_proposal: None,
+                next: RoomTurnNext::NextBot {
+                    bot_id: "bot-b".to_string(),
+                    brief: "Continue".to_string(),
+                    record_handoff: true,
+                },
+            })
+            .expect("commit over-budget turn");
+        assert_eq!(halted_budget.room["state"], "HALTED_BUDGET");
+        assert!(halted_budget.next_bot_id.is_none());
+        assert_eq!(halted_budget.room["activeChainTokensUsed"], 550);
+        assert_eq!(halted_budget.room["activeChainTokenBudget"], 500);
+        assert!(
+            halted_budget
+                .halted_reason
+                .as_deref()
+                .is_some_and(|r| r.starts_with("token_budget_exceeded:"))
+        );
+        let cards = halted_budget.room["ownerCards"].as_array().expect("cards");
+        assert_eq!(cards.len(), 1);
+        assert_eq!(cards[0]["kind"], "halted_budget");
+        assert_eq!(cards[0]["status"], "pending");
+
+        let msg_count_before_resume = halted_budget.room["messages"]
+            .as_array()
+            .expect("messages")
+            .len();
+        let resumed = db
+            .send_p4_room_message("room-budget-1", &json!({ "resume": true }))
+            .expect("resume halted budget room without explicit content");
+        assert_eq!(resumed["state"], "TURN_ACTIVE");
+        assert_eq!(resumed["turnOwner"], "bot-a");
+        assert_ne!(resumed["activeChainId"], chain_one);
+        assert_eq!(resumed["activeChainTokensUsed"], 0);
+        assert!(resumed["message"].is_null());
+        assert_eq!(
+            resumed["messages"].as_array().expect("messages").len(),
+            msg_count_before_resume
+        );
+        let cards_after_resume = resumed["ownerCards"].as_array().expect("cards");
+        assert_eq!(cards_after_resume[0]["status"], "committed");
+
+        let stale_chain_halt = db.halt_p4_room(
+            "room-budget-1",
+            &json!({ "expectedChainId": chain_one, "reason": "stale_chain" }),
+        );
+        assert!(matches!(
+            stale_chain_halt,
+            Err(DbError::Conflict {
+                code: "room_chain_superseded",
+                ..
+            })
+        ));
+
+        let final_over_budget = db
+            .commit_p4_room_bot_turn(&RoomBotTurnCommit {
+                room_id: "room-budget-1".to_string(),
+                expected_chain_id: resumed["activeChainId"].as_str().map(ToString::to_string),
+                bot_id: "bot-a".to_string(),
+                content: "Final wrap-up over budget".to_string(),
+                provider: Some("codex".to_string()),
+                model: None,
+                handoff_summary: None,
+                status: "done".to_string(),
+                tool_events: Vec::new(),
+                tokens_used: 600,
+                action_proposal: None,
+                next: RoomTurnNext::Completed,
+            })
+            .expect("final turn completes even if tokens >= budget");
+        assert_eq!(final_over_budget.room["state"], "COMPLETED");
+        assert!(final_over_budget.halted_reason.is_none());
+        assert_eq!(final_over_budget.room["activeChainTokensUsed"], 600);
+
+        let halt_none_owner = db.halt_p4_room(
+            "room-budget-1",
+            &json!({ "botId": "bot-a", "reason": "stop_when_idle" }),
+        );
+        assert!(matches!(
+            halt_none_owner,
+            Err(DbError::Conflict {
+                code: "bot_not_turn_owner",
+                ..
+            })
+        ));
+
+        let reactivated = db
+            .send_p4_room_message("room-budget-1", &json!({ "content": "Next round" }))
+            .expect("reactivate completed room");
+        assert_eq!(reactivated["turnOwner"], "bot-a");
+
+        let stopped_bot = db
+            .halt_p4_room(
+                "room-budget-1",
+                &json!({ "botId": "bot-a", "reason": "stop_bot_a" }),
+            )
+            .expect("halt matching turn owner bot-a");
+        assert_eq!(stopped_bot["state"], "HALTED_LOOP");
+        assert_eq!(stopped_bot["haltReason"], "stop_bot_a");
+    }
+
+    #[test]
+    fn action_proposal_cards_enforce_idempotency_and_ttl_expiry() {
+        let db = test_db();
+        let created = db
+            .create_or_upsert_p4_room(&json!({
+                "roomId": "room-cards-1",
+                "name": "Action Cards Room",
+                "mode": "coordinator",
+                "memberBotIds": ["bot-a"],
+                "starterPrompt": "Propose next steps"
+            }))
+            .expect("create room");
+        let chain_id = created["activeChainId"]
+            .as_str()
+            .expect("chain id")
+            .to_string();
+
+        let future_exp = now_millis() + 60_000;
+        let card = db
+            .create_p4_room_action_proposal_card(
+                "room-cards-1",
+                Some(&chain_id),
+                Some("bot-a"),
+                &RoomActionProposalInsert {
+                    reason: "Choose next deliverable".to_string(),
+                    prompt: Some("Select one action".to_string()),
+                    options_json: r#"[{"optionId":"opt-1","actionKind":"save_research_artifact","label":"Save"}]"#.to_string(),
+                    expires_at: Some(future_exp),
+                },
+            )
+            .expect("create proposal card");
+        let card_id = card["cardId"].as_str().expect("cardId").to_string();
+        assert_eq!(card["kind"], "action_proposal");
+        assert_eq!(card["status"], "pending");
+
+        let settled = db
+            .settle_p4_room_owner_card(
+                "room-cards-1",
+                &card_id,
+                "committed",
+                "save_research_artifact",
+                Some("rooms/room-cards-1/artifacts/report.md"),
+            )
+            .expect("commit card once");
+        assert_eq!(settled.card["status"], "committed");
+        assert_eq!(settled.card["committedAction"], "save_research_artifact");
+        assert_eq!(
+            settled.card["committedRef"],
+            "rooms/room-cards-1/artifacts/report.md"
+        );
+
+        let double_commit = db.settle_p4_room_owner_card(
+            "room-cards-1",
+            &card_id,
+            "committed",
+            "save_research_artifact",
+            Some("again"),
+        );
+        assert!(matches!(
+            double_commit,
+            Err(DbError::Conflict {
+                code: "card_already_settled",
+                ..
+            })
+        ));
+
+        let expired_card = db
+            .create_p4_room_action_proposal_card(
+                "room-cards-1",
+                Some(&chain_id),
+                Some("bot-a"),
+                &RoomActionProposalInsert {
+                    reason: "Stale proposal".to_string(),
+                    prompt: None,
+                    options_json: "[]".to_string(),
+                    expires_at: Some(now_millis() - 1_000),
+                },
+            )
+            .expect("create expired card");
+        let expired_id = expired_card["cardId"].as_str().expect("expired id").to_string();
+        let expired_err = db.settle_p4_room_owner_card(
+            "room-cards-1",
+            &expired_id,
+            "committed",
+            "dismiss",
+            None,
+        );
+        assert!(matches!(
+            expired_err,
+            Err(DbError::Gone {
+                code: "card_expired",
+                ..
+            })
+        ));
+        let reloaded = db
+            .get_p4_room_owner_card("room-cards-1", &expired_id)
+            .expect("reload expired card");
+        assert_eq!(reloaded["status"], "expired");
     }
 }

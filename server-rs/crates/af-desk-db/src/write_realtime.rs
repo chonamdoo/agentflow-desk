@@ -427,13 +427,13 @@ impl DeskDb {
         })
     }
 
-    /// Returns the highest monotonic `bot_run_events.rowid` for all runs belonging to `bot_id`.
+    /// Returns the highest monotonic `bot_stream.stream_id` for all runs belonging to `bot_id`.
     pub fn head_bot_run_event_rowid(&self, bot_id: &str) -> Result<i64, DbError> {
         self.with_conn(|conn| {
             let head: i64 = conn.query_row(
-                "SELECT COALESCE(MAX(e.rowid), 0) \
-                 FROM bot_run_events e \
-                 INNER JOIN bot_runs r ON r.run_id = e.run_id \
+                "SELECT COALESCE(MAX(s.stream_id), 0) \
+                 FROM bot_stream s \
+                 INNER JOIN bot_runs r ON r.run_id = s.run_id \
                  WHERE r.bot_id = ?1",
                 [bot_id],
                 |r| r.get(0),
@@ -442,7 +442,7 @@ impl DeskDb {
         })
     }
 
-    /// Returns per-run events for `bot_id` in `(after_rowid, up_to_rowid]` ordered by monotonic `rowid`.
+    /// Returns per-run events for `bot_id` in `(after_rowid, up_to_rowid]` ordered by `VACUUM`-invariant `bot_stream.stream_id`.
     pub fn list_bot_run_events_in_range(
         &self,
         bot_id: &str,
@@ -456,11 +456,12 @@ impl DeskDb {
         let cap = limit.clamp(1, 2000) as i64;
         self.with_conn(|conn| {
             let mut stmt = conn.prepare(
-                "SELECT e.rowid, e.run_id, e.seq, e.type, e.payload_json, e.at \
-                 FROM bot_run_events e \
+                "SELECT s.stream_id, e.run_id, e.seq, e.type, e.payload_json, e.at \
+                 FROM bot_stream s \
+                 INNER JOIN bot_run_events e ON e.run_id = s.run_id AND e.seq = s.seq \
                  INNER JOIN bot_runs r ON r.run_id = e.run_id \
-                 WHERE r.bot_id = ?1 AND e.rowid > ?2 AND e.rowid <= ?3 \
-                 ORDER BY e.rowid ASC LIMIT ?4",
+                 WHERE r.bot_id = ?1 AND s.stream_id > ?2 AND s.stream_id <= ?3 \
+                 ORDER BY s.stream_id ASC LIMIT ?4",
             )?;
             let rows = stmt
                 .query_map(params![bot_id, after_rowid, up_to_rowid, cap], |r| {

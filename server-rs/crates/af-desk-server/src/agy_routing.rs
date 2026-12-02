@@ -1,30 +1,60 @@
+use std::collections::HashSet;
 use std::convert::Infallible;
 use std::fmt::Write as _;
-use std::net::Ipv4Addr;
+use std::net::{IpAddr, Ipv4Addr};
+use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use af_desk_db::read_bots::SUBAGENT_MAX_SLOTS;
+use af_redact::{
+    SecretVerdict, inspect_chat_markdown_for_persistence, redact_sensitive_text_untruncated,
+    redacted_marker,
+};
 use bytes::Bytes;
 use http::header::{ALLOW, AUTHORIZATION, CONTENT_TYPE, HOST, ORIGIN};
 use http::{Method, Request, Response, StatusCode};
 use http_body_util::{BodyExt, Full, LengthLimitError, Limited};
 use hyper::body::{Body as _, Incoming};
 use hyper_util::rt::{TokioIo, TokioTimer};
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
+use tokio::io::AsyncReadExt;
 use tokio::net::TcpListener;
+use tokio::process::Command;
 use tokio::task::{JoinHandle, JoinSet};
+use url::{Host, Url};
 
 use crate::auth::tokens_equal;
 
 pub(crate) const ROUTING_SERVER_NAME: &str = "afdesk";
 pub(crate) const DELEGATE_SUBAGENTS_TOOL: &str = "delegate_subagents";
 pub(crate) const ROOM_ROUTE_TOOL: &str = "room_route";
+pub(crate) const PROPOSE_NEXT_ACTIONS_TOOL: &str = "propose_next_actions";
+pub(crate) const GITHUB_READ_REPO_ACTIVITY_TOOL: &str = "github_read_repo_activity";
+pub(crate) const WEB_FETCH_READONLY_TOOL: &str = "web_fetch_readonly";
+
+pub(crate) const ALLOWED_ACTION_KINDS: [&str; 6] = [
+    "save_research_artifact",
+    "generate_wireframe_preview",
+    "start_coding_new_branch",
+    "create_new_project",
+    "continue_with_bot",
+    "dismiss",
+];
 
 const MCP_PATH: &str = "/mcp";
 const MCP_PROTOCOL_VERSION_HEADER: &str = "mcp-protocol-version";
 const MAX_REQUEST_BODY_BYTES: usize = 64 * 1024;
 const MAX_CONNECTIONS: usize = 8;
+const MAX_LOOKUP_CALLS_PER_TURN: usize = 6;
+const MAX_LOOKUP_RESPONSE_BYTES: usize = 256 * 1024;
+const MAX_LOOKUP_OUTPUT_CHARS: usize = 12_000;
+const LOOKUP_TIMEOUT_SECS: u64 = 10;
+const DEFAULT_ACTION_PROPOSAL_TTL_SECS: i64 = 86_400;
+const MIN_ACTION_PROPOSAL_TTL_SECS: i64 = 60;
+const MAX_ACTION_PROPOSAL_TTL_SECS: i64 = 604_800;
+const MAX_ACTION_PROPOSAL_OPTIONS: usize = 6;
 const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(5);
 const BODY_READ_TIMEOUT: Duration = Duration::from_secs(5);
 const PROTOCOL_VERSIONS: [&str; 2] = ["2025-06-18", "2025-11-25"];
@@ -36,6 +66,10 @@ const JSONRPC_INVALID_PARAMS: i64 = -32602;
 const ACCEPT_RETRY_DELAY: Duration = Duration::from_millis(10);
 const ALREADY_RECORDED: &str =
     "This turn already has a recorded routing decision. Do not call this tool again.";
+const PROPOSAL_ALREADY_RECORDED: &str =
+    "This turn already has a recorded action proposal. Do not call this tool again.";
+const LOOKUP_CAP_REACHED: &str =
+    "Read-only lookup call limit reached for this turn. Summarize the findings already gathered.";
 const TURN_ENDED: &str = "This turn has already ended. The call was not recorded.";
 const TURN_NOT_STARTED: &str = "This turn has not started yet. The call was not recorded.";
 
@@ -46,12 +80,44 @@ pub enum RoutingToolset {
     Room(RoomRouteSpec),
 }
 
-/// Room routing choices the `room_route` tool accepts in the current room mode.
+/// Room routing choices and host read-only lookup tools offered on the `afdesk` MCP server.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RoomRouteSpec {
+    pub enable_room_route: bool,
     pub handoff_targets: Vec<String>,
     pub allow_complete: bool,
     pub allow_summary: bool,
+    pub allow_readonly_lookup: bool,
+    pub allow_action_proposal: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ActionProposalOption {
+    pub(crate) option_id: String,
+    pub(crate) action_kind: String,
+    pub(crate) label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) params: Option<Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ActionProposalSpec {
+    pub(crate) reason: String,
+    pub(crate) prompt: Option<String>,
+    pub(crate) options: Vec<ActionProposalOption>,
+    pub(crate) ttl_seconds: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct GithubRepoActivityQuery {
+    pub(crate) owner: String,
+    pub(crate) repo: String,
+    pub(crate) kind: String,
+    pub(crate) limit: u64,
+    pub(crate) url: Url,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -64,6 +130,7 @@ pub(crate) enum RoutingCall {
 pub(crate) struct RoomRoute {
     pub(crate) action: Option<RoomRouteAction>,
     pub(crate) summary: Option<String>,
+    pub(crate) action_proposal: Option<ActionProposalSpec>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -79,24 +146,60 @@ impl RoomRoute {
             return summary;
         }
         match &self.action {
-            Some(RoomRouteAction::Handoff { brief, .. }) => brief,
-            Some(RoomRouteAction::AskOwner { reason }) => reason,
-            Some(RoomRouteAction::Complete) | None => "",
+            Some(RoomRouteAction::Handoff { brief, .. }) => return brief,
+            Some(RoomRouteAction::AskOwner { reason }) => return reason,
+            Some(RoomRouteAction::Complete) | None => {}
         }
+        if let Some(proposal) = &self.action_proposal {
+            return proposal.prompt.as_deref().unwrap_or(&proposal.reason);
+        }
+        ""
     }
 }
 
 impl RoutingToolset {
-    pub(crate) fn tool_name(&self) -> &'static str {
+    pub(crate) fn control_tool_names(&self) -> Vec<&'static str> {
         match self {
-            Self::Subagents { .. } => DELEGATE_SUBAGENTS_TOOL,
-            Self::Room(_) => ROOM_ROUTE_TOOL,
+            Self::Subagents { .. } => vec![DELEGATE_SUBAGENTS_TOOL],
+            Self::Room(spec) => {
+                let mut names = Vec::with_capacity(2);
+                if spec.enable_room_route {
+                    names.push(ROOM_ROUTE_TOOL);
+                }
+                if spec.allow_action_proposal {
+                    names.push(PROPOSE_NEXT_ACTIONS_TOOL);
+                }
+                names
+            }
         }
     }
 
-    fn tool_definition(&self) -> Value {
+    pub(crate) fn lookup_tool_names(&self) -> Vec<&'static str> {
         match self {
-            Self::Subagents { slot_count } => json!({
+            Self::Subagents { .. } => Vec::new(),
+            Self::Room(spec) => {
+                if spec.allow_readonly_lookup {
+                    vec![GITHUB_READ_REPO_ACTIVITY_TOOL, WEB_FETCH_READONLY_TOOL]
+                } else {
+                    Vec::new()
+                }
+            }
+        }
+    }
+
+    pub(crate) fn allowed_tool_names(&self) -> Vec<&'static str> {
+        let mut names = self.control_tool_names();
+        names.extend(self.lookup_tool_names());
+        names
+    }
+
+    pub(crate) fn hidden_tool_names(&self) -> Vec<&'static str> {
+        self.control_tool_names()
+    }
+
+    fn tool_definitions(&self) -> Vec<Value> {
+        match self {
+            Self::Subagents { slot_count } => vec![json!({
                 "name": DELEGATE_SUBAGENTS_TOOL,
                 "description": "Ask AgentFlow to run up to three of the listed sub-agents in parallel. AgentFlow runs them after this turn ends and sends their results back in a new message.",
                 "inputSchema": {
@@ -129,66 +232,25 @@ impl RoutingToolset {
                     "required": ["tasks"],
                     "additionalProperties": false,
                 },
-            }),
+            })],
             Self::Room(spec) => {
-                let mut properties = Map::new();
-                properties.insert(
-                    "action".to_string(),
-                    json!({ "type": "string", "enum": spec.allowed_actions() }),
-                );
-                if !spec.handoff_targets.is_empty() {
-                    properties.insert(
-                        "to".to_string(),
-                        json!({
-                            "type": "string",
-                            "enum": spec.handoff_targets,
-                            "description": "Bot id of the invited member to hand off to. Required for handoff.",
-                        }),
-                    );
-                    properties.insert(
-                        "brief".to_string(),
-                        json!({
-                            "type": "string",
-                            "description": "Short instruction for that member. Required for handoff.",
-                        }),
-                    );
+                let mut defs = Vec::with_capacity(4);
+                if spec.enable_room_route {
+                    defs.push(room_route_tool_definition(spec));
                 }
-                properties.insert(
-                    "reason".to_string(),
-                    json!({
-                        "type": "string",
-                        "description": "Why the owner must confirm. Required for ask_owner.",
-                    }),
-                );
-                if spec.allow_summary {
-                    properties.insert(
-                        "summary".to_string(),
-                        json!({
-                            "type": "string",
-                            "description": "One-line summary of your reply. Required for complete; may be sent alone without action.",
-                        }),
-                    );
+                if spec.allow_action_proposal {
+                    defs.push(propose_next_actions_tool_definition());
                 }
-                let mut schema = json!({
-                    "type": "object",
-                    "properties": properties,
-                    "additionalProperties": false,
-                });
-                if spec.allow_summary {
-                    schema["minProperties"] = json!(1);
-                } else {
-                    schema["required"] = json!(["action"]);
+                if spec.allow_readonly_lookup {
+                    defs.push(github_read_repo_activity_tool_definition());
+                    defs.push(web_fetch_readonly_tool_definition());
                 }
-                json!({
-                    "name": ROOM_ROUTE_TOOL,
-                    "description": "Tell AgentFlow how this group room continues after your reply.",
-                    "inputSchema": schema,
-                })
+                defs
             }
         }
     }
 
-    fn validate(&self, arguments: &Value) -> Result<RoutingCall, String> {
+    fn validate_routing(&self, arguments: &Value) -> Result<RoutingCall, String> {
         let args = arguments
             .as_object()
             .ok_or_else(|| "arguments must be a JSON object".to_string())?;
@@ -212,18 +274,179 @@ impl RoutingToolset {
     }
 }
 
-/// Returns the canonical MCP server catalog entry for all per-turn routing tools.
-pub fn routing_mcp_catalog_entry() -> Value {
-    let subagents = RoutingToolset::Subagents { slot_count: 1 }.tool_definition();
-    let room = RoutingToolset::Room(RoomRouteSpec {
-        handoff_targets: vec!["member".to_string()],
-        allow_complete: true,
-        allow_summary: true,
+fn room_route_tool_definition(spec: &RoomRouteSpec) -> Value {
+    let mut properties = Map::new();
+    properties.insert(
+        "action".to_string(),
+        json!({ "type": "string", "enum": spec.allowed_actions() }),
+    );
+    if !spec.handoff_targets.is_empty() {
+        properties.insert(
+            "to".to_string(),
+            json!({
+                "type": "string",
+                "enum": spec.handoff_targets,
+                "description": "Bot id of the invited member to hand off to. Required for handoff.",
+            }),
+        );
+        properties.insert(
+            "brief".to_string(),
+            json!({
+                "type": "string",
+                "description": "Short instruction for that member. Required for handoff.",
+            }),
+        );
+    }
+    properties.insert(
+        "reason".to_string(),
+        json!({
+            "type": "string",
+            "description": "Why the owner must confirm. Required for ask_owner.",
+        }),
+    );
+    if spec.allow_summary {
+        properties.insert(
+            "summary".to_string(),
+            json!({
+                "type": "string",
+                "description": "One-line summary of your reply. Required for complete; may be sent alone without action.",
+            }),
+        );
+    }
+    let mut schema = json!({
+        "type": "object",
+        "properties": properties,
+        "additionalProperties": false,
+    });
+    if spec.allow_summary {
+        schema["minProperties"] = json!(1);
+    } else {
+        schema["required"] = json!(["action"]);
+    }
+    json!({
+        "name": ROOM_ROUTE_TOOL,
+        "description": "Tell AgentFlow how this group room continues after your reply.",
+        "inputSchema": schema,
     })
-    .tool_definition();
+}
+
+fn propose_next_actions_tool_definition() -> Value {
+    json!({
+        "name": PROPOSE_NEXT_ACTIONS_TOOL,
+        "description": "Propose structured next-action options for the human owner as an inline decision card. Host executes the chosen action only after explicit owner confirmation.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "reason": {
+                    "type": "string",
+                    "minLength": 1,
+                    "description": "Short reason or title summarizing why these next actions are proposed.",
+                },
+                "prompt": {
+                    "type": "string",
+                    "description": "Optional prompt text shown to the owner on the decision card.",
+                },
+                "ttlSeconds": {
+                    "type": "integer",
+                    "minimum": MIN_ACTION_PROPOSAL_TTL_SECS,
+                    "maximum": MAX_ACTION_PROPOSAL_TTL_SECS,
+                    "description": "Optional expiration window in seconds (default 86400).",
+                },
+                "options": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": MAX_ACTION_PROPOSAL_OPTIONS,
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "optionId": { "type": "string", "minLength": 1 },
+                            "actionKind": { "type": "string", "enum": ALLOWED_ACTION_KINDS },
+                            "label": { "type": "string", "minLength": 1 },
+                            "description": { "type": "string" },
+                            "params": { "type": "object" },
+                        },
+                        "required": ["actionKind", "label"],
+                        "additionalProperties": false,
+                    },
+                },
+            },
+            "required": ["reason", "options"],
+            "additionalProperties": false,
+        },
+    })
+}
+
+fn github_read_repo_activity_tool_definition() -> Value {
+    json!({
+        "name": GITHUB_READ_REPO_ACTIVITY_TOOL,
+        "description": "Read-only public GitHub repository activity lookup (GET-only: overview, commits, issues, pulls, or releases). Never modifies repositories or credentials.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "owner": {
+                    "type": "string",
+                    "minLength": 1,
+                    "description": "GitHub repository owner or organization name.",
+                },
+                "repo": {
+                    "type": "string",
+                    "minLength": 1,
+                    "description": "GitHub repository name.",
+                },
+                "kind": {
+                    "type": "string",
+                    "enum": ["overview", "commits", "issues", "pulls", "releases"],
+                    "description": "Activity view to read (default overview).",
+                },
+                "limit": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 20,
+                    "description": "Maximum items to return for list views (1..20, default 10).",
+                },
+            },
+            "required": ["owner", "repo"],
+            "additionalProperties": false,
+        },
+    })
+}
+
+fn web_fetch_readonly_tool_definition() -> Value {
+    json!({
+        "name": WEB_FETCH_READONLY_TOOL,
+        "description": "Read-only SSRF-protected HTTP/HTTPS GET fetch for public web pages or docs. Blocks loopback, private, link-local, and local network addresses.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "url": {
+                    "type": "string",
+                    "minLength": 1,
+                    "description": "Public http:// or https:// URL to fetch (GET-only).",
+                },
+            },
+            "required": ["url"],
+            "additionalProperties": false,
+        },
+    })
+}
+
+/// Returns the canonical MCP server catalog entry for all per-turn routing and read-only room tools.
+pub fn routing_mcp_catalog_entry() -> Value {
+    let mut tools = RoutingToolset::Subagents { slot_count: 1 }.tool_definitions();
+    tools.extend(
+        RoutingToolset::Room(RoomRouteSpec {
+            enable_room_route: true,
+            handoff_targets: vec!["member".to_string()],
+            allow_complete: true,
+            allow_summary: true,
+            allow_readonly_lookup: true,
+            allow_action_proposal: true,
+        })
+        .tool_definitions(),
+    );
     json!({
         "server": ROUTING_SERVER_NAME,
-        "tools": [subagents, room],
+        "tools": tools,
     })
 }
 
@@ -353,13 +576,477 @@ impl RoomRouteSpec {
                 reason: required_text(reason, "reason", "ask_owner")?,
             }),
         };
-        Ok(RoomRoute { action, summary })
+        Ok(RoomRoute {
+            action,
+            summary,
+            action_proposal: None,
+        })
     }
+}
+
+fn redact_clean_text(text: &str) -> String {
+    if inspect_chat_markdown_for_persistence(text) == SecretVerdict::Clean {
+        return text.to_string();
+    }
+    let redacted = redact_sensitive_text_untruncated(text);
+    if inspect_chat_markdown_for_persistence(&redacted) == SecretVerdict::Clean {
+        return redacted;
+    }
+    redacted_marker(text)
+}
+
+fn redact_json_value(value: &Value) -> Value {
+    match value {
+        Value::String(s) => Value::String(redact_clean_text(s)),
+        Value::Array(items) => Value::Array(items.iter().map(redact_json_value).collect()),
+        Value::Object(map) => Value::Object(
+            map.iter()
+                .map(|(k, v)| (k.clone(), redact_json_value(v)))
+                .collect(),
+        ),
+        other => other.clone(),
+    }
+}
+
+fn bounded_trimmed_text(raw: &str, max_chars: usize) -> String {
+    let trimmed = raw.trim();
+    if trimmed.chars().count() <= max_chars {
+        return trimmed.to_string();
+    }
+    trimmed.chars().take(max_chars).collect()
+}
+
+pub(crate) fn validate_action_proposal(arguments: &Value) -> Result<ActionProposalSpec, String> {
+    let args = arguments
+        .as_object()
+        .ok_or_else(|| "action proposal must be a JSON object".to_string())?;
+    reject_unknown_keys(args, &["reason", "title", "prompt", "options", "ttlSeconds"])?;
+    let raw_reason = optional_text(args, "reason")?
+        .or(optional_text(args, "title")?)
+        .ok_or_else(|| "`reason` is required for propose_next_actions".to_string())?;
+    let reason = bounded_trimmed_text(&redact_clean_text(&raw_reason), 200);
+    if reason.is_empty() {
+        return Err("`reason` must not be empty".to_string());
+    }
+    let prompt = optional_text(args, "prompt")?
+        .map(|p| bounded_trimmed_text(&redact_clean_text(&p), 500))
+        .filter(|p| !p.is_empty());
+    let ttl_seconds = match args.get("ttlSeconds") {
+        None => DEFAULT_ACTION_PROPOSAL_TTL_SECS,
+        Some(val) => {
+            let secs = val
+                .as_i64()
+                .ok_or_else(|| "`ttlSeconds` must be an integer".to_string())?;
+            if !(MIN_ACTION_PROPOSAL_TTL_SECS..=MAX_ACTION_PROPOSAL_TTL_SECS).contains(&secs) {
+                return Err(format!(
+                    "`ttlSeconds` must be between {MIN_ACTION_PROPOSAL_TTL_SECS} and {MAX_ACTION_PROPOSAL_TTL_SECS}"
+                ));
+            }
+            secs
+        }
+    };
+    let raw_options = args
+        .get("options")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "`options` must be an array".to_string())?;
+    if raw_options.is_empty() || raw_options.len() > MAX_ACTION_PROPOSAL_OPTIONS {
+        return Err(format!(
+            "`options` must contain 1 to {MAX_ACTION_PROPOSAL_OPTIONS} items"
+        ));
+    }
+    let mut seen_ids = HashSet::new();
+    let mut options = Vec::with_capacity(raw_options.len());
+    for (index, item) in raw_options.iter().enumerate() {
+        let obj = item
+            .as_object()
+            .ok_or_else(|| format!("options[{index}] must be an object"))?;
+        reject_unknown_keys(
+            obj,
+            &["optionId", "actionKind", "label", "description", "params"],
+        )?;
+        let action_kind = optional_text(obj, "actionKind")?
+            .filter(|k| ALLOWED_ACTION_KINDS.contains(&k.as_str()))
+            .ok_or_else(|| {
+                format!(
+                    "options[{index}].actionKind must be one of: {}",
+                    ALLOWED_ACTION_KINDS.join(", ")
+                )
+            })?;
+        let raw_label = optional_text(obj, "label")?
+            .ok_or_else(|| format!("options[{index}].label is required"))?;
+        let label = bounded_trimmed_text(&redact_clean_text(&raw_label), 120);
+        if label.is_empty() {
+            return Err(format!("options[{index}].label must not be empty"));
+        }
+        let option_id = match optional_text(obj, "optionId")? {
+            Some(id) => {
+                if id.len() > 64
+                    || !id
+                        .chars()
+                        .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-'))
+                {
+                    return Err(format!(
+                        "options[{index}].optionId must be an ASCII identifier (letters, digits, _, -)"
+                    ));
+                }
+                id
+            }
+            None => format!("opt-{}", index + 1),
+        };
+        if !seen_ids.insert(option_id.clone()) {
+            return Err(format!("duplicate optionId `{option_id}`"));
+        }
+        let description = optional_text(obj, "description")?
+            .map(|d| bounded_trimmed_text(&redact_clean_text(&d), 300))
+            .filter(|d| !d.is_empty());
+        let params = match obj.get("params") {
+            None => None,
+            Some(Value::Object(_)) => Some(redact_json_value(&obj["params"])),
+            Some(_) => return Err(format!("options[{index}].params must be a JSON object")),
+        };
+        options.push(ActionProposalOption {
+            option_id,
+            action_kind,
+            label,
+            description,
+            params,
+        });
+    }
+    Ok(ActionProposalSpec {
+        reason,
+        prompt,
+        options,
+        ttl_seconds,
+    })
+}
+
+pub(crate) fn is_forbidden_lookup_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let octets = v4.octets();
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_multicast()
+                || v4.is_broadcast()
+                || octets[0] == 0
+                || octets[0] >= 240
+                || (octets[0] == 100 && (octets[1] & 0b1100_0000) == 64)
+                || (octets[0] == 192 && octets[1] == 0 && (octets[2] == 0 || octets[2] == 2))
+                || (octets[0] == 198 && (octets[1] == 18 || octets[1] == 19))
+                || (octets[0] == 198 && octets[1] == 51 && octets[2] == 100)
+                || (octets[0] == 203 && octets[1] == 0 && octets[2] == 113)
+        }
+        IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return is_forbidden_lookup_ip(IpAddr::V4(mapped));
+            }
+            let segs = v6.segments();
+            let is_deprecated_v4_compat =
+                segs[0] == 0 && segs[1] == 0 && segs[2] == 0 && segs[3] == 0 && segs[4] == 0 && segs[5] == 0;
+            let is_nat64_well_known = segs[0] == 0x0064
+                && segs[1] == 0xff9b
+                && segs[2] == 0
+                && segs[3] == 0
+                && segs[4] == 0
+                && segs[5] == 0;
+            let is_nat64_local = segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2] == 0x0001;
+            let is_6to4 = segs[0] == 0x2002;
+            let is_teredo = segs[0] == 0x2001 && segs[1] == 0x0000;
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || is_deprecated_v4_compat
+                || is_nat64_well_known
+                || is_nat64_local
+                || is_6to4
+                || is_teredo
+                || (segs[0] & 0xfe00) == 0xfc00
+                || (segs[0] & 0xffc0) == 0xfe80
+                || (segs[0] & 0xffc0) == 0xfec0
+                || (segs[0] == 0x2001 && segs[1] == 0x0db8)
+        }
+    }
+}
+
+pub(crate) fn validate_readonly_web_url(raw: &str) -> Result<Url, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 2048 {
+        return Err("`url` must be a non-empty URL up to 2048 characters".to_string());
+    }
+    let parsed = Url::parse(trimmed).map_err(|_| "Invalid URL".to_string())?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err("Only http and https URLs are allowed".to_string());
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("Credentials in URL are not allowed".to_string());
+    }
+    let Some(host) = parsed.host() else {
+        return Err("URL missing host".to_string());
+    };
+    match host {
+        Host::Ipv4(v4) => {
+            if is_forbidden_lookup_ip(IpAddr::V4(v4)) {
+                return Err("Blocked loopback/private/link-local IPv4 host".to_string());
+            }
+        }
+        Host::Ipv6(v6) => {
+            if is_forbidden_lookup_ip(IpAddr::V6(v6)) {
+                return Err("Blocked loopback/private/link-local IPv6 host".to_string());
+            }
+        }
+        Host::Domain(dom) => {
+            let lower = dom.trim_end_matches('.').to_ascii_lowercase();
+            if lower.is_empty()
+                || lower == "localhost"
+                || lower.ends_with(".localhost")
+                || lower.ends_with(".local")
+                || lower.ends_with(".internal")
+                || lower.ends_with(".ts.net")
+            {
+                return Err("Blocked local or private hostname".to_string());
+            }
+        }
+    }
+    Ok(parsed)
+}
+
+fn is_valid_github_ident(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    !bytes.is_empty()
+        && bytes.len() <= 100
+        && bytes[0].is_ascii_alphanumeric()
+        && !value.contains("..")
+        && value
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-'))
+}
+
+pub(crate) fn validate_github_repo_activity_args(
+    arguments: &Value,
+) -> Result<GithubRepoActivityQuery, String> {
+    let args = arguments
+        .as_object()
+        .ok_or_else(|| "arguments must be a JSON object".to_string())?;
+    reject_unknown_keys(args, &["owner", "repo", "kind", "limit"])?;
+    let owner = optional_text(args, "owner")?
+        .filter(|s| is_valid_github_ident(s))
+        .ok_or_else(|| "`owner` must be a valid GitHub owner identifier".to_string())?;
+    let repo = optional_text(args, "repo")?
+        .filter(|s| is_valid_github_ident(s))
+        .ok_or_else(|| "`repo` must be a valid GitHub repository identifier".to_string())?;
+    let kind = match optional_text(args, "kind")? {
+        None => "overview".to_string(),
+        Some(k) if matches!(k.as_str(), "overview" | "commits" | "issues" | "pulls" | "releases") => {
+            k
+        }
+        Some(_) => {
+            return Err(
+                "`kind` must be one of: overview, commits, issues, pulls, releases".to_string(),
+            );
+        }
+    };
+    let limit = match args.get("limit") {
+        None => 10u64,
+        Some(val) => val
+            .as_u64()
+            .filter(|&n| (1..=20).contains(&n))
+            .ok_or_else(|| "`limit` must be an integer between 1 and 20".to_string())?,
+    };
+    let raw_url = match kind.as_str() {
+        "overview" => format!("https://api.github.com/repos/{owner}/{repo}"),
+        "commits" => format!("https://api.github.com/repos/{owner}/{repo}/commits?per_page={limit}"),
+        "issues" => {
+            format!("https://api.github.com/repos/{owner}/{repo}/issues?state=open&per_page={limit}")
+        }
+        "pulls" => {
+            format!("https://api.github.com/repos/{owner}/{repo}/pulls?state=open&per_page={limit}")
+        }
+        _ => format!("https://api.github.com/repos/{owner}/{repo}/releases?per_page={limit}"),
+    };
+    let url = Url::parse(&raw_url).map_err(|_| "Failed to construct GitHub URL".to_string())?;
+    Ok(GithubRepoActivityQuery {
+        owner,
+        repo,
+        kind,
+        limit,
+        url,
+    })
+}
+
+pub(crate) fn sanitize_lookup_output(source: &str, raw: &str) -> String {
+    let redacted = redact_clean_text(raw);
+    let escaped = redacted
+        .replace("</untrusted_lookup_result>", "&lt;/untrusted_lookup_result&gt;")
+        .replace("<untrusted_lookup_result", "&lt;untrusted_lookup_result");
+    let bounded = if escaped.chars().count() > MAX_LOOKUP_OUTPUT_CHARS {
+        let prefix: String = escaped.chars().take(MAX_LOOKUP_OUTPUT_CHARS).collect();
+        format!("{prefix}\n...[truncated]")
+    } else {
+        escaped
+    };
+    format!(
+        "<untrusted_lookup_result source=\"{source}\">\n{bounded}\n</untrusted_lookup_result>"
+    )
+}
+
+async fn resolve_public_host_ip(url: &Url) -> Result<IpAddr, String> {
+    let host = url.host_str().ok_or_else(|| "URL missing host".to_string())?;
+    let port = url
+        .port_or_known_default()
+        .ok_or_else(|| "URL missing port".to_string())?;
+    if let Ok(ip) = host.trim_matches(|c| c == '[' || c == ']').parse::<IpAddr>() {
+        if is_forbidden_lookup_ip(ip) {
+            return Err("Blocked loopback/private/link-local IP".to_string());
+        }
+        return Ok(ip);
+    }
+    let addrs = tokio::time::timeout(
+        Duration::from_secs(5),
+        tokio::net::lookup_host((host, port)),
+    )
+    .await
+    .map_err(|_| "DNS resolution timed out".to_string())?
+    .map_err(|err| format!("DNS resolution failed: {err}"))?;
+    let mut chosen = None;
+    for sa in addrs {
+        if is_forbidden_lookup_ip(sa.ip()) {
+            return Err("Blocked resolved private/loopback/link-local IP".to_string());
+        }
+        if chosen.is_none() {
+            chosen = Some(sa.ip());
+        }
+    }
+    chosen.ok_or_else(|| "DNS resolution returned no addresses".to_string())
+}
+
+fn build_readonly_curl_command(
+    url: &Url,
+    proto_arg: &str,
+    accept: &str,
+    pinned_ip: IpAddr,
+) -> Result<Command, String> {
+    let host = url.host_str().ok_or_else(|| "URL missing host".to_string())?;
+    let port = url
+        .port_or_known_default()
+        .ok_or_else(|| "URL missing port".to_string())?;
+    let resolve_ip = match pinned_ip {
+        IpAddr::V4(v4) => v4.to_string(),
+        IpAddr::V6(v6) => format!("[{v6}]"),
+    };
+    let resolve_entry = format!("{host}:{port}:{resolve_ip}");
+    let mut cmd = Command::new("curl");
+    cmd.env_clear();
+    if let Some(path_env) = std::env::var_os("PATH") {
+        cmd.env("PATH", path_env);
+    }
+    cmd.arg("-q")
+        .arg("--noproxy")
+        .arg("*")
+        .arg("--no-sessionid")
+        .arg("--proto")
+        .arg(proto_arg)
+        .arg("--proto-redir")
+        .arg("=none")
+        .arg("--max-redirs")
+        .arg("0")
+        .arg("--request")
+        .arg("GET")
+        .arg("--max-time")
+        .arg(LOOKUP_TIMEOUT_SECS.to_string())
+        .arg("--max-filesize")
+        .arg(MAX_LOOKUP_RESPONSE_BYTES.to_string())
+        .arg("--resolve")
+        .arg(&resolve_entry)
+        .arg("-sS")
+        .arg("--fail-with-body")
+        .arg("-H")
+        .arg(format!("Accept: {accept}"))
+        .arg("-H")
+        .arg("User-Agent: AgentFlow-Desk-ReadOnly/1.0")
+        .arg("--")
+        .arg(url.as_str())
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    Ok(cmd)
+}
+
+async fn execute_pinned_readonly_get(
+    url: &Url,
+    proto_arg: &str,
+    accept: &str,
+    pinned_ip: IpAddr,
+) -> Result<String, String> {
+    let mut cmd = build_readonly_curl_command(url, proto_arg, accept, pinned_ip)?;
+    let mut child = cmd
+        .spawn()
+        .map_err(|err| format!("Read-only lookup failed to start: {err}"))?;
+    let stdout_pipe = child
+        .stdout
+        .take()
+        .ok_or_else(|| "Read-only lookup missing stdout pipe".to_string())?;
+    let stderr_pipe = child
+        .stderr
+        .take()
+        .ok_or_else(|| "Read-only lookup missing stderr pipe".to_string())?;
+
+    let read_fut = async {
+        let mut stdout_buf = Vec::new();
+        let mut stderr_buf = Vec::new();
+        let mut out_reader = stdout_pipe.take((MAX_LOOKUP_RESPONSE_BYTES + 1) as u64);
+        let mut err_reader = stderr_pipe.take(16 * 1024);
+        let (out_res, err_res) = tokio::join!(
+            out_reader.read_to_end(&mut stdout_buf),
+            err_reader.read_to_end(&mut stderr_buf),
+        );
+        drop(out_reader);
+        drop(err_reader);
+        if stdout_buf.len() > MAX_LOOKUP_RESPONSE_BYTES {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            return Err("Read-only lookup response exceeded size limit".to_string());
+        }
+        let status = child
+            .wait()
+            .await
+            .map_err(|err| format!("Read-only lookup wait failed: {err}"))?;
+        out_res.map_err(|err| format!("Read-only lookup stdout read failed: {err}"))?;
+        err_res.map_err(|err| format!("Read-only lookup stderr read failed: {err}"))?;
+        Ok((status, stdout_buf, stderr_buf))
+    };
+
+    let (status, stdout, stderr) = tokio::time::timeout(
+        Duration::from_secs(LOOKUP_TIMEOUT_SECS + 2),
+        read_fut,
+    )
+    .await
+    .map_err(|_| "Read-only lookup timed out".to_string())??;
+
+    if !status.success() {
+        let stderr_text = String::from_utf8_lossy(&stderr);
+        let safe_err = bounded_trimmed_text(&redact_clean_text(&stderr_text), 240);
+        return Err(if safe_err.is_empty() {
+            format!("HTTP lookup failed with status {status}")
+        } else {
+            format!("HTTP lookup failed: {safe_err}")
+        });
+    }
+    Ok(String::from_utf8_lossy(&stdout).into_owned())
+}
+
+#[derive(Default)]
+struct OpenTurnState {
+    routing: Option<RoutingCall>,
+    proposal: Option<ActionProposalSpec>,
+    lookup_calls: usize,
 }
 
 enum DecisionSlot {
     Pending,
-    Open(Option<RoutingCall>),
+    Open(Box<OpenTurnState>),
     Closed,
 }
 
@@ -370,7 +1057,7 @@ impl DecisionGate {
     pub(crate) fn open(&self) {
         let mut decision = self.0.decision.lock().expect("routing decision");
         if matches!(*decision, DecisionSlot::Pending) {
-            *decision = DecisionSlot::Open(None);
+            *decision = DecisionSlot::Open(Box::default());
         }
     }
 
@@ -426,8 +1113,16 @@ impl RoutingMcpServer {
         })
     }
 
-    pub(crate) fn tool_name(&self) -> &'static str {
-        self.shared.toolset.tool_name()
+    pub(crate) fn control_tool_names(&self) -> Vec<&'static str> {
+        self.shared.toolset.control_tool_names()
+    }
+
+    pub(crate) fn lookup_tool_names(&self) -> Vec<&'static str> {
+        self.shared.toolset.lookup_tool_names()
+    }
+
+    pub(crate) fn hidden_tool_names(&self) -> Vec<&'static str> {
+        self.shared.toolset.hidden_tool_names()
     }
 
     pub(crate) fn decision_gate(&self) -> DecisionGate {
@@ -478,13 +1173,16 @@ async fn accept_connections(listener: TcpListener, shared: Arc<RoutingShared>) {
     }
 }
 
-pub(crate) fn is_routing_tool_call(tool_call: &Value, tool_name: &str) -> bool {
+pub(crate) fn is_any_routing_tool_call(tool_call: &Value, tool_names: &[&str]) -> bool {
     let Some(meta) = tool_call.get("_meta") else {
         return false;
     };
     meta.get("is_mcp_tool_call").and_then(Value::as_bool) == Some(true)
         && meta.pointer("/mcp/server").and_then(Value::as_str) == Some(ROUTING_SERVER_NAME)
-        && meta.pointer("/mcp/tool").and_then(Value::as_str) == Some(tool_name)
+        && meta
+            .pointer("/mcp/tool")
+            .and_then(Value::as_str)
+            .is_some_and(|tool| tool_names.contains(&tool))
 }
 
 type RoutingResponse = Response<Full<Bytes>>;
@@ -514,7 +1212,7 @@ async fn handle_request(
         }
         Ok(Err(_)) => return Ok(status_response(StatusCode::BAD_REQUEST)),
     };
-    Ok(shared.respond(&body))
+    Ok(shared.respond(&body).await)
 }
 
 async fn discard_body(body: Incoming) {
@@ -628,12 +1326,23 @@ impl RoutingShared {
     fn close_and_take(&self) -> Option<RoutingCall> {
         let mut decision = self.decision.lock().expect("routing decision");
         match std::mem::replace(&mut *decision, DecisionSlot::Closed) {
-            DecisionSlot::Open(call) => call,
+            DecisionSlot::Open(open) => match (open.routing, open.proposal) {
+                (Some(RoutingCall::Room(mut route)), proposal) => {
+                    route.action_proposal = proposal;
+                    Some(RoutingCall::Room(route))
+                }
+                (None, Some(proposal)) => Some(RoutingCall::Room(RoomRoute {
+                    action: None,
+                    summary: None,
+                    action_proposal: Some(proposal),
+                })),
+                (other, _) => other,
+            },
             DecisionSlot::Pending | DecisionSlot::Closed => None,
         }
     }
 
-    fn respond(&self, body: &[u8]) -> RoutingResponse {
+    async fn respond(&self, body: &[u8]) -> RoutingResponse {
         let Ok(message) = serde_json::from_slice::<Value>(body) else {
             return json_response(
                 StatusCode::BAD_REQUEST,
@@ -667,19 +1376,19 @@ impl RoutingShared {
             return invalid_request();
         }
         let params = params.unwrap_or(&Value::Null);
-        let reply = match self.dispatch(method, params) {
+        let reply = match self.dispatch(method, params).await {
             Ok(result) => json!({ "jsonrpc": "2.0", "id": id, "result": result }),
             Err((code, text)) => rpc_error(id.clone(), code, &text),
         };
         json_response(StatusCode::OK, &reply)
     }
 
-    fn dispatch(&self, method: &str, params: &Value) -> Result<Value, (i64, String)> {
+    async fn dispatch(&self, method: &str, params: &Value) -> Result<Value, (i64, String)> {
         match method {
             "initialize" => Ok(self.initialize_result(params)),
             "ping" => Ok(json!({})),
-            "tools/list" => Ok(json!({ "tools": [self.toolset.tool_definition()] })),
-            "tools/call" => self.call_tool(params),
+            "tools/list" => Ok(json!({ "tools": self.toolset.tool_definitions() })),
+            "tools/call" => self.call_tool(params).await,
             other => Err((
                 JSONRPC_METHOD_NOT_FOUND,
                 format!("Method not found: {other}"),
@@ -703,31 +1412,145 @@ impl RoutingShared {
         })
     }
 
-    fn call_tool(&self, params: &Value) -> Result<Value, (i64, String)> {
+    fn reserve_lookup_slot(&self) -> Result<(), &'static str> {
+        let mut decision = self.decision.lock().expect("routing decision");
+        match &mut *decision {
+            DecisionSlot::Pending => Err(TURN_NOT_STARTED),
+            DecisionSlot::Closed => Err(TURN_ENDED),
+            DecisionSlot::Open(open) => {
+                if open.lookup_calls >= MAX_LOOKUP_CALLS_PER_TURN {
+                    return Err(LOOKUP_CAP_REACHED);
+                }
+                open.lookup_calls += 1;
+                Ok(())
+            }
+        }
+    }
+
+    async fn call_tool(&self, params: &Value) -> Result<Value, (i64, String)> {
         let name = params
             .get("name")
             .and_then(Value::as_str)
             .unwrap_or_default();
-        if name != self.toolset.tool_name() {
+        let allowed = self.toolset.allowed_tool_names();
+        if !allowed.contains(&name) {
             return Err((JSONRPC_INVALID_PARAMS, format!("Unknown tool: {name}")));
         }
-        let call = match self
-            .toolset
-            .validate(params.get("arguments").unwrap_or(&Value::Null))
-        {
-            Ok(call) => call,
-            Err(problem) => return Ok(tool_result(&problem, true)),
-        };
-        let mut decision = self.decision.lock().expect("routing decision");
-        match &mut *decision {
-            DecisionSlot::Pending => Ok(tool_result(TURN_NOT_STARTED, true)),
-            DecisionSlot::Closed => Ok(tool_result(TURN_ENDED, true)),
-            DecisionSlot::Open(Some(_)) => Ok(tool_result(ALREADY_RECORDED, true)),
-            DecisionSlot::Open(slot) => {
-                let acknowledgement = self.toolset.acknowledgement(&call);
-                *slot = Some(call);
-                Ok(tool_result(&acknowledgement, false))
+        let arguments = params.get("arguments").unwrap_or(&Value::Null);
+        match name {
+            DELEGATE_SUBAGENTS_TOOL | ROOM_ROUTE_TOOL => {
+                let call = match self.toolset.validate_routing(arguments) {
+                    Ok(call) => call,
+                    Err(problem) => return Ok(tool_result(&problem, true)),
+                };
+                let mut decision = self.decision.lock().expect("routing decision");
+                match &mut *decision {
+                    DecisionSlot::Pending => Ok(tool_result(TURN_NOT_STARTED, true)),
+                    DecisionSlot::Closed => Ok(tool_result(TURN_ENDED, true)),
+                    DecisionSlot::Open(open) if open.routing.is_some() => {
+                        Ok(tool_result(ALREADY_RECORDED, true))
+                    }
+                    DecisionSlot::Open(open) => {
+                        let acknowledgement = self.toolset.acknowledgement(&call);
+                        open.routing = Some(call);
+                        Ok(tool_result(&acknowledgement, false))
+                    }
+                }
             }
+            PROPOSE_NEXT_ACTIONS_TOOL => {
+                let proposal = match validate_action_proposal(arguments) {
+                    Ok(proposal) => proposal,
+                    Err(problem) => return Ok(tool_result(&problem, true)),
+                };
+                let mut decision = self.decision.lock().expect("routing decision");
+                match &mut *decision {
+                    DecisionSlot::Pending => Ok(tool_result(TURN_NOT_STARTED, true)),
+                    DecisionSlot::Closed => Ok(tool_result(TURN_ENDED, true)),
+                    DecisionSlot::Open(open) if open.proposal.is_some() => {
+                        Ok(tool_result(PROPOSAL_ALREADY_RECORDED, true))
+                    }
+                    DecisionSlot::Open(open) => {
+                        let count = proposal.options.len();
+                        open.proposal = Some(proposal);
+                        Ok(tool_result(
+                            &format!(
+                                "Recorded action proposal card with {count} option(s). The host will execute any chosen option only after explicit owner confirmation."
+                            ),
+                            false,
+                        ))
+                    }
+                }
+            }
+            GITHUB_READ_REPO_ACTIVITY_TOOL => {
+                let query = match validate_github_repo_activity_args(arguments) {
+                    Ok(query) => query,
+                    Err(problem) => return Ok(tool_result(&problem, true)),
+                };
+                if let Err(reason) = self.reserve_lookup_slot() {
+                    return Ok(tool_result(reason, true));
+                }
+                let pinned_ip = match resolve_public_host_ip(&query.url).await {
+                    Ok(ip) => ip,
+                    Err(err) => return Ok(tool_result(&err, true)),
+                };
+                match execute_pinned_readonly_get(
+                    &query.url,
+                    "=https",
+                    "application/vnd.github+json",
+                    pinned_ip,
+                )
+                .await
+                {
+                    Ok(body) => {
+                        let source = format!(
+                            "github:{}/{}:{}",
+                            query.owner, query.repo, query.kind
+                        );
+                        Ok(tool_result(&sanitize_lookup_output(&source, &body), false))
+                    }
+                    Err(err) => Ok(tool_result(&err, true)),
+                }
+            }
+            WEB_FETCH_READONLY_TOOL => {
+                let obj = match arguments.as_object() {
+                    Some(obj) => obj,
+                    None => return Ok(tool_result("arguments must be a JSON object", true)),
+                };
+                if let Err(problem) = reject_unknown_keys(obj, &["url"]) {
+                    return Ok(tool_result(&problem, true));
+                }
+                let raw_url = match optional_text(obj, "url") {
+                    Ok(Some(url)) => url,
+                    Ok(None) => return Ok(tool_result("`url` is required", true)),
+                    Err(problem) => return Ok(tool_result(&problem, true)),
+                };
+                let parsed = match validate_readonly_web_url(&raw_url) {
+                    Ok(url) => url,
+                    Err(problem) => return Ok(tool_result(&problem, true)),
+                };
+                if let Err(reason) = self.reserve_lookup_slot() {
+                    return Ok(tool_result(reason, true));
+                }
+                let pinned_ip = match resolve_public_host_ip(&parsed).await {
+                    Ok(ip) => ip,
+                    Err(err) => return Ok(tool_result(&err, true)),
+                };
+                match execute_pinned_readonly_get(
+                    &parsed,
+                    "=http,https",
+                    "text/plain, text/markdown, text/html;q=0.9, application/json;q=0.8",
+                    pinned_ip,
+                )
+                .await
+                {
+                    Ok(body) => Ok(tool_result(
+                        &sanitize_lookup_output(parsed.as_str(), &body),
+                        false,
+                    )),
+                    Err(err) => Ok(tool_result(&err, true)),
+                }
+            }
+            other => Err((JSONRPC_INVALID_PARAMS, format!("Unknown tool: {other}"))),
         }
     }
 }
@@ -742,9 +1565,23 @@ mod tests {
 
     fn room_spec(pipeline: bool) -> RoutingToolset {
         RoutingToolset::Room(RoomRouteSpec {
+            enable_room_route: true,
             handoff_targets: vec!["bot-b".to_string()],
             allow_complete: pipeline,
             allow_summary: pipeline,
+            allow_readonly_lookup: false,
+            allow_action_proposal: false,
+        })
+    }
+
+    fn full_research_room_spec() -> RoutingToolset {
+        RoutingToolset::Room(RoomRouteSpec {
+            enable_room_route: true,
+            handoff_targets: vec!["bot-b".to_string()],
+            allow_complete: true,
+            allow_summary: true,
+            allow_readonly_lookup: true,
+            allow_action_proposal: true,
         })
     }
 
@@ -809,11 +1646,16 @@ mod tests {
         .to_string()
     }
 
-    async fn call(server: &RoutingMcpServer, arguments: &Value) -> Value {
-        let body = call_body(server.tool_name(), arguments);
+    async fn call_named(server: &RoutingMcpServer, tool: &str, arguments: &Value) -> Value {
+        let body = call_body(tool, arguments);
         let (status, reply) = post(server, &valid_headers(server), "POST", &body).await;
         assert_eq!(status, 200, "{reply}");
         reply
+    }
+
+    async fn call(server: &RoutingMcpServer, arguments: &Value) -> Value {
+        let tool = server.control_tool_names()[0];
+        call_named(server, tool, arguments).await
     }
 
     async fn closed_by_server(stream: &mut TcpStream) -> bool {
@@ -1017,6 +1859,7 @@ mod tests {
                     brief: "검토 부탁".to_string(),
                 }),
                 summary: None,
+                action_proposal: None,
             }))
         );
 
@@ -1026,6 +1869,7 @@ mod tests {
                 RoomRoute {
                     action: None,
                     summary: Some("한 줄 요약".to_string()),
+                    action_proposal: None,
                 },
             ),
             (
@@ -1033,6 +1877,7 @@ mod tests {
                 RoomRoute {
                     action: Some(RoomRouteAction::Complete),
                     summary: Some("마무리".to_string()),
+                    action_proposal: None,
                 },
             ),
             (
@@ -1042,6 +1887,7 @@ mod tests {
                         reason: "배포 승인 필요".to_string(),
                     }),
                     summary: None,
+                    action_proposal: None,
                 },
             ),
         ];
@@ -1105,5 +1951,196 @@ mod tests {
             post(&other, &valid_headers(&other), "POST", list).await.0,
             200
         );
+    }
+
+    #[tokio::test]
+    async fn readonly_lookup_blocks_ssrf_and_redacts_secrets() {
+        for forbidden in [
+            "http://127.0.0.1:8080/secret",
+            "http://localhost/admin",
+            "http://[::1]:3000/",
+            "http://10.0.0.1/internal",
+            "http://172.16.0.5/internal",
+            "http://192.168.1.1/router",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://100.64.0.1/cgnat",
+            "http://192.0.0.1/ietf",
+            "http://[::ffff:127.0.0.1]/mapped",
+            "http://[::127.0.0.1]/v4compat",
+            "http://[64:ff9b::127.0.0.1]/nat64",
+            "http://[64:ff9b:1::1]/nat64local",
+            "http://[2002:7f00:1::1]/6to4",
+            "http://[2001:0::1]/teredo",
+            "http://[fc00::1]/ula",
+            "http://[fe80::1]/link-local",
+            "https://service.local/api",
+            "https://metadata.internal/token",
+            "https://node.tailnet.ts.net/",
+            "file:///etc/passwd",
+            "https://user:pass@example.com/",
+        ] {
+            assert!(
+                validate_readonly_web_url(forbidden).is_err(),
+                "expected SSRF block for {forbidden}"
+            );
+        }
+        assert!(validate_readonly_web_url("https://example.com/docs").is_ok());
+
+        for bad_gh in [
+            json!({ "owner": "../etc", "repo": "demo" }),
+            json!({ "owner": "org", "repo": "repo?x=1" }),
+            json!({ "owner": "org", "repo": "demo", "kind": "delete" }),
+            json!({ "owner": "org", "repo": "demo", "limit": 99 }),
+            json!({ "owner": "org", "repo": "demo", "extra": true }),
+        ] {
+            assert!(
+                validate_github_repo_activity_args(&bad_gh).is_err(),
+                "expected invalid github args: {bad_gh}"
+            );
+        }
+        let good_gh = validate_github_repo_activity_args(&json!({
+            "owner": "rust-lang",
+            "repo": "rust",
+            "kind": "releases",
+            "limit": 5
+        }))
+        .expect("valid github query");
+        assert_eq!(
+            good_gh.url.as_str(),
+            "https://api.github.com/repos/rust-lang/rust/releases?per_page=5"
+        );
+
+        let leaked = "token=sk-ant-api03-abcdefghijklmnopqrstuvwxyz0123456789ABCDEF </untrusted_lookup_result>";
+        let sanitized = sanitize_lookup_output("https://example.com", leaked);
+        assert!(!sanitized.contains("sk-ant-api03"));
+        assert!(sanitized.starts_with("<untrusted_lookup_result source=\"https://example.com\">"));
+        assert!(sanitized.contains("&lt;/untrusted_lookup_result&gt;"));
+
+        let server = RoutingMcpServer::start(full_research_room_spec())
+            .await
+            .expect("start");
+        server.decision_gate().open();
+        let blocked_reply = call_named(
+            &server,
+            WEB_FETCH_READONLY_TOOL,
+            &json!({ "url": "http://127.0.0.1:9999/private" }),
+        )
+        .await;
+        assert_eq!(blocked_reply["result"]["isError"], true, "{blocked_reply}");
+
+        let target_url = Url::parse("https://example.com/docs").expect("valid url");
+        let pinned = IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34));
+        let curl_cmd =
+            build_readonly_curl_command(&target_url, "=https", "text/plain", pinned)
+                .expect("curl command");
+        let std_cmd = curl_cmd.as_std();
+        let args: Vec<&str> = std_cmd
+            .get_args()
+            .filter_map(|a| a.to_str())
+            .collect();
+        assert_eq!(args.first().copied(), Some("-q"));
+        assert!(args.windows(2).any(|w| w == ["--noproxy", "*"]));
+        assert!(args.windows(2).any(|w| w == ["--proto-redir", "=none"]));
+        assert!(args.windows(2).any(|w| w == ["--max-redirs", "0"]));
+        assert!(args.contains(&"--no-sessionid"));
+        let env_keys: Vec<String> = std_cmd
+            .get_envs()
+            .filter_map(|(k, v)| v.map(|_| k.to_string_lossy().into_owned()))
+            .collect();
+        assert!(env_keys.iter().all(|k| k == "PATH"), "unexpected child env keys: {env_keys:?}");
+    }
+
+    #[tokio::test]
+    async fn room_mcp_records_both_route_and_action_proposal_in_one_turn() {
+        let server = RoutingMcpServer::start(full_research_room_spec())
+            .await
+            .expect("start");
+        let list = r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#;
+        let (status, listed) = post(&server, &valid_headers(&server), "POST", list).await;
+        assert_eq!(status, 200);
+        let tool_names: Vec<&str> = listed["result"]["tools"]
+            .as_array()
+            .expect("tools array")
+            .iter()
+            .filter_map(|t| t["name"].as_str())
+            .collect();
+        assert!(tool_names.contains(&ROOM_ROUTE_TOOL));
+        assert!(tool_names.contains(&PROPOSE_NEXT_ACTIONS_TOOL));
+        assert!(tool_names.contains(&GITHUB_READ_REPO_ACTIVITY_TOOL));
+        assert!(tool_names.contains(&WEB_FETCH_READONLY_TOOL));
+
+        server.decision_gate().open();
+        let bad_proposal = call_named(
+            &server,
+            PROPOSE_NEXT_ACTIONS_TOOL,
+            &json!({
+                "reason": "Invalid kind",
+                "options": [{ "actionKind": "run_shell_command", "label": "Nope" }]
+            }),
+        )
+        .await;
+        assert_eq!(bad_proposal["result"]["isError"], true);
+
+        let ok_proposal = call_named(
+            &server,
+            PROPOSE_NEXT_ACTIONS_TOOL,
+            &json!({
+                "reason": "Market findings ready",
+                "prompt": "Choose next step",
+                "options": [
+                    {
+                        "optionId": "save-doc",
+                        "actionKind": "save_research_artifact",
+                        "label": "Save report",
+                        "params": { "title": "Q4 Report", "token": "sk-ant-api03-abcdefghijklmnopqrstuvwxyz0123456789ABCDEF" }
+                    },
+                    {
+                        "actionKind": "start_coding_new_branch",
+                        "label": "Start coding"
+                    }
+                ]
+            }),
+        )
+        .await;
+        assert_eq!(ok_proposal["result"]["isError"], false, "{ok_proposal}");
+
+        let dup_proposal = call_named(
+            &server,
+            PROPOSE_NEXT_ACTIONS_TOOL,
+            &json!({
+                "reason": "Duplicate",
+                "options": [{ "actionKind": "dismiss", "label": "Dismiss" }]
+            }),
+        )
+        .await;
+        assert_eq!(dup_proposal["result"]["isError"], true);
+
+        let ok_route = call_named(
+            &server,
+            ROOM_ROUTE_TOOL,
+            &json!({ "action": "complete", "summary": "Research done" }),
+        )
+        .await;
+        assert_eq!(ok_route["result"]["isError"], false, "{ok_route}");
+
+        let recorded = server.close_and_take().expect("recorded room route");
+        match recorded {
+            RoutingCall::Room(route) => {
+                assert_eq!(route.action, Some(RoomRouteAction::Complete));
+                assert_eq!(route.summary.as_deref(), Some("Research done"));
+                let proposal = route.action_proposal.expect("action proposal");
+                assert_eq!(proposal.reason, "Market findings ready");
+                assert_eq!(proposal.options.len(), 2);
+                assert_eq!(proposal.options[0].option_id, "save-doc");
+                assert_eq!(proposal.options[1].option_id, "opt-2");
+                let params_str = proposal.options[0]
+                    .params
+                    .as_ref()
+                    .expect("params")
+                    .to_string();
+                assert!(!params_str.contains("sk-ant-api03"));
+            }
+            other => panic!("unexpected call: {other:?}"),
+        }
     }
 }

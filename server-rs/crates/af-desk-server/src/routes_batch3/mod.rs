@@ -56,6 +56,8 @@ pub struct Batch3State {
     pub room_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     pub test_provider_bin: Mutex<Option<PathBuf>>,
     pub progress_heartbeat_interval: Mutex<Option<Duration>>,
+    pub storage_gate: Arc<crate::disk_guard::StorageGate>,
+    pub disk_guard: Arc<crate::disk_guard::DiskGuard>,
 }
 
 impl Batch3State {

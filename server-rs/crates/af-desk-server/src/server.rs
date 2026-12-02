@@ -180,9 +180,42 @@ impl ServerState {
             cred_opts.forbidden_roots.push(dir.join("worktrees"));
         }
         let publish_credential = load_publish_credential(&cred_opts)?;
+        let lock = Some(if config.legacy_upstream.is_some() {
+            DeskServerLock::acquire_dedicated(&config.lock_home)?
+        } else {
+            DeskServerLock::acquire(&config.lock_home)?
+        });
         let (db, data_dir) = match config.data_dir.as_ref() {
             Some(dir) => {
                 let db_path = dir.join("agentflow.db");
+                if config.host_mode == HostMode::Normal
+                    && config.legacy_upstream.is_none()
+                    && db_path.is_file()
+                {
+                    let db_size = std::fs::metadata(&db_path).map(|m| m.len()).unwrap_or(0);
+                    let startup_disk_guard = crate::disk_guard::DiskGuard::new();
+                    if startup_disk_guard
+                        .ensure_free_space(dir, db_size.saturating_mul(2))
+                        .is_ok()
+                        && let Err(err) = af_desk_db::storage_maintenance::migrate_db_to_incremental_auto_vacuum_staged(
+                            &db_path,
+                        )
+                    {
+                        if matches!(
+                            err,
+                            af_desk_db::DbError::Conflict {
+                                code: "wal_checkpoint_incomplete",
+                                ..
+                            }
+                        ) {
+                            eprintln!(
+                                "Skipping startup staged auto_vacuum migration until next boot: {err}"
+                            );
+                        } else {
+                            return Err(Box::new(err));
+                        }
+                    }
+                }
                 let migrations_dir = config.migrations_dir.clone();
                 let opened = DeskDb::open(&db_path, migrations_dir.as_deref())?;
                 (Some(Arc::new(opened)), Some(dir.clone()))
@@ -209,11 +242,6 @@ impl ServerState {
         }
         let publish_credential = publish_credential.map(Arc::new);
         let web_dir = config.web_dir.clone();
-        let lock = Some(if config.legacy_upstream.is_some() {
-            DeskServerLock::acquire_dedicated(&config.lock_home)?
-        } else {
-            DeskServerLock::acquire(&config.lock_home)?
-        });
         let upstream = config
             .legacy_upstream
             .as_deref()
@@ -352,6 +380,20 @@ impl ServerState {
                     Arc::clone(sched_db),
                     Arc::clone(&batch3_state),
                     Arc::clone(&batch4_state),
+                    dir.clone(),
+                    shutdown_tx.subscribe(),
+                );
+            }
+            if startup_plan.allows(StartupStep::SpawnStorageMaintenance)
+                && std::env::var("AFDESK_DISABLE_STORAGE_MAINTENANCE").as_deref() != Ok("1")
+                && let Some(maint_db) = &db
+            {
+                executed_startup_steps.push(StartupStep::SpawnStorageMaintenance);
+                crate::storage_maintenance_task::spawn_storage_maintenance(
+                    Arc::clone(maint_db),
+                    Arc::clone(&batch4_state),
+                    Arc::clone(&batch3_state.storage_gate),
+                    Arc::clone(&batch3_state.disk_guard),
                     dir.clone(),
                     shutdown_tx.subscribe(),
                 );
@@ -632,6 +674,11 @@ impl RunningServer {
         if let Ok(mut guard) = self.state.batch3_state.progress_heartbeat_interval.lock() {
             *guard = interval;
         }
+    }
+
+    /// Overrides reported free disk bytes on the server `DiskGuard` for isolated storage tests.
+    pub fn set_test_disk_free_bytes(&self, bytes: Option<u64>) {
+        self.state.batch3_state.disk_guard.set_override_free_bytes(bytes);
     }
 
     pub async fn set_test_qa_browser_bin(&self, bin: PathBuf) {

@@ -115,7 +115,18 @@ fn append_serialized_event_on_conn(
         "INSERT INTO events (session_id, type, payload, ts) VALUES (?1, ?2, ?3, ?4)",
         params![session_id, event_type, payload_str, ts],
     )?;
-    Ok(conn.last_insert_rowid())
+    let seq = conn.last_insert_rowid();
+    if let Some(sid) = session_id {
+        conn.execute(
+            "INSERT INTO session_event_head (session_id, seq, updated_at)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(session_id) DO UPDATE SET
+               seq = MAX(session_event_head.seq, excluded.seq),
+               updated_at = excluded.updated_at",
+            params![sid, seq, now_millis()],
+        )?;
+    }
+    Ok(seq)
 }
 
 pub fn write_json_atomic(path: &Path, val: &Value) -> Result<(), DbError> {

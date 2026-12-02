@@ -42,7 +42,7 @@ use crate::routes_batch3::Batch3State;
 use crate::routes_batch4::{Batch4State, sync_db_events_and_notify};
 use crate::session_runner::{
     CliInvocation, CliProgressSignal, CliTurnError, CliTurnInvocationInput, CliUsageSnapshot,
-    InvocationTrace, MAX_HANDOFF_TURNS, ParsedCliOutput, ProviderCliOutput, ToolProfile,
+    InvocationTrace, ParsedCliOutput, ProviderCliOutput, ToolProfile,
     TurnPermissionPolicy, UsagePersistenceTarget, UsageSnapshotSink, classify_cli_turn_error,
     emit_turn_progress, extract_claude_or_agy_tool_events, format_conversation_handoff,
     format_utc_date_instruction, merge_activity_events, persist_usage_snapshot,
@@ -257,7 +257,7 @@ fn legacy_readonly_subagent_invocation(
     let clean_role_prompt = role_prompt.map(str::trim).filter(|s| !s.is_empty());
     let clean_handoff = handoff_context.map(str::trim).filter(|s| !s.is_empty());
     let prefixed_role = clean_role_prompt.filter(|_| clean_resume.is_none());
-    let handoff = clean_handoff.filter(|_| resume_token.is_none());
+    let handoff = clean_handoff.filter(|_| clean_resume.is_none());
 
     let mut args = vec![
         "-p".to_string(),
@@ -979,6 +979,221 @@ async fn wait_for_bot_stop(runtime: &BotChatRuntime, turn: &BotChatTurn) -> CliT
     .await
 }
 
+pub const BOT_COMPACTION_TOKEN_THRESHOLD: i64 = 90_000;
+pub const BOT_COMPACTION_RECENT_MESSAGES: usize = 20;
+pub const DEFAULT_MODEL_CONTEXT_WINDOW: i64 = 200_000;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BotResumeDecision {
+    pub effective_resume_token: Option<String>,
+    pub reseeded: bool,
+    pub handoff_context: Option<String>,
+}
+
+/// Estimates the model context window in tokens for 1:1 bot resume compaction threshold checks.
+pub fn model_context_window_for_id(model: Option<&str>) -> i64 {
+    let lower = model.unwrap_or("").trim().to_ascii_lowercase();
+    if lower.contains("gemini") {
+        1_000_000
+    } else if lower.contains("gpt-4o") || lower.contains("o1") || lower.contains("o3") {
+        128_000
+    } else {
+        DEFAULT_MODEL_CONTEXT_WINDOW
+    }
+}
+
+/// Returns `true` when 1:1 bot context exceeds `min(90K, 50% of model window)` and requires checkpoint re-seeding.
+pub fn should_reseed_bot_resume(last_input_tokens: i64, model_context_window: i64) -> bool {
+    let half_window = (model_context_window.max(0)) / 2;
+    let threshold = if half_window > 0 {
+        BOT_COMPACTION_TOKEN_THRESHOLD.min(half_window)
+    } else {
+        BOT_COMPACTION_TOKEN_THRESHOLD
+    };
+    threshold > 0 && last_input_tokens >= threshold
+}
+
+/// Persists a DC1-safe, `RedactedText`-enforced 1:1 conversation checkpoint covering messages older than the recent 20 turns.
+/// During `estop_active`, returns the existing checkpoint read-only without performing any writes.
+pub fn compact_bot_conversation_checkpoint(
+    db: &DeskDb,
+    bot_id: &str,
+    conversation_id: &str,
+    before_seq: i64,
+    estop_active: bool,
+) -> Result<Option<af_desk_db::history_paging::PromptCheckpointRecord>, DbError> {
+    let existing = db.get_prompt_checkpoint("conversation", conversation_id)?;
+    if estop_active {
+        return Ok(existing);
+    }
+    let cutoff_seq = before_seq.saturating_sub(BOT_COMPACTION_RECENT_MESSAGES as i64);
+    if cutoff_seq <= 1 {
+        return Ok(existing);
+    }
+    let after_seq = existing.as_ref().map(|cp| cp.through_seq).unwrap_or(0);
+    if after_seq >= cutoff_seq - 1 {
+        return Ok(existing);
+    }
+    let eligible =
+        db.list_dc1_safe_bot_messages_for_compaction(bot_id, conversation_id, after_seq, cutoff_seq)?;
+    if eligible.is_empty() {
+        return Ok(existing);
+    }
+    let mut new_lines: Vec<String> = Vec::new();
+    let mut max_seq = after_seq;
+    for msg in &eligible {
+        let seq = msg["seq"].as_i64().unwrap_or(0);
+        if seq > max_seq {
+            max_seq = seq;
+        }
+        let role = msg["role"].as_str().unwrap_or("user");
+        let raw = msg["content"].as_str().unwrap_or_default().trim();
+        if raw.is_empty() {
+            continue;
+        }
+        let clean = af_redact::RedactedText::redact(raw);
+        let clipped = af_desk_db::validation::truncate_utf8_bytes(clean.as_str(), 240);
+        new_lines.push(format!("[{role} #{seq}]: {clipped}"));
+    }
+    if new_lines.is_empty() {
+        return Ok(existing);
+    }
+    let rolled = af_desk_db::history_paging::roll_checkpoint_summary(
+        existing.as_ref().map(|cp| cp.summary.as_str()),
+        &new_lines,
+        af_desk_db::history_paging::CONVERSATION_SUMMARY_MAX_BYTES,
+    );
+    let redacted_summary = af_redact::RedactedText::redact(&rolled);
+    let source_hash = af_redact::sha256_hex(redacted_summary.as_str().as_bytes());
+    db.upsert_prompt_checkpoint(
+        "conversation",
+        conversation_id,
+        max_seq,
+        &source_hash,
+        1,
+        &redacted_summary,
+    )?;
+    db.get_prompt_checkpoint("conversation", conversation_id)
+}
+
+fn build_bot_handoff_context(
+    db: &DeskDb,
+    bot_id: &str,
+    conversation_id: &str,
+    before_seq: i64,
+    checkpoint: Option<af_desk_db::history_paging::PromptCheckpointRecord>,
+) -> Result<Option<String>, DbError> {
+    let messages = db.list_prior_bot_chat_messages(
+        bot_id,
+        conversation_id,
+        before_seq,
+        BOT_COMPACTION_RECENT_MESSAGES as i64,
+    )?;
+    let redacted_items: Vec<(i64, &str, String)> = messages
+        .iter()
+        .filter_map(|message| {
+            let seq = message["seq"].as_i64()?;
+            let speaker = match message["role"].as_str()? {
+                "user" => "User",
+                "assistant" => "Assistant",
+                _ => return None,
+            };
+            let text = message["content"].as_str()?.trim();
+            if text.is_empty() {
+                return None;
+            }
+            let safe = af_redact::RedactedText::redact(text).into_inner();
+            Some(((seq + 1) / 2, speaker, safe))
+        })
+        .collect();
+    let handoff = format_conversation_handoff(
+        redacted_items
+            .iter()
+            .map(|(turn_num, speaker, text)| (*turn_num, *speaker, text.as_str())),
+    );
+    let summary_prefix = checkpoint.map(|cp| {
+        let safe = af_redact::RedactedText::redact(&cp.summary);
+        format!("[Conversation Summary]\n{}", safe.as_str())
+    });
+    Ok(match (summary_prefix, handoff) {
+        (Some(sum), Some(hist)) => Some(format!("{sum}\n\n{hist}")),
+        (Some(sum), None) => Some(sum),
+        (None, hist) => hist,
+    })
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct BotResumeDecisionInput<'a> {
+    pub bot_id: &'a str,
+    pub conversation_id: &'a str,
+    pub before_seq: i64,
+    pub incoming_resume_token: Option<&'a str>,
+    pub last_input_tokens: i64,
+    pub model_context_window: i64,
+    pub estop_active: bool,
+}
+
+/// Evaluates the 1:1 `--resume` re-seed protocol against token threshold `min(90K, 50% window)`.
+/// When `incoming_resume_token` is present and threshold is met, drops `--resume`, compacts DC1-safe turns when `!estop_active`, and returns `[Conversation Summary] + last 20 messages`.
+/// When `incoming_resume_token` is absent and `before_seq > 20`, compacts older DC1-safe turns into `prompt_checkpoint` so older context is summarized rather than dropped.
+pub fn resolve_bot_resume_decision(
+    db: &DeskDb,
+    input: &BotResumeDecisionInput<'_>,
+) -> Result<BotResumeDecision, DbError> {
+    let clean_resume = input
+        .incoming_resume_token
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    if let Some(tok) = clean_resume {
+        if should_reseed_bot_resume(input.last_input_tokens, input.model_context_window) {
+            let checkpoint = compact_bot_conversation_checkpoint(
+                db,
+                input.bot_id,
+                input.conversation_id,
+                input.before_seq,
+                input.estop_active,
+            )?;
+            let handoff_context = build_bot_handoff_context(
+                db,
+                input.bot_id,
+                input.conversation_id,
+                input.before_seq,
+                checkpoint,
+            )?;
+            return Ok(BotResumeDecision {
+                effective_resume_token: None,
+                reseeded: true,
+                handoff_context,
+            });
+        }
+        return Ok(BotResumeDecision {
+            effective_resume_token: Some(tok),
+            reseeded: false,
+            handoff_context: None,
+        });
+    }
+    let checkpoint = compact_bot_conversation_checkpoint(
+        db,
+        input.bot_id,
+        input.conversation_id,
+        input.before_seq,
+        input.estop_active,
+    )?;
+    let handoff_context = build_bot_handoff_context(
+        db,
+        input.bot_id,
+        input.conversation_id,
+        input.before_seq,
+        checkpoint,
+    )?;
+    Ok(BotResumeDecision {
+        effective_resume_token: None,
+        reseeded: false,
+        handoff_context,
+    })
+}
+
 async fn load_turn_context(
     runtime: &BotChatRuntime,
     turn: &BotChatTurn,
@@ -989,25 +1204,34 @@ async fn load_turn_context(
     let bot_id = turn.bot_id().to_owned();
     let conversation_id = turn.conversation_id.clone();
     let user_seq = turn.user_seq;
+    let model_hint = turn
+        .model_selection
+        .as_ref()
+        .map(|s| s.model.clone())
+        .or_else(|| {
+            turn.bot
+                .get("model")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned)
+        });
     run_db(&runtime.db, move |db| {
-        let messages = db.list_prior_bot_chat_messages(
-            &bot_id,
-            &conversation_id,
-            user_seq,
-            MAX_HANDOFF_TURNS as i64 * 2,
-        )?;
-        Ok(format_conversation_handoff(messages.iter().filter_map(
-            |message| {
-                let seq = message["seq"].as_i64()?;
-                let speaker = match message["role"].as_str()? {
-                    "user" => "User",
-                    "assistant" => "Assistant",
-                    _ => return None,
-                };
-                let text = message["content"].as_str()?.trim();
-                (!text.is_empty()).then_some(((seq + 1) / 2, speaker, text))
+        let (estop_active, _, _) = db.get_estop_state()?;
+        let last_input_tokens =
+            db.latest_bot_conversation_input_tokens(&bot_id, &conversation_id)?;
+        let model_window = model_context_window_for_id(model_hint.as_deref());
+        let decision = resolve_bot_resume_decision(
+            db,
+            &BotResumeDecisionInput {
+                bot_id: &bot_id,
+                conversation_id: &conversation_id,
+                before_seq: user_seq,
+                incoming_resume_token: None,
+                last_input_tokens,
+                model_context_window: model_window,
+                estop_active,
             },
-        )))
+        )?;
+        Ok(decision.handoff_context)
     })
     .await
     .map_err(bot_db_error)
@@ -4226,10 +4450,65 @@ pub(crate) async fn execute_bot_turn(
     execute_bot_turn_with_semaphore(runtime, turn, cancel, shared_bot_turn_semaphore()).await
 }
 
+type BotConversationCancelMap =
+    std::collections::HashMap<String, Vec<(u64, oneshot::Sender<()>)>>;
+
+static ACTIVE_BOT_CONVERSATION_TURNS: OnceLock<std::sync::Mutex<BotConversationCancelMap>> =
+    OnceLock::new();
+static NEXT_BOT_TURN_CANCEL_ID: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(1);
+
+fn active_bot_conversation_turns() -> &'static std::sync::Mutex<BotConversationCancelMap> {
+    ACTIVE_BOT_CONVERSATION_TURNS
+        .get_or_init(|| std::sync::Mutex::new(BotConversationCancelMap::new()))
+}
+
+struct BotConversationTurnGuard {
+    conversation_id: String,
+    token_id: u64,
+}
+
+impl Drop for BotConversationTurnGuard {
+    fn drop(&mut self) {
+        if let Ok(mut map) = active_bot_conversation_turns().lock()
+            && let Some(entries) = map.get_mut(&self.conversation_id)
+        {
+            entries.retain(|(id, _)| *id != self.token_id);
+            if entries.is_empty() {
+                map.remove(&self.conversation_id);
+            }
+        }
+    }
+}
+
+pub(crate) fn cancel_active_bot_conversation_turns(conversation_id: &str) {
+    let senders = if let Ok(mut map) = active_bot_conversation_turns().lock() {
+        map.remove(conversation_id).unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    for (_, tx) in senders {
+        let _ = tx.send(());
+    }
+}
+
 pub(crate) fn spawn_bot_chat_turn(runtime: BotChatRuntime, turn: BotChatTurn) {
     let semaphore = shared_bot_turn_semaphore();
+    let token_id = NEXT_BOT_TURN_CANCEL_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let (cancel_tx, mut cancel_rx) = oneshot::channel();
+    let conv_id = turn.conversation_id.clone();
+    if let Ok(mut map) = active_bot_conversation_turns().lock() {
+        map.entry(conv_id.clone())
+            .or_default()
+            .push((token_id, cancel_tx));
+    }
     tokio::spawn(async move {
-        let _ = execute_bot_turn_with_semaphore(&runtime, &turn, None, semaphore).await;
+        let _guard = BotConversationTurnGuard {
+            conversation_id: conv_id,
+            token_id,
+        };
+        let _ = execute_bot_turn_with_semaphore(&runtime, &turn, Some(&mut cancel_rx), semaphore)
+            .await;
     });
 }
 

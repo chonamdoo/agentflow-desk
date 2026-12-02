@@ -1079,7 +1079,11 @@ impl DeskDb {
                         find_turn_by_client_message_id_on_conn(tx, &sid, cmid)?
                 {
                     let last_seq: i64 = tx.query_row(
-                        "SELECT COALESCE(MAX(seq), 0) FROM events WHERE session_id = ?1",
+                        "SELECT MAX(seq) FROM (
+                             SELECT COALESCE(MAX(seq), 0) AS seq FROM events WHERE session_id = ?1
+                             UNION ALL
+                             SELECT COALESCE(seq, 0) AS seq FROM session_event_head WHERE session_id = ?1
+                         )",
                         [&sid],
                         |r| r.get(0),
                     )?;

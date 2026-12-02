@@ -920,6 +920,7 @@ fn is_cds_denied_path(method: &Method, path: &str, scope: &str) -> bool {
         || matches_path_prefix(path, "/api/directories")
         || matches_path_prefix(path, "/api/fs")
         || matches_path_prefix(path, "/api/skills/sync/trust-key")
+        || matches_path_prefix(path, "/api/bots/backups")
     {
         return true;
     }
@@ -1552,6 +1553,14 @@ mod cds_denied_path_tests {
                 "/api/qa-evidence/qa-1/image",
                 scope
             ));
+        }
+    }
+
+    #[test]
+    fn bot_backups_are_denied_for_mobile_sessions() {
+        for scope in ["mobile:standard", "mobile:readonly"] {
+            assert!(is_cds_denied_path(&Method::POST, "/api/bots/backups", scope));
+            assert!(is_cds_denied_path(&Method::GET, "/api/bots/backups", scope));
         }
     }
 }
