@@ -1,10 +1,5 @@
 package com.agentflow.mobile.ui.screens
 
-import android.app.Activity
-import android.content.Intent
-import android.speech.RecognizerIntent
-import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.expandVertically
@@ -88,6 +83,7 @@ import com.agentflow.mobile.domain.mvi.HomeContentState
 import com.agentflow.mobile.domain.mvi.HomeUiState
 import com.agentflow.mobile.ui.components.ChatScreenList
 import com.agentflow.mobile.ui.components.UnifiedChatComposer
+import com.agentflow.mobile.ui.components.rememberVoiceInputController
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -148,11 +144,10 @@ fun BriefingScreen(
     var showQuickMenu by rememberSaveable { mutableStateOf(false) }
     var showQuickActions by rememberSaveable { mutableStateOf(false) }
 
-    val voice = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
-        if (result.resultCode == Activity.RESULT_OK) {
-            result.data?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)?.firstOrNull()?.let(onEdit)
-        }
-    }
+    val voiceController = rememberVoiceInputController(
+        currentText = state.input,
+        onEdit = onEdit,
+    )
 
     val handlePillAction: (HomeStatusPillAction) -> Unit = { action ->
         when (action) {
@@ -230,6 +225,7 @@ fun BriefingScreen(
             modelEnabled = canSelectModel && !state.isSending && !sessionId.isNullOrBlank(),
             onLoadModels = onLoadModels,
             onSelectModel = onSelectModel,
+            voiceController = voiceController,
             errorBanner = if (state.resultIsError && !state.resultMessage.isNullOrBlank()) {
                 {
                     NoticeBox(
@@ -285,11 +281,7 @@ fun BriefingScreen(
             onDismiss = { showQuickActions = false },
             onLaunchVoice = {
                 showQuickActions = false
-                voice.launch(
-                    Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
-                        .putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-                        .putExtra(RecognizerIntent.EXTRA_LANGUAGE, "ko-KR"),
-                )
+                voiceController.toggleListening()
             },
             onOpenApprovals = {
                 showQuickActions = false
