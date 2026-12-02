@@ -3059,6 +3059,58 @@ pub fn inspect_json_for_persistence(text: &str) -> SecretVerdict {
     }
 }
 
+/// Checks whether `text` passes persistence secret inspection without sensitive findings.
+pub fn inspect_text_clean(text: &str) -> Result<(), SecretVerdict> {
+    match inspect_chat_markdown_for_persistence(text) {
+        SecretVerdict::Clean => Ok(()),
+        verdict => Err(verdict),
+    }
+}
+
+/// Compile-time redacted text wrapper guaranteed to pass `inspect_text_clean`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RedactedText(String);
+
+impl RedactedText {
+    /// Redacts secrets from `raw` and fails closed to a deterministic sha256 marker if residual secrets remain.
+    pub fn redact(raw: &str) -> Self {
+        if inspect_text_clean(raw).is_ok() {
+            return Self(raw.to_string());
+        }
+        let redacted = redact_sensitive_text_untruncated(raw);
+        if inspect_text_clean(&redacted).is_ok() {
+            return Self(redacted);
+        }
+        Self(redacted_marker(raw))
+    }
+
+    /// Constructs a `RedactedText` only when `raw` already passes `inspect_text_clean`.
+    pub fn try_from_clean(raw: &str) -> Result<Self, SecretVerdict> {
+        inspect_text_clean(raw)?;
+        Ok(Self(raw.to_string()))
+    }
+
+    /// Returns the clean redacted string slice.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// Consumes the wrapper and returns the inner redacted `String`.
+    pub fn into_inner(self) -> String {
+        self.0
+    }
+
+    /// Returns the UTF-8 byte length of the redacted text.
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    /// Returns `true` when the redacted text is empty.
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::time::{Duration, Instant};
@@ -4353,5 +4405,21 @@ mod tests {
                 reason: "json_nesting_exceeded"
             }
         );
+    }
+
+    #[test]
+    fn redacted_text_newtype_enforces_clean_redaction_and_rejects_raw_secrets() {
+        let secret = "api_key=sk-ant-api03-abcdefghijklmnopqrstuvwxyz0123456789ABCDEF";
+        assert!(inspect_text_clean(secret).is_err());
+        assert!(RedactedText::try_from_clean(secret).is_err());
+
+        let safe = RedactedText::redact(secret);
+        assert!(!safe.as_str().contains("sk-ant-api03"));
+        assert!(!safe.as_str().contains("abcdefghijklmnopqrstuvwxyz"));
+        assert!(inspect_text_clean(safe.as_str()).is_ok());
+
+        let clean_input = "Normal architectural decision summary with no credentials.";
+        let clean = RedactedText::try_from_clean(clean_input).expect("clean text accepted");
+        assert_eq!(clean.as_str(), clean_input);
     }
 }

@@ -291,6 +291,37 @@ fn serialize_room_message(input: &MessageWireInput<'_>) -> Value {
     })
 }
 
+pub(crate) fn map_room_message_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
+    let msg_id: String = r.get(0)?;
+    let room_id: String = r.get(1)?;
+    let chain_id: Option<String> = r.get(2)?;
+    let origin_class: String = r.get(3)?;
+    let author_ref: String = r.get(4)?;
+    let taint: i64 = r.get(5)?;
+    let body_text: String = r.get(6)?;
+    let body_sha256: String = r.get(7)?;
+    let envelope_raw: Option<String> = r.get(8)?;
+    let created_at: i64 = r.get(9)?;
+    let seq_order: i64 = r.get(10)?;
+    let meta = envelope_raw
+        .as_deref()
+        .and_then(|raw| serde_json::from_str::<RoomMessageMeta>(raw).ok())
+        .unwrap_or_default();
+    Ok(serialize_room_message(&MessageWireInput {
+        msg_id: &msg_id,
+        room_id: &room_id,
+        chain_id: chain_id.as_deref(),
+        origin_class: &origin_class,
+        author_ref: &author_ref,
+        taint,
+        body_text: &body_text,
+        body_sha256: &body_sha256,
+        created_at,
+        seq_order,
+        meta: &meta,
+    }))
+}
+
 fn load_room_messages(conn: &Connection, room_id: &str) -> Result<Vec<Value>, DbError> {
     let mut stmt = conn.prepare(
         "SELECT msg_id, room_id, chain_id, origin_class, author_ref, taint,
@@ -298,36 +329,7 @@ fn load_room_messages(conn: &Connection, room_id: &str) -> Result<Vec<Value>, Db
          FROM p4_room_messages WHERE room_id = ?1 ORDER BY seq_order ASC",
     )?;
     let rows = stmt
-        .query_map([room_id], |r| {
-            let msg_id: String = r.get(0)?;
-            let room_id: String = r.get(1)?;
-            let chain_id: Option<String> = r.get(2)?;
-            let origin_class: String = r.get(3)?;
-            let author_ref: String = r.get(4)?;
-            let taint: i64 = r.get(5)?;
-            let body_text: String = r.get(6)?;
-            let body_sha256: String = r.get(7)?;
-            let envelope_raw: Option<String> = r.get(8)?;
-            let created_at: i64 = r.get(9)?;
-            let seq_order: i64 = r.get(10)?;
-            let meta = envelope_raw
-                .as_deref()
-                .and_then(|raw| serde_json::from_str::<RoomMessageMeta>(raw).ok())
-                .unwrap_or_default();
-            Ok(serialize_room_message(&MessageWireInput {
-                msg_id: &msg_id,
-                room_id: &room_id,
-                chain_id: chain_id.as_deref(),
-                origin_class: &origin_class,
-                author_ref: &author_ref,
-                taint,
-                body_text: &body_text,
-                body_sha256: &body_sha256,
-                created_at,
-                seq_order,
-                meta: &meta,
-            }))
-        })?
+        .query_map([room_id], map_room_message_row)?
         .collect::<Result<Vec<_>, _>>()?;
     Ok(rows)
 }
@@ -1175,20 +1177,29 @@ fn clamp_max_hops(mode: &str, requested: i64) -> i64 {
 }
 
 impl DeskDb {
-    /// Lists multi-bot rooms with optional `botId` filter and archive exclusion.
+    /// Lists multi-bot rooms with optional `botId` filter and bounded archived snapshot cap (recent 7 days, max 100).
     pub fn list_p4_rooms_filtered(
         &self,
         bot_id: Option<&str>,
         include_archived: bool,
     ) -> Result<Vec<Value>, DbError> {
+        const ARCHIVED_SNAPSHOT_MAX_AGE_MS: i64 = 7 * 24 * 60 * 60 * 1000;
+        const ARCHIVED_SNAPSHOT_MAX_COUNT: usize = 100;
         let bot_filter = bot_id.map(ToString::to_string);
+        let archived_cutoff_ms = now_millis().saturating_sub(ARCHIVED_SNAPSHOT_MAX_AGE_MS);
         self.with_conn(|conn| {
             let mut stmt = conn.prepare(
-                "SELECT room_id, name, mode, coordinator_bot_id, state, turn_owner, turn_seq,
-                        turn_deadline, policy_epoch, max_hops, chain_token_budget, active_chain_id,
-                        pending_pipeline_index, standup_next_index, interrupt_requested,
-                        hops, archived_at, preset_id
-                 FROM p4_rooms ORDER BY room_id ASC",
+                "SELECT r.room_id, r.name, r.mode, r.coordinator_bot_id, r.state, r.turn_owner, r.turn_seq,
+                        r.turn_deadline, r.policy_epoch, r.max_hops, r.chain_token_budget, r.active_chain_id,
+                        r.pending_pipeline_index, r.standup_next_index, r.interrupt_requested,
+                        r.hops, r.archived_at, r.preset_id
+                 FROM p4_rooms r
+                 WHERE NOT EXISTS (
+                     SELECT 1 FROM history_purge p WHERE p.kind = 'room' AND p.owner_id = r.room_id
+                 )
+                 ORDER BY CASE WHEN r.state = 'ARCHIVED' THEN 1 ELSE 0 END ASC,
+                          COALESCE(r.archived_at, 0) DESC,
+                          r.room_id ASC",
             )?;
             let rows = stmt
                 .query_map([], |r| {
@@ -1216,9 +1227,19 @@ impl DeskDb {
                 .collect::<Result<Vec<_>, _>>()?;
 
             let mut out = Vec::new();
+            let mut archived_count = 0usize;
             for row in rows {
-                if !include_archived && row.state == "ARCHIVED" {
-                    continue;
+                if row.state == "ARCHIVED" {
+                    if !include_archived {
+                        continue;
+                    }
+                    if row.archived_at.is_some_and(|ts| ts < archived_cutoff_ms) {
+                        continue;
+                    }
+                    if archived_count >= ARCHIVED_SNAPSHOT_MAX_COUNT {
+                        continue;
+                    }
+                    archived_count += 1;
                 }
                 let serialized = serialize_room_summary(conn, &row, false)?;
                 if let Some(bid) = bot_filter.as_deref() {
@@ -1503,6 +1524,17 @@ impl DeskDb {
     /// Reads full room state including ordered members, messages, handoffs, and linked QA requests.
     pub fn get_p4_room(&self, room_id: &str) -> Result<Value, DbError> {
         self.with_conn(|conn| {
+            let purging: bool = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM history_purge WHERE kind = 'room' AND owner_id = ?1)",
+                [room_id],
+                |r| r.get(0),
+            )?;
+            if purging {
+                return Err(DbError::NotFound {
+                    code: "room_not_found",
+                    message: format!("No room {room_id}"),
+                });
+            }
             let row = load_room_row(conn, room_id)?;
             serialize_room_summary(conn, &row, true)
         })

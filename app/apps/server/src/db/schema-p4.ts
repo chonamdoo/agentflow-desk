@@ -478,12 +478,20 @@ export const p4Rooms = sqliteTable(
     interruptRequested: integer("interrupt_requested").notNull(),
     ingressQueueJson: text("ingress_queue_json").notNull(),
     recentRouteTimestampsJson: text("recent_route_timestamps_json").notNull(),
+    hops: integer("hops").notNull().default(0),
+    archivedAt: integer("archived_at"),
+    createdAt: integer("created_at").notNull().default(0),
+    updatedAt: integer("updated_at").notNull().default(0),
+    presetId: text("preset_id"),
   },
   (t) => [
+    index("p4_rooms_archived_idx")
+      .on(t.archivedAt, t.roomId)
+      .where(sql`${t.archivedAt} IS NOT NULL`),
     check("p4_rooms_mode_chk", sql`${t.mode} IN ('pipeline','coordinator','standup')`),
     check(
       "p4_rooms_state_chk",
-      sql`${t.state} IN ('IDLE','ROUTING','TURN_ACTIVE','AWAITING_OWNER','HALTED_LOOP','HALTED_BUDGET','ESTOPPED')`,
+      sql`${t.state} IN ('IDLE','ROUTING','TURN_ACTIVE','AWAITING_OWNER','HALTED_LOOP','HALTED_BUDGET','ESTOPPED','COMPLETED','ARCHIVED')`,
     ),
   ],
 );
@@ -524,20 +532,27 @@ export const p4RoomChains = sqliteTable(
   ],
 );
 
-export const p4RoomMessages = sqliteTable("p4_room_messages", {
-  msgId: text("msg_id").primaryKey(),
-  roomId: text("room_id").notNull(),
-  chainId: text("chain_id"),
-  originClass: text("origin_class").notNull(),
-  authorRef: text("author_ref").notNull(),
-  taint: integer("taint").notNull(),
-  bodyRef: text("body_ref").notNull(),
-  bodyText: text("body_text").notNull(),
-  bodySha256: text("body_sha256").notNull(),
-  envelopeXml: text("envelope_xml"),
-  createdAt: integer("created_at").notNull(),
-  seqOrder: integer("seq_order").notNull(),
-});
+export const p4RoomMessages = sqliteTable(
+  "p4_room_messages",
+  {
+    msgId: text("msg_id").primaryKey(),
+    roomId: text("room_id").notNull(),
+    chainId: text("chain_id"),
+    originClass: text("origin_class").notNull(),
+    authorRef: text("author_ref").notNull(),
+    taint: integer("taint").notNull(),
+    bodyRef: text("body_ref").notNull(),
+    bodyText: text("body_text").notNull(),
+    bodySha256: text("body_sha256").notNull(),
+    envelopeXml: text("envelope_xml"),
+    createdAt: integer("created_at").notNull(),
+    seqOrder: integer("seq_order").notNull(),
+  },
+  (t) => [
+    uniqueIndex("p4_room_messages_room_seq_uniq").on(t.roomId, t.seqOrder),
+    index("p4_room_messages_chain_seq_idx").on(t.roomId, t.chainId, t.seqOrder),
+  ],
+);
 
 export const p4RoomHandoffs = sqliteTable(
   "p4_room_handoffs",
@@ -576,6 +591,11 @@ export const p4RoomOwnerCards = sqliteTable("p4_room_owner_cards", {
   reason: text("reason").notNull(),
   botId: text("bot_id"),
   prompt: text("prompt"),
+  status: text("status").notNull().default("pending"),
+  optionsJson: text("options_json"),
+  expiresAt: integer("expires_at"),
+  committedAction: text("committed_action"),
+  committedRef: text("committed_ref"),
   createdAt: integer("created_at").notNull(),
   seqOrder: integer("seq_order").notNull(),
 });
@@ -1021,5 +1041,157 @@ export const outboundSendApprovals = sqliteTable(
       "outbound_send_approvals_status_chk",
       sql`${t.status} IN ('pending','executed','rejected','void')`,
     ),
+  ],
+);
+
+export const botStream = sqliteTable(
+  "bot_stream",
+  {
+    streamId: integer("stream_id").primaryKey({ autoIncrement: true }),
+    runId: text("run_id").notNull(),
+    seq: integer("seq").notNull(),
+  },
+  (t) => [unique("bot_stream_run_seq_uniq").on(t.runId, t.seq)],
+);
+
+export const toolOutputBlobs = sqliteTable(
+  "tool_output_blobs",
+  {
+    blobId: text("blob_id").primaryKey(),
+    ownerKind: text("owner_kind").notNull(),
+    ownerId: text("owner_id").notNull(),
+    sourceBytes: integer("source_bytes").notNull(),
+    storedBytes: integer("stored_bytes").notNull(),
+    truncated: integer("truncated").notNull().default(0),
+    body: text("body").notNull(),
+    bodySha256: text("body_sha256").notNull(),
+    createdAt: integer("created_at").notNull(),
+  },
+  (t) => [
+    index("tool_output_blobs_owner_idx").on(t.ownerKind, t.ownerId),
+    check(
+      "tool_output_blobs_owner_kind_chk",
+      sql`${t.ownerKind} IN ('bot_chat_message','room_message','item')`,
+    ),
+    check("tool_output_blobs_source_bytes_chk", sql`${t.sourceBytes} >= 0`),
+    check(
+      "tool_output_blobs_stored_bytes_chk",
+      sql`${t.storedBytes} >= 0 AND ${t.storedBytes} <= 65536`,
+    ),
+    check("tool_output_blobs_truncated_chk", sql`${t.truncated} IN (0, 1)`),
+    check("tool_output_blobs_body_len_chk", sql`length(CAST(${t.body} AS BLOB)) <= 65536`),
+  ],
+);
+
+export const promptCheckpoint = sqliteTable(
+  "prompt_checkpoint",
+  {
+    kind: text("kind").notNull(),
+    scopeId: text("scope_id").notNull(),
+    throughSeq: integer("through_seq").notNull(),
+    sourceHash: text("source_hash").notNull(),
+    maskVersion: integer("mask_version").notNull().default(1),
+    summary: text("summary").notNull(),
+    updatedAt: integer("updated_at").notNull(),
+  },
+  (t) => [
+    primaryKey({ columns: [t.kind, t.scopeId] }),
+    check("prompt_checkpoint_kind_chk", sql`${t.kind} IN ('conversation','chain')`),
+    check("prompt_checkpoint_summary_len_chk", sql`length(CAST(${t.summary} AS BLOB)) <= 8192`),
+    check(
+      "prompt_checkpoint_chain_len_chk",
+      sql`${t.kind} <> 'chain' OR length(CAST(${t.summary} AS BLOB)) <= 1536`,
+    ),
+  ],
+);
+
+export const chainPass = sqliteTable(
+  "chain_pass",
+  {
+    passId: text("pass_id").primaryKey(),
+    chainId: text("chain_id")
+      .notNull()
+      .references(() => p4RoomChains.chainId),
+    reserved: integer("reserved").notNull(),
+    actual: integer("actual"),
+    createdAt: integer("created_at").notNull(),
+    settledAt: integer("settled_at"),
+  },
+  (t) => [
+    index("chain_pass_pending_idx")
+      .on(t.chainId)
+      .where(sql`${t.actual} IS NULL`),
+    check("chain_pass_reserved_chk", sql`${t.reserved} >= 0`),
+    check("chain_pass_actual_chk", sql`${t.actual} IS NULL OR ${t.actual} >= 0`),
+  ],
+);
+
+export const projectionMark = sqliteTable(
+  "projection_mark",
+  {
+    consumer: text("consumer").primaryKey(),
+    throughSeq: integer("through_seq").notNull(),
+    updatedAt: integer("updated_at").notNull(),
+  },
+  (t) => [check("projection_mark_seq_chk", sql`${t.throughSeq} >= 0`)],
+);
+
+export const sessionEventHead = sqliteTable(
+  "session_event_head",
+  {
+    sessionId: text("session_id").primaryKey(),
+    seq: integer("seq").notNull(),
+    updatedAt: integer("updated_at").notNull(),
+  },
+  (t) => [check("session_event_head_seq_chk", sql`${t.seq} >= 0`)],
+);
+
+export const tempBlob = sqliteTable(
+  "temp_blob",
+  {
+    id: text("id").primaryKey(),
+    relpath: text("relpath").notNull().unique(),
+    kind: text("kind").notNull(),
+    expiresMs: integer("expires_ms").notNull(),
+    phase: text("phase").notNull().default("live"),
+    createdAt: integer("created_at").notNull(),
+  },
+  (t) => [
+    index("temp_blob_due_idx").on(t.phase, t.expiresMs, t.id),
+    check(
+      "temp_blob_kind_chk",
+      sql`${t.kind} IN ('chat_attachment','upload_part','bot_screenshot')`,
+    ),
+    check("temp_blob_phase_chk", sql`${t.phase} IN ('live','deleting')`),
+  ],
+);
+
+export const blobPin = sqliteTable(
+  "blob_pin",
+  {
+    blobId: text("blob_id")
+      .notNull()
+      .references(() => tempBlob.id, { onDelete: "cascade" }),
+    kind: text("kind").notNull(),
+    ownerId: text("owner_id").notNull(),
+    createdAt: integer("created_at").notNull(),
+  },
+  (t) => [primaryKey({ columns: [t.blobId, t.kind, t.ownerId] })],
+);
+
+export const historyPurge = sqliteTable(
+  "history_purge",
+  {
+    kind: text("kind").notNull(),
+    ownerId: text("owner_id").notNull(),
+    cursorSeq: integer("cursor_seq").notNull().default(-1),
+    requestedMs: integer("requested_ms").notNull(),
+    done: integer("done").notNull().default(0),
+    finishedMs: integer("finished_ms"),
+  },
+  (t) => [
+    primaryKey({ columns: [t.kind, t.ownerId] }),
+    check("history_purge_kind_chk", sql`${t.kind} IN ('room','bot_conversation')`),
+    check("history_purge_done_chk", sql`${t.done} IN (0, 1)`),
   ],
 );

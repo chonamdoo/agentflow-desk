@@ -1,7 +1,8 @@
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::{Arc, Mutex, TryLockError};
 
 use chrono::Utc;
 use rusqlite::{Connection, OptionalExtension, params};
@@ -33,6 +34,8 @@ pub enum DbError {
     Forbidden { code: &'static str, message: String },
     #[error("gone: {code}: {message}")]
     Gone { code: &'static str, message: String },
+    #[error("insufficient storage: {code}: {message}")]
+    InsufficientStorage { code: &'static str, message: String },
     #[error("database mutex poisoned")]
     Poisoned,
 }
@@ -41,6 +44,7 @@ pub enum DbError {
 pub struct DeskDb {
     pub(crate) conn: Arc<Mutex<Connection>>,
     pub(crate) path: Option<PathBuf>,
+    pub(crate) last_access_ms: Arc<AtomicI64>,
 }
 
 impl DeskDb {
@@ -58,6 +62,7 @@ impl DeskDb {
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
             path: Some(db_path.to_path_buf()),
+            last_access_ms: Arc::new(AtomicI64::new(Utc::now().timestamp_millis())),
         })
     }
 
@@ -67,6 +72,7 @@ impl DeskDb {
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
             path: None,
+            last_access_ms: Arc::new(AtomicI64::new(Utc::now().timestamp_millis())),
         })
     }
 
@@ -74,12 +80,38 @@ impl DeskDb {
         self.path.as_deref().and_then(Path::parent)
     }
 
+    pub fn db_path(&self) -> Option<&Path> {
+        self.path.as_deref()
+    }
+
+    pub fn idle_millis(&self) -> i64 {
+        let last = self.last_access_ms.load(Ordering::Acquire);
+        Utc::now().timestamp_millis().saturating_sub(last).max(0)
+    }
+
+    pub fn touch_access_time(&self) {
+        self.last_access_ms
+            .store(Utc::now().timestamp_millis(), Ordering::Release);
+    }
+
     pub fn with_conn<T>(
         &self,
         f: impl FnOnce(&Connection) -> Result<T, DbError>,
     ) -> Result<T, DbError> {
         let guard = self.conn.lock().map_err(|_| DbError::Poisoned)?;
+        self.touch_access_time();
         f(&guard)
+    }
+
+    pub fn try_with_conn_maintenance<T>(
+        &self,
+        f: impl FnOnce(&Connection) -> Result<T, DbError>,
+    ) -> Result<Option<T>, DbError> {
+        match self.conn.try_lock() {
+            Ok(guard) => f(&guard).map(Some),
+            Err(TryLockError::WouldBlock) => Ok(None),
+            Err(TryLockError::Poisoned(_)) => Err(DbError::Poisoned),
+        }
     }
 
     pub fn close(&self) -> Result<(), DbError> {
@@ -136,6 +168,12 @@ fn init_connection(
     migrations_dir: Option<&Path>,
     data_dir: Option<&Path>,
 ) -> Result<(), DbError> {
+    let page_count: i64 = conn
+        .query_row("PRAGMA page_count;", [], |r| r.get(0))
+        .unwrap_or(1);
+    if page_count == 0 {
+        conn.execute_batch("PRAGMA auto_vacuum = INCREMENTAL;")?;
+    }
     conn.execute_batch(
         "PRAGMA journal_mode = WAL;
          PRAGMA synchronous = NORMAL;
@@ -605,6 +643,11 @@ fn ensure_p4_rooms_schema(conn: &Connection) -> Result<(), DbError> {
         )?;
         add_column_if_missing(conn, &mut room_cols, "p4_rooms", "preset_id", "TEXT")?;
     }
+    conn.execute_batch(
+        "CREATE INDEX IF NOT EXISTS p4_rooms_archived_idx
+         ON p4_rooms (archived_at, room_id)
+         WHERE archived_at IS NOT NULL;",
+    )?;
     if has_table(conn, "p4_room_owner_cards")? {
         let mut card_cols = table_columns(conn, "p4_room_owner_cards")?;
         add_column_if_missing(

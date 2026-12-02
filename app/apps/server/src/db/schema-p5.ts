@@ -282,6 +282,7 @@ export const botConversations = sqliteTable(
       .notNull()
       .references(() => bots.botId),
     title: text("title"),
+    archivedAt: integer("archived_at"),
     createdAt: integer("created_at").notNull(),
     updatedAt: integer("updated_at").notNull(),
   },
@@ -304,6 +305,7 @@ export const botChatMessages = sqliteTable(
     seq: integer("seq").notNull(),
     role: text("role").notNull(),
     content: text("content").notNull(),
+    contentRevision: integer("content_revision").notNull().default(0),
     clientMessageId: text("client_message_id"),
     linkedRunId: text("linked_run_id"),
     linkedApprovalId: text("linked_approval_id"),
@@ -319,12 +321,30 @@ export const botChatMessages = sqliteTable(
       .on(t.conversationId, t.clientMessageId)
       .where(sql`${t.clientMessageId} IS NOT NULL`),
     index("idx_bot_chat_messages_bot_created").on(t.botId, t.createdAt),
+    index("bot_chat_messages_bot_conv_seq_idx").on(t.botId, t.conversationId, t.seq),
     check("bot_chat_messages_seq_chk", sql`${t.seq} >= 1`),
     check("bot_chat_messages_role_chk", sql`${t.role} IN ('user','assistant','system','tool')`),
     check(
       "bot_chat_messages_tool_events_json_chk",
       sql`${t.toolEventsJson} IS NULL OR json_valid(${t.toolEventsJson})`,
     ),
+  ],
+);
+
+export const botPage = sqliteTable(
+  "bot_page",
+  {
+    pageSeq: integer("page_seq").primaryKey({ autoIncrement: true }),
+    messageId: text("message_id")
+      .notNull()
+      .unique()
+      .references(() => botChatMessages.messageId, { onDelete: "cascade" }),
+    botId: text("bot_id").notNull(),
+    conversationId: text("conversation_id").notNull(),
+  },
+  (t) => [
+    index("bot_page_bot_seq_idx").on(t.botId, t.pageSeq),
+    index("bot_page_bot_conv_seq_idx").on(t.botId, t.conversationId, t.pageSeq),
   ],
 );
 

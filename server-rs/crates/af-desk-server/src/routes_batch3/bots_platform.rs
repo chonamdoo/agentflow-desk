@@ -4,6 +4,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
 use af_desk_db::bot_policy::{ActionAmount, ActionClass, ActionTarget, TargetKind, ToolRoute};
+use af_desk_db::history_paging::{parse_decimal_cursor, parse_history_page_limit};
 use af_desk_db::write::{new_uuid, now_millis, write_json_atomic};
 use af_desk_db::write_bots::{
     AppendMemoryNoteInput, ApproveMemoryProposalInput, ConsumeBotApprovalInput,
@@ -573,7 +574,32 @@ async fn handle_rooms_route(
     }
 
     let (rid, action) = rest.split_once('/')?;
-    if rid.is_empty() || *method != Method::POST {
+    if rid.is_empty() {
+        return None;
+    }
+    if action == "messages" && *method == Method::GET {
+        let before_seq = match q.get("beforeSeq").map(String::as_str).filter(|s| !s.is_empty()) {
+            Some(raw) => match parse_decimal_cursor(raw) {
+                Ok(val) => Some(val),
+                Err(err) => return Some(db_error_response(err, &b1)),
+            },
+            None => None,
+        };
+        let limit = match parse_history_page_limit(q.get("limit").map(String::as_str)) {
+            Ok(val) => val,
+            Err(err) => return Some(db_error_response(err, &b1)),
+        };
+        let rid_page = rid.to_string();
+        let res = run_db(ctx.db, move |db| {
+            db.list_p4_room_messages_page(&rid_page, before_seq, limit)
+        })
+        .await;
+        return Some(match res {
+            Ok(page) => json_response_opts(StatusCode::OK, &page, ctx.csp_host, ctx.skip_csp),
+            Err(err) => db_error_response(err, &b1),
+        });
+    }
+    if *method != Method::POST {
         return None;
     }
     if let Some(cards_rest) = action.strip_prefix("cards/") {
@@ -1730,16 +1756,47 @@ pub async fn handle(
             ));
         }
         (&Method::POST, "/backups") => {
-            let backup = json!({ "backupId": new_uuid(), "ok": true });
-            if let Ok(mut g) = ctx.state.bot_backups.lock() {
-                g.push(backup.clone());
+            let _exclusive = ctx.state.storage_gate.lock_exclusive().await;
+            let db_size = ctx
+                .db
+                .db_path()
+                .and_then(|p| fs::metadata(p).ok())
+                .map(|m| m.len())
+                .unwrap_or(0);
+            if let Err(err) = ctx
+                .state
+                .disk_guard
+                .ensure_free_space(ctx.data_dir, db_size)
+            {
+                return Some(ctx.err(
+                    StatusCode::INSUFFICIENT_STORAGE,
+                    "insufficient_storage",
+                    &err.message,
+                ));
             }
-            return Some(json_response_opts(
-                StatusCode::CREATED,
-                &backup,
-                ctx.csp_host,
-                ctx.skip_csp,
-            ));
+            let backup_id = new_uuid();
+            let target_path = ctx
+                .data_dir
+                .join("backups")
+                .join(format!("backup-{backup_id}.db"));
+            let res = run_db(ctx.db, move |db| db.vacuum_into_verified(&target_path)).await;
+            return Some(match res {
+                Ok(meta) => {
+                    let backup = json!({
+                        "backupId": backup_id,
+                        "ok": true,
+                        "path": meta.backup_path.to_string_lossy(),
+                        "byteLen": meta.byte_len,
+                        "integrityOk": meta.integrity_ok,
+                        "foreignKeysOk": meta.foreign_keys_ok,
+                    });
+                    if let Ok(mut g) = ctx.state.bot_backups.lock() {
+                        g.push(backup.clone());
+                    }
+                    json_response_opts(StatusCode::CREATED, &backup, ctx.csp_host, ctx.skip_csp)
+                }
+                Err(err) => db_error_response(err, &b1),
+            });
         }
         (&Method::POST, "/backups/restore")
         | (&Method::POST, "/draft")
@@ -1827,6 +1884,19 @@ pub async fn handle(
                 Err(err) => db_error_response(err, &b1),
             });
         }
+    }
+
+    if let Some(blob_id) = sub.strip_prefix("/tool-output/")
+        && !blob_id.is_empty()
+        && !blob_id.contains('/')
+        && *method == Method::GET
+    {
+        let bid = blob_id.to_string();
+        let res = run_db(ctx.db, move |db| db.get_tool_output_blob(&bid)).await;
+        return Some(match res {
+            Ok(blob) => json_response_opts(StatusCode::OK, &blob, ctx.csp_host, ctx.skip_csp),
+            Err(err) => db_error_response(err, &b1),
+        });
     }
 
     if let Some(rest) = sub.strip_prefix('/') {
@@ -2191,6 +2261,30 @@ async fn handle_bot_subroute(
     if tail == "messages" {
         if *method == Method::GET {
             let conv_id = q.get("conversationId").filter(|s| !s.is_empty()).cloned();
+            let has_before = q.contains_key("beforeSeq");
+            let has_limit = q.contains_key("limit");
+            if has_before || has_limit {
+                let before_seq = match q.get("beforeSeq").map(String::as_str).filter(|s| !s.is_empty()) {
+                    Some(raw) => match parse_decimal_cursor(raw) {
+                        Ok(val) => Some(val),
+                        Err(err) => return Some(db_error_response(err, &b1)),
+                    },
+                    None => None,
+                };
+                let limit = match parse_history_page_limit(q.get("limit").map(String::as_str)) {
+                    Ok(val) => val,
+                    Err(err) => return Some(db_error_response(err, &b1)),
+                };
+                let bid = bot_id.clone();
+                let res = run_db(ctx.db, move |db| {
+                    db.list_bot_chat_messages_page(&bid, conv_id.as_deref(), before_seq, limit)
+                })
+                .await;
+                return Some(match res {
+                    Ok(page) => json_response_opts(StatusCode::OK, &page, ctx.csp_host, ctx.skip_csp),
+                    Err(err) => db_error_response(err, &b1),
+                });
+            }
             let conv_resp = conv_id.clone();
             let bid = bot_id.clone();
             let res = run_db(ctx.db, move |db| {

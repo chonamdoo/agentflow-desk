@@ -180,6 +180,11 @@ impl ServerState {
             cred_opts.forbidden_roots.push(dir.join("worktrees"));
         }
         let publish_credential = load_publish_credential(&cred_opts)?;
+        let lock = Some(if config.legacy_upstream.is_some() {
+            DeskServerLock::acquire_dedicated(&config.lock_home)?
+        } else {
+            DeskServerLock::acquire(&config.lock_home)?
+        });
         let (db, data_dir) = match config.data_dir.as_ref() {
             Some(dir) => {
                 let db_path = dir.join("agentflow.db");
@@ -209,11 +214,6 @@ impl ServerState {
         }
         let publish_credential = publish_credential.map(Arc::new);
         let web_dir = config.web_dir.clone();
-        let lock = Some(if config.legacy_upstream.is_some() {
-            DeskServerLock::acquire_dedicated(&config.lock_home)?
-        } else {
-            DeskServerLock::acquire(&config.lock_home)?
-        });
         let upstream = config
             .legacy_upstream
             .as_deref()
@@ -352,6 +352,20 @@ impl ServerState {
                     Arc::clone(sched_db),
                     Arc::clone(&batch3_state),
                     Arc::clone(&batch4_state),
+                    dir.clone(),
+                    shutdown_tx.subscribe(),
+                );
+            }
+            if startup_plan.allows(StartupStep::SpawnStorageMaintenance)
+                && std::env::var("AFDESK_DISABLE_STORAGE_MAINTENANCE").as_deref() != Ok("1")
+                && let Some(maint_db) = &db
+            {
+                executed_startup_steps.push(StartupStep::SpawnStorageMaintenance);
+                crate::storage_maintenance_task::spawn_storage_maintenance(
+                    Arc::clone(maint_db),
+                    Arc::clone(&batch4_state),
+                    Arc::clone(&batch3_state.storage_gate),
+                    Arc::clone(&batch3_state.disk_guard),
                     dir.clone(),
                     shutdown_tx.subscribe(),
                 );
@@ -632,6 +646,11 @@ impl RunningServer {
         if let Ok(mut guard) = self.state.batch3_state.progress_heartbeat_interval.lock() {
             *guard = interval;
         }
+    }
+
+    /// Overrides reported free disk bytes on the server `DiskGuard` for isolated storage tests.
+    pub fn set_test_disk_free_bytes(&self, bytes: Option<u64>) {
+        self.state.batch3_state.disk_guard.set_override_free_bytes(bytes);
     }
 
     pub async fn set_test_qa_browser_bin(&self, bin: PathBuf) {

@@ -926,7 +926,8 @@ fn update_bot_chat_message_on_conn(
     conn.query_row(
         "UPDATE bot_chat_messages
          SET content = ?2,
-             tool_events_json = COALESCE(?3, tool_events_json)
+             tool_events_json = COALESCE(?3, tool_events_json),
+             content_revision = content_revision + 1
          WHERE message_id = ?1 AND role = 'assistant' RETURNING bot_id, conversation_id",
         params![message_id, content, tool_events_json],
         |row| Ok((row.get(0)?, row.get(1)?)),

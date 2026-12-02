@@ -1,0 +1,737 @@
+use std::fs;
+use std::path::{Component, Path, PathBuf};
+
+use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
+
+use crate::migrate::{DbError, DeskDb};
+use crate::write::{now_millis, with_write_tx};
+
+pub const MAINTENANCE_BATCH_ROWS: usize = 50;
+pub const EVENTS_MIN_RETAIN_ROWS: i64 = 10_000;
+pub const EVENTS_MIN_RETAIN_DAYS: i64 = 7;
+pub const IDLE_SHRINK_MS: i64 = 30_000;
+pub const INCREMENTAL_VACUUM_PAGES: i64 = 128;
+pub const TEMP_ATTACHMENT_TTL_MS: i64 = 24 * 60 * 60 * 1000;
+pub const UPLOAD_PART_TTL_MS: i64 = 60 * 60 * 1000;
+pub const BOT_SCREENSHOT_TTL_MS: i64 = 14 * 24 * 60 * 60 * 1000;
+const ALLOWED_TEMP_ROOTS: [&str; 3] = ["chat-attachments", "uploads", "bots"];
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EventsPruneOutcome {
+    pub deleted_rows: usize,
+    pub safe_watermark: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HistoryPurgeOutcome {
+    pub deleted_rows: usize,
+    pub jobs_completed: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TempBlobGcOutcome {
+    pub deleted_files: usize,
+    pub skipped_estop_screenshots: usize,
+    pub skipped_pinned: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedBackupMeta {
+    pub backup_path: PathBuf,
+    pub byte_len: u64,
+    pub integrity_ok: bool,
+    pub foreign_keys_ok: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StagedAutoVacuumOutcome {
+    AlreadyIncremental,
+    Migrated { staging_verified_bytes: u64 },
+}
+
+fn resolve_allowed_temp_path(data_dir: &Path, relpath: &str) -> Option<PathBuf> {
+    let trimmed = relpath.trim().trim_start_matches(['/', '\\']);
+    if trimmed.is_empty() || trimmed.contains("agent-flow") {
+        return None;
+    }
+    let rel = Path::new(trimmed);
+    let mut comps = rel.components();
+    let first = match comps.next()? {
+        Component::Normal(seg) => seg.to_str()?,
+        _ => return None,
+    };
+    if !ALLOWED_TEMP_ROOTS.contains(&first) {
+        return None;
+    }
+    let mut joined = data_dir.to_path_buf();
+    joined.push(first);
+    for comp in comps {
+        match comp {
+            Component::Normal(seg) => {
+                if seg == "agent-flow" {
+                    return None;
+                }
+                joined.push(seg);
+            }
+            _ => return None,
+        }
+    }
+    let mut cursor = data_dir.to_path_buf();
+    for comp in rel.components() {
+        if let Component::Normal(seg) = comp {
+            cursor.push(seg);
+            if let Ok(meta) = fs::symlink_metadata(&cursor)
+                && meta.file_type().is_symlink()
+            {
+                return None;
+            }
+        }
+    }
+    Some(joined)
+}
+
+fn verify_sqlite_snapshot_readonly(
+    target_path: &Path,
+    require_incremental: bool,
+) -> Result<VerifiedBackupMeta, DbError> {
+    let ro = Connection::open_with_flags(target_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    ro.execute_batch("PRAGMA busy_timeout = 5000;")?;
+    if require_incremental {
+        let mode: i64 = ro.query_row("PRAGMA auto_vacuum;", [], |r| r.get(0))?;
+        if mode != 2 {
+            return Err(DbError::Conflict {
+                code: "auto_vacuum_verification_failed",
+                message: format!("Expected auto_vacuum=2 after staging migration, got {mode}"),
+            });
+        }
+    }
+    let integrity: String = ro.query_row("PRAGMA integrity_check;", [], |r| r.get(0))?;
+    if !integrity.eq_ignore_ascii_case("ok") {
+        return Err(DbError::Conflict {
+            code: "sqlite_integrity_failed",
+            message: format!("SQLite integrity_check failed: {integrity}"),
+        });
+    }
+    let mut fk_stmt = ro.prepare("PRAGMA foreign_key_check;")?;
+    let mut fk_rows = fk_stmt.query([])?;
+    if let Some(first) = fk_rows.next()? {
+        let table: String = first.get(0).unwrap_or_default();
+        return Err(DbError::ForeignKeyCheck(format!("table={table}")));
+    }
+    drop(fk_rows);
+    drop(fk_stmt);
+    let byte_len = fs::metadata(target_path)?.len();
+    Ok(VerifiedBackupMeta {
+        backup_path: target_path.to_path_buf(),
+        byte_len,
+        integrity_ok: true,
+        foreign_keys_ok: true,
+    })
+}
+
+/// Migrates an offline SQLite database from `auto_vacuum=NONE` to `INCREMENTAL` via a same-filesystem verified staging copy.
+pub fn migrate_db_to_incremental_auto_vacuum_staged(
+    db_path: &Path,
+) -> Result<StagedAutoVacuumOutcome, DbError> {
+    let src_conn = Connection::open(db_path)?;
+    src_conn.execute_batch("PRAGMA busy_timeout = 5000;")?;
+    let current_mode: i64 = src_conn.query_row("PRAGMA auto_vacuum;", [], |r| r.get(0))?;
+    if current_mode == 2 {
+        return Ok(StagedAutoVacuumOutcome::AlreadyIncremental);
+    }
+    let src_room_msgs: i64 = src_conn
+        .query_row("SELECT COUNT(*) FROM p4_room_messages", [], |r| r.get(0))
+        .unwrap_or(0);
+    let src_bot_streams: i64 = src_conn
+        .query_row("SELECT COUNT(*) FROM bot_stream", [], |r| r.get(0))
+        .unwrap_or(0);
+
+    let file_name = db_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("agentflow.db");
+    let parent = db_path.parent().unwrap_or_else(|| Path::new("."));
+    let staging_path = parent.join(format!("{file_name}.autovac.staging"));
+    if staging_path.exists() {
+        fs::remove_file(&staging_path)?;
+    }
+
+    let escaped = staging_path.to_string_lossy().replace('\'', "''");
+    src_conn.execute_batch(&format!("VACUUM INTO '{escaped}';"))?;
+    drop(src_conn);
+
+    let stage_result = (|| -> Result<u64, DbError> {
+        {
+            let stage_conn = Connection::open(&staging_path)?;
+            stage_conn.execute_batch(
+                "PRAGMA busy_timeout = 5000;
+                 PRAGMA auto_vacuum = INCREMENTAL;
+                 VACUUM;",
+            )?;
+        }
+        let verified = verify_sqlite_snapshot_readonly(&staging_path, true)?;
+        let ro = Connection::open_with_flags(&staging_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let dst_room_msgs: i64 = ro
+            .query_row("SELECT COUNT(*) FROM p4_room_messages", [], |r| r.get(0))
+            .unwrap_or(0);
+        let dst_bot_streams: i64 = ro
+            .query_row("SELECT COUNT(*) FROM bot_stream", [], |r| r.get(0))
+            .unwrap_or(0);
+        if dst_room_msgs != src_room_msgs || dst_bot_streams != src_bot_streams {
+            return Err(DbError::Conflict {
+                code: "staging_row_count_mismatch",
+                message: format!(
+                    "Staging verification row count mismatch (room_msgs {dst_room_msgs}!={src_room_msgs}, bot_stream {dst_bot_streams}!={src_bot_streams})"
+                ),
+            });
+        }
+        Ok(verified.byte_len)
+    })();
+
+    match stage_result {
+        Ok(bytes) => {
+            fs::rename(&staging_path, db_path)?;
+            for suffix in ["-wal", "-shm"] {
+                let sidecar = parent.join(format!("{file_name}{suffix}"));
+                if sidecar.exists() {
+                    let _ = fs::remove_file(sidecar);
+                }
+            }
+            Ok(StagedAutoVacuumOutcome::Migrated {
+                staging_verified_bytes: bytes,
+            })
+        }
+        Err(err) => {
+            let _ = fs::remove_file(&staging_path);
+            Err(err)
+        }
+    }
+}
+
+impl DeskDb {
+    /// Persists the highest event sequence processed by a named projection consumer.
+    pub fn record_projection_mark(
+        &self,
+        consumer: &str,
+        through_seq: i64,
+    ) -> Result<(), DbError> {
+        let name = consumer.trim();
+        if name.is_empty() || through_seq < 0 {
+            return Err(DbError::InvalidInput {
+                code: "invalid_projection_mark",
+                message: "consumer and non-negative through_seq are required".to_string(),
+            });
+        }
+        let now = now_millis();
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                tx.execute(
+                    "INSERT INTO projection_mark (consumer, through_seq, updated_at)
+                     VALUES (?1, ?2, ?3)
+                     ON CONFLICT(consumer) DO UPDATE SET
+                        through_seq = MAX(projection_mark.through_seq, excluded.through_seq),
+                        updated_at = excluded.updated_at",
+                    params![name, through_seq, now],
+                )?;
+                Ok(())
+            })
+        })
+    }
+
+    /// Prunes at most `batch_limit` (capped at 50) old `events` rows while preserving recent 7 days, latest 10,000 rows, broadcast watermark, and required `projection_mark` consumers.
+    pub fn prune_events_batch(
+        &self,
+        cutoff_iso: &str,
+        max_broadcast_seq: i64,
+        required_consumers: &[&str],
+        batch_limit: usize,
+    ) -> Result<EventsPruneOutcome, DbError> {
+        if max_broadcast_seq <= 0 {
+            return Ok(EventsPruneOutcome {
+                deleted_rows: 0,
+                safe_watermark: None,
+            });
+        }
+        let cap = batch_limit.clamp(1, MAINTENANCE_BATCH_ROWS);
+        let res = self.try_with_conn_maintenance(|conn| {
+            with_write_tx(conn, |tx| {
+                let mut watermark = max_broadcast_seq;
+                for consumer in required_consumers {
+                    let mark: Option<i64> = tx
+                        .query_row(
+                            "SELECT through_seq FROM projection_mark WHERE consumer = ?1 LIMIT 1",
+                            [consumer],
+                            |r| r.get(0),
+                        )
+                        .optional()?;
+                    let Some(seq) = mark.filter(|&s| s > 0) else {
+                        return Ok(EventsPruneOutcome {
+                            deleted_rows: 0,
+                            safe_watermark: None,
+                        });
+                    };
+                    watermark = watermark.min(seq);
+                }
+
+                let keep_floor_seq: Option<i64> = tx
+                    .query_row(
+                        "SELECT seq FROM events ORDER BY seq DESC LIMIT 1 OFFSET ?1",
+                        [EVENTS_MIN_RETAIN_ROWS - 1],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                let Some(floor_seq) = keep_floor_seq else {
+                    return Ok(EventsPruneOutcome {
+                        deleted_rows: 0,
+                        safe_watermark: Some(watermark),
+                    });
+                };
+
+                let prune_ceiling = watermark.min(floor_seq.saturating_sub(1));
+                if prune_ceiling <= 0 {
+                    return Ok(EventsPruneOutcome {
+                        deleted_rows: 0,
+                        safe_watermark: Some(watermark),
+                    });
+                }
+
+                let mut stmt = tx.prepare(
+                    "SELECT seq, ts FROM events
+                     WHERE seq <= ?1
+                     ORDER BY seq ASC
+                     LIMIT ?2",
+                )?;
+                let candidates = stmt
+                    .query_map(params![prune_ceiling, cap as i64], |r| {
+                        Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+                    })?
+                    .collect::<Result<Vec<_>, _>>()?;
+                drop(stmt);
+
+                let mut to_delete = Vec::new();
+                for (seq, ts) in candidates {
+                    if ts.as_str() >= cutoff_iso {
+                        break;
+                    }
+                    to_delete.push(seq);
+                }
+                if to_delete.is_empty() {
+                    return Ok(EventsPruneOutcome {
+                        deleted_rows: 0,
+                        safe_watermark: Some(watermark),
+                    });
+                }
+                let max_del_seq = *to_delete.last().unwrap_or(&0);
+                let deleted = tx.execute(
+                    "DELETE FROM events WHERE seq <= ?1 AND ts < ?2",
+                    params![max_del_seq, cutoff_iso],
+                )?;
+                Ok(EventsPruneOutcome {
+                    deleted_rows: deleted,
+                    safe_watermark: Some(watermark),
+                })
+            })
+        })?;
+        Ok(res.unwrap_or(EventsPruneOutcome {
+            deleted_rows: 0,
+            safe_watermark: None,
+        }))
+    }
+
+    /// Enqueues an explicit user history purge job for a room or 1:1 bot conversation without touching `bot_run_events`.
+    pub fn enqueue_history_purge(&self, kind: &str, owner_id: &str) -> Result<(), DbError> {
+        if !matches!(kind, "room" | "bot_conversation") {
+            return Err(DbError::InvalidInput {
+                code: "invalid_purge_kind",
+                message: format!("Unsupported purge kind: {kind}"),
+            });
+        }
+        let now = now_millis();
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                if kind == "room" {
+                    tx.execute(
+                        "UPDATE p4_rooms
+                         SET state = 'ARCHIVED', turn_owner = NULL, archived_at = COALESCE(archived_at, ?1), updated_at = ?1
+                         WHERE room_id = ?2",
+                        params![now, owner_id],
+                    )?;
+                } else {
+                    tx.execute(
+                        "UPDATE bot_conversations
+                         SET archived_at = COALESCE(archived_at, ?1), updated_at = ?1
+                         WHERE conversation_id = ?2",
+                        params![now, owner_id],
+                    )?;
+                }
+                tx.execute(
+                    "INSERT INTO history_purge (kind, owner_id, cursor_seq, requested_ms, done, finished_ms)
+                     VALUES (?1, ?2, -1, ?3, 0, NULL)
+                     ON CONFLICT(kind, owner_id) DO NOTHING",
+                    params![kind, owner_id, now],
+                )?;
+                Ok(())
+            })
+        })
+    }
+
+    /// Executes one bounded batch (max 50 rows) of queued explicit user history purge jobs.
+    pub fn run_history_purge_batch(
+        &self,
+        batch_limit: usize,
+    ) -> Result<HistoryPurgeOutcome, DbError> {
+        let cap = batch_limit.clamp(1, MAINTENANCE_BATCH_ROWS);
+        let now = now_millis();
+        let res = self.try_with_conn_maintenance(|conn| {
+            with_write_tx(conn, |tx| {
+                let job: Option<(String, String, i64)> = tx
+                    .query_row(
+                        "SELECT kind, owner_id, cursor_seq
+                         FROM history_purge
+                         WHERE done = 0
+                         ORDER BY requested_ms ASC
+                         LIMIT 1",
+                        [],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    )
+                    .optional()?;
+                let Some((kind, owner_id, cursor_seq)) = job else {
+                    return Ok(HistoryPurgeOutcome {
+                        deleted_rows: 0,
+                        jobs_completed: 0,
+                    });
+                };
+
+                if kind == "room" {
+                    let mut stmt = tx.prepare(
+                        "SELECT msg_id, seq_order FROM p4_room_messages
+                         WHERE room_id = ?1 AND seq_order > ?2
+                         ORDER BY seq_order ASC LIMIT ?3",
+                    )?;
+                    let batch = stmt
+                        .query_map(params![owner_id, cursor_seq, cap as i64], |r| {
+                            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+                        })?
+                        .collect::<Result<Vec<_>, _>>()?;
+                    drop(stmt);
+
+                    let mut last_seq = cursor_seq;
+                    for (msg_id, seq_order) in &batch {
+                        tx.execute(
+                            "DELETE FROM tool_output_blobs WHERE owner_kind = 'room_message' AND owner_id = ?1",
+                            [msg_id],
+                        )?;
+                        tx.execute("DELETE FROM p4_room_messages WHERE msg_id = ?1", [msg_id])?;
+                        last_seq = *seq_order;
+                    }
+                    let remaining: i64 = tx.query_row(
+                        "SELECT COUNT(*) FROM p4_room_messages WHERE room_id = ?1",
+                        [&owner_id],
+                        |r| r.get(0),
+                    )?;
+                    if remaining == 0 {
+                        tx.execute(
+                            "DELETE FROM prompt_checkpoint
+                             WHERE kind = 'chain'
+                               AND scope_id IN (SELECT chain_id FROM p4_room_chains WHERE room_id = ?1)",
+                            [&owner_id],
+                        )?;
+                        tx.execute(
+                            "UPDATE history_purge SET cursor_seq = ?1, done = 1, finished_ms = ?2
+                             WHERE kind = 'room' AND owner_id = ?3",
+                            params![last_seq, now, owner_id],
+                        )?;
+                        return Ok(HistoryPurgeOutcome {
+                            deleted_rows: batch.len(),
+                            jobs_completed: 1,
+                        });
+                    }
+                    tx.execute(
+                        "UPDATE history_purge SET cursor_seq = ?1 WHERE kind = 'room' AND owner_id = ?2",
+                        params![last_seq, owner_id],
+                    )?;
+                    return Ok(HistoryPurgeOutcome {
+                        deleted_rows: batch.len(),
+                        jobs_completed: 0,
+                    });
+                }
+
+                let mut stmt = tx.prepare(
+                    "SELECT message_id, seq FROM bot_chat_messages
+                     WHERE conversation_id = ?1 AND seq > ?2
+                     ORDER BY seq ASC LIMIT ?3",
+                )?;
+                let batch = stmt
+                    .query_map(params![owner_id, cursor_seq, cap as i64], |r| {
+                        Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+                    })?
+                    .collect::<Result<Vec<_>, _>>()?;
+                drop(stmt);
+
+                let mut last_seq = cursor_seq;
+                for (msg_id, seq) in &batch {
+                    tx.execute(
+                        "DELETE FROM tool_output_blobs WHERE owner_kind = 'bot_chat_message' AND owner_id = ?1",
+                        [msg_id],
+                    )?;
+                    tx.execute(
+                        "DELETE FROM bot_chat_messages WHERE message_id = ?1",
+                        [msg_id],
+                    )?;
+                    last_seq = *seq;
+                }
+                let remaining: i64 = tx.query_row(
+                    "SELECT COUNT(*) FROM bot_chat_messages WHERE conversation_id = ?1",
+                    [&owner_id],
+                    |r| r.get(0),
+                )?;
+                if remaining == 0 {
+                    tx.execute(
+                        "DELETE FROM prompt_checkpoint WHERE kind = 'conversation' AND scope_id = ?1",
+                        [&owner_id],
+                    )?;
+                    tx.execute(
+                        "UPDATE history_purge SET cursor_seq = ?1, done = 1, finished_ms = ?2
+                         WHERE kind = 'bot_conversation' AND owner_id = ?3",
+                        params![last_seq, now, owner_id],
+                    )?;
+                    return Ok(HistoryPurgeOutcome {
+                        deleted_rows: batch.len(),
+                        jobs_completed: 1,
+                    });
+                }
+                tx.execute(
+                    "UPDATE history_purge SET cursor_seq = ?1 WHERE kind = 'bot_conversation' AND owner_id = ?2",
+                    params![last_seq, owner_id],
+                )?;
+                Ok(HistoryPurgeOutcome {
+                    deleted_rows: batch.len(),
+                    jobs_completed: 0,
+                })
+            })
+        })?;
+        Ok(res.unwrap_or(HistoryPurgeOutcome {
+            deleted_rows: 0,
+            jobs_completed: 0,
+        }))
+    }
+
+    /// Registers a temporary managed file (`chat_attachment`, `upload_part`, or `bot_screenshot`) for TTL reclamation.
+    pub fn register_temp_blob(
+        &self,
+        id: &str,
+        relpath: &str,
+        kind: &str,
+        expires_ms: i64,
+    ) -> Result<(), DbError> {
+        if !matches!(kind, "chat_attachment" | "upload_part" | "bot_screenshot") {
+            return Err(DbError::InvalidInput {
+                code: "invalid_temp_blob_kind",
+                message: format!("Unsupported temp_blob kind: {kind}"),
+            });
+        }
+        let now = now_millis();
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                tx.execute(
+                    "INSERT INTO temp_blob (id, relpath, kind, expires_ms, phase, created_at)
+                     VALUES (?1, ?2, ?3, ?4, 'live', ?5)
+                     ON CONFLICT(relpath) DO UPDATE SET
+                        expires_ms = excluded.expires_ms",
+                    params![id, relpath, kind, expires_ms, now],
+                )?;
+                Ok(())
+            })
+        })
+    }
+
+    /// Pins a managed temporary file (e.g., to a message or `deliverable.sealed`) refusing pins once deletion started.
+    pub fn pin_temp_blob(
+        &self,
+        blob_id: &str,
+        kind: &str,
+        owner_id: &str,
+    ) -> Result<bool, DbError> {
+        let now = now_millis();
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                let phase: Option<String> = tx
+                    .query_row(
+                        "SELECT phase FROM temp_blob WHERE id = ?1 LIMIT 1",
+                        [blob_id],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                if phase.as_deref() != Some("live") {
+                    return Ok(false);
+                }
+                tx.execute(
+                    "INSERT OR IGNORE INTO blob_pin (blob_id, kind, owner_id, created_at)
+                     VALUES (?1, ?2, ?3, ?4)",
+                    params![blob_id, kind, owner_id, now],
+                )?;
+                Ok(true)
+            })
+        })
+    }
+
+    /// Reclaims expired unpinned temporary files within strict allowed roots, skipping `bot_screenshot` when `estop_active`.
+    pub fn reclaim_expired_temp_blobs(
+        &self,
+        data_dir: &Path,
+        now_ms: i64,
+        estop_active: bool,
+        batch_limit: usize,
+    ) -> Result<TempBlobGcOutcome, DbError> {
+        let cap = batch_limit.clamp(1, MAINTENANCE_BATCH_ROWS);
+        let mut skipped_estop = 0usize;
+        let mut skipped_pinned = 0usize;
+
+        let due_rows = self.try_with_conn_maintenance(|conn| {
+            with_write_tx(conn, |tx| {
+                let mut stmt = tx.prepare(
+                    "SELECT id, relpath, kind, phase FROM temp_blob
+                     WHERE phase = 'deleting' OR expires_ms <= ?1
+                     ORDER BY expires_ms ASC, id ASC
+                     LIMIT ?2",
+                )?;
+                let candidates = stmt
+                    .query_map(params![now_ms, cap as i64], |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                            r.get::<_, String>(3)?,
+                        ))
+                    })?
+                    .collect::<Result<Vec<_>, _>>()?;
+                drop(stmt);
+
+                let mut marked = Vec::new();
+                for (id, relpath, kind, phase) in candidates {
+                    if estop_active && kind == "bot_screenshot" {
+                        skipped_estop += 1;
+                        continue;
+                    }
+                    let pinned: bool = tx.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM blob_pin WHERE blob_id = ?1)",
+                        [&id],
+                        |r| r.get(0),
+                    )?;
+                    if pinned {
+                        skipped_pinned += 1;
+                        continue;
+                    }
+                    if phase == "live" {
+                        let changed = tx.execute(
+                            "UPDATE temp_blob SET phase = 'deleting' WHERE id = ?1 AND phase = 'live'",
+                            [&id],
+                        )?;
+                        if changed != 1 {
+                            continue;
+                        }
+                    }
+                    marked.push((id, relpath));
+                }
+                Ok(marked)
+            })
+        })?;
+
+        let Some(marked) = due_rows else {
+            return Ok(TempBlobGcOutcome {
+                deleted_files: 0,
+                skipped_estop_screenshots: skipped_estop,
+                skipped_pinned,
+            });
+        };
+
+        let mut deleted_files = 0usize;
+        for (id, relpath) in marked {
+            let Some(abs_path) = resolve_allowed_temp_path(data_dir, &relpath) else {
+                continue;
+            };
+            let removed = match fs::remove_file(&abs_path) {
+                Ok(()) => true,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => true,
+                Err(_) => false,
+            };
+            if removed {
+                deleted_files += 1;
+                let _ = self.try_with_conn_maintenance(|conn| {
+                    with_write_tx(conn, |tx| {
+                        tx.execute("DELETE FROM temp_blob WHERE id = ?1", [&id])?;
+                        Ok(())
+                    })
+                });
+            }
+        }
+
+        Ok(TempBlobGcOutcome {
+            deleted_files,
+            skipped_estop_screenshots: skipped_estop,
+            skipped_pinned,
+        })
+    }
+
+    /// Runs a single bounded `PRAGMA incremental_vacuum(pages)` slice when incremental mode is active and freelist exceeds thresholds.
+    pub fn run_incremental_vacuum_slice(&self, pages: i64) -> Result<bool, DbError> {
+        let clamped_pages = pages.clamp(1, 2048);
+        let ran = self.try_with_conn_maintenance(|conn| {
+            let auto_vac: i64 = conn.query_row("PRAGMA auto_vacuum;", [], |r| r.get(0))?;
+            if auto_vac != 2 {
+                return Ok(false);
+            }
+            let freelist_count: i64 =
+                conn.query_row("PRAGMA freelist_count;", [], |r| r.get(0))?;
+            if freelist_count <= 0 {
+                return Ok(false);
+            }
+            let page_count: i64 = conn.query_row("PRAGMA page_count;", [], |r| r.get(0))?;
+            let page_size: i64 = conn.query_row("PRAGMA page_size;", [], |r| r.get(0))?;
+            let freelist_bytes = freelist_count.saturating_mul(page_size);
+            let ten_percent_pages = page_count / 10;
+            if freelist_bytes >= 16 * 1024 * 1024 && freelist_count >= ten_percent_pages {
+                conn.execute_batch(&format!("PRAGMA incremental_vacuum({clamped_pages});"))?;
+                return Ok(true);
+            }
+            Ok(false)
+        })?;
+        Ok(ran.unwrap_or(false))
+    }
+
+    /// Runs `PRAGMA shrink_memory` when no DB activity occurred for at least `min_idle_ms`.
+    pub fn run_shrink_memory_if_idle(&self, min_idle_ms: i64) -> Result<bool, DbError> {
+        if self.idle_millis() < min_idle_ms {
+            return Ok(false);
+        }
+        let ran = self.try_with_conn_maintenance(|conn| {
+            conn.execute_batch("PRAGMA shrink_memory;")?;
+            Ok(true)
+        })?;
+        Ok(ran.unwrap_or(false))
+    }
+
+    /// Creates a verified SQLite backup using `VACUUM INTO` followed by read-only integrity and foreign-key verification.
+    pub fn vacuum_into_verified(&self, target_path: &Path) -> Result<VerifiedBackupMeta, DbError> {
+        if let Some(parent) = target_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent)?;
+        }
+        if target_path.exists() {
+            fs::remove_file(target_path)?;
+        }
+        let escaped = target_path.to_string_lossy().replace('\'', "''");
+        self.with_conn(|conn| {
+            conn.execute_batch(&format!("VACUUM INTO '{escaped}';"))?;
+            Ok(())
+        })?;
+        match verify_sqlite_snapshot_readonly(target_path, false) {
+            Ok(meta) => Ok(meta),
+            Err(err) => {
+                let _ = fs::remove_file(target_path);
+                Err(err)
+            }
+        }
+    }
+}
