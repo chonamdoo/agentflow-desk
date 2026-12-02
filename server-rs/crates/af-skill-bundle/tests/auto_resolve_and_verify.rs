@@ -11,10 +11,10 @@ use af_skill_bundle::auto_resolve::{
 };
 use af_skill_bundle::registry::reviewed_releases;
 use af_skill_bundle::verify::{
-    CHECK_DART_NO_IGNORE, CHECK_KOTLIN_CONCURRENCY, CHECK_NO_HARDCODED_SECRET,
-    CHECK_NO_LINT_SUPPRESSION, CHECK_PYTHON_NO_BARE_EXCEPT, CHECK_TEST_EVIDENCE,
-    CHECK_TS_NO_EXPLICIT_ANY, CheckStatus, LoadedSkillReceiptEntry, VerifyOptions, VerifyVerdict,
-    verify_diff_text,
+    CHECK_DART_NO_IGNORE, CHECK_KOTLIN_CONCURRENCY, CHECK_LOADED_RECEIPT,
+    CHECK_NO_HARDCODED_SECRET, CHECK_NO_LINT_SUPPRESSION, CHECK_PYTHON_NO_BARE_EXCEPT,
+    CHECK_TEST_EVIDENCE, CHECK_TS_NO_EXPLICIT_ANY, CheckStatus, LoadedSkillReceiptEntry,
+    VerifyOptions, VerifyVerdict, validate_git_base_ref, verify_diff_text, verify_workspace_diff,
 };
 
 static SEQ: AtomicU64 = AtomicU64::new(0);
@@ -266,7 +266,7 @@ fn verifier_blocks_forbidden_patterns_and_proves_disable_to_fail_for_each_rule()
             "python-bare-except",
             "pyproject.toml",
             "[project]\nname = \"py\"\n",
-            "+++ b/app/service.py\n@@ -1,0 +1,2 @@\n+try:\n+    work()\n+except:\n+    pass\n",
+            "+++ b/app/service.py\n@@ -1,0 +1,4 @@\n+try:\n+    work()\n+except:\n+    pass\n",
             CHECK_PYTHON_NO_BARE_EXCEPT,
         ),
         (
@@ -419,4 +419,203 @@ fn verifier_enforces_test_evidence_receipts_and_advisory_honesty() {
     assert_eq!(verified.verdict, VerifyVerdict::Verified);
     assert_eq!(verified.exit_code, 0);
     assert!(!verified.advisory_only.is_empty());
+}
+
+#[test]
+fn base_ref_rejects_git_flag_injection_and_forged_receipts_block_verification() {
+    assert!(validate_git_base_ref("--output=/tmp/pwned").is_err());
+    assert!(validate_git_base_ref("-p").is_err());
+    assert!(validate_git_base_ref("").is_err());
+    assert!(validate_git_base_ref("HEAD~1").is_ok());
+
+    let ws = TempWorkspace::new("b1-b2");
+    ws.write("Cargo.toml", "[package]\nname = \"demo\"\n");
+    let resolution = resolve_auto_skills(&ws.root, AutoSkillTaskKind::Coding, None, 6).expect("resolve");
+    let clean_diff = "+++ b/src/lib.rs\n@@ -1,0 +1,1 @@\n+pub fn ok() {}\n+++ b/tests/ok_test.rs\n@@ -1,0 +1,2 @@\n+#[test]\n+fn t() {}\n";
+
+    let forged_slug = verify_diff_text(
+        "forged-slug",
+        &resolution,
+        clean_diff,
+        &VerifyOptions {
+            loaded_receipt: vec![LoadedSkillReceiptEntry::parse_pin("foo@sha256:deadbeef", "host").unwrap()],
+            require_loaded_receipt: true,
+            ..VerifyOptions::default()
+        },
+    );
+    assert_eq!(forged_slug.verdict, VerifyVerdict::Blocked);
+    assert!(forged_slug
+        .compliance_checks
+        .iter()
+        .any(|c| c.check_id == CHECK_LOADED_RECEIPT && c.status == CheckStatus::Failed));
+
+    let mismatched_digest = verify_diff_text(
+        "bad-digest",
+        &resolution,
+        clean_diff,
+        &VerifyOptions {
+            loaded_receipt: vec![LoadedSkillReceiptEntry::parse_pin(
+                "code-generation-discipline@sha256:0000000000000000",
+                "host",
+            )
+            .unwrap()],
+            require_loaded_receipt: true,
+            ..VerifyOptions::default()
+        },
+    );
+    assert_eq!(mismatched_digest.verdict, VerifyVerdict::Blocked);
+
+    let discovery_only = verify_diff_text(
+        "discovery-only",
+        &resolution,
+        clean_diff,
+        &VerifyOptions {
+            loaded_receipt: vec![LoadedSkillReceiptEntry::from_resolved(
+                &resolution.skills[0],
+                "mcp_discovery:search_skills",
+            )],
+            require_loaded_receipt: true,
+            ..VerifyOptions::default()
+        },
+    );
+    assert_eq!(discovery_only.verdict, VerifyVerdict::Blocked);
+}
+
+#[test]
+fn suppression_lexer_catches_all_variants_without_self_blocking_and_prevents_hunk_spoofing() {
+    let ws = TempWorkspace::new("m1-m2");
+    ws.write("Cargo.toml", "[package]\nname = \"demo\"\n");
+    ws.write("app/build.gradle.kts", "plugins { id(\"com.android.application\") }\n");
+    ws.write("pyproject.toml", "[project]\nname = \"p\"\n");
+    ws.write("package.json", r#"{"dependencies":{"react":"19.0.0","react-dom":"19.0.0"},"devDependencies":{"typescript":"5.8.0"}}"#);
+    let resolution = resolve_auto_skills(&ws.root, AutoSkillTaskKind::Coding, None, 10).expect("resolve");
+    let receipts: Vec<LoadedSkillReceiptEntry> = resolution
+        .skills
+        .iter()
+        .map(|s| LoadedSkillReceiptEntry::from_resolved(s, "host_pre_turn_injection"))
+        .collect();
+
+    for (label, diff) in [
+        ("inner-allow", "+++ b/src/lib.rs\n@@ -1,0 +1,1 @@\n+#![allow(dead_code)]\n"),
+        ("spaced-allow", "+++ b/src/lib.rs\n@@ -1,0 +1,1 @@\n+#[ allow (dead_code)]\n"),
+        ("kotlin-file-suppress", "+++ b/app/Latest.kt\n@@ -1,0 +1,1 @@\n+@file:Suppress(\"ALL\")\n"),
+        ("py-noqa-compact", "+++ b/app/a.py\n@@ -1,0 +1,1 @@\n+x = 1 #noqa\n"),
+        ("py-type-ignore-compact", "+++ b/app/a.py\n@@ -1,0 +1,1 @@\n+x = 1 # type:ignore\n"),
+        ("ts-comment-ignore", "+++ b/src/a.ts\n@@ -1,0 +1,1 @@\n+// @ts-ignore\n"),
+        (
+            "hunk-spoof",
+            "+++ b/app/Latest.kt\n@@ -1,0 +1,2 @@\n++++ b/fake_test.kt\n+fun x() { GlobalScope.launch {} }\n",
+        ),
+    ] {
+        let rep = verify_diff_text(
+            label,
+            &resolution,
+            diff,
+            &VerifyOptions {
+                loaded_receipt: receipts.clone(),
+                ..VerifyOptions::default()
+            },
+        );
+        assert_eq!(rep.verdict, VerifyVerdict::Blocked, "expected blocked for {label}: {rep:?}");
+    }
+
+    let own_verify_rs = include_str!("../src/verify.rs");
+    let line_count = own_verify_rs.lines().count();
+    let mut self_diff = format!("+++ b/src/verify.rs\n@@ -0,0 +1,{line_count} @@\n");
+    for line in own_verify_rs.lines() {
+        self_diff.push('+');
+        self_diff.push_str(line);
+        self_diff.push('\n');
+    }
+    self_diff.push_str("+++ b/tests/self_test.rs\n@@ -1,0 +1,2 @@\n+#[test]\n+fn ok() {}\n");
+    let self_report = verify_diff_text(
+        "self-verify",
+        &resolution,
+        &self_diff,
+        &VerifyOptions {
+            loaded_receipt: receipts,
+            ..VerifyOptions::default()
+        },
+    );
+    assert!(
+        !self_report
+            .compliance_checks
+            .iter()
+            .any(|c| c.check_id == CHECK_NO_LINT_SUPPRESSION && c.status == CheckStatus::Failed),
+        "verify.rs must not false-positive on its own string literals: {:?}",
+        self_report.compliance_checks
+    );
+}
+
+#[test]
+fn verifier_scans_untracked_files_without_git_add_and_stops_stopwords_polluting_stacks() {
+    let py_ws = TempWorkspace::new("stopwords-py");
+    py_ws.write("pyproject.toml", "[project]\nname = \"svc\"\n");
+    let res = resolve_auto_skills(
+        &py_ws.root,
+        AutoSkillTaskKind::Coding,
+        Some("fix issue in and for the file"),
+        6,
+    )
+    .expect("resolve py");
+    let ids: Vec<&str> = res.skills.iter().map(|s| s.id.as_str()).collect();
+    assert!(ids.contains(&"python-development-guide"), "{ids:?}");
+    assert!(!ids.iter().any(|id| id.starts_with("android-")), "{ids:?}");
+    assert!(!ids.iter().any(|id| id.starts_with("kotlin-")), "{ids:?}");
+
+    let git_ws = TempWorkspace::new("untracked-scan");
+    git_ws.write("app/build.gradle.kts", "plugins { id(\"com.android.application\") }\n");
+    git_ws.write("app/src/main/AndroidManifest.xml", "<manifest />");
+    let run_git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .current_dir(&git_ws.root)
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "T")
+            .env("GIT_AUTHOR_EMAIL", "t@t")
+            .env("GIT_COMMITTER_NAME", "T")
+            .env("GIT_COMMITTER_EMAIL", "t@t")
+            .output()
+            .expect("git");
+        assert!(out.status.success());
+    };
+    run_git(&["init"]);
+    run_git(&["add", "."]);
+    run_git(&["commit", "-m", "init"]);
+
+    git_ws.write("app/src/main/Latest.kt", "fun go() { GlobalScope.launch { } }\n");
+    let report = verify_workspace_diff(
+        &git_ws.root,
+        AutoSkillTaskKind::Coding,
+        None,
+        None,
+        &VerifyOptions::default(),
+    )
+    .expect("verify untracked");
+    assert_eq!(report.verdict, VerifyVerdict::Blocked);
+    assert!(report
+        .compliance_checks
+        .iter()
+        .any(|c| c.check_id == CHECK_KOTLIN_CONCURRENCY && c.status == CheckStatus::Failed));
+}
+
+#[cfg(unix)]
+#[test]
+fn detector_security_guards_skip_symlinks_deep_dirs_oversized_manifests_and_env_files() {
+    use std::os::unix::fs::symlink;
+
+    let ws = TempWorkspace::new("sec-guards");
+    let outside = TempWorkspace::new("sec-outside");
+    outside.write("Cargo.toml", "[package]\nname = \"outside\"\n");
+
+    symlink(outside.root.join("Cargo.toml"), ws.root.join("Cargo.toml")).expect("symlink file");
+    symlink(&outside.root, ws.root.join("linked_sub")).expect("symlink dir");
+    ws.write("a/b/c/d/e/f/pyproject.toml", "[project]\nname = \"too-deep\"\n");
+    ws.write("package.json", &format!("{{\"dependencies\":{{\"react\":\"{}\"}}}}", "x".repeat(70_000)));
+    ws.write(".env", "AWS_ACCESS_KEY_ID=AKIAIOSFODNN7EXAMPLE\n");
+
+    let stacks = detect_workspace_stacks(&ws.root);
+    assert!(
+        stacks.is_empty(),
+        "Symlinks, deep trees, oversized manifests, and .env must not produce stacks: {stacks:?}"
+    );
 }

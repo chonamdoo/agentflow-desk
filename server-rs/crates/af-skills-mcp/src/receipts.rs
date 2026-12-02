@@ -1,15 +1,24 @@
-use std::fs::{self, OpenOptions};
-use std::io::{ErrorKind, Write};
-use std::path::{Path, PathBuf};
+use std::collections::VecDeque;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use af_skill_bundle::fs_no_follow::append_line_no_follow;
 use serde::{Deserialize, Serialize};
 
-/// One server-recorded receipt proving a skill was queried or fetched over MCP.
+/// Receipt kind marking an actual skill body fetch (`skills_get`, `skills/get`, `resources/read`).
+pub const RECEIPT_KIND_LOAD: &str = "load";
+/// Receipt kind marking read-only search/discovery telemetry (`search_skills`), never treated as a loaded skill body.
+pub const RECEIPT_KIND_DISCOVERY: &str = "discovery";
+/// Maximum number of in-memory receipts retained per server instance.
+pub const MAX_IN_MEMORY_RECEIPTS: usize = 1024;
+
+/// One server-recorded receipt proving a skill was discovered or fetched over MCP.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SkillInvocationReceipt {
+    #[serde(default = "default_receipt_kind")]
+    pub kind: String,
     pub method: String,
     pub slug: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -19,84 +28,100 @@ pub struct SkillInvocationReceipt {
     pub timestamp: String,
 }
 
-/// Thread-safe in-memory and optional JSONL receipt sink for MCP skill telemetry.
+fn default_receipt_kind() -> String {
+    RECEIPT_KIND_LOAD.to_string()
+}
+
+/// Thread-safe bounded in-memory and optional symlink-safe JSONL receipt sink for MCP skill telemetry.
 #[derive(Debug, Clone, Default)]
 pub struct SkillReceiptSink {
-    entries: Arc<Mutex<Vec<SkillInvocationReceipt>>>,
+    entries: Arc<Mutex<VecDeque<SkillInvocationReceipt>>>,
+    last_error: Arc<Mutex<Option<String>>>,
     jsonl_path: Option<PathBuf>,
 }
 
 impl SkillReceiptSink {
-    /// Creates an in-memory receipt sink with no file output.
+    /// Creates a bounded in-memory receipt sink with no file output.
     pub fn in_memory() -> Self {
         Self::default()
     }
 
-    /// Creates a receipt sink that records in memory and appends JSONL lines to `path`.
+    /// Creates a receipt sink that records in memory and appends JSONL lines to `path` using `O_NOFOLLOW` and ancestor symlink verification.
     pub fn with_jsonl_path(path: PathBuf) -> Self {
         Self {
-            entries: Arc::new(Mutex::new(Vec::new())),
+            entries: Arc::new(Mutex::new(VecDeque::new())),
+            last_error: Arc::new(Mutex::new(None)),
             jsonl_path: Some(path),
         }
     }
 
-    /// Records one verified server-side skill invocation receipt.
-    pub fn record(&self, method: &str, slug: &str, uri: Option<&str>, sha256: Option<&str>) {
+    /// Records one verified server-side skill invocation receipt and returns any JSONL persistence error.
+    pub fn try_record(
+        &self,
+        kind: &str,
+        method: &str,
+        slug: &str,
+        uri: Option<&str>,
+        sha256: Option<&str>,
+    ) -> Result<(), String> {
         let receipt = SkillInvocationReceipt {
+            kind: kind.to_string(),
             method: method.to_string(),
             slug: slug.to_string(),
             uri: uri.map(ToString::to_string),
             sha256: sha256.map(ToString::to_string),
             timestamp: utc_now_rfc3339(),
         };
-        if let Ok(mut guard) = self.entries.lock() {
-            guard.push(receipt.clone());
+        {
+            let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.len() >= MAX_IN_MEMORY_RECEIPTS {
+                guard.pop_front();
+            }
+            guard.push_back(receipt.clone());
         }
         if let Some(ref path) = self.jsonl_path {
-            let _ = append_receipt_jsonl(path, &receipt);
+            let encoded = serde_json::to_string(&receipt).map_err(|err| err.to_string())?;
+            if let Err(err) = append_line_no_follow(path, encoded.as_bytes()) {
+                let message = err.to_string();
+                let mut err_guard = self.last_error.lock().unwrap_or_else(|e| e.into_inner());
+                *err_guard = Some(message.clone());
+                return Err(message);
+            }
+        }
+        Ok(())
+    }
+
+    /// Records one receipt, logging any JSONL write failure to stderr and preserving it in `last_write_error()`.
+    pub fn record(
+        &self,
+        kind: &str,
+        method: &str,
+        slug: &str,
+        uri: Option<&str>,
+        sha256: Option<&str>,
+    ) {
+        if let Err(err) = self.try_record(kind, method, slug, uri, sha256) {
+            eprintln!("desk-skills receipt log write failed: {err}");
         }
     }
 
-    /// Returns a snapshot of all receipts recorded by this server instance.
+    /// Returns the most recent JSONL write error if any occurred.
+    pub fn last_write_error(&self) -> Option<String> {
+        self.last_error
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Returns a snapshot of all receipts retained by this server instance.
     pub fn snapshot(&self) -> Vec<SkillInvocationReceipt> {
         self.entries
             .lock()
-            .map(|guard| guard.clone())
-            .unwrap_or_default()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .cloned()
+            .collect()
     }
-}
-
-fn append_receipt_jsonl(path: &Path, receipt: &SkillInvocationReceipt) -> Result<(), std::io::Error> {
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        if let Ok(meta) = fs::symlink_metadata(parent)
-            && meta.file_type().is_symlink()
-        {
-            return Err(std::io::Error::new(
-                ErrorKind::PermissionDenied,
-                "Refusing to write receipt log into symlinked directory",
-            ));
-        }
-        fs::create_dir_all(parent)?;
-    }
-    match fs::symlink_metadata(path) {
-        Ok(meta) if meta.file_type().is_symlink() => {
-            return Err(std::io::Error::new(
-                ErrorKind::PermissionDenied,
-                "Refusing to write receipt log to symlinked file",
-            ));
-        }
-        Ok(_) => {}
-        Err(err) if err.kind() == ErrorKind::NotFound => {}
-        Err(err) => return Err(err),
-    }
-    let line = serde_json::to_string(receipt)
-        .map_err(|err| std::io::Error::new(ErrorKind::InvalidData, err))?;
-    let mut file = OpenOptions::new().create(true).append(true).open(path)?;
-    file.write_all(line.as_bytes())?;
-    file.write_all(b"\n")?;
-    file.flush()
 }
 
 fn utc_now_rfc3339() -> String {

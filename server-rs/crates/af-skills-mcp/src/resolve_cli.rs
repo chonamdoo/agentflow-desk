@@ -4,13 +4,17 @@ use std::path::{Path, PathBuf};
 use af_skill_bundle::auto_resolve::{
     AutoSkillTaskKind, DEFAULT_MAX_AUTO_SKILLS, MAX_AUTO_SKILLS_LIMIT, resolve_auto_skills,
 };
+use af_skill_bundle::fs_no_follow::read_utf8_no_follow_ancestors;
 use af_skill_bundle::verify::{
-    CheckStatus, LoadedSkillReceiptEntry, VerifyOptions, VerifyVerdict, verify_workspace_diff,
+    CheckStatus, LoadedSkillReceiptEntry, VerifyOptions, VerifyVerdict, validate_git_base_ref,
+    verify_workspace_diff,
 };
 use serde_json::{Value, json};
 
 use crate::catalog::canonical_skill_uri;
-use crate::receipts::SkillInvocationReceipt;
+use crate::receipts::{RECEIPT_KIND_LOAD, SkillInvocationReceipt};
+
+const MAX_RECEIPT_LOG_READ_BYTES: u64 = 1024 * 1024;
 
 const RESOLVE_USAGE: &str = "Usage:
   desk-skills resolve --workspace <path> [--task <coding|code_review|general>] [--query <q>] [--limit <1..20>] [--json]
@@ -75,16 +79,7 @@ fn next_value(args: &[String], idx: &mut usize, flag: &str) -> Result<String, Re
 }
 
 fn read_receipt_log_entries(path: &Path) -> Result<Vec<LoadedSkillReceiptEntry>, ResolveCliError> {
-    let meta = fs::symlink_metadata(path).map_err(|err| {
-        ResolveCliError::Failed(format!("Cannot stat receipt log '{}': {err}", path.display()))
-    })?;
-    if meta.file_type().is_symlink() || !meta.is_file() {
-        return Err(ResolveCliError::Failed(format!(
-            "Receipt log must be a regular non-symlink file: {}",
-            path.display()
-        )));
-    }
-    let raw = fs::read_to_string(path).map_err(|err| {
+    let raw = read_utf8_no_follow_ancestors(path, MAX_RECEIPT_LOG_READ_BYTES).map_err(|err| {
         ResolveCliError::Failed(format!("Failed to read receipt log '{}': {err}", path.display()))
     })?;
     let mut entries = Vec::new();
@@ -93,24 +88,34 @@ fn read_receipt_log_entries(path: &Path) -> Result<Vec<LoadedSkillReceiptEntry>,
         if trimmed.is_empty() {
             continue;
         }
-        let parsed: SkillInvocationReceipt = serde_json::from_str(trimmed).map_err(|err| {
-            ResolveCliError::Failed(format!("Invalid receipt JSONL entry: {err}"))
-        })?;
-        let digest = parsed
-            .sha256
-            .as_deref()
-            .map(|d| d.strip_prefix("sha256:").unwrap_or(d))
-            .unwrap_or_default();
-        if parsed.slug.is_empty() || digest.is_empty() {
-            continue;
+        if let Ok(parsed) = serde_json::from_str::<SkillInvocationReceipt>(trimmed) {
+            if parsed.kind != RECEIPT_KIND_LOAD {
+                continue;
+            }
+            let digest = parsed
+                .sha256
+                .as_deref()
+                .map(|d| d.strip_prefix("sha256:").unwrap_or(d))
+                .unwrap_or_default();
+            if parsed.slug.is_empty() || digest.is_empty() {
+                continue;
+            }
+            entries.push(LoadedSkillReceiptEntry {
+                slug: parsed.slug.clone(),
+                version: String::new(),
+                sha256: digest.to_string(),
+                pinned_ref: format!("{}@sha256:{digest}", parsed.slug),
+                source: format!("mcp_receipt:{}", parsed.method),
+            });
+        } else if let Ok(host_entry) = serde_json::from_str::<LoadedSkillReceiptEntry>(trimmed) {
+            if !host_entry.slug.is_empty() && !host_entry.sha256.is_empty() {
+                entries.push(host_entry);
+            }
+        } else {
+            return Err(ResolveCliError::Failed(
+                "Invalid receipt JSONL entry".to_string(),
+            ));
         }
-        entries.push(LoadedSkillReceiptEntry {
-            slug: parsed.slug.clone(),
-            version: String::new(),
-            sha256: digest.to_string(),
-            pinned_ref: format!("{}@sha256:{digest}", parsed.slug),
-            source: format!("mcp_receipt:{}", parsed.method),
-        });
     }
     Ok(entries)
 }
@@ -167,7 +172,10 @@ fn parse_common_args(
                 limit = parsed;
             }
             "--base" if allow_verify_flags => {
-                base_ref = Some(next_value(args, &mut i, "--base")?);
+                let raw = next_value(args, &mut i, "--base")?;
+                let validated = validate_git_base_ref(&raw)
+                    .map_err(|err| ResolveCliError::Usage(err.to_string()))?;
+                base_ref = Some(validated.to_string());
             }
             "--loaded-receipt" if allow_verify_flags => {
                 let raw = next_value(args, &mut i, "--loaded-receipt")?;
@@ -358,6 +366,7 @@ fn run_verify(args: &[String]) -> Result<ResolveCliOutcome, ResolveCliError> {
             CheckStatus::Failed => "failed",
             CheckStatus::NeedsTestEvidence => "needs_test_evidence",
             CheckStatus::AdvisoryOnly => "advisory_only",
+            CheckStatus::Disabled => "disabled",
         };
         lines.push(format!(
             "- [{}] {} ({})",

@@ -342,6 +342,7 @@ fn legacy_entry(skill: VerifiedSkill) -> Option<PublishedSkillEntry> {
         description: skill.frontmatter.description,
         raw_text,
         byte_len: skill_md.size,
+        tree_digest: digest.clone(),
         digest,
         manifest: skill.frontmatter.fields,
         files,

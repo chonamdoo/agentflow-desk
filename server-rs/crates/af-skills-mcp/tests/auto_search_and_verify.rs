@@ -126,9 +126,15 @@ fn mcp_search_skills_ranks_by_stacks_and_records_server_side_receipts() {
     assert!(read["result"]["contents"][0]["text"].is_string());
 
     let receipts = wire.invocation_receipts();
-    assert!(receipts.iter().any(|r| r.method == "tools/call:search_skills"));
-    assert!(receipts.iter().any(|r| r.method == "tools/call:skills_get" && r.uri.as_deref() == Some(top_uri)));
-    assert!(receipts.iter().any(|r| r.method == "resources/read" && r.uri.as_deref() == Some(top_uri)));
+    assert!(receipts
+        .iter()
+        .any(|r| r.kind == "discovery" && r.method == "tools/call:search_skills"));
+    assert!(receipts
+        .iter()
+        .any(|r| r.kind == "load" && r.method == "tools/call:skills_get" && r.uri.as_deref() == Some(top_uri)));
+    assert!(receipts
+        .iter()
+        .any(|r| r.kind == "load" && r.method == "resources/read" && r.uri.as_deref() == Some(top_uri)));
 
     let raw_log = fs::read_to_string(&log_path).expect("receipt log written");
     let lines: Vec<Value> = raw_log
@@ -136,7 +142,7 @@ fn mcp_search_skills_ranks_by_stacks_and_records_server_side_receipts() {
         .map(|l| serde_json::from_str::<Value>(l).expect("jsonl"))
         .collect();
     assert_eq!(lines.len(), receipts.len());
-    assert!(lines.iter().all(|l| l["sha256"].is_string() && l["timestamp"].is_string()));
+    assert!(lines.iter().all(|l| l["sha256"].is_string() && l["timestamp"].is_string() && l["kind"].is_string()));
 }
 
 #[test]
@@ -278,4 +284,150 @@ fn cli_resolve_and_verify_work_offline_on_real_git_workspace() {
         .output()
         .expect("bad usage");
     assert_eq!(bad_usage.status.code(), Some(2));
+
+    let pwn_target = ws.root.join("pwned.txt");
+    let bad_base = Command::new(desk_skills_bin())
+        .args([
+            "verify",
+            "--workspace",
+            ws.root.to_str().expect("utf8"),
+            "--base",
+            &format!("--output={}", pwn_target.display()),
+            "--json",
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .expect("bad base flag");
+    assert_eq!(bad_base.status.code(), Some(2));
+    assert!(!pwn_target.exists(), "flag injection must never write files");
+}
+
+#[test]
+fn discovery_receipts_do_not_satisfy_verify_while_mcp_load_receipts_match_host_tree_digest() {
+    let ws = TempDir::new("mcp-to-verify-parity");
+    ws.write(
+        "app/build.gradle.kts",
+        "plugins { id(\"com.android.application\") }\nandroid { buildFeatures { compose = true } }\n",
+    );
+    ws.write("app/src/main/AndroidManifest.xml", "<manifest />");
+    ws.write("app/src/main/Main.kt", "fun main() {}\n");
+    ws.git(&["init"]);
+    ws.git(&["add", "."]);
+    ws.git(&["commit", "-m", "init"]);
+    ws.write("app/src/main/Main.kt", "fun main() { println(\"ok\") }\n");
+    ws.write("app/src/test/MainTest.kt", "@Test\nfun ok() {}\n");
+
+    let log_path = ws.root.join("mcp-receipts.jsonl");
+    let wire = SkillsWireState::from_embedded_with_mode(None, ProtocolMode::Unified)
+        .expect("wire")
+        .with_receipt_log(log_path.clone());
+
+    let search = wire
+        .dispatch_request(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "search_skills",
+                "arguments": { "stacks": ["kotlin", "android", "compose"], "taskKind": "coding", "limit": 3 }
+            }
+        }))
+        .expect("search");
+    let top_uri = search["result"]["structuredContent"]["skills"][0]["uri"]
+        .as_str()
+        .expect("uri")
+        .to_string();
+
+    let discovery_only = Command::new(desk_skills_bin())
+        .args([
+            "verify",
+            "--workspace",
+            ws.root.to_str().expect("utf8"),
+            "--task",
+            "coding",
+            "--receipt-log",
+            log_path.to_str().expect("utf8"),
+            "--require-receipt",
+            "--require-tests",
+            "--json",
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .expect("verify discovery only");
+    assert_eq!(discovery_only.status.code(), Some(1));
+    let discovery_json: Value = serde_json::from_slice(&discovery_only.stdout).expect("json");
+    assert_eq!(discovery_json["verdict"], "blocked");
+
+    let _ = wire
+        .dispatch_request(&json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": { "name": "skills_get", "arguments": { "uri": top_uri } }
+        }))
+        .expect("skills_get");
+
+    let after_load = Command::new(desk_skills_bin())
+        .args([
+            "verify",
+            "--workspace",
+            ws.root.to_str().expect("utf8"),
+            "--task",
+            "coding",
+            "--receipt-log",
+            log_path.to_str().expect("utf8"),
+            "--require-receipt",
+            "--require-tests",
+            "--json",
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .expect("verify after load");
+    assert!(
+        after_load.status.success(),
+        "{}",
+        String::from_utf8_lossy(&after_load.stdout)
+    );
+    let after_json: Value = serde_json::from_slice(&after_load.stdout).expect("json");
+    assert_eq!(after_json["verdict"], "verified");
+}
+
+#[cfg(unix)]
+#[test]
+fn receipt_log_refuses_symlinked_target_and_symlinked_ancestor() {
+    use std::os::unix::fs::symlink;
+
+    let ws = TempDir::new("symlink-receipt-log");
+    let outside = ws.root.join("outside.txt");
+    fs::write(&outside, "untouched").expect("outside");
+
+    let linked_file = ws.root.join("linked.jsonl");
+    symlink(&outside, &linked_file).expect("symlink file");
+    let wire_file = SkillsWireState::from_embedded_with_mode(None, ProtocolMode::Unified)
+        .expect("wire")
+        .with_receipt_log(linked_file.clone());
+    let _ = wire_file.dispatch_request(&json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": { "name": "skills_get", "arguments": { "id": "qa-summary" } }
+    }));
+    assert!(wire_file.last_receipt_write_error().is_some());
+    assert_eq!(fs::read_to_string(&outside).unwrap(), "untouched");
+
+    let real_dir = ws.root.join("real_dir");
+    fs::create_dir_all(&real_dir).expect("real_dir");
+    let linked_dir = ws.root.join("linked_dir");
+    symlink(&real_dir, &linked_dir).expect("symlink dir");
+    let wire_dir = SkillsWireState::from_embedded_with_mode(None, ProtocolMode::Unified)
+        .expect("wire")
+        .with_receipt_log(linked_dir.join("sub/receipts.jsonl"));
+    let _ = wire_dir.dispatch_request(&json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "tools/call",
+        "params": { "name": "skills_get", "arguments": { "id": "qa-summary" } }
+    }));
+    assert!(wire_dir.last_receipt_write_error().is_some());
+    assert!(!real_dir.join("sub").exists());
 }

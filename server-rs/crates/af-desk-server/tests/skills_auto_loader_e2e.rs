@@ -11,7 +11,9 @@ use std::time::{Duration, Instant};
 
 use af_desk_db::DeskDb;
 use af_desk_server::agent_instructions::{
-    AUTO_SKILLS_SECTION_HEADER, MAX_AUTO_SKILLS_PROMPT_BYTES,
+    AUTO_SKILLS_REMINDER_HEADER, AUTO_SKILLS_SECTION_HEADER, AutoSkillsPolicy,
+    MAX_AUTO_SKILLS_PROMPT_BYTES, MAX_RESUMED_SKILL_REMINDER_BYTES, persist_session_skill_receipts,
+    resolve_workspace_auto_skills_injection, session_skill_receipts_path,
 };
 use af_desk_server::config::{Config, HostMode};
 use af_desk_server::server::spawn_server;
@@ -542,7 +544,142 @@ async fn live_mock_turn_e2e_delivers_auto_skills_to_claude_codex_and_agy_with_em
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
 
+        let receipt_file = session_skill_receipts_path(&env.data_dir, sid);
+        assert!(
+            receipt_file.is_file(),
+            "provider={provider} production turn must persist host loaded_receipt JSONL"
+        );
+        let receipt_raw = fs::read_to_string(&receipt_file).expect("receipt file");
+        assert!(
+            receipt_raw.contains("android-clean-architecture@sha256:"),
+            "provider={provider} persisted receipt missing pin: {receipt_raw}"
+        );
+
         srv.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn resumed_unchanged_turns_use_compact_reminder_and_tight_budget_aligns_receipts_and_disk_cache() {
+    let env = TempEnv::new("reminder-budget-m4-m5");
+    env.init_kotlin_android_repo();
+    fs::create_dir_all(
+        env.data_dir
+            .join("skills-cache/releases/android-clean-architecture/1.0.0"),
+    )
+    .expect("cache dir");
+    fs::create_dir_all(env.workspace.join(".claude/skills/android-guides")).expect("claude skill");
+    fs::write(
+        env.workspace.join(".claude/skills/android-guides/SKILL.md"),
+        "# local",
+    )
+    .expect("write local");
+
+    let full = resolve_workspace_auto_skills_injection(
+        &env.data_dir,
+        &env.workspace,
+        &AutoSkillsPolicy::default(),
+    )
+    .expect("injection");
+    assert!(
+        full.loaded_receipt
+            .iter()
+            .any(|r| r.slug == "android-clean-architecture"),
+        "M4: skills-cache presence must not strip embedded skills"
+    );
+    assert!(
+        full.loaded_receipt
+            .iter()
+            .any(|r| r.slug == "android-guides"),
+        "M4: .claude/skills presence must not strip embedded skills for other providers"
+    );
+
+    let tight_policy = AutoSkillsPolicy {
+        byte_budget: 1400,
+        ..AutoSkillsPolicy::default()
+    };
+    let tight = resolve_workspace_auto_skills_injection(&env.data_dir, &env.workspace, &tight_policy)
+        .expect("tight injection");
+    assert!(tight.prompt_section.len() <= 1400);
+    for entry in &tight.loaded_receipt {
+        assert!(
+            tight
+                .prompt_section
+                .contains(&format!("### Skill: {}", entry.pinned_ref)),
+            "B2.4: receipt entry {} must have instructions included in prompt_section",
+            entry.pinned_ref
+        );
+    }
+
+    let tiny = resolve_workspace_auto_skills_injection(
+        &env.data_dir,
+        &env.workspace,
+        &AutoSkillsPolicy {
+            byte_budget: 100,
+            ..AutoSkillsPolicy::default()
+        },
+    );
+    assert!(tiny.is_none(), "m1: caller tiny byte_budget must not be clamped up to 512");
+
+    let db = env.open_empty_db();
+    let (proj, _) = db
+        .create_project(&json!({
+            "name": "CompactReminder",
+            "path": env.workspace.display().to_string(),
+        }))
+        .expect("project");
+
+    for provider in ["codex", "agy"] {
+        let (mut session, _) = db
+            .create_session(&json!({
+                "projectId": proj.id,
+                "provider": provider,
+                "role": "worker",
+                "cwd": env.workspace.display().to_string(),
+            }))
+            .expect("session");
+        let t1 = prepare_session_turn_context(
+            &db,
+            &env.data_dir,
+            &session,
+            &session.cwd,
+            "Turn 1",
+        )
+        .await;
+        persist_session_skill_receipts(&env.data_dir, &session.id, &t1.loaded_receipt)
+            .expect("persist t1 receipts");
+
+        session.resume_token = Some(format!("{provider}-tok-live"));
+        let unchanged = prepare_session_turn_context(
+            &db,
+            &env.data_dir,
+            &session,
+            &session.cwd,
+            "Continue normal edit",
+        )
+        .await;
+        assert!(
+            unchanged
+                .effective_prompt
+                .contains(AUTO_SKILLS_REMINDER_HEADER),
+            "M5: unchanged live resumed turn for {provider} should use compact reminder"
+        );
+        let reminder_prefix = unchanged
+            .effective_prompt
+            .split("\n\n[User Message]\n")
+            .next()
+            .expect("prefix");
+        assert!(
+            reminder_prefix.len() <= MAX_RESUMED_SKILL_REMINDER_BYTES,
+            "M5: reminder exceeded 512 B ({} B)",
+            reminder_prefix.len()
+        );
+        assert!(
+            !unchanged
+                .effective_prompt
+                .contains(AUTO_SKILLS_SECTION_HEADER),
+            "M5: unchanged live resumed turn should not repeat full 24 KiB block"
+        );
     }
 }
 

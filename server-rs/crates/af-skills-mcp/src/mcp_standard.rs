@@ -484,7 +484,7 @@ fn call_search_skills(catalog: &SkillCatalog, args: &Map<String, Value>) -> Resu
                 version: entry.version.as_str(),
                 name: entry.name.as_str(),
                 description: entry.description.as_str(),
-                sha256: entry.digest.as_str(),
+                sha256: entry.tree_digest.as_str(),
                 instructions_md: entry.raw_text.as_str(),
                 body_bytes: usize::try_from(entry.byte_len).unwrap_or(entry.raw_text.len()),
             }
@@ -512,6 +512,7 @@ fn call_search_skills(catalog: &SkillCatalog, args: &Map<String, Value>) -> Resu
                 "version": entry.version,
                 "description": entry.description,
                 "digest": entry.digest,
+                "treeDigest": entry.tree_digest,
                 "pinnedRef": resolved.pinned_ref(),
                 "bytes": entry.byte_len,
                 "score": resolved.score,

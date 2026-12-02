@@ -20,6 +20,20 @@ const MAX_SCAN_DEPTH: usize = 4;
 const MAX_DIRS_VISITED: usize = 256;
 const MAX_ENTRIES_PER_DIR: usize = 256;
 const MAX_MANIFEST_READ_BYTES: u64 = 64 * 1024;
+const MAX_QUERY_SCORE_BONUS: u32 = 140;
+const EXACT_ID_QUERY_SCORE_BONUS: u32 = 160;
+
+const QUERY_STOPWORDS: &[&str] = &[
+    "the", "and", "for", "with", "from", "this", "that", "into", "onto", "over", "under", "about",
+    "after", "before", "when", "where", "what", "which", "how", "why", "who", "all", "any", "are",
+    "was", "were", "has", "have", "had", "not", "but", "can", "will", "should", "must", "use",
+    "using", "used", "add", "fix", "make", "run", "get", "set", "new", "update", "change", "edit",
+    "code", "file", "files", "project", "please", "help",
+];
+
+const SHORT_DOMAIN_TOKENS: &[&str] = &[
+    "go", "py", "ts", "js", "rn", "kt", "qa", "ui", "di", "ci", "pr", "io",
+];
 
 const SKIPPED_DIR_NAMES: &[&str] = &[
     "node_modules",
@@ -1234,12 +1248,11 @@ pub fn detect_workspace_stacks(workspace_root: &Path) -> Vec<WorkspaceStack> {
         };
         let mut entries: Vec<PathBuf> = read_dir
             .flatten()
-            .take(MAX_ENTRIES_PER_DIR)
             .map(|entry| entry.path())
             .collect();
         entries.sort();
 
-        for path in entries {
+        for path in entries.into_iter().take(MAX_ENTRIES_PER_DIR) {
             let Ok(meta) = fs::symlink_metadata(&path) else {
                 continue;
             };
@@ -1267,16 +1280,23 @@ pub fn detect_workspace_stacks(workspace_root: &Path) -> Vec<WorkspaceStack> {
     stacks.into_iter().collect()
 }
 
+fn is_meaningful_query_token(token: &str) -> bool {
+    if QUERY_STOPWORDS.contains(&token) {
+        return false;
+    }
+    token.len() >= 3 || SHORT_DOMAIN_TOKENS.contains(&token)
+}
+
 fn tokenize_query(query: &str) -> Vec<String> {
     let mut tokens = BTreeSet::new();
     for part in query.split(|c: char| !c.is_alphanumeric() && c != '-' && c != '_' && c != '.') {
         let lower = part.trim().to_ascii_lowercase();
-        if lower.len() >= 2 {
+        if is_meaningful_query_token(&lower) {
             tokens.insert(lower.clone());
-            for sub in lower.split(['-', '_', '.']) {
-                if sub.len() >= 2 {
-                    tokens.insert(sub.to_string());
-                }
+        }
+        for sub in lower.split(['-', '_', '.']) {
+            if is_meaningful_query_token(sub) {
+                tokens.insert(sub.to_string());
             }
         }
     }
@@ -1302,6 +1322,11 @@ fn tokenize_query(query: &str) -> Vec<String> {
         }
     }
     tokens.into_iter().collect()
+}
+
+fn text_has_whole_token(text: &str, token: &str) -> bool {
+    text.split(|c: char| !c.is_ascii_alphanumeric() && c != '-')
+        .any(|word| word == token || word.split('-').any(|seg| seg == token))
 }
 
 fn score_candidate(
@@ -1386,33 +1411,54 @@ fn score_candidate(
         }
     }
 
+    let mut explicit_query_hit = false;
     if !query_tokens.is_empty() {
         let id_lower = candidate.id.to_ascii_lowercase();
+        let id_segments: Vec<&str> = id_lower.split('-').collect();
         let desc_lower = candidate.description.to_ascii_lowercase();
         let mut query_hits = 0u32;
+        let mut query_bonus = 0u32;
+        let mut exact_id_match = false;
+        let stack_compatible = affinity.is_none_or(|a| {
+            a.stacks.is_empty() || stacks.is_empty() || !matched_stacks.is_empty()
+        });
+
         for token in query_tokens {
             if id_lower == *token {
-                score = score.saturating_add(120);
+                query_bonus = query_bonus.saturating_add(EXACT_ID_QUERY_SCORE_BONUS);
                 query_hits += 1;
-            } else if id_lower.contains(token.as_str()) {
-                score = score.saturating_add(45);
+                explicit_query_hit = true;
+                exact_id_match = true;
+            } else if id_segments.contains(&token.as_str()) {
+                query_bonus = query_bonus.saturating_add(45);
                 query_hits += 1;
+                explicit_query_hit = true;
             } else if affinity.is_some_and(|a| a.keywords.contains(&token.as_str())) {
-                score = score.saturating_add(35);
+                query_bonus = query_bonus.saturating_add(35);
                 query_hits += 1;
-            } else if desc_lower.contains(token.as_str()) {
-                score = score.saturating_add(15);
+                explicit_query_hit = true;
+            } else if text_has_whole_token(&desc_lower, token) {
+                query_bonus = query_bonus.saturating_add(12);
                 query_hits += 1;
             }
         }
-        if query_hits > 0 {
+        let cap = if exact_id_match {
+            EXACT_ID_QUERY_SCORE_BONUS
+        } else if stack_compatible {
+            MAX_QUERY_SCORE_BONUS
+        } else {
+            40
+        };
+        let bounded_bonus = query_bonus.min(cap);
+        if query_hits > 0 && bounded_bonus > 0 {
+            score = score.saturating_add(bounded_bonus);
             reasons.push(format!("query_matches:{query_hits}"));
         }
     }
 
     if let Some(aff) = affinity
         && aff.niche
-        && query_tokens.is_empty()
+        && !explicit_query_hit
         && !aff.primary_for.iter().any(|s| stacks.contains(s))
     {
         return None;

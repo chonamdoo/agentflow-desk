@@ -20,7 +20,9 @@ use tokio::sync::oneshot;
 
 use crate::agent_instructions::{
     AutoSkillsPolicy, MAX_AUTO_SKILLS_PROMPT_BYTES, format_resumed_turn_prompt_with_auto_skills,
-    project_instructions_path, resolve_workspace_auto_skills_injection,
+    format_resumed_turn_skill_reminder, persist_session_skill_receipts, project_instructions_path,
+    read_persisted_session_skill_fingerprint, resolve_workspace_auto_skills_injection,
+    skill_receipt_set_fingerprint,
 };
 use crate::agy_account::{resolve_agy_account_env, resolve_user_home_dir};
 use crate::agy_acp::AcpTurnPlan;
@@ -2248,14 +2250,10 @@ pub fn infer_session_auto_skills_policy(
         .map(|v| v.clamp(1, MAX_AUTO_SKILLS_LIMIT))
         .unwrap_or(DEFAULT_MAX_AUTO_SKILLS);
 
-    let query_hint = turn_prompt
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .or_else(|| {
-            let p = session.purpose.trim();
-            (!p.is_empty() && !p.eq_ignore_ascii_case("session")).then_some(p)
-        })
-        .map(ToString::to_string);
+    let query_hint = {
+        let p = session.purpose.trim();
+        (!p.is_empty() && !p.eq_ignore_ascii_case("session")).then(|| p.to_string())
+    };
 
     AutoSkillsPolicy {
         enabled,
@@ -2267,6 +2265,35 @@ pub fn infer_session_auto_skills_policy(
     }
 }
 
+fn turn_requires_full_resumed_skill_reinjection(
+    session: &SessionRecord,
+    prompt: &str,
+    current_fingerprint: &str,
+    prior_fingerprint: Option<&str>,
+) -> bool {
+    if session
+        .start_meta
+        .as_ref()
+        .and_then(|m| m.get("compacted"))
+        .and_then(Value::as_bool)
+        == Some(true)
+    {
+        return true;
+    }
+    let lower = prompt.to_ascii_lowercase();
+    if lower.contains("/compact")
+        || lower.contains("post-compact")
+        || lower.contains("after compact")
+        || lower.contains("컨텍스트 압축")
+    {
+        return true;
+    }
+    match prior_fingerprint {
+        None => true,
+        Some(prev) => prev != current_fingerprint,
+    }
+}
+
 /// Prepared per-turn instructions, effective prompt, and host-pinned `slug@sha256` skill receipts surviving resume and compaction.
 #[derive(Debug, Clone)]
 pub struct PreparedSessionTurnContext {
@@ -2275,7 +2302,7 @@ pub struct PreparedSessionTurnContext {
     pub loaded_receipt: Vec<LoadedSkillReceiptEntry>,
 }
 
-/// Prepares per-turn instructions and prompt reinforcement so stack-matched `slug@sha256` skills survive Turn 1, resumed turns, and mid-task `/compact` across Claude, Codex, and Agy.
+/// Prepares per-turn instructions and prompt reinforcement so stack-matched `slug@sha256` skills survive Turn 1, resumed turns (with compact reminder when unchanged), and mid-task `/compact` across Claude, Codex, and Agy.
 pub async fn prepare_session_turn_context(
     db: &Arc<DeskDb>,
     data_dir: &Path,
@@ -2297,35 +2324,36 @@ pub async fn prepare_session_turn_context(
         .map(str::trim)
         .is_some_and(|s| !s.is_empty());
     let role_lower = session.role.trim().to_ascii_lowercase();
-    let (_, workspace_dir) = if role_lower == "orchestrator" {
+    let (project_name, workspace_dir) = if role_lower == "orchestrator" {
         (None, None)
     } else {
         resolve_session_project_metadata(db, data_dir, session.project_id.as_deref(), cwd).await
     };
 
-    let auto_injection = workspace_dir.as_ref().and_then(|dir| {
+    let auto_injection = if let Some(dir) = workspace_dir.clone() {
+        let data_dir_owned = data_dir.to_path_buf();
         let settings = read_settings_json(data_dir);
         let policy = infer_session_auto_skills_policy(session, &settings, Some(prompt));
-        resolve_workspace_auto_skills_injection(data_dir, dir, &policy)
-    });
+        tokio::task::spawn_blocking(move || {
+            resolve_workspace_auto_skills_injection(&data_dir_owned, &dir, &policy)
+        })
+        .await
+        .ok()
+        .flatten()
+    } else {
+        None
+    };
 
     let base_instructions = if inst_policy.channel.resolves_role_context(has_resume) {
         let (role_prompt, project_dir) = match role_lower.as_str() {
             "pm" => {
-                let (project_name, project_dir) = resolve_session_project_metadata(
-                    db,
-                    data_dir,
-                    session.project_id.as_deref(),
-                    cwd,
-                )
-                .await;
                 let role = build_role_system_prompt(&RolePromptContext {
                     role: "pm",
                     project_name: project_name.as_deref(),
                     cwd,
                     projects: &[],
                 });
-                (role, project_dir)
+                (role, workspace_dir.clone())
             }
             "orchestrator" => {
                 let projects: Vec<(String, String)> = run_db(db, |d| d.list_projects(false))
@@ -2365,9 +2393,21 @@ pub async fn prepare_session_turn_context(
             loaded_receipt: injection.loaded_receipt,
         }
     } else {
+        let current_fp = skill_receipt_set_fingerprint(&injection.loaded_receipt);
+        let prior_fp = read_persisted_session_skill_fingerprint(data_dir, &session.id);
+        let effective_prompt = if turn_requires_full_resumed_skill_reinjection(
+            session,
+            prompt,
+            &current_fp,
+            prior_fp.as_deref(),
+        ) {
+            format_resumed_turn_prompt_with_auto_skills(prompt, &injection)
+        } else {
+            format_resumed_turn_skill_reminder(prompt, &injection)
+        };
         PreparedSessionTurnContext {
             instructions: base_instructions,
-            effective_prompt: format_resumed_turn_prompt_with_auto_skills(prompt, &injection),
+            effective_prompt,
             loaded_receipt: injection.loaded_receipt,
         }
     }
@@ -3394,6 +3434,18 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
 
         let prepared_turn =
             prepare_session_turn_context(&db, &data_dir, &session, preferred_cwd, &prompt).await;
+        if !prepared_turn.loaded_receipt.is_empty() {
+            let receipt_dir = data_dir.clone();
+            let receipt_sid = session.id.clone();
+            let receipts_to_persist = prepared_turn.loaded_receipt.clone();
+            let persist_res = tokio::task::spawn_blocking(move || {
+                persist_session_skill_receipts(&receipt_dir, &receipt_sid, &receipts_to_persist)
+            })
+            .await;
+            if let Ok(Err(err)) = persist_res {
+                eprintln!("session skill receipt persistence failed for {}: {err}", session.id);
+            }
+        }
         let instructions = prepared_turn.instructions;
         let effective_prompt = prepared_turn.effective_prompt;
         let handoff_context =
