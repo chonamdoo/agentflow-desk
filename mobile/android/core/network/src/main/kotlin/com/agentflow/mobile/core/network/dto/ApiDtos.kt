@@ -648,7 +648,11 @@ data class QaEvidenceListDto(
 data class ChatModelsResponseDto(val models: List<ChatModelOption> = emptyList())
 
 @Serializable
-data class ChatModelSelectionDto(val accountId: String, val model: String)
+data class ChatModelSelectionDto(
+    val accountId: String,
+    val model: String,
+    val effort: JsonElement? = null,
+)
 
 @Serializable
 data class SendMessageInputDto(

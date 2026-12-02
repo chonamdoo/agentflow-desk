@@ -154,6 +154,7 @@ public struct GenUiFrameView: View {
                 .padding(.top, AgentFlowSpace.u4)
                 .padding(.bottom, AgentFlowLayout.sheetBottomClearance)
             }
+            .scrollBounceBehavior(.basedOnSize)
             .background(palette.bg.ignoresSafeArea())
             .navigationTitle(block.title)
             #if os(iOS)
@@ -177,7 +178,8 @@ public struct GenUiFrameView: View {
                 }
             }
         }
-        .presentationDetents([.medium, .large])
+        .presentationDetents([.fraction(0.75), .large])
+        .presentationContentInteraction(.scrolls)
         .presentationDragIndicator(.visible)
         .presentationCornerRadius(AgentFlowRadius.xl2)
     }

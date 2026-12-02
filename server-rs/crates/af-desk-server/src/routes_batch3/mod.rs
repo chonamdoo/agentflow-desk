@@ -10,7 +10,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use af_desk_db::write_sessions::ChatTurnModel;
+use af_desk_db::write_sessions::{ChatTurnModel, TurnEffortPatch};
 use af_desk_db::{DbError, DeskDb};
 use bytes::Bytes;
 use http::{Method, StatusCode};
@@ -160,6 +160,46 @@ impl<'a> Batch3Context<'a> {
         )
     }
 
+    pub(crate) fn validate_session_create_effort(&self, body: &Value) -> Result<(), DbError> {
+        let raw = body
+            .get("effort")
+            .or_else(|| body.get("input").and_then(|v| v.get("effort")));
+        let _ = parse_turn_effort_patch(raw, EffortValidationPolicy::SafeTokenOnly)?;
+        Ok(())
+    }
+
+    pub(crate) fn validate_default_turn_effort(
+        &self,
+        body: &Value,
+        provider_id: &str,
+        model_id: Option<&str>,
+    ) -> Result<TurnEffortPatch, DbError> {
+        let raw = body
+            .get("effort")
+            .or_else(|| body.get("input").and_then(|v| v.get("effort")));
+        if raw.is_none() {
+            return Ok(TurnEffortPatch::Unchanged);
+        }
+        if matches!(raw, Some(Value::Null)) {
+            return Ok(TurnEffortPatch::Clear);
+        }
+        let Ok(provider) = crate::providers::SupportedProvider::from_id(provider_id) else {
+            return parse_turn_effort_patch(raw, EffortValidationPolicy::Unsupported);
+        };
+        if !provider.descriptor().models.reasoning_effort {
+            return parse_turn_effort_patch(raw, EffortValidationPolicy::Unsupported);
+        }
+        match self.model_discovery.cached_model_efforts(provider, model_id) {
+            Some(efforts) if efforts.is_empty() => {
+                parse_turn_effort_patch(raw, EffortValidationPolicy::Unsupported)
+            }
+            Some(efforts) => {
+                parse_turn_effort_patch(raw, EffortValidationPolicy::AllowedList(&efforts))
+            }
+            None => parse_turn_effort_patch(raw, EffortValidationPolicy::SafeTokenOnly),
+        }
+    }
+
     pub(crate) async fn chat_model_selection(
         &self,
         body: &Value,
@@ -175,24 +215,39 @@ impl<'a> Batch3Context<'a> {
                 message: "accountId and model are required".into(),
             });
         };
+        let raw_effort = request
+            .get("effort")
+            .or_else(|| body.get("effort"))
+            .or_else(|| body.get("input").and_then(|v| v.get("effort")));
         let accounts = run_db(self.db, |db| db.list_provider_accounts()).await?;
         let options = self
             .model_discovery
             .subscription_models(self.data_dir, &accounts, Some(account))
             .await;
-        options
-            .into_iter()
-            .find(|option| option.model == model)
-            .map(|selected| ChatTurnModel {
-                account_id: (!selected.host_default).then_some(selected.account_id),
-                provider: selected.provider,
-                model: selected.model,
-            })
-            .map(Some)
-            .ok_or_else(|| DbError::InvalidInput {
+        let Some(selected) = options.into_iter().find(|option| option.model == model) else {
+            return Err(DbError::InvalidInput {
                 code: "model_unavailable",
                 message: "This subscription model is unavailable".into(),
-            })
+            });
+        };
+        let policy = if selected.efforts.is_empty() {
+            EffortValidationPolicy::Unsupported
+        } else {
+            EffortValidationPolicy::AllowedList(&selected.efforts)
+        };
+        let effort_patch = parse_turn_effort_patch(raw_effort, policy)?;
+        let (effort, clear_effort) = match effort_patch {
+            TurnEffortPatch::Set(val) => (Some(val), false),
+            TurnEffortPatch::Clear => (None, true),
+            TurnEffortPatch::Unchanged => (None, false),
+        };
+        Ok(Some(ChatTurnModel {
+            account_id: (!selected.host_default).then_some(selected.account_id),
+            provider: selected.provider,
+            model: selected.model,
+            effort,
+            clear_effort,
+        }))
     }
 
     pub fn parse_json(&self) -> Result<Value, Box<Response<Full<Bytes>>>> {
@@ -205,6 +260,58 @@ impl<'a> Batch3Context<'a> {
 
     pub fn err(&self, status: StatusCode, code: &str, msg: &str) -> Response<Full<Bytes>> {
         json_error_opts(status, code, msg, self.csp_host, self.skip_csp)
+    }
+}
+
+pub(crate) enum EffortValidationPolicy<'a> {
+    Unsupported,
+    AllowedList(&'a [String]),
+    SafeTokenOnly,
+}
+
+pub(crate) fn parse_turn_effort_patch(
+    raw: Option<&Value>,
+    policy: EffortValidationPolicy<'_>,
+) -> Result<TurnEffortPatch, DbError> {
+    let Some(value) = raw else {
+        return Ok(TurnEffortPatch::Unchanged);
+    };
+    if value.is_null() {
+        return Ok(TurnEffortPatch::Clear);
+    }
+    let Some(text) = value.as_str() else {
+        return Err(DbError::InvalidInput {
+            code: "invalid_effort",
+            message: "effort must be a string or null".into(),
+        });
+    };
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Ok(TurnEffortPatch::Clear);
+    }
+    let normalized = trimmed.to_ascii_lowercase();
+    if !crate::providers::drivers::is_safe_effort_token(&normalized) {
+        return Err(DbError::InvalidInput {
+            code: "invalid_effort",
+            message: "effort contains unsupported characters".into(),
+        });
+    }
+    match policy {
+        EffortValidationPolicy::Unsupported => Err(DbError::InvalidInput {
+            code: "invalid_effort",
+            message: "This model does not support reasoning effort selection".into(),
+        }),
+        EffortValidationPolicy::AllowedList(allowed) => {
+            if allowed.iter().any(|entry| entry.eq_ignore_ascii_case(&normalized)) {
+                Ok(TurnEffortPatch::Set(normalized))
+            } else {
+                Err(DbError::InvalidInput {
+                    code: "invalid_effort",
+                    message: format!("Effort '{normalized}' is not supported by this model"),
+                })
+            }
+        }
+        EffortValidationPolicy::SafeTokenOnly => Ok(TurnEffortPatch::Set(normalized)),
     }
 }
 

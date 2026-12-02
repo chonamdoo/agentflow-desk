@@ -32,9 +32,7 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Text
-import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
@@ -55,7 +53,9 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
+import com.agentflow.mobile.core.designsystem.components.AgentFlowModalBottomSheet
 import com.agentflow.mobile.core.designsystem.components.BackHeader
+import com.agentflow.mobile.core.designsystem.components.sheetScrollBarrier
 import com.agentflow.mobile.core.designsystem.components.BotToolActivityStrip
 import com.agentflow.mobile.core.designsystem.components.DangerActionButton
 import com.agentflow.mobile.core.designsystem.components.DsCard
@@ -756,12 +756,7 @@ fun CreateRoomSheet(
     }
     val canSubmit = selectedBotIds.size >= 2 && !isCreating
 
-    ModalBottomSheet(
-        onDismissRequest = onDismiss,
-        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
-        containerColor = tokens.s3,
-        shape = RoundedCornerShape(topStart = AgentFlowRadius.sheetTop, topEnd = AgentFlowRadius.sheetTop),
-    ) {
+    AgentFlowModalBottomSheet(onDismissRequest = onDismiss) {
         RoomEditorSheetBody(
             title = "새 그룹 대화",
             subtitle = "설치된 봇 2명 이상을 골라 함께 대화할 그룹을 만듭니다.",
@@ -815,12 +810,7 @@ private fun RoomMembersEditSheet(
     }
     val canSubmit = selectedBotIds.size >= 2 && !isSaving
 
-    ModalBottomSheet(
-        onDismissRequest = onDismiss,
-        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
-        containerColor = tokens.s3,
-        shape = RoundedCornerShape(topStart = AgentFlowRadius.sheetTop, topEnd = AgentFlowRadius.sheetTop),
-    ) {
+    AgentFlowModalBottomSheet(onDismissRequest = onDismiss) {
         RoomEditorSheetBody(
             title = "그룹 멤버 편집",
             subtitle = "참여 봇은 최소 2명 이상 유지해야 합니다.",
@@ -871,6 +861,7 @@ private fun RoomEditorSheetBody(
     Column(
         modifier = Modifier
             .fillMaxWidth()
+            .sheetScrollBarrier()
             .verticalScroll(rememberScrollState())
             .navigationBarsPadding()
             .imePadding()

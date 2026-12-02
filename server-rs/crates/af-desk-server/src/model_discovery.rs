@@ -68,8 +68,13 @@ pub(crate) struct SubscriptionModel {
     pub host_default: bool,
     pub account_id: String,
     pub provider: String,
+    pub provider_label: String,
     pub model: String,
     pub label: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub efforts: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_effort: Option<String>,
 }
 
 /// Result returned by `POST /api/providers/:id/refresh-models`.
@@ -510,10 +515,7 @@ impl ModelDiscoveryCache {
     ) -> Vec<SubscriptionModel> {
         let disabled = read_disabled_providers(data_dir);
         let mut profiles = Vec::new();
-        for provider in SupportedProvider::ALL
-            .into_iter()
-            .filter(|p| p.descriptor().account_env.isolated_subscription_profiles)
-        {
+        for provider in SupportedProvider::ALL {
             let provider_id = provider.id();
             if is_provider_disabled(provider_id, &disabled) {
                 continue;
@@ -600,11 +602,21 @@ impl ModelDiscoveryCache {
         let Some(child_env) = subscription_child_env(data_dir, &home, path.as_deref(), provider_id, account) else {
             return Vec::new();
         };
-        let Some(fingerprint) =
-            compute_fingerprint(&binary, child_env.extra.values().next().cloned())
-        else {
+        let agy_env = (provider.descriptor().account_env.profile_dir == ProfileDirEnv::AgyHome)
+            .then(|| {
+                let env_agy_home = std::env::var("AGY_HOME").ok();
+                let resolved =
+                    resolve_agy_account_env(data_dir, &home, env_agy_home.as_deref(), account);
+                (resolved.agy_home, resolved.env)
+            });
+        let active_home = agy_env
+            .as_ref()
+            .map(|(resolved_home, _)| resolved_home.clone())
+            .or_else(|| child_env.extra.values().next().cloned());
+        let Some(fingerprint) = compute_fingerprint(&binary, active_home) else {
             return Vec::new();
         };
+        let extra_env = agy_env.map(|(_, env)| env);
         let cached = self
             .account_models
             .lock()
@@ -624,15 +636,24 @@ impl ModelDiscoveryCache {
         let entry = if let Some(entry) = cached {
             entry
         } else {
-            let entry =
-                run_discovery_and_build_entry(provider, &binary, fingerprint, &child_env, None)
-                    .await;
+            let entry = run_discovery_and_build_entry(
+                provider,
+                &binary,
+                fingerprint,
+                &child_env,
+                extra_env.as_ref(),
+            )
+            .await;
             if let Ok(mut entries) = self.account_models.lock() {
                 entries.insert(account_id.to_owned(), entry.clone());
             }
             entry
         };
-        let account_label = account.and_then(|a| a["label"].as_str()).unwrap_or(provider_id);
+        let account_label = account
+            .and_then(|a| a["label"].as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(provider.descriptor().display_name);
         let mut seen = HashSet::new();
         entry
             .models
@@ -643,15 +664,63 @@ impl ModelDiscoveryCache {
                     return None;
                 }
                 let name = m["label"].as_str().unwrap_or(model);
+                let efforts = m
+                    .get("efforts")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|v| non_empty_str(Some(v)).map(ToString::to_string))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let default_effort =
+                    non_empty_str(m.get("defaultEffort")).map(ToString::to_string);
                 Some(SubscriptionModel {
                     host_default: account.is_none(),
                     account_id: account_id.to_owned(),
                     provider: provider_id.to_owned(),
+                    provider_label: provider.descriptor().display_name.to_owned(),
                     model: model.to_owned(),
                     label: format!("{account_label} · {name}"),
+                    efforts,
+                    default_effort,
                 })
             })
             .collect()
+    }
+
+    pub(crate) fn cached_model_efforts(
+        &self,
+        provider: SupportedProvider,
+        model_id: Option<&str>,
+    ) -> Option<Vec<String>> {
+        let entry = self.get_cached(provider.id())?;
+        if entry.status != "live" || entry.models.is_empty() {
+            return None;
+        }
+        let target = model_id
+            .map(str::trim)
+            .filter(|m| !m.is_empty() && !m.eq_ignore_ascii_case("default"));
+        let matched = match target {
+            Some(wanted) => entry.models.iter().find(|m| {
+                m["resolvedId"].as_str() == Some(wanted) || m["id"].as_str() == Some(wanted)
+            }),
+            None => entry
+                .models
+                .iter()
+                .find(|m| m["isDefault"].as_bool() == Some(true))
+                .or_else(|| entry.models.first()),
+        }?;
+        let efforts = matched
+            .get("efforts")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| non_empty_str(Some(v)).map(ToString::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+        Some(efforts)
     }
 
     /// Builds non-blocking `runner.providers` entries for `GET /api/snapshot` from installed binaries and cached live state.
@@ -1508,6 +1577,64 @@ mod tests {
             fs::read_to_string(&agy_log).expect("agy log").lines().count(),
             1
         );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn subscription_models_include_claude_codex_and_agy_with_efforts() {
+        let root = temp_dir("sub-models-all-providers");
+        let data_dir = root.join("data");
+        let home_dir = root.join("home");
+        let bin_dir = root.join("bin");
+        fs::create_dir_all(&data_dir).expect("data");
+        fs::create_dir_all(&home_dir).expect("home");
+
+        write_exec(
+            &bin_dir.join("claude"),
+            "#!/bin/sh\nif [ \"$1\" = \"auth\" ] && [ \"$2\" = \"status\" ]; then echo '{\"loggedIn\":true,\"authMethod\":\"claude.ai\",\"subscriptionType\":\"max\"}'; exit 0; fi\nread -r line\necho '{\"type\":\"control_response\",\"response\":{\"subtype\":\"success\",\"request_id\":\"req_1\",\"response\":{\"models\":[{\"value\":\"default\",\"resolvedModel\":\"claude-opus-4-1\",\"displayName\":\"Claude Opus 4.1\",\"supportedEffortLevels\":[\"low\",\"medium\",\"high\",\"max\"]}]}}}'\n",
+        );
+        write_exec(
+            &bin_dir.join("codex"),
+            "#!/bin/sh\nwhile IFS= read -r line; do\n  case \"$line\" in\n    *\"\\\"initialize\\\"\"*) echo '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"userAgent\":\"codex-mock\"}}' ;;\n    *account/read*) echo '{\"jsonrpc\":\"2.0\",\"id\":42,\"result\":{\"account\":{\"type\":\"chatgpt\",\"planType\":\"plus\"}}}' ;;\n    *\"\\\"id\\\":2\"*) echo '{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"data\":[{\"model\":\"gpt-5.4\",\"displayName\":\"GPT-5.4\",\"supportedReasoningEfforts\":[{\"reasoningEffort\":\"low\"},{\"reasoningEffort\":\"medium\"},{\"reasoningEffort\":\"high\"},{\"reasoningEffort\":\"xhigh\"}],\"defaultReasoningEffort\":\"high\",\"isDefault\":true}],\"nextCursor\":null}}' ; break ;;\n  esac\ndone\n",
+        );
+        write_exec(
+            &bin_dir.join("agy"),
+            "#!/bin/sh\nprintf 'gemini-4-neon-high\\tGemini 4 Neon (High)\\n'\n",
+        );
+
+        let cache = ModelDiscoveryCache::new_with_env(
+            Some(&data_dir),
+            Some(home_dir),
+            Some(bin_dir.display().to_string()),
+        );
+        let models = cache.subscription_models(&data_dir, &[], None).await;
+        let claude = models
+            .iter()
+            .find(|m| m.provider == "claude" && m.model == "claude-opus-4-1")
+            .expect("claude model");
+        assert_eq!(claude.account_id, "host:claude");
+        assert_eq!(claude.provider_label, "Claude");
+        assert_eq!(claude.efforts, vec!["low", "medium", "high", "max"]);
+        assert_eq!(claude.default_effort.as_deref(), Some("medium"));
+
+        let codex = models
+            .iter()
+            .find(|m| m.provider == "codex" && m.model == "gpt-5.4")
+            .expect("codex model");
+        assert_eq!(codex.account_id, "host:codex");
+        assert_eq!(codex.provider_label, "Codex");
+        assert_eq!(codex.efforts, vec!["low", "medium", "high", "xhigh"]);
+        assert_eq!(codex.default_effort.as_deref(), Some("high"));
+
+        let agy = models
+            .iter()
+            .find(|m| m.provider == "agy" && m.model == "gemini-4-neon-high")
+            .expect("agy model");
+        assert_eq!(agy.account_id, "host:agy");
+        assert_eq!(agy.provider_label, "Antigravity");
+        assert!(agy.efforts.is_empty());
+        assert!(agy.default_effort.is_none());
 
         let _ = fs::remove_dir_all(&root);
     }

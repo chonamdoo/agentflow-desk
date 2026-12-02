@@ -739,9 +739,16 @@ pub(crate) enum BotChatOrigin {
     },
 }
 
+#[derive(Clone, Default)]
+struct BotTurnModelOverride {
+    selection: Option<ChatTurnModel>,
+    effort: Option<String>,
+}
+
 #[derive(Clone)]
 pub(crate) struct BotChatTurn {
     pub(crate) model_selection: Option<ChatTurnModel>,
+    pub(crate) effort_override: Option<String>,
     bot: Value,
     conversation_id: String,
     message_id: String,
@@ -795,6 +802,7 @@ pub(crate) fn prepare_bot_chat_turn(
     };
     let turn = BotChatTurn {
         model_selection: None,
+        effort_override: None,
         bot,
         conversation_id: result["conversationId"]
             .as_str()
@@ -1533,20 +1541,27 @@ impl BotCliTurn {
         context: Option<String>,
         trace: InvocationTrace,
         origin: &BotChatOrigin,
-        selection: Option<ChatTurnModel>,
+        model_override: BotTurnModelOverride,
     ) -> Result<Self, CliTurnError> {
         let bot_id = bot["botId"].as_str().expect("stored bot id").to_owned();
         let bot_id_for_db = bot_id.clone();
+        let selection = model_override.selection;
+        let effort_override = model_override.effort;
         let explicit_subscription = selection.is_some();
-        let (provider, model, account_id, instructions, skill_events) =
+        let (provider, model, account_id, effort, instructions, skill_events) =
             run_db(&runtime.db, move |db| {
-                let (provider, model, account_id) = match selection {
+                let (provider, model, account_id, effort) = match selection {
                     Some(selected) => (
                         selected.provider,
                         Some(selected.model),
                         selected.account_id,
+                        selected.effort.or(effort_override),
                     ),
-                    None => resolve_bot_provider(db, &bot_id_for_db)?,
+                    None => {
+                        let (provider, model, account_id) =
+                            resolve_bot_provider(db, &bot_id_for_db)?;
+                        (provider, model, account_id, effort_override)
+                    }
                 };
                 let mut skill_events = Vec::new();
                 collect_pinned_skill_events_from_db(db, &bot_id_for_db, &mut skill_events);
@@ -1554,6 +1569,7 @@ impl BotCliTurn {
                     provider,
                     model,
                     account_id,
+                    effort,
                     db.get_bot_instructions_md(&bot_id_for_db)?,
                     skill_events,
                 ))
@@ -1569,7 +1585,7 @@ impl BotCliTurn {
                 provider,
                 model,
                 account_id,
-                effort: None,
+                effort,
                 profile_dir: None,
                 subscription_only: explicit_subscription,
                 context,
@@ -1603,7 +1619,10 @@ impl BotCliTurn {
             context,
             turn.trace.clone(),
             &turn.origin,
-            turn.model_selection.clone(),
+            BotTurnModelOverride {
+                selection: turn.model_selection.clone(),
+                effort: turn.effort_override.clone(),
+            },
         )
         .await
     }
@@ -2074,7 +2093,7 @@ async fn run_delegated_bot_turn(
         None,
         trace.clone(),
         &BotChatOrigin::Direct,
-        None,
+        BotTurnModelOverride::default(),
     )
     .await?;
     let mut delegated_events = Vec::new();
@@ -4883,6 +4902,7 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
 
         let turn = BotChatTurn {
             model_selection: None,
+            effort_override: None,
             bot: host,
             conversation_id: "conv-host".to_string(),
             message_id: "msg-1".to_string(),
@@ -6128,7 +6148,7 @@ done
             None,
             trace.clone(),
             &BotChatOrigin::Direct,
-            None,
+            BotTurnModelOverride::default(),
         )
         .await
         .expect("resolve direct bot cli");
@@ -6152,7 +6172,7 @@ done
                 context: None,
                 parent_invocation_id: "inv-parent".to_string(),
             },
-            None,
+            BotTurnModelOverride::default(),
         )
         .await
         .expect("resolve project bot cli");

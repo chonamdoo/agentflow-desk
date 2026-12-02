@@ -157,7 +157,6 @@ impl ProviderAdapter for CodexAdapter {
                 clear_vars_without_endpoint: &["OPENAI_BASE_URL"],
                 always_clear_vars: &["OPENAI_API_BASE"],
             },
-            isolated_subscription_profiles: true,
         },
         turn: TurnSpec {
             startup_timeout: StartupTimeout::CodexAppServer,

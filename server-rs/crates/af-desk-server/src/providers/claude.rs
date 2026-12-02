@@ -19,8 +19,8 @@ use crate::providers::{
     TurnRequest, TurnSpec, TurnTransport, UsageMode,
 };
 use crate::providers::drivers::{
-    frame_prompt, json_f64, json_i64, json_object_has_error_signal, non_empty_trimmed,
-    parse_json_values_fwd,
+    frame_prompt, is_safe_effort_token, json_f64, json_i64, json_object_has_error_signal,
+    non_empty_trimmed, parse_json_values_fwd,
 };
 use crate::session_runner::{
     CliUsageSnapshot, ParsedCliOutput, ToolProfile, TurnPermissionPolicy,
@@ -98,7 +98,6 @@ impl ProviderAdapter for ClaudeAdapter {
                 clear_vars_without_endpoint: &["ANTHROPIC_BASE_URL"],
                 always_clear_vars: &[],
             },
-            isolated_subscription_profiles: true,
         },
         turn: TurnSpec {
             startup_timeout: StartupTimeout::Standard,
@@ -195,8 +194,11 @@ impl TurnLauncher for ClaudeAdapter {
             args.push(m.to_string());
         }
         if let Some(e) = clean_effort {
-            args.push("--effort".to_string());
-            args.push(e.to_string());
+            let norm_effort = e.to_ascii_lowercase();
+            if is_safe_effort_token(&norm_effort) {
+                args.push("--effort".to_string());
+                args.push(norm_effort);
+            }
         }
         args.extend(self.permission_plan(request.permission));
         match request.isolation {

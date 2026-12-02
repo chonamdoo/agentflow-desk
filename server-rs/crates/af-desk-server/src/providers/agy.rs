@@ -93,7 +93,6 @@ impl ProviderAdapter for AgyAdapter {
                 clear_vars_without_endpoint: &["GOOGLE_GEMINI_BASE_URL", "GEMINI_API_BASE"],
                 always_clear_vars: &[],
             },
-            isolated_subscription_profiles: false,
         },
         turn: TurnSpec {
             startup_timeout: StartupTimeout::Standard,

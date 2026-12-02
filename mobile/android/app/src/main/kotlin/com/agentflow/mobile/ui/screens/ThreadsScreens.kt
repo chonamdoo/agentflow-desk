@@ -29,10 +29,8 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
@@ -55,8 +53,10 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.agentflow.mobile.core.agui.AgUiConnectionStatus
 import com.agentflow.mobile.core.agui.AgUiRole
 import com.agentflow.mobile.core.agui.AgUiStreamState
+import com.agentflow.mobile.core.designsystem.components.AgentFlowModalBottomSheet
 import com.agentflow.mobile.core.designsystem.components.AuthorityEntry
 import com.agentflow.mobile.core.designsystem.components.AuthoritySummaryCard
+import com.agentflow.mobile.core.designsystem.components.sheetScrollBarrier
 import com.agentflow.mobile.core.designsystem.components.BackHeader
 import com.agentflow.mobile.core.designsystem.components.BandedFrame
 import com.agentflow.mobile.core.designsystem.components.BotProseCard
@@ -602,15 +602,11 @@ fun BotThreadScreen(
 
     if (sheetForm != null) {
         val values = rememberGenUiFormValues(sheetForm.id, sheetForm.payload.fields)
-        ModalBottomSheet(
-            onDismissRequest = { sheetFormId = null },
-            sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
-            containerColor = tokens.s3,
-            shape = RoundedCornerShape(topStart = AgentFlowRadius.sheetTop, topEnd = AgentFlowRadius.sheetTop),
-        ) {
+        AgentFlowModalBottomSheet(onDismissRequest = { sheetFormId = null }) {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .sheetScrollBarrier()
                     .verticalScroll(rememberScrollState())
                     .navigationBarsPadding()
                     .imePadding()

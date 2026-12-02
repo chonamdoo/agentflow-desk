@@ -2609,6 +2609,7 @@ async fn run_session_bot_handoff(
     });
     let (payload, bot_turn) = run_db(&runtime.db, move |db| {
         let selected = db.turn_subscription_model(&session_id, &turn_id)?;
+        let turn_effort = db.turn_effort_patch(&session_id, &turn_id)?;
         let (response, mut bot_turn) = prepare_bot_chat_turn(
             db,
             &bot_id,
@@ -2625,6 +2626,11 @@ async fn run_session_bot_handoff(
         )?;
         if let Some(turn) = &mut bot_turn {
             turn.model_selection = selected;
+            if turn.model_selection.is_none()
+                && let af_desk_db::write_sessions::TurnEffortPatch::Set(effort) = turn_effort
+            {
+                turn.effort_override = Some(effort);
+            }
         }
         Ok((response, bot_turn))
     })

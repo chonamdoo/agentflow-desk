@@ -304,6 +304,7 @@ public struct SettingsView: View {
             }
         }
         .presentationDetents([.medium])
+        .presentationContentInteraction(.scrolls)
         .presentationCornerRadius(AgentFlowRadius.xl2)
     }
 

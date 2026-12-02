@@ -73,6 +73,77 @@ class HostFeatureRepositoriesTest {
     }
 
     @Test
+    fun composersDecodeAgyAndEffortsAndForwardSelectedEffortInModelSelection() = runTest {
+        val json = NetworkModule.provideJson()
+        MockWebServer().use { server ->
+            val models = """{"models":[
+                {"accountId":"host:codex","provider":"codex","providerLabel":"Codex","model":"gpt-5.4","label":"Codex · GPT-5.4","efforts":["low","medium","high","xhigh"],"defaultEffort":"high"},
+                {"accountId":"host:agy","provider":"agy","providerLabel":"Antigravity","model":"gemini-4-neon-high","label":"Antigravity · Gemini 4 Neon (High)"}
+            ]}"""
+            listOf(
+                models,
+                """{"ok":true,"conversationId":"conv"}""",
+                models,
+                """{"status":"sent"}""",
+                models,
+                """{"status":"running","sessionId":"orch-1"}""",
+                """{"status":"running","sessionId":"orch-1"}""",
+            ).forEach {
+                server.enqueue(MockResponse().setBody(it))
+            }
+            val registry = ActiveHostRegistry().apply { update(server.url("/").toString().trimEnd('/'), "test-token") }
+            val client = NetworkModule.provideOkHttpClient(DynamicHostInterceptor(registry))
+            val api = NetworkModule.provideApiService(NetworkModule.provideRetrofit(client, json))
+            val botRepo = BotChatRepositoryImpl(FakeHostRepository(), api)
+            val sessionRepo = ProjectSessionRepositoryImpl(FakeHostRepository(), api)
+            val homeRepo = QuickInstructionRepositoryImpl(FakeHostRepository(), api)
+
+            val botModels = botRepo.loadModels("b").getOrThrow()
+            assertEquals(2, botModels.size)
+            assertEquals("Codex", botModels[0].providerLabel)
+            assertEquals(listOf("low", "medium", "high", "xhigh"), botModels[0].efforts)
+            assertEquals("high", botModels[0].defaultEffort)
+            assertEquals("agy", botModels[1].provider)
+            assertEquals("Antigravity", botModels[1].providerLabel)
+            assertTrue(botModels[1].efforts.isEmpty())
+
+            botRepo.sendMessage("b", "Hello", selection = botModels[0].withEffort("xhigh")).getOrThrow()
+            val sessionModels = sessionRepo.loadModels("s").getOrThrow()
+            sessionRepo.sendMessage("s", "Hello", sessionModels[1]).getOrThrow()
+            val homeModels = homeRepo.loadModels("orch-1").getOrThrow()
+            homeRepo.send("orch-1", "Home prompt", homeModels[0].withEffort("low")).getOrThrow()
+            homeRepo.send("orch-1", "Reset effort", homeModels[0].withEffort(null)).getOrThrow()
+
+            assertEquals("/api/bots/b/chat-models", server.takeRequest().path)
+            val botSend = json.parseToJsonElement(server.takeRequest().body.readUtf8()).jsonObject
+            assertEquals(
+                json.parseToJsonElement("""{"accountId":"host:codex","model":"gpt-5.4","effort":"xhigh"}"""),
+                botSend["modelSelection"],
+            )
+
+            assertEquals("/api/sessions/s/chat-models", server.takeRequest().path)
+            val sessionSend = json.parseToJsonElement(server.takeRequest().body.readUtf8()).jsonObject
+            assertEquals(
+                json.parseToJsonElement("""{"accountId":"host:agy","model":"gemini-4-neon-high"}"""),
+                sessionSend["modelSelection"],
+            )
+
+            assertEquals("/api/sessions/orch-1/chat-models", server.takeRequest().path)
+            val homeSend = json.parseToJsonElement(server.takeRequest().body.readUtf8()).jsonObject
+            assertEquals(
+                json.parseToJsonElement("""{"accountId":"host:codex","model":"gpt-5.4","effort":"low"}"""),
+                homeSend["modelSelection"],
+            )
+
+            val resetSend = json.parseToJsonElement(server.takeRequest().body.readUtf8()).jsonObject
+            assertEquals(
+                json.parseToJsonElement("""{"accountId":"host:codex","model":"gpt-5.4","effort":null}"""),
+                resetSend["modelSelection"],
+            )
+        }
+    }
+
+    @Test
     fun quickInstructionResolvesHomeSessionLoadsHistoryModelsAndForwardsModelSelection() = runTest {
         val json = NetworkModule.provideJson()
         MockWebServer().use { server ->

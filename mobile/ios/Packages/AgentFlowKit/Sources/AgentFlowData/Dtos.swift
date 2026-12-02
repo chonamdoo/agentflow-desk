@@ -481,10 +481,34 @@ struct ComposerCatalogDTO: Decodable {
 public struct ComposerSelectionDTO: Encodable, Sendable {
     let accountId: String
     let model: String
+    let effort: String?
+    let clearEffort: Bool
+
+    private enum CodingKeys: String, CodingKey {
+        case accountId
+        case model
+        case effort
+    }
 
     init(_ selected: ComposerModel) {
         accountId = selected.accountId
         model = selected.model
+        let normalized = selected.effort?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        effort = (normalized?.isEmpty == false) ? normalized : nil
+        clearEffort = selected.clearEffort
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(accountId, forKey: .accountId)
+        try container.encode(model, forKey: .model)
+        if let effort {
+            try container.encode(effort, forKey: .effort)
+        } else if clearEffort {
+            try container.encodeNil(forKey: .effort)
+        }
     }
 }
 

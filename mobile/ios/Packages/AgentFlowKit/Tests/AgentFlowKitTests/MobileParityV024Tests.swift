@@ -1083,4 +1083,41 @@ final class MobileParityV024Tests: XCTestCase {
         XCTAssertNotNil(botComposer.body)
         XCTAssertNotNil(picker.body)
     }
+
+    func testComposerModelFormattersGroupProvidersAndResolveEffortLabels() {
+        XCTAssertEqual(ComposerModelFormatters.providerDisplayName("agy", providerLabel: "Server Label"), "Server Label")
+        XCTAssertEqual(ComposerModelFormatters.providerDisplayName("claude"), "Claude")
+        XCTAssertEqual(ComposerModelFormatters.providerDisplayName("codex"), "Codex")
+        XCTAssertEqual(ComposerModelFormatters.providerDisplayName("agy"), "Antigravity")
+        XCTAssertEqual(ComposerModelFormatters.providerDisplayName("antigravity"), "Antigravity")
+
+        XCTAssertEqual(ComposerModelFormatters.effortLabelKo(nil), "기본")
+        XCTAssertEqual(ComposerModelFormatters.effortLabelKo("low"), "낮음")
+        XCTAssertEqual(ComposerModelFormatters.effortLabelKo("medium"), "보통")
+        XCTAssertEqual(ComposerModelFormatters.effortLabelKo("high"), "높음")
+        XCTAssertEqual(ComposerModelFormatters.effortLabelKo("xhigh"), "매우 높음")
+        XCTAssertEqual(ComposerModelFormatters.effortLabelKo("max"), "최대")
+
+        let agy = ComposerModel(accountId: "host:agy", provider: "agy", model: "gemini-4-neon-high", label: "Antigravity · Gemini 4", providerLabel: "Antigravity")
+        let codex = ComposerModel(accountId: "host:codex", provider: "codex", model: "gpt-5.4", label: "Codex · GPT-5.4", providerLabel: "Codex", efforts: ["low", "medium", "high"], defaultEffort: "medium")
+        let claude = ComposerModel(accountId: "host:claude", provider: "claude", model: "claude-opus-4-1", label: "Claude · Opus 4.1", providerLabel: "Claude", efforts: ["low", "high", "max"], defaultEffort: "high")
+
+        let grouped = ComposerModelFormatters.groupedByProvider([agy, codex, claude])
+        XCTAssertEqual(grouped.map(\.provider), ["claude", "codex", "agy"])
+
+        let resolvedDefault = ComposerModelFormatters.resolvedSelection(option: codex, current: nil)
+        XCTAssertEqual(resolvedDefault.effort, "medium")
+        let resolvedPreserved = ComposerModelFormatters.resolvedSelection(option: codex, current: codex.withEffort("high"))
+        XCTAssertEqual(resolvedPreserved.effort, "high")
+        XCTAssertTrue(ComposerModelFormatters.matchesModel(resolvedPreserved, codex))
+        let resolvedAgy = ComposerModelFormatters.resolvedSelection(option: agy, current: resolvedPreserved)
+        XCTAssertNil(resolvedAgy.effort)
+        XCTAssertFalse(resolvedAgy.clearEffort)
+
+        let stale = codex.withEffort("xhigh")
+        let reconciled = ComposerModelFormatters.reconcileSelection(stale, catalog: [codex])
+        XCTAssertNotNil(reconciled)
+        XCTAssertNil(reconciled?.effort)
+        XCTAssertEqual(reconciled?.clearEffort, true)
+    }
 }
