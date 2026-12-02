@@ -436,12 +436,16 @@ data class ChatModelOption(
     val provider: String,
     val model: String,
     val label: String,
+    val providerLabel: String? = null,
     val efforts: List<String> = emptyList(),
     val defaultEffort: String? = null,
     val effort: String? = null,
+    val clearEffort: Boolean = false,
 ) {
-    fun withEffort(selectedEffort: String?): ChatModelOption =
-        copy(effort = selectedEffort?.trim()?.lowercase()?.takeIf { it.isNotEmpty() })
+    fun withEffort(selectedEffort: String?): ChatModelOption {
+        val cleaned = selectedEffort?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
+        return copy(effort = cleaned, clearEffort = cleaned == null)
+    }
 }
 
 data class DeskSnapshot(

@@ -68,24 +68,44 @@ async fn dispatch_session_turn_action(
     action: String,
     body: Value,
 ) -> Result<Value, DbError> {
+    let is_control = matches!(action.as_str(), "interrupt" | "stop" | "compact");
     let selection = if action == "messages" {
         ctx.chat_model_selection(&body).await?
     } else {
         None
     };
-    if action == "messages" && selection.is_none() {
-        let _ = ctx.chat_turn_effort(&body)?;
-    }
+    let effort_patch = if !is_control && selection.is_none() {
+        let has_effort = body.get("effort").is_some()
+            || body
+                .get("input")
+                .and_then(|v| v.get("effort"))
+                .is_some();
+        if has_effort {
+            let sid_lookup = sid.clone();
+            let current = run_db(ctx.db, move |db| db.get_session(&sid_lookup)).await?;
+            ctx.validate_default_turn_effort(&body, &current.provider, current.model.as_deref())?
+        } else {
+            af_desk_db::write_sessions::TurnEffortPatch::Unchanged
+        }
+    } else {
+        af_desk_db::write_sessions::TurnEffortPatch::Unchanged
+    };
     let lock = ctx.state.session_lock(&sid);
     let _guard = lock.lock().await;
 
-    if matches!(action.as_str(), "interrupt" | "stop" | "compact") {
+    if is_control {
         cancel_active_turn(ctx.state, &sid);
     }
     let act = action.clone();
     let sid_c = sid.clone();
     let (val, spawn_info) = run_db(ctx.db, move |db| {
-        let val = db.append_session_turn_with_model(&sid_c, &act, &body, selection.as_ref())?;
+        let val = db.append_session_turn_with_model(
+            &sid_c,
+            &act,
+            &body,
+            selection.as_ref(),
+            &effort_patch,
+        )?;
         let is_duplicate = val.get("duplicate").and_then(Value::as_bool) == Some(true);
         if !is_duplicate
             && !matches!(act.as_str(), "interrupt" | "stop" | "compact")
@@ -174,6 +194,9 @@ pub async fn handle(
             Ok(v) => v,
             Err(r) => return Some(*r),
         };
+        if let Err(err) = ctx.validate_session_create_effort(&body) {
+            return Some(db_error_response(err, &b1));
+        }
         let data_dir = ctx.data_dir.to_path_buf();
         let body_create = body.clone();
         let created_res = run_db(ctx.db, move |db| {

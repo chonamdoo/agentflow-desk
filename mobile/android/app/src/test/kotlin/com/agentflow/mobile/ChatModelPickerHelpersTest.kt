@@ -4,14 +4,18 @@ import com.agentflow.mobile.core.model.ChatModelOption
 import com.agentflow.mobile.ui.components.formatEffortLabelKo
 import com.agentflow.mobile.ui.components.formatProviderDisplayName
 import com.agentflow.mobile.ui.components.groupModelsByProvider
+import com.agentflow.mobile.ui.components.reconcileSelectedModelWithCatalog
 import com.agentflow.mobile.ui.components.resolveModelSelectionWithEffort
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class ChatModelPickerHelpersTest {
     @Test
-    fun providerNamesAndKoreanEffortLabelsMapCleanly() {
+    fun providerNamesPreferServerLabelAndKoreanEffortLabelsMapCleanly() {
+        assertEquals("Server Label", formatProviderDisplayName("agy", "Server Label"))
         assertEquals("Claude", formatProviderDisplayName("claude"))
         assertEquals("Codex", formatProviderDisplayName("codex"))
         assertEquals("Antigravity", formatProviderDisplayName("agy"))
@@ -28,9 +32,9 @@ class ChatModelPickerHelpersTest {
 
     @Test
     fun groupModelsByProviderOrdersClaudeCodexAgyDeterministically() {
-        val agy = ChatModelOption("host:agy", "agy", "gemini-4-neon-high", "Antigravity · Gemini 4")
-        val codex = ChatModelOption("host:codex", "codex", "gpt-5.4", "Codex · GPT-5.4", listOf("low", "high"), "high")
-        val claude = ChatModelOption("host:claude", "claude", "claude-opus-4-1", "Claude · Opus 4.1", listOf("low", "medium", "high", "max"), "medium")
+        val agy = ChatModelOption("host:agy", "agy", "gemini-4-neon-high", "Antigravity · Gemini 4", providerLabel = "Antigravity")
+        val codex = ChatModelOption("host:codex", "codex", "gpt-5.4", "Codex · GPT-5.4", providerLabel = "Codex", efforts = listOf("low", "high"), defaultEffort = "high")
+        val claude = ChatModelOption("host:claude", "claude", "claude-opus-4-1", "Claude · Opus 4.1", providerLabel = "Claude", efforts = listOf("low", "medium", "high", "max"), defaultEffort = "medium")
 
         val grouped = groupModelsByProvider(listOf(agy, codex, claude))
         assertEquals(listOf("claude", "codex", "agy"), grouped.map { it.first })
@@ -40,7 +44,7 @@ class ChatModelPickerHelpersTest {
     }
 
     @Test
-    fun resolveModelSelectionWithEffortPreservesOrFallsBackToDefault() {
+    fun resolveModelSelectionWithEffortAndReconcileStaleEffort() {
         val codex = ChatModelOption(
             accountId = "host:codex",
             provider = "codex",
@@ -59,5 +63,11 @@ class ChatModelPickerHelpersTest {
         assertEquals("medium", resolveModelSelectionWithEffort(codex, null).effort)
         assertEquals("high", resolveModelSelectionWithEffort(codex, codex.withEffort("high")).effort)
         assertNull(resolveModelSelectionWithEffort(agy, codex.withEffort("high")).effort)
+
+        val stale = codex.withEffort("xhigh")
+        val reconciled = reconcileSelectedModelWithCatalog(stale, listOf(codex))
+        assertNotNull(reconciled)
+        assertNull(reconciled?.effort)
+        assertTrue(reconciled?.clearEffort == true)
     }
 }

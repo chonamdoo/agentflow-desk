@@ -4,13 +4,23 @@ import com.agentflow.mobile.core.model.ChatModelOption
 import com.agentflow.mobile.core.network.dto.ChatModelSelectionDto
 import com.agentflow.mobile.core.network.dto.ChatModelsResponseDto
 import com.agentflow.mobile.domain.repository.UnauthorizedSessionException
+import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonPrimitive
 import retrofit2.Response
 
-internal fun ChatModelOption.toSelectionDto() = ChatModelSelectionDto(
-    accountId = accountId,
-    model = model,
-    effort = effort?.trim()?.lowercase()?.takeIf { it.isNotEmpty() },
-)
+internal fun ChatModelOption.toSelectionDto(): ChatModelSelectionDto {
+    val cleaned = effort?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
+    val effortJson = when {
+        cleaned != null -> JsonPrimitive(cleaned)
+        clearEffort -> JsonNull
+        else -> null
+    }
+    return ChatModelSelectionDto(
+        accountId = accountId,
+        model = model,
+        effort = effortJson,
+    )
+}
 
 internal fun Response<ChatModelsResponseDto>.chatModels(): List<ChatModelOption> {
     if (code() == 401) throw UnauthorizedSessionException()

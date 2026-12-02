@@ -138,38 +138,56 @@ final class LiveRepositoryContractTests: XCTestCase {
 
     func testComposerCatalogDecodesAgyAndEffortsAndForwardsEffortSelection() async throws {
         let (repo, _) = try await makeRepository()
+        var homeCallIndex = 0
         MockDeskURLProtocol.configure { request in
             let url = try XCTUnwrap(request.url)
             if url.path.hasSuffix("/chat-models") {
                 let payload = """
                 {"models":[
-                    {"accountId":"host:codex","provider":"codex","model":"gpt-5.4","label":"Codex · GPT-5.4","efforts":["low","medium","high","xhigh"],"defaultEffort":"high"},
-                    {"accountId":"host:agy","provider":"agy","model":"gemini-4-neon-high","label":"Antigravity · Gemini 4 Neon (High)"}
+                    {"accountId":"host:codex","provider":"codex","providerLabel":"Codex","model":"gpt-5.4","label":"Codex · GPT-5.4","efforts":["low","medium","high","xhigh"],"defaultEffort":"high"},
+                    {"accountId":"host:agy","provider":"agy","providerLabel":"Antigravity","model":"gemini-4-neon-high","label":"Antigravity · Gemini 4 Neon (High)"}
                 ]}
                 """
                 return (try self.response(url), Data(payload.utf8))
             }
             let body = try XCTUnwrap(JSONSerialization.jsonObject(with: self.readBody(request)) as? [String: Any])
-            let selection = try XCTUnwrap(body["modelSelection"] as? [String: String])
+            let selection = try XCTUnwrap(body["modelSelection"] as? [String: Any])
             if url.path == "/api/bots/bot-1/messages" {
-                XCTAssertEqual(selection, ["accountId": "host:codex", "model": "gpt-5.4", "effort": "xhigh"])
+                XCTAssertEqual(selection["accountId"] as? String, "host:codex")
+                XCTAssertEqual(selection["model"] as? String, "gpt-5.4")
+                XCTAssertEqual(selection["effort"] as? String, "xhigh")
             } else if url.path == "/api/sessions/s1/messages" {
-                XCTAssertEqual(selection, ["accountId": "host:agy", "model": "gemini-4-neon-high"])
+                XCTAssertEqual(selection["accountId"] as? String, "host:agy")
+                XCTAssertEqual(selection["model"] as? String, "gemini-4-neon-high")
+                XCTAssertNil(selection["effort"])
             } else if url.path == "/api/orchestration/orchestrator/messages" {
-                XCTAssertEqual(selection, ["accountId": "host:codex", "model": "gpt-5.4", "effort": "low"])
+                homeCallIndex += 1
+                XCTAssertEqual(selection["accountId"] as? String, "host:codex")
+                XCTAssertEqual(selection["model"] as? String, "gpt-5.4")
+                if homeCallIndex == 1 {
+                    XCTAssertEqual(selection["effort"] as? String, "low")
+                } else {
+                    XCTAssertTrue(selection["effort"] is NSNull)
+                }
+            } else {
+                XCTFail("Unexpected path: \(url.path)")
             }
             return (try self.response(url, 201), Data(#"{"conversationId":"thread","sessionId":"orch-1","status":"sent"}"#.utf8))
         }
         let models = try await repo.fetchComposerModels(for: .bot("bot-1"))
         XCTAssertEqual(models.count, 2)
+        XCTAssertEqual(models[0].providerLabel, "Codex")
         XCTAssertEqual(models[0].efforts, ["low", "medium", "high", "xhigh"])
         XCTAssertEqual(models[0].defaultEffort, "high")
         XCTAssertEqual(models[1].provider, "agy")
+        XCTAssertEqual(models[1].providerLabel, "Antigravity")
         XCTAssertTrue(models[1].efforts.isEmpty)
 
         _ = try await repo.sendBotPrompt(botId: "bot-1", prompt: "hello", model: models[0].withEffort("xhigh"))
         _ = try await repo.sendSessionMessage(sessionId: "s1", text: "hello", model: models[1])
         _ = try await repo.sendOrchestratorPrompt("hello", model: models[0].withEffort("low"))
+        _ = try await repo.sendOrchestratorPrompt("reset", model: models[0].withEffort(nil))
+        XCTAssertEqual(homeCallIndex, 2)
     }
 
     func testBotComposerSendsAnOrdinaryChatMessage() async throws {

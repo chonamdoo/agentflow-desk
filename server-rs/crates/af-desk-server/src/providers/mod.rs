@@ -289,7 +289,6 @@ pub struct AccountEnvSpec {
     pub subscription_env_removals: &'static [&'static str],
     pub isolated_only_subscription_removals: &'static [&'static str],
     pub api_key: ApiKeyEnv,
-    pub isolated_subscription_profiles: bool,
 }
 
 impl AccountEnvSpec {

@@ -1963,15 +1963,30 @@ async fn snapshot_refresh_models_and_codex_session_model_effort_end_to_end() {
         .iter()
         .find(|entry| entry["accountId"] == "host:codex")
         .expect("host:codex entry");
+    assert_eq!(codex_host["providerLabel"], "Codex");
     assert_eq!(codex_host["efforts"], json!(["low", "medium", "high"]));
     assert_eq!(codex_host["defaultEffort"], "medium");
     assert!(
         host_models.iter().any(|entry| {
             entry["provider"] == "agy"
+                && entry["providerLabel"] == "Antigravity"
                 && entry["accountId"] == agy_account["id"]
                 && entry["model"] == "agy-model"
         })
     );
+    let (status, error) = http_req(
+        port,
+        Method::POST,
+        &messages_path,
+        Some(json!({
+            "content": "agy effort rejected",
+            "modelSelection": {"accountId": agy_account["id"], "model": "agy-model", "effort": "high"}
+        })),
+    )
+    .await
+    .unwrap();
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(error["error"]["code"], "invalid_effort");
     let (status, error) = http_req(
         port,
         Method::POST,
@@ -2123,6 +2138,26 @@ async fn snapshot_refresh_models_and_codex_session_model_effort_end_to_end() {
     .unwrap();
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert_eq!(err["error"]["code"], "invalid_effort");
+    let (status, err) = http_req(
+        port,
+        Method::POST,
+        &format!("{session_path}/steer"),
+        Some(json!({"input":{"text":"unsafe steer effort"},"effort":"bad;x"})),
+    )
+    .await
+    .unwrap();
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(err["error"]["code"], "invalid_effort");
+    let (status, err) = http_req(
+        port,
+        Method::POST,
+        "/api/sessions",
+        Some(json!({"provider":"codex","model":"gpt-5.4","effort":"bad;x","cwd":repo_dir.display().to_string()})),
+    )
+    .await
+    .unwrap();
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(err["error"]["code"], "invalid_effort");
     let call_count = fs::read_to_string(&calls_log).unwrap().lines().count();
     let session_selected = json!({"accountId":subscription_id,"model":"gpt-5.4","effort":"medium"});
     let (status, _) = http_req(
@@ -2151,6 +2186,31 @@ async fn snapshot_refresh_models_and_codex_session_model_effort_end_to_end() {
     );
 
     let call_count = fs::read_to_string(&calls_log).unwrap().lines().count();
+    let clear_effort_selected = json!({"accountId":subscription_id,"model":"gpt-5.4","effort": Value::Null});
+    let (status, _) = http_req(
+        port,
+        Method::POST,
+        &format!("{session_path}/messages"),
+        Some(json!({"input":{"text":"reset effort to default"},"modelSelection":clear_effort_selected})),
+    )
+    .await
+    .unwrap();
+    assert_eq!(status, StatusCode::OK);
+    let result = wait_for_session_idle(port, &sid, 3).await;
+    assert!(result["session"]["effort"].is_null());
+    assert!(
+        fs::read_to_string(&calls_log)
+            .unwrap()
+            .lines()
+            .skip(call_count)
+            .any(|args| {
+                args.contains("-m gpt-5.4")
+                    && !args.contains("model_reasoning_effort=")
+                    && args.starts_with("profile=paid apiKey= ")
+            })
+    );
+
+    let call_count = fs::read_to_string(&calls_log).unwrap().lines().count();
     let mention_selected = json!({"accountId":subscription_id,"model":"gpt-5.4","effort":"high"});
     let (status, _) = http_req(
         port,
@@ -2161,7 +2221,7 @@ async fn snapshot_refresh_models_and_codex_session_model_effort_end_to_end() {
     .await
     .unwrap();
     assert_eq!(status, StatusCode::OK);
-    let result = wait_for_session_idle(port, &sid, 3).await;
+    let result = wait_for_session_idle(port, &sid, 4).await;
     assert!(
         result["items"].as_array().unwrap().last().unwrap()["item"]["text"]
             .as_str()

@@ -68,6 +68,7 @@ pub(crate) struct SubscriptionModel {
     pub host_default: bool,
     pub account_id: String,
     pub provider: String,
+    pub provider_label: String,
     pub model: String,
     pub label: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -678,6 +679,7 @@ impl ModelDiscoveryCache {
                     host_default: account.is_none(),
                     account_id: account_id.to_owned(),
                     provider: provider_id.to_owned(),
+                    provider_label: provider.descriptor().display_name.to_owned(),
                     model: model.to_owned(),
                     label: format!("{account_label} · {name}"),
                     efforts,
@@ -685,6 +687,40 @@ impl ModelDiscoveryCache {
                 })
             })
             .collect()
+    }
+
+    pub(crate) fn cached_model_efforts(
+        &self,
+        provider: SupportedProvider,
+        model_id: Option<&str>,
+    ) -> Option<Vec<String>> {
+        let entry = self.get_cached(provider.id())?;
+        if entry.status != "live" || entry.models.is_empty() {
+            return None;
+        }
+        let target = model_id
+            .map(str::trim)
+            .filter(|m| !m.is_empty() && !m.eq_ignore_ascii_case("default"));
+        let matched = match target {
+            Some(wanted) => entry.models.iter().find(|m| {
+                m["resolvedId"].as_str() == Some(wanted) || m["id"].as_str() == Some(wanted)
+            }),
+            None => entry
+                .models
+                .iter()
+                .find(|m| m["isDefault"].as_bool() == Some(true))
+                .or_else(|| entry.models.first()),
+        }?;
+        let efforts = matched
+            .get("efforts")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| non_empty_str(Some(v)).map(ToString::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+        Some(efforts)
     }
 
     /// Builds non-blocking `runner.providers` entries for `GET /api/snapshot` from installed binaries and cached live state.
@@ -1578,6 +1614,7 @@ mod tests {
             .find(|m| m.provider == "claude" && m.model == "claude-opus-4-1")
             .expect("claude model");
         assert_eq!(claude.account_id, "host:claude");
+        assert_eq!(claude.provider_label, "Claude");
         assert_eq!(claude.efforts, vec!["low", "medium", "high", "max"]);
         assert_eq!(claude.default_effort.as_deref(), Some("medium"));
 
@@ -1586,6 +1623,7 @@ mod tests {
             .find(|m| m.provider == "codex" && m.model == "gpt-5.4")
             .expect("codex model");
         assert_eq!(codex.account_id, "host:codex");
+        assert_eq!(codex.provider_label, "Codex");
         assert_eq!(codex.efforts, vec!["low", "medium", "high", "xhigh"]);
         assert_eq!(codex.default_effort.as_deref(), Some("high"));
 
@@ -1594,6 +1632,7 @@ mod tests {
             .find(|m| m.provider == "agy" && m.model == "gemini-4-neon-high")
             .expect("agy model");
         assert_eq!(agy.account_id, "host:agy");
+        assert_eq!(agy.provider_label, "Antigravity");
         assert!(agy.efforts.is_empty());
         assert!(agy.default_effort.is_none());
 

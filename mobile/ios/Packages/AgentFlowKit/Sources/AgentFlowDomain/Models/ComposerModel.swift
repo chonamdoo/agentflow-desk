@@ -1,15 +1,18 @@
 public struct ComposerModel: Decodable, Hashable, Sendable {
     public let accountId: String
     public let provider: String
+    public let providerLabel: String?
     public let model: String
     public let label: String
     public let efforts: [String]
     public let defaultEffort: String?
     public let effort: String?
+    public let clearEffort: Bool
 
     private enum CodingKeys: String, CodingKey {
         case accountId
         case provider
+        case providerLabel
         case model
         case label
         case efforts
@@ -22,28 +25,34 @@ public struct ComposerModel: Decodable, Hashable, Sendable {
         provider: String,
         model: String,
         label: String,
+        providerLabel: String? = nil,
         efforts: [String] = [],
         defaultEffort: String? = nil,
-        effort: String? = nil
+        effort: String? = nil,
+        clearEffort: Bool = false
     ) {
         self.accountId = accountId
         self.provider = provider
+        self.providerLabel = providerLabel
         self.model = model
         self.label = label
         self.efforts = efforts
         self.defaultEffort = defaultEffort
         self.effort = effort
+        self.clearEffort = clearEffort
     }
 
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         accountId = try container.decode(String.self, forKey: .accountId)
         provider = try container.decode(String.self, forKey: .provider)
+        providerLabel = try container.decodeIfPresent(String.self, forKey: .providerLabel)
         model = try container.decode(String.self, forKey: .model)
         label = try container.decode(String.self, forKey: .label)
         efforts = try container.decodeIfPresent([String].self, forKey: .efforts) ?? []
         defaultEffort = try container.decodeIfPresent(String.self, forKey: .defaultEffort)
         effort = try container.decodeIfPresent(String.self, forKey: .effort)
+        clearEffort = false
     }
 
     public func withEffort(_ selectedEffort: String?) -> ComposerModel {
@@ -56,9 +65,25 @@ public struct ComposerModel: Decodable, Hashable, Sendable {
             provider: provider,
             model: model,
             label: label,
+            providerLabel: providerLabel,
             efforts: efforts,
             defaultEffort: defaultEffort,
-            effort: cleaned
+            effort: cleaned,
+            clearEffort: cleaned == nil
+        )
+    }
+
+    public func preservingDefaultEffortState() -> ComposerModel {
+        ComposerModel(
+            accountId: accountId,
+            provider: provider,
+            model: model,
+            label: label,
+            providerLabel: providerLabel,
+            efforts: efforts,
+            defaultEffort: defaultEffort,
+            effort: nil,
+            clearEffort: false
         )
     }
 }

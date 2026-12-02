@@ -17,6 +17,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -48,13 +49,18 @@ import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.core.model.ChatModelOption
 
-internal fun formatProviderDisplayName(provider: String): String =
-    when (provider.trim().lowercase()) {
+internal fun formatProviderDisplayName(provider: String, providerLabel: String? = null): String {
+    val fromServer = providerLabel?.trim()?.takeIf { it.isNotEmpty() }
+    if (fromServer != null) {
+        return fromServer
+    }
+    return when (provider.trim().lowercase()) {
         "claude", "claude-code" -> "Claude"
         "codex" -> "Codex"
         "agy", "antigravity" -> "Antigravity"
         else -> provider.trim().ifEmpty { "기타" }
     }
+}
 
 internal fun formatEffortLabelKo(effort: String?): String =
     when (effort?.trim()?.lowercase().orEmpty()) {
@@ -75,7 +81,7 @@ internal fun formatEffortCaptionKo(effort: String?): String =
         "high" -> "깊은 추론으로 정확도를 높입니다"
         "xhigh" -> "복잡한 문제에 더 오래 생각합니다"
         "max" -> "가장 높은 수준으로 추론합니다"
-        else -> "선택한 노력 수준을 적용합니다"
+        else -> "선택한 추론 강도를 적용합니다"
     }
 
 internal fun groupModelsByProvider(
@@ -98,7 +104,7 @@ internal fun resolveModelSelectionWithEffort(
     currentSelected: ChatModelOption?,
 ): ChatModelOption {
     if (option.efforts.isEmpty()) {
-        return option.withEffort(null)
+        return option.copy(effort = null, clearEffort = false)
     }
     val preserved = currentSelected
         ?.takeIf { it.accountId == option.accountId && it.model == option.model }
@@ -109,7 +115,28 @@ internal fun resolveModelSelectionWithEffort(
     }
     val fallback = option.defaultEffort
         ?.takeIf { candidate -> option.efforts.any { it.equals(candidate, ignoreCase = true) } }
-    return option.withEffort(fallback)
+    return if (fallback != null) {
+        option.withEffort(fallback)
+    } else {
+        option.copy(effort = null, clearEffort = false)
+    }
+}
+
+internal fun reconcileSelectedModelWithCatalog(
+    selected: ChatModelOption?,
+    catalog: List<ChatModelOption>,
+): ChatModelOption? {
+    if (selected == null) {
+        return null
+    }
+    val matched = catalog.firstOrNull {
+        it.accountId == selected.accountId && it.model == selected.model
+    } ?: return selected
+    val validEffort = selected.effort
+        ?.takeIf { candidate -> matched.efforts.any { it.equals(candidate, ignoreCase = true) } }
+    val shouldClear = validEffort == null && (selected.clearEffort || selected.effort != null)
+    val reconciled = matched.copy(effort = validEffort, clearEffort = shouldClear)
+    return reconciled.takeIf { it != selected }
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -192,7 +219,7 @@ internal fun ChatModelPicker(
                         if (chipEnabled) {
                             Modifier.clickable(
                                 role = Role.Button,
-                                onClickLabel = "노력 수준 선택",
+                                onClickLabel = "추론 강도 선택",
                                 onClick = { effortSheetOpen = true },
                             )
                         } else {
@@ -243,7 +270,12 @@ internal fun ChatModelPicker(
         var result by remember(threadId) { mutableStateOf<Result<List<ChatModelOption>>?>(null) }
         LaunchedEffect(threadId, reloadNonce) {
             result = null
-            result = onLoad(threadId)
+            val loaded = onLoad(threadId)
+            result = loaded
+            val choices = loaded.getOrNull()
+            if (choices != null) {
+                reconcileSelectedModelWithCatalog(selected, choices)?.let(onSelect)
+            }
         }
         AgentFlowModalBottomSheet(onDismissRequest = { open = false }) {
             Column(
@@ -262,7 +294,12 @@ internal fun ChatModelPicker(
                     } else {
                         choices.firstOrNull {
                             it.accountId == selected.accountId && it.model == selected.model
-                        }?.copy(effort = selected.effort) ?: selected
+                        }?.let { matched ->
+                            val validEffort = selected.effort?.takeIf { candidate ->
+                                matched.efforts.any { it.equals(candidate, ignoreCase = true) }
+                            }
+                            matched.copy(effort = validEffort, clearEffort = selected.clearEffort)
+                        } ?: selected
                     }
                 }
                 LazyColumn(
@@ -358,9 +395,13 @@ internal fun ChatModelPicker(
                         }
                         else -> {
                             groupedChoices.forEach { (provider, providerModels) ->
+                                val groupTitle = formatProviderDisplayName(
+                                    provider = provider,
+                                    providerLabel = providerModels.firstOrNull()?.providerLabel,
+                                )
                                 item(key = "header-$provider") {
                                     ProviderSectionHeader(
-                                        title = formatProviderDisplayName(provider),
+                                        title = groupTitle,
                                         count = providerModels.size,
                                     )
                                 }
@@ -370,12 +411,15 @@ internal fun ChatModelPicker(
                                 ) { option ->
                                     val isSelected = selected?.accountId == option.accountId &&
                                         selected?.model == option.model
-                                    val providerName = formatProviderDisplayName(option.provider)
+                                    val providerName = formatProviderDisplayName(
+                                        provider = option.provider,
+                                        providerLabel = option.providerLabel,
+                                    )
                                     val caption = when {
                                         isSelected && !selected?.effort.isNullOrBlank() ->
-                                            "$providerName · 노력: ${formatEffortLabelKo(selected?.effort)}"
+                                            "$providerName · 추론 강도: ${formatEffortLabelKo(selected?.effort)}"
                                         option.efforts.isNotEmpty() ->
-                                            "$providerName · 노력 선택 가능"
+                                            "$providerName · 추론 강도 선택 가능"
                                         else -> providerName
                                     }
                                     ModelOptionCard(
@@ -403,7 +447,7 @@ internal fun ChatModelPicker(
                     .fillMaxWidth()
                     .navigationBarsPadding(),
             ) {
-                SheetHeaderBar(title = "노력 수준", onClose = { effortSheetOpen = false })
+                SheetHeaderBar(title = "추론 강도", onClose = { effortSheetOpen = false })
                 HorizontalDivider(thickness = 1.dp, color = tokens.line)
                 LazyColumn(
                     modifier = Modifier
@@ -423,6 +467,7 @@ internal fun ChatModelPicker(
                             title = "기본",
                             caption = formatEffortCaptionKo(null),
                             isSelected = selected.effort == null,
+                            selectionRole = Role.RadioButton,
                             onClick = {
                                 onSelect(selected.withEffort(null))
                                 effortSheetOpen = false
@@ -435,6 +480,7 @@ internal fun ChatModelPicker(
                             title = formatEffortLabelKo(effort),
                             caption = formatEffortCaptionKo(effort),
                             isSelected = isSelected,
+                            selectionRole = Role.RadioButton,
                             onClick = {
                                 onSelect(selected.withEffort(effort))
                                 effortSheetOpen = false
@@ -523,7 +569,7 @@ private fun EffortSelectorSection(
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         Text(
-            text = "노력 수준",
+            text = "추론 강도",
             style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
             color = tokens.fg2,
         )
@@ -543,25 +589,36 @@ private fun EffortSelectorSection(
                 }
                 Box(
                     modifier = Modifier
-                        .heightIn(min = 34.dp)
+                        .heightIn(min = 44.dp)
                         .clip(pillShape)
-                        .background(if (isSelected) tokens.action else tokens.s2, pillShape)
-                        .border(
-                            1.dp,
-                            if (isSelected) tokens.action else tokens.line2,
-                            pillShape,
-                        )
-                        .clickable(role = Role.Button) { onSelectEffort(choice) }
-                        .padding(horizontal = 12.dp, vertical = 6.dp),
+                        .selectable(
+                            selected = isSelected,
+                            role = Role.RadioButton,
+                            onClick = { onSelectEffort(choice) },
+                        ),
                     contentAlignment = Alignment.Center,
                 ) {
-                    Text(
-                        text = formatEffortLabelKo(choice),
-                        style = MaterialTheme.typography.labelLarge,
-                        color = if (isSelected) tokens.actionInk else tokens.fg2,
-                        maxLines = 1,
-                        softWrap = false,
-                    )
+                    Box(
+                        modifier = Modifier
+                            .heightIn(min = 34.dp)
+                            .clip(pillShape)
+                            .background(if (isSelected) tokens.action else tokens.s2, pillShape)
+                            .border(
+                                1.dp,
+                                if (isSelected) tokens.action else tokens.line2,
+                                pillShape,
+                            )
+                            .padding(horizontal = 12.dp, vertical = 6.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            text = formatEffortLabelKo(choice),
+                            style = MaterialTheme.typography.labelLarge,
+                            color = if (isSelected) tokens.actionInk else tokens.fg2,
+                            maxLines = 1,
+                            softWrap = false,
+                        )
+                    }
                 }
             }
         }
@@ -573,6 +630,7 @@ private fun ModelOptionCard(
     title: String,
     caption: String,
     isSelected: Boolean,
+    selectionRole: Role = Role.Button,
     onClick: () -> Unit,
 ) {
     val tokens = AgentFlowTokens.colors
@@ -588,7 +646,11 @@ private fun ModelOptionCard(
                 color = if (isSelected) tokens.ember.copy(alpha = 0.55f) else tokens.line,
                 shape = cardShape,
             )
-            .clickable(role = Role.Button, onClick = onClick)
+            .selectable(
+                selected = isSelected,
+                role = selectionRole,
+                onClick = onClick,
+            )
             .padding(horizontal = 14.dp, vertical = 10.dp),
         horizontalArrangement = Arrangement.spacedBy(12.dp),
         verticalAlignment = Alignment.CenterVertically,

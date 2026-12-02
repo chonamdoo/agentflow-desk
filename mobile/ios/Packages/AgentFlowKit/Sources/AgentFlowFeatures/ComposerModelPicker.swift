@@ -3,7 +3,11 @@ import AgentFlowDomain
 import SwiftUI
 
 enum ComposerModelFormatters {
-    static func providerDisplayName(_ provider: String) -> String {
+    static func providerDisplayName(_ provider: String, providerLabel: String? = nil) -> String {
+        if let serverLabel = providerLabel?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !serverLabel.isEmpty {
+            return serverLabel
+        }
         switch provider.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
         case "claude", "claude-code":
             return "Claude"
@@ -51,7 +55,7 @@ enum ComposerModelFormatters {
         case "max":
             return "가장 높은 수준으로 추론합니다"
         default:
-            return "선택한 노력 수준을 적용합니다"
+            return "선택한 추론 강도를 적용합니다"
         }
     }
 
@@ -74,7 +78,7 @@ enum ComposerModelFormatters {
 
     static func resolvedSelection(option: ComposerModel, current: ComposerModel?) -> ComposerModel {
         guard !option.efforts.isEmpty else {
-            return option.withEffort(nil)
+            return option.preservingDefaultEffortState()
         }
         if let current,
            current.accountId == option.accountId,
@@ -87,7 +91,32 @@ enum ComposerModelFormatters {
            option.efforts.contains(where: { $0.caseInsensitiveCompare(defaultEffort) == .orderedSame }) {
             return option.withEffort(defaultEffort)
         }
-        return option.withEffort(nil)
+        return option.preservingDefaultEffortState()
+    }
+
+    static func reconcileSelection(_ selection: ComposerModel?, catalog: [ComposerModel]) -> ComposerModel? {
+        guard let selection else { return nil }
+        guard let matched = catalog.first(where: { matchesModel(selection, $0) }) else {
+            return nil
+        }
+        let validEffort = selection.effort.flatMap { candidate in
+            matched.efforts.contains(where: { $0.caseInsensitiveCompare(candidate) == .orderedSame })
+                ? candidate
+                : nil
+        }
+        let shouldClear = validEffort == nil && (selection.clearEffort || selection.effort != nil)
+        let reconciled = ComposerModel(
+            accountId: matched.accountId,
+            provider: matched.provider,
+            model: matched.model,
+            label: matched.label,
+            providerLabel: matched.providerLabel,
+            efforts: matched.efforts,
+            defaultEffort: matched.defaultEffort,
+            effort: validEffort,
+            clearEffort: shouldClear
+        )
+        return reconciled == selection ? nil : reconciled
     }
 
     static func matchesModel(_ lhs: ComposerModel?, _ rhs: ComposerModel) -> Bool {
@@ -173,7 +202,7 @@ struct ComposerModelPicker: View {
                     .contentShape(Capsule(style: .continuous))
                 }
                 .buttonStyle(TactilePillButtonStyle())
-                .accessibilityLabel("노력 수준")
+                .accessibilityLabel("추론 강도")
                 .accessibilityValue(effortTitle)
                 .accessibilityIdentifier("composer-effort-chip")
             }
@@ -192,7 +221,11 @@ struct ComposerModelPicker: View {
             .presentationCornerRadius(AgentFlowRadius.xl2)
             .task {
                 do {
-                    models = try await repository.fetchComposerModels(for: target)
+                    let loaded = try await repository.fetchComposerModels(for: target)
+                    models = loaded
+                    if let reconciled = ComposerModelFormatters.reconcileSelection(selection, catalog: loaded) {
+                        selection = reconciled
+                    }
                 } catch DomainError.serverRefused(let code, _) where code == "http_404" {
                     models = []
                 } catch {
@@ -232,7 +265,22 @@ private struct ComposerModelSheet: View {
     private var activeModelWithEfforts: ComposerModel? {
         guard let selection else { return nil }
         if let matched = models?.first(where: { ComposerModelFormatters.matchesModel(selection, $0) }) {
-            let hydrated = matched.withEffort(selection.effort)
+            let validEffort = selection.effort.flatMap { candidate in
+                matched.efforts.contains(where: { $0.caseInsensitiveCompare(candidate) == .orderedSame })
+                    ? candidate
+                    : nil
+            }
+            let hydrated = ComposerModel(
+                accountId: matched.accountId,
+                provider: matched.provider,
+                model: matched.model,
+                label: matched.label,
+                providerLabel: matched.providerLabel,
+                efforts: matched.efforts,
+                defaultEffort: matched.defaultEffort,
+                effort: validEffort,
+                clearEffort: selection.clearEffort
+            )
             return hydrated.efforts.isEmpty ? nil : hydrated
         }
         return selection.efforts.isEmpty ? nil : selection
@@ -272,20 +320,27 @@ private struct ComposerModelSheet: View {
                                 .agentFlowCard(cornerRadius: AgentFlowRadius.lg)
                         }
                         ForEach(ComposerModelFormatters.groupedByProvider(models), id: \.provider) { group in
+                            let groupTitle = ComposerModelFormatters.providerDisplayName(
+                                group.provider,
+                                providerLabel: group.models.first?.providerLabel
+                            )
                             providerHeader(
-                                title: ComposerModelFormatters.providerDisplayName(group.provider),
+                                title: groupTitle,
                                 count: group.models.count,
                                 palette: palette
                             )
                             ForEach(group.models, id: \.self) { model in
                                 let isSelected = ComposerModelFormatters.matchesModel(selection, model)
-                                let providerName = ComposerModelFormatters.providerDisplayName(model.provider)
+                                let providerName = ComposerModelFormatters.providerDisplayName(
+                                    model.provider,
+                                    providerLabel: model.providerLabel
+                                )
                                 let subtitle: String = {
                                     if isSelected, let chosen = selection?.effort, !chosen.isEmpty {
-                                        return "\(providerName) · 노력: \(ComposerModelFormatters.effortLabelKo(chosen))"
+                                        return "\(providerName) · 추론 강도: \(ComposerModelFormatters.effortLabelKo(chosen))"
                                     }
                                     if !model.efforts.isEmpty {
-                                        return "\(providerName) · 노력 선택 가능"
+                                        return "\(providerName) · 추론 강도 선택 가능"
                                     }
                                     return providerName
                                 }()
@@ -350,7 +405,7 @@ private struct ComposerModelSheet: View {
         let shape = RoundedRectangle(cornerRadius: AgentFlowRadius.lg, style: .continuous)
         let choices: [String?] = [nil] + active.efforts
         return VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
-            Text("노력 수준")
+            Text("추론 강도")
                 .font(AgentFlowFont.xxs.weight(.semibold))
                 .foregroundStyle(palette.fg2)
             ScrollView(.horizontal, showsIndicators: false) {
@@ -378,8 +433,11 @@ private struct ComposerModelSheet: View {
                                     Capsule(style: .continuous)
                                         .strokeBorder(isSelected ? palette.action : palette.line2, lineWidth: 1)
                                 )
+                                .frame(minHeight: 44)
+                                .contentShape(Capsule(style: .continuous))
                         }
                         .buttonStyle(TactilePillButtonStyle())
+                        .accessibilityAddTraits(isSelected ? .isSelected : [])
                     }
                 }
             }
@@ -429,6 +487,7 @@ private struct ComposerModelSheet: View {
             .contentShape(shape)
         }
         .buttonStyle(TactileCardButtonStyle())
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
     }
 }
 
@@ -485,6 +544,7 @@ private struct ComposerEffortSheet: View {
                             .contentShape(shape)
                         }
                         .buttonStyle(TactileCardButtonStyle())
+                        .accessibilityAddTraits(isSelected ? .isSelected : [])
                     }
                 }
                 .padding(.horizontal, AgentFlowSpace.u4)
@@ -493,7 +553,7 @@ private struct ComposerEffortSheet: View {
             }
             .scrollBounceBehavior(.basedOnSize)
             .screenBackground(palette)
-            .navigationTitle("노력 수준")
+            .navigationTitle("추론 강도")
             #if os(iOS)
             .navigationBarTitleDisplayMode(.inline)
             #endif

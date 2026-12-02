@@ -64,7 +64,42 @@ fn json_text(value: Option<&Value>) -> Option<String> {
     })
 }
 
-#[derive(Clone, serde::Deserialize, serde::Serialize)]
+fn is_false(flag: &bool) -> bool {
+    !*flag
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(tag = "kind", content = "value", rename_all = "camelCase")]
+pub enum TurnEffortPatch {
+    #[default]
+    Unchanged,
+    Clear,
+    Set(String),
+}
+
+impl TurnEffortPatch {
+    fn apply(&self, conn: &Connection, session_id: &str) -> Result<(), DbError> {
+        match self {
+            Self::Unchanged => Ok(()),
+            Self::Clear => {
+                conn.execute(
+                    "UPDATE sessions SET effort = NULL WHERE id = ?1",
+                    params![session_id],
+                )?;
+                Ok(())
+            }
+            Self::Set(effort) => {
+                conn.execute(
+                    "UPDATE sessions SET effort = ?2 WHERE id = ?1",
+                    params![session_id, effort],
+                )?;
+                Ok(())
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ChatTurnModel {
     pub provider: String,
@@ -72,20 +107,35 @@ pub struct ChatTurnModel {
     pub account_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub clear_effort: bool,
 }
 
 impl ChatTurnModel {
     fn apply(&self, conn: &Connection, session_id: &str) -> Result<(), DbError> {
+        let clear_flag: i64 = if self.effort.is_none() && self.clear_effort {
+            1
+        } else {
+            0
+        };
         conn.execute(
             "UPDATE sessions SET
                 resume_token = CASE WHEN provider = ?2 AND account_id IS ?3 THEN resume_token END,
                 effort = CASE
                     WHEN ?5 IS NOT NULL THEN ?5
+                    WHEN ?6 = 1 THEN NULL
                     WHEN provider = ?2 AND model = ?4 THEN effort
                     ELSE NULL
                 END,
                 provider = ?2, account_id = ?3, model = ?4 WHERE id = ?1",
-            params![session_id, self.provider, self.account_id, self.model, self.effort],
+            params![
+                session_id,
+                self.provider,
+                self.account_id,
+                self.model,
+                self.effort,
+                clear_flag
+            ],
         )?;
         Ok(())
     }
@@ -104,14 +154,14 @@ fn turn_model_on_conn(
     Ok(raw.as_deref().map(serde_json::from_str).transpose()?)
 }
 
-fn turn_effort_on_conn(
+fn turn_effort_patch_on_conn(
     conn: &Connection,
     session_id: &str,
     turn_id: &str,
-) -> Result<Option<String>, DbError> {
+) -> Result<TurnEffortPatch, DbError> {
     let raw: Option<String> = conn
         .query_row(
-            "SELECT json_extract(data, '$.turnEffort') FROM items
+            "SELECT json_extract(data, '$.turnEffortPatch') FROM items
              WHERE session_id = ?1 AND turn_id = ?2 AND kind = 'user_message' ORDER BY position LIMIT 1",
             params![session_id, turn_id],
             |row| row.get(0),
@@ -119,16 +169,10 @@ fn turn_effort_on_conn(
         .optional()?
         .flatten();
     Ok(raw
-        .map(|s| s.trim().to_ascii_lowercase())
-        .filter(|s| !s.is_empty()))
-}
-
-fn extract_turn_effort(body: &Value) -> Option<String> {
-    body.get("effort")
-        .or_else(|| body.get("input").and_then(|v| v.get("effort")))
-        .and_then(Value::as_str)
-        .map(|s| s.trim().to_ascii_lowercase())
-        .filter(|s| !s.is_empty())
+        .as_deref()
+        .map(serde_json::from_str)
+        .transpose()?
+        .unwrap_or(TurnEffortPatch::Unchanged))
 }
 
 struct MutableSessionRow {
@@ -856,7 +900,13 @@ impl DeskDb {
         action: &str,
         body: &Value,
     ) -> Result<Value, DbError> {
-        self.append_session_turn_with_model(session_id, action, body, None)
+        self.append_session_turn_with_model(
+            session_id,
+            action,
+            body,
+            None,
+            &TurnEffortPatch::Unchanged,
+        )
     }
 
     pub fn turn_subscription_model(
@@ -867,12 +917,21 @@ impl DeskDb {
         self.with_conn(|conn| turn_model_on_conn(conn, session_id, turn_id))
     }
 
+    pub fn turn_effort_patch(
+        &self,
+        session_id: &str,
+        turn_id: &str,
+    ) -> Result<TurnEffortPatch, DbError> {
+        self.with_conn(|conn| turn_effort_patch_on_conn(conn, session_id, turn_id))
+    }
+
     pub fn append_session_turn_with_model(
         &self,
         session_id: &str,
         action: &str,
         body: &Value,
         selection: Option<&ChatTurnModel>,
+        effort_patch: &TurnEffortPatch,
     ) -> Result<Value, DbError> {
         let sid = session_id.to_string();
         let act = action.to_string();
@@ -1115,13 +1174,10 @@ impl DeskDb {
                     if !should_queue {
                         selected.apply(tx, &sid)?;
                     }
-                } else if let Some(turn_effort) = extract_turn_effort(&payload) {
-                    item_json["turnEffort"] = Value::String(turn_effort.clone());
+                } else if *effort_patch != TurnEffortPatch::Unchanged {
+                    item_json["turnEffortPatch"] = serde_json::to_value(effort_patch)?;
                     if !should_queue {
-                        tx.execute(
-                            "UPDATE sessions SET effort = ?2 WHERE id = ?1",
-                            params![sid, turn_effort],
-                        )?;
+                        effort_patch.apply(tx, &sid)?;
                     }
                 }
                 let data_json = serde_json::to_string(&item_json)?;
@@ -1338,11 +1394,9 @@ impl DeskDb {
                 }
                 if let Some(selected) = turn_model_on_conn(tx, &sid, &trid)? {
                     selected.apply(tx, &sid)?;
-                } else if let Some(turn_effort) = turn_effort_on_conn(tx, &sid, &trid)? {
-                    tx.execute(
-                        "UPDATE sessions SET effort = ?2 WHERE id = ?1",
-                        params![sid, turn_effort],
-                    )?;
+                } else {
+                    let patch = turn_effort_patch_on_conn(tx, &sid, &trid)?;
+                    patch.apply(tx, &sid)?;
                 }
                 let mut stmt = tx.prepare(
                     "SELECT id FROM items \
@@ -2841,6 +2895,7 @@ mod tests {
             model: "alpha".into(),
             account_id: Some("qa".into()),
             effort: None,
+            clear_effort: false,
         };
         let queued = db
             .append_session_turn_with_model(
@@ -2848,6 +2903,7 @@ mod tests {
                 "messages",
                 &json!({"text":"second"}),
                 Some(&selected),
+                &super::TurnEffortPatch::Unchanged,
             )
             .unwrap();
         assert_eq!(queued["status"], "queued");
@@ -2869,6 +2925,7 @@ mod tests {
             model: "gpt-5.4".into(),
             account_id: None,
             effort: Some("xhigh".into()),
+            clear_effort: false,
         };
         let queued_effort = db
             .append_session_turn_with_model(
@@ -2876,6 +2933,7 @@ mod tests {
                 "messages",
                 &json!({"text":"third"}),
                 Some(&with_effort),
+                &super::TurnEffortPatch::Unchanged,
             )
             .unwrap();
         assert_eq!(queued_effort["status"], "queued");
@@ -2890,12 +2948,61 @@ mod tests {
         assert_eq!(after_effort.model.as_deref(), Some("gpt-5.4"));
         assert_eq!(after_effort.effort.as_deref(), Some("xhigh"));
 
+        let same_model_unchanged = super::ChatTurnModel {
+            provider: "codex".into(),
+            model: "gpt-5.4".into(),
+            account_id: None,
+            effort: None,
+            clear_effort: false,
+        };
+        let queued_unchanged = db
+            .append_session_turn_with_model(
+                &session.id,
+                "messages",
+                &json!({"text":"keep effort"}),
+                Some(&same_model_unchanged),
+                &super::TurnEffortPatch::Unchanged,
+            )
+            .unwrap();
+        db.start_queued_session_turn(
+            &session.id,
+            queued_unchanged["threadId"].as_str().unwrap(),
+            queued_unchanged["turnId"].as_str().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(db.get_session(&session.id).unwrap().effort.as_deref(), Some("xhigh"));
+
+        let same_model_clear = super::ChatTurnModel {
+            provider: "codex".into(),
+            model: "gpt-5.4".into(),
+            account_id: None,
+            effort: None,
+            clear_effort: true,
+        };
+        let queued_clear = db
+            .append_session_turn_with_model(
+                &session.id,
+                "messages",
+                &json!({"text":"reset effort"}),
+                Some(&same_model_clear),
+                &super::TurnEffortPatch::Unchanged,
+            )
+            .unwrap();
+        db.start_queued_session_turn(
+            &session.id,
+            queued_clear["threadId"].as_str().unwrap(),
+            queued_clear["turnId"].as_str().unwrap(),
+        )
+        .unwrap();
+        assert!(db.get_session(&session.id).unwrap().effort.is_none());
+
         let queued_default_effort = db
             .append_session_turn_with_model(
                 &session.id,
                 "messages",
-                &json!({"text":"fourth","effort":"low"}),
+                &json!({"text":"fourth"}),
                 None,
+                &super::TurnEffortPatch::Set("low".into()),
             )
             .unwrap();
         assert_eq!(queued_default_effort["status"], "queued");
@@ -2907,6 +3014,23 @@ mod tests {
         .unwrap();
         let after_default_effort = db.get_session(&session.id).unwrap();
         assert_eq!(after_default_effort.effort.as_deref(), Some("low"));
+
+        let queued_default_clear = db
+            .append_session_turn_with_model(
+                &session.id,
+                "messages",
+                &json!({"text":"fifth"}),
+                None,
+                &super::TurnEffortPatch::Clear,
+            )
+            .unwrap();
+        db.start_queued_session_turn(
+            &session.id,
+            queued_default_clear["threadId"].as_str().unwrap(),
+            queued_default_clear["turnId"].as_str().unwrap(),
+        )
+        .unwrap();
+        assert!(db.get_session(&session.id).unwrap().effort.is_none());
     }
 
     #[test]

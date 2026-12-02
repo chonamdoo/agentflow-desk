@@ -1318,9 +1318,30 @@ async fn handle_bot_subroute(
                 Ok(selection) => selection,
                 Err(err) => return Some(db_error_response(err, &b1)),
             };
-            let effort_override = if selection.is_none() {
-                match ctx.chat_turn_effort(&body) {
-                    Ok(effort) => effort,
+            let effort_override = if selection.is_none()
+                && (body.get("effort").is_some()
+                    || body
+                        .get("input")
+                        .and_then(|v| v.get("effort"))
+                        .is_some())
+            {
+                let bid_lookup = bot_id.clone();
+                let (bot_provider, bot_model) = match run_db(ctx.db, move |db| {
+                    let (provider, model, _) =
+                        crate::bot_chat_runner::resolve_bot_provider(db, &bid_lookup)?;
+                    Ok((provider, model))
+                })
+                .await
+                {
+                    Ok(pair) => pair,
+                    Err(err) => return Some(db_error_response(err, &b1)),
+                };
+                match ctx.validate_default_turn_effort(&body, &bot_provider, bot_model.as_deref()) {
+                    Ok(af_desk_db::write_sessions::TurnEffortPatch::Set(effort)) => Some(effort),
+                    Ok(
+                        af_desk_db::write_sessions::TurnEffortPatch::Unchanged
+                        | af_desk_db::write_sessions::TurnEffortPatch::Clear,
+                    ) => None,
                     Err(err) => return Some(db_error_response(err, &b1)),
                 }
             } else {

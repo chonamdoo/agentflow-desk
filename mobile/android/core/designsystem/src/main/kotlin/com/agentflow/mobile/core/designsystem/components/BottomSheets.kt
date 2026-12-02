@@ -23,12 +23,12 @@ private object SheetScrollBarrierConnection : NestedScrollConnection {
         consumed: Offset,
         available: Offset,
         source: NestedScrollSource,
-    ): Offset = Offset(x = 0f, y = available.y)
+    ): Offset = if (available.y < 0f) Offset(x = 0f, y = available.y) else Offset.Zero
 
     override suspend fun onPostFling(
         consumed: Velocity,
         available: Velocity,
-    ): Velocity = Velocity(x = 0f, y = available.y)
+    ): Velocity = if (available.y < 0f) Velocity(x = 0f, y = available.y) else Velocity.Zero
 }
 
 fun Modifier.sheetScrollBarrier(): Modifier = nestedScroll(SheetScrollBarrierConnection)
