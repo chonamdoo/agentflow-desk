@@ -209,6 +209,7 @@ object AgUiEventParser {
             messageId = payload.optionalString("messageId") ?: return null,
             phase = phase,
             timestampEpochMs = timestamp,
+            contentRevision = payload["contentRevision"]?.takeIf { it !is JsonNull }?.jsonPrimitive?.longOrNull,
         )
     }
 

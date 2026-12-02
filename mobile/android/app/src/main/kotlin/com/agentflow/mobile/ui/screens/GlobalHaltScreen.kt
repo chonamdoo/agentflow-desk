@@ -53,7 +53,7 @@ fun GlobalHaltScreen(
     val active = state.estop.active
     ScreenList(modifier = modifier) {
         item { BackHeader(onBack = onBack, label = "뒤로") }
-        item { ScreenTitle(if (active) "전체 봇 멈춤 중" else "전체 봇 멈춤") }
+        item { ScreenTitle(if (active) "전체 정지 중" else "전체 정지") }
         if (!connected) {
             item { NoticeBox("데스크톱에 연결돼 있지 않습니다", "연결해야 멈춤 상태를 보내고 확인할 수 있습니다.") }
             return@ScreenList
@@ -95,7 +95,7 @@ fun GlobalHaltScreen(
                         )
                     }
                     Text(
-                        "전체 봇 멈춤 작동 중",
+                        "전체 정지 작동 중",
                         style = MaterialTheme.typography.titleMedium,
                         color = tokens.accessibleToneTextColor(StatusTone.FAILED),
                     )
@@ -133,7 +133,7 @@ fun GlobalHaltScreen(
         item {
             DsCard {
                 KeyValueRow("격리 등급", state.estop.containmentGrade)
-                KeyValueRow("상태", if (active) "전체 봇 멈춤" else "정상")
+                KeyValueRow("상태", if (active) "전체 정지" else "정상")
             }
         }
         state.errorMessage?.let { item { NoticeBox("처리하지 못했습니다", it, tone = NoticeTone.DANGER) } }
@@ -147,7 +147,7 @@ fun GlobalHaltScreen(
             }
             item {
                 DangerActionButton(
-                    "전체 봇 멈춤",
+                    "전체 정지",
                     onEngage,
                     Modifier.fillMaxWidth(),
                     enabled = !state.isSubmitting,
@@ -201,7 +201,7 @@ fun GlobalHaltScreen(
             item {
                 NoticeBox(
                     title = "안전 경계",
-                    body = "전체 봇 멈춤은 실행 중인 원장을 직접 고치지 않습니다. 개별 코딩 작업 중단은 데스크톱이나 터미널에서 수행합니다.",
+                    body = "전체 정지는 실행 중인 원장을 직접 고치지 않습니다. 개별 코딩 작업 중단은 데스크톱이나 터미널에서 수행합니다.",
                     icon = DsIcons.Info,
                     tone = NoticeTone.DANGER,
                 )

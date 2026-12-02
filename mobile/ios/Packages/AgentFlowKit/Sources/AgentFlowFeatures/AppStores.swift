@@ -64,9 +64,16 @@ public final class AppStores {
         do {
             let thread = try await botRepo.fetchBotMessages(botId: botId, conversationId: nil)
             dispatch(.botMessagesLoaded(botId: botId, thread: thread))
+        } catch let error as DomainError {
+            if case .serverRefused(let code, _) = error, code == "http_404" || code == "http_405" {
+                dispatch(.botMessagesFailed(botId: botId, message: Self.errorMessage(error), isNotFound: true))
+                return
+            }
+            notifyIfUnauthorized(error)
+            dispatch(.botMessagesFailed(botId: botId, message: Self.errorMessage(error), isNotFound: false))
         } catch {
             notifyIfUnauthorized(error)
-            dispatch(.botMessagesFailed(botId: botId, message: Self.errorMessage(error)))
+            dispatch(.botMessagesFailed(botId: botId, message: Self.errorMessage(error), isNotFound: false))
         }
     }
 

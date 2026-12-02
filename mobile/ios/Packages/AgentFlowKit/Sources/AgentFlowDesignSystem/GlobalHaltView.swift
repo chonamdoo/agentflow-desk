@@ -52,7 +52,7 @@ public struct GlobalHaltView: View {
                     tone: .failed,
                     icon: "info.circle",
                     title: "안전 경계",
-                    detail: "전체 봇 멈춤은 진행 중인 코딩 작업을 직접 끝내지 않습니다. 코딩 작업은 해당 프로젝트의 작업 상세에서 직접 끝내 주세요."
+                    detail: "전체 정지는 진행 중인 코딩 작업을 직접 끝내지 않습니다. 코딩 작업은 해당 프로젝트의 작업 상세에서 직접 끝내 주세요."
                 )
 
                 if state.statusKnown {
@@ -82,11 +82,11 @@ public struct GlobalHaltView: View {
             .padding(.bottom, AgentFlowLayout.scrollBottomClearance)
         }
         .background(palette.bg.ignoresSafeArea())
-        .navigationTitle("전체 봇 멈춤")
+        .navigationTitle("전체 정지")
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
         #endif
-        .confirmationDialog("전체 봇 멈춤을 해제할까요?", isPresented: $confirmingIntent, titleVisibility: .visible) {
+        .confirmationDialog("전체 정지를 해제할까요?", isPresented: $confirmingIntent, titleVisibility: .visible) {
             Button("멈춤 해제 진행") {
                 onIntent(.beginReleaseStep1)
                 onIntent(.advanceReleaseStep2)
@@ -99,7 +99,7 @@ public struct GlobalHaltView: View {
 
     private func unknownSection(palette: AgentFlowPalette) -> some View {
         VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
-            Text("전체 봇 멈춤 상태를 아직 모릅니다")
+            Text("전체 정지 상태를 아직 모릅니다")
                 .font(AgentFlowFont.h2)
                 .foregroundStyle(palette.fg)
             Text(state.errorMessage == nil ? "호스트에 상태를 묻는 중입니다." : "호스트가 응답하기 전에는 멈춤 여부를 알 수 없습니다. 연결을 확인하고 다시 시도해 주세요.")
@@ -124,7 +124,7 @@ public struct GlobalHaltView: View {
             }
             .font(AgentFlowFont.xxs.weight(.bold))
             .foregroundStyle(palette.failed)
-            Text("전체 봇 멈춤 중")
+            Text("전체 정지 중")
                 .font(AgentFlowFont.h2)
                 .foregroundStyle(palette.fg)
             Text("모든 봇 대화와 예약 실행, 외부 연결이 멈췄습니다. 대기 중이던 확인 요청은 모두 취소됐습니다.")
@@ -148,7 +148,7 @@ public struct GlobalHaltView: View {
 
     private func engageSection(palette: AgentFlowPalette) -> some View {
         VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
-            Text("전체 봇 멈춤은 모든 봇의 응답·예약 실행·외부 연결을 즉시 멈춥니다. 해제는 2단계 Face ID 확인을 거칩니다.")
+            Text("전체 정지는 모든 봇의 응답·예약 실행·외부 연결을 즉시 멈춥니다. 해제는 2단계 Face ID 확인을 거칩니다.")
                 .font(AgentFlowFont.body)
                 .foregroundStyle(palette.fg2)
             Text("사유 (기록용)")
@@ -167,7 +167,7 @@ public struct GlobalHaltView: View {
             } label: {
                 HStack {
                     Image(systemName: "stop.fill")
-                    Text(state.isSubmitting ? "멈춤 요청 중" : "전체 봇 멈춤")
+                    Text(state.isSubmitting ? "정지 요청 중" : "전체 정지")
                 }
                 .font(AgentFlowFont.ui.weight(.bold))
                 .foregroundStyle(.white)

@@ -530,7 +530,7 @@ class HostFeatureRepositoriesTest {
         }
         val repo = BotChatRepositoryImpl(FakeHostRepository(), api)
         val thread = repo.loadMessages("bot-coord").getOrThrow()
-        assertEquals(40, requestedLimit)
+        assertEquals(100, requestedLimit)
         assertTrue(requestedLimit in 1..100)
         assertEquals("conv_1", thread.conversationId)
         assertEquals(2, thread.messages.size)

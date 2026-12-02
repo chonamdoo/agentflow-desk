@@ -519,7 +519,7 @@ final class MobileWaveBTests: XCTestCase {
         XCTAssertEqual(domainErr.errorDescription, mappedRefusal)
 
         XCTAssertEqual(BoundedPaging.maxPageLimit, 100)
-        XCTAssertEqual(BoundedPaging.defaultMessagePageLimit, 40)
+        XCTAssertEqual(BoundedPaging.defaultMessagePageLimit, 100)
         XCTAssertEqual(BoundedPaging.clampLimit(nil), 50)
         XCTAssertEqual(BoundedPaging.clampLimit(0), 1)
         XCTAssertEqual(BoundedPaging.clampLimit(-5), 1)

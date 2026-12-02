@@ -336,6 +336,7 @@ sealed interface DeskRealtimeEvent {
         val messageId: String,
         val phase: String,
         override val timestampEpochMs: Long,
+        val contentRevision: Long? = null,
     ) : DeskRealtimeEvent
 
     @Immutable

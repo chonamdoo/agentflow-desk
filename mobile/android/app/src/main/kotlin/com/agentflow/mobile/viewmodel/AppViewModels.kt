@@ -447,8 +447,13 @@ class BotLiveViewModel @Inject constructor(
     private var historyJob: Job? = null
     private var attachedRunId: String? = null
     private var botGeneration = 0L
-    private val refreshedReplies = mutableSetOf<String>()
-    private val pendingReplies = mutableMapOf<String, String?>()
+    private data class PendingReplyRefresh(
+        val conversationId: String?,
+        val contentRevision: Long?,
+    )
+
+    private val refreshedReplies = mutableMapOf<String, Long?>()
+    private val pendingReplies = mutableMapOf<String, PendingReplyRefresh>()
     private var replyRefreshJob: Job? = null
     private val screenshotLoadSemaphore = Semaphore(BoundedPaging.MAX_CONCURRENT_MEDIA_LOADS)
     private val stagedHandoffDrafts = mutableMapOf<String, String>()
@@ -552,18 +557,65 @@ class BotLiveViewModel @Inject constructor(
         }
     }
 
-    private suspend fun loadHistory(botId: String, conversationId: String? = null, terminalIds: Set<String> = emptySet()) {
+    private fun isAlreadyRefreshed(messageId: String, contentRevision: Long?): Boolean {
+        if (messageId !in refreshedReplies) return false
+        val recorded = refreshedReplies[messageId]
+        if (contentRevision == null) return true
+        if (recorded == null) return contentRevision <= 0L
+        return contentRevision <= recorded
+    }
+
+    private fun recordRefreshed(messageId: String, contentRevision: Long?) {
+        val current = refreshedReplies[messageId]
+        val nextRevision = when {
+            current == null -> contentRevision
+            contentRevision == null -> current
+            else -> maxOf(current, contentRevision)
+        }
+        refreshedReplies[messageId] = nextRevision
+    }
+
+    private suspend fun loadHistory(
+        botId: String,
+        conversationId: String? = null,
+        terminalRevisions: Map<String, Long?> = emptyMap(),
+    ) {
         val generation = botGeneration
         val result = botChat.loadMessages(botId, conversationId)
         if (generation != botGeneration || mutableState.value.bot?.botId != botId) return
         result.onSuccess { thread ->
-            val incoming = thread.messages.filterNot { it.messageId in refreshedReplies }
+            val currentConvId = mutableState.value.conversationId?.takeIf { it.isNotBlank() }
+            val incomingConvId = thread.conversationId?.takeIf { it.isNotBlank() }
+            val conversationChanged = incomingConvId != null && currentConvId != null && incomingConvId != currentConvId
+            val isFullHistory = terminalRevisions.isEmpty()
+            val replaceConversation = isFullHistory && (conversationChanged || thread.messages.isEmpty())
+            if (replaceConversation) {
+                refreshedReplies.clear()
+            }
+            val incoming = if (replaceConversation) {
+                thread.messages
+            } else {
+                thread.messages.filterNot { isAlreadyRefreshed(it.messageId, it.contentRevision) }
+            }
             for (message in incoming) {
-                if (message.messageId in terminalIds) refreshedReplies.add(message.messageId)
+                if (message.messageId in terminalRevisions) {
+                    val targetRev = terminalRevisions[message.messageId]
+                    val messageRev = message.contentRevision
+                    val resolvedRev = when {
+                        messageRev == null -> targetRev
+                        targetRev == null -> messageRev
+                        else -> maxOf(messageRev, targetRev)
+                    }
+                    recordRefreshed(message.messageId, resolvedRev)
+                }
             }
             mutableState.value = BotLiveReducer.reduce(
                 mutableState.value,
-                BotLiveUiIntent.HistoryLoaded(if (terminalIds.isEmpty()) thread.conversationId else null, incoming),
+                BotLiveUiIntent.HistoryLoaded(
+                    conversationId = if (isFullHistory) thread.conversationId else null,
+                    messages = incoming,
+                    replaceConversation = replaceConversation,
+                ),
             ).state
         }.onFailure { error ->
             mutableState.value = BotLiveReducer.reduce(
@@ -575,16 +627,34 @@ class BotLiveViewModel @Inject constructor(
 
     private fun refreshReply(botId: String, event: DeskRealtimeEvent.BotChatMessageTerminal) {
         val messageId = event.messageId
-        if (messageId in refreshedReplies || messageId in pendingReplies) return
-        pendingReplies[messageId] = event.conversationId.takeIf { it.isNotBlank() }
+        if (isAlreadyRefreshed(messageId, event.contentRevision)) return
+        val existingPending = pendingReplies[messageId]
+        if (existingPending != null) {
+            val existingRev = existingPending.contentRevision
+            val incomingRev = event.contentRevision
+            if (incomingRev == null || (existingRev != null && incomingRev <= existingRev)) return
+        }
+        pendingReplies[messageId] = PendingReplyRefresh(
+            conversationId = event.conversationId.takeIf { it.isNotBlank() },
+            contentRevision = event.contentRevision,
+        )
         if (replyRefreshJob?.isActive == true) return
         val generation = botGeneration
         replyRefreshJob = viewModelScope.launch {
             while (generation == botGeneration && pendingReplies.isNotEmpty()) {
-                val conversationId = pendingReplies.values.first()
-                val batch = pendingReplies.filterValues { it == conversationId }.keys
+                val conversationId = pendingReplies.values.first().conversationId
+                val batch = pendingReplies
+                    .filterValues { it.conversationId == conversationId }
+                    .mapValues { it.value.contentRevision }
                 loadHistory(botId, conversationId, batch)
-                if (generation == botGeneration) pendingReplies.keys.removeAll(batch)
+                if (generation == botGeneration) {
+                    for ((id, requestedRev) in batch) {
+                        val latestPending = pendingReplies[id]
+                        if (latestPending != null && latestPending.contentRevision == requestedRev) {
+                            pendingReplies.remove(id)
+                        }
+                    }
+                }
             }
         }
     }
@@ -703,7 +773,8 @@ class BotLiveViewModel @Inject constructor(
             botChat.sendMessage(botId, trimmed, conversationId, composer.selectedModel, composer.attachments)
                 .onSuccess { result ->
                     if (generation != botGeneration) return@onSuccess
-                    val appended = listOfNotNull(result.userMessage, result.assistantMessage).filterNot { it.messageId in refreshedReplies }
+                    val appended = listOfNotNull(result.userMessage, result.assistantMessage)
+                        .filterNot { isAlreadyRefreshed(it.messageId, it.contentRevision) }
                     mutableState.value = BotLiveReducer.reduce(
                         mutableState.value,
                         BotLiveUiIntent.ChatMessagesAppended(

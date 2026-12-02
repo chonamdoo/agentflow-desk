@@ -257,6 +257,68 @@ class MobileParityViewModelsAndWorkingCardTest {
     }
 
     @Test
+    fun botLiveViewModelDedupsTerminalRepliesByMessageIdAndContentRevision() = runTest(mainDispatcher) {
+        val signals = MutableSharedFlow<AgUiStreamSignal>(extraBufferCapacity = 16)
+        val events = MutableSharedFlow<DeskRealtimeEvent>(extraBufferCapacity = 16)
+        val bot = sampleBot()
+        var activeContent = "초기 응답 v1"
+        var activeRevision = 1L
+        var loadCalls = 0
+        val repo = object : BotChatRepository by FakeBotChatRepo {
+            override suspend fun loadMessages(botId: String, conversationId: String?): Result<BotChatThread> {
+                loadCalls++
+                return Result.success(
+                    BotChatThread(
+                        conversationId = "conv",
+                        messages = listOf(
+                            BotChatMessage(
+                                messageId = "m-rev",
+                                conversationId = "conv",
+                                seq = 1,
+                                role = BotChatRole.ASSISTANT,
+                                content = activeContent,
+                                contentRevision = activeRevision,
+                            ),
+                        ),
+                    ),
+                )
+            }
+        }
+        val vm = BotLiveViewModel(
+            observeBotLiveRun = ObserveBotLiveRunUseCase(object : BotStreamRepository {
+                override fun observeBotStream(botId: String, runId: String?) = signals
+            }),
+            genUi = FakeGenUiRepo,
+            botChat = repo,
+            botBrowser = FakeBotBrowserRepo,
+            botOperations = FakeBotOpsRepo(),
+            deskRealtime = object : DeskRealtimeRepository {
+                override fun observeEvents(): Flow<DeskRealtimeEvent> = events
+            },
+        )
+        vm.attach(bot)
+        runCurrent()
+        assertEquals(1, loadCalls)
+
+        events.emit(DeskRealtimeEvent.BotChatMessageTerminal(bot.botId, "conv", "m-rev", "done", 100L, contentRevision = 1L))
+        runCurrent()
+        assertEquals(2, loadCalls)
+        assertEquals("초기 응답 v1", vm.state.value.chatMessages.single().content)
+
+        events.emit(DeskRealtimeEvent.BotChatMessageTerminal(bot.botId, "conv", "m-rev", "done", 101L, contentRevision = 1L))
+        runCurrent()
+        assertEquals(2, loadCalls)
+
+        activeContent = "수정된 응답 v2"
+        activeRevision = 2L
+        events.emit(DeskRealtimeEvent.BotChatMessageTerminal(bot.botId, "conv", "m-rev", "done", 102L, contentRevision = 2L))
+        runCurrent()
+        assertEquals(3, loadCalls)
+        assertEquals("수정된 응답 v2", vm.state.value.chatMessages.single().content)
+        assertEquals(2L, vm.state.value.chatMessages.single().contentRevision)
+    }
+
+    @Test
     fun botLiveViewModelAppliesWsHeartbeatsAndRejectsLateHeartbeatsAfterCompletion() = runTest(mainDispatcher) {
         val streamSignals = MutableSharedFlow<AgUiStreamSignal>(extraBufferCapacity = 16)
         val realtimeFlow = MutableSharedFlow<DeskRealtimeEvent>(extraBufferCapacity = 16)

@@ -881,7 +881,7 @@ final class MobileParityV024Tests: XCTestCase {
             .queryItems?
             .first(where: { $0.name == "limit" })?
             .value
-        XCTAssertEqual(limitParam, "40")
+        XCTAssertEqual(limitParam, "100")
         XCTAssertEqual(thread.conversationId, "conv-1")
         XCTAssertEqual(thread.messages.count, 2)
         XCTAssertEqual(thread.messages[0].role, .user)
@@ -1246,6 +1246,7 @@ final class MobileParityV024Tests: XCTestCase {
         XCTAssertEqual(store.state.chatMessagesByBotId["bot-1"]?.count, 2)
         XCTAssertEqual(store.state.chatMessagesByBotId["bot-1"]?.first { $0.messageId == "m-1" }?.content, "최종 수정본")
         XCTAssertNotNil(store.state.chatMessagesErrorByBotId["bot-1"])
+        XCTAssertNil(store.state.detailError)
 
         await AppStores.handleFetchBotMessagesEffect(
             botId: "bot-1",
@@ -1255,6 +1256,36 @@ final class MobileParityV024Tests: XCTestCase {
         )
         XCTAssertEqual(store.state.chatMessagesByBotId["bot-1"]?.count, 2)
         XCTAssertEqual(store.state.chatMessagesErrorByBotId["bot-1"], "HTTP 500")
+        XCTAssertEqual(store.state.detailError, "HTTP 500")
+
+        let conv2Message = BotChatMessage(
+            messageId: "m-conv2",
+            conversationId: "conv-2",
+            botId: "bot-1",
+            seq: 1,
+            role: .assistant,
+            content: "새 대화의 첫 응답입니다.",
+            contentRevision: 1
+        )
+        store.send(
+            .botMessagesLoaded(
+                botId: "bot-1",
+                thread: BotChatThread(conversationId: "conv-2", messages: [conv2Message])
+            )
+        )
+        XCTAssertNil(store.state.chatMessagesErrorByBotId["bot-1"])
+        XCTAssertNil(store.state.detailError)
+        XCTAssertEqual(store.state.chatConversationIdByBotId["bot-1"], "conv-2")
+        XCTAssertEqual(store.state.chatMessagesByBotId["bot-1"]?.map(\.messageId), ["m-conv2"])
+
+        store.send(
+            .botMessagesLoaded(
+                botId: "bot-1",
+                thread: BotChatThread(conversationId: nil, messages: [])
+            )
+        )
+        XCTAssertEqual(store.state.chatMessagesByBotId["bot-1"], [])
+        XCTAssertNil(store.state.chatConversationIdByBotId["bot-1"])
         XCTAssertEqual(UserFacingCopy.roomStateLabelKo("estopped"), "전체 정지")
     }
 }

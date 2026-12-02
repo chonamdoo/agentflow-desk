@@ -72,7 +72,7 @@ class TextFidelityAndDateValidatorTest {
     @Test
     fun boundedPagingClampsLimitsAndPages() {
         assertEquals(100, BoundedPaging.MAX_LIMIT)
-        assertEquals(40, BoundedPaging.DEFAULT_MESSAGE_LIMIT)
+        assertEquals(100, BoundedPaging.DEFAULT_MESSAGE_LIMIT)
         assertEquals(50, BoundedPaging.clampLimit(null))
         assertEquals(1, BoundedPaging.clampLimit(0))
         assertEquals(1, BoundedPaging.clampLimit(-10))

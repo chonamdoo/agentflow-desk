@@ -33,15 +33,15 @@ public enum CardState: String, CaseIterable, Codable, Sendable, Equatable, Hasha
         switch self {
         case .queued: return "대기 중"
         case .working: return "실행 중"
-        case .needsYou: return "확인 필요"
+        case .needsYou: return "사람 승인"
         case .blocked: return "막힘"
-        case .paused: return "멈춤"
+        case .paused: return "일시정지"
         case .readyToMerge: return "머지 준비"
         case .prOpen: return "PR 열림"
         case .merged: return "머지됨"
         case .aborting: return "중단 처리 중"
         case .cancelled: return "취소됨"
-        case .idle: return "준비됨"
+        case .idle: return "쉬는 중"
         }
     }
 
@@ -148,14 +148,14 @@ public enum BotCharacterState: String, CaseIterable, Codable, Sendable, Equatabl
     public var localizedLabelKo: String {
         switch self {
         case .working: return "실행 중"
-        case .needsYou: return "확인 필요"
+        case .needsYou: return "사람 승인"
         case .blocked: return "막힘"
         case .humanControl: return "직접 조작 중"
-        case .paused: return "멈춤"
+        case .paused: return "일시정지"
         case .readyToMerge: return "머지 준비"
         case .cancelled: return "취소됨"
-        case .estopped: return "전체 봇 멈춤"
-        case .idle: return "준비됨"
+        case .estopped: return "전체 정지"
+        case .idle: return "쉬는 중"
         }
     }
 }

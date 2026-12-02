@@ -488,4 +488,44 @@ class DomainUseCasesAndReducersTest {
         assertEquals(5L, state.room?.messages?.single()?.contentRevision)
         assertEquals("최신 룸 답변", state.room?.messages?.single()?.content)
     }
+
+    @Test
+    fun botLiveReducerResetsThreadOnConversationSwitchAndAuthoritativeEmpty() {
+        val conv1Msg = BotChatMessage(
+            messageId = "m1",
+            conversationId = "conv_1",
+            seq = 1,
+            role = BotChatRole.ASSISTANT,
+            content = "이전 대화 응답",
+            contentRevision = 5L,
+        )
+        val conv2Msg = BotChatMessage(
+            messageId = "m2",
+            conversationId = "conv_2",
+            seq = 1,
+            role = BotChatRole.ASSISTANT,
+            content = "새 대화 응답",
+            contentRevision = 1L,
+        )
+        var state = BotLiveReducer.reduce(
+            BotLiveUiState(),
+            BotLiveUiIntent.HistoryLoaded("conv_1", listOf(conv1Msg)),
+        ).state
+        assertEquals("conv_1", state.conversationId)
+        assertEquals(listOf("m1"), state.chatMessages.map { it.messageId })
+
+        state = BotLiveReducer.reduce(
+            state,
+            BotLiveUiIntent.HistoryLoaded("conv_2", listOf(conv2Msg)),
+        ).state
+        assertEquals("conv_2", state.conversationId)
+        assertEquals(listOf("m2"), state.chatMessages.map { it.messageId })
+
+        state = BotLiveReducer.reduce(
+            state,
+            BotLiveUiIntent.HistoryLoaded(null, emptyList(), replaceConversation = true),
+        ).state
+        assertNull(state.conversationId)
+        assertTrue(state.chatMessages.isEmpty())
+    }
 }

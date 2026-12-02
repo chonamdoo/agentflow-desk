@@ -359,7 +359,7 @@ public enum BotsIntent: Sendable, Equatable {
     case botAutomationsFailed(String)
     case loadBotMessages(botId: String)
     case botMessagesLoaded(botId: String, thread: BotChatThread)
-    case botMessagesFailed(botId: String, message: String)
+    case botMessagesFailed(botId: String, message: String, isNotFound: Bool = false)
     case deleteBot(botId: String)
     case botDeleted(botId: String)
     case botDeleteFailed(botId: String, message: String)
@@ -765,23 +765,56 @@ public struct BotsReducer: MviReducer {
             return ReduceResult(state: next)
 
         case .loadBotMessages(let botId):
-            next.chatMessagesErrorByBotId[botId] = nil
+            if let previousError = next.chatMessagesErrorByBotId.removeValue(forKey: botId),
+               next.detailError == previousError
+            {
+                next.detailError = nil
+            }
             return ReduceResult(state: next, effects: [.fetchBotMessages(botId: botId)])
 
         case .botMessagesLoaded(let botId, let thread):
-            next.chatMessagesByBotId[botId] = Self.mergeBotChatMessages(
-                existing: next.chatMessagesByBotId[botId] ?? [],
-                incoming: thread.messages
-            )
-            next.chatMessagesErrorByBotId[botId] = nil
-            if let conversationId = thread.conversationId, !conversationId.isEmpty {
-                next.chatConversationIdByBotId[botId] = conversationId
+            if let previousError = next.chatMessagesErrorByBotId.removeValue(forKey: botId),
+               next.detailError == previousError
+            {
+                next.detailError = nil
+            }
+            let incomingConvId = thread.conversationId.flatMap { raw -> String? in
+                let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                return trimmed.isEmpty ? nil : trimmed
+            }
+            let previousConvId = next.chatConversationIdByBotId[botId].flatMap { raw -> String? in
+                let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                return trimmed.isEmpty ? nil : trimmed
+            }
+            if thread.messages.isEmpty {
+                next.chatMessagesByBotId[botId] = []
+                next.chatConversationIdByBotId[botId] = incomingConvId
+            } else if let incomingConvId, let previousConvId, incomingConvId != previousConvId {
+                next.chatMessagesByBotId[botId] = Self.mergeBotChatMessages(
+                    existing: [],
+                    incoming: thread.messages
+                )
+                next.chatConversationIdByBotId[botId] = incomingConvId
+            } else {
+                next.chatMessagesByBotId[botId] = Self.mergeBotChatMessages(
+                    existing: next.chatMessagesByBotId[botId] ?? [],
+                    incoming: thread.messages
+                )
+                if let incomingConvId {
+                    next.chatConversationIdByBotId[botId] = incomingConvId
+                }
             }
             return ReduceResult(state: next)
 
-        case .botMessagesFailed(let botId, let message):
+        case .botMessagesFailed(let botId, let message, let isNotFound):
             next.chatMessagesErrorByBotId[botId] = message
-            next.detailError = message
+            if isNotFound {
+                if next.chatMessagesByBotId[botId] == nil {
+                    next.chatMessagesByBotId[botId] = []
+                }
+            } else {
+                next.detailError = message
+            }
             return ReduceResult(state: next)
 
         case .deleteBot(let botId):
@@ -808,7 +841,11 @@ public struct BotsReducer: MviReducer {
             next.automationsByBotId[botId] = nil
             next.chatMessagesByBotId[botId] = nil
             next.chatConversationIdByBotId[botId] = nil
-            next.chatMessagesErrorByBotId[botId] = nil
+            if let previousError = next.chatMessagesErrorByBotId.removeValue(forKey: botId),
+               next.detailError == previousError
+            {
+                next.detailError = nil
+            }
             next.workflowRuns.removeAll { $0.botId == botId }
             if next.selectedBotId == botId {
                 next.selectedBotId = nil

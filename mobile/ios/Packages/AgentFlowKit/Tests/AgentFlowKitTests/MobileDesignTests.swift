@@ -41,9 +41,12 @@ final class MobileDesignTests: XCTestCase {
     // MARK: - Labels follow the copy ADR
 
     func testCardStateAndWaitingLabelsFollowCopyGuide() {
-        XCTAssertEqual(CardState.needsYou.localizedLabelKo, "확인 필요")
+        XCTAssertEqual(CardState.needsYou.localizedLabelKo, "사람 승인")
+        XCTAssertEqual(CardState.paused.localizedLabelKo, "일시정지")
+        XCTAssertEqual(CardState.idle.localizedLabelKo, "쉬는 중")
         XCTAssertEqual(CardState.readyToMerge.localizedLabelKo, "머지 준비")
         XCTAssertEqual(CardState.aborting.localizedLabelKo, "중단 처리 중")
+        XCTAssertEqual(BotCharacterState.estopped.localizedLabelKo, "전체 정지")
         XCTAssertEqual(WaitingKind.providerBackoff.labelKo, "프로바이더 한도")
         XCTAssertEqual(WaitingKind.providerBackoff.filterLabelKo, "프로바이더")
         XCTAssertEqual(WaitingKind.controller.labelKo, "컨트롤러")

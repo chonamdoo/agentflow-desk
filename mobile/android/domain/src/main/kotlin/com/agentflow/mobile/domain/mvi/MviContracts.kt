@@ -297,7 +297,11 @@ sealed interface BotLiveUiIntent {
     @Immutable data class StreamUpdated(val signal: AgUiStreamSignal) : BotLiveUiIntent
     @Immutable data class GenUiEvaluated(val results: List<GenUiGateResult>) : BotLiveUiIntent
     @Immutable data object HistoryLoading : BotLiveUiIntent
-    @Immutable data class HistoryLoaded(val conversationId: String?, val messages: List<BotChatMessage>) : BotLiveUiIntent
+    @Immutable data class HistoryLoaded(
+        val conversationId: String?,
+        val messages: List<BotChatMessage>,
+        val replaceConversation: Boolean = false,
+    ) : BotLiveUiIntent
     @Immutable data class HistoryFailed(val message: String) : BotLiveUiIntent
     @Immutable data class ChatMessagesAppended(
         val conversationId: String?,
@@ -360,14 +364,31 @@ object BotLiveReducer : MviReducer<BotLiveUiState, BotLiveUiIntent, BotLiveUiEff
                 state.copy(genUiBlocks = intent.results.toImmutableList()),
             )
             BotLiveUiIntent.HistoryLoading -> Reduction(state.copy(isLoadingHistory = true, historyError = null))
-            is BotLiveUiIntent.HistoryLoaded -> Reduction(
-                state.copy(
-                    conversationId = intent.conversationId ?: state.conversationId,
-                    chatMessages = mergeChatMessages(state.chatMessages, intent.messages),
-                    isLoadingHistory = false,
-                    historyError = null,
-                ),
-            )
+            is BotLiveUiIntent.HistoryLoaded -> {
+                val incomingConvId = intent.conversationId?.takeIf { it.isNotBlank() }
+                val conversationChanged = incomingConvId != null &&
+                    !state.conversationId.isNullOrBlank() &&
+                    incomingConvId != state.conversationId
+                val resetThread = intent.replaceConversation || conversationChanged
+                val nextMessages = if (resetThread) {
+                    mergeChatMessages(emptyList(), intent.messages)
+                } else {
+                    mergeChatMessages(state.chatMessages, intent.messages)
+                }
+                val nextConversationId = if (intent.replaceConversation) {
+                    incomingConvId
+                } else {
+                    incomingConvId ?: state.conversationId
+                }
+                Reduction(
+                    state.copy(
+                        conversationId = nextConversationId,
+                        chatMessages = nextMessages,
+                        isLoadingHistory = false,
+                        historyError = null,
+                    ),
+                )
+            }
             is BotLiveUiIntent.HistoryFailed -> Reduction(
                 state.copy(isLoadingHistory = false, historyError = intent.message),
             )
