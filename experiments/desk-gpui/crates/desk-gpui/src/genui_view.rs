@@ -27,6 +27,16 @@ const SUPPRESSED_EARLY_NOTICE: &str = "도구 실행 완료 후 표시됩니다"
 const REVIEW_GATE_HINT: &str = "보내면 승인 카드로 올라갑니다";
 const SUBMITTED_NOTICE: &str = "제출됨 · 승인 카드에서 확인해 주세요";
 pub const GENUI_TABLE_CELL_MIN_WIDTH_PX: f32 = 108.0;
+pub const MAX_GENUI_TABLE_COLUMNS: usize = 16;
+
+pub fn resolve_genui_table_column_count(table: &GenUiTable) -> usize {
+    let raw = if !table.columns.is_empty() {
+        table.columns.len()
+    } else {
+        table.rows.iter().map(Vec::len).max().unwrap_or(1)
+    };
+    raw.clamp(1, MAX_GENUI_TABLE_COLUMNS)
+}
 
 /// Callback invoked when the user submits a GenUI form block `(block_id, values)`.
 pub type GenUiFormSubmitHandler = Arc<dyn Fn(String, HashMap<String, String>) + Send + Sync>;
@@ -1325,11 +1335,7 @@ pub fn render_genui_table_inner_observed(
     row_bounds_out: Option<std::rc::Rc<std::cell::RefCell<Vec<gpui::Bounds<gpui::Pixels>>>>>,
     cell_bounds_out: Option<std::rc::Rc<std::cell::RefCell<Vec<gpui::Bounds<gpui::Pixels>>>>>,
 ) -> Div {
-    let col_count = table
-        .columns
-        .len()
-        .max(table.rows.iter().map(Vec::len).max().unwrap_or(0))
-        .max(1);
+    let col_count = resolve_genui_table_column_count(table);
     let min_table_w = (col_count as f32) * GENUI_TABLE_CELL_MIN_WIDTH_PX;
     let mut table_box = div()
         .w_full()
@@ -1362,7 +1368,7 @@ pub fn render_genui_table_inner_observed(
                 cell_probe.borrow_mut().extend(kids);
             });
         }
-        for col in &table.columns {
+        for col in table.columns.iter().take(col_count) {
             header_row = header_row.child(
                 div()
                     .flex_1()
@@ -3896,5 +3902,29 @@ mod tests {
                 Some(px(expected_min).into())
             );
         }
+
+        let jagged = GenUiTable {
+            columns: vec!["항목".to_string(), "상태".to_string(), "비고".to_string()],
+            rows: vec![
+                vec!["짧은 행".to_string()],
+                (0..12).map(|i| format!("열{i}")).collect(),
+            ],
+        };
+        assert_eq!(resolve_genui_table_column_count(&jagged), 3);
+        let palette = ThemePalette::for_mode(ThemeMode::Dark);
+        let mut jagged_inner = render_genui_table_inner_observed(&jagged, palette, None, None);
+        assert_eq!(
+            jagged_inner.style().min_size.width,
+            Some(px(3.0 * GENUI_TABLE_CELL_MIN_WIDTH_PX).into())
+        );
+
+        let wide_headerless = GenUiTable {
+            columns: Vec::new(),
+            rows: vec![(0..30).map(|i| format!("c{i}")).collect()],
+        };
+        assert_eq!(
+            resolve_genui_table_column_count(&wide_headerless),
+            MAX_GENUI_TABLE_COLUMNS
+        );
     }
 }

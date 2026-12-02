@@ -249,7 +249,16 @@ fn run_checks(window: &mut Window, cx: &mut App) -> Vec<String> {
             _ => {}
         });
         assert_eq!(factory_stop.read(cx).state(), expected_state);
-        assert!(!factory_stop.read(cx).state().label().is_empty());
+        let label = factory_stop.read(cx).state().label();
+        match expected_state {
+            StopState::Off => assert_eq!(label, "자동 실행 켜짐"),
+            StopState::On(_) => assert!(
+                matches!(label, "전체 정지 상태" | "전체 자동 실행 멈춤 상태"),
+                "unexpected StopState::On label: {label}"
+            ),
+            StopState::Unknown => assert_eq!(label, "자동 실행 상태 확인 필요"),
+            _ => assert!(!label.is_empty()),
+        }
 
         for mode in [ThemeMode::Dark, ThemeMode::Light] {
             let stop_div = factory_stop.update(cx, |ctrl, cx| {

@@ -755,6 +755,33 @@ impl VisionEditorState {
     }
 }
 
+pub(crate) fn can_start_vision_save(
+    loading: bool,
+    busy: bool,
+    vision_saving: bool,
+    is_composing: bool,
+) -> bool {
+    !loading && !busy && !vision_saving && !is_composing
+}
+
+pub(crate) fn reconcile_vision_save_success(
+    active_project_id: Option<&str>,
+    submitted_project_id: &str,
+    submitted_text: &str,
+    current_editor_text: &str,
+    vision_raw: &mut String,
+) -> Option<&'static str> {
+    if active_project_id != Some(submitted_project_id) {
+        return None;
+    }
+    *vision_raw = submitted_text.to_string();
+    if current_editor_text == submitted_text {
+        Some("비전 문서를 저장했습니다.")
+    } else {
+        Some("이전 내용을 저장했습니다. 이어서 수정한 내용을 반영하려면 다시 저장해 주세요.")
+    }
+}
+
 fn factory_control_success_ko(action: &str) -> String {
     match action {
         "factory/tick" => "다음 단계를 실행했습니다.".to_string(),
@@ -944,8 +971,10 @@ pub struct FactoryIncidentsPane {
     factory_stop: Entity<FactoryStopControl>,
     autonomy_mode: Option<String>,
     read_generation: u64,
+    vision_save_generation: u64,
     loading: bool,
     busy: bool,
+    vision_saving: bool,
     error_message: Option<FactoryBannerError>,
     status_message: Option<String>,
     admit_work_key: ComposerBuffer,
@@ -982,8 +1011,10 @@ impl FactoryIncidentsPane {
             factory_stop,
             autonomy_mode: None,
             read_generation: 0,
+            vision_save_generation: 0,
             loading: false,
             busy: false,
+            vision_saving: false,
             error_message: None,
             status_message: None,
             admit_work_key: ComposerBuffer::new(),
@@ -1100,6 +1131,8 @@ impl FactoryIncidentsPane {
         if self.active_project_id != project_id {
             self.vision_raw.clear();
             self.vision_editor.clear();
+            self.vision_saving = false;
+            self.vision_save_generation = self.vision_save_generation.wrapping_add(1);
             self.active_field = None;
             self.error_message = None;
             self.status_message = None;
@@ -1584,6 +1617,14 @@ impl FactoryIncidentsPane {
     }
 
     fn save_vision(&mut self, cx: &mut Context<Self>) {
+        if !can_start_vision_save(
+            self.loading,
+            self.busy,
+            self.vision_saving,
+            self.vision_editor.is_composing(),
+        ) {
+            return;
+        }
         let Some(client) = self.client.clone() else {
             return;
         };
@@ -1591,13 +1632,19 @@ impl FactoryIncidentsPane {
             self.record_error("활성 프로젝트를 먼저 선택해 주세요.", cx);
             return;
         };
-        let next_text = self.vision_text().to_string();
+        let submitted_pid = pid.clone();
+        let submitted_text = self.vision_text().to_string();
+        let req_text = submitted_text.clone();
         self.busy = true;
+        self.vision_saving = true;
+        self.vision_save_generation = self.vision_save_generation.wrapping_add(1);
+        let save_gen = self.vision_save_generation;
         self.error_message = None;
+        cx.notify();
         let (tx, rx) = async_channel::bounded(1);
         self.runtime.spawn(async move {
             let res = client
-                .update_project_vision(&pid, &next_text)
+                .update_project_vision(&pid, &req_text)
                 .await
                 .map_err(|e| e.to_string());
             let _ = tx.send(res).await;
@@ -1605,14 +1652,29 @@ impl FactoryIncidentsPane {
         cx.spawn(async move |this, cx| {
             if let Ok(res) = rx.recv().await {
                 let _ = this.update(cx, |pane, cx| {
-                    pane.busy = false;
+                    if pane.vision_save_generation == save_gen {
+                        pane.vision_saving = false;
+                        pane.busy = false;
+                    }
                     match res {
                         Ok(_) => {
-                            pane.error_message = None;
-                            pane.vision_raw = pane.vision_text().to_string();
-                            pane.status_message = Some("비전 문서를 저장했습니다.".to_string());
+                            let current_text = pane.vision_text().to_string();
+                            if let Some(msg) = reconcile_vision_save_success(
+                                pane.active_project_id.as_deref(),
+                                &submitted_pid,
+                                &submitted_text,
+                                &current_text,
+                                &mut pane.vision_raw,
+                            ) {
+                                pane.error_message = None;
+                                pane.status_message = Some(msg.to_string());
+                            }
                         }
-                        Err(err) => pane.record_error(&err, cx),
+                        Err(err) => {
+                            if pane.active_project_id.as_deref() == Some(submitted_pid.as_str()) {
+                                pane.record_error(&err, cx);
+                            }
+                        }
                     }
                     cx.notify();
                 });
@@ -2858,7 +2920,13 @@ impl FactoryIncidentsPane {
     ) -> gpui::Div {
         let vision_text = self.vision_text();
         let summary = analyze_vision_markdown(vision_text);
-        let (cta_bg, cta_fg) = primary_action_style(palette, !self.busy);
+        let can_save = can_start_vision_save(
+            self.loading,
+            self.busy,
+            self.vision_saving,
+            self.vision_editor.is_composing(),
+        );
+        let (cta_bg, cta_fg) = primary_action_style(palette, can_save);
         let checklist_grid = self.render_vision_checklist(palette);
 
         let line_count_label = if vision_text.trim().is_empty() {
@@ -2949,11 +3017,18 @@ impl FactoryIncidentsPane {
                                             .text_color(cta_fg)
                                             .text_size(px(type_scale::XS2))
                                             .font_weight(FontWeight::SEMIBOLD)
-                                            .cursor_pointer()
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.save_vision(cx);
-                                            }))
-                                            .child("비전 저장"),
+                                            .when(can_save, |d| {
+                                                d.cursor_pointer().on_click(cx.listener(
+                                                    |this, _, _, cx| {
+                                                        this.save_vision(cx);
+                                                    },
+                                                ))
+                                            })
+                                            .child(if self.vision_saving {
+                                                "저장 중…"
+                                            } else {
+                                                "비전 저장"
+                                            }),
                                     ),
                             ),
                     )
@@ -4462,6 +4537,46 @@ mod tests {
 
         assert!(editor.undo());
         assert_eq!(editor.text(), "안녕");
+    }
+
+    #[test]
+    fn vision_save_guard_blocks_reentrancy_and_reconciles_exact_submitted_snapshot() {
+        assert!(super::can_start_vision_save(false, false, false, false));
+        assert!(!super::can_start_vision_save(true, false, false, false));
+        assert!(!super::can_start_vision_save(false, true, false, false));
+        assert!(!super::can_start_vision_save(false, false, true, false));
+        assert!(!super::can_start_vision_save(false, false, false, true));
+
+        let mut vision_raw = "기존 내용".to_string();
+        let switched = super::reconcile_vision_save_success(
+            Some("proj-b"),
+            "proj-a",
+            "A 저장본",
+            "B 편집본",
+            &mut vision_raw,
+        );
+        assert_eq!(switched, None);
+        assert_eq!(vision_raw, "기존 내용");
+
+        let with_newer_edit = super::reconcile_vision_save_success(
+            Some("proj-a"),
+            "proj-a",
+            "A 저장본",
+            "A 저장본 + 추가 입력",
+            &mut vision_raw,
+        );
+        assert!(with_newer_edit.is_some());
+        assert_eq!(vision_raw, "A 저장본");
+
+        let exact_match = super::reconcile_vision_save_success(
+            Some("proj-a"),
+            "proj-a",
+            "A 최종본",
+            "A 최종본",
+            &mut vision_raw,
+        );
+        assert_eq!(exact_match, Some("비전 문서를 저장했습니다."));
+        assert_eq!(vision_raw, "A 최종본");
     }
 
     #[test]
