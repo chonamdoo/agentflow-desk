@@ -166,6 +166,7 @@ fn init_connection(
     crate::write_sessions::repair_duplicate_empty_role_sessions_on_conn(conn)?;
     crate::qa_nodes_leases::rearm_qa_leases_on_conn(conn)?;
     crate::write_bots::backfill_subscription_bot_channel_bindings_on_conn(conn, data_dir)?;
+    crate::factory::migrate_legacy_project_autonomy_mode_on_conn(conn)?;
     Ok(())
 }
 

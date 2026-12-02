@@ -1,6 +1,9 @@
 use std::sync::Arc;
 
-use desk_protocol::{AfCard, AfProjectState, AfRun, FactoryProjectState, FactorySettings, Project, Session, Snapshot};
+use desk_protocol::{
+    AfCard, AfProjectState, AfRun, FactoryAutonomyMode, FactoryProjectState, FactorySettings,
+    Project, Session, Snapshot,
+};
 use gpui::{App, ClickEvent, Div, FontWeight, Window, div, prelude::*, px, relative, rgb, rgba};
 
 use crate::theme::{StatusBadgeSpec, StatusTone, ThemePalette, badge_for_card_state, space, status_badge, type_scale};
@@ -156,9 +159,24 @@ impl WorkflowProgress<'_> {
 pub(crate) fn factory_setting(settings: Option<&FactorySettings>) -> &'static str {
     match settings {
         None => "설정 미확인",
+        Some(s) if s.enabled && s.kill_switch => "정지됨",
         Some(s) if s.enabled => "설정 켜짐",
         Some(_) => "설정 꺼짐",
     }
+}
+
+pub(crate) fn factory_setting_tone(settings: Option<&FactorySettings>) -> StatusTone {
+    match settings {
+        Some(s) if s.enabled && s.kill_switch => StatusTone::Failed,
+        Some(s) if s.enabled => StatusTone::Done,
+        _ => StatusTone::Idle,
+    }
+}
+
+pub(crate) fn factory_mode_label(raw: &str) -> &'static str {
+    FactoryAutonomyMode::parse(raw)
+        .map(FactoryAutonomyMode::label_ko)
+        .unwrap_or("설정 미확인")
 }
 
 pub(crate) fn summary(
@@ -225,17 +243,10 @@ pub(crate) fn detail(
             facts = facts.child(row("현재 실행의 팩토리 항목", "기록을 확인할 수 없음".to_owned()));
         }
     }
-    let mode = match progress.project.autonomy_mode.as_str() {
-        "dark_factory" => "자율 팩토리", "supervised" => "감독", "assisted" => "보조", _ => "설정 미확인",
-    };
+    let mode = factory_mode_label(progress.project.autonomy_mode.as_str());
     facts = facts.child(row("프로젝트 실행 방식 설정", mode.to_owned()))
         .child(row("전체 팩토리 설정", factory_setting(settings).to_owned()))
-        .child(row("자동 작업 정지 설정", stop.label().to_owned()))
-        .child(row("리뷰 교훈 자동 반영 설정", match settings {
-            Some(s) if s.lessons_auto_inject => "설정 켜짐",
-            Some(_) => "설정 꺼짐",
-            None => "설정 미확인",
-        }.to_owned()));
+        .child(row("자동 작업 정지 설정", stop.label().to_owned()));
     div().size_full().min_h_0().min_w_0().flex().flex_col().bg(rgb(palette.surface_card))
         .border_1().border_color(rgba(palette.border_subtle))
         .child(div().flex_shrink_0().w_full().flex().items_center().justify_between().p(px(space::S2U))
@@ -326,5 +337,41 @@ mod tests {
         assert!(!records.for_conversation("s", None).unwrap().matches(&old));
         records.boards[0].runs[0].project = Some("q".into());
         assert!(records.for_conversation("s", None).is_none());
+    }
+
+    #[test]
+    fn factory_settings_badge_tone_and_mode_labels_match_contract() {
+        assert_eq!(factory_setting(None), "설정 미확인");
+        assert_eq!(factory_setting_tone(None), StatusTone::Idle);
+
+        let off = FactorySettings {
+            enabled: false,
+            kill_switch: false,
+            ..Default::default()
+        };
+        assert_eq!(factory_setting(Some(&off)), "설정 꺼짐");
+        assert_eq!(factory_setting_tone(Some(&off)), StatusTone::Idle);
+
+        let on = FactorySettings {
+            enabled: true,
+            kill_switch: false,
+            ..Default::default()
+        };
+        assert_eq!(factory_setting(Some(&on)), "설정 켜짐");
+        assert_eq!(factory_setting_tone(Some(&on)), StatusTone::Done);
+
+        let stopped = FactorySettings {
+            enabled: true,
+            kill_switch: true,
+            ..Default::default()
+        };
+        assert_eq!(factory_setting(Some(&stopped)), "정지됨");
+        assert_eq!(factory_setting_tone(Some(&stopped)), StatusTone::Failed);
+
+        assert_eq!(factory_mode_label("manual"), "수동");
+        assert_eq!(factory_mode_label("assisted"), "보조");
+        assert_eq!(factory_mode_label("software_factory"), "소프트웨어 팩토리");
+        assert_eq!(factory_mode_label("dark_factory"), "다크 팩토리");
+        assert_eq!(factory_mode_label("supervised"), "설정 미확인");
     }
 }

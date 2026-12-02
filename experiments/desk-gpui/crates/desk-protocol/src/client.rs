@@ -108,7 +108,7 @@ fn validate_orchestration_project_id(project_id: &str) -> Result<&str, DeskError
     Ok(clean_id)
 }
 
-/// Global self-improvement loop controls returned under `settings.factory`.
+/// Global Dark Factory pipeline controls returned under `settings.factory`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FactorySettings {

@@ -10,6 +10,7 @@ pub mod body_limit;
 pub mod boot_hold;
 pub mod bot_chat_runner;
 pub mod config;
+pub mod factory;
 pub mod host_adopt;
 pub mod host_cli;
 pub mod http1;

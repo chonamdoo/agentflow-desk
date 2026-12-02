@@ -354,6 +354,40 @@ async fn batch3_sessions_bots_channels_studios_factory_and_negative_guards() {
     assert_eq!(st, StatusCode::CREATED);
     assert!(studio_resp["id"].as_str().is_some());
 
+    let proj_dir = temp.join("proj-b3");
+    fs::create_dir_all(proj_dir.join(".git")).expect("proj git dir");
+    let (st, created_proj) = http_req(
+        base,
+        token,
+        Method::POST,
+        "/api/projects",
+        Some(json!({ "id": "proj-b3", "name": "Batch3 Factory", "path": proj_dir })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    assert_eq!(created_proj["project"]["id"], "proj-b3");
+
+    let (st, wf_disabled) = http_req(
+        base,
+        token,
+        Method::POST,
+        "/api/projects/proj-b3/factory/admit",
+        Some(json!({ "workKey": "issue-1", "stage": "queued" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+    assert_eq!(wf_disabled["error"]["code"], "factory_disabled");
+
+    let (st, _) = http_req(
+        base,
+        token,
+        Method::PATCH,
+        "/api/settings",
+        Some(json!({ "factory": { "enabled": true } })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
     let (st, wf_resp) = http_req(
         base,
         token,

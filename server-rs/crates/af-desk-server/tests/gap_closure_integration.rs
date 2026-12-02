@@ -1200,6 +1200,16 @@ printf '%s\n' '{"result":"Fixture bot reply"}'
     assert_eq!(st, StatusCode::BAD_REQUEST);
     assert_eq!(trav_err["error"]["code"], "invalid_path");
 
+    let (st, _) = http_req(
+        port,
+        token,
+        Method::PATCH,
+        "/api/settings",
+        Some(json!({ "factory": { "enabled": true } })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
     let (st, f_admit) = http_req(
         port,
         token,

@@ -308,10 +308,9 @@ pub fn resolve_session_body_with_enabled_provider(
     } else if unattended {
         ("supervised", false)
     } else {
-        let project_autonomy = project.as_ref().and_then(|p| {
-            normalize_autonomy_level(p.autonomy.as_deref())
-                .or_else(|| normalize_autonomy_level(Some(p.autonomy_mode.as_str())))
-        });
+        let project_autonomy = project
+            .as_ref()
+            .and_then(|p| normalize_autonomy_level(p.autonomy.as_deref()));
         let settings_autonomy = normalize_autonomy_level(
             settings
                 .get("autonomy")
@@ -1116,6 +1115,57 @@ mod tests {
             human_read_only["startMeta"]["autonomyExplicit"],
             json!(false)
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn project_autonomy_mode_never_leaks_into_session_permissions() {
+        let dir = temp_dir("factory-mode-isolation");
+        let db =
+            DeskDb::open(&dir.join("agentflow.db"), Some(&migrations_dir())).expect("open db");
+        let proj_dir = dir.join("proj");
+        fs::create_dir_all(&proj_dir).expect("mkdir proj");
+        let (proj, _) = db
+            .create_project(&json!({ "path": proj_dir.display().to_string(), "name": "Iso" }))
+            .expect("create project");
+        db.patch_settings_json(&dir, &json!({ "autonomy": { "default": "read_only" } }))
+            .expect("set global read_only");
+
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE projects SET autonomy = NULL, autonomy_mode = 'full' WHERE id = ?1",
+                rusqlite::params![proj.id],
+            )
+            .map_err(DbError::from)
+        })
+        .expect("seed legacy autonomy_mode=full row");
+
+        let from_legacy_full = resolve_session_body_with_enabled_provider(
+            &db,
+            &dir,
+            "worker",
+            Some(&proj.id),
+            None,
+            &json!({ "provider": "codex" }),
+        )
+        .expect("resolve session with legacy autonomy_mode=full");
+        assert_eq!(from_legacy_full["autonomy"], json!("read_only"));
+
+        for mode in crate::factory::FACTORY_AUTONOMY_MODES {
+            db.set_project_factory_mode(&proj.id, mode, None)
+                .expect("set factory mode");
+            let resolved = resolve_session_body_with_enabled_provider(
+                &db,
+                &dir,
+                "worker",
+                Some(&proj.id),
+                None,
+                &json!({ "provider": "codex" }),
+            )
+            .expect("resolve session");
+            assert_eq!(resolved["autonomy"], json!("read_only"));
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }

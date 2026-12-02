@@ -214,7 +214,7 @@ fn run_all_checks(window: &mut Window, cx: &mut App) -> Vec<String> {
                 loop_state: Some(FactoryLoopRecord {
                     project_id: "p1".to_string(),
                     state: "running".to_string(),
-                    loop_data: json!({ "mode": "supervised" }),
+                    loop_data: json!({ "mode": "software_factory" }),
                     updated_at: "2026-11-30T00:00:00Z".to_string(),
                 }),
                 items: vec![FactoryItemRecord {
@@ -228,6 +228,7 @@ fn run_all_checks(window: &mut Window, cx: &mut App) -> Vec<String> {
                     created_at: "2026-11-30T00:00:00Z".to_string(),
                     updated_at: "2026-11-30T00:00:00Z".to_string(),
                 }],
+                held: Vec::new(),
                 digests: Vec::new(),
                 lessons: vec![FactoryLessonRecord {
                     id: "l1".to_string(),
