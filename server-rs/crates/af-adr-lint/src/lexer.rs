@@ -2151,13 +2151,11 @@ fn is_rust_test_attr(inner: &[Tok<'_>]) -> bool {
             [
                 Tok::Ident("cfg", _),
                 Tok::Punct(b'(', _),
-                Tok::Ident("all" | "any", _),
+                Tok::Ident("all", _),
                 Tok::Punct(b'(', _)
             ]
         )
-        && compact[4..]
-            .iter()
-            .any(|t| matches!(t, Tok::Ident("test", _)))
+        && has_top_level_test_ident(&compact[4..])
     {
         return true;
     }
@@ -2170,6 +2168,24 @@ fn is_rust_test_attr(inner: &[Tok<'_>]) -> bool {
         && matches!(compact[compact.len() - 2], Tok::Punct(b':', _))
     {
         return true;
+    }
+    false
+}
+
+fn has_top_level_test_ident(tokens: &[&Tok<'_>]) -> bool {
+    let mut depth = 0usize;
+    for tok in tokens {
+        match tok {
+            Tok::Punct(b'(', _) => depth += 1,
+            Tok::Punct(b')', _) => {
+                if depth == 0 {
+                    break;
+                }
+                depth -= 1;
+            }
+            Tok::Ident("test", _) if depth == 0 => return true,
+            _ => {}
+        }
     }
     false
 }

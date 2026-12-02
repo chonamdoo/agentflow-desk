@@ -178,7 +178,7 @@ fn collect_added_rejections(
                 if is_4xx_status_code(&lexed.code_no_strings[arg0_start..arg0_end])
                     && let Some(code) =
                         extract_code_argument(&lexed, &const_map, arg1_start, arg1_end)
-                    && !code.is_empty()
+                    && is_error_code_token(&code)
                 {
                     out.push(AddedRejection {
                         path: path.to_string(),
@@ -321,6 +321,14 @@ fn split_top_level_ranges(src: &str, start: usize, end: usize) -> Vec<(usize, us
     }
     ranges.push((seg_start, end));
     ranges
+}
+
+fn is_error_code_token(code: &str) -> bool {
+    !code.is_empty()
+        && code
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+        && code.bytes().any(|b| b.is_ascii_alphabetic())
 }
 
 fn is_4xx_status_code(arg0: &str) -> bool {

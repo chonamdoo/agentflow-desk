@@ -391,10 +391,10 @@ fn load_git_batch_blobs(
         };
         let header = std::str::from_utf8(&buf[cursor..cursor + nl_rel]).unwrap_or("");
         cursor += nl_rel + 1;
-        let parts: Vec<&str> = header.split_whitespace().collect();
-        if parts.len() == 2 && parts[1] == "missing" {
+        if header.ends_with(" missing") {
             continue;
         }
+        let parts: Vec<&str> = header.split_whitespace().collect();
         if parts.len() < 3 {
             break;
         }
