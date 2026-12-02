@@ -47,7 +47,7 @@ pub(super) fn run(window: &mut Window, cx: &mut App) {
         prepaint_sized(root(conversation()), w, h, window, cx);
         let closed_width = px_f(summary_bounds.borrow()[0].size.width);
         let cap = detail_bounds.clone();
-        let panel = detail(&progress, None, crate::ui_components::factory_stop::StopState::Unknown, &facts, palette, |_, _, _| {})
+        let panel = detail(&progress, None, None, crate::ui_components::factory_stop::StopState::Unknown, &facts, palette, |_, _, _| {})
             .on_children_prepainted(move |kids, _, _| *cap.borrow_mut() = kids);
         let cap = drawer_bounds.clone();
         let row = with_drawer(conversation(), panel, w)

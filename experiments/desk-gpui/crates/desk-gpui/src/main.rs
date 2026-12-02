@@ -1644,6 +1644,10 @@ struct DeskApp {
     workflow_drawer: workflow_progress::WorkflowDrawer,
     factory_settings_busy: bool,
     factory_settings_error: Option<String>,
+    self_improvement_settings: Option<desk_protocol::SelfImprovementSettings>,
+    self_improvement_settings_busy: bool,
+    self_improvement_settings_error: Option<String>,
+    self_improvement_project_state: Option<desk_protocol::SelfImprovementProjectState>,
     show_sidebar: bool,
     right_panel: RightPanelSlotState,
     diff_manual_override: Option<bool>,
@@ -3199,6 +3203,10 @@ impl DeskApp {
             workflow_drawer: Default::default(),
             factory_settings_busy: false,
             factory_settings_error: None,
+            self_improvement_settings: None,
+            self_improvement_settings_busy: false,
+            self_improvement_settings_error: None,
+            self_improvement_project_state: None,
             show_sidebar: true,
             right_panel: RightPanelSlotState::new(initial_show_diff),
             diff_manual_override: None,
@@ -3232,6 +3240,7 @@ impl DeskApp {
             app.backend.refresh_bots_summary();
             app.backend.fetch_host_status();
             app.backend.refresh_factory_settings();
+            app.backend.refresh_self_improvement_settings();
             app.sync_status_bar_usage(true);
             let initial_generation = app.quota_connection_generation.load(Ordering::Acquire);
             app.setup_state.loading = true;
@@ -4381,6 +4390,10 @@ impl DeskApp {
             self.factory_settings = None;
             self.factory_settings_busy = false;
             self.factory_settings_error = None;
+            self.self_improvement_settings = None;
+            self.self_improvement_settings_busy = false;
+            self.self_improvement_settings_error = None;
+            self.self_improvement_project_state = None;
             let active_tab = self.settings_pane.read(cx).active_tab;
             self.sync_factory_stop(cx);
             self.settings_pane = Self::new_settings_pane(&self.backend, generation, &self.settings_document_connection, self.factory_stop.clone(), cx);
@@ -4436,6 +4449,10 @@ impl DeskApp {
                 self.factory_settings = None;
                 self.factory_settings_busy = false;
                 self.factory_settings_error = None;
+                self.self_improvement_settings = None;
+                self.self_improvement_settings_busy = false;
+                self.self_improvement_settings_error = None;
+                self.self_improvement_project_state = None;
                 self.server_error = None;
                 self.remote_attach_progress = None;
                 self.is_standalone_server = matches!(
@@ -4500,6 +4517,7 @@ impl DeskApp {
                     .refresh_mcp_preview(self.active_project_id.clone(), None);
                 self.backend.refresh_rooms(None);
                 self.backend.refresh_factory_settings();
+                self.backend.refresh_self_improvement_settings();
                 self.sync_status_bar_usage(true);
                 if self.center_mode == CenterMode::Connections
                     && self.connections_pane.read(cx).active_tab
@@ -5176,6 +5194,7 @@ impl DeskApp {
                 self.backend.refresh_provider_accounts();
                 self.backend.refresh_usage_limits();
                 self.backend.refresh_factory_settings();
+                self.backend.refresh_self_improvement_settings();
                 self.factory_stop.update(cx, |control, cx| control.refresh(cx));
                 self.backend.refresh_settings_document();
                 self.settings_pane.read(cx).refresh_active_tab_data();
@@ -5442,9 +5461,14 @@ impl DeskApp {
                 self.factory_settings = None;
                 self.factory_settings_busy = false;
                 self.factory_settings_error = None;
+                self.self_improvement_settings = None;
+                self.self_improvement_settings_busy = false;
+                self.self_improvement_settings_error = None;
+                self.self_improvement_project_state = None;
                 self.workflow_drawer = Default::default();
                 self.workflow_records = Default::default();
                 self.backend.refresh_factory_settings();
+                self.backend.refresh_self_improvement_settings();
                 self.mobile_pairing_view.update(cx, |view, cx| {
                     view.on_connection_generation_changed(cx);
                 });
@@ -7430,6 +7454,78 @@ impl DeskApp {
                 }
                 cx.notify();
             }
+            BackendMsg::SelfImprovementSettingsLoaded {
+                connection,
+                request,
+                result: res,
+            } => {
+                if !self
+                    .backend
+                    .accepts_self_improvement_settings(connection, request)
+                {
+                    return;
+                }
+                self.self_improvement_settings_busy = false;
+                match res {
+                    Ok(settings) => {
+                        let should_load_project = settings.enabled;
+                        self.self_improvement_settings = Some(settings);
+                        self.self_improvement_settings_error = None;
+                        if should_load_project
+                            && let Some(pid) = self.active_project_id.clone()
+                        {
+                            self.backend.refresh_self_improvement_project(pid);
+                        }
+                    }
+                    Err(err) => {
+                        self.self_improvement_settings = None;
+                        self.self_improvement_settings_error = Some(err);
+                    }
+                }
+                cx.notify();
+            }
+            BackendMsg::SelfImprovementProjectLoaded {
+                connection,
+                project_id,
+                result: res,
+            } => {
+                if connection != self.quota_connection_generation.load(Ordering::Acquire) {
+                    return;
+                }
+                if self.active_project_id.as_deref() != Some(project_id.as_str()) {
+                    return;
+                }
+                match res {
+                    Ok(state) => {
+                        self.self_improvement_project_state = Some(state);
+                        self.self_improvement_settings_error = None;
+                    }
+                    Err(err) => {
+                        self.self_improvement_settings_error = Some(err);
+                    }
+                }
+                cx.notify();
+            }
+            BackendMsg::SelfImprovementDraftExported(res) => {
+                match res {
+                    Ok(exported) => {
+                        let clip = if !exported.markdown.trim().is_empty() {
+                            exported.markdown
+                        } else {
+                            exported.suggested_human_command.unwrap_or_default()
+                        };
+                        if !clip.is_empty() {
+                            cx.write_to_clipboard(gpui::ClipboardItem::new_string(clip));
+                            self.action_notice =
+                                Some(("개선 초안을 클립보드에 복사했습니다.".to_string(), false));
+                        }
+                    }
+                    Err(err) => {
+                        self.self_improvement_settings_error = Some(err);
+                    }
+                }
+                cx.notify();
+            }
             BackendMsg::ProviderFailoverToast(_, event) => {
                 self.failover_toast = Some(FailoverToastState::from_event(event, now_epoch_ms()));
                 self.backend.refresh_provider_accounts();
@@ -7974,6 +8070,7 @@ impl DeskApp {
                 self.backend.refresh_provider_accounts();
                 self.backend.refresh_usage_limits();
                 self.backend.refresh_factory_settings();
+                self.backend.refresh_self_improvement_settings();
                 self.sync_sidebar_selection(cx);
                 cx.notify();
             }
@@ -11423,6 +11520,87 @@ impl DeskApp {
         card
     }
 
+    fn render_self_improvement_settings_card(
+        &self,
+        palette: &'static ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let settings = self.self_improvement_settings.as_ref();
+        let view_generation = self.quota_connection_generation.load(Ordering::Acquire);
+        let enabled = settings.is_some_and(|s| s.enabled);
+        let capture = settings.is_some_and(|s| s.capture_review_lessons);
+        let card = crate::ui_components::self_improvement::render_self_improvement_settings_card(
+            settings,
+            self.self_improvement_settings_busy,
+            self.self_improvement_settings_error.as_deref(),
+            palette,
+            cx.listener(move |this, _, _, cx| {
+                if this.self_improvement_settings_busy || this.self_improvement_settings.is_none() {
+                    return;
+                }
+                this.self_improvement_settings_busy = this.backend.update_self_improvement_settings(
+                    view_generation,
+                    Some(!enabled),
+                    None,
+                );
+                this.self_improvement_settings_error = None;
+                cx.notify();
+            }),
+            cx.listener(move |this, _, _, cx| {
+                if this.self_improvement_settings_busy {
+                    return;
+                }
+                this.self_improvement_settings_busy = this.backend.update_self_improvement_settings(
+                    view_generation,
+                    None,
+                    Some(!capture),
+                );
+                this.self_improvement_settings_error = None;
+                cx.notify();
+            }),
+        );
+
+        let mut wrapper = div()
+            .w_full()
+            .max_w(px(760.0))
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .gap(px(space::S3U))
+            .child(card);
+
+        if enabled
+            && let Some(project_state) = self.self_improvement_project_state.as_ref()
+        {
+            let backend_dismiss = self.backend.clone();
+            let backend_copy = self.backend.clone();
+            let backend_forget = self.backend.clone();
+            let pid_dismiss = project_state.project_id.clone();
+            let pid_copy = project_state.project_id.clone();
+            let pid_forget = project_state.project_id.clone();
+            let actions = crate::ui_components::self_improvement::SelfImprovementSectionActions {
+                on_dismiss_proposal: std::rc::Rc::new(move |proposal_id, _, _| {
+                    backend_dismiss.dismiss_self_improvement_proposal(pid_dismiss.clone(), proposal_id);
+                }),
+                on_copy_draft: std::rc::Rc::new(move |proposal_id, _, _| {
+                    backend_copy.export_self_improvement_proposal(pid_copy.clone(), proposal_id);
+                }),
+                on_forget_lesson: std::rc::Rc::new(move |lesson_id, _, _| {
+                    backend_forget.forget_self_improvement_lesson(pid_forget.clone(), lesson_id);
+                }),
+            };
+            wrapper = wrapper.child(
+                crate::ui_components::self_improvement::render_self_improvement_project_section(
+                    project_state,
+                    palette,
+                    &actions,
+                ),
+            );
+        }
+
+        wrapper
+    }
+
     fn render_settings_body(
         &self,
         palette: &'static ThemePalette,
@@ -12182,6 +12360,7 @@ impl DeskApp {
                     ),
             )
             .child(self.render_factory_settings_card(palette, cx))
+            .child(self.render_self_improvement_settings_card(palette, cx))
             .child(self.settings_pane.clone());
 
         settings_column = settings_column.child(self.mcp_marketplace_pane.clone());
@@ -12373,7 +12552,7 @@ impl DeskApp {
             }));
             center = div().flex_1().min_w_0().min_h_0().flex().flex_col().child(summary).child(center);
             if let Some(factory) = detail {
-                let panel = workflow_progress::detail(&progress, self.factory_settings.as_ref(), self.factory_stop.read(cx).state(), factory, palette, cx.listener(|this, _, _, cx| {
+                let panel = workflow_progress::detail(&progress, self.factory_settings.as_ref(), self.self_improvement_settings.as_ref(), self.factory_stop.read(cx).state(), factory, palette, cx.listener(|this, _, _, cx| {
                     this.workflow_drawer = WorkflowDrawer::Closed;
                     cx.notify();
                 }));

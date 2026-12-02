@@ -1,0 +1,1983 @@
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+
+const DEFAULT_MIN_COMPARABLE_RUNS: u64 = 1;
+const DEFAULT_MIN_SUSTAINED_DONE_RUNS: u64 = 5;
+const MAX_RETRO_JSON_BYTES: usize = 2 * 1024 * 1024;
+const FORBIDDEN_JSON_KEYS: &[&str] = &["__proto__", "constructor", "prototype"];
+
+const CLASS_A_SURFACES: &[&str] = &[
+    "state",
+    "permission",
+    "permissions",
+    "auth",
+    "security",
+    "safety",
+    "invariant",
+    "invariants",
+    "ledger",
+    "estop",
+    "vault",
+    "approval",
+    "approvals",
+    "boundary",
+    "sandbox",
+    "acl",
+];
+
+const EXPLICIT_CLASS_J_SURFACES: &[&str] = &[
+    "gate_list",
+    "gates",
+    "reviewer",
+    "test_paths",
+    "review_node_input",
+    "review_input",
+    "verify_gate",
+    "judge",
+    "verifier",
+];
+
+const EXPLICIT_CLASS_B_SURFACES: &[&str] = &[
+    "skills",
+    "skill",
+    "prompt_aid",
+    "workflow_aid",
+    "capability_aid",
+    "experience",
+    "lesson",
+    "guidance",
+];
+
+const GATE_FIRST_CATEGORIES: &[&str] = &["verify", "review", "cost", "reliability"];
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RetroProposalError {
+    pub code: &'static str,
+    pub message: String,
+}
+
+impl RetroProposalError {
+    pub fn new(code: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct AfRetroRecommendation {
+    pub code: String,
+    pub severity: String,
+    pub category: String,
+    #[serde(rename = "targetSurface", default)]
+    pub target_surface: Option<String>,
+    pub evidence: String,
+    pub action: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct AfRetroRunSummary {
+    pub run: String,
+    #[serde(default)]
+    pub composition: Option<String>,
+    #[serde(default)]
+    pub model_observed: Option<String>,
+    #[serde(default)]
+    pub models_observed: Option<Vec<String>>,
+    pub status: String,
+    pub verify_total: u64,
+    pub verify_failed: u64,
+    pub verify_error: u64,
+    pub verify_unavailable: u64,
+    pub verify_incomplete: u64,
+    pub verify_invalid: u64,
+    pub verify_flaky: u64,
+    pub review_request_changes: u64,
+    pub rework_renders: u64,
+    pub calls: u64,
+    pub known_usd: f64,
+    pub usd_missing: u64,
+    pub effort_drift_calls: u64,
+    pub skill_reads: u64,
+    pub duplicate_skill_reads: u64,
+    pub budget_over_renders: u64,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct AfRetroComparability {
+    pub status: String,
+    #[serde(default)]
+    pub causal_claim: Option<String>,
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct AfRetroCohort {
+    pub treatment_digest: String,
+    #[serde(default)]
+    pub environment: Option<Value>,
+    pub runs_started: u64,
+    pub done: u64,
+    pub aborted: u64,
+    pub active: u64,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct AfRetroObservations {
+    pub confirmed_started_runs: u64,
+    #[serde(default)]
+    pub unreadable_runs: Option<u64>,
+    pub comparability: AfRetroComparability,
+    pub cohorts: Vec<AfRetroCohort>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct AfRetroOutcomes {
+    pub done: u64,
+    pub aborted: u64,
+    pub active: u64,
+    pub blocked_events: u64,
+    pub task_failures: u64,
+    pub provider_errors: u64,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct AfRetroVerify {
+    pub total: u64,
+    pub green: u64,
+    pub failed: u64,
+    pub error: u64,
+    pub unavailable: u64,
+    pub incomplete: u64,
+    pub invalid: u64,
+    pub flaky: u64,
+    pub contract_broken: u64,
+    pub test_first: u64,
+    #[serde(default)]
+    pub failing_gates: BTreeMap<String, u64>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct AfRetroCost {
+    pub calls: u64,
+    #[serde(default)]
+    pub usd: Option<f64>,
+    pub known_usd: f64,
+    pub usd_missing: u64,
+    pub effort_drift_calls: u64,
+    pub effort_unknown_calls: u64,
+    pub model_drift_calls: u64,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct AfRetroReview {
+    pub total: u64,
+    pub approve: u64,
+    pub request_changes: u64,
+    pub unavailable: u64,
+    pub rework_renders: u64,
+    pub ungrounded_findings: u64,
+    pub partial_or_failed_coverage: u64,
+    pub limit_reached: u64,
+    pub max_request_changes_per_run: u64,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct AfRetroSkillReadFile {
+    pub skill: String,
+    pub file: String,
+    pub reads: u64,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct AfRetroSkills {
+    pub renders: u64,
+    pub budget_over_renders: u64,
+    pub truncated_renders: u64,
+    pub total_render_bytes: u64,
+    pub total_skill_bytes: u64,
+    pub skipped_skill_events: u64,
+    pub skill_reads: u64,
+    pub full_reads: u64,
+    pub partial_reads: u64,
+    pub duplicate_reads: u64,
+    #[serde(default)]
+    pub top_read_files: Vec<AfRetroSkillReadFile>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct AfRetroReport {
+    pub format: String,
+    pub read_only: bool,
+    #[serde(default)]
+    pub run: Option<String>,
+    pub runs_analyzed: u64,
+    pub outcomes: AfRetroOutcomes,
+    pub verify: AfRetroVerify,
+    pub cost: AfRetroCost,
+    pub review: AfRetroReview,
+    pub skills: AfRetroSkills,
+    #[serde(default)]
+    pub observations: Option<AfRetroObservations>,
+    pub runs: Vec<AfRetroRunSummary>,
+    pub recommendations: Vec<AfRetroRecommendation>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AttachedLxLesson {
+    pub lesson_id: String,
+    pub attached_at_model: String,
+    pub category: String,
+    pub related_codes: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExistingRetroProposalRef {
+    pub proposal_id: String,
+    pub category: String,
+    pub recommendation_code: String,
+    #[serde(default)]
+    pub prior_evidence: Vec<String>,
+    #[serde(default)]
+    pub recurrence_count: Option<u64>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct RetroProposalContext {
+    pub project_id: String,
+    pub model_observed: Option<String>,
+    pub harness_version: Option<String>,
+    pub verified_run_models: HashMap<String, Option<String>>,
+    pub attached_lessons: Vec<AttachedLxLesson>,
+    pub existing_proposals: Vec<ExistingRetroProposalRef>,
+    pub min_comparable_runs: Option<u64>,
+    pub min_sustained_done_runs_for_subtraction: Option<u64>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RetroProposalReviewProposalRef {
+    pub proposal_id: String,
+    pub device_class: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RetroProposalReviewInput {
+    pub proposal: RetroProposalReviewProposalRef,
+    pub confirmed_device_class: String,
+    pub author_id: String,
+    pub reviewer_id: String,
+    pub decision: String,
+    #[serde(default)]
+    pub intent: Option<String>,
+    #[serde(default)]
+    pub target_stage: Option<String>,
+    #[serde(default)]
+    pub model_observed: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RetroProposalReviewResult {
+    pub allowed: bool,
+    pub verdict: &'static str,
+    pub code: &'static str,
+    pub proposal_id: String,
+    pub resulting_status: &'static str,
+    pub max_allowed_stage: &'static str,
+    pub mutates_run_input: bool,
+    pub mutates_ledger: bool,
+    pub mutates_treatment_digest: bool,
+    pub mutates_eval_criteria: bool,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StartedRunCohortEntry {
+    pub run_id: String,
+    pub status: String,
+    pub started_at: String,
+    #[serde(default)]
+    pub model_observed: Option<String>,
+    #[serde(default)]
+    pub composition: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeskIncidentLink {
+    pub incident_id: String,
+    pub run_id: String,
+    pub owner_confirmed: bool,
+    pub classification: String,
+    #[serde(default)]
+    pub linked_issue_id: Option<String>,
+    #[serde(default)]
+    pub linked_regression_test_id: Option<String>,
+    #[serde(default)]
+    pub linked_pr_id: Option<String>,
+    #[serde(default)]
+    pub deployment_sample_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IncidentCohortLinkageInput {
+    pub project_id: String,
+    pub cohort_scope: String,
+    pub total_started_runs: u64,
+    pub started_runs: Vec<StartedRunCohortEntry>,
+    pub incidents: Vec<DeskIncidentLink>,
+    #[serde(default)]
+    pub deployed_sample_run_ids: Option<Vec<String>>,
+}
+
+fn sanitize_line(raw: &str) -> String {
+    raw.chars()
+        .filter(|&ch| !is_unsafe_control_or_format(ch))
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn is_unsafe_control_or_format(ch: char) -> bool {
+    ch == '\0'
+        || ch == '\u{2028}'
+        || ch == '\u{2029}'
+        || (ch.is_control() && !ch.is_whitespace())
+        || matches!(
+            ch,
+            '\u{200B}'..='\u{200F}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2066}'..='\u{2069}'
+                | '\u{FEFF}'
+        )
+}
+
+fn normalize_model_id(raw: Option<&str>) -> Option<String> {
+    raw.map(sanitize_line).filter(|s| !s.is_empty())
+}
+
+fn slugify_segment(raw: &str, max_len: usize) -> String {
+    let mut out = String::new();
+    let mut prev_dash = false;
+    for ch in raw.to_ascii_lowercase().chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch);
+            prev_dash = false;
+        } else if !prev_dash && !out.is_empty() {
+            out.push('-');
+            prev_dash = true;
+        }
+    }
+    let trimmed = out.trim_matches('-');
+    let sliced: String = trimmed.chars().take(max_len).collect();
+    let final_slug = sliced.trim_end_matches('-');
+    if final_slug.is_empty() {
+        "general".to_string()
+    } else {
+        final_slug.to_string()
+    }
+}
+
+fn short_hash(input: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(input.as_bytes());
+    let hex = format!("{:x}", hasher.finalize());
+    hex[..16].to_string()
+}
+
+fn is_valid_project_id(raw: &str) -> bool {
+    if raw.is_empty() || raw.len() > 128 || raw.contains("..") {
+        return false;
+    }
+    let mut chars = raw.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    first.is_ascii_alphanumeric()
+        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+}
+
+fn is_valid_code(raw: &str) -> bool {
+    if raw.is_empty() || raw.len() > 96 {
+        return false;
+    }
+    let mut chars = raw.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    (first.is_ascii_lowercase() || first.is_ascii_digit())
+        && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '_' | '.' | '-'))
+}
+
+fn is_valid_lesson_id(raw: &str) -> bool {
+    let Some(rest) = raw.strip_prefix("lx-") else {
+        return false;
+    };
+    if rest.len() < 3 || rest.len() > 64 {
+        return false;
+    }
+    let mut chars = rest.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    (first.is_ascii_lowercase() || first.is_ascii_digit())
+        && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+}
+
+fn is_valid_proposal_id(raw: &str) -> bool {
+    if raw.len() < 3 || raw.len() > 128 {
+        return false;
+    }
+    let mut chars = raw.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    first.is_ascii_alphanumeric()
+        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+}
+
+fn check_forbidden_keys(val: &Value) -> Result<(), RetroProposalError> {
+    match val {
+        Value::Object(map) => {
+            for (k, v) in map {
+                if FORBIDDEN_JSON_KEYS.contains(&k.as_str()) {
+                    return Err(RetroProposalError::new(
+                        "invalid_retro_json",
+                        format!("Forbidden JSON property key in retro output: {k}"),
+                    ));
+                }
+                check_forbidden_keys(v)?;
+            }
+            Ok(())
+        }
+        Value::Array(items) => {
+            for item in items {
+                check_forbidden_keys(item)?;
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+pub fn parse_af_retro_json(raw_json: &str) -> Result<AfRetroReport, RetroProposalError> {
+    if raw_json.trim().is_empty() {
+        return Err(RetroProposalError::new(
+            "invalid_retro_json",
+            "af retro JSON output must be non-empty",
+        ));
+    }
+    if raw_json.len() > MAX_RETRO_JSON_BYTES || raw_json.contains('\0') {
+        return Err(RetroProposalError::new(
+            "invalid_retro_json",
+            "af retro JSON output exceeds byte limit or contains null bytes",
+        ));
+    }
+    let raw_val: Value = serde_json::from_str(raw_json)
+        .map_err(|_| RetroProposalError::new("invalid_retro_json", "Failed to parse af retro JSON output"))?;
+    check_forbidden_keys(&raw_val)?;
+    parse_af_retro_value(&raw_val)
+}
+
+pub fn parse_af_retro_value(val: &Value) -> Result<AfRetroReport, RetroProposalError> {
+    check_forbidden_keys(val)?;
+    let report: AfRetroReport = serde_json::from_value(val.clone()).map_err(|err| {
+        RetroProposalError::new("invalid_retro_schema", format!("Invalid af-retro/1 schema: {err}"))
+    })?;
+    if report.format != "af-retro/1" {
+        return Err(RetroProposalError::new(
+            "invalid_retro_schema",
+            format!("Unsupported retro format: {}", report.format),
+        ));
+    }
+    if !report.read_only {
+        return Err(RetroProposalError::new(
+            "invalid_retro_schema",
+            "af-retro/1 report must declare read_only=true",
+        ));
+    }
+    if report.runs_analyzed != report.runs.len() as u64 {
+        return Err(RetroProposalError::new(
+            "invalid_retro_schema",
+            "runs_analyzed must match runs.length",
+        ));
+    }
+    if !report.cost.known_usd.is_finite() || report.cost.known_usd < 0.0 {
+        return Err(RetroProposalError::new(
+            "invalid_retro_schema",
+            "cost.known_usd must be finite and non-negative",
+        ));
+    }
+    if let Some(usd) = report.cost.usd
+        && (!usd.is_finite() || usd < 0.0)
+    {
+        return Err(RetroProposalError::new(
+            "invalid_retro_schema",
+            "cost.usd must be finite and non-negative",
+        ));
+    }
+
+    let mut done = 0u64;
+    let mut aborted = 0u64;
+    let mut active = 0u64;
+    for run in &report.runs {
+        if run.run.trim().is_empty() || !run.known_usd.is_finite() || run.known_usd < 0.0 {
+            return Err(RetroProposalError::new(
+                "invalid_retro_schema",
+                "Invalid run entry in af-retro/1 report",
+            ));
+        }
+        match run.status.as_str() {
+            "done" => done += 1,
+            "aborted" => aborted += 1,
+            "active" => active += 1,
+            other => {
+                return Err(RetroProposalError::new(
+                    "invalid_retro_schema",
+                    format!("Invalid run status: {other}"),
+                ));
+            }
+        }
+    }
+    if report.outcomes.done != done
+        || report.outcomes.aborted != aborted
+        || report.outcomes.active != active
+    {
+        return Err(RetroProposalError::new(
+            "invalid_retro_schema",
+            "outcomes status counts must match runs[].status totals",
+        ));
+    }
+    for rec in &report.recommendations {
+        let code = rec.code.trim();
+        if !is_valid_code(code) {
+            return Err(RetroProposalError::new(
+                "invalid_retro_schema",
+                format!("Invalid recommendation code: {code}"),
+            ));
+        }
+        if !matches!(rec.severity.as_str(), "high" | "medium" | "low") {
+            return Err(RetroProposalError::new(
+                "invalid_retro_schema",
+                format!("Invalid recommendation severity: {}", rec.severity),
+            ));
+        }
+        if rec.category.trim().is_empty()
+            || rec.evidence.trim().is_empty()
+            || rec.action.trim().is_empty()
+        {
+            return Err(RetroProposalError::new(
+                "invalid_retro_schema",
+                "Recommendation category, evidence, and action must be non-empty",
+            ));
+        }
+    }
+    if let Some(obs) = &report.observations
+        && !matches!(obs.comparability.status.as_str(), "withheld" | "comparable")
+    {
+        return Err(RetroProposalError::new(
+            "invalid_retro_schema",
+            format!("Invalid comparability status: {}", obs.comparability.status),
+        ));
+    }
+    Ok(report)
+}
+
+fn has_class_a_signal(raw: &str) -> bool {
+    if raw.is_empty() {
+        return false;
+    }
+    let lower = raw.to_ascii_lowercase();
+    if CLASS_A_SURFACES.contains(&lower.as_str()) {
+        return true;
+    }
+    lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|tok| !tok.is_empty())
+        .any(|tok| CLASS_A_SURFACES.contains(&tok))
+}
+
+pub fn classify_proposal_surface(
+    target_surface: Option<&str>,
+    category: &str,
+    code: &str,
+) -> &'static str {
+    let surface = target_surface
+        .map(sanitize_line)
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    let cat = sanitize_line(category).to_ascii_lowercase();
+    let norm_code = sanitize_line(code).to_ascii_lowercase();
+
+    if has_class_a_signal(&surface) || has_class_a_signal(&cat) || has_class_a_signal(&norm_code) {
+        return "A";
+    }
+
+    if !surface.is_empty() {
+        if surface == "unknown" {
+            return "unknown";
+        }
+        if EXPLICIT_CLASS_J_SURFACES.contains(&surface.as_str())
+            || GATE_FIRST_CATEGORIES.contains(&surface.as_str())
+        {
+            return "J";
+        }
+        if EXPLICIT_CLASS_B_SURFACES.contains(&surface.as_str()) {
+            return "B";
+        }
+        return "unknown";
+    }
+
+    if EXPLICIT_CLASS_J_SURFACES.contains(&cat.as_str())
+        || GATE_FIRST_CATEGORIES.contains(&cat.as_str())
+    {
+        return "J";
+    }
+    if EXPLICIT_CLASS_B_SURFACES.contains(&cat.as_str()) {
+        return "B";
+    }
+    "unknown"
+}
+
+fn severity_rank(severity: &str) -> u8 {
+    match severity {
+        "high" => 0,
+        "medium" => 1,
+        _ => 2,
+    }
+}
+
+fn kind_rank(kind: &str) -> u8 {
+    match kind {
+        "defect_or_design_change" => 0,
+        "gate_first_note" => 1,
+        "lx_experience_draft" => 2,
+        _ => 3,
+    }
+}
+
+fn build_counter_evidence(report: &AfRetroReport) -> String {
+    let clean_done_runs = report
+        .runs
+        .iter()
+        .filter(|r| {
+            r.status == "done"
+                && r.verify_failed == 0
+                && r.verify_error == 0
+                && r.review_request_changes == 0
+                && r.rework_renders == 0
+        })
+        .count();
+    format!(
+        "Counter-evidence: {}/{} green verifies, {}/{} review approvals, {}/{} clean done runs (cost_missing_calls={})",
+        report.verify.green,
+        report.verify.total,
+        report.review.approve,
+        report.review.total,
+        clean_done_runs,
+        report.runs.len(),
+        report.cost.usd_missing
+    )
+}
+
+fn merge_reinforcement(
+    default_proposal_id: String,
+    clean_evidence: &str,
+    existing: Option<&ExistingRetroProposalRef>,
+) -> (String, Vec<String>, u64, Option<String>) {
+    let Some(existing_ref) = existing else {
+        return (
+            default_proposal_id,
+            vec![clean_evidence.to_string()],
+            1,
+            None,
+        );
+    };
+    let mut history: Vec<String> = existing_ref
+        .prior_evidence
+        .iter()
+        .map(|s| sanitize_line(s))
+        .filter(|s| !s.is_empty())
+        .collect();
+    let is_new_evidence = !history.iter().any(|entry| entry == clean_evidence);
+    if is_new_evidence {
+        history.push(clean_evidence.to_string());
+    }
+    let prior_count = existing_ref
+        .recurrence_count
+        .unwrap_or_else(|| (existing_ref.prior_evidence.len() as u64).max(1));
+    let recurrence_count = if is_new_evidence {
+        prior_count + 1
+    } else {
+        prior_count
+    };
+    (
+        existing_ref.proposal_id.clone(),
+        history,
+        recurrence_count,
+        Some(existing_ref.proposal_id.clone()),
+    )
+}
+
+fn is_clean_post_upgrade_green_streak(
+    report: &AfRetroReport,
+    model_observed: &str,
+    verified_run_models: &HashMap<String, Option<String>>,
+    min_sustained_done_runs: u64,
+) -> bool {
+    if report.outcomes.done < min_sustained_done_runs
+        || report.outcomes.aborted > 0
+        || report.outcomes.active > 0
+        || report.outcomes.blocked_events > 0
+        || report.outcomes.task_failures > 0
+        || report.outcomes.provider_errors > 0
+    {
+        return false;
+    }
+    if report.verify.total == 0
+        || report.verify.green != report.verify.total
+        || report.verify.failed > 0
+        || report.verify.error > 0
+        || report.verify.unavailable > 0
+        || report.verify.incomplete > 0
+        || report.verify.invalid > 0
+        || report.verify.flaky > 0
+        || report.verify.contract_broken > 0
+    {
+        return false;
+    }
+    if report.review.request_changes > 0
+        || report.review.rework_renders > 0
+        || report.review.unavailable > 0
+        || report.review.ungrounded_findings > 0
+        || report.review.partial_or_failed_coverage > 0
+    {
+        return false;
+    }
+    if report.cost.model_drift_calls > 0 {
+        return false;
+    }
+
+    let target_lower = model_observed.to_ascii_lowercase();
+    for run in &report.runs {
+        if run.status != "done"
+            || run.verify_total == 0
+            || run.verify_failed > 0
+            || run.verify_error > 0
+            || run.verify_unavailable > 0
+            || run.verify_incomplete > 0
+            || run.verify_invalid > 0
+            || run.verify_flaky > 0
+            || run.review_request_changes > 0
+            || run.rework_renders > 0
+        {
+            return false;
+        }
+        let run_model = if let Some(models) = &run.models_observed
+            && !models.is_empty()
+        {
+            let uniq: BTreeSet<String> = models
+                .iter()
+                .filter_map(|m| normalize_model_id(Some(m)))
+                .collect();
+            if uniq.len() == 1 {
+                uniq.into_iter()
+                    .next()
+                    .filter(|m| !m.eq_ignore_ascii_case("unknown"))
+            } else {
+                None
+            }
+        } else if let Some(m) = &run.model_observed {
+            normalize_model_id(Some(m))
+        } else {
+            verified_run_models
+                .get(&run.run)
+                .and_then(|opt| normalize_model_id(opt.as_deref()))
+        };
+        let Some(observed) = run_model else {
+            return false;
+        };
+        if observed.to_ascii_lowercase() != target_lower {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn render_experience_markdown(
+    lesson_id: &str,
+    cue: &str,
+    lesson: &str,
+    evidence: &str,
+    counter_evidence: Option<&str>,
+    remove_when: &str,
+    model_observed: Option<&str>,
+) -> String {
+    let model_label = normalize_model_id(model_observed).unwrap_or_else(|| "unknown".to_string());
+    let mut lines = vec![
+        format!("# {lesson_id}"),
+        String::new(),
+        format!("- **cue:** {cue}"),
+        format!("- **lesson:** {lesson}"),
+        format!("- **evidence:** {evidence}"),
+    ];
+    if let Some(counter) = counter_evidence.filter(|s| !s.trim().is_empty()) {
+        lines.push(format!("- **counter_evidence:** {counter}"));
+    }
+    lines.push(format!("- **remove_when:** {remove_when}"));
+    lines.push(format!("- **model_observed:** {model_label}"));
+    lines.join("\n")
+}
+
+pub fn project_retro_proposals(
+    report: &AfRetroReport,
+    ctx: &RetroProposalContext,
+) -> Result<Value, RetroProposalError> {
+    let project_id = ctx.project_id.trim();
+    if !is_valid_project_id(project_id) {
+        return Err(RetroProposalError::new(
+            "invalid_project_id",
+            format!("Invalid projectId for retro proposal projection: {}", ctx.project_id),
+        ));
+    }
+    let min_comparable = ctx.min_comparable_runs.unwrap_or(DEFAULT_MIN_COMPARABLE_RUNS);
+    if min_comparable < 1 {
+        return Err(RetroProposalError::new(
+            "invalid_projection_options",
+            "minComparableRuns must be a positive integer",
+        ));
+    }
+    let min_sustained = ctx
+        .min_sustained_done_runs_for_subtraction
+        .unwrap_or(DEFAULT_MIN_SUSTAINED_DONE_RUNS);
+    if min_sustained < 1 {
+        return Err(RetroProposalError::new(
+            "invalid_projection_options",
+            "minSustainedDoneRunsForSubtraction must be a positive integer",
+        ));
+    }
+
+    let mut validated_lessons = Vec::with_capacity(ctx.attached_lessons.len());
+    for raw_lesson in &ctx.attached_lessons {
+        let lid = raw_lesson.lesson_id.trim();
+        if !is_valid_lesson_id(lid) {
+            return Err(RetroProposalError::new(
+                "invalid_attached_lesson",
+                format!("Invalid lessonId in attachedLessons: {lid}"),
+            ));
+        }
+        let Some(model) = normalize_model_id(Some(&raw_lesson.attached_at_model)) else {
+            return Err(RetroProposalError::new(
+                "invalid_attached_lesson",
+                "Attached lesson requires printable attachedAtModel",
+            ));
+        };
+        let cat = sanitize_line(&raw_lesson.category).to_ascii_lowercase();
+        if cat.is_empty() || raw_lesson.related_codes.is_empty() {
+            return Err(RetroProposalError::new(
+                "invalid_attached_lesson",
+                "Attached lesson requires non-empty category and relatedCodes",
+            ));
+        }
+        let mut codes = Vec::with_capacity(raw_lesson.related_codes.len());
+        for code in &raw_lesson.related_codes {
+            let cleaned = sanitize_line(code);
+            if !is_valid_code(&cleaned) {
+                return Err(RetroProposalError::new(
+                    "invalid_attached_lesson",
+                    format!("Invalid relatedCode in attached lesson: {cleaned}"),
+                ));
+            }
+            codes.push(cleaned);
+        }
+        validated_lessons.push(AttachedLxLesson {
+            lesson_id: lid.to_string(),
+            attached_at_model: model,
+            category: cat,
+            related_codes: codes,
+        });
+    }
+
+    let mut existing_by_key: HashMap<String, ExistingRetroProposalRef> = HashMap::new();
+    for raw_ref in &ctx.existing_proposals {
+        let prop_id = sanitize_line(&raw_ref.proposal_id);
+        let cat = sanitize_line(&raw_ref.category).to_ascii_lowercase();
+        let code = sanitize_line(&raw_ref.recommendation_code);
+        if !is_valid_proposal_id(&prop_id) || cat.is_empty() || !is_valid_code(&code) {
+            return Err(RetroProposalError::new(
+                "invalid_existing_proposal",
+                "Invalid existing proposal reference",
+            ));
+        }
+        let key = format!("{cat}:{code}");
+        if existing_by_key.contains_key(&key) {
+            return Err(RetroProposalError::new(
+                "duplicate_existing_proposal",
+                format!("Duplicate existing proposal key: {key}"),
+            ));
+        }
+        existing_by_key.insert(
+            key,
+            ExistingRetroProposalRef {
+                proposal_id: prop_id,
+                category: cat,
+                recommendation_code: code,
+                prior_evidence: raw_ref.prior_evidence.clone(),
+                recurrence_count: raw_ref.recurrence_count,
+            },
+        );
+    }
+
+    let model_observed = normalize_model_id(ctx.model_observed.as_deref());
+    let harness_version = normalize_model_id(ctx.harness_version.as_deref());
+    let comparable_runs = report.outcomes.done + report.outcomes.aborted;
+    let human_interventions = report.outcomes.blocked_events + report.review.limit_reached;
+    let cost_complete = report.cost.usd_missing == 0 && report.cost.usd.is_some();
+
+    let metrics_summary = json!({
+        "comparableRuns": comparable_runs,
+        "doneRuns": report.outcomes.done,
+        "abortedRuns": report.outcomes.aborted,
+        "activeRuns": report.outcomes.active,
+        "reworkRenders": report.review.rework_renders,
+        "reviewRequestChanges": report.review.request_changes,
+        "humanInterventions": human_interventions,
+        "totalCostCalls": report.cost.calls,
+        "knownCostUsd": report.cost.known_usd,
+        "missingCostCalls": report.cost.usd_missing,
+        "costComplete": cost_complete,
+    });
+
+    let compositions: Vec<String> = report
+        .runs
+        .iter()
+        .filter_map(|r| normalize_model_id(r.composition.as_deref()))
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let scope = json!({
+        "projectId": project_id,
+        "compositions": compositions,
+        "modelObserved": model_observed,
+        "harnessVersion": harness_version,
+    });
+    let source_run_ids: Vec<String> = report.runs.iter().map(|r| r.run.clone()).collect();
+    let counter_evidence = build_counter_evidence(report);
+    let observations_summary = report.observations.as_ref().map(|obs| {
+        json!({
+            "confirmedStartedRuns": obs.confirmed_started_runs,
+            "unreadableRuns": obs.unreadable_runs.unwrap_or(0),
+            "cohortCount": obs.cohorts.len(),
+            "comparabilityStatus": obs.comparability.status,
+            "comparabilityReason": obs.comparability.reason.as_deref().map(sanitize_line),
+        })
+    });
+
+    let mut hold_reasons: Vec<String> = Vec::new();
+    if let Some(obs) = &report.observations
+        && obs.comparability.status == "withheld"
+    {
+        let reason = obs
+            .comparability
+            .reason
+            .as_deref()
+            .map(sanitize_line)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "observational_p0_only".to_string());
+        hold_reasons.push(format!("core_comparability_withheld: {reason}"));
+    }
+    if comparable_runs < min_comparable {
+        hold_reasons.push(format!(
+            "insufficient_comparable_runs: observed={comparable_runs}, required>={min_comparable}"
+        ));
+    }
+    if !hold_reasons.is_empty() {
+        return Ok(json!({
+            "schemaVersion": "af-retro-proposals/1",
+            "format": "af-retro-proposals/1",
+            "projectId": project_id,
+            "sourceFormat": "af-retro/1",
+            "readOnly": true,
+            "llmCallsUsed": 0,
+            "runsAnalyzed": report.runs_analyzed,
+            "modelObserved": model_observed,
+            "metricsSummary": metrics_summary,
+            "observationsSummary": observations_summary,
+            "judgmentHeld": true,
+            "holdReasons": hold_reasons,
+            "maxAllowedStage": "proposed",
+            "mutatesRunInput": false,
+            "mutatesLedger": false,
+            "mutatesTreatmentDigest": false,
+            "mutatesEvalCriteria": false,
+            "proposals": [],
+        }));
+    }
+
+    let review_status = if model_observed.is_some() {
+        "pending_human_review"
+    } else {
+        "inconclusive"
+    };
+
+    let mut proposals: Vec<Value> = Vec::new();
+    let mut seen_keys: HashSet<String> = HashSet::new();
+
+    for rec in &report.recommendations {
+        let clean_cat = sanitize_line(&rec.category).to_ascii_lowercase();
+        let clean_code = sanitize_line(&rec.code);
+        let clean_surface = rec
+            .target_surface
+            .as_deref()
+            .map(sanitize_line)
+            .map(|s| s.to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
+        let dedup_key = format!("{clean_cat}:{clean_code}");
+        if !seen_keys.insert(dedup_key.clone()) {
+            continue;
+        }
+        let existing_ref = existing_by_key.get(&dedup_key);
+        let device_class =
+            classify_proposal_surface(clean_surface.as_deref(), &clean_cat, &clean_code);
+        let clean_evidence = sanitize_line(&rec.evidence);
+        let clean_action = sanitize_line(&rec.action);
+
+        let proposal = match device_class {
+            "A" | "unknown" => {
+                let default_id = format!(
+                    "prop_{}",
+                    short_hash(&format!(
+                        "defect|{project_id}|{device_class}|{clean_code}|{clean_evidence}"
+                    ))
+                );
+                let (proposal_id, history, recurrence_count, reinforced_from) =
+                    merge_reinforcement(default_id, &clean_evidence, existing_ref);
+                let trigger_condition = format!(
+                    "When {clean_cat} signal {clean_code} fires on surface {} in {project_id}",
+                    clean_surface.as_deref().unwrap_or("unclassified")
+                );
+                let remove_when = format!(
+                    "Close after non-author owner resolves root defect or design-change RFC and verifies >= {min_sustained} clean runs"
+                );
+                let title = if device_class == "A" {
+                    format!("Defect/Design-Change Review (Class A): {clean_code}")
+                } else {
+                    format!("Defect/Design-Change Review (Unclassified Surface): {clean_code}")
+                };
+                json!({
+                    "proposalId": proposal_id,
+                    "kind": "defect_or_design_change",
+                    "deviceClass": device_class,
+                    "routingTarget": "defect_or_design_change",
+                    "applyCandidate": false,
+                    "textOnly": true,
+                    "proposalStatus": "proposed",
+                    "reviewStatus": review_status,
+                    "effectVerified": false,
+                    "severity": rec.severity,
+                    "category": clean_cat,
+                    "recommendationCode": clean_code,
+                    "targetSurface": clean_surface,
+                    "title": title,
+                    "triggerCondition": trigger_condition,
+                    "summarySentence": format!("Route to defect or design-change review (never capability skill): {clean_action}"),
+                    "evidence": clean_evidence,
+                    "counterEvidence": counter_evidence,
+                    "evidenceHistory": history,
+                    "recurrenceCount": recurrence_count,
+                    "reinforcedFromProposalId": reinforced_from,
+                    "scope": scope,
+                    "sourceRunIds": source_run_ids,
+                    "removeWhen": remove_when,
+                    "modelObserved": model_observed,
+                    "requiresHumanApproval": true,
+                    "requiresNonAuthorReviewer": true,
+                    "autoApplied": false,
+                    "mutatesLedger": false,
+                    "mutatesRunInput": false,
+                    "mutatesTreatmentDigest": false,
+                    "maxAllowedStage": "proposed",
+                    "provenance": "ledger",
+                })
+            }
+            "J" => {
+                let default_id = format!(
+                    "prop_{}",
+                    short_hash(&format!("gate|{project_id}|{clean_code}|{clean_evidence}"))
+                );
+                let (proposal_id, history, recurrence_count, reinforced_from) =
+                    merge_reinforcement(default_id, &clean_evidence, existing_ref);
+                let gate_suggestion = format!(
+                    "Prefer deterministic lint/verify/profile gate before adding prompt guidance: {clean_action}"
+                );
+                let trigger_condition = format!(
+                    "When {clean_cat} verifier/judge signal {clean_code} recurs in {project_id}"
+                );
+                let remove_when = format!(
+                    "Retire text note after deterministic gate or reviewer check achieves >= {min_sustained} clean runs with 0 {clean_code} signals"
+                );
+                json!({
+                    "proposalId": proposal_id,
+                    "kind": "gate_first_note",
+                    "deviceClass": "J",
+                    "routingTarget": "text_proposal_only",
+                    "applyCandidate": false,
+                    "textOnly": true,
+                    "proposalStatus": "proposed",
+                    "reviewStatus": review_status,
+                    "effectVerified": false,
+                    "severity": rec.severity,
+                    "category": clean_cat,
+                    "recommendationCode": clean_code,
+                    "targetSurface": clean_surface,
+                    "title": format!("Gate-First (Class J): {clean_code}"),
+                    "triggerCondition": trigger_condition,
+                    "summarySentence": gate_suggestion,
+                    "gateSuggestion": gate_suggestion,
+                    "evidence": clean_evidence,
+                    "counterEvidence": counter_evidence,
+                    "evidenceHistory": history,
+                    "recurrenceCount": recurrence_count,
+                    "reinforcedFromProposalId": reinforced_from,
+                    "scope": scope,
+                    "sourceRunIds": source_run_ids,
+                    "removeWhen": remove_when,
+                    "modelObserved": model_observed,
+                    "requiresHumanApproval": true,
+                    "requiresNonAuthorReviewer": true,
+                    "autoApplied": false,
+                    "mutatesLedger": false,
+                    "mutatesRunInput": false,
+                    "mutatesTreatmentDigest": false,
+                    "maxAllowedStage": "proposed",
+                    "provenance": "ledger",
+                })
+            }
+            _ => {
+                let id_digest = &short_hash(&format!("lx|{project_id}|{clean_cat}|{clean_code}"))[..8];
+                let lesson_id = format!(
+                    "lx-{}-{}-{id_digest}",
+                    slugify_segment(&clean_cat, 16),
+                    slugify_segment(&clean_code, 32)
+                );
+                if !is_valid_lesson_id(&lesson_id) {
+                    return Err(RetroProposalError::new(
+                        "invalid_lesson_id",
+                        format!("Generated lessonId failed validation: {lesson_id}"),
+                    ));
+                }
+                let target_lesson_path = format!(".agent-flow/lessons/{lesson_id}/EXPERIENCE.md");
+                let cue = format!(
+                    "When working in {project_id} on {clean_cat} flows matching {clean_code}"
+                );
+                let remove_when = format!(
+                    "Retire after a verified model upgrade achieves >= {min_sustained} consecutive done runs with 100% green verify, 0 review rework, and 0 {clean_code} signals"
+                );
+                let experience_markdown = render_experience_markdown(
+                    &lesson_id,
+                    &cue,
+                    &clean_action,
+                    &clean_evidence,
+                    Some(&counter_evidence),
+                    &remove_when,
+                    model_observed.as_deref(),
+                );
+                let default_id = format!(
+                    "prop_{}",
+                    short_hash(&format!(
+                        "lx_draft|{project_id}|{lesson_id}|{clean_evidence}"
+                    ))
+                );
+                let (proposal_id, history, recurrence_count, reinforced_from) =
+                    merge_reinforcement(default_id, &clean_evidence, existing_ref);
+                json!({
+                    "proposalId": proposal_id,
+                    "kind": "lx_experience_draft",
+                    "deviceClass": "B",
+                    "routingTarget": "human_review_candidate",
+                    "applyCandidate": true,
+                    "proposalStatus": "proposed",
+                    "reviewStatus": review_status,
+                    "effectVerified": false,
+                    "severity": rec.severity,
+                    "category": clean_cat,
+                    "recommendationCode": clean_code,
+                    "targetSurface": clean_surface,
+                    "lessonId": lesson_id,
+                    "targetLessonPath": target_lesson_path,
+                    "cue": cue,
+                    "triggerCondition": cue,
+                    "lesson": clean_action,
+                    "summarySentence": clean_action,
+                    "evidence": clean_evidence,
+                    "counterEvidence": counter_evidence,
+                    "evidenceHistory": history,
+                    "recurrenceCount": recurrence_count,
+                    "reinforcedFromProposalId": reinforced_from,
+                    "scope": scope,
+                    "sourceRunIds": source_run_ids,
+                    "removeWhen": remove_when,
+                    "modelObserved": model_observed,
+                    "modelObservedUnknown": model_observed.is_none(),
+                    "experienceMarkdown": experience_markdown,
+                    "requiresHumanApproval": true,
+                    "requiresNonAuthorReviewer": true,
+                    "autoApplied": false,
+                    "mutatesLedger": false,
+                    "mutatesRunInput": false,
+                    "mutatesTreatmentDigest": false,
+                    "maxAllowedStage": "proposed",
+                    "provenance": "ledger",
+                })
+            }
+        };
+        proposals.push(proposal);
+    }
+
+    if let Some(ref current_model) = model_observed
+        && !validated_lessons.is_empty()
+        && is_clean_post_upgrade_green_streak(
+            report,
+            current_model,
+            &ctx.verified_run_models,
+            min_sustained,
+        )
+    {
+        let active_codes: HashSet<String> = report
+            .recommendations
+            .iter()
+            .map(|r| sanitize_line(&r.code))
+            .collect();
+        let active_categories: HashSet<String> = report
+            .recommendations
+            .iter()
+            .map(|r| sanitize_line(&r.category).to_ascii_lowercase())
+            .collect();
+        let current_lower = current_model.to_ascii_lowercase();
+        for lesson in &validated_lessons {
+            if lesson.attached_at_model.to_ascii_lowercase() == current_lower
+                || active_categories.contains(&lesson.category)
+                || lesson.related_codes.iter().any(|c| active_codes.contains(c))
+            {
+                continue;
+            }
+            let evidence = format!(
+                "Verified post-upgrade streak on {current_model} (attached at {}): {} done runs, {}/{} green verify, 0 rework, 0 drift",
+                lesson.attached_at_model,
+                report.outcomes.done,
+                report.verify.green,
+                report.verify.total
+            );
+            let trigger_condition = format!(
+                "When attached lesson {} ({}, attached at {}) reaches >= {min_sustained} clean done runs on {current_model} with 0 active related recommendations",
+                lesson.lesson_id, lesson.category, lesson.attached_at_model
+            );
+            let summary_sentence = format!(
+                "Propose detaching {} after verified post-upgrade clean streak on {current_model}",
+                lesson.lesson_id
+            );
+            let remove_when = format!(
+                "Close subtraction proposal if {} regressions or related signals ({}) recur before or after detach",
+                lesson.category,
+                lesson.related_codes.join(", ")
+            );
+            let proposal_id = format!(
+                "prop_{}",
+                short_hash(&format!(
+                    "subtract|{project_id}|{}|{current_lower}",
+                    lesson.lesson_id
+                ))
+            );
+            proposals.push(json!({
+                "proposalId": proposal_id,
+                "kind": "subtract_lx_skill",
+                "deviceClass": "B",
+                "routingTarget": "human_review_candidate",
+                "applyCandidate": true,
+                "proposalStatus": "proposed",
+                "reviewStatus": "pending_human_review",
+                "effectVerified": false,
+                "severity": "low",
+                "category": lesson.category,
+                "lessonId": lesson.lesson_id,
+                "triggerCondition": trigger_condition,
+                "summarySentence": summary_sentence,
+                "removeWhen": remove_when,
+                "attachedAtModel": lesson.attached_at_model,
+                "currentModelObserved": current_model,
+                "modelObserved": current_model,
+                "sustainedDoneRuns": report.outcomes.done,
+                "evidence": evidence,
+                "counterEvidence": counter_evidence,
+                "scope": scope,
+                "sourceRunIds": source_run_ids,
+                "suggestedHumanCommand": format!("af skill detach {}", lesson.lesson_id),
+                "requiresHumanApproval": true,
+                "requiresNonAuthorReviewer": true,
+                "autoApplied": false,
+                "mutatesLedger": false,
+                "mutatesRunInput": false,
+                "mutatesTreatmentDigest": false,
+                "maxAllowedStage": "proposed",
+                "provenance": "ledger",
+            }));
+        }
+    }
+
+    proposals.sort_by(|left, right| {
+        let lk = left.get("kind").and_then(Value::as_str).unwrap_or("");
+        let rk = right.get("kind").and_then(Value::as_str).unwrap_or("");
+        kind_rank(lk)
+            .cmp(&kind_rank(rk))
+            .then_with(|| {
+                let ls = left.get("severity").and_then(Value::as_str).unwrap_or("low");
+                let rs = right.get("severity").and_then(Value::as_str).unwrap_or("low");
+                severity_rank(ls).cmp(&severity_rank(rs))
+            })
+            .then_with(|| {
+                let lkey = sort_key(left);
+                let rkey = sort_key(right);
+                lkey.cmp(&rkey)
+            })
+            .then_with(|| {
+                let lid = left.get("proposalId").and_then(Value::as_str).unwrap_or("");
+                let rid = right.get("proposalId").and_then(Value::as_str).unwrap_or("");
+                lid.cmp(rid)
+            })
+    });
+
+    Ok(json!({
+        "schemaVersion": "af-retro-proposals/1",
+        "format": "af-retro-proposals/1",
+        "projectId": project_id,
+        "sourceFormat": "af-retro/1",
+        "readOnly": true,
+        "llmCallsUsed": 0,
+        "runsAnalyzed": report.runs_analyzed,
+        "modelObserved": model_observed,
+        "metricsSummary": metrics_summary,
+        "observationsSummary": observations_summary,
+        "judgmentHeld": false,
+        "holdReasons": [],
+        "maxAllowedStage": "proposed",
+        "mutatesRunInput": false,
+        "mutatesLedger": false,
+        "mutatesTreatmentDigest": false,
+        "mutatesEvalCriteria": false,
+        "proposals": proposals,
+    }))
+}
+
+fn sort_key(proposal: &Value) -> String {
+    if proposal.get("kind").and_then(Value::as_str) == Some("subtract_lx_skill") {
+        return proposal
+            .get("lessonId")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+    }
+    let code = proposal
+        .get("recommendationCode")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let cat = proposal.get("category").and_then(Value::as_str).unwrap_or("");
+    format!("{code}:{cat}")
+}
+
+pub fn evaluate_retro_proposal_review(input: &RetroProposalReviewInput) -> RetroProposalReviewResult {
+    let proposal_id = sanitize_line(&input.proposal.proposal_id);
+    let author_id = sanitize_line(&input.author_id);
+    let reviewer_id = sanitize_line(&input.reviewer_id);
+
+    let make = |allowed: bool,
+                verdict: &'static str,
+                code: &'static str,
+                resulting_status: &'static str,
+                message: String| RetroProposalReviewResult {
+        allowed,
+        verdict,
+        code,
+        proposal_id: proposal_id.clone(),
+        resulting_status,
+        max_allowed_stage: "proposed",
+        mutates_run_input: false,
+        mutates_ledger: false,
+        mutates_treatment_digest: false,
+        mutates_eval_criteria: false,
+        message,
+    };
+
+    if !is_valid_proposal_id(&proposal_id) || author_id.is_empty() || reviewer_id.is_empty() {
+        return make(
+            false,
+            "inconclusive",
+            "invalid_reviewer_or_author",
+            "held_for_evidence",
+            "Proposal review requires valid proposalId, authorId, and reviewerId".to_string(),
+        );
+    }
+    if author_id.eq_ignore_ascii_case(&reviewer_id) {
+        return make(
+            false,
+            "inconclusive",
+            "self_approval_forbidden",
+            "held_for_evidence",
+            "Proposal author cannot approve or review their own proposal".to_string(),
+        );
+    }
+
+    let target_stage = input.target_stage.as_deref().unwrap_or("proposed");
+    if target_stage != "proposed" {
+        return make(
+            false,
+            "inconclusive",
+            "stage_locked_before_m7_g7",
+            "proposed",
+            format!(
+                "Stage {target_stage} is forbidden before M7/G7 runner isolation and separate approval"
+            ),
+        );
+    }
+
+    if normalize_model_id(input.model_observed.as_deref()).is_none() {
+        return make(
+            false,
+            "inconclusive",
+            "model_observed_missing",
+            "held_for_evidence",
+            "Missing or empty model_observed forces inconclusive review hold (fail-closed)"
+                .to_string(),
+        );
+    }
+
+    if !matches!(input.proposal.device_class.as_str(), "A" | "J" | "B" | "unknown")
+        || !matches!(input.confirmed_device_class.as_str(), "A" | "J" | "B" | "unknown")
+    {
+        return make(
+            false,
+            "inconclusive",
+            "invalid_review_input",
+            "held_for_evidence",
+            "Device class must be one of A, J, B, unknown".to_string(),
+        );
+    }
+
+    if input.confirmed_device_class != input.proposal.device_class {
+        return make(
+            false,
+            "inconclusive",
+            "device_class_confirmation_mismatch",
+            "held_for_evidence",
+            "Non-author reviewer must confirm matching A/J/B/unknown surface classification"
+                .to_string(),
+        );
+    }
+
+    if matches!(input.proposal.device_class.as_str(), "A" | "unknown")
+        && input.decision == "approve_draft"
+    {
+        return make(
+            false,
+            "inconclusive",
+            "class_a_or_unknown_must_route_to_defect",
+            "routed_to_defect",
+            "Class A or unclassified proposals must be routed to defect or design-change review"
+                .to_string(),
+        );
+    }
+
+    if input.proposal.device_class == "J"
+        && input.decision == "approve_draft"
+        && input.intent.as_deref() == Some("apply_candidate")
+    {
+        return make(
+            false,
+            "inconclusive",
+            "class_j_text_proposal_only",
+            "proposed",
+            "Class J verifier/judge surfaces allow text proposals only".to_string(),
+        );
+    }
+
+    let resulting_status = match input.decision.as_str() {
+        "reject" => "rejected",
+        "route_to_defect" => "routed_to_defect",
+        "request_more_evidence" => "held_for_evidence",
+        "approve_draft" => "proposed",
+        _ => {
+            return make(
+                false,
+                "inconclusive",
+                "invalid_review_input",
+                "held_for_evidence",
+                format!("Unsupported review decision: {}", input.decision),
+            );
+        }
+    };
+
+    make(
+        true,
+        "reviewed",
+        "review_recorded",
+        resulting_status,
+        "Non-author human review recorded without mutating run inputs or ledger".to_string(),
+    )
+}
+
+fn sanitize_safe_identifier(raw: &str, field_name: &str) -> Result<String, RetroProposalError> {
+    let cleaned = sanitize_line(raw);
+    if cleaned.is_empty() || cleaned != raw.trim() {
+        return Err(RetroProposalError::new(
+            "invalid_incident_cohort",
+            format!("Field {field_name} contains disallowed control or bidi characters"),
+        ));
+    }
+    Ok(cleaned)
+}
+
+pub fn link_incident_cohort(
+    input: &IncidentCohortLinkageInput,
+) -> Result<Value, RetroProposalError> {
+    let project_id = input.project_id.trim();
+    if !is_valid_project_id(project_id) {
+        return Err(RetroProposalError::new(
+            "invalid_project_id",
+            format!("Invalid projectId for incident cohort linkage: {}", input.project_id),
+        ));
+    }
+    if input.cohort_scope != "all_started_runs" {
+        return Err(RetroProposalError::new(
+            "invalid_incident_cohort",
+            "cohortScope must be 'all_started_runs'",
+        ));
+    }
+    if input.started_runs.len() as u64 != input.total_started_runs {
+        return Err(RetroProposalError::new(
+            "incomplete_started_run_cohort",
+            format!(
+                "Started-run cohort must include all started runs ({}), not a filtered subset ({})",
+                input.total_started_runs,
+                input.started_runs.len()
+            ),
+        ));
+    }
+
+    let mut run_ids: HashSet<String> = HashSet::new();
+    let mut done = 0u64;
+    let mut aborted = 0u64;
+    let mut active = 0u64;
+    for run in &input.started_runs {
+        let clean_run_id = sanitize_safe_identifier(&run.run_id, "runId")?;
+        if !run_ids.insert(clean_run_id.clone()) {
+            return Err(RetroProposalError::new(
+                "duplicate_started_run",
+                format!("Duplicate runId in started-run cohort: {clean_run_id}"),
+            ));
+        }
+        match run.status.as_str() {
+            "done" => done += 1,
+            "aborted" => aborted += 1,
+            "active" => active += 1,
+            other => {
+                return Err(RetroProposalError::new(
+                    "invalid_incident_cohort",
+                    format!("Invalid run status in cohort: {other}"),
+                ));
+            }
+        }
+    }
+
+    let mut seen_incidents: HashSet<String> = HashSet::new();
+    let mut linked_run_ids: HashSet<String> = HashSet::new();
+    let mut confirmed_issues: HashSet<String> = HashSet::new();
+    let mut regression_tests: HashSet<String> = HashSet::new();
+    let mut linked_prs: HashSet<String> = HashSet::new();
+
+    let mut confirmed_recurrence_count = 0u64;
+    let mut misclassified_or_duplicate_count = 0u64;
+    let mut unobserved_count = 0u64;
+    let mut unconfirmed_count = 0u64;
+    let mut unmatched_run_incident_count = 0u64;
+
+    for incident in &input.incidents {
+        let clean_incident_id = sanitize_safe_identifier(&incident.incident_id, "incidentId")?;
+        let clean_run_id = sanitize_safe_identifier(&incident.run_id, "incident.runId")?;
+        if !seen_incidents.insert(clean_incident_id.clone()) {
+            return Err(RetroProposalError::new(
+                "duplicate_incident",
+                format!("Duplicate incidentId in cohort linkage: {clean_incident_id}"),
+            ));
+        }
+        if !run_ids.contains(&clean_run_id) {
+            unmatched_run_incident_count += 1;
+            continue;
+        }
+        if !incident.owner_confirmed {
+            unconfirmed_count += 1;
+            continue;
+        }
+        linked_run_ids.insert(clean_run_id);
+        match incident.classification.as_str() {
+            "confirmed_recurrence" => {
+                confirmed_recurrence_count += 1;
+                if let Some(issue) = &incident.linked_issue_id {
+                    confirmed_issues.insert(sanitize_safe_identifier(issue, "linkedIssueId")?);
+                }
+                if let Some(test_id) = &incident.linked_regression_test_id {
+                    regression_tests
+                        .insert(sanitize_safe_identifier(test_id, "linkedRegressionTestId")?);
+                }
+                if let Some(pr_id) = &incident.linked_pr_id {
+                    linked_prs.insert(sanitize_safe_identifier(pr_id, "linkedPrId")?);
+                }
+            }
+            "misclassified" | "duplicate" => {
+                misclassified_or_duplicate_count += 1;
+            }
+            "unobserved" => {
+                unobserved_count += 1;
+            }
+            other => {
+                return Err(RetroProposalError::new(
+                    "invalid_incident_cohort",
+                    format!("Invalid incident classification: {other}"),
+                ));
+            }
+        }
+    }
+
+    let mut verified_deployed_set: BTreeSet<String> = BTreeSet::new();
+    if let Some(deployed) = &input.deployed_sample_run_ids {
+        for run_id in deployed {
+            let clean = sanitize_safe_identifier(run_id, "deployedSampleRunIds")?;
+            if run_ids.contains(&clean) {
+                verified_deployed_set.insert(clean);
+            }
+        }
+    }
+    let verified_deployed: Vec<String> = verified_deployed_set.into_iter().collect();
+    let effect_status = if verified_deployed.is_empty() {
+        "unverified_no_deployed_sample"
+    } else {
+        "observed_pending_controlled_eval"
+    };
+
+    Ok(json!({
+        "format": "af-retro-incident-cohort/1",
+        "projectId": project_id,
+        "readOnly": true,
+        "startedRunCohort": {
+            "totalStarted": input.started_runs.len(),
+            "done": done,
+            "aborted": aborted,
+            "active": active,
+            "includesNonDoneRuns": aborted > 0 || active > 0,
+            "linkedRunCount": linked_run_ids.len(),
+        },
+        "incidentBreakdown": {
+            "confirmedRecurrenceCount": confirmed_recurrence_count,
+            "misclassifiedOrDuplicateCount": misclassified_or_duplicate_count,
+            "unobservedCount": unobserved_count,
+            "unconfirmedCount": unconfirmed_count,
+            "unmatchedRunIncidentCount": unmatched_run_incident_count,
+        },
+        "linkedArtifacts": {
+            "confirmedIssueCount": confirmed_issues.len(),
+            "regressionTestCount": regression_tests.len(),
+            "prCount": linked_prs.len(),
+            "countsAreNotEffectProof": true,
+        },
+        "deployedSample": {
+            "deployedRunCount": verified_deployed.len(),
+            "verifiedDeployedRunIds": verified_deployed,
+        },
+        "effectStatus": effect_status,
+        "effectVerified": false,
+        "effectDeclared": false,
+        "maxAllowedStage": "proposed",
+        "mutatesRunInput": false,
+        "mutatesLedger": false,
+        "mutatesTreatmentDigest": false,
+        "mutatesEvalCriteria": false,
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_retro_json(recommendations: Value) -> Value {
+        json!({
+            "format": "af-retro/1",
+            "read_only": true,
+            "run": null,
+            "runs_analyzed": 2,
+            "outcomes": {
+                "done": 2,
+                "aborted": 0,
+                "active": 0,
+                "blocked_events": 0,
+                "task_failures": 0,
+                "provider_errors": 0
+            },
+            "verify": {
+                "total": 2,
+                "green": 2,
+                "failed": 0,
+                "error": 0,
+                "unavailable": 0,
+                "incomplete": 0,
+                "invalid": 0,
+                "flaky": 0,
+                "contract_broken": 0,
+                "test_first": 0,
+                "failing_gates": {}
+            },
+            "cost": {
+                "calls": 4,
+                "usd": 0.42,
+                "known_usd": 0.42,
+                "usd_missing": 0,
+                "effort_drift_calls": 0,
+                "effort_unknown_calls": 0,
+                "model_drift_calls": 0
+            },
+            "review": {
+                "total": 2,
+                "approve": 2,
+                "request_changes": 0,
+                "unavailable": 0,
+                "rework_renders": 0,
+                "ungrounded_findings": 0,
+                "partial_or_failed_coverage": 0,
+                "limit_reached": 0,
+                "max_request_changes_per_run": 0
+            },
+            "skills": {
+                "renders": 2,
+                "budget_over_renders": 0,
+                "truncated_renders": 0,
+                "total_render_bytes": 512,
+                "total_skill_bytes": 128,
+                "skipped_skill_events": 0,
+                "skill_reads": 1,
+                "full_reads": 1,
+                "partial_reads": 0,
+                "duplicate_reads": 0,
+                "top_read_files": []
+            },
+            "runs": [
+                {
+                    "run": "run-1",
+                    "composition": "default",
+                    "model_observed": "claude-sonnet-4",
+                    "status": "done",
+                    "verify_total": 1,
+                    "verify_failed": 0,
+                    "verify_error": 0,
+                    "verify_unavailable": 0,
+                    "verify_incomplete": 0,
+                    "verify_invalid": 0,
+                    "verify_flaky": 0,
+                    "review_request_changes": 0,
+                    "rework_renders": 0,
+                    "calls": 2,
+                    "known_usd": 0.21,
+                    "usd_missing": 0,
+                    "effort_drift_calls": 0,
+                    "skill_reads": 1,
+                    "duplicate_skill_reads": 0,
+                    "budget_over_renders": 0
+                },
+                {
+                    "run": "run-2",
+                    "composition": "default",
+                    "model_observed": "claude-sonnet-4",
+                    "status": "done",
+                    "verify_total": 1,
+                    "verify_failed": 0,
+                    "verify_error": 0,
+                    "verify_unavailable": 0,
+                    "verify_incomplete": 0,
+                    "verify_invalid": 0,
+                    "verify_flaky": 0,
+                    "review_request_changes": 0,
+                    "rework_renders": 0,
+                    "calls": 2,
+                    "known_usd": 0.21,
+                    "usd_missing": 0,
+                    "effort_drift_calls": 0,
+                    "skill_reads": 0,
+                    "duplicate_skill_reads": 0,
+                    "budget_over_renders": 0
+                }
+            ],
+            "recommendations": recommendations
+        })
+    }
+
+    #[test]
+    fn projects_all_four_proposal_kinds_deterministically_with_zero_llm_calls() {
+        let report_val = sample_retro_json(json!([
+            {
+                "code": "auth_scope_leak",
+                "severity": "high",
+                "category": "security",
+                "targetSurface": "auth",
+                "evidence": "Token leaked in log",
+                "action": "Harden redaction gate"
+            },
+            {
+                "code": "verify_flaky_gate",
+                "severity": "medium",
+                "category": "verify",
+                "targetSurface": "gates",
+                "evidence": "2 flaky runs",
+                "action": "Stabilize test fixture"
+            },
+            {
+                "code": "skill_budget_trim",
+                "severity": "low",
+                "category": "skills",
+                "targetSurface": "skills",
+                "evidence": "Repeated redundant reads",
+                "action": "Keep skill prompt concise"
+            }
+        ]));
+        let report = parse_af_retro_value(&report_val).expect("parse report");
+        let ctx = RetroProposalContext {
+            project_id: "proj-alpha".to_string(),
+            model_observed: Some("claude-sonnet-4".to_string()),
+            attached_lessons: vec![AttachedLxLesson {
+                lesson_id: "lx-old-workaround".to_string(),
+                attached_at_model: "claude-sonnet-3-5".to_string(),
+                category: "prompt_aid".to_string(),
+                related_codes: vec!["legacy_prompt_bug".to_string()],
+            }],
+            min_sustained_done_runs_for_subtraction: Some(2),
+            ..Default::default()
+        };
+
+        let first = project_retro_proposals(&report, &ctx).expect("first projection");
+        let second = project_retro_proposals(&report, &ctx).expect("second projection");
+        assert_eq!(first, second);
+        assert_eq!(first["schemaVersion"], "af-retro-proposals/1");
+        assert_eq!(first["llmCallsUsed"], 0);
+        assert_eq!(first["maxAllowedStage"], "proposed");
+        assert_eq!(first["mutatesRunInput"], false);
+        assert_eq!(first["mutatesLedger"], false);
+        assert_eq!(first["mutatesTreatmentDigest"], false);
+        assert_eq!(first["mutatesEvalCriteria"], false);
+
+        let proposals = first["proposals"].as_array().expect("proposals array");
+        assert_eq!(proposals.len(), 4);
+        assert_eq!(proposals[0]["kind"], "defect_or_design_change");
+        assert_eq!(proposals[0]["deviceClass"], "A");
+        assert_eq!(proposals[1]["kind"], "gate_first_note");
+        assert_eq!(proposals[1]["deviceClass"], "J");
+        assert_eq!(proposals[2]["kind"], "lx_experience_draft");
+        assert_eq!(proposals[2]["deviceClass"], "B");
+        assert!(
+            proposals[2]["targetLessonPath"]
+                .as_str()
+                .expect("targetLessonPath")
+                .starts_with(".agent-flow/lessons/lx-")
+        );
+        assert_eq!(proposals[3]["kind"], "subtract_lx_skill");
+        assert_eq!(
+            proposals[3]["suggestedHumanCommand"],
+            "af skill detach lx-old-workaround"
+        );
+    }
+
+    #[test]
+    fn missing_model_observed_forces_inconclusive_hold() {
+        let report_val = sample_retro_json(json!([
+            {
+                "code": "skill_budget_trim",
+                "severity": "low",
+                "category": "skills",
+                "targetSurface": "skills",
+                "evidence": "Repeated reads",
+                "action": "Trim instructions"
+            }
+        ]));
+        let report = parse_af_retro_value(&report_val).expect("parse");
+        let projected = project_retro_proposals(
+            &report,
+            &RetroProposalContext {
+                project_id: "proj-alpha".to_string(),
+                model_observed: None,
+                ..Default::default()
+            },
+        )
+        .expect("project");
+        assert_eq!(projected["proposals"][0]["reviewStatus"], "inconclusive");
+        assert_eq!(projected["proposals"][0]["modelObservedUnknown"], true);
+
+        let review = evaluate_retro_proposal_review(&RetroProposalReviewInput {
+            proposal: RetroProposalReviewProposalRef {
+                proposal_id: "prop_123456".to_string(),
+                device_class: "B".to_string(),
+            },
+            confirmed_device_class: "B".to_string(),
+            author_id: "alice".to_string(),
+            reviewer_id: "bob".to_string(),
+            decision: "approve_draft".to_string(),
+            intent: None,
+            target_stage: Some("proposed".to_string()),
+            model_observed: None,
+        });
+        assert!(!review.allowed);
+        assert_eq!(review.verdict, "inconclusive");
+        assert_eq!(review.code, "model_observed_missing");
+        assert_eq!(review.resulting_status, "held_for_evidence");
+    }
+
+    #[test]
+    fn review_blocks_self_approval_and_g7_stage_promotion() {
+        let gated = evaluate_retro_proposal_review(&RetroProposalReviewInput {
+            proposal: RetroProposalReviewProposalRef {
+                proposal_id: "prop_123456".to_string(),
+                device_class: "B".to_string(),
+            },
+            confirmed_device_class: "B".to_string(),
+            author_id: "alice".to_string(),
+            reviewer_id: "bob".to_string(),
+            decision: "approve_draft".to_string(),
+            intent: None,
+            target_stage: Some("staged".to_string()),
+            model_observed: Some("claude-sonnet-4".to_string()),
+        });
+        assert!(!gated.allowed);
+        assert_eq!(gated.code, "stage_locked_before_m7_g7");
+
+        let self_review = evaluate_retro_proposal_review(&RetroProposalReviewInput {
+            proposal: RetroProposalReviewProposalRef {
+                proposal_id: "prop_123456".to_string(),
+                device_class: "B".to_string(),
+            },
+            confirmed_device_class: "B".to_string(),
+            author_id: "alice".to_string(),
+            reviewer_id: "Alice".to_string(),
+            decision: "approve_draft".to_string(),
+            intent: None,
+            target_stage: Some("proposed".to_string()),
+            model_observed: Some("claude-sonnet-4".to_string()),
+        });
+        assert!(!self_review.allowed);
+        assert_eq!(self_review.code, "self_approval_forbidden");
+    }
+}

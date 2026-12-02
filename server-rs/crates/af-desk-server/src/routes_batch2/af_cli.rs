@@ -20,7 +20,7 @@ use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 
 use crate::providers::SupportedProvider;
-use crate::routes_batch1::{parse_query_map, run_db};
+use crate::routes_batch1::run_db;
 use crate::routes_batch2::{Batch2Context, parse_json_body, parse_json_body_or_empty_obj};
 use crate::routes_wave0::{json_error_opts, json_response_opts};
 
@@ -248,62 +248,8 @@ pub async fn handle(
         ));
     }
 
-    if path == "/af/retro/proposals" {
-        return match *method {
-            Method::GET => {
-                let q = parse_query_map(ctx.raw_query);
-                let project = q.get("project").cloned().unwrap_or_default();
-                let cwd = resolve_af_project_cwd(ctx.data_dir, &project)
-                    .unwrap_or_else(|| ctx.data_dir.to_path_buf());
-                let res = invoke_af_with_options(AfInvokeOptions {
-                    home_dir: ctx.data_dir,
-                    cwd: &cwd,
-                    argv: &["retro".to_string(), "--json".to_string()],
-                    kind: AfCallKind::Read,
-                    human: false,
-                    timeout_override: None,
-                    kill_grace_override: None,
-                    state_root_override: None,
-                })
-                .await;
-                Some(af_result_response(res, ctx))
-            }
-            Method::POST => {
-                let body = match parse_json_body(ctx.body, ctx) {
-                    Ok(v) => v,
-                    Err(r) => return Some(*r),
-                };
-                Some(json_response_opts(
-                    StatusCode::OK,
-                    &json!({
-                        "projectId": body.get("projectId").cloned().unwrap_or(Value::Null),
-                        "proposals": [],
-                    }),
-                    ctx.csp_host,
-                    ctx.skip_csp,
-                ))
-            }
-            _ => None,
-        };
-    }
-
-    if path == "/af/retro/incident-cohort" && *method == Method::POST {
-        let body = match parse_json_body(ctx.body, ctx) {
-            Ok(v) => v,
-            Err(r) => return Some(*r),
-        };
-        let tracking = read_json_object(&ctx.data_dir.join("af-incidents-tracking.json"));
-        let count = tracking.as_object().map(|m| m.len()).unwrap_or(0);
-        return Some(json_response_opts(
-            StatusCode::OK,
-            &json!({
-                "links": [],
-                "input": body,
-                "trackedIncidentStoreCount": count,
-            }),
-            ctx.csp_host,
-            ctx.skip_csp,
-        ));
+    if path == "/af/retro/proposals" || path == "/af/retro/incident-cohort" {
+        return crate::self_improvement::handle_af_retro_route(method, path, ctx).await;
     }
 
     if let Some(op) = path.strip_prefix("/af/")

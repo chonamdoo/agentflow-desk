@@ -150,6 +150,7 @@ fn init_connection(
     reconcile_pre_applied_af_delegation_approval_columns(conn, &dir)?;
     apply_drizzle_migrations(conn, &dir)?;
     ensure_qa_and_room_schema(conn)?;
+    crate::self_improvement::ensure_self_improvement_schema(conn)?;
 
     let mut fk_stmt = conn.prepare("PRAGMA foreign_key_check;")?;
     let mut fk_rows = fk_stmt.query([])?;

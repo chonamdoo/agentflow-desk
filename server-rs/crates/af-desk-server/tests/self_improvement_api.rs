@@ -1,0 +1,511 @@
+#![forbid(unsafe_code)]
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use af_desk_server::config::{Config, HostMode};
+use af_desk_server::server::spawn_server;
+use http::{Method, Request, StatusCode};
+use http_body_util::{BodyExt, Full};
+use hyper_util::rt::TokioIo;
+use serde_json::{Value, json};
+use tokio::net::TcpStream;
+
+const TEST_TOKEN: &str = "self-improvement-test-token-0123456789abcdef0123456789";
+static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn unique_temp_dir(label: &str) -> PathBuf {
+    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!(
+        "af-desk-si-{label}-{}-{seq}-{nanos}",
+        std::process::id()
+    ));
+    fs::create_dir_all(&dir).expect("create temp dir");
+    dir
+}
+
+fn migrations_dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../app/apps/server/drizzle")
+}
+
+async fn http_req(
+    port: u16,
+    method: Method,
+    path: &str,
+    body: Option<Value>,
+) -> (StatusCode, Value) {
+    let stream = TcpStream::connect(("127.0.0.1", port))
+        .await
+        .expect("connect");
+    let io = TokioIo::new(stream);
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(io)
+        .await
+        .expect("handshake");
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let bytes = body
+        .map(|v| serde_json::to_vec(&v).expect("encode"))
+        .unwrap_or_default();
+    let mut builder = Request::builder()
+        .method(method)
+        .uri(path)
+        .header("host", format!("127.0.0.1:{port}"))
+        .header("authorization", format!("Bearer {TEST_TOKEN}"));
+    if !bytes.is_empty() {
+        builder = builder.header("content-type", "application/json");
+    }
+    let req = builder
+        .body(Full::new(bytes::Bytes::from(bytes)))
+        .expect("build request");
+    let resp = sender.send_request(req).await.expect("send request");
+    let status = resp.status();
+    let raw = resp
+        .into_body()
+        .collect()
+        .await
+        .expect("collect body")
+        .to_bytes();
+    let json_val = serde_json::from_slice(&raw)
+        .unwrap_or_else(|_| json!({ "raw": String::from_utf8_lossy(&raw) }));
+    (status, json_val)
+}
+
+fn test_config(data_dir: &Path, lock_dir: &Path) -> Config {
+    Config {
+        host: "127.0.0.1".to_string(),
+        port: 0,
+        token: TEST_TOKEN.to_string(),
+        version: "0.1.0-test".to_string(),
+        data_dir: Some(data_dir.to_path_buf()),
+        migrations_dir: Some(migrations_dir()),
+        web_dir: None,
+        lock_home: lock_dir.to_path_buf(),
+        legacy_upstream: None,
+        shadow_log: None,
+        allowed_origins: Vec::new(),
+        instance_id: "inst-self-improvement-test".to_string(),
+        headless_host: true,
+        host_mode: HostMode::Normal,
+        resume_cmd: None,
+    }
+}
+
+fn sample_retro_report() -> Value {
+    json!({
+        "format": "af-retro/1",
+        "read_only": true,
+        "run": null,
+        "runs_analyzed": 2,
+        "outcomes": {
+            "done": 2,
+            "aborted": 0,
+            "active": 0,
+            "blocked_events": 0,
+            "task_failures": 0,
+            "provider_errors": 0
+        },
+        "verify": {
+            "total": 2,
+            "green": 2,
+            "failed": 0,
+            "error": 0,
+            "unavailable": 0,
+            "incomplete": 0,
+            "invalid": 0,
+            "flaky": 0,
+            "contract_broken": 0,
+            "test_first": 0,
+            "failing_gates": {}
+        },
+        "cost": {
+            "calls": 4,
+            "usd": 0.42,
+            "known_usd": 0.42,
+            "usd_missing": 0,
+            "effort_drift_calls": 0,
+            "effort_unknown_calls": 0,
+            "model_drift_calls": 0
+        },
+        "review": {
+            "total": 2,
+            "approve": 2,
+            "request_changes": 0,
+            "unavailable": 0,
+            "rework_renders": 0,
+            "ungrounded_findings": 0,
+            "partial_or_failed_coverage": 0,
+            "limit_reached": 0,
+            "max_request_changes_per_run": 0
+        },
+        "skills": {
+            "renders": 2,
+            "budget_over_renders": 0,
+            "truncated_renders": 0,
+            "total_render_bytes": 512,
+            "total_skill_bytes": 128,
+            "skipped_skill_events": 0,
+            "skill_reads": 1,
+            "full_reads": 1,
+            "partial_reads": 0,
+            "duplicate_reads": 0,
+            "top_read_files": []
+        },
+        "runs": [
+            {
+                "run": "run-1",
+                "composition": "default",
+                "model_observed": "claude-sonnet-4",
+                "status": "done",
+                "verify_total": 1,
+                "verify_failed": 0,
+                "verify_error": 0,
+                "verify_unavailable": 0,
+                "verify_incomplete": 0,
+                "verify_invalid": 0,
+                "verify_flaky": 0,
+                "review_request_changes": 0,
+                "rework_renders": 0,
+                "calls": 2,
+                "known_usd": 0.21,
+                "usd_missing": 0,
+                "effort_drift_calls": 0,
+                "skill_reads": 1,
+                "duplicate_skill_reads": 0,
+                "budget_over_renders": 0
+            },
+            {
+                "run": "run-2",
+                "composition": "default",
+                "model_observed": "claude-sonnet-4",
+                "status": "done",
+                "verify_total": 1,
+                "verify_failed": 0,
+                "verify_error": 0,
+                "verify_unavailable": 0,
+                "verify_incomplete": 0,
+                "verify_invalid": 0,
+                "verify_flaky": 0,
+                "review_request_changes": 0,
+                "rework_renders": 0,
+                "calls": 2,
+                "known_usd": 0.21,
+                "usd_missing": 0,
+                "effort_drift_calls": 0,
+                "skill_reads": 0,
+                "duplicate_skill_reads": 0,
+                "budget_over_renders": 0
+            }
+        ],
+        "recommendations": [
+            {
+                "code": "auth_scope_leak",
+                "severity": "high",
+                "category": "security",
+                "targetSurface": "auth",
+                "evidence": "Token leaked in log",
+                "action": "Harden redaction gate"
+            },
+            {
+                "code": "verify_flaky_gate",
+                "severity": "medium",
+                "category": "verify",
+                "targetSurface": "gates",
+                "evidence": "2 flaky runs",
+                "action": "Stabilize fixture"
+            },
+            {
+                "code": "skill_budget_trim",
+                "severity": "low",
+                "category": "skills",
+                "targetSurface": "skills",
+                "evidence": "Repeated redundant reads",
+                "action": "Keep skill prompt concise"
+            }
+        ]
+    })
+}
+
+#[tokio::test]
+async fn self_improvement_end_to_end_guards_export_and_lessons() {
+    let data_dir = unique_temp_dir("data");
+    let lock_dir = unique_temp_dir("lock");
+    let project_dir = unique_temp_dir("repo");
+    fs::write(
+        data_dir.join("settings.json"),
+        serde_json::to_string(&json!({
+            "providers": { "disabled": ["claude", "codex", "cursor", "gemini"] }
+        }))
+        .expect("serialize"),
+    )
+    .expect("write settings");
+
+    let handle = spawn_server(test_config(&data_dir, &lock_dir), None)
+        .await
+        .expect("spawn server");
+    let port = handle.port();
+
+    let (st_proj, created_proj) = http_req(
+        port,
+        Method::POST,
+        "/api/projects",
+        Some(json!({
+            "name": "Self Improvement Test",
+            "path": project_dir.display().to_string()
+        })),
+    )
+    .await;
+    assert_eq!(st_proj, StatusCode::CREATED);
+    let project_id = created_proj["project"]["id"]
+        .as_str()
+        .expect("project id")
+        .to_string();
+
+    for blocked_mode in ["staged", "local", "team", "auto_promote"] {
+        let (st, err) = http_req(
+            port,
+            Method::PATCH,
+            "/api/settings",
+            Some(json!({ "selfImprovement": { "proposalMode": blocked_mode } })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+        assert_eq!(err["error"]["code"], "promotion_gated_by_m7_g7");
+    }
+
+    let (st_disabled, disabled_body) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/projects/{project_id}/self-improvement/refresh"),
+        Some(json!({ "retro": sample_retro_report() })),
+    )
+    .await;
+    assert_eq!(st_disabled, StatusCode::CONFLICT);
+    assert_eq!(disabled_body["error"]["code"], "self_improvement_disabled");
+
+    let (st_enable, enabled_settings) = http_req(
+        port,
+        Method::PATCH,
+        "/api/settings",
+        Some(json!({
+            "selfImprovement": {
+                "enabled": true,
+                "captureReviewLessons": true,
+                "proposalMode": "draft_only"
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st_enable, StatusCode::OK);
+    assert_eq!(enabled_settings["selfImprovement"]["enabled"], true);
+    assert_eq!(enabled_settings["factory"]["enabled"], false);
+
+    let (st_refresh, refreshed) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/projects/{project_id}/self-improvement/refresh"),
+        Some(json!({
+            "retro": sample_retro_report(),
+            "modelObserved": null
+        })),
+    )
+    .await;
+    assert_eq!(st_refresh, StatusCode::OK);
+    assert_eq!(refreshed["g7PromotionBlocked"], true);
+    assert_eq!(refreshed["maxAllowedStage"], "proposed");
+    assert_eq!(refreshed["projection"]["schemaVersion"], "af-retro-proposals/1");
+    assert_eq!(refreshed["projection"]["llmCallsUsed"], 0);
+    let proposals = refreshed["proposals"].as_array().expect("proposals");
+    assert_eq!(proposals.len(), 3);
+    assert!(proposals.iter().all(|p| p["reviewStatus"] == "inconclusive"));
+
+    let lx_proposal = proposals
+        .iter()
+        .find(|p| p["kind"] == "lx_experience_draft")
+        .expect("lx proposal");
+    let lx_id = lx_proposal["id"].as_str().expect("proposal id");
+
+    for stage in ["staged", "local", "team", "promote"] {
+        let (st_stage, err_stage) = http_req(
+            port,
+            Method::PATCH,
+            &format!("/api/projects/{project_id}/self-improvement/proposals/{lx_id}"),
+            Some(json!({ "stage": stage })),
+        )
+        .await;
+        assert_eq!(st_stage, StatusCode::FORBIDDEN);
+        assert_eq!(err_stage["error"]["code"], "promotion_gated_by_m7_g7");
+
+        let (st_status, err_status) = http_req(
+            port,
+            Method::PATCH,
+            &format!("/api/projects/{project_id}/self-improvement/proposals/{lx_id}"),
+            Some(json!({ "status": stage })),
+        )
+        .await;
+        assert_eq!(st_status, StatusCode::FORBIDDEN);
+        assert_eq!(err_status["error"]["code"], "promotion_gated_by_m7_g7");
+    }
+
+    let (st_export, exported) = http_req(
+        port,
+        Method::GET,
+        &format!("/api/projects/{project_id}/self-improvement/proposals/{lx_id}/export"),
+        None,
+    )
+    .await;
+    assert_eq!(st_export, StatusCode::OK);
+    assert_eq!(exported["g7PromotionBlocked"], true);
+    assert!(
+        exported["targetPath"]
+            .as_str()
+            .expect("targetPath")
+            .starts_with(".agent-flow/lessons/lx-")
+    );
+    let md = exported["markdown"].as_str().expect("markdown");
+    assert!(md.contains("- **cue:**"));
+    assert!(md.contains("- **lesson:**"));
+    assert!(md.contains("- **evidence:**"));
+    assert!(md.contains("- **remove_when:**"));
+    assert!(md.contains("- **model_observed:** unknown"));
+    assert!(
+        !project_dir.join(".agent-flow").exists(),
+        "Export must be strictly read-only and never write to disk"
+    );
+
+    let (st_dismiss, dismissed) = http_req(
+        port,
+        Method::PATCH,
+        &format!("/api/projects/{project_id}/self-improvement/proposals/{lx_id}"),
+        Some(json!({ "status": "dismissed" })),
+    )
+    .await;
+    assert_eq!(st_dismiss, StatusCode::OK);
+    assert_eq!(dismissed["proposal"]["status"], "dismissed");
+
+    let (st_re_refresh, re_refreshed) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/projects/{project_id}/self-improvement/refresh"),
+        Some(json!({ "retro": sample_retro_report() })),
+    )
+    .await;
+    assert_eq!(st_re_refresh, StatusCode::OK);
+    let reloaded_lx = re_refreshed["proposals"]
+        .as_array()
+        .expect("proposals")
+        .iter()
+        .find(|p| p["id"] == lx_id)
+        .expect("reloaded lx");
+    assert_eq!(reloaded_lx["status"], "dismissed");
+
+    let (st_lesson, lesson_resp) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/projects/{project_id}/self-improvement/lessons"),
+        Some(json!({
+            "text": "Never commit Bearer superSecret99999999 or token=ghp_1234567890abcdef123456",
+            "sourceRef": "review-1"
+        })),
+    )
+    .await;
+    assert_eq!(st_lesson, StatusCode::OK);
+    let lesson_id = lesson_resp["lesson"]["id"]
+        .as_str()
+        .expect("lesson id")
+        .to_string();
+    let saved_text = lesson_resp["lesson"]["text"].as_str().expect("text");
+    assert!(!saved_text.contains("superSecret99999999"));
+    assert!(!saved_text.contains("ghp_1234567890abcdef123456"));
+
+    let (st_del, del_resp) = http_req(
+        port,
+        Method::DELETE,
+        &format!("/api/projects/{project_id}/self-improvement/lessons/{lesson_id}"),
+        None,
+    )
+    .await;
+    assert_eq!(st_del, StatusCode::OK);
+    assert_eq!(del_resp["forgotten"], true);
+
+    let (st_readd, readd_resp) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/projects/{project_id}/self-improvement/lessons"),
+        Some(json!({
+            "text": "Never commit Bearer superSecret99999999 or token=ghp_1234567890abcdef123456"
+        })),
+    )
+    .await;
+    assert_eq!(st_readd, StatusCode::OK);
+    assert_eq!(readd_resp["lesson"]["forgotten"], true);
+    assert_eq!(readd_resp["lesson"]["relearned"], false);
+
+    let (st_list, list_resp) = http_req(
+        port,
+        Method::GET,
+        &format!("/api/projects/{project_id}/self-improvement/lessons"),
+        None,
+    )
+    .await;
+    assert_eq!(st_list, StatusCode::OK);
+    assert_eq!(list_resp["lessons"].as_array().expect("lessons").len(), 0);
+
+    let (st_af_proj, af_proj) = http_req(
+        port,
+        Method::POST,
+        "/api/af/retro/proposals",
+        Some(json!({
+            "projectId": project_id,
+            "report": sample_retro_report(),
+            "modelObserved": "claude-sonnet-4"
+        })),
+    )
+    .await;
+    assert_eq!(st_af_proj, StatusCode::OK);
+    assert_eq!(af_proj["schemaVersion"], "af-retro-proposals/1");
+    assert_eq!(af_proj["llmCallsUsed"], 0);
+    assert_eq!(af_proj["proposals"].as_array().expect("proposals").len(), 3);
+
+    let (st_cohort, cohort_resp) = http_req(
+        port,
+        Method::POST,
+        "/api/af/retro/incident-cohort",
+        Some(json!({
+            "projectId": project_id,
+            "cohortScope": "all_started_runs",
+            "totalStartedRuns": 1,
+            "startedRuns": [{
+                "runId": "run-1",
+                "status": "done",
+                "startedAt": "2026-12-01T00:00:00Z"
+            }],
+            "incidents": [{
+                "incidentId": "inc-1",
+                "runId": "run-1",
+                "ownerConfirmed": true,
+                "classification": "confirmed_recurrence",
+                "linkedIssueId": "issue-1"
+            }]
+        })),
+    )
+    .await;
+    assert_eq!(st_cohort, StatusCode::OK);
+    assert_eq!(cohort_resp["format"], "af-retro-incident-cohort/1");
+    assert_eq!(cohort_resp["effectVerified"], false);
+    assert_eq!(
+        cohort_resp["incidentBreakdown"]["confirmedRecurrenceCount"],
+        1
+    );
+
+    handle.shutdown().await;
+    let _ = fs::remove_dir_all(&data_dir);
+    let _ = fs::remove_dir_all(&lock_dir);
+    let _ = fs::remove_dir_all(&project_dir);
+}
