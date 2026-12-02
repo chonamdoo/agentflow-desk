@@ -1,6 +1,104 @@
+UPDATE `p4_room_messages`
+SET `seq_order` = (
+	SELECT COALESCE(MAX(`m2`.`seq_order`), 0)
+	FROM `p4_room_messages` `m2`
+	WHERE `m2`.`room_id` = `p4_room_messages`.`room_id`
+) + `p4_room_messages`.`rowid`
+WHERE `rowid` NOT IN (
+	SELECT MIN(`rowid`)
+	FROM `p4_room_messages`
+	GROUP BY `room_id`, `seq_order`
+);
+--> statement-breakpoint
 CREATE UNIQUE INDEX IF NOT EXISTS `p4_room_messages_room_seq_uniq` ON `p4_room_messages` (`room_id`, `seq_order`);
 --> statement-breakpoint
 CREATE INDEX IF NOT EXISTS `p4_room_messages_chain_seq_idx` ON `p4_room_messages` (`room_id`, `chain_id`, `seq_order`);
+--> statement-breakpoint
+ALTER TABLE `p4_rooms` ADD COLUMN `hops` integer NOT NULL DEFAULT 0;
+--> statement-breakpoint
+ALTER TABLE `p4_rooms` ADD COLUMN `archived_at` integer;
+--> statement-breakpoint
+ALTER TABLE `p4_rooms` ADD COLUMN `created_at` integer NOT NULL DEFAULT 0;
+--> statement-breakpoint
+ALTER TABLE `p4_rooms` ADD COLUMN `updated_at` integer NOT NULL DEFAULT 0;
+--> statement-breakpoint
+ALTER TABLE `p4_rooms` ADD COLUMN `preset_id` text;
+--> statement-breakpoint
+CREATE TABLE `__p4_rooms_new` (
+	`room_id` text PRIMARY KEY NOT NULL,
+	`name` text NOT NULL,
+	`mode` text NOT NULL,
+	`coordinator_bot_id` text,
+	`state` text NOT NULL,
+	`turn_owner` text,
+	`turn_seq` integer NOT NULL,
+	`turn_deadline` integer,
+	`policy_epoch` integer NOT NULL,
+	`max_hops` integer NOT NULL,
+	`chain_token_budget` integer NOT NULL,
+	`active_chain_id` text,
+	`active_turn_body` text,
+	`active_turn_envelope_xml` text,
+	`pending_bot_id` text,
+	`pending_from_bot_id` text,
+	`pending_delivery_body` text,
+	`pending_delivery_envelope_xml` text,
+	`pending_is_lease_retry` integer NOT NULL,
+	`pending_pipeline_targets_json` text NOT NULL,
+	`pending_pipeline_index` integer NOT NULL,
+	`standup_next_index` integer NOT NULL,
+	`lease_retry_bot_id` text,
+	`lease_retry_count` integer NOT NULL,
+	`interrupt_requested` integer NOT NULL,
+	`ingress_queue_json` text NOT NULL,
+	`recent_route_timestamps_json` text NOT NULL,
+	`hops` integer NOT NULL DEFAULT 0,
+	`archived_at` integer,
+	`created_at` integer NOT NULL DEFAULT 0,
+	`updated_at` integer NOT NULL DEFAULT 0,
+	`preset_id` text,
+	CONSTRAINT "p4_rooms_mode_chk" CHECK("mode" IN ('pipeline','coordinator','standup')),
+	CONSTRAINT "p4_rooms_state_chk" CHECK("state" IN ('IDLE','ROUTING','TURN_ACTIVE','AWAITING_OWNER','HALTED_LOOP','HALTED_BUDGET','ESTOPPED','COMPLETED','ARCHIVED'))
+);
+--> statement-breakpoint
+INSERT INTO `__p4_rooms_new` (
+	`room_id`, `name`, `mode`, `coordinator_bot_id`, `state`, `turn_owner`,
+	`turn_seq`, `turn_deadline`, `policy_epoch`, `max_hops`, `chain_token_budget`,
+	`active_chain_id`, `active_turn_body`, `active_turn_envelope_xml`,
+	`pending_bot_id`, `pending_from_bot_id`, `pending_delivery_body`,
+	`pending_delivery_envelope_xml`, `pending_is_lease_retry`,
+	`pending_pipeline_targets_json`, `pending_pipeline_index`,
+	`standup_next_index`, `lease_retry_bot_id`, `lease_retry_count`,
+	`interrupt_requested`, `ingress_queue_json`, `recent_route_timestamps_json`,
+	`hops`, `archived_at`, `created_at`, `updated_at`, `preset_id`
+)
+SELECT
+	`room_id`, `name`, `mode`, `coordinator_bot_id`, `state`, `turn_owner`,
+	`turn_seq`, `turn_deadline`, `policy_epoch`, `max_hops`, `chain_token_budget`,
+	`active_chain_id`, `active_turn_body`, `active_turn_envelope_xml`,
+	`pending_bot_id`, `pending_from_bot_id`, `pending_delivery_body`,
+	`pending_delivery_envelope_xml`, `pending_is_lease_retry`,
+	`pending_pipeline_targets_json`, `pending_pipeline_index`,
+	`standup_next_index`, `lease_retry_bot_id`, `lease_retry_count`,
+	`interrupt_requested`, `ingress_queue_json`, `recent_route_timestamps_json`,
+	`hops`, `archived_at`, `created_at`, `updated_at`, `preset_id`
+FROM `p4_rooms`;
+--> statement-breakpoint
+DROP TABLE `p4_rooms`;
+--> statement-breakpoint
+ALTER TABLE `__p4_rooms_new` RENAME TO `p4_rooms`;
+--> statement-breakpoint
+CREATE INDEX IF NOT EXISTS `p4_rooms_archived_idx` ON `p4_rooms` (`archived_at`, `room_id`) WHERE `archived_at` IS NOT NULL;
+--> statement-breakpoint
+ALTER TABLE `p4_room_owner_cards` ADD COLUMN `status` text NOT NULL DEFAULT 'pending';
+--> statement-breakpoint
+ALTER TABLE `p4_room_owner_cards` ADD COLUMN `options_json` text;
+--> statement-breakpoint
+ALTER TABLE `p4_room_owner_cards` ADD COLUMN `expires_at` integer;
+--> statement-breakpoint
+ALTER TABLE `p4_room_owner_cards` ADD COLUMN `committed_action` text;
+--> statement-breakpoint
+ALTER TABLE `p4_room_owner_cards` ADD COLUMN `committed_ref` text;
 --> statement-breakpoint
 ALTER TABLE `bot_conversations` ADD COLUMN `archived_at` integer;
 --> statement-breakpoint
@@ -127,7 +225,7 @@ CREATE TABLE IF NOT EXISTS `temp_blob` (
 	`phase` text NOT NULL DEFAULT 'live',
 	`created_at` integer NOT NULL,
 	CONSTRAINT "temp_blob_kind_chk" CHECK("kind" IN ('chat_attachment','upload_part','bot_screenshot')),
-	CONSTRAINT "temp_blob_phase_chk" CHECK("phase" IN ('live','deleting'))
+	CONSTRAINT "temp_blob_phase_chk" CHECK("phase" IN ('live','deleting','quarantined'))
 );
 --> statement-breakpoint
 CREATE INDEX IF NOT EXISTS `temp_blob_due_idx` ON `temp_blob` (`phase`, `expires_ms`, `id`);

@@ -437,6 +437,80 @@ fn resolve_strict_dir_under(
     }
 }
 
+const MAX_RETAINED_BACKUPS: usize = 10;
+
+async fn register_saved_attachments_as_temp_blobs(
+    db: &Arc<af_desk_db::DeskDb>,
+    data_dir: &std::path::Path,
+    attachments: &[crate::chat_attachments::SavedChatAttachment],
+) {
+    if attachments.is_empty() {
+        return;
+    }
+    let expires_ms =
+        chrono::Utc::now().timestamp_millis() + af_desk_db::storage_maintenance::TEMP_ATTACHMENT_TTL_MS;
+    let canon_data_dir = fs::canonicalize(data_dir).ok();
+    let items: Vec<(String, String)> = attachments
+        .iter()
+        .filter_map(|att| {
+            let rel = att
+                .path
+                .strip_prefix(data_dir)
+                .ok()
+                .or_else(|| {
+                    canon_data_dir
+                        .as_deref()
+                        .and_then(|c| att.path.strip_prefix(c).ok())
+                })?;
+            let rel_str = rel.to_string_lossy().replace('\\', "/");
+            if rel_str.is_empty() {
+                None
+            } else {
+                Some((att.id.clone(), rel_str))
+            }
+        })
+        .collect();
+    if items.is_empty() {
+        return;
+    }
+    let _ = run_db(db, move |d| {
+        for (id, relpath) in items {
+            let _ = d.register_temp_blob(&id, &relpath, "chat_attachment", expires_ms);
+        }
+        Ok(())
+    })
+    .await;
+}
+
+fn prune_old_backup_files(backups_dir: &std::path::Path, keep_latest: usize) {
+    let Ok(entries) = fs::read_dir(backups_dir) else {
+        return;
+    };
+    let mut files: Vec<(std::time::SystemTime, std::path::PathBuf)> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let path = entry.path();
+            let name = path.file_name()?.to_str()?;
+            if !name.starts_with("backup-") || !name.ends_with(".db") || !path.is_file() {
+                return None;
+            }
+            let modified = entry
+                .metadata()
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .unwrap_or(std::time::UNIX_EPOCH);
+            Some((modified, path))
+        })
+        .collect();
+    if files.len() <= keep_latest {
+        return;
+    }
+    files.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    for (_, old_path) in files.into_iter().skip(keep_latest) {
+        let _ = fs::remove_file(old_path);
+    }
+}
+
 fn room_runner_runtime(ctx: &Batch3Context<'_>) -> RoomRunnerRuntime {
     RoomRunnerRuntime {
         db: Arc::clone(ctx.db),
@@ -569,6 +643,32 @@ async fn handle_rooms_route(
                     Err(err) => db_error_response(err, &b1),
                 })
             }
+            Method::DELETE => {
+                cancel_active_room_run(ctx.state, &rid);
+                let rid_db = rid.clone();
+                let res = run_db(ctx.db, move |db| {
+                    db.get_p4_room(&rid_db)?;
+                    let _ = db.halt_p4_room(
+                        &rid_db,
+                        &json!({ "state": "ARCHIVED", "reason": "owner_deleted" }),
+                    );
+                    db.enqueue_history_purge("room", &rid_db)?;
+                    Ok(())
+                })
+                .await;
+                Some(match res {
+                    Ok(()) => {
+                        sync_db_events_and_notify(ctx.db, ctx.realtime).await;
+                        json_response_opts(
+                            StatusCode::OK,
+                            &json!({ "ok": true, "roomId": rid, "purgeQueued": true }),
+                            ctx.csp_host,
+                            ctx.skip_csp,
+                        )
+                    }
+                    Err(err) => db_error_response(err, &b1),
+                })
+            }
             _ => None,
         };
     }
@@ -637,6 +737,7 @@ async fn handle_rooms_route(
                     ));
                 }
             };
+            register_saved_attachments_as_temp_blobs(ctx.db, ctx.data_dir, &saved_attachments).await;
             if let Some(summary) = format_attachments_summary(&saved_attachments)
                 && let Some(obj) = body.as_object_mut()
             {
@@ -1757,9 +1858,9 @@ pub async fn handle(
         }
         (&Method::POST, "/backups") => {
             let _exclusive = ctx.state.storage_gate.lock_exclusive().await;
-            let db_size = ctx
-                .db
-                .db_path()
+            let db_path_opt = ctx.db.db_path().map(std::path::Path::to_path_buf);
+            let db_size = db_path_opt
+                .as_deref()
                 .and_then(|p| fs::metadata(p).ok())
                 .map(|m| m.len())
                 .unwrap_or(0);
@@ -1775,23 +1876,56 @@ pub async fn handle(
                 ));
             }
             let backup_id = new_uuid();
-            let target_path = ctx
-                .data_dir
-                .join("backups")
-                .join(format!("backup-{backup_id}.db"));
-            let res = run_db(ctx.db, move |db| db.vacuum_into_verified(&target_path)).await;
+            let file_name = format!("backup-{backup_id}.db");
+            let backups_dir = ctx.data_dir.join("backups");
+            let target_path = backups_dir.join(&file_name);
+            let res = if let Some(db_path) = db_path_opt {
+                let target_clone = target_path.clone();
+                let backups_dir_clone = backups_dir.clone();
+                match tokio::task::spawn_blocking(move || {
+                    let meta = af_desk_db::storage_maintenance::vacuum_into_verified_from_path(
+                        &db_path,
+                        &target_clone,
+                    )?;
+                    prune_old_backup_files(&backups_dir_clone, MAX_RETAINED_BACKUPS);
+                    Ok::<_, af_desk_db::DbError>(meta)
+                })
+                .await
+                {
+                    Ok(inner) => inner,
+                    Err(err) => {
+                        return Some(ctx.err(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            "internal_error",
+                            &err.to_string(),
+                        ));
+                    }
+                }
+            } else {
+                let target_clone = target_path.clone();
+                let backups_dir_clone = backups_dir.clone();
+                let inner = run_db(ctx.db, move |db| db.vacuum_into_verified(&target_clone)).await;
+                if inner.is_ok() {
+                    prune_old_backup_files(&backups_dir_clone, MAX_RETAINED_BACKUPS);
+                }
+                inner
+            };
             return Some(match res {
                 Ok(meta) => {
                     let backup = json!({
                         "backupId": backup_id,
                         "ok": true,
-                        "path": meta.backup_path.to_string_lossy(),
+                        "fileName": file_name,
                         "byteLen": meta.byte_len,
                         "integrityOk": meta.integrity_ok,
                         "foreignKeysOk": meta.foreign_keys_ok,
                     });
                     if let Ok(mut g) = ctx.state.bot_backups.lock() {
                         g.push(backup.clone());
+                        if g.len() > MAX_RETAINED_BACKUPS {
+                            let excess = g.len() - MAX_RETAINED_BACKUPS;
+                            g.drain(0..excess);
+                        }
                     }
                     json_response_opts(StatusCode::CREATED, &backup, ctx.csp_host, ctx.skip_csp)
                 }
@@ -2258,6 +2392,30 @@ async fn handle_bot_subroute(
         });
     }
 
+    if let Some(conv_id) = tail.strip_prefix("conversations/")
+        && !conv_id.is_empty()
+        && !conv_id.contains('/')
+        && *method == Method::DELETE
+    {
+        let bid = bot_id.clone();
+        let cid = conv_id.to_string();
+        let res = run_db(ctx.db, move |db| {
+            db.get_bot(&bid)?;
+            db.enqueue_history_purge("bot_conversation", &cid)?;
+            Ok(())
+        })
+        .await;
+        return Some(match res {
+            Ok(()) => json_response_opts(
+                StatusCode::OK,
+                &json!({ "ok": true, "botId": bot_id, "conversationId": conv_id, "purgeQueued": true }),
+                ctx.csp_host,
+                ctx.skip_csp,
+            ),
+            Err(err) => db_error_response(err, &b1),
+        });
+    }
+
     if tail == "messages" {
         if *method == Method::GET {
             let conv_id = q.get("conversationId").filter(|s| !s.is_empty()).cloned();
@@ -2331,6 +2489,7 @@ async fn handle_bot_subroute(
                     ));
                 }
             };
+            register_saved_attachments_as_temp_blobs(ctx.db, ctx.data_dir, &saved_attachments).await;
             if let Some(summary) = format_attachments_summary(&saved_attachments)
                 && let Some(obj) = body.as_object_mut()
             {

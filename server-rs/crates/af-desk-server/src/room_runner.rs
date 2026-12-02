@@ -1736,6 +1736,78 @@ fn pick_initial_bot(
     active_members.first().cloned()
 }
 
+async fn settle_reserved_chain_pass(
+    db: &Arc<DeskDb>,
+    reserved_chain: bool,
+    expected_chain_id: Option<&str>,
+    pass_id: &str,
+    actual_tokens: i64,
+) -> bool {
+    if !reserved_chain {
+        return false;
+    }
+    let Some(cid) = expected_chain_id.map(ToString::to_string) else {
+        return false;
+    };
+    let pid = pass_id.to_string();
+    run_db(db, move |d| d.settle_chain_pass(&cid, &pid, actual_tokens))
+        .await
+        .is_ok()
+}
+
+fn persist_chain_checkpoint_from_room(
+    db: &DeskDb,
+    chain_id: &str,
+    room_messages: &[Value],
+) {
+    let Ok((estop_active, _, _)) = db.get_estop_state() else {
+        return;
+    };
+    if estop_active {
+        return;
+    }
+    let existing = db.get_prompt_checkpoint("chain", chain_id).ok().flatten();
+    let after_seq = existing.as_ref().map(|cp| cp.through_seq).unwrap_or(-1);
+    let mut new_lines = Vec::new();
+    let mut max_seq = after_seq;
+    for msg in room_messages {
+        if msg["chainId"].as_str() != Some(chain_id) {
+            continue;
+        }
+        let seq = msg["seqOrder"].as_i64().unwrap_or(-1);
+        if seq <= after_seq {
+            continue;
+        }
+        if seq > max_seq {
+            max_seq = seq;
+        }
+        let author = msg["authorRef"].as_str().unwrap_or("participant");
+        let summary_src = msg["handoffSummary"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| msg["content"].as_str())
+            .unwrap_or("")
+            .trim();
+        if summary_src.is_empty() {
+            continue;
+        }
+        let clean = RedactedText::redact(summary_src);
+        let clipped = af_desk_db::validation::truncate_utf8_bytes(clean.as_str(), 180);
+        new_lines.push(format!("[{author} #{seq}]: {clipped}"));
+    }
+    if new_lines.is_empty() {
+        return;
+    }
+    let rolled = af_desk_db::history_paging::roll_checkpoint_summary(
+        existing.as_ref().map(|cp| cp.summary.as_str()),
+        &new_lines,
+        af_desk_db::history_paging::CHAIN_SUMMARY_MAX_BYTES,
+    );
+    let redacted = RedactedText::redact(&rolled);
+    let source_hash = af_redact::sha256_hex(redacted.as_str().as_bytes());
+    let _ = db.upsert_prompt_checkpoint("chain", chain_id, max_seq, &source_hash, 1, &redacted);
+}
+
 async fn execute_room_chain(
     runtime: &RoomRunnerRuntime,
     req: &RoomRunRequest,
@@ -1986,8 +2058,26 @@ async fn execute_room_chain(
         )
         .await
         {
-            TurnExecutionResult::Cancelled => return,
+            TurnExecutionResult::Cancelled => {
+                settle_reserved_chain_pass(
+                    &runtime.db,
+                    reserved_chain,
+                    expected_chain_id.as_deref(),
+                    &pass_id,
+                    0,
+                )
+                .await;
+                return;
+            }
             TurnExecutionResult::Stopped(StopTrigger::Estop) => {
+                settle_reserved_chain_pass(
+                    &runtime.db,
+                    reserved_chain,
+                    expected_chain_id.as_deref(),
+                    &pass_id,
+                    0,
+                )
+                .await;
                 halt_room_with_guard(
                     runtime,
                     &req.room_id,
@@ -1996,7 +2086,17 @@ async fn execute_room_chain(
                 .await;
                 return;
             }
-            TurnExecutionResult::Stopped(StopTrigger::RoomInactive) => return,
+            TurnExecutionResult::Stopped(StopTrigger::RoomInactive) => {
+                settle_reserved_chain_pass(
+                    &runtime.db,
+                    reserved_chain,
+                    expected_chain_id.as_deref(),
+                    &pass_id,
+                    0,
+                )
+                .await;
+                return;
+            }
             TurnExecutionResult::Failed(BotTurnFailure {
                 error: cli_err,
                 provider,
@@ -2004,18 +2104,14 @@ async fn execute_room_chain(
                 tokens_used,
             }) => {
                 let sanitized = sanitize_room_cli_failure(&cli_err.message);
-                let settled_via_pass = if reserved_chain
-                    && let Some(cid) = expected_chain_id.clone()
-                {
-                    let pid = pass_id.clone();
-                    run_db(&runtime.db, move |db| {
-                        db.settle_chain_pass(&cid, &pid, tokens_used)
-                    })
-                    .await
-                    .is_ok()
-                } else {
-                    false
-                };
+                let settled_via_pass = settle_reserved_chain_pass(
+                    &runtime.db,
+                    reserved_chain,
+                    expected_chain_id.as_deref(),
+                    &pass_id,
+                    tokens_used,
+                )
+                .await;
                 let commit_tokens_delta = if settled_via_pass { 0 } else { tokens_used };
                 let commit = RoomBotTurnCommit {
                     room_id: req.room_id.clone(),
@@ -2078,18 +2174,14 @@ async fn execute_room_chain(
                     effective_max_hops,
                 });
 
-                let settled_via_pass = if reserved_chain
-                    && let Some(cid) = expected_chain_id.clone()
-                {
-                    let pid = pass_id.clone();
-                    run_db(&runtime.db, move |db| {
-                        db.settle_chain_pass(&cid, &pid, tokens_used)
-                    })
-                    .await
-                    .is_ok()
-                } else {
-                    false
-                };
+                let settled_via_pass = settle_reserved_chain_pass(
+                    &runtime.db,
+                    reserved_chain,
+                    expected_chain_id.as_deref(),
+                    &pass_id,
+                    tokens_used,
+                )
+                .await;
                 let commit_tokens_delta = if settled_via_pass { 0 } else { tokens_used };
                 let commit = RoomBotTurnCommit {
                     room_id: req.room_id.clone(),
@@ -2110,6 +2202,17 @@ async fn execute_room_chain(
                         Ok(outcome) => outcome,
                         Err(_) => return,
                     };
+                if let Some(cid) = expected_chain_id.clone() {
+                    let msgs = outcome.room["messages"]
+                        .as_array()
+                        .cloned()
+                        .unwrap_or_default();
+                    let _ = run_db(&runtime.db, move |db| {
+                        persist_chain_checkpoint_from_room(db, &cid, &msgs);
+                        Ok(())
+                    })
+                    .await;
+                }
                 sync_db_events_and_notify(&runtime.db, &runtime.realtime).await;
 
                 *local_visits.entry(current_bot_id.clone()).or_insert(0) += 1;

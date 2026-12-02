@@ -318,8 +318,112 @@ async fn room_and_bot_cursor_paging_tool_output_blobs_and_verified_backups_work(
     assert_eq!(st, StatusCode::CREATED, "{ok_backup}");
     assert_eq!(ok_backup["integrityOk"], true);
     assert_eq!(ok_backup["foreignKeysOk"], true);
-    let backup_path = PathBuf::from(ok_backup["path"].as_str().expect("backup path"));
+    assert!(ok_backup.get("path").is_none(), "must not leak absolute server path");
+    let file_name = ok_backup["fileName"].as_str().expect("backup fileName");
+    assert!(!file_name.contains('/') && !file_name.contains('\\'));
+    let backup_path = fixture.root.join("data").join("backups").join(file_name);
     assert!(backup_path.is_file());
+
+    let (st, room_big_msg) = fixture
+        .request(
+            Method::POST,
+            "/api/bots/rooms/room-page-e2e/messages",
+            json!({
+                "originClass": "owner",
+                "content": format!("BIG_ROOM_MSG_{}", "z".repeat(22_000)),
+                "autoRun": false
+            }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{room_big_msg}");
+    let (st, room_big_page) = fixture
+        .request(
+            Method::GET,
+            "/api/bots/rooms/room-page-e2e/messages?limit=1",
+            Value::Null,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{room_big_page}");
+    let latest_room_msg = &room_big_page["messages"][0];
+    let room_blob_id = latest_room_msg["toolOutputBlobId"]
+        .as_str()
+        .expect("auto-spilled room toolOutputBlobId");
+    assert_eq!(latest_room_msg["truncated"], true);
+    assert!(latest_room_msg["content"].as_str().unwrap_or("").len() <= 16_384);
+    let (st, fetched_room_blob) = fixture
+        .request(
+            Method::GET,
+            &format!("/api/bots/tool-output/{room_blob_id}"),
+            Value::Null,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{fetched_room_blob}");
+    assert!(fetched_room_blob["content"].as_str().unwrap_or("").starts_with("BIG_ROOM_MSG_"));
+
+    let proj_seq: i64 = db
+        .with_conn(|conn| {
+            conn.query_row(
+                "SELECT through_seq FROM projection_mark WHERE consumer = 'realtime_hub'",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(Into::into)
+        })
+        .expect("realtime_hub projection_mark advanced via real event publish");
+    assert!(proj_seq > 0);
+
+    let (st, att_post) = fixture
+        .request(
+            Method::POST,
+            "/api/bots/rooms/room-page-e2e/messages",
+            json!({
+                "originClass": "owner",
+                "content": "with attachment",
+                "attachments": [{
+                    "name": "sample.txt",
+                    "mimeType": "text/plain",
+                    "dataBase64": "aGVsbG8="
+                }],
+                "autoRun": false
+            }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{att_post}");
+    let registered_blobs: i64 = db
+        .with_conn(|conn| {
+            conn.query_row(
+                "SELECT COUNT(*) FROM temp_blob WHERE kind = 'chat_attachment'",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(Into::into)
+        })
+        .expect("temp_blob registered from real attachment upload");
+    assert!(registered_blobs >= 1);
+
+    let (st, del_room) = fixture
+        .request(
+            Method::DELETE,
+            "/api/bots/rooms/room-page-e2e",
+            Value::Null,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{del_room}");
+    assert_eq!(del_room["purgeQueued"], true);
+    let (st, gone_room) = fixture
+        .request(Method::GET, "/api/bots/rooms/room-page-e2e", Value::Null)
+        .await;
+    assert_eq!(st, StatusCode::NOT_FOUND, "{gone_room}");
+
+    let (st, del_conv) = fixture
+        .request(
+            Method::DELETE,
+            "/api/bots/bot-hist-1/conversations/conv-e2e",
+            Value::Null,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{del_conv}");
+    assert_eq!(del_conv["purgeQueued"], true);
 
     fixture.finish().await;
 }
@@ -391,6 +495,69 @@ async fn dc1_compaction_excludes_approval_and_run_messages_and_estop_guards_main
     assert!(!cp.summary.contains("CODING_RUN_STATE_COPY"));
     assert!(!cp.summary.contains("sk-ant-api03"));
     assert!(cp.summary.contains("Ordinary research finding"));
+
+    let estop_readonly =
+        compact_bot_conversation_checkpoint(&db, "bot-dc1", "conv-dc1", 26, true)
+            .expect("read existing checkpoint under estop")
+            .expect("existing checkpoint must remain readable during estop");
+    assert_eq!(estop_readonly.summary, cp.summary);
+
+    let reseed = af_desk_server::bot_chat_runner::resolve_bot_resume_decision(
+        &db,
+        &af_desk_server::bot_chat_runner::BotResumeDecisionInput {
+            bot_id: "bot-dc1",
+            conversation_id: "conv-dc1",
+            before_seq: 26,
+            incoming_resume_token: Some("resume-tok-old-123"),
+            last_input_tokens: 95_000,
+            model_context_window: 200_000,
+            estop_active: false,
+        },
+    )
+    .expect("resolve reseed decision");
+    assert!(reseed.reseeded);
+    assert!(reseed.effective_resume_token.is_none());
+    let handoff = reseed.handoff_context.as_deref().expect("reseed handoff");
+    assert!(handoff.contains("[Conversation Summary]"));
+    assert!(handoff.contains("Ordinary research finding"));
+
+    let reseed_inv = af_desk_server::bot_chat_runner::build_bot_pass_invocation(
+        "claude",
+        "Continue analysis",
+        Some("claude-sonnet-4-5"),
+        None,
+        "SYSTEM_ROLE_AND_PINNED_SKILL_RULE_MUST_SURVIVE",
+        reseed.handoff_context.as_deref(),
+        af_desk_server::session_runner::ToolProfile::ReadOnlyExplorer,
+    );
+    assert!(
+        !reseed_inv.args.iter().any(|a| a == "--resume"),
+        "reseeded invocation must omit --resume: {:?}",
+        reseed_inv.args
+    );
+    let joined_args = reseed_inv.args.join("\n");
+    assert!(joined_args.contains("SYSTEM_ROLE_AND_PINNED_SKILL_RULE_MUST_SURVIVE"));
+    assert!(joined_args.contains("[Conversation Summary]"));
+
+    let keep_resume = af_desk_server::bot_chat_runner::resolve_bot_resume_decision(
+        &db,
+        &af_desk_server::bot_chat_runner::BotResumeDecisionInput {
+            bot_id: "bot-dc1",
+            conversation_id: "conv-dc1",
+            before_seq: 26,
+            incoming_resume_token: Some("resume-tok-fresh-456"),
+            last_input_tokens: 12_000,
+            model_context_window: 200_000,
+            estop_active: false,
+        },
+    )
+    .expect("keep resume below threshold");
+    assert!(!keep_resume.reseeded);
+    assert_eq!(
+        keep_resume.effective_resume_token.as_deref(),
+        Some("resume-tok-fresh-456")
+    );
+    assert!(keep_resume.handoff_context.is_none());
 
     let shot_dir = root.join("bots").join("bot-dc1").join("screenshots");
     fs::create_dir_all(&shot_dir).expect("create shot dir");
@@ -465,6 +632,50 @@ async fn server_acquires_lock_before_opening_sqlite_database() {
         !data_dir.join("agentflow.db").exists(),
         "server must fail lock acquisition BEFORE creating/opening SQLite DB"
     );
+
+    drop(_held);
+    fs::create_dir_all(&data_dir).expect("create data dir");
+    let legacy_db_path = data_dir.join("agentflow.db");
+    {
+        let conn = af_desk_db::rusqlite::Connection::open(&legacy_db_path).expect("open legacy");
+        conn.execute_batch(
+            "PRAGMA auto_vacuum = NONE;
+             CREATE TABLE legacy_marker (id INTEGER PRIMARY KEY, val TEXT NOT NULL);
+             INSERT INTO legacy_marker VALUES (1, 'preserved');",
+        )
+        .expect("seed legacy none auto_vacuum db");
+    }
+    let started = spawn_server(
+        Config {
+            port: 0,
+            host: "127.0.0.1".to_string(),
+            token: TOKEN.to_string(),
+            allowed_origins: Vec::new(),
+            legacy_upstream: None,
+            shadow_log: None,
+            lock_home: root.join("lock"),
+            data_dir: Some(data_dir.clone()),
+            web_dir: None,
+            migrations_dir: Some(migrations_dir()),
+            version: "startup-autovac-test".to_string(),
+            instance_id: "startup-autovac-test".to_string(),
+            attach_port: None,
+            headless_host: false,
+            host_mode: HostMode::Normal,
+            resume_cmd: None,
+        },
+        None,
+    )
+    .await
+    .expect("start server with legacy auto_vacuum=NONE db");
+    let mode: i64 = {
+        let conn =
+            af_desk_db::rusqlite::Connection::open(&legacy_db_path).expect("open migrated db");
+        conn.query_row("PRAGMA auto_vacuum;", [], |r| r.get(0))
+            .expect("read auto_vacuum mode")
+    };
+    assert_eq!(mode, 2, "startup must migrate legacy DB to auto_vacuum=INCREMENTAL before open");
+    started.shutdown().await;
 
     let _ = fs::remove_dir_all(root);
 }

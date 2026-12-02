@@ -919,7 +919,18 @@ fn update_bot_chat_message_on_conn(
     content: &str,
     tool_events_json: Option<&str>,
 ) -> Result<(String, String), DbError> {
-    check_secret_verdict(inspect_chat_markdown_for_persistence(content))?;
+    let persisted_content = if content.len() > crate::history_paging::TOOL_OUTPUT_PREVIEW_MAX_BYTES {
+        let stored = crate::history_paging::store_tool_output_blob_on_conn(
+            conn,
+            "bot_chat_message",
+            message_id,
+            content,
+        )?;
+        std::borrow::Cow::Owned(stored.preview)
+    } else {
+        check_secret_verdict(inspect_chat_markdown_for_persistence(content))?;
+        std::borrow::Cow::Borrowed(content)
+    };
     if let Some(tools_json) = tool_events_json {
         inspect_json_str_clean(tools_json)?;
     }
@@ -929,7 +940,7 @@ fn update_bot_chat_message_on_conn(
              tool_events_json = COALESCE(?3, tool_events_json),
              content_revision = content_revision + 1
          WHERE message_id = ?1 AND role = 'assistant' RETURNING bot_id, conversation_id",
-        params![message_id, content, tool_events_json],
+        params![message_id, persisted_content.as_ref(), tool_events_json],
         |row| Ok((row.get(0)?, row.get(1)?)),
     )
     .optional()?

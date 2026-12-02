@@ -63,8 +63,9 @@ fn resolve_allowed_temp_path(data_dir: &Path, relpath: &str) -> Option<PathBuf> 
     if !ALLOWED_TEMP_ROOTS.contains(&first) {
         return None;
     }
-    let mut joined = data_dir.to_path_buf();
-    joined.push(first);
+    let allowed_root = data_dir.join(first);
+    let mut joined = allowed_root.clone();
+    let mut tail_segs = Vec::new();
     for comp in comps {
         match comp {
             Component::Normal(seg) => {
@@ -72,9 +73,13 @@ fn resolve_allowed_temp_path(data_dir: &Path, relpath: &str) -> Option<PathBuf> 
                     return None;
                 }
                 joined.push(seg);
+                tail_segs.push(seg);
             }
             _ => return None,
         }
+    }
+    if tail_segs.is_empty() {
+        return None;
     }
     let mut cursor = data_dir.to_path_buf();
     for comp in rel.components() {
@@ -87,7 +92,86 @@ fn resolve_allowed_temp_path(data_dir: &Path, relpath: &str) -> Option<PathBuf> 
             }
         }
     }
+    if allowed_root.exists() {
+        let canon_root = fs::canonicalize(&allowed_root).ok()?;
+        if let Some(parent) = joined.parent()
+            && parent.exists()
+        {
+            let canon_parent = fs::canonicalize(parent).ok()?;
+            if !canon_parent.starts_with(&canon_root) {
+                return None;
+            }
+            let file_name = joined.file_name()?;
+            let reanchored = canon_parent.join(file_name);
+            if let Ok(meta) = fs::symlink_metadata(&reanchored)
+                && meta.file_type().is_symlink()
+            {
+                return None;
+            }
+            return Some(reanchored);
+        }
+    }
     Some(joined)
+}
+
+fn table_exists(conn: &Connection, table: &str) -> Result<bool, DbError> {
+    let hit: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
+        [table],
+        |r| r.get(0),
+    )?;
+    Ok(hit)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct MigrationParitySnapshot {
+    table_counts: Vec<(&'static str, i64)>,
+    bot_run_chain_heads: Vec<(String, i64, String)>,
+}
+
+fn capture_migration_parity(conn: &Connection) -> Result<MigrationParitySnapshot, DbError> {
+    const CHECKED_TABLES: [&str; 6] = [
+        "events",
+        "p4_room_messages",
+        "bot_chat_messages",
+        "bot_run_events",
+        "bot_stream",
+        "sessions",
+    ];
+    let mut table_counts = Vec::with_capacity(CHECKED_TABLES.len());
+    for table in CHECKED_TABLES {
+        if table_exists(conn, table)? {
+            let count: i64 = conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))?;
+            table_counts.push((table, count));
+        }
+    }
+    let mut bot_run_chain_heads = Vec::new();
+    if table_exists(conn, "bot_run_events")? {
+        let mut stmt = conn.prepare(
+            "SELECT e.run_id, e.seq, e.sha256
+             FROM bot_run_events e
+             INNER JOIN (
+                 SELECT run_id, MAX(seq) AS max_seq
+                 FROM bot_run_events
+                 GROUP BY run_id
+             ) h ON h.run_id = e.run_id AND h.max_seq = e.seq
+             ORDER BY e.run_id ASC",
+        )?;
+        bot_run_chain_heads = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<Result<Vec<_>, _>>()?;
+    }
+    Ok(MigrationParitySnapshot {
+        table_counts,
+        bot_run_chain_heads,
+    })
+}
+
+fn fsync_path(path: &Path) -> Result<(), DbError> {
+    if let Ok(file) = fs::File::open(path) {
+        let _ = file.sync_all();
+    }
+    Ok(())
 }
 
 fn verify_sqlite_snapshot_readonly(
@@ -130,21 +214,23 @@ fn verify_sqlite_snapshot_readonly(
 }
 
 /// Migrates an offline SQLite database from `auto_vacuum=NONE` to `INCREMENTAL` via a same-filesystem verified staging copy.
+/// Callers MUST hold `desk.server.lock` with zero open `DeskDb` connections and sufficient free disk (`>= 2 GiB + 2 * db_size`).
 pub fn migrate_db_to_incremental_auto_vacuum_staged(
     db_path: &Path,
 ) -> Result<StagedAutoVacuumOutcome, DbError> {
-    let src_conn = Connection::open(db_path)?;
-    src_conn.execute_batch("PRAGMA busy_timeout = 5000;")?;
-    let current_mode: i64 = src_conn.query_row("PRAGMA auto_vacuum;", [], |r| r.get(0))?;
-    if current_mode == 2 {
+    if !db_path.is_file() {
         return Ok(StagedAutoVacuumOutcome::AlreadyIncremental);
     }
-    let src_room_msgs: i64 = src_conn
-        .query_row("SELECT COUNT(*) FROM p4_room_messages", [], |r| r.get(0))
-        .unwrap_or(0);
-    let src_bot_streams: i64 = src_conn
-        .query_row("SELECT COUNT(*) FROM bot_stream", [], |r| r.get(0))
-        .unwrap_or(0);
+    let src_parity = {
+        let src_conn = Connection::open(db_path)?;
+        src_conn.execute_batch("PRAGMA busy_timeout = 5000;")?;
+        let current_mode: i64 = src_conn.query_row("PRAGMA auto_vacuum;", [], |r| r.get(0))?;
+        if current_mode == 2 {
+            return Ok(StagedAutoVacuumOutcome::AlreadyIncremental);
+        }
+        src_conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
+        capture_migration_parity(&src_conn)?
+    };
 
     let file_name = db_path
         .file_name()
@@ -156,53 +242,79 @@ pub fn migrate_db_to_incremental_auto_vacuum_staged(
         fs::remove_file(&staging_path)?;
     }
 
-    let escaped = staging_path.to_string_lossy().replace('\'', "''");
-    src_conn.execute_batch(&format!("VACUUM INTO '{escaped}';"))?;
-    drop(src_conn);
+    fs::copy(db_path, &staging_path)?;
 
     let stage_result = (|| -> Result<u64, DbError> {
         {
             let stage_conn = Connection::open(&staging_path)?;
             stage_conn.execute_batch(
                 "PRAGMA busy_timeout = 5000;
+                 PRAGMA journal_mode = DELETE;
                  PRAGMA auto_vacuum = INCREMENTAL;
                  VACUUM;",
             )?;
         }
         let verified = verify_sqlite_snapshot_readonly(&staging_path, true)?;
         let ro = Connection::open_with_flags(&staging_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-        let dst_room_msgs: i64 = ro
-            .query_row("SELECT COUNT(*) FROM p4_room_messages", [], |r| r.get(0))
-            .unwrap_or(0);
-        let dst_bot_streams: i64 = ro
-            .query_row("SELECT COUNT(*) FROM bot_stream", [], |r| r.get(0))
-            .unwrap_or(0);
-        if dst_room_msgs != src_room_msgs || dst_bot_streams != src_bot_streams {
+        let dst_parity = capture_migration_parity(&ro)?;
+        if dst_parity != src_parity {
             return Err(DbError::Conflict {
                 code: "staging_row_count_mismatch",
-                message: format!(
-                    "Staging verification row count mismatch (room_msgs {dst_room_msgs}!={src_room_msgs}, bot_stream {dst_bot_streams}!={src_bot_streams})"
-                ),
+                message: "Staging verification parity mismatch".to_string(),
             });
         }
+        drop(ro);
+        fsync_path(&staging_path)?;
         Ok(verified.byte_len)
     })();
 
     match stage_result {
         Ok(bytes) => {
-            fs::rename(&staging_path, db_path)?;
             for suffix in ["-wal", "-shm"] {
                 let sidecar = parent.join(format!("{file_name}{suffix}"));
                 if sidecar.exists() {
-                    let _ = fs::remove_file(sidecar);
+                    fs::remove_file(sidecar)?;
                 }
             }
+            fs::rename(&staging_path, db_path)?;
+            fsync_path(parent)?;
             Ok(StagedAutoVacuumOutcome::Migrated {
                 staging_verified_bytes: bytes,
             })
         }
         Err(err) => {
             let _ = fs::remove_file(&staging_path);
+            Err(err)
+        }
+    }
+}
+
+/// Creates a verified SQLite backup from `db_path` using a dedicated short-lived connection without holding `DeskDb`'s global mutex.
+pub fn vacuum_into_verified_from_path(
+    db_path: &Path,
+    target_path: &Path,
+) -> Result<VerifiedBackupMeta, DbError> {
+    if let Some(parent) = target_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
+    if target_path.exists() {
+        fs::remove_file(target_path)?;
+    }
+    let escaped = target_path.to_string_lossy().replace('\'', "''");
+    {
+        let conn = Connection::open(db_path)?;
+        conn.execute_batch("PRAGMA busy_timeout = 5000;")?;
+        conn.execute_batch(&format!("VACUUM INTO '{escaped}';"))?;
+    }
+    match verify_sqlite_snapshot_readonly(target_path, false) {
+        Ok(meta) => {
+            fsync_path(target_path)?;
+            Ok(meta)
+        }
+        Err(err) => {
+            let _ = fs::remove_file(target_path);
             Err(err)
         }
     }
@@ -386,10 +498,17 @@ impl DeskDb {
             with_write_tx(conn, |tx| {
                 let job: Option<(String, String, i64)> = tx
                     .query_row(
-                        "SELECT kind, owner_id, cursor_seq
-                         FROM history_purge
-                         WHERE done = 0
-                         ORDER BY requested_ms ASC
+                        "SELECT hp.kind, hp.owner_id, hp.cursor_seq
+                         FROM history_purge hp
+                         WHERE hp.done = 0
+                           AND NOT (
+                               hp.kind = 'room'
+                               AND EXISTS (
+                                   SELECT 1 FROM p4_rooms r
+                                   WHERE r.room_id = hp.owner_id AND r.state = 'TURN_ACTIVE'
+                               )
+                           )
+                         ORDER BY hp.requested_ms ASC
                          LIMIT 1",
                         [],
                         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
@@ -405,11 +524,11 @@ impl DeskDb {
                 if kind == "room" {
                     let mut stmt = tx.prepare(
                         "SELECT msg_id, seq_order FROM p4_room_messages
-                         WHERE room_id = ?1 AND seq_order > ?2
-                         ORDER BY seq_order ASC LIMIT ?3",
+                         WHERE room_id = ?1
+                         ORDER BY seq_order ASC LIMIT ?2",
                     )?;
                     let batch = stmt
-                        .query_map(params![owner_id, cursor_seq, cap as i64], |r| {
+                        .query_map(params![owner_id, cap as i64], |r| {
                             Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
                         })?
                         .collect::<Result<Vec<_>, _>>()?;
@@ -458,11 +577,11 @@ impl DeskDb {
 
                 let mut stmt = tx.prepare(
                     "SELECT message_id, seq FROM bot_chat_messages
-                     WHERE conversation_id = ?1 AND seq > ?2
-                     ORDER BY seq ASC LIMIT ?3",
+                     WHERE conversation_id = ?1
+                     ORDER BY seq ASC LIMIT ?2",
                 )?;
                 let batch = stmt
-                    .query_map(params![owner_id, cursor_seq, cap as i64], |r| {
+                    .query_map(params![owner_id, cap as i64], |r| {
                         Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
                     })?
                     .collect::<Result<Vec<_>, _>>()?;
@@ -589,39 +708,48 @@ impl DeskDb {
 
         let due_rows = self.try_with_conn_maintenance(|conn| {
             with_write_tx(conn, |tx| {
+                skipped_pinned = tx.query_row(
+                    "SELECT COUNT(*) FROM temp_blob tb
+                     WHERE tb.phase IN ('live', 'deleting')
+                       AND (tb.phase = 'deleting' OR tb.expires_ms <= ?1)
+                       AND EXISTS (SELECT 1 FROM blob_pin bp WHERE bp.blob_id = tb.id)",
+                    params![now_ms],
+                    |r| r.get::<_, i64>(0),
+                )? as usize;
+                if estop_active {
+                    skipped_estop = tx.query_row(
+                        "SELECT COUNT(*) FROM temp_blob tb
+                         WHERE tb.phase IN ('live', 'deleting')
+                           AND (tb.phase = 'deleting' OR tb.expires_ms <= ?1)
+                           AND tb.kind = 'bot_screenshot'
+                           AND NOT EXISTS (SELECT 1 FROM blob_pin bp WHERE bp.blob_id = tb.id)",
+                        params![now_ms],
+                        |r| r.get::<_, i64>(0),
+                    )? as usize;
+                }
                 let mut stmt = tx.prepare(
-                    "SELECT id, relpath, kind, phase FROM temp_blob
-                     WHERE phase = 'deleting' OR expires_ms <= ?1
-                     ORDER BY expires_ms ASC, id ASC
-                     LIMIT ?2",
+                    "SELECT tb.id, tb.relpath, tb.phase
+                     FROM temp_blob tb
+                     WHERE tb.phase IN ('live', 'deleting')
+                       AND (tb.phase = 'deleting' OR tb.expires_ms <= ?1)
+                       AND NOT EXISTS (SELECT 1 FROM blob_pin bp WHERE bp.blob_id = tb.id)
+                       AND (?2 = 0 OR tb.kind <> 'bot_screenshot')
+                     ORDER BY tb.expires_ms ASC, tb.id ASC
+                     LIMIT ?3",
                 )?;
                 let candidates = stmt
-                    .query_map(params![now_ms, cap as i64], |r| {
+                    .query_map(params![now_ms, i64::from(estop_active), cap as i64], |r| {
                         Ok((
                             r.get::<_, String>(0)?,
                             r.get::<_, String>(1)?,
                             r.get::<_, String>(2)?,
-                            r.get::<_, String>(3)?,
                         ))
                     })?
                     .collect::<Result<Vec<_>, _>>()?;
                 drop(stmt);
 
                 let mut marked = Vec::new();
-                for (id, relpath, kind, phase) in candidates {
-                    if estop_active && kind == "bot_screenshot" {
-                        skipped_estop += 1;
-                        continue;
-                    }
-                    let pinned: bool = tx.query_row(
-                        "SELECT EXISTS(SELECT 1 FROM blob_pin WHERE blob_id = ?1)",
-                        [&id],
-                        |r| r.get(0),
-                    )?;
-                    if pinned {
-                        skipped_pinned += 1;
-                        continue;
-                    }
+                for (id, relpath, phase) in candidates {
                     if phase == "live" {
                         let changed = tx.execute(
                             "UPDATE temp_blob SET phase = 'deleting' WHERE id = ?1 AND phase = 'live'",
@@ -648,6 +776,15 @@ impl DeskDb {
         let mut deleted_files = 0usize;
         for (id, relpath) in marked {
             let Some(abs_path) = resolve_allowed_temp_path(data_dir, &relpath) else {
+                let _ = self.try_with_conn_maintenance(|conn| {
+                    with_write_tx(conn, |tx| {
+                        tx.execute(
+                            "UPDATE temp_blob SET phase = 'quarantined' WHERE id = ?1",
+                            [&id],
+                        )?;
+                        Ok(())
+                    })
+                });
                 continue;
             };
             let removed = match fs::remove_file(&abs_path) {

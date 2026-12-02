@@ -188,6 +188,21 @@ impl ServerState {
         let (db, data_dir) = match config.data_dir.as_ref() {
             Some(dir) => {
                 let db_path = dir.join("agentflow.db");
+                if config.host_mode == HostMode::Normal
+                    && config.legacy_upstream.is_none()
+                    && db_path.is_file()
+                {
+                    let db_size = std::fs::metadata(&db_path).map(|m| m.len()).unwrap_or(0);
+                    let startup_disk_guard = crate::disk_guard::DiskGuard::new();
+                    if startup_disk_guard
+                        .ensure_free_space(dir, db_size.saturating_mul(2))
+                        .is_ok()
+                    {
+                        af_desk_db::storage_maintenance::migrate_db_to_incremental_auto_vacuum_staged(
+                            &db_path,
+                        )?;
+                    }
+                }
                 let migrations_dir = config.migrations_dir.clone();
                 let opened = DeskDb::open(&db_path, migrations_dir.as_deref())?;
                 (Some(Arc::new(opened)), Some(dir.clone()))

@@ -804,13 +804,35 @@ fn insert_room_message_tx(
     now_ms: i64,
     meta: &RoomMessageMeta,
 ) -> Result<Value, DbError> {
+    let purging: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM history_purge WHERE kind = 'room' AND owner_id = ?1)",
+        [room_id],
+        |r| r.get(0),
+    )?;
+    if purging {
+        return Err(DbError::NotFound {
+            code: "room_not_found",
+            message: format!("No room {room_id}"),
+        });
+    }
     let msg_id = format!("rmsg_{}", new_uuid());
+    let persisted_body = if body_text.len() > crate::history_paging::TOOL_OUTPUT_PREVIEW_MAX_BYTES {
+        let stored = crate::history_paging::store_tool_output_blob_on_conn(
+            tx,
+            "room_message",
+            &msg_id,
+            body_text,
+        )?;
+        std::borrow::Cow::Owned(stored.preview)
+    } else {
+        std::borrow::Cow::Borrowed(body_text)
+    };
     let seq_order: i64 = tx.query_row(
         "SELECT COALESCE(MAX(seq_order), -1) + 1 FROM p4_room_messages WHERE room_id = ?1",
         [room_id],
         |r| r.get(0),
     )?;
-    let body_sha = sha256_lower_hex(body_text.as_bytes());
+    let body_sha = sha256_lower_hex(persisted_body.as_bytes());
     let meta_json = serde_json::to_string(meta)?;
     tx.execute(
         "INSERT INTO p4_room_messages (
@@ -824,7 +846,7 @@ fn insert_room_message_tx(
             origin_class,
             author_ref,
             format!("msg:{msg_id}"),
-            body_text,
+            persisted_body.as_ref(),
             body_sha,
             meta_json,
             now_ms,
@@ -838,7 +860,7 @@ fn insert_room_message_tx(
         origin_class,
         author_ref,
         taint: 0,
-        body_text,
+        body_text: persisted_body.as_ref(),
         body_sha256: &body_sha,
         created_at: now_ms,
         seq_order,
@@ -1236,10 +1258,6 @@ impl DeskDb {
                     if row.archived_at.is_some_and(|ts| ts < archived_cutoff_ms) {
                         continue;
                     }
-                    if archived_count >= ARCHIVED_SNAPSHOT_MAX_COUNT {
-                        continue;
-                    }
-                    archived_count += 1;
                 }
                 let serialized = serialize_room_summary(conn, &row, false)?;
                 if let Some(bid) = bot_filter.as_deref() {
@@ -1252,6 +1270,12 @@ impl DeskDb {
                     if !is_coord && !is_member {
                         continue;
                     }
+                }
+                if row.state == "ARCHIVED" {
+                    if archived_count >= ARCHIVED_SNAPSHOT_MAX_COUNT {
+                        continue;
+                    }
+                    archived_count += 1;
                 }
                 out.push(serialized);
             }

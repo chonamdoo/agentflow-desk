@@ -440,5 +440,13 @@ pub async fn sync_db_events_and_notify(db: &Arc<DeskDb>, realtime: &Arc<Batch4St
         tokio::task::yield_now().await;
     }
 
+    let published_seq = realtime.last_broadcast_seq.load(Ordering::Acquire);
+    if published_seq > 0 {
+        let _ = run_db(db, move |d| {
+            d.record_projection_mark("realtime_hub", published_seq)
+        })
+        .await;
+    }
+
     realtime.notify_db_changed();
 }

@@ -441,3 +441,167 @@ fn chain_pass_prevents_double_charge_and_tool_blobs_and_paging_work() {
 
     let _ = fs::remove_dir_all(root);
 }
+
+#[test]
+fn temp_blob_gc_avoids_starvation_checkpoint_rolls_tail_and_archived_bot_filter_precedes_cap() {
+    let root = std::env::temp_dir().join(format!("desk-ret-gc-roll-{}", af_desk_db::write::new_uuid()));
+    fs::create_dir_all(&root).expect("create root");
+    let db_path = root.join("agentflow.db");
+    let db = DeskDb::open(&db_path, Some(&migrations_dir())).expect("open db");
+
+    let att_dir = root.join("chat-attachments");
+    let shot_dir = root.join("bots").join("bot-s").join("screenshots");
+    fs::create_dir_all(&att_dir).expect("att dir");
+    fs::create_dir_all(&shot_dir).expect("shot dir");
+
+    let old_ts = now_millis() - 100_000;
+    for idx in 0..55usize {
+        let pinned_rel = format!("chat-attachments/pinned-{idx}.bin");
+        fs::write(root.join(&pinned_rel), b"keep").expect("write pinned");
+        let pid = format!("tb-pin-{idx}");
+        db.register_temp_blob(&pid, &pinned_rel, "chat_attachment", old_ts + idx as i64)
+            .expect("register pinned");
+        db.pin_temp_blob(&pid, "deliverable.sealed", &format!("deliv-{idx}"))
+            .expect("pin blob");
+    }
+    for idx in 0..55usize {
+        let shot_rel = format!("bots/bot-s/screenshots/shot-{idx}.png");
+        fs::write(root.join(&shot_rel), b"shot").expect("write shot");
+        db.register_temp_blob(
+            &format!("tb-shot-{idx}"),
+            &shot_rel,
+            "bot_screenshot",
+            old_ts + 100 + idx as i64,
+        )
+        .expect("register shot");
+    }
+    db.register_temp_blob(
+        "tb-bad-path",
+        "../outside/escape.txt",
+        "chat_attachment",
+        old_ts + 200,
+    )
+    .expect("register bad path");
+
+    let due_rel = "chat-attachments/reclaim-me.bin";
+    let due_file = root.join(due_rel);
+    fs::write(&due_file, b"expire").expect("write reclaimable");
+    db.register_temp_blob("tb-reclaim-1", due_rel, "chat_attachment", old_ts + 300)
+        .expect("register reclaimable");
+
+    let gc = db
+        .reclaim_expired_temp_blobs(&root, now_millis(), true, 50)
+        .expect("gc with estop");
+    assert_eq!(gc.deleted_files, 1);
+    assert_eq!(gc.skipped_pinned, 55);
+    assert_eq!(gc.skipped_estop_screenshots, 55);
+    assert!(!due_file.exists());
+    let bad_phase: String = db
+        .with_conn(|conn| {
+            conn.query_row(
+                "SELECT phase FROM temp_blob WHERE id = 'tb-bad-path'",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(Into::into)
+        })
+        .expect("query quarantined phase");
+    assert_eq!(bad_phase, "quarantined");
+
+    let mut existing_summary = String::new();
+    for i in 1..=60usize {
+        let line = format!("[user #{i}]: {}", "a".repeat(170));
+        let rolled = af_desk_db::history_paging::roll_checkpoint_summary(
+            if existing_summary.is_empty() {
+                None
+            } else {
+                Some(existing_summary.as_str())
+            },
+            &[line],
+            af_desk_db::history_paging::CONVERSATION_SUMMARY_MAX_BYTES,
+        );
+        assert!(rolled.len() <= af_desk_db::history_paging::CONVERSATION_SUMMARY_MAX_BYTES);
+        existing_summary = rolled;
+    }
+    assert!(existing_summary.contains("[user #60]:"));
+
+    let raw_secret = format!(
+        "prefix-sk-ant-api03-abcdefghijklmnopqrstuvwxyz0123456789ABCDEF-{}",
+        "x".repeat(20_000)
+    );
+    let stored = db
+        .store_tool_output_blob("room_message", "rmsg-src-bytes", &raw_secret)
+        .expect("store blob");
+    assert_eq!(stored.source_bytes, raw_secret.len());
+
+    db.create_bot(&json!({
+        "botId": "bot-target-arch",
+        "displayName": "Target Archived Bot",
+        "role": "researcher"
+    }))
+    .expect("create target bot");
+    db.create_bot(&json!({
+        "botId": "bot-other-arch",
+        "displayName": "Other Archived Bot",
+        "role": "researcher"
+    }))
+    .expect("create other bot");
+
+    let now = now_millis();
+    db.create_or_upsert_p4_room(&json!({
+        "roomId": "room-target-arch",
+        "name": "Target Archived",
+        "mode": "pipeline",
+        "members": ["bot-target-arch"]
+    }))
+    .expect("create target room");
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE p4_rooms SET state = 'ARCHIVED', archived_at = ?1, updated_at = ?1 WHERE room_id = 'room-target-arch'",
+            params![now - 10_000],
+        )?;
+        Ok(())
+    })
+    .expect("archive target room");
+    for i in 0..105i64 {
+        let rid = format!("room-other-arch-{i:03}");
+        db.create_or_upsert_p4_room(&json!({
+            "roomId": rid,
+            "name": format!("Other {i}"),
+            "mode": "pipeline",
+            "members": ["bot-other-arch"]
+        }))
+        .expect("create other room");
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE p4_rooms SET state = 'ARCHIVED', archived_at = ?1, updated_at = ?1 WHERE room_id = ?2",
+                params![now - 100 + i, rid],
+            )?;
+            Ok(())
+        })
+        .expect("archive other room");
+    }
+
+    let filtered = db
+        .list_p4_rooms_filtered(Some("bot-target-arch"), true)
+        .expect("list filtered rooms");
+    assert_eq!(filtered.len(), 1);
+    assert_eq!(filtered[0]["roomId"], "room-target-arch");
+
+    db.create_or_upsert_p4_room(&json!({
+        "roomId": "room-purge-guard",
+        "name": "Purge Guard",
+        "mode": "pipeline",
+        "members": ["bot-target-arch"]
+    }))
+    .expect("create purge guard room");
+    db.enqueue_history_purge("room", "room-purge-guard")
+        .expect("enqueue purge");
+    let append_err = db.send_p4_room_message(
+        "room-purge-guard",
+        &json!({ "content": "should reject during purge" }),
+    );
+    assert!(append_err.is_err());
+
+    let _ = fs::remove_dir_all(root);
+}

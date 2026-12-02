@@ -13,6 +13,66 @@ pub const TOOL_OUTPUT_STORED_MAX_BYTES: usize = 65_536;
 pub const TOOL_OUTPUT_PREVIEW_MAX_BYTES: usize = 16_384;
 pub const CHAIN_SUMMARY_MAX_BYTES: usize = 1_536;
 pub const CONVERSATION_SUMMARY_MAX_BYTES: usize = 8_192;
+const COMPACTION_ROLL_MARKER: &str = "[...earlier turns compacted...]";
+
+/// Rolls checkpoint lines from the newest tail so newly compacted turns are never silently dropped when the byte cap is reached.
+pub fn roll_checkpoint_summary(
+    prev_summary: Option<&str>,
+    new_lines: &[String],
+    max_bytes: usize,
+) -> String {
+    if max_bytes == 0 {
+        return String::new();
+    }
+    let mut all_lines: Vec<&str> = Vec::new();
+    if let Some(prev) = prev_summary {
+        for line in prev.lines() {
+            let trimmed = line.trim();
+            if !trimmed.is_empty() && trimmed != COMPACTION_ROLL_MARKER {
+                all_lines.push(trimmed);
+            }
+        }
+    }
+    for line in new_lines {
+        let trimmed = line.trim();
+        if !trimmed.is_empty() && trimmed != COMPACTION_ROLL_MARKER {
+            all_lines.push(trimmed);
+        }
+    }
+    if all_lines.is_empty() {
+        return String::new();
+    }
+    let joined_len: usize = all_lines.iter().map(|l| l.len()).sum::<usize>()
+        + all_lines.len().saturating_sub(1);
+    if joined_len <= max_bytes {
+        return all_lines.join("\n");
+    }
+
+    let marker_overhead = COMPACTION_ROLL_MARKER.len() + 1;
+    let body_budget = max_bytes.saturating_sub(marker_overhead);
+    let mut kept_rev: Vec<String> = Vec::new();
+    let mut used = 0usize;
+    for line in all_lines.iter().rev() {
+        let sep = usize::from(!kept_rev.is_empty());
+        if used + sep + line.len() <= body_budget {
+            kept_rev.push((*line).to_string());
+            used += sep + line.len();
+        } else if kept_rev.is_empty() {
+            let clipped = truncate_utf8_bytes(line, body_budget.max(max_bytes));
+            kept_rev.push(clipped.to_string());
+            break;
+        } else {
+            break;
+        }
+    }
+    kept_rev.reverse();
+    let body = kept_rev.join("\n");
+    if marker_overhead + body.len() <= max_bytes && kept_rev.len() < all_lines.len() {
+        format!("{COMPACTION_ROLL_MARKER}\n{body}")
+    } else {
+        truncate_utf8_bytes(&body, max_bytes).to_string()
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoredToolOutputBlob {
@@ -148,6 +208,32 @@ impl DeskDb {
                 rows.truncate(cap);
             }
             rows.reverse();
+            for row in &mut rows {
+                if let Some(msg_id) = row["messageId"].as_str().map(ToString::to_string) {
+                    let blob_hit: Option<(String, i64)> = conn
+                        .query_row(
+                            "SELECT blob_id, truncated FROM tool_output_blobs
+                             WHERE owner_kind = 'room_message' AND owner_id = ?1
+                             ORDER BY created_at DESC LIMIT 1",
+                            [&msg_id],
+                            |r| Ok((r.get(0)?, r.get(1)?)),
+                        )
+                        .optional()?;
+                    if let Some(obj) = row.as_object_mut() {
+                        obj.insert(
+                            "toolOutputBlobId".to_string(),
+                            blob_hit
+                                .as_ref()
+                                .map(|(id, _)| Value::String(id.clone()))
+                                .unwrap_or(Value::Null),
+                        );
+                        obj.insert(
+                            "truncated".to_string(),
+                            Value::Bool(blob_hit.is_some()),
+                        );
+                    }
+                }
+            }
             let next_before_seq = if has_more {
                 rows.first()
                     .and_then(|m| m["seqOrder"].as_i64())
@@ -255,7 +341,7 @@ impl DeskDb {
                                 "toolEvents": parse_json_or(tools_raw, json!([])),
                                 "createdAt": r.get::<_, i64>(15)?,
                                 "toolOutputBlobId": blob_id,
-                                "truncated": blob_truncated.unwrap_or(0) != 0,
+                                "truncated": blob_id.is_some() || blob_truncated.unwrap_or(0) != 0,
                             }),
                         ))
                     },
@@ -293,53 +379,10 @@ impl DeskDb {
         owner_id: &str,
         raw_text: &str,
     ) -> Result<StoredToolOutputBlob, DbError> {
-        if !matches!(owner_kind, "bot_chat_message" | "room_message" | "item") {
-            return Err(DbError::InvalidInput {
-                code: "invalid_blob_owner_kind",
-                message: format!("Unsupported tool output owner_kind: {owner_kind}"),
-            });
-        }
-        let clean = RedactedText::redact(raw_text);
-        let source_bytes = clean.len();
-        let stored_body = truncate_utf8_bytes(clean.as_str(), TOOL_OUTPUT_STORED_MAX_BYTES);
-        let stored_bytes = stored_body.len();
-        let truncated = source_bytes > stored_bytes;
-        let preview = truncate_utf8_bytes(stored_body, TOOL_OUTPUT_PREVIEW_MAX_BYTES).to_string();
-        let preview_truncated = source_bytes > preview.len();
-        let body_sha256 = sha256_lower_hex(stored_body.as_bytes());
-        let blob_id = format!("tblob_{}", new_uuid());
-        let now = now_millis();
-
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
-                tx.execute(
-                    "INSERT INTO tool_output_blobs (
-                        blob_id, owner_kind, owner_id, source_bytes, stored_bytes,
-                        truncated, body, body_sha256, created_at
-                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-                    params![
-                        blob_id,
-                        owner_kind,
-                        owner_id,
-                        source_bytes as i64,
-                        stored_bytes as i64,
-                        i64::from(truncated),
-                        stored_body,
-                        body_sha256,
-                        now,
-                    ],
-                )?;
-                Ok(())
+                store_tool_output_blob_on_conn(tx, owner_kind, owner_id, raw_text)
             })
-        })?;
-
-        Ok(StoredToolOutputBlob {
-            blob_id,
-            source_bytes,
-            stored_bytes,
-            truncated,
-            preview,
-            preview_truncated,
         })
     }
 
@@ -407,7 +450,11 @@ impl DeskDb {
             code: "unredacted_checkpoint",
             message: "Checkpoint summary failed secret clean inspection".to_string(),
         })?;
-        let bounded = truncate_utf8_bytes(summary.as_str(), max_bytes);
+        let bounded = if summary.len() <= max_bytes {
+            summary.as_str().to_string()
+        } else {
+            roll_checkpoint_summary(Some(summary.as_str()), &[], max_bytes)
+        };
         let now = now_millis();
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
@@ -604,4 +651,79 @@ impl DeskDb {
             })
         })
     }
+
+    /// Returns the most recent turn's total input token count recorded in `usage_ledger` for a bot conversation.
+    pub fn latest_bot_conversation_input_tokens(
+        &self,
+        bot_id: &str,
+        conversation_id: &str,
+    ) -> Result<i64, DbError> {
+        let bot_session_id = format!("bot:{bot_id}");
+        let conv_session_id = format!("bot:{bot_id}:{conversation_id}");
+        self.with_conn(|conn| {
+            let hit: Option<i64> = conn
+                .query_row(
+                    "SELECT input_tokens + cache_read_tokens + cache_write_tokens
+                     FROM usage_ledger
+                     WHERE session_id = ?1 OR (session_id = ?2 AND thread_id = ?3)
+                     ORDER BY updated_at DESC, ts DESC
+                     LIMIT 1",
+                    params![conv_session_id, bot_session_id, conversation_id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            Ok(hit.unwrap_or(0).max(0))
+        })
+    }
+}
+
+pub(crate) fn store_tool_output_blob_on_conn(
+    tx: &Connection,
+    owner_kind: &str,
+    owner_id: &str,
+    raw_text: &str,
+) -> Result<StoredToolOutputBlob, DbError> {
+    if !matches!(owner_kind, "bot_chat_message" | "room_message" | "item") {
+        return Err(DbError::InvalidInput {
+            code: "invalid_blob_owner_kind",
+            message: format!("Unsupported tool output owner_kind: {owner_kind}"),
+        });
+    }
+    let source_bytes = raw_text.len();
+    let clean = RedactedText::redact(raw_text);
+    let stored_body = truncate_utf8_bytes(clean.as_str(), TOOL_OUTPUT_STORED_MAX_BYTES);
+    let stored_bytes = stored_body.len();
+    let truncated = clean.len() > stored_bytes;
+    let preview = truncate_utf8_bytes(stored_body, TOOL_OUTPUT_PREVIEW_MAX_BYTES).to_string();
+    let preview_truncated = clean.len() > preview.len();
+    let body_sha256 = sha256_lower_hex(stored_body.as_bytes());
+    let blob_id = format!("tblob_{}", new_uuid());
+    let now = now_millis();
+
+    tx.execute(
+        "INSERT INTO tool_output_blobs (
+            blob_id, owner_kind, owner_id, source_bytes, stored_bytes,
+            truncated, body, body_sha256, created_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        params![
+            blob_id,
+            owner_kind,
+            owner_id,
+            source_bytes as i64,
+            stored_bytes as i64,
+            i64::from(truncated),
+            stored_body,
+            body_sha256,
+            now,
+        ],
+    )?;
+
+    Ok(StoredToolOutputBlob {
+        blob_id,
+        source_bytes,
+        stored_bytes,
+        truncated,
+        preview,
+        preview_truncated,
+    })
 }

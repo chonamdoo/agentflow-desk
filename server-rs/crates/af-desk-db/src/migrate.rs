@@ -360,9 +360,16 @@ fn apply_drizzle_migrations(conn: &Connection, migrations_dir: &Path) -> Result<
         let apply_res = (|| -> Result<(), DbError> {
             for stmt_sql in sql_text.split("--> statement-breakpoint") {
                 let trimmed = stmt_sql.trim();
-                if !trimmed.is_empty() {
-                    conn.execute_batch(trimmed)?;
+                if trimmed.is_empty() {
+                    continue;
                 }
+                if let Some((tbl, col)) = parse_alter_table_add_column(trimmed)
+                    && has_table(conn, &tbl)?
+                    && table_columns(conn, &tbl)?.contains(&col)
+                {
+                    continue;
+                }
+                conn.execute_batch(trimmed)?;
             }
             let created_at = (idx as i64) + 1;
             conn.execute(
@@ -380,6 +387,30 @@ fn apply_drizzle_migrations(conn: &Connection, migrations_dir: &Path) -> Result<
         }
     }
     Ok(())
+}
+
+fn parse_alter_table_add_column(stmt: &str) -> Option<(String, String)> {
+    let cleaned = stmt.trim().trim_end_matches(';').trim();
+    if cleaned.contains(';') {
+        return None;
+    }
+    let tokens: Vec<&str> = cleaned.split_whitespace().collect();
+    if tokens.len() < 6 {
+        return None;
+    }
+    if !tokens[0].eq_ignore_ascii_case("ALTER")
+        || !tokens[1].eq_ignore_ascii_case("TABLE")
+        || !tokens[3].eq_ignore_ascii_case("ADD")
+        || !tokens[4].eq_ignore_ascii_case("COLUMN")
+    {
+        return None;
+    }
+    let table = tokens[2].trim_matches(['`', '"', '[', ']']);
+    let col = tokens[5].trim_matches(['`', '"', '[', ']']);
+    if table.is_empty() || col.is_empty() {
+        return None;
+    }
+    Some((table.to_string(), col.to_string()))
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
@@ -606,7 +637,10 @@ fn ensure_p4_rooms_schema(conn: &Connection) -> Result<(), DbError> {
             }
             conn.execute_batch(
                 "DROP TABLE p4_rooms;
-                 ALTER TABLE p4_rooms_migrated RENAME TO p4_rooms;",
+                 ALTER TABLE p4_rooms_migrated RENAME TO p4_rooms;
+                 CREATE INDEX IF NOT EXISTS p4_rooms_archived_idx
+                   ON p4_rooms (archived_at, room_id)
+                   WHERE archived_at IS NOT NULL;",
             )?;
             Ok(())
         })();
@@ -643,11 +677,6 @@ fn ensure_p4_rooms_schema(conn: &Connection) -> Result<(), DbError> {
         )?;
         add_column_if_missing(conn, &mut room_cols, "p4_rooms", "preset_id", "TEXT")?;
     }
-    conn.execute_batch(
-        "CREATE INDEX IF NOT EXISTS p4_rooms_archived_idx
-         ON p4_rooms (archived_at, room_id)
-         WHERE archived_at IS NOT NULL;",
-    )?;
     if has_table(conn, "p4_room_owner_cards")? {
         let mut card_cols = table_columns(conn, "p4_room_owner_cards")?;
         add_column_if_missing(

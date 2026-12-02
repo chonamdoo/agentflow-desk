@@ -1162,7 +1162,7 @@ export const tempBlob = sqliteTable(
       "temp_blob_kind_chk",
       sql`${t.kind} IN ('chat_attachment','upload_part','bot_screenshot')`,
     ),
-    check("temp_blob_phase_chk", sql`${t.phase} IN ('live','deleting')`),
+    check("temp_blob_phase_chk", sql`${t.phase} IN ('live','deleting','quarantined')`),
   ],
 );
 
