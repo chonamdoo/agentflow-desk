@@ -282,6 +282,30 @@ final class RoomOwnerCardsAndParityTests: XCTestCase {
             resumeRes.effects,
             [.postMessage(roomId: "room-1", content: "계속 진행해 주세요.", turnSeq: nil, targetBotId: nil, attachments: [], sendMode: nil, resume: true)]
         )
+
+        let handoffResult = RoomCardCommitResult(
+            room: activeRoom,
+            execution: RoomCardCommitExecution(
+                actionKind: .continueWithBot,
+                targetSurface: "bot_chat",
+                prefill: RoomCardCommitPrefill(botId: "bot-b", displayName: "설계 봇", prompt: "이어서 검토"),
+                committedRef: "bot:bot-b"
+            )
+        )
+        let committedState = reducer.reduce(
+            state: state,
+            intent: .ownerCardCommitted(cardId: "card-pending", result: handoffResult)
+        ).state
+        XCTAssertEqual(committedState.pendingBotHandoff?.botId, "bot-b")
+        XCTAssertEqual(committedState.pendingBotHandoff?.prompt, "이어서 검토")
+        XCTAssertEqual(committedState.commitStatusBanner, "담당 봇과의 1:1 대화로 이동합니다.")
+
+        let remoteSettled = reducer.reduce(
+            state: state,
+            intent: .ownerCardCommitSettledRemotely(cardId: "card-pending", status: .expired, message: "만료된 카드입니다.")
+        )
+        XCTAssertEqual(remoteSettled.state.room?.ownerCards.first { $0.cardId == "card-pending" }?.status, .expired)
+        XCTAssertEqual(remoteSettled.effects, [.fetchRoom(roomId: "room-1")])
     }
 
     func testRepositoryWiresSendModeResumeHaltBotCommitAndEnforcesReadonlyScope() async throws {
@@ -310,7 +334,11 @@ final class RoomOwnerCardsAndParityTests: XCTestCase {
                 XCTAssertEqual(body["optionId"] as? String, "opt-save")
                 let params = body["params"] as? [String: String]
                 XCTAssertEqual(params?["title"], "Q4")
-                let json = #"{"ok":true,"provenance":"user","room":{"roomId":"room-1","name":"기획 룸","mode":"coordinator","state":"COMPLETED","maxHops":6,"members":["bot-a","bot-b"],"ownerCards":[{"cardId":"card-1","kind":"action_proposal","roomId":"room-1","chainId":"c1","reason":"done","status":"committed","committedAction":"save_research_artifact","committedRef":"doc_7","createdAt":1796213600000,"seqOrder":0}]}}"#
+                let json = #"{"ok":true,"provenance":"user","card":{"cardId":"card-1","kind":"action_proposal","roomId":"room-1","chainId":"c1","reason":"done","status":"committed","committedAction":"save_research_artifact","committedRef":"rooms/room-1/q4.md","createdAt":1796213600000,"seqOrder":0},"execution":{"actionKind":"save_research_artifact","provenance":"user","artifactPath":"rooms/room-1/q4.md","title":"Q4"},"room":{"roomId":"room-1","name":"기획 룸","mode":"coordinator","state":"COMPLETED","maxHops":6,"members":["bot-a","bot-b"],"ownerCards":[{"cardId":"card-1","kind":"action_proposal","roomId":"room-1","chainId":"c1","reason":"done","status":"committed","committedAction":"save_research_artifact","committedRef":"rooms/room-1/q4.md","createdAt":1796213600000,"seqOrder":0}]}}"#
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data(json.utf8))
+            }
+            if path == "/api/bots/rooms/room-1/cards/card-2/commit" {
+                let json = #"{"ok":true,"provenance":"user","card":{"cardId":"card-2","kind":"action_proposal","roomId":"room-1","chainId":"c1","reason":"done","status":"committed","committedAction":"start_coding_new_branch","committedRef":"session_start:p1:feat/next","createdAt":1796213600000,"seqOrder":1},"execution":{"actionKind":"start_coding_new_branch","provenance":"user","requiresHumanConfirmation":true,"targetSurface":"session_start","prefill":{"projectId":"p1","projectName":"desk","branchName":"feat/next","task":"구현 초안"}},"room":{"roomId":"room-1","name":"기획 룸","mode":"coordinator","state":"COMPLETED","maxHops":6,"members":["bot-a","bot-b"],"ownerCards":[]}}"#
                 return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data(json.utf8))
             }
             throw URLError(.badURL)
@@ -335,15 +363,27 @@ final class RoomOwnerCardsAndParityTests: XCTestCase {
             resume: true
         )
         _ = try await repo.stopRoom(roomId: "room-1", botId: "bot-a")
-        let committedRoom = try await repo.commitRoomCard(
+        let commitResult = try await repo.commitRoomCard(
             roomId: "room-1",
             cardId: "card-1",
             actionKind: .saveResearchArtifact,
             optionId: "opt-save",
             params: ["title": "Q4"]
         )
-        XCTAssertEqual(committedRoom.ownerCards.first?.status, .committed)
-        XCTAssertEqual(committedRoom.ownerCards.first?.committedRef, "doc_7")
+        XCTAssertEqual(commitResult.room.ownerCards.first?.status, .committed)
+        XCTAssertEqual(commitResult.execution?.artifactPath, "rooms/room-1/q4.md")
+        XCTAssertEqual(commitResult.execution?.settledFeedbackKo, "리서치 문서를 저장했습니다.")
+
+        let codingResult = try await repo.commitRoomCard(
+            roomId: "room-1",
+            cardId: "card-2",
+            actionKind: .startCodingNewBranch,
+            optionId: "opt-code",
+            params: nil
+        )
+        XCTAssertEqual(codingResult.execution?.requiresHumanConfirmation, true)
+        XCTAssertEqual(codingResult.execution?.prefill?.branchName, "feat/next")
+        XCTAssertEqual(codingResult.execution?.prefill?.task, "구현 초안")
 
         let readonlyRepo = try await makeRepo(scope: .readonly)
         RoomParityMockURLProtocol.configure { _ in

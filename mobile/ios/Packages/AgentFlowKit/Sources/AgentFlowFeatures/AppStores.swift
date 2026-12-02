@@ -406,17 +406,27 @@ public final class AppStores {
                     }
                 case .postCommitCard(let roomId, let cardId, let actionKind, let optionId, let params):
                     do {
-                        let room = try await botRepo.commitRoomCard(
+                        let result = try await botRepo.commitRoomCard(
                             roomId: roomId,
                             cardId: cardId,
                             actionKind: actionKind,
                             optionId: optionId,
                             params: params
                         )
-                        dispatch(.ownerCardCommitted(cardId: cardId, room: room))
-                        await MainActor.run { botsStore.send(.roomUpserted(room)) }
+                        dispatch(.ownerCardCommitted(cardId: cardId, result: result))
+                        await MainActor.run { botsStore.send(.roomUpserted(result.room)) }
                     } catch {
                         notifyIfUnauthorized(error)
+                        if case DomainError.serverRefused(let code, _) = error {
+                            if code == "card_already_settled" {
+                                dispatch(.ownerCardCommitSettledRemotely(cardId: cardId, status: .committed, message: "이미 처리된 카드입니다."))
+                                return
+                            }
+                            if code == "card_expired" {
+                                dispatch(.ownerCardCommitSettledRemotely(cardId: cardId, status: .expired, message: "만료된 카드입니다."))
+                                return
+                            }
+                        }
                         dispatch(.ownerCardCommitFailed(cardId: cardId, message: Self.roomErrorMessage(error)))
                     }
                 case .patchRoom(let roomId, let name, let botIds, let mode):

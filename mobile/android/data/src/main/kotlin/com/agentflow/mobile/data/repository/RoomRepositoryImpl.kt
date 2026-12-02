@@ -3,6 +3,9 @@ package com.agentflow.mobile.data.repository
 import com.agentflow.mobile.core.model.DeskRealtimeEvent
 import com.agentflow.mobile.core.model.MobileScope
 import com.agentflow.mobile.core.model.RoomCardActionKind
+import com.agentflow.mobile.core.model.RoomCardCommitResult
+import com.agentflow.mobile.core.model.RoomCardRemoteSettledException
+import com.agentflow.mobile.core.model.RoomOwnerCardStatus
 import com.agentflow.mobile.core.model.RoomSendMode
 import com.agentflow.mobile.core.model.RoomSendResult
 import com.agentflow.mobile.core.model.RoomSummary
@@ -239,10 +242,10 @@ class RoomRepositoryImpl @Inject constructor(
         actionKind: RoomCardActionKind,
         optionId: String?,
         params: Map<String, String>?,
-    ): Result<RoomSummary> = runCatching {
+    ): Result<RoomCardCommitResult> = runCatching {
         requireMutableScope()
         val cleanCardId = cardId.trim()
-        require(cleanCardId.isNotEmpty()) { "처리할 카드 ID가 비어 있습니다" }
+        require(cleanCardId.isNotEmpty()) { "처리할 카드 정보가 비어 있습니다." }
         val paramsObject = params
             ?.takeIf { it.isNotEmpty() }
             ?.let { entries ->
@@ -261,15 +264,29 @@ class RoomRepositoryImpl @Inject constructor(
         val body = response.body()
         if (!response.isSuccessful || body == null) {
             val err = parseApiError(response.errorBody()?.string())
+            if (err?.code == "card_already_settled") {
+                throw RoomCardRemoteSettledException(
+                    cardId = cleanCardId,
+                    settledStatus = RoomOwnerCardStatus.COMMITTED,
+                    message = "이미 처리된 카드입니다.",
+                )
+            }
+            if (err?.code == "card_expired" || response.code() == 410) {
+                throw RoomCardRemoteSettledException(
+                    cardId = cleanCardId,
+                    settledStatus = RoomOwnerCardStatus.EXPIRED,
+                    message = "만료된 카드입니다.",
+                )
+            }
             throw IllegalStateException(
-                mapRoomError(response.code(), err?.code, err?.message, "카드 작업을 처리하지 못했습니다"),
+                mapRoomError(response.code(), err?.code, err?.message, "카드 작업을 처리하지 못했습니다."),
             )
         }
-        if (body["room"] != null || body["roomId"] != null) {
-            DeskMappers.decodeRoomPayload(body)
-        } else {
-            getRoom(roomId).getOrThrow()
-        }
+        DeskMappers.decodeRoomCardCommitResult(body)
+            ?: RoomCardCommitResult(
+                room = getRoom(roomId).getOrThrow(),
+                execution = DeskMappers.decodeRoomCardCommitExecution(body),
+            )
     }
 
     override fun observeRealtimeEvents(): Flow<DeskRealtimeEvent> =
@@ -306,7 +323,6 @@ class RoomRepositoryImpl @Inject constructor(
             "해당 카드를 찾을 수 없습니다."
         code == "bot_not_turn_owner" ->
             "현재 응답 중인 봇이 아니어서 멈출 수 없습니다."
-        else -> serverMessage?.takeIf { it.isNotBlank() }
-            ?: "$fallback (HTTP $httpCode)"
+        else -> serverMessage?.takeIf { it.isNotBlank() } ?: fallback
     }
 }

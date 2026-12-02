@@ -133,7 +133,7 @@ public protocol BotRepository: Sendable {
         actionKind: RoomCardActionKind,
         optionId: String?,
         params: [String: String]?
-    ) async throws -> RoomSummary
+    ) async throws -> RoomCardCommitResult
 }
 
 public extension BotRepository {
@@ -285,7 +285,10 @@ public extension BotRepository {
         sendMode: RoomSendMode?,
         resume: Bool
     ) async throws -> RoomSummary {
-        try await sendRoomMessage(
+        if sendMode != nil || resume {
+            throw DomainError.networkFailure("진행 중 전송 방식 또는 재개 기능을 지원하지 않는 저장소입니다.")
+        }
+        return try await sendRoomMessage(
             roomId: roomId,
             content: content,
             turnSeq: turnSeq,
@@ -299,7 +302,10 @@ public extension BotRepository {
     }
 
     func stopRoom(roomId: String, botId: String?) async throws -> RoomSummary {
-        try await stopRoom(roomId: roomId)
+        if let clean = botId?.trimmingCharacters(in: .whitespacesAndNewlines), !clean.isEmpty {
+            throw DomainError.networkFailure("개별 봇 중단 기능을 지원하지 않는 저장소입니다.")
+        }
+        return try await stopRoom(roomId: roomId)
     }
 
     func commitRoomCard(
@@ -308,8 +314,8 @@ public extension BotRepository {
         actionKind: RoomCardActionKind,
         optionId: String?,
         params: [String: String]?
-    ) async throws -> RoomSummary {
-        throw DomainError.serverRefused(code: "mobile_readonly", message: "보기 전용으로 연결된 기기에서는 카드 작업을 실행할 수 없습니다.")
+    ) async throws -> RoomCardCommitResult {
+        throw DomainError.networkFailure("카드 작업을 지원하지 않는 저장소입니다.")
     }
 }
 

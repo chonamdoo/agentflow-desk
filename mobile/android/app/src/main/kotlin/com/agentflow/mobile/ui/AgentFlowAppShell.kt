@@ -325,6 +325,15 @@ fun AgentFlowAppShell(
             push(AppDestination.RoomThread(newRoomId))
         }
     }
+    LaunchedEffect(roomThreadViewModel) {
+        roomThreadViewModel.botHandoffs.collect { handoff ->
+            val handoffPrompt = handoff.prompt
+            if (!handoffPrompt.isNullOrBlank()) {
+                botLiveViewModel.editChatInput(handoffPrompt)
+            }
+            push(AppDestination.BotThread(handoff.botId))
+        }
+    }
 
     val currentKey = backStack.lastOrNull() ?: AppDestination.Home
     val currentTab = TopLevelTab.entries.firstOrNull { it.destination == currentKey }
@@ -593,6 +602,7 @@ fun AgentFlowAppShell(
                         onCommitOwnerCard = { card, actionKind, optionId, params ->
                             roomThreadViewModel.commitOwnerCard(card, actionKind, optionId, params)
                         },
+                        onDismissCommitHandoff = roomThreadViewModel::dismissCommitHandoff,
                         onUpdateRoom = { nextName, nextBotIds, nextMode ->
                             roomThreadViewModel.updateRoom(nextName, nextBotIds, nextMode)
                         },

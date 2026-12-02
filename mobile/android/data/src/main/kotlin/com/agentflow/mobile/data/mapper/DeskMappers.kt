@@ -69,6 +69,9 @@ import com.agentflow.mobile.core.model.RoomOwnerCardKind
 import com.agentflow.mobile.core.model.RoomOwnerCardOption
 import com.agentflow.mobile.core.model.RoomOwnerCardStatus
 import com.agentflow.mobile.core.model.RoomCardActionKind
+import com.agentflow.mobile.core.model.RoomCardCommitExecution
+import com.agentflow.mobile.core.model.RoomCardCommitPrefill
+import com.agentflow.mobile.core.model.RoomCardCommitResult
 import com.agentflow.mobile.core.model.RoomSendResult
 import com.agentflow.mobile.core.model.RoomSummary
 import com.agentflow.mobile.core.model.TemplateConnectorSlot
@@ -644,6 +647,57 @@ object DeskMappers {
     }
 
     private fun JsonObject.jsonInt(key: String): Int? = jsonLong(key)?.toInt()
+
+    private fun JsonObject.jsonBool(key: String): Boolean? {
+        val prim = this[key] as? JsonPrimitive ?: return null
+        if (prim is JsonNull) return null
+        return prim.contentOrNull?.toBooleanStrictOrNull()
+    }
+
+    fun decodeRoomCardCommitExecution(root: JsonObject): RoomCardCommitExecution? {
+        val execObj = root["execution"] as? JsonObject
+        val cardObj = root["card"] as? JsonObject
+        if (execObj == null && cardObj == null) return null
+        val prefillObj = execObj?.get("prefill") as? JsonObject
+        val prefill = prefillObj?.let { obj ->
+            RoomCardCommitPrefill(
+                botId = obj.jsonString("botId")?.takeIf { it.isNotBlank() },
+                displayName = obj.jsonString("displayName")?.takeIf { it.isNotBlank() },
+                prompt = obj.jsonString("prompt")?.takeIf { it.isNotBlank() },
+                projectId = obj.jsonString("projectId")?.takeIf { it.isNotBlank() },
+                projectName = obj.jsonString("projectName")?.takeIf { it.isNotBlank() },
+                branchName = obj.jsonString("branchName")?.takeIf { it.isNotBlank() },
+                task = obj.jsonString("task")?.takeIf { it.isNotBlank() },
+                name = obj.jsonString("name")?.takeIf { it.isNotBlank() },
+                slug = obj.jsonString("slug")?.takeIf { it.isNotBlank() },
+                summary = obj.jsonString("summary")?.takeIf { it.isNotBlank() },
+                starterPrompt = obj.jsonString("starterPrompt")?.takeIf { it.isNotBlank() },
+            )
+        }
+        val actionRaw = execObj?.jsonString("actionKind")
+            ?: cardObj?.jsonString("committedAction")
+        val committedRef = (cardObj?.jsonString("committedRef") ?: cardObj?.jsonString("committed_ref"))
+            ?.takeIf { it.isNotBlank() }
+        return RoomCardCommitExecution(
+            actionKind = RoomCardActionKind.fromWire(actionRaw),
+            targetSurface = execObj?.jsonString("targetSurface")?.takeIf { it.isNotBlank() },
+            requiresHumanConfirmation = execObj?.jsonBool("requiresHumanConfirmation") == true,
+            artifactPath = execObj?.jsonString("artifactPath")?.takeIf { it.isNotBlank() },
+            previewPath = execObj?.jsonString("previewPath")?.takeIf { it.isNotBlank() },
+            title = execObj?.jsonString("title")?.takeIf { it.isNotBlank() },
+            prefill = prefill,
+            committedRef = committedRef,
+        )
+    }
+
+    fun decodeRoomCardCommitResult(root: JsonObject): RoomCardCommitResult? {
+        val hasRoom = root["room"] is JsonObject || root["roomId"] != null
+        if (!hasRoom) return null
+        return RoomCardCommitResult(
+            room = decodeRoomPayload(root),
+            execution = decodeRoomCardCommitExecution(root),
+        )
+    }
 
     fun decodeRoomPayload(root: JsonObject): RoomSummary {
         val roomElement = (root["room"] as? JsonObject) ?: root

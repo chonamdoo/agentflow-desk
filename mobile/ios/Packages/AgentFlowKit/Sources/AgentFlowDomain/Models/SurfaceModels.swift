@@ -790,6 +790,17 @@ public enum RoomCardActionKind: String, Sendable, Equatable, Hashable, Codable, 
         case .dismiss: return "닫기"
         }
     }
+
+    public var settledLabelKo: String {
+        switch self {
+        case .saveResearchArtifact: return "문서 저장 완료"
+        case .generateWireframePreview: return "프리뷰 생성 완료"
+        case .startCodingNewBranch: return "새 브랜치 작업 준비됨"
+        case .createNewProject: return "새 프로젝트 준비됨"
+        case .continueWithBot: return "1:1 대화로 이어감"
+        case .dismiss: return "취소됨"
+        }
+    }
 }
 
 public enum RoomSendMode: String, Sendable, Equatable, Hashable, Codable, CaseIterable {
@@ -894,6 +905,138 @@ public struct RoomOwnerCard: Identifiable, Sendable, Equatable, Hashable, Codabl
 
     public func isActionable(at now: Date) -> Bool {
         !effectiveStatus(at: now).isSettled
+    }
+}
+
+public struct RoomCardCommitPrefill: Sendable, Equatable, Hashable {
+    public let botId: String?
+    public let displayName: String?
+    public let prompt: String?
+    public let projectId: String?
+    public let projectName: String?
+    public let branchName: String?
+    public let task: String?
+    public let name: String?
+    public let slug: String?
+    public let summary: String?
+    public let starterPrompt: String?
+
+    public init(
+        botId: String? = nil,
+        displayName: String? = nil,
+        prompt: String? = nil,
+        projectId: String? = nil,
+        projectName: String? = nil,
+        branchName: String? = nil,
+        task: String? = nil,
+        name: String? = nil,
+        slug: String? = nil,
+        summary: String? = nil,
+        starterPrompt: String? = nil
+    ) {
+        self.botId = botId
+        self.displayName = displayName
+        self.prompt = prompt
+        self.projectId = projectId
+        self.projectName = projectName
+        self.branchName = branchName
+        self.task = task
+        self.name = name
+        self.slug = slug
+        self.summary = summary
+        self.starterPrompt = starterPrompt
+    }
+}
+
+public struct RoomCardCommitExecution: Sendable, Equatable, Hashable {
+    public let actionKind: RoomCardActionKind?
+    public let targetSurface: String?
+    public let requiresHumanConfirmation: Bool
+    public let artifactPath: String?
+    public let previewPath: String?
+    public let title: String?
+    public let prefill: RoomCardCommitPrefill?
+    public let committedRef: String?
+
+    public init(
+        actionKind: RoomCardActionKind? = nil,
+        targetSurface: String? = nil,
+        requiresHumanConfirmation: Bool = false,
+        artifactPath: String? = nil,
+        previewPath: String? = nil,
+        title: String? = nil,
+        prefill: RoomCardCommitPrefill? = nil,
+        committedRef: String? = nil
+    ) {
+        self.actionKind = actionKind
+        self.targetSurface = targetSurface
+        self.requiresHumanConfirmation = requiresHumanConfirmation
+        self.artifactPath = artifactPath
+        self.previewPath = previewPath
+        self.title = title
+        self.prefill = prefill
+        self.committedRef = committedRef
+    }
+
+    public func resolvedBotId(fallbackBotId: String? = nil) -> String? {
+        if let fromPrefill = prefill?.botId?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !fromPrefill.isEmpty
+        {
+            return fromPrefill
+        }
+        if let ref = committedRef?.trimmingCharacters(in: .whitespacesAndNewlines),
+           ref.hasPrefix("bot:")
+        {
+            let stripped = String(ref.dropFirst(4)).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !stripped.isEmpty { return stripped }
+        }
+        if let fallback = fallbackBotId?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !fallback.isEmpty
+        {
+            return fallback
+        }
+        return nil
+    }
+
+    public var settledFeedbackKo: String {
+        switch actionKind {
+        case .saveResearchArtifact:
+            return "리서치 문서를 저장했습니다."
+        case .generateWireframePreview:
+            return "와이어프레임 프리뷰를 생성했습니다."
+        case .startCodingNewBranch:
+            return "새 브랜치 작업 초안을 준비했습니다. 데스크톱에서 최종 확인 후 시작하세요."
+        case .createNewProject:
+            return "새 프로젝트 초안을 준비했습니다. 데스크톱에서 최종 확인 후 생성하세요."
+        case .continueWithBot:
+            return "담당 봇과의 1:1 대화로 이동합니다."
+        case .dismiss:
+            return "제안 카드를 닫았습니다."
+        case nil:
+            return "카드 작업을 처리했습니다."
+        }
+    }
+}
+
+public struct RoomCardCommitResult: Sendable, Equatable, Hashable {
+    public let room: RoomSummary
+    public let execution: RoomCardCommitExecution?
+
+    public init(room: RoomSummary, execution: RoomCardCommitExecution? = nil) {
+        self.room = room
+        self.execution = execution
+    }
+}
+
+public struct RoomBotHandoff: Sendable, Equatable, Hashable {
+    public let botId: String
+    public let displayName: String?
+    public let prompt: String?
+
+    public init(botId: String, displayName: String? = nil, prompt: String? = nil) {
+        self.botId = botId
+        self.displayName = displayName
+        self.prompt = prompt
     }
 }
 

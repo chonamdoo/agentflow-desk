@@ -360,7 +360,7 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, BotReposito
         actionKind: RoomCardActionKind,
         optionId: String?,
         params: [String: String]?
-    ) async throws -> RoomSummary {
+    ) async throws -> RoomCardCommitResult {
         let (profile, token) = try await activeContext()
         if profile.scope == .readonly {
             throw DomainError.serverRefused(code: "mobile_readonly", message: "보기 전용으로 연결된 기기에서는 카드 작업을 실행할 수 없습니다.")
@@ -377,10 +377,16 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, BotReposito
             ),
             bearerToken: token
         )
+        let resolvedRoom: RoomSummary
         if let room = dto.room {
-            return SurfaceMapper.room(room)
+            resolvedRoom = SurfaceMapper.room(room)
+        } else {
+            resolvedRoom = try await fetchRoomDetail(roomId: roomId)
         }
-        return try await fetchRoomDetail(roomId: roomId)
+        return RoomCardCommitResult(
+            room: resolvedRoom,
+            execution: SurfaceMapper.roomCardCommitExecution(dto)
+        )
     }
 
     public func deleteBot(botId: String) async throws {

@@ -12,6 +12,9 @@ public struct RoomDetailState: Sendable, Equatable {
     public var isUpdatingMembers: Bool
     public var selectedSendMode: RoomSendMode
     public var committingCardIds: Set<String>
+    public var pendingBotHandoff: RoomBotHandoff?
+    public var pendingCommitHandoff: RoomCardCommitExecution?
+    public var commitStatusBanner: String?
     public var liveProgress: RoomProgressEvent?
     public var progressStartedAt: Date?
     public var lastProgressAt: Date?
@@ -34,6 +37,9 @@ public struct RoomDetailState: Sendable, Equatable {
         isUpdatingMembers: Bool = false,
         selectedSendMode: RoomSendMode = .steer,
         committingCardIds: Set<String> = [],
+        pendingBotHandoff: RoomBotHandoff? = nil,
+        pendingCommitHandoff: RoomCardCommitExecution? = nil,
+        commitStatusBanner: String? = nil,
         liveProgress: RoomProgressEvent? = nil,
         progressStartedAt: Date? = nil,
         lastProgressAt: Date? = nil,
@@ -53,6 +59,9 @@ public struct RoomDetailState: Sendable, Equatable {
         self.isUpdatingMembers = isUpdatingMembers
         self.selectedSendMode = selectedSendMode
         self.committingCardIds = committingCardIds
+        self.pendingBotHandoff = pendingBotHandoff
+        self.pendingCommitHandoff = pendingCommitHandoff
+        self.commitStatusBanner = commitStatusBanner
         self.liveProgress = liveProgress
         self.progressStartedAt = progressStartedAt
         self.lastProgressAt = lastProgressAt
@@ -101,8 +110,12 @@ public enum RoomDetailIntent: Sendable, Equatable {
         params: [String: String]?,
         now: Date
     )
-    case ownerCardCommitted(cardId: String, room: RoomSummary)
+    case ownerCardCommitted(cardId: String, result: RoomCardCommitResult)
+    case ownerCardCommitSettledRemotely(cardId: String, status: RoomOwnerCardStatus, message: String)
     case ownerCardCommitFailed(cardId: String, message: String)
+    case consumeBotHandoff
+    case dismissCommitHandoff
+    case dismissCommitStatusBanner
     case updateMembers(name: String?, botIds: [String], mode: String?)
     case roomUpdated(RoomSummary)
     case updateFailed(String)
@@ -352,15 +365,97 @@ public struct RoomDetailReducer: MviReducer {
                 ]
             )
 
-        case .ownerCardCommitted(let cardId, let updatedRoom):
+        case .ownerCardCommitted(let cardId, let result):
+            let priorCard = next.room?.ownerCards.first { $0.cardId == cardId }
             next.committingCardIds.remove(cardId)
-            next.room = updatedRoom
+            next.room = result.room
             next.errorMessage = nil
+            if let execution = result.execution {
+                if execution.actionKind == .continueWithBot,
+                   let targetBotId = execution.resolvedBotId(fallbackBotId: priorCard?.botId)
+                {
+                    next.pendingBotHandoff = RoomBotHandoff(
+                        botId: targetBotId,
+                        displayName: execution.prefill?.displayName,
+                        prompt: execution.prefill?.prompt
+                    )
+                }
+                if execution.requiresHumanConfirmation {
+                    next.pendingCommitHandoff = execution
+                }
+                next.commitStatusBanner = execution.settledFeedbackKo
+            }
             return ReduceResult(state: next)
+
+        case .ownerCardCommitSettledRemotely(let cardId, let settledStatus, let message):
+            next.committingCardIds.remove(cardId)
+            next.errorMessage = message
+            if let existing = next.room {
+                let updatedCards = existing.ownerCards.map { card in
+                    guard card.cardId == cardId else { return card }
+                    return RoomOwnerCard(
+                        cardId: card.cardId,
+                        kind: card.kind,
+                        roomId: card.roomId,
+                        chainId: card.chainId,
+                        reason: card.reason,
+                        botId: card.botId,
+                        prompt: card.prompt,
+                        status: settledStatus,
+                        optionsJson: card.optionsJson,
+                        options: card.options,
+                        expiresAt: card.expiresAt,
+                        committedAction: card.committedAction,
+                        committedRef: card.committedRef,
+                        createdAt: card.createdAt,
+                        seqOrder: card.seqOrder
+                    )
+                }
+                next.room = RoomSummary(
+                    id: existing.id,
+                    name: existing.name,
+                    mode: existing.mode,
+                    state: existing.state,
+                    memberCount: existing.memberCount,
+                    maxHops: existing.maxHops,
+                    coordinatorBotId: existing.coordinatorBotId,
+                    turnOwner: existing.turnOwner,
+                    turnSeq: existing.turnSeq,
+                    hopCount: existing.hopCount,
+                    standupNextIndex: existing.standupNextIndex,
+                    policyEpoch: existing.policyEpoch,
+                    taint: existing.taint,
+                    starterPrompt: existing.starterPrompt,
+                    haltReason: existing.haltReason,
+                    activeChainId: existing.activeChainId,
+                    interruptRequested: existing.interruptRequested,
+                    inRoomHandoff: existing.inRoomHandoff,
+                    members: existing.members,
+                    memberDetails: existing.memberDetails,
+                    messages: existing.messages,
+                    activeChainTokensUsed: existing.activeChainTokensUsed,
+                    activeChainTokenBudget: existing.activeChainTokenBudget,
+                    ownerCards: updatedCards
+                )
+            }
+            let effects: [RoomDetailEffect] = next.roomId.map { [.fetchRoom(roomId: $0)] } ?? []
+            return ReduceResult(state: next, effects: effects)
 
         case .ownerCardCommitFailed(let cardId, let message):
             next.committingCardIds.remove(cardId)
             next.errorMessage = message
+            return ReduceResult(state: next)
+
+        case .consumeBotHandoff:
+            next.pendingBotHandoff = nil
+            return ReduceResult(state: next)
+
+        case .dismissCommitHandoff:
+            next.pendingCommitHandoff = nil
+            return ReduceResult(state: next)
+
+        case .dismissCommitStatusBanner:
+            next.commitStatusBanner = nil
             return ReduceResult(state: next)
 
         case .updateMembers(let name, let botIds, let mode):

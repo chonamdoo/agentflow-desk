@@ -7,6 +7,7 @@ import {
   type BotRosterItem,
   type BotRoomSummary,
   formatOwnerCardKindKo,
+  formatOwnerCardSettledSummaryKo,
   formatOwnerCardStatusKo,
   isBudgetHaltedRoom,
   isHaltedRoom,
@@ -126,6 +127,24 @@ describe("Web Group Room wire contract parity", () => {
       tone: "refusal",
       settled: true,
     });
+    expect(
+      formatOwnerCardSettledSummaryKo({
+        status: "committed",
+        committedAction: "save_research_artifact",
+      }),
+    ).toBe("문서 저장 완료");
+    expect(
+      formatOwnerCardSettledSummaryKo({
+        status: "committed",
+        committedAction: "continue_with_bot",
+      }),
+    ).toBe("1:1 대화로 이어감");
+    expect(
+      formatOwnerCardSettledSummaryKo({
+        status: "committed",
+        committedAction: "start_coding_new_branch",
+      }),
+    ).toBe("새 브랜치 작업 준비됨");
   });
 
   it("renders halted room with token budget and read-only ownerCards from Rust snapshot", () => {
@@ -209,7 +228,8 @@ describe("Web Group Room wire contract parity", () => {
     expect(screen.getByTestId("room-owner-cards")).toBeTruthy();
     expect(screen.getByTestId("room-owner-card-card-ask-1").textContent).toContain("대기 중");
     expect(screen.getByTestId("room-owner-card-card-prop-done").textContent).toContain("실행됨");
-    expect(screen.getByTestId("room-owner-card-card-prop-done").textContent).toContain("artifact_42");
+    expect(screen.getByTestId("room-owner-card-card-prop-done").textContent).toContain("문서 저장 완료");
+    expect(screen.getByTestId("room-owner-card-card-prop-done").textContent).not.toContain("artifact_42");
     expect(screen.getByTestId("room-owner-card-card-prop-dismissed").textContent).toContain("취소됨");
     expect(screen.getByTestId("room-owner-card-card-prop-expired").textContent).toContain("만료됨");
   });

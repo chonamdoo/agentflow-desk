@@ -594,6 +594,30 @@ export function formatOwnerCardKindKo(kind: string): string {
   }
 }
 
+export function formatOwnerCardSettledSummaryKo(
+  card: Pick<RoomOwnerCard, "status" | "expiresAt" | "committedAction">,
+  nowMs: number = Date.now(),
+): string | null {
+  const statusMeta = formatOwnerCardStatusKo(card, nowMs);
+  if (!statusMeta.settled) return null;
+  switch (card.committedAction?.trim().toLowerCase()) {
+    case "save_research_artifact":
+      return "문서 저장 완료";
+    case "generate_wireframe_preview":
+      return "프리뷰 생성 완료";
+    case "start_coding_new_branch":
+      return "새 브랜치 작업 준비됨";
+    case "create_new_project":
+      return "새 프로젝트 준비됨";
+    case "continue_with_bot":
+      return "1:1 대화로 이어감";
+    case "dismiss":
+      return "취소됨";
+    default:
+      return statusMeta.label;
+  }
+}
+
 export function formatOwnerCardStatusKo(
   card: Pick<RoomOwnerCard, "status" | "expiresAt">,
   nowMs: number = Date.now(),
@@ -2867,6 +2891,7 @@ export function BotWorkspace({
                 <ul className="flex flex-col gap-2">
                   {roomOwnerCards.map((card) => {
                     const statusMeta = formatOwnerCardStatusKo(card);
+                    const settledSummary = formatOwnerCardSettledSummaryKo(card);
                     return (
                       <li
                         key={card.cardId}
@@ -2892,9 +2917,9 @@ export function BotWorkspace({
                         {card.reason ? (
                           <p className="mt-0.5 text-[11px] text-muted-foreground">{card.reason}</p>
                         ) : null}
-                        {card.committedRef ? (
-                          <p className="mt-1 font-mono text-[10.5px] text-muted-foreground">
-                            결과 참조: {card.committedRef}
+                        {settledSummary && settledSummary !== statusMeta.label ? (
+                          <p className="mt-1 text-[11px] font-medium text-muted-foreground">
+                            {settledSummary}
                           </p>
                         ) : null}
                       </li>

@@ -3,8 +3,11 @@ package com.agentflow.mobile.domain.mvi
 import androidx.compose.runtime.Immutable
 import com.agentflow.mobile.core.model.ChatAttachmentDraft
 import com.agentflow.mobile.core.model.DeskRealtimeEvent
+import com.agentflow.mobile.core.model.RoomCardCommitExecution
+import com.agentflow.mobile.core.model.RoomCardCommitResult
 import com.agentflow.mobile.core.model.RoomMessage
 import com.agentflow.mobile.core.model.RoomOwnerCard
+import com.agentflow.mobile.core.model.RoomOwnerCardStatus
 import com.agentflow.mobile.core.model.RoomProgressState
 import com.agentflow.mobile.core.model.RoomSendMode
 import com.agentflow.mobile.core.model.RoomSummary
@@ -29,6 +32,7 @@ data class RoomThreadUiState(
     val attachments: ImmutableList<ChatAttachmentDraft> = persistentListOf(),
     val selectedSendMode: RoomSendMode = RoomSendMode.STEER,
     val committingCardIds: ImmutableSet<String> = persistentSetOf(),
+    val pendingCommitHandoff: RoomCardCommitExecution? = null,
     val errorMessage: String? = null,
     val activeProgress: RoomProgressState? = null,
     val awaitingReplySinceMs: Long? = null,
@@ -121,11 +125,39 @@ object RoomThreadReducer {
     fun cardCommitSucceeded(
         state: RoomThreadUiState,
         cardId: String,
-        updatedRoom: RoomSummary,
+        result: RoomCardCommitResult,
     ): RoomThreadUiState =
-        loaded(state, updatedRoom).copy(
+        loaded(state, result.room).copy(
             committingCardIds = (state.committingCardIds - cardId).toImmutableSet(),
+            pendingCommitHandoff = if (result.execution?.requiresHumanConfirmation == true) {
+                result.execution
+            } else {
+                state.pendingCommitHandoff
+            },
         )
+
+    fun cardCommitSettledRemotely(
+        state: RoomThreadUiState,
+        cardId: String,
+        settledStatus: RoomOwnerCardStatus,
+        message: String,
+    ): RoomThreadUiState {
+        val updatedRoom = state.room?.let { room ->
+            room.copy(
+                ownerCards = room.ownerCards.map { card ->
+                    if (card.cardId == cardId) card.copy(status = settledStatus) else card
+                },
+            )
+        }
+        return state.copy(
+            room = updatedRoom,
+            committingCardIds = (state.committingCardIds - cardId).toImmutableSet(),
+            errorMessage = message,
+        )
+    }
+
+    fun dismissCommitHandoff(state: RoomThreadUiState): RoomThreadUiState =
+        state.copy(pendingCommitHandoff = null)
 
     fun cardCommitFailed(
         state: RoomThreadUiState,

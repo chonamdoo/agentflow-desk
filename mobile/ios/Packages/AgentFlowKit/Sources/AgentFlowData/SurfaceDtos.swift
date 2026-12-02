@@ -574,8 +574,34 @@ public struct CommitRoomCardRequestDTO: Encodable, Sendable {
     }
 }
 
+public struct CommitRoomCardPrefillDTO: Decodable, Sendable {
+    public let botId: String?
+    public let displayName: String?
+    public let prompt: String?
+    public let projectId: String?
+    public let projectName: String?
+    public let branchName: String?
+    public let task: String?
+    public let name: String?
+    public let slug: String?
+    public let summary: String?
+    public let starterPrompt: String?
+}
+
+public struct CommitRoomCardExecutionDTO: Decodable, Sendable {
+    public let actionKind: String?
+    public let targetSurface: String?
+    public let requiresHumanConfirmation: Bool?
+    public let artifactPath: String?
+    public let previewPath: String?
+    public let title: String?
+    public let prefill: CommitRoomCardPrefillDTO?
+}
+
 public struct CommitRoomCardResponseDTO: Decodable, Sendable {
     public let room: RoomsResponseDTO.Room?
+    public let card: RoomOwnerCardDTO?
+    public let execution: CommitRoomCardExecutionDTO?
 }
 
 public struct QaEvidenceListDTO: Decodable, Sendable {
@@ -981,6 +1007,42 @@ enum SurfaceMapper {
             createdAt: dto.createdAt?.date,
             seqOrder: dto.seqOrder ?? 0
         )
+    }
+
+    static func roomCardCommitExecution(_ dto: CommitRoomCardResponseDTO) -> RoomCardCommitExecution? {
+        let exec = dto.execution
+        let card = dto.card
+        guard exec != nil || card != nil else { return nil }
+        let prefill = exec?.prefill.map { item in
+            RoomCardCommitPrefill(
+                botId: nonEmpty(item.botId),
+                displayName: nonEmpty(item.displayName),
+                prompt: nonEmpty(item.prompt),
+                projectId: nonEmpty(item.projectId),
+                projectName: nonEmpty(item.projectName),
+                branchName: nonEmpty(item.branchName),
+                task: nonEmpty(item.task),
+                name: nonEmpty(item.name),
+                slug: nonEmpty(item.slug),
+                summary: nonEmpty(item.summary),
+                starterPrompt: nonEmpty(item.starterPrompt)
+            )
+        }
+        return RoomCardCommitExecution(
+            actionKind: RoomCardActionKind(wireValue: exec?.actionKind ?? card?.committedAction),
+            targetSurface: nonEmpty(exec?.targetSurface),
+            requiresHumanConfirmation: exec?.requiresHumanConfirmation ?? false,
+            artifactPath: nonEmpty(exec?.artifactPath),
+            previewPath: nonEmpty(exec?.previewPath),
+            title: nonEmpty(exec?.title),
+            prefill: prefill,
+            committedRef: nonEmpty(card?.committedRef)
+        )
+    }
+
+    private static func nonEmpty(_ raw: String?) -> String? {
+        let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return trimmed.isEmpty ? nil : trimmed
     }
 
     static func room(_ dto: RoomsResponseDTO.Room) -> RoomSummary {

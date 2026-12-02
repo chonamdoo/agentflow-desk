@@ -123,13 +123,14 @@ enum class RoomOwnerCardStatus(
 enum class RoomCardActionKind(
     val wire: String,
     val labelKo: String,
+    val settledLabelKo: String,
 ) {
-    SAVE_RESEARCH_ARTIFACT("save_research_artifact", "리서치 문서 저장"),
-    GENERATE_WIREFRAME_PREVIEW("generate_wireframe_preview", "와이어프레임 프리뷰 생성"),
-    START_CODING_NEW_BRANCH("start_coding_new_branch", "새 브랜치로 코딩 시작"),
-    CREATE_NEW_PROJECT("create_new_project", "새 프로젝트 만들기"),
-    CONTINUE_WITH_BOT("continue_with_bot", "담당 봇과 이어가기"),
-    DISMISS("dismiss", "닫기");
+    SAVE_RESEARCH_ARTIFACT("save_research_artifact", "리서치 문서 저장", "문서 저장 완료"),
+    GENERATE_WIREFRAME_PREVIEW("generate_wireframe_preview", "와이어프레임 프리뷰 생성", "프리뷰 생성 완료"),
+    START_CODING_NEW_BRANCH("start_coding_new_branch", "새 브랜치로 코딩 시작", "새 브랜치 작업 준비됨"),
+    CREATE_NEW_PROJECT("create_new_project", "새 프로젝트 만들기", "새 프로젝트 준비됨"),
+    CONTINUE_WITH_BOT("continue_with_bot", "담당 봇과 이어가기", "1:1 대화로 이어감"),
+    DISMISS("dismiss", "닫기", "취소됨");
 
     companion object {
         fun fromWire(raw: String?): RoomCardActionKind? {
@@ -197,6 +198,75 @@ data class RoomOwnerCard(
 
     fun isActionable(nowMs: Long): Boolean = !effectiveStatus(nowMs).isSettled
 }
+
+@Immutable
+data class RoomCardCommitPrefill(
+    val botId: String? = null,
+    val displayName: String? = null,
+    val prompt: String? = null,
+    val projectId: String? = null,
+    val projectName: String? = null,
+    val branchName: String? = null,
+    val task: String? = null,
+    val name: String? = null,
+    val slug: String? = null,
+    val summary: String? = null,
+    val starterPrompt: String? = null,
+)
+
+@Immutable
+data class RoomCardCommitExecution(
+    val actionKind: RoomCardActionKind? = null,
+    val targetSurface: String? = null,
+    val requiresHumanConfirmation: Boolean = false,
+    val artifactPath: String? = null,
+    val previewPath: String? = null,
+    val title: String? = null,
+    val prefill: RoomCardCommitPrefill? = null,
+    val committedRef: String? = null,
+) {
+    fun resolvedBotId(fallbackBotId: String? = null): String? {
+        val fromPrefill = prefill?.botId?.trim()?.takeIf { it.isNotEmpty() }
+        if (fromPrefill != null) return fromPrefill
+        val fromRef = committedRef?.trim()
+            ?.takeIf { it.startsWith("bot:") }
+            ?.removePrefix("bot:")
+            ?.trim()
+            ?.takeIf { it.isNotEmpty() }
+        if (fromRef != null) return fromRef
+        return fallbackBotId?.trim()?.takeIf { it.isNotEmpty() }
+    }
+
+    val settledFeedbackKo: String
+        get() = when (actionKind) {
+            RoomCardActionKind.SAVE_RESEARCH_ARTIFACT -> "리서치 문서를 저장했습니다."
+            RoomCardActionKind.GENERATE_WIREFRAME_PREVIEW -> "와이어프레임 프리뷰를 생성했습니다."
+            RoomCardActionKind.START_CODING_NEW_BRANCH -> "새 브랜치 작업 초안을 준비했습니다. 데스크톱에서 최종 확인 후 시작하세요."
+            RoomCardActionKind.CREATE_NEW_PROJECT -> "새 프로젝트 초안을 준비했습니다. 데스크톱에서 최종 확인 후 생성하세요."
+            RoomCardActionKind.CONTINUE_WITH_BOT -> "담당 봇과의 1:1 대화로 이동합니다."
+            RoomCardActionKind.DISMISS -> "제안 카드를 닫았습니다."
+            null -> "카드 작업을 처리했습니다."
+        }
+}
+
+@Immutable
+data class RoomCardCommitResult(
+    val room: RoomSummary,
+    val execution: RoomCardCommitExecution? = null,
+)
+
+@Immutable
+data class RoomBotHandoff(
+    val botId: String,
+    val displayName: String? = null,
+    val prompt: String? = null,
+)
+
+class RoomCardRemoteSettledException(
+    val cardId: String,
+    val settledStatus: RoomOwnerCardStatus,
+    override val message: String,
+) : IllegalStateException(message)
 
 @Immutable
 data class RoomProgressState(

@@ -44,6 +44,7 @@ import com.agentflow.mobile.core.model.QaResumeAnchor
 import com.agentflow.mobile.core.model.ResumableSession
 import com.agentflow.mobile.core.model.ResumeRecoveryResult
 import com.agentflow.mobile.core.model.RoomCardActionKind
+import com.agentflow.mobile.core.model.RoomCardCommitResult
 import com.agentflow.mobile.core.model.RoomSendMode
 import com.agentflow.mobile.core.model.RoomSendResult
 import com.agentflow.mobile.core.model.RoomSummary
@@ -334,7 +335,11 @@ interface RoomRepository {
         attachments: List<com.agentflow.mobile.core.model.ChatAttachmentDraft>,
         sendMode: RoomSendMode? = null,
         resume: Boolean = false,
-    ): Result<RoomSendResult> = sendMessage(roomId, content, turnSeq, attachments)
+    ): Result<RoomSendResult> = if (sendMode != null || resume) {
+        Result.failure(UnsupportedOperationException("진행 중 전송 방식 또는 재개 기능을 지원하지 않는 저장소입니다."))
+    } else {
+        sendMessage(roomId, content, turnSeq, attachments)
+    }
     suspend fun stopRoom(
         roomId: String,
         reason: String? = null,
@@ -343,15 +348,19 @@ interface RoomRepository {
         roomId: String,
         reason: String? = null,
         botId: String?,
-    ): Result<RoomSummary> = stopRoom(roomId, reason)
+    ): Result<RoomSummary> = if (!botId.isNullOrBlank()) {
+        Result.failure(UnsupportedOperationException("개별 봇 중단 기능을 지원하지 않는 저장소입니다."))
+    } else {
+        stopRoom(roomId, reason)
+    }
     suspend fun commitRoomCard(
         roomId: String,
         cardId: String,
         actionKind: RoomCardActionKind,
         optionId: String? = null,
         params: Map<String, String>? = null,
-    ): Result<RoomSummary> = Result.failure(
-        IllegalStateException("카드 실행을 지원하지 않는 환경입니다"),
+    ): Result<RoomCardCommitResult> = Result.failure(
+        UnsupportedOperationException("카드 실행을 지원하지 않는 저장소입니다."),
     )
     fun observeRealtimeEvents(): Flow<DeskRealtimeEvent>
 }

@@ -3,7 +3,9 @@ package com.agentflow.mobile.viewmodel
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.agentflow.mobile.core.model.ChatAttachmentDraft
+import com.agentflow.mobile.core.model.RoomBotHandoff
 import com.agentflow.mobile.core.model.RoomCardActionKind
+import com.agentflow.mobile.core.model.RoomCardRemoteSettledException
 import com.agentflow.mobile.core.model.RoomOwnerCard
 import com.agentflow.mobile.core.model.RoomSendMode
 import com.agentflow.mobile.core.model.RoomSummary
@@ -38,6 +40,9 @@ class RoomThreadViewModel @Inject constructor(
 
     private val mutatedChannel = Channel<String>(Channel.BUFFERED)
     val roomMutated: Flow<String> = mutatedChannel.receiveAsFlow()
+
+    private val botHandoffChannel = Channel<RoomBotHandoff>(Channel.BUFFERED)
+    val botHandoffs: Flow<RoomBotHandoff> = botHandoffChannel.receiveAsFlow()
 
     private var loadJob: Job? = null
     private var realtimeJob: Job? = null
@@ -198,6 +203,11 @@ class RoomThreadViewModel @Inject constructor(
         val current = mutableState.value
         val roomId = current.roomId ?: current.room?.roomId ?: return
         if (current.isSending) return
+        val activeRoom = current.room
+        if (activeRoom != null && !activeRoom.canResume) {
+            messageChannel.trySend("현재 상태에서는 그룹 대화를 재개할 수 없습니다.")
+            return
+        }
         val effectivePrompt = prompt?.trim()?.takeIf { it.isNotEmpty() }
             ?: current.composerInput.trim().ifBlank { "계속 진행해 주세요." }
         mutableState.value = RoomThreadReducer.sendStarted(current, 0)
@@ -233,6 +243,10 @@ class RoomThreadViewModel @Inject constructor(
         }
     }
 
+    fun dismissCommitHandoff() {
+        mutableState.value = RoomThreadReducer.dismissCommitHandoff(mutableState.value)
+    }
+
     fun commitOwnerCard(
         card: RoomOwnerCard,
         actionKind: RoomCardActionKind,
@@ -252,24 +266,52 @@ class RoomThreadViewModel @Inject constructor(
                 optionId = optionId,
                 params = params,
             )
-                .onSuccess { updatedRoom ->
+                .onSuccess { result ->
                     mutableState.value = RoomThreadReducer.cardCommitSucceeded(
                         state = mutableState.value,
                         cardId = card.cardId,
-                        updatedRoom = updatedRoom,
+                        result = result,
                     )
                     mutatedChannel.trySend(roomId)
-                    val feedback = if (actionKind == RoomCardActionKind.DISMISS) {
-                        "제안 카드를 닫았습니다"
-                    } else {
-                        "작업을 실행했습니다"
+                    val execution = result.execution
+                    val confirmedAction = execution?.actionKind ?: actionKind
+                    if (confirmedAction == RoomCardActionKind.CONTINUE_WITH_BOT) {
+                        val targetBotId = execution?.resolvedBotId(card.botId) ?: card.botId
+                        if (!targetBotId.isNullOrBlank()) {
+                            botHandoffChannel.trySend(
+                                RoomBotHandoff(
+                                    botId = targetBotId,
+                                    displayName = execution?.prefill?.displayName,
+                                    prompt = execution?.prefill?.prompt,
+                                ),
+                            )
+                        }
                     }
+                    val feedback = execution?.settledFeedbackKo
+                        ?: if (actionKind == RoomCardActionKind.DISMISS) {
+                            "제안 카드를 닫았습니다."
+                        } else {
+                            actionKind.settledLabelKo
+                        }
                     messageChannel.trySend(feedback)
                 }
                 .onFailure { error ->
-                    val msg = error.message ?: "카드 작업을 처리하지 못했습니다"
-                    mutableState.value = RoomThreadReducer.cardCommitFailed(mutableState.value, card.cardId, msg)
-                    messageChannel.trySend(msg)
+                    if (error is RoomCardRemoteSettledException) {
+                        mutableState.value = RoomThreadReducer.cardCommitSettledRemotely(
+                            state = mutableState.value,
+                            cardId = error.cardId,
+                            settledStatus = error.settledStatus,
+                            message = error.message,
+                        )
+                        messageChannel.trySend(error.message)
+                        roomRepository.getRoom(roomId).onSuccess { refreshed ->
+                            mutableState.value = RoomThreadReducer.loaded(mutableState.value, refreshed)
+                        }
+                    } else {
+                        val msg = error.message ?: "카드 작업을 처리하지 못했습니다."
+                        mutableState.value = RoomThreadReducer.cardCommitFailed(mutableState.value, card.cardId, msg)
+                        messageChannel.trySend(msg)
+                    }
                 }
         }
     }

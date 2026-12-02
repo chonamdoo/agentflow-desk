@@ -396,7 +396,13 @@ public struct RootView: View {
                 allBots: stores.bots.state.bots,
                 realtimeClient: stores.roomRealtimeClient,
                 sessionScope: stores.connection.state.activeProfile?.scope,
-                estopActive: stores.halt.state.estop.active
+                estopActive: stores.halt.state.estop.active,
+                onOpenBotHandoff: { handoff in
+                    let matchedBot = stores.bots.state.bots.first { $0.id == handoff.botId }
+                    let resolvedName = handoff.displayName ?? matchedBot?.displayName ?? handoff.botId
+                    stores.bots.send(.selectBot(handoff.botId))
+                    router.push(.botThread(botId: handoff.botId, botName: resolvedName, runId: matchedBot?.activeRunId))
+                }
             )
         case .botCatalog:
             BotCatalogView(

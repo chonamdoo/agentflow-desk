@@ -2,6 +2,7 @@ package com.agentflow.mobile.data.repository
 
 import com.agentflow.mobile.core.model.DeskRealtimeEvent
 import com.agentflow.mobile.core.model.RoomCardActionKind
+import com.agentflow.mobile.core.model.RoomCardRemoteSettledException
 import com.agentflow.mobile.core.model.RoomOwnerCardKind
 import com.agentflow.mobile.core.model.RoomOwnerCardStatus
 import com.agentflow.mobile.core.model.RoomSendMode
@@ -166,6 +167,33 @@ class RoomOwnerCardsAndParityTest {
                     {
                       "ok": true,
                       "provenance": "user",
+                      "card": {
+                        "cardId": "$cardId",
+                        "kind": "action_proposal",
+                        "roomId": "$roomId",
+                        "chainId": "c1",
+                        "reason": "done",
+                        "status": "committed",
+                        "committedAction": "${request.actionKind}",
+                        "committedRef": "${if (request.actionKind == "continue_with_bot") "bot:bot-b" else "doc_7"}",
+                        "createdAt": 1796213600000,
+                        "seqOrder": 0
+                      },
+                      "execution": {
+                        "actionKind": "${request.actionKind}",
+                        "provenance": "user",
+                        "targetSurface": "${if (request.actionKind == "continue_with_bot") "bot_chat" else "session_start"}",
+                        "requiresHumanConfirmation": ${request.actionKind == "start_coding_new_branch"},
+                        "artifactPath": "rooms/room-1/q4.md",
+                        "prefill": {
+                          "botId": "bot-b",
+                          "displayName": "설계 봇",
+                          "prompt": "그룹 토론 결과 이어가기",
+                          "projectName": "agentflow-desk",
+                          "branchName": "feat/room-next",
+                          "task": "새 브랜치 작업 초안"
+                        }
+                      },
                       "room": {
                         "roomId": "$roomId",
                         "name": "기획 룸",
@@ -180,7 +208,7 @@ class RoomOwnerCardsAndParityTest {
                             "chainId": "c1",
                             "reason": "done",
                             "status": "committed",
-                            "committedAction": "save_research_artifact",
+                            "committedAction": "${request.actionKind}",
                             "committedRef": "doc_7",
                             "createdAt": 1796213600000,
                             "seqOrder": 0
@@ -221,7 +249,7 @@ class RoomOwnerCardsAndParityTest {
         repo.stopRoom(roomId = "room-1", reason = "owner_stop", botId = "bot-a").getOrThrow()
         assertEquals("bot-a", haltedReq?.botId)
 
-        val committedRoom = repo.commitRoomCard(
+        val commitResult = repo.commitRoomCard(
             roomId = "room-1",
             cardId = "card-1",
             actionKind = RoomCardActionKind.SAVE_RESEARCH_ARTIFACT,
@@ -232,8 +260,19 @@ class RoomOwnerCardsAndParityTest {
         assertEquals("save_research_artifact", committedReq?.actionKind)
         assertEquals("opt-save", committedReq?.optionId)
         assertEquals("Q4", committedReq?.params?.get("title")?.jsonPrimitive?.content)
-        assertEquals(RoomOwnerCardStatus.COMMITTED, committedRoom.ownerCards.first().status)
-        assertEquals("doc_7", committedRoom.ownerCards.first().committedRef)
+        assertEquals(RoomOwnerCardStatus.COMMITTED, commitResult.room.ownerCards.first().status)
+        assertEquals("rooms/room-1/q4.md", commitResult.execution?.artifactPath)
+        assertEquals("bot-b", commitResult.execution?.resolvedBotId())
+
+        val codingResult = repo.commitRoomCard(
+            roomId = "room-1",
+            cardId = "card-2",
+            actionKind = RoomCardActionKind.START_CODING_NEW_BRANCH,
+            optionId = "opt-code",
+        ).getOrThrow()
+        assertEquals(true, codingResult.execution?.requiresHumanConfirmation)
+        assertEquals("feat/room-next", codingResult.execution?.prefill?.branchName)
+        assertEquals("새 브랜치 작업 초안", codingResult.execution?.prefill?.task)
 
         val expiredResult = repo.commitRoomCard(
             roomId = "room-1",
@@ -241,7 +280,9 @@ class RoomOwnerCardsAndParityTest {
             actionKind = RoomCardActionKind.DISMISS,
         )
         assertTrue(expiredResult.isFailure)
-        assertEquals("만료된 카드입니다.", expiredResult.exceptionOrNull()?.message)
+        val settledErr = expiredResult.exceptionOrNull() as RoomCardRemoteSettledException
+        assertEquals(RoomOwnerCardStatus.EXPIRED, settledErr.settledStatus)
+        assertEquals("만료된 카드입니다.", settledErr.message)
 
         val readonlyHost = FakeHostRepository().apply {
             activeProfile.value = activeProfile.value!!.copy(scope = "mobile:readonly")

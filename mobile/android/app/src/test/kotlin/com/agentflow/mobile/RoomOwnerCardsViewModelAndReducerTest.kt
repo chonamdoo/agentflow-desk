@@ -3,6 +3,10 @@ package com.agentflow.mobile
 import com.agentflow.mobile.core.model.ChatAttachmentDraft
 import com.agentflow.mobile.core.model.DeskRealtimeEvent
 import com.agentflow.mobile.core.model.RoomCardActionKind
+import com.agentflow.mobile.core.model.RoomCardCommitExecution
+import com.agentflow.mobile.core.model.RoomCardCommitPrefill
+import com.agentflow.mobile.core.model.RoomCardCommitResult
+import com.agentflow.mobile.core.model.RoomCardRemoteSettledException
 import com.agentflow.mobile.core.model.RoomOwnerCard
 import com.agentflow.mobile.core.model.RoomOwnerCardKind
 import com.agentflow.mobile.core.model.RoomOwnerCardStatus
@@ -18,6 +22,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.emptyFlow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.runCurrent
@@ -47,11 +53,12 @@ class RoomOwnerCardsViewModelAndReducerTest {
 
     @Test
     fun viewModelWiresSendModeResumePerBotStopAndPreventsDoubleCommit() = runTest(mainDispatcher) {
-        val commitGate = CompletableDeferred<RoomSummary>()
+        val commitGate = CompletableDeferred<RoomCardCommitResult>()
         var lastSendMode: RoomSendMode? = null
         var lastResume: Boolean? = null
         var lastStoppedBotId: String? = null
         var commitCount = 0
+        var getRoomCount = 0
 
         val pendingCard = RoomOwnerCard(
             cardId = "card-pending",
@@ -98,7 +105,10 @@ class RoomOwnerCardsViewModelAndReducerTest {
 
         val repo = object : RoomRepository {
             override suspend fun listRooms(): Result<List<RoomSummary>> = Result.success(listOf(activeRoom))
-            override suspend fun getRoom(roomId: String): Result<RoomSummary> = Result.success(activeRoom)
+            override suspend fun getRoom(roomId: String): Result<RoomSummary> {
+                getRoomCount += 1
+                return Result.success(activeRoom)
+            }
             override suspend fun createRoom(
                 name: String,
                 botIds: List<String>,
@@ -148,8 +158,17 @@ class RoomOwnerCardsViewModelAndReducerTest {
                 actionKind: RoomCardActionKind,
                 optionId: String?,
                 params: Map<String, String>?,
-            ): Result<RoomSummary> {
+            ): Result<RoomCardCommitResult> {
                 commitCount += 1
+                if (cardId == "card-remote-settled") {
+                    return Result.failure(
+                        RoomCardRemoteSettledException(
+                            cardId = cardId,
+                            settledStatus = RoomOwnerCardStatus.COMMITTED,
+                            message = "이미 처리된 카드입니다.",
+                        ),
+                    )
+                }
                 return Result.success(commitGate.await())
             }
             override fun observeRealtimeEvents(): Flow<DeskRealtimeEvent> = emptyFlow()
@@ -179,16 +198,41 @@ class RoomOwnerCardsViewModelAndReducerTest {
         assertFalse(RoomThreadReducer.canCommitCard(vm.state.value, settledCard, nowMs))
         assertTrue(RoomThreadReducer.canCommitCard(vm.state.value, pendingCard, nowMs))
 
-        vm.commitOwnerCard(pendingCard, RoomCardActionKind.SAVE_RESEARCH_ARTIFACT, "opt-1", mapOf("title" to "Doc"), nowMs)
-        vm.commitOwnerCard(pendingCard, RoomCardActionKind.SAVE_RESEARCH_ARTIFACT, "opt-1", mapOf("title" to "Doc"), nowMs)
+        var receivedHandoffBotId: String? = null
+        val handoffJob = launch {
+            receivedHandoffBotId = vm.botHandoffs.first().botId
+        }
+        vm.commitOwnerCard(pendingCard, RoomCardActionKind.CONTINUE_WITH_BOT, "opt-1", null, nowMs)
+        vm.commitOwnerCard(pendingCard, RoomCardActionKind.CONTINUE_WITH_BOT, "opt-1", null, nowMs)
         runCurrent()
         assertEquals(1, commitCount)
         assertTrue("card-pending" in vm.state.value.committingCardIds)
 
-        commitGate.complete(settledRoom)
+        commitGate.complete(
+            RoomCardCommitResult(
+                room = settledRoom,
+                execution = RoomCardCommitExecution(
+                    actionKind = RoomCardActionKind.CONTINUE_WITH_BOT,
+                    targetSurface = "bot_chat",
+                    prefill = RoomCardCommitPrefill(botId = "bot-b", prompt = "이어서 작업"),
+                    committedRef = "bot:bot-b",
+                ),
+            ),
+        )
         runCurrent()
+        handoffJob.cancel()
         assertFalse("card-pending" in vm.state.value.committingCardIds)
+        assertEquals("bot-b", receivedHandoffBotId)
         assertEquals(RoomOwnerCardStatus.COMMITTED, vm.state.value.room?.ownerCards?.first()?.status)
         assertEquals("토큰 1,200 / 50,000", formatTokenBudgetLabel(1_200L, 50_000L))
+
+        val remoteSettledCard = pendingCard.copy(cardId = "card-remote-settled")
+        val beforeRefreshCount = getRoomCount
+        vm.commitOwnerCard(remoteSettledCard, RoomCardActionKind.DISMISS, null, null, nowMs)
+        runCurrent()
+        assertTrue(getRoomCount > beforeRefreshCount)
+
+        val estoppedRoom = activeRoom.copy(state = "ESTOPPED", chainStatus = "halted")
+        assertFalse(estoppedRoom.canResume)
     }
 }

@@ -313,6 +313,7 @@ public struct RoomDetailView: View {
     private let realtimeClient: any RoomRealtimeClient
     private let sessionScope: MobileScope?
     private let estopActive: Bool
+    private let onOpenBotHandoff: ((RoomBotHandoff) -> Void)?
 
     @Environment(\.scenePhase) private var scenePhase
     @State private var editSheetPresented = false
@@ -325,7 +326,8 @@ public struct RoomDetailView: View {
         allBots: [BotSummary],
         realtimeClient: any RoomRealtimeClient,
         sessionScope: MobileScope? = .standard,
-        estopActive: Bool = false
+        estopActive: Bool = false,
+        onOpenBotHandoff: ((RoomBotHandoff) -> Void)? = nil
     ) {
         self.roomId = roomId
         self.initialRoomName = initialRoomName
@@ -334,6 +336,7 @@ public struct RoomDetailView: View {
         self.realtimeClient = realtimeClient
         self.sessionScope = sessionScope
         self.estopActive = estopActive
+        self.onOpenBotHandoff = onOpenBotHandoff
     }
 
     private var canMutate: Bool {
@@ -400,6 +403,19 @@ public struct RoomDetailView: View {
                                 .accessibilityIdentifier("room-resume-button")
                             }
                         }
+                    }
+
+                    if let handoff = state.pendingCommitHandoff {
+                        commitHandoffCard(handoff, palette: palette)
+                            .accessibilityIdentifier("room-commit-handoff-card")
+                    } else if let banner = state.commitStatusBanner, !banner.isEmpty {
+                        InlineNotice(
+                            tone: .done,
+                            icon: "checkmark.circle",
+                            title: "작업 안내",
+                            detail: banner
+                        )
+                        .accessibilityIdentifier("room-commit-status-banner")
                     }
 
                     if !room.ownerCards.isEmpty {
@@ -551,6 +567,11 @@ public struct RoomDetailView: View {
         .onAppear {
             store.send(.open(roomId: roomId))
         }
+        .onChange(of: store.state.pendingBotHandoff) { _, handoff in
+            guard let handoff else { return }
+            onOpenBotHandoff?(handoff)
+            store.send(.consumeBotHandoff)
+        }
         .task(id: "\(roomId)-\(scenePhase == .active)") {
             guard scenePhase == .active else { return }
             store.send(.refresh)
@@ -612,7 +633,7 @@ public struct RoomDetailView: View {
                                 Button {
                                     store.send(.stopBot(botId: member.botId))
                                 } label: {
-                                    Text("중단")
+                                    Text("멈추기")
                                         .font(AgentFlowFont.xxxs.weight(.semibold))
                                         .foregroundStyle(palette.failed)
                                 }
@@ -817,12 +838,13 @@ public struct RoomDetailView: View {
             }
 
             if isSettled {
-                let parts: [String] = [
-                    effectiveStatus.labelKo,
-                    RoomCardActionKind(wireValue: card.committedAction)?.labelKo,
-                    card.committedRef
-                ].compactMap { $0?.isEmpty == false ? $0 : nil }
-                KindTag(parts.joined(separator: " · "))
+                let actionLabel = RoomCardActionKind(wireValue: card.committedAction)?.settledLabelKo
+                let summaryText = if let actionLabel, actionLabel != effectiveStatus.labelKo {
+                    "\(effectiveStatus.labelKo) · \(actionLabel)"
+                } else {
+                    effectiveStatus.labelKo
+                }
+                KindTag(summaryText)
                     .accessibilityIdentifier("room-owner-card-settled-\(card.cardId)")
             } else if !canMutate {
                 Text("보기 전용 기기에서는 실행하거나 재개할 수 없습니다.")
@@ -947,6 +969,64 @@ public struct RoomDetailView: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .agentFlowCard(borderColor: borderColor)
         .accessibilityIdentifier("room-owner-card-\(card.cardId)")
+    }
+
+    @ViewBuilder
+    private func commitHandoffCard(
+        _ execution: RoomCardCommitExecution,
+        palette: AgentFlowPalette
+    ) -> some View {
+        let prefill = execution.prefill
+        let title: String = {
+            switch execution.actionKind {
+            case .startCodingNewBranch: return "새 브랜치 작업 초안이 준비되었습니다"
+            case .createNewProject: return "새 프로젝트 초안이 준비되었습니다"
+            default: return "데스크톱 확인이 필요합니다"
+            }
+        }()
+        let detailLines: [String] = [
+            prefill?.projectName.map { "대상 프로젝트: \($0)" },
+            prefill?.branchName.map { "제안 브랜치: \($0)" },
+            prefill?.name.map { "프로젝트 이름: \($0)" },
+            prefill?.task,
+            prefill?.summary
+        ].compactMap { $0?.isEmpty == false ? $0 : nil }
+        let copyable = prefill?.task ?? prefill?.starterPrompt ?? prefill?.summary
+
+        VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
+            HStack(spacing: AgentFlowSpace.u2) {
+                Text(title)
+                    .font(AgentFlowFont.ui.weight(.semibold))
+                    .foregroundStyle(palette.fg)
+                Spacer(minLength: 0)
+                if let copyable, !copyable.isEmpty {
+                    CopyTextButton(text: copyable)
+                }
+            }
+            Text(execution.settledFeedbackKo)
+                .font(AgentFlowFont.xxs)
+                .foregroundStyle(palette.fg2)
+            ForEach(detailLines, id: \.self) { line in
+                Text(line)
+                    .font(AgentFlowFont.xxs)
+                    .foregroundStyle(palette.fg3)
+            }
+            Button {
+                store.send(.dismissCommitHandoff)
+            } label: {
+                Text("확인")
+                    .font(AgentFlowFont.xxs.weight(.semibold))
+                    .foregroundStyle(palette.fg)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 8)
+                    .background(RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous).fill(palette.s2))
+                    .overlay(RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous).strokeBorder(palette.line2, lineWidth: 1))
+            }
+            .buttonStyle(TactileCardButtonStyle())
+        }
+        .padding(AgentFlowSpace.u3)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .agentFlowCard(borderColor: palette.needs.opacity(0.45))
     }
 
     static func tokenBudgetLabel(used: Int, budget: Int) -> String {
