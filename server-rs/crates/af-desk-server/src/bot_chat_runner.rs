@@ -1862,6 +1862,7 @@ impl BotCliTurn {
                 heartbeat_interval: pass.heartbeat_interval,
                 usage_sink: Some(Arc::clone(&usage_sink)),
                 file_sink: None,
+                activity_sink: None,
                 cancel_rx: Some(acp_cancel_rx),
             };
             let mut cli_fut = std::pin::pin!(async {
@@ -4689,7 +4690,7 @@ mod tests {
             claude_ro
                 .args
                 .windows(2)
-                .any(|w| w == ["--tools", "Read,Grep,Glob"])
+                .any(|w| w == ["--tools", "Read,Grep,Glob,WebSearch,WebFetch"])
         );
         let claude_clamped = build_bot_pass_invocation(
             "claude",

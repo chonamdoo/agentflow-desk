@@ -10,6 +10,7 @@ public struct ProjectSessionView: View {
     private let initialTitle: String
     private let store: ProjectSessionStore
     private let modelRepository: (any ComposerModelRepository)?
+    private let realtimeClient: (any RoomRealtimeClient)?
     private let cachedSession: ProjectSessionSummary?
     private let sessionScope: MobileScope?
     private let estopActive: Bool
@@ -22,6 +23,7 @@ public struct ProjectSessionView: View {
         initialTitle: String,
         store: ProjectSessionStore,
         modelRepository: (any ComposerModelRepository)? = nil,
+        realtimeClient: (any RoomRealtimeClient)? = nil,
         cachedSession: ProjectSessionSummary? = nil,
         sessionScope: MobileScope? = .standard,
         estopActive: Bool = false,
@@ -32,6 +34,7 @@ public struct ProjectSessionView: View {
         self.initialTitle = initialTitle
         self.store = store
         self.modelRepository = modelRepository
+        self.realtimeClient = realtimeClient
         self.cachedSession = cachedSession
         self.sessionScope = sessionScope
         self.estopActive = estopActive
@@ -101,14 +104,30 @@ public struct ProjectSessionView: View {
                     messageCard(message, palette: palette)
                 }
 
-                if session?.isActiveTurn == true {
+                if state.isSending {
+                    let uploadLabel = state.sendingAttachmentCount > 0
+                        ? "파일 전송 중… (\(state.sendingAttachmentCount)개)"
+                        : "메시지 전송 중…"
+                    HStack(spacing: AgentFlowSpace.u2) {
+                        ProgressView()
+                        Text(uploadLabel)
+                            .font(AgentFlowFont.xxs)
+                            .foregroundStyle(palette.fg2)
+                    }
+                    .padding(AgentFlowSpace.u3)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .agentFlowCard()
+                } else if session?.isActiveTurn == true || (state.liveProgressLabel?.isEmpty == false) {
                     TimelineView(.periodic(from: .now, by: 1.0)) { context in
                         let start = state.messages.last?.createdAt ?? Date()
                         let secs = max(0, Int(context.date.timeIntervalSince(start)))
                         let elapsed = secs < 60 ? "\(secs)초" : "\(secs / 60)분 \(secs % 60)초"
+                        let baseLabel = state.liveProgressLabel?.isEmpty == false
+                            ? state.liveProgressLabel!
+                            : "응답을 생성하고 있습니다…"
                         HStack(spacing: AgentFlowSpace.u2) {
                             ProgressView()
-                            Text(secs > 0 ? "응답을 생성하고 있습니다… · \(elapsed)" : "응답을 생성하고 있습니다…")
+                            Text(secs > 0 ? "\(baseLabel) · \(elapsed)" : baseLabel)
                                 .font(AgentFlowFont.xxs)
                                 .foregroundStyle(palette.fg3)
                         }
@@ -147,6 +166,18 @@ public struct ProjectSessionView: View {
                 store: store,
                 cachedSession: cachedSession
             )
+        }
+        .task(id: "rt-\(sessionId)-\(scenePhase == .active)") {
+            guard scenePhase == .active, let realtimeClient else { return }
+            for await event in realtimeClient.streamSessionEvents(sessionId: sessionId) {
+                if Task.isCancelled { break }
+                switch event {
+                case .progress(_, let label):
+                    store.send(.realtimeProgress(label: label))
+                case .terminal:
+                    store.send(.realtimeTerminal)
+                }
+            }
         }
     }
 

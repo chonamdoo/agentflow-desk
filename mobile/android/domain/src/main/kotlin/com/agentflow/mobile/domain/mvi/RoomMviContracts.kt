@@ -19,6 +19,7 @@ data class RoomThreadUiState(
     val room: RoomSummary? = null,
     val isLoading: Boolean = false,
     val isSending: Boolean = false,
+    val sendingAttachmentCount: Int = 0,
     val isUpdating: Boolean = false,
     val isStopping: Boolean = false,
     val isCreating: Boolean = false,
@@ -92,8 +93,8 @@ object RoomThreadReducer {
     fun reportAttachmentError(state: RoomThreadUiState, message: String): RoomThreadUiState =
         state.copy(errorMessage = message)
 
-    fun sendStarted(state: RoomThreadUiState): RoomThreadUiState =
-        state.copy(isSending = true, errorMessage = null)
+    fun sendStarted(state: RoomThreadUiState, attachmentCount: Int = state.attachments.size): RoomThreadUiState =
+        state.copy(isSending = true, sendingAttachmentCount = attachmentCount, errorMessage = null)
 
     fun sendSucceeded(
         state: RoomThreadUiState,
@@ -122,6 +123,7 @@ object RoomThreadReducer {
         return state.copy(
             room = mergedRoom,
             isSending = false,
+            sendingAttachmentCount = 0,
             composerInput = "",
             attachments = remainingAttachments,
             errorMessage = null,
@@ -130,7 +132,7 @@ object RoomThreadReducer {
     }
 
     fun sendFailed(state: RoomThreadUiState, message: String): RoomThreadUiState =
-        state.copy(isSending = false, errorMessage = message)
+        state.copy(isSending = false, sendingAttachmentCount = 0, errorMessage = message)
 
     fun updateStarted(state: RoomThreadUiState): RoomThreadUiState =
         state.copy(isUpdating = true, errorMessage = null)

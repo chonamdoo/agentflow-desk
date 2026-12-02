@@ -273,6 +273,7 @@ public struct RootView: View {
                 initialTitle: initialTitle,
                 store: stores.projectSession,
                 modelRepository: stores.composerModelRepository,
+                realtimeClient: stores.roomRealtimeClient,
                 cachedSession: cached,
                 sessionScope: stores.connection.state.activeProfile?.scope,
                 estopActive: stores.halt.state.estop.active,

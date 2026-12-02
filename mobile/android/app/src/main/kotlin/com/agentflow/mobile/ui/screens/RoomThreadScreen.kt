@@ -24,16 +24,23 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -173,6 +180,24 @@ fun RoomThreadScreen(
         }
     }
 
+    val lifecycleOwner = LocalLifecycleOwner.current
+    val currentOnRetry by rememberUpdatedState(onRetry)
+    DisposableEffect(lifecycleOwner, room?.roomId) {
+        var sawStop = false
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_STOP -> sawStop = true
+                Lifecycle.Event.ON_RESUME -> if (sawStop) {
+                    sawStop = false
+                    currentOnRetry()
+                }
+                else -> Unit
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
     val workingCard = remember(state.activeProgress, room, liveNowMs, progressStartedAtMs) {
         state.activeProgress?.let { progress ->
             buildRoomProgressWorkingCard(
@@ -296,6 +321,42 @@ fun RoomThreadScreen(
                                 }
                         },
                     )
+                }
+            }
+            if (state.isSending) {
+                item(key = "room-uploading-card", contentType = "working-card") {
+                    var uploadSeconds by remember(room.roomId, state.sendingAttachmentCount) {
+                        mutableLongStateOf(0L)
+                    }
+                    LaunchedEffect(state.isSending, state.sendingAttachmentCount) {
+                        while (true) {
+                            delay(1_000L)
+                            uploadSeconds += 1L
+                        }
+                    }
+                    val uploadLabel = if (state.sendingAttachmentCount > 0) {
+                        "파일 전송 중… (${state.sendingAttachmentCount}개)"
+                    } else {
+                        "메시지 전송 중…"
+                    }
+                    val elapsedText = if (uploadSeconds >= 2L) " · ${uploadSeconds}초" else ""
+                    DsCard {
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(16.dp),
+                                strokeWidth = 2.dp,
+                                color = tokens.running,
+                            )
+                            Text(
+                                text = "$uploadLabel$elapsedText",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = tokens.fg2,
+                            )
+                        }
+                    }
                 }
             }
             if (room.isCompleted) {

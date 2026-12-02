@@ -139,7 +139,7 @@ class RoomThreadViewModel @Inject constructor(
         val sentAttachments = current.attachments
         if ((content.isEmpty() && sentAttachments.isEmpty()) || current.isSending) return
         val sentIds = sentAttachments.mapTo(mutableSetOf()) { it.id }
-        mutableState.value = RoomThreadReducer.sendStarted(current)
+        mutableState.value = RoomThreadReducer.sendStarted(current, sentAttachments.size)
         viewModelScope.launch {
             val turnSeq = if (current.room?.isCompleted == true || current.room?.isHalted == true) {
                 null

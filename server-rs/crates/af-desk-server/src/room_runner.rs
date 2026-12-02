@@ -37,7 +37,7 @@ use crate::session_runner::{
     resolve_agy_env_for_session,
 };
 
-const ROOM_RESPONSE_GUIDANCE: &str = "Answer in Korean unless the user asks otherwise. Refer to AgentFlow only as AgentFlow. Recommend only AgentFlow's own capabilities (bots, group rooms, workflows, and sessions). Execute directly in one read-only analysis and collaboration turn without spawning external tools or requesting Desktop GUI permissions.";
+const ROOM_RESPONSE_GUIDANCE: &str = "Answer in Korean unless the user asks otherwise. Refer to AgentFlow only as AgentFlow. Recommend only AgentFlow's own capabilities (bots, group rooms, workflows, and sessions). Use available read-only analysis and web research tools (Read, Grep, Glob, WebSearch, WebFetch) directly when helpful to verify current facts and cite sources; do not modify files, spawn sub-agents, or request Desktop GUI permissions.";
 const STOP_POLL_INTERVAL: Duration = Duration::from_millis(150);
 const MAX_TRANSCRIPT_MESSAGES: usize = 24;
 const MAX_TRANSCRIPT_CHARS: usize = 16_384;
@@ -466,19 +466,19 @@ fn room_mode_contract(mode: &str, targeted_single: bool, via_routing_tool: bool)
     }
     match (mode, via_routing_tool) {
         ("standup", _) => {
-            "Standup mode: give one concise update from your role's perspective, noting any blockers or next steps."
+            "Standup mode: every invited bot responds in sequence. Give one concise update from your role's perspective, building on earlier replies and noting blockers or next steps."
         }
         ("coordinator", false) => {
-            "Coordinator mode: answer directly or delegate to one invited member by appending <handoff to=\"bot_id\" brief=\"short handoff brief\"/>. If owner confirmation is required, append <room_control action=\"ask_owner\" reason=\"short reason\"/>."
+            "Coordinator mode: contribute from your role's perspective. You may delegate explicitly to one invited member by appending <handoff to=\"bot_id\" brief=\"short handoff brief\"/>, finish early with <room_control action=\"complete\"/>, or pause for user input with <room_control action=\"ask_owner\" reason=\"short reason\"/>. Otherwise the next invited bot will respond in turn."
         }
         ("coordinator", true) => {
-            "Coordinator mode: answer directly, or delegate to one invited member by calling the `room_route` tool of the `afdesk` MCP server with action \"handoff\", the member's bot id in `to`, and a short `brief`. If owner confirmation is required, call it with action \"ask_owner\" and a short `reason`. One decision is recorded per turn: if the tool reports an argument error, fix the arguments and call it again; once it succeeds, do not call it again. Then finish your reply."
+            "Coordinator mode: contribute from your role's perspective. To steer explicitly, call the `room_route` tool of the `afdesk` MCP server with action \"handoff\" (`to`, `brief`), \"complete\", or \"ask_owner\" (`reason`). One decision is recorded per turn; otherwise the next invited bot will respond in turn."
         }
         (_, false) => {
-            "Pipeline relay mode: build on prior room messages from your role's perspective. Optionally append <handoff_summary>one-line summary</handoff_summary>. To finish early append <room_control action=\"complete\"/>; to pause for user input append <room_control action=\"ask_owner\" reason=\"short reason\"/>; or to hand off explicitly to a specific room member append <handoff to=\"bot_id\" brief=\"short brief\"/>."
+            "Pipeline relay mode: invited bots respond in sequence, one after another. Build on prior room messages from your role's distinct perspective (other invited bots will speak next in turn). Optionally append <handoff_summary>one-line summary</handoff_summary>, hand off explicitly with <handoff to=\"bot_id\" brief=\"short brief\"/>, or pause for user input with <room_control action=\"ask_owner\" reason=\"short reason\"/>."
         }
         (_, true) => {
-            "Pipeline relay mode: build on prior room messages from your role's perspective. To steer the relay, call the `room_route` tool of the `afdesk` MCP server: action \"complete\" with a one-line `summary` to finish early, \"ask_owner\" with a short `reason` to pause for user input, \"handoff\" with a member's bot id in `to` and a short `brief` to hand off explicitly, or only a one-line `summary` to let the relay continue. One decision is recorded per turn: if the tool reports an argument error, fix the arguments and call it again; once it succeeds, do not call it again. Then finish your reply."
+            "Pipeline relay mode: invited bots respond in sequence, one after another. Build on prior room messages from your role's distinct perspective (other invited bots will speak next in turn). To steer explicitly, call the `room_route` tool of the `afdesk` MCP server with action \"handoff\" (`to`, `brief`), \"ask_owner\" (`reason`), or a one-line `summary` to continue the relay."
         }
     }
 }
@@ -769,9 +769,12 @@ async fn run_room_cli_pass(
 
     let heartbeat_interval = params.runtime.state.progress_heartbeat_interval();
     let usage_sink: UsageSnapshotSink = Arc::new(std::sync::Mutex::new(None));
+    let activity_sink: crate::providers::drivers::ActivityLabelSink =
+        Arc::new(std::sync::Mutex::new(None));
     let (acp_cancel_tx, acp_cancel_rx) = oneshot::channel::<()>();
     let mut acp_cancel_tx = Some(acp_cancel_tx);
     let pass_outcome = {
+        let activity_for_progress = Arc::clone(&activity_sink);
         let mut cli_fut = std::pin::pin!(run_turn(
             params.cli,
             &transport,
@@ -780,9 +783,14 @@ async fn run_room_cli_pass(
                 heartbeat_interval,
                 usage_sink: Some(Arc::clone(&usage_sink)),
                 file_sink: None,
+                activity_sink: Some(Arc::clone(&activity_sink)),
                 cancel_rx: Some(acp_cancel_rx),
             },
             |signal| {
+                let active_label = activity_for_progress
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.clone());
                 emit_room_progress(
                     params.runtime,
                     &params.snapshot.room_id,
@@ -794,7 +802,7 @@ async fn run_room_cli_pass(
                     params.hop_number,
                     params.effective_max_hops,
                     params.phase,
-                    params.label,
+                    active_label.as_deref().unwrap_or(params.label),
                     signal,
                 );
             },
@@ -1211,7 +1219,10 @@ fn pick_initial_bot(
     }
     if snapshot.mode == "standup" {
         let idx = usize::try_from(snapshot.standup_next_index).unwrap_or(0);
-        return active_members.get(idx).cloned();
+        return active_members
+            .get(idx)
+            .or_else(|| active_members.first())
+            .cloned();
     }
     if snapshot.mode == "coordinator"
         && let Some(coord) = snapshot.coordinator_bot_id.as_deref()
@@ -1513,13 +1524,21 @@ fn decide_next_transition(
         return RoomTurnNext::Completed;
     }
     if let Some(control) = &parsed.control {
-        return match control {
-            RoomControlAction::Complete => RoomTurnNext::Completed,
-            RoomControlAction::AskOwner { reason } => RoomTurnNext::AwaitingOwner {
-                reason: reason.clone(),
-                prompt: Some(parsed.content.clone()),
-            },
-        };
+        match control {
+            RoomControlAction::AskOwner { reason } => {
+                return RoomTurnNext::AwaitingOwner {
+                    reason: reason.clone(),
+                    prompt: Some(parsed.content.clone()),
+                };
+            }
+            RoomControlAction::Complete => {
+                let explicit_coordinator = snapshot.mode == "coordinator"
+                    && snapshot.coordinator_bot_id.as_deref().is_some();
+                if explicit_coordinator || turns_executed + 1 >= active_members.len() {
+                    return RoomTurnNext::Completed;
+                }
+            }
+        }
     }
 
     match snapshot.mode.as_str() {
@@ -1550,7 +1569,20 @@ fn decide_next_transition(
                     record_handoff: true,
                 };
             }
-            RoomTurnNext::Completed
+            let cur_idx = active_members
+                .iter()
+                .position(|id| id == current_bot_id)
+                .unwrap_or(0);
+            let next_idx = cur_idx + 1;
+            if next_idx < active_members.len() && turns_executed + 1 < effective_max_hops {
+                RoomTurnNext::NextBot {
+                    bot_id: active_members[next_idx].clone(),
+                    brief: brief_text.to_string(),
+                    record_handoff: true,
+                }
+            } else {
+                RoomTurnNext::Completed
+            }
         }
         _ => {
             if let Some(raw_target) = parsed.handoff_to.as_deref()
@@ -1568,7 +1600,7 @@ fn decide_next_transition(
                 .position(|id| id == current_bot_id)
                 .unwrap_or(0);
             let next_idx = cur_idx + 1;
-            if next_idx < active_members.len() {
+            if next_idx < active_members.len() && turns_executed + 1 < effective_max_hops {
                 RoomTurnNext::NextBot {
                     bot_id: active_members[next_idx].clone(),
                     brief: brief_text.to_string(),
@@ -1819,5 +1851,147 @@ mod tests {
         assert!(prompt.contains("[Global Instructions]\nRoom global guidance."));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn untagged_room_runs_all_invited_bots_in_sequence_and_recovers_standup_index() {
+        let members = vec!["bot-a".to_string(), "bot-b".to_string(), "bot-c".to_string()];
+        let bots_by_id = HashMap::from([
+            ("bot-a".to_string(), json!({ "botId": "bot-a", "displayName": "A" })),
+            ("bot-b".to_string(), json!({ "botId": "bot-b", "displayName": "B" })),
+            ("bot-c".to_string(), json!({ "botId": "bot-c", "displayName": "C" })),
+        ]);
+        let standup_snap = RoomExecutionSnapshot {
+            room_id: "room-s".to_string(),
+            name: "Standup".to_string(),
+            mode: "standup".to_string(),
+            coordinator_bot_id: None,
+            state: "ACTIVE".to_string(),
+            turn_owner: None,
+            turn_seq: 1,
+            hops: 0,
+            max_hops: 6,
+            standup_next_index: 3,
+            pending_pipeline_index: 0,
+            active_chain_id: None,
+            members: members.clone(),
+            messages: Vec::new(),
+            chain_visits: BTreeMap::new(),
+        };
+        let req = RoomRunRequest {
+            room_id: "room-s".to_string(),
+            chain_id: None,
+            trigger_message_id: None,
+            trigger_content: "전체 논의 시작".to_string(),
+            explicit_target_bot_id: None,
+        };
+        assert_eq!(
+            pick_initial_bot(&standup_snap, &members, &req).as_deref(),
+            Some("bot-a")
+        );
+
+        let pipeline_snap = RoomExecutionSnapshot {
+            mode: "pipeline".to_string(),
+            standup_next_index: 0,
+            ..standup_snap.clone()
+        };
+        let premature_complete = ParsedRoomResponse {
+            content: "First bot".to_string(),
+            handoff_summary: None,
+            handoff_to: None,
+            handoff_brief: None,
+            control: Some(RoomControlAction::Complete),
+        };
+        assert!(matches!(
+            decide_next_transition(
+                &pipeline_snap,
+                &members,
+                &bots_by_id,
+                "bot-a",
+                false,
+                &premature_complete,
+                "First bot",
+                0,
+                6,
+            ),
+            RoomTurnNext::NextBot {
+                ref bot_id,
+                record_handoff: true,
+                ..
+            } if bot_id == "bot-b"
+        ));
+
+        let coordinator_without_explicit = RoomExecutionSnapshot {
+            mode: "coordinator".to_string(),
+            coordinator_bot_id: None,
+            ..pipeline_snap
+        };
+        let plain_reply = ParsedRoomResponse {
+            content: "Coordinator note".to_string(),
+            handoff_summary: None,
+            handoff_to: None,
+            handoff_brief: None,
+            control: None,
+        };
+        assert!(matches!(
+            decide_next_transition(
+                &coordinator_without_explicit,
+                &members,
+                &bots_by_id,
+                "bot-a",
+                false,
+                &plain_reply,
+                "Coordinator note",
+                0,
+                6,
+            ),
+            RoomTurnNext::NextBot {
+                ref bot_id,
+                record_handoff: true,
+                ..
+            } if bot_id == "bot-b"
+        ));
+    }
+
+    #[test]
+    fn live_tool_activity_labels_distinguish_images_files_and_web_search() {
+        let img_event = json!({
+            "type": "assistant",
+            "message": {
+                "content": [
+                    { "type": "tool_use", "name": "Read", "input": { "file_path": "/tmp/photo.jpg" } }
+                ]
+            }
+        });
+        assert_eq!(
+            crate::providers::drivers::extract_live_tool_activity_label(&img_event).as_deref(),
+            Some("이미지 확인 중…")
+        );
+
+        let code_event = json!({
+            "type": "assistant",
+            "message": {
+                "content": [
+                    { "type": "tool_use", "name": "Read", "input": { "file_path": "/repo/room_runner.rs" } }
+                ]
+            }
+        });
+        assert_eq!(
+            crate::providers::drivers::extract_live_tool_activity_label(&code_event).as_deref(),
+            Some("room_runner.rs 읽는 중…")
+        );
+
+        let web_event = json!({
+            "type": "assistant",
+            "message": {
+                "content": [
+                    { "type": "tool_use", "name": "WebSearch", "input": { "query": "AI SaaS" } }
+                ]
+            }
+        });
+        assert_eq!(
+            crate::providers::drivers::extract_live_tool_activity_label(&web_event).as_deref(),
+            Some("웹 검색 중…")
+        );
     }
 }

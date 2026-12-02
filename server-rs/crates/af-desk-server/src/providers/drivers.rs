@@ -84,11 +84,14 @@ impl JsonStreamIngestor for OfficialStreamIngestor {
     }
 }
 
+pub(crate) type ActivityLabelSink = Arc<std::sync::Mutex<Option<String>>>;
+
 pub(crate) struct TurnHandles<'a> {
     pub provider_label: &'a str,
     pub heartbeat_interval: Duration,
     pub usage_sink: Option<UsageSnapshotSink>,
     pub file_sink: Option<FileEvidenceSink>,
+    pub activity_sink: Option<ActivityLabelSink>,
     pub cancel_rx: Option<oneshot::Receiver<()>>,
 }
 
@@ -237,6 +240,7 @@ where
         .unwrap_or_else(|| Arc::new(std::sync::Mutex::new(None)));
     tracker.set_usage_sink(Some(Arc::clone(&usage_sink)));
     tracker.file_sink = handles.file_sink.clone();
+    tracker.activity_sink = handles.activity_sink.clone();
     let collected = tokio::select! {
         biased;
         _ = wait_cancel_opt(handles.cancel_rx) => {
@@ -960,6 +964,9 @@ pub(crate) struct StreamingUsageTracker {
     pub(crate) claude_terminal: Option<Value>,
     sink: Option<UsageSnapshotSink>,
     pub(crate) file_sink: Option<FileEvidenceSink>,
+    pub(crate) activity_sink: Option<ActivityLabelSink>,
+    last_activity_label: Option<String>,
+    activity_dirty: bool,
 }
 
 impl StreamingUsageTracker {
@@ -980,7 +987,14 @@ impl StreamingUsageTracker {
             claude_terminal: None,
             sink,
             file_sink: None,
+            activity_sink: None,
+            last_activity_label: None,
+            activity_dirty: false,
         }
+    }
+
+    pub(crate) fn take_activity_changed(&mut self) -> bool {
+        std::mem::replace(&mut self.activity_dirty, false)
     }
 
     pub(crate) fn set_usage_sink(&mut self, sink: Option<UsageSnapshotSink>) {
@@ -1102,6 +1116,7 @@ impl StreamingUsageTracker {
 
     fn ingest_complete_json(&mut self, value: Value) {
         self.observe_file_record(&value);
+        self.observe_activity_record(&value);
         self.ingest_parsed_json(&value);
         if self.ingestor.captures_claude_terminal() {
             let terminal = match value {
@@ -1113,6 +1128,25 @@ impl StreamingUsageTracker {
             if let Some(result) = terminal {
                 self.claude_terminal = Some(result);
             }
+        }
+    }
+
+    fn observe_activity_record(&mut self, value: &Value) {
+        if self.activity_sink.is_none() {
+            return;
+        }
+        let Some(label) = extract_live_tool_activity_label(value) else {
+            return;
+        };
+        if self.last_activity_label.as_deref() == Some(label.as_str()) {
+            return;
+        }
+        self.last_activity_label = Some(label.clone());
+        self.activity_dirty = true;
+        if let Some(sink) = &self.activity_sink
+            && let Ok(mut guard) = sink.lock()
+        {
+            *guard = Some(label);
         }
     }
 
@@ -1664,7 +1698,7 @@ where
                         startup_deadline = None;
                         if exit_status.is_some() {
                             post_exit_deadline = Some(tokio::time::Instant::now() + POST_EXIT_PIPE_DRAIN_GRACE);
-                        } else if last_progress.elapsed() >= stdout_throttle {
+                        } else if tracker.take_activity_changed() || last_progress.elapsed() >= stdout_throttle {
                             on_progress(CliProgressSignal {
                                 heartbeat: false,
                                 has_output: true,
@@ -1743,4 +1777,91 @@ where
         usage,
         claude_terminal,
     })
+}
+
+fn is_image_path(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    lower.ends_with(".jpg")
+        || lower.ends_with(".jpeg")
+        || lower.ends_with(".png")
+        || lower.ends_with(".webp")
+        || lower.ends_with(".gif")
+        || lower.ends_with(".heic")
+        || lower.ends_with(".heif")
+}
+
+fn format_tool_activity_label(tool_name: &str, input: Option<&Value>) -> Option<String> {
+    let lower = tool_name.trim().to_ascii_lowercase();
+    let path_str = input
+        .and_then(|v| {
+            v.get("file_path")
+                .or_else(|| v.get("path"))
+                .or_else(|| v.get("filePath"))
+        })
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    match lower.as_str() {
+        "read" | "read_file" | "view_file" => {
+            if let Some(p) = path_str {
+                if is_image_path(p) {
+                    return Some("이미지 확인 중…".to_string());
+                }
+                if let Some(name) = Path::new(p).file_name().and_then(|n| n.to_str())
+                    && !name.is_empty()
+                {
+                    return Some(format!("{name} 읽는 중…"));
+                }
+            }
+            Some("파일 읽는 중…".to_string())
+        }
+        "websearch" | "web_search" | "webfetch" | "web_fetch" => {
+            Some("웹 검색 중…".to_string())
+        }
+        "grep" | "glob" | "search" | "find_by_name" | "grep_search" => {
+            Some("코드 검색 중…".to_string())
+        }
+        "edit" | "write" | "multiedit" | "notebookedit" | "write_file" | "edit_file" => {
+            if let Some(p) = path_str
+                && let Some(name) = Path::new(p).file_name().and_then(|n| n.to_str())
+                && !name.is_empty()
+            {
+                return Some(format!("{name} 수정 중…"));
+            }
+            Some("코드 수정 중…".to_string())
+        }
+        "bash" | "shell" | "run_command" => Some("명령 실행 중…".to_string()),
+        "agent" | "task" => Some("하위 작업 실행 중…".to_string()),
+        _ => None,
+    }
+}
+
+pub(crate) fn extract_live_tool_activity_label(value: &Value) -> Option<String> {
+    if let Some(arr) = value.as_array() {
+        return arr.iter().rev().find_map(extract_live_tool_activity_label);
+    }
+    let obj = value.as_object()?;
+    if let Some(content) = obj
+        .get("message")
+        .and_then(|m| m.get("content"))
+        .and_then(Value::as_array)
+    {
+        for block in content.iter().rev() {
+            if block.get("type").and_then(Value::as_str) == Some("tool_use")
+                && let Some(name) = block.get("name").and_then(Value::as_str)
+                && let Some(label) = format_tool_activity_label(name, block.get("input"))
+            {
+                return Some(label);
+            }
+        }
+    }
+    if let Some(item) = obj.get("item").and_then(Value::as_object) {
+        match item.get("type").and_then(Value::as_str) {
+            Some("command_execution") => return Some("명령 실행 중…".to_string()),
+            Some("file_change") => return Some("코드 수정 중…".to_string()),
+            Some("web_search") => return Some("웹 검색 중…".to_string()),
+            _ => {}
+        }
+    }
+    None
 }

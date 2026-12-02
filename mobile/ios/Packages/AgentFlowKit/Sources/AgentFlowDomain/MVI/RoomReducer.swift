@@ -7,6 +7,7 @@ public struct RoomDetailState: Sendable, Equatable {
     public var attachments: [ChatAttachmentDraft]
     public var isLoading: Bool
     public var isSending: Bool
+    public var sendingAttachmentCount: Int
     public var isStopping: Bool
     public var isUpdatingMembers: Bool
     public var liveProgress: RoomProgressEvent?
@@ -23,6 +24,7 @@ public struct RoomDetailState: Sendable, Equatable {
         attachments: [ChatAttachmentDraft] = [],
         isLoading: Bool = false,
         isSending: Bool = false,
+        sendingAttachmentCount: Int = 0,
         isStopping: Bool = false,
         isUpdatingMembers: Bool = false,
         liveProgress: RoomProgressEvent? = nil,
@@ -38,6 +40,7 @@ public struct RoomDetailState: Sendable, Equatable {
         self.attachments = attachments
         self.isLoading = isLoading
         self.isSending = isSending
+        self.sendingAttachmentCount = sendingAttachmentCount
         self.isStopping = isStopping
         self.isUpdatingMembers = isUpdatingMembers
         self.liveProgress = liveProgress
@@ -163,6 +166,7 @@ public struct RoomDetailReducer: MviReducer {
             next.composerText = ""
             next.attachments = []
             next.isSending = true
+            next.sendingAttachmentCount = pendingAttachments.count
             next.errorMessage = nil
             next.progressStartedAt = now
             next.lastProgressAt = now
@@ -173,6 +177,7 @@ public struct RoomDetailReducer: MviReducer {
 
         case .messageSent(let updatedRoom):
             next.isSending = false
+            next.sendingAttachmentCount = 0
             next.room = updatedRoom
             if updatedRoom.isActive {
                 next.progressGuard.clearRoomChainTerminal(roomId: updatedRoom.id, chainId: updatedRoom.activeChainId)
@@ -184,6 +189,7 @@ public struct RoomDetailReducer: MviReducer {
 
         case .sendFailed(let message):
             next.isSending = false
+            next.sendingAttachmentCount = 0
             next.errorMessage = message
             return ReduceResult(state: next)
 

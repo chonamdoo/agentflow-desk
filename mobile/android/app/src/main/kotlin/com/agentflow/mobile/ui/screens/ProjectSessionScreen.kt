@@ -19,12 +19,17 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import kotlinx.coroutines.delay
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -77,6 +82,23 @@ fun ProjectSessionScreen(
 ) {
     val tokens = AgentFlowTokens.colors
     val session = state.session
+    val lifecycleOwner = LocalLifecycleOwner.current
+    val currentOnRetry by rememberUpdatedState(onRetry)
+    DisposableEffect(lifecycleOwner, state.sessionId) {
+        var sawStop = false
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_STOP -> sawStop = true
+                Lifecycle.Event.ON_RESUME -> if (sawStop) {
+                    sawStop = false
+                    currentOnRetry()
+                }
+                else -> Unit
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
     val canSendRole = MobileScope.isMobileOwner(scope) &&
         !estopActive &&
         hostMode != HostMode.QUARANTINE &&
@@ -146,22 +168,23 @@ fun ProjectSessionScreen(
             items(state.messages.size, key = { state.messages[it].messageId }) { index ->
                 SessionMessageRow(state.messages[index])
             }
-            val isTurnActive = session?.isActiveTurn == true || !state.liveProgressLabel.isNullOrBlank()
-            if (isTurnActive) {
-                item(key = "active-turn-indicator") {
-                    var elapsedSeconds by remember(state.sessionId, state.messages.size) { mutableLongStateOf(0L) }
-                    LaunchedEffect(state.sessionId, state.messages.size, isTurnActive) {
+            if (state.isSending) {
+                item(key = "uploading-turn-indicator") {
+                    var uploadSeconds by remember(state.sessionId, state.sendingAttachmentCount) {
+                        mutableLongStateOf(0L)
+                    }
+                    LaunchedEffect(state.isSending, state.sendingAttachmentCount) {
                         while (true) {
                             delay(1_000L)
-                            elapsedSeconds += 1L
+                            uploadSeconds += 1L
                         }
                     }
-                    val baseLabel = state.liveProgressLabel?.takeIf { it.isNotBlank() } ?: "응답을 생성하고 있습니다…"
-                    val elapsedText = when {
-                        elapsedSeconds <= 0L -> ""
-                        elapsedSeconds < 60L -> " · ${elapsedSeconds}초"
-                        else -> " · ${elapsedSeconds / 60}분 ${elapsedSeconds % 60}초"
+                    val uploadLabel = if (state.sendingAttachmentCount > 0) {
+                        "파일 전송 중… (${state.sendingAttachmentCount}개)"
+                    } else {
+                        "메시지 전송 중…"
                     }
+                    val elapsedText = if (uploadSeconds >= 2L) " · ${uploadSeconds}초" else ""
                     DsCard {
                         Row(
                             horizontalArrangement = Arrangement.spacedBy(10.dp),
@@ -173,10 +196,46 @@ fun ProjectSessionScreen(
                                 color = tokens.running,
                             )
                             Text(
-                                text = "$baseLabel$elapsedText",
+                                text = "$uploadLabel$elapsedText",
                                 style = MaterialTheme.typography.bodyMedium,
                                 color = tokens.fg2,
                             )
+                        }
+                    }
+                }
+            } else {
+                val isTurnActive = session?.isActiveTurn == true || !state.liveProgressLabel.isNullOrBlank()
+                if (isTurnActive) {
+                    item(key = "active-turn-indicator") {
+                        var elapsedSeconds by remember(state.sessionId, state.messages.size) { mutableLongStateOf(0L) }
+                        LaunchedEffect(state.sessionId, state.messages.size, isTurnActive) {
+                            while (true) {
+                                delay(1_000L)
+                                elapsedSeconds += 1L
+                            }
+                        }
+                        val baseLabel = state.liveProgressLabel?.takeIf { it.isNotBlank() } ?: "응답을 생성하고 있습니다…"
+                        val elapsedText = when {
+                            elapsedSeconds <= 0L -> ""
+                            elapsedSeconds < 60L -> " · ${elapsedSeconds}초"
+                            else -> " · ${elapsedSeconds / 60}분 ${elapsedSeconds % 60}초"
+                        }
+                        DsCard {
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(16.dp),
+                                    strokeWidth = 2.dp,
+                                    color = tokens.running,
+                                )
+                                Text(
+                                    text = "$baseLabel$elapsedText",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = tokens.fg2,
+                                )
+                            }
                         }
                     }
                 }

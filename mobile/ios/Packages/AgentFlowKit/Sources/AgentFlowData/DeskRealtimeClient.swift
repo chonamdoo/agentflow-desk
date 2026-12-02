@@ -241,6 +241,25 @@ public final class LiveDeskRoomRealtimeClient: RoomRealtimeClient, DeskProgressS
         }
     }
 
+    public func streamSessionEvents(sessionId: String) -> AsyncStream<DeskSessionEvent> {
+        streamWebSocketFrames { data in
+            DeskRealtimeFrameParser.parseAgUiEvents(from: data).compactMap { event in
+                switch event {
+                case .agentTurnProgress(let progress, _):
+                    guard progress.sessionId == sessionId else { return nil }
+                    let trimmed = progress.label.trimmingCharacters(in: .whitespacesAndNewlines)
+                    return .progress(sessionId: sessionId, label: trimmed.isEmpty ? nil : trimmed)
+                case .custom(let name, let value, _)
+                    where name == "agent.turn.completed" || name == "agent.turn.failed" || name == "agent.turn.cancelled":
+                    guard value.objectValue?["sessionId"]?.stringValue == sessionId else { return nil }
+                    return .terminal(sessionId: sessionId)
+                default:
+                    return nil
+                }
+            }
+        }
+    }
+
     public func streamProgressEvents(botId: String, runId: String?) -> AsyncStream<AgUiEvent> {
         streamWebSocketFrames { data in
             DeskRealtimeFrameParser.parseAgUiEvents(from: data).filter { event in

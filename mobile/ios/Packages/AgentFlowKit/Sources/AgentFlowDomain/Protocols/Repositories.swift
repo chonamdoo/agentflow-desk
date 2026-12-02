@@ -266,8 +266,22 @@ public extension BotRepository {
 
 /// Streams live room events (`room.message`, `room.updated`, `room.completed`, `room.halted`, `room.progress`)
 /// for a specific room over the Desk realtime WebSocket.
+public enum DeskSessionEvent: Sendable, Equatable {
+    case progress(sessionId: String, label: String?)
+    case terminal(sessionId: String)
+}
+
 public protocol RoomRealtimeClient: Sendable {
     func streamRoomEvents(roomId: String) -> AsyncStream<DeskRoomEvent>
+    func streamSessionEvents(sessionId: String) -> AsyncStream<DeskSessionEvent>
+}
+
+public extension RoomRealtimeClient {
+    func streamSessionEvents(sessionId: String) -> AsyncStream<DeskSessionEvent> {
+        AsyncStream { continuation in
+            continuation.finish()
+        }
+    }
 }
 
 public protocol InboxRepository: Sendable {

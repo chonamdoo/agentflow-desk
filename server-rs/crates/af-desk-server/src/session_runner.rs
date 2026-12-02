@@ -2490,6 +2490,7 @@ mod file_stream_tests {
                     heartbeat_interval: std::time::Duration::from_secs(1),
                     usage_sink: None,
                     file_sink: None,
+                    activity_sink: None,
                     cancel_rx: None,
                 },
                 |_| {},
@@ -3270,6 +3271,8 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
         );
         let usage_sink: UsageSnapshotSink = Arc::new(std::sync::Mutex::new(None));
         let file_sink = FileEvidenceSink::default();
+        let activity_sink: crate::providers::drivers::ActivityLabelSink =
+            Arc::new(std::sync::Mutex::new(None));
         let (acp_cancel_tx, acp_cancel_rx) = oneshot::channel::<()>();
         let mut acp_cancel_tx = Some(acp_cancel_tx);
         let cancel_timeout = cancel_timeout_duration();
@@ -3279,14 +3282,20 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
                 heartbeat_interval,
                 usage_sink: Some(Arc::clone(&usage_sink)),
                 file_sink: Some(Arc::clone(&file_sink)),
+                activity_sink: Some(Arc::clone(&activity_sink)),
                 cancel_rx: Some(acp_cancel_rx),
             };
+            let activity_for_progress = Arc::clone(&activity_sink);
             let mut cli_fut = std::pin::pin!(run_turn(&cli, &transport, handles, |signal| {
+                let active_label = activity_for_progress
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.clone());
                 emit_turn_progress(
                     &realtime,
                     &session.id,
                     &turn_id,
-                    NORMAL_TURN_PROGRESS_LABEL,
+                    active_label.as_deref().unwrap_or(NORMAL_TURN_PROGRESS_LABEL),
                     Some("running"),
                     signal,
                     Some(&trace),
@@ -4218,6 +4227,7 @@ printf '%s\\n' '{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\
                 heartbeat_interval: std::time::Duration::from_millis(30),
                 usage_sink: None,
                 file_sink: None,
+                activity_sink: None,
                 cancel_rx: None,
             },
             move |signal| {
@@ -4302,6 +4312,7 @@ printf '%s\\n' '{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\
                     heartbeat_interval: std::time::Duration::from_millis(25),
                     usage_sink: None,
                     file_sink: None,
+                    activity_sink: None,
                     cancel_rx: None,
                 },
                 move |_| {
@@ -4426,6 +4437,7 @@ done
                 heartbeat_interval: std::time::Duration::from_millis(20),
                 usage_sink: Some(Arc::clone(&usage_sink)),
                 file_sink: None,
+                activity_sink: None,
                 cancel_rx: None,
             },
             move |signal| signal_sink.lock().expect("signals").push(signal),
@@ -4526,6 +4538,7 @@ done
                 heartbeat_interval: std::time::Duration::from_millis(50),
                 usage_sink: None,
                 file_sink: None,
+                activity_sink: None,
                 cancel_rx: None,
             },
             |_| {},
@@ -4684,7 +4697,7 @@ done
             claude_ro
                 .args
                 .windows(2)
-                .any(|w| w == ["--tools", "Read,Grep,Glob"])
+                .any(|w| w == ["--tools", "Read,Grep,Glob,WebSearch,WebFetch"])
         );
 
         let claude_write = build_cli_turn_invocation(&CliTurnInvocationInput {
@@ -5197,6 +5210,7 @@ exit 0\n",
                     heartbeat_interval: std::time::Duration::from_millis(50),
                     usage_sink: None,
                     file_sink: None,
+                    activity_sink: None,
                     cancel_rx: None,
                 },
                 |_| {},
@@ -6773,7 +6787,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
                 claude_inv
                     .args
                     .windows(2)
-                    .any(|w| w == ["--tools", "Read,Grep,Glob"])
+                    .any(|w| w == ["--tools", "Read,Grep,Glob,WebSearch,WebFetch"])
             );
             let codex_inv = build_cli_turn_invocation(&CliTurnInvocationInput {
                 provider: "codex",

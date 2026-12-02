@@ -1190,6 +1190,8 @@ public struct ProjectSessionState: Sendable, Equatable {
     public var isFetching: Bool
     public var loadGeneration: Int
     public var isSending: Bool
+    public var sendingAttachmentCount: Int
+    public var liveProgressLabel: String?
     public var activeSendToken: Int?
     public var nextSendToken: Int
     public var errorMessage: String?
@@ -1205,6 +1207,8 @@ public struct ProjectSessionState: Sendable, Equatable {
         isFetching: Bool = false,
         loadGeneration: Int = 0,
         isSending: Bool = false,
+        sendingAttachmentCount: Int = 0,
+        liveProgressLabel: String? = nil,
         activeSendToken: Int? = nil,
         nextSendToken: Int = 0,
         errorMessage: String? = nil
@@ -1219,6 +1223,8 @@ public struct ProjectSessionState: Sendable, Equatable {
         self.isFetching = isFetching
         self.loadGeneration = loadGeneration
         self.isSending = isSending
+        self.sendingAttachmentCount = sendingAttachmentCount
+        self.liveProgressLabel = liveProgressLabel
         self.activeSendToken = activeSendToken
         self.nextSendToken = nextSendToken
         self.errorMessage = errorMessage
@@ -1237,6 +1243,8 @@ public enum ProjectSessionIntent: Sendable, Equatable {
     case sendMessage
     case messageSent(sessionId: String, sentText: String, sendToken: Int)
     case sendFailed(sessionId: String, message: String, sendToken: Int)
+    case realtimeProgress(label: String?)
+    case realtimeTerminal
 }
 
 public enum ProjectSessionEffect: Sendable, Equatable {
@@ -1295,6 +1303,8 @@ public struct ProjectSessionReducer: MviReducer {
                 next.selectedModel = nil
                 next.activeSendToken = nil
                 next.isSending = false
+                next.sendingAttachmentCount = 0
+                next.liveProgressLabel = nil
             } else {
                 if !projectName.isEmpty { next.projectName = projectName }
                 if let cachedSession { next.session = cachedSession }
@@ -1333,6 +1343,9 @@ public struct ProjectSessionReducer: MviReducer {
                 ? detail.session
                 : detail.session.withLinkedCardState(resolvedCardState)
             next.messages = detail.messages
+            if !(next.session?.isActiveTurn ?? false) {
+                next.liveProgressLabel = nil
+            }
             return ReduceResult(state: next)
 
         case .loadFailed(let message, let generation):
@@ -1370,6 +1383,7 @@ public struct ProjectSessionReducer: MviReducer {
             let token = next.nextSendToken
             next.activeSendToken = token
             next.isSending = true
+            next.sendingAttachmentCount = next.attachments.count
             next.errorMessage = nil
             return ReduceResult(
                 state: next,
@@ -1382,6 +1396,7 @@ public struct ProjectSessionReducer: MviReducer {
             }
             next.activeSendToken = nil
             next.isSending = false
+            next.sendingAttachmentCount = 0
             next.errorMessage = nil
             if next.composerText.trimmingCharacters(in: .whitespacesAndNewlines) == sentText {
                 next.composerText = ""
@@ -1397,8 +1412,22 @@ public struct ProjectSessionReducer: MviReducer {
             }
             next.activeSendToken = nil
             next.isSending = false
+            next.sendingAttachmentCount = 0
             next.errorMessage = message
             return ReduceResult(state: next)
+
+        case .realtimeProgress(let label):
+            if let label, !label.isEmpty {
+                next.liveProgressLabel = label
+            }
+            return ReduceResult(state: next)
+
+        case .realtimeTerminal:
+            next.liveProgressLabel = nil
+            guard !next.sessionId.isEmpty else { return ReduceResult(state: next) }
+            next.loadGeneration += 1
+            next.isFetching = true
+            return ReduceResult(state: next, effects: [.fetchSession(sessionId: next.sessionId, generation: next.loadGeneration)])
         }
     }
 }

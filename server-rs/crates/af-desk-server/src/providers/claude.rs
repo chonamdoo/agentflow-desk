@@ -116,9 +116,12 @@ impl ProviderAdapter for ClaudeAdapter {
 fn claude_tool_profile_args(profile: ToolProfile) -> Vec<String> {
     match profile {
         ToolProfile::NoTools => vec!["--tools".to_string(), String::new()],
-        ToolProfile::ReadOnlyExplorer => {
-            vec!["--tools".to_string(), "Read,Grep,Glob".to_string()]
-        }
+        ToolProfile::ReadOnlyExplorer => vec![
+            "--tools".to_string(),
+            "Read,Grep,Glob,WebSearch,WebFetch".to_string(),
+            "--allowedTools".to_string(),
+            "Read,Grep,Glob,WebSearch,WebFetch".to_string(),
+        ],
         ToolProfile::WriteWorker => Vec::new(),
     }
 }

@@ -38,6 +38,7 @@ data class ProjectSessionUiState(
     val selectedModel: ChatModelOption? = null,
     val isLoading: Boolean = false,
     val isSending: Boolean = false,
+    val sendingAttachmentCount: Int = 0,
     val liveProgressLabel: String? = null,
     val errorMessage: String? = null,
 )
@@ -219,7 +220,11 @@ class ProjectSessionViewModel internal constructor(
 
         val sendId = ++nextSendId
         activeSendId = sendId
-        mutableState.value = current.copy(isSending = true, errorMessage = null)
+        mutableState.value = current.copy(
+            isSending = true,
+            sendingAttachmentCount = sentAttachments.size,
+            errorMessage = null,
+        )
         viewModelScope.launch {
             repository.sendMessage(sentSessionId, sentText, current.selectedModel, sentAttachments)
                 .onSuccess {
@@ -232,6 +237,7 @@ class ProjectSessionViewModel internal constructor(
                             inputText = if (shouldClearInput) "" else latest.inputText,
                             attachments = latest.attachments.filterNot { it.id in sentIds }.toImmutableList(),
                             isSending = false,
+                            sendingAttachmentCount = 0,
                             errorMessage = null,
                         )
                         if (visibleSessionId == sentSessionId) {
@@ -246,6 +252,7 @@ class ProjectSessionViewModel internal constructor(
                         val msg = error.message ?: "메시지를 보내지 못했습니다"
                         mutableState.value = latest.copy(
                             isSending = false,
+                            sendingAttachmentCount = 0,
                             errorMessage = msg,
                         )
                         effectChannel.trySend(msg)

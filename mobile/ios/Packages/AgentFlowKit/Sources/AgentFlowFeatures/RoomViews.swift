@@ -314,6 +314,7 @@ public struct RoomDetailView: View {
     private let sessionScope: MobileScope?
     private let estopActive: Bool
 
+    @Environment(\.scenePhase) private var scenePhase
     @State private var editSheetPresented = false
     @FocusState private var composerFocused: Bool
 
@@ -400,6 +401,20 @@ public struct RoomDetailView: View {
                         .padding(.vertical, AgentFlowSpace.u6)
                 }
 
+                if state.isSending {
+                    let uploadLabel = state.sendingAttachmentCount > 0
+                        ? "파일 전송 중… (\(state.sendingAttachmentCount)개)"
+                        : "메시지 전송 중…"
+                    HStack(spacing: AgentFlowSpace.u2) {
+                        ProgressView()
+                        Text(uploadLabel)
+                            .font(AgentFlowFont.xxs)
+                            .foregroundStyle(palette.fg2)
+                    }
+                    .padding(AgentFlowSpace.u3)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .agentFlowCard()
+                }
                 if let progress = state.liveProgress {
                     TimelineView(.periodic(from: .now, by: 1)) { context in
                         let elapsed = state.progressStartedAt.map { max(0, context.date.timeIntervalSince($0)) } ?? 0
@@ -482,7 +497,9 @@ public struct RoomDetailView: View {
         .onAppear {
             store.send(.open(roomId: roomId))
         }
-        .task(id: roomId) {
+        .task(id: "\(roomId)-\(scenePhase == .active)") {
+            guard scenePhase == .active else { return }
+            store.send(.refresh)
             for await event in realtimeClient.streamRoomEvents(roomId: roomId) {
                 if Task.isCancelled { break }
                 store.send(.realtimeEvent(event, receivedAt: Date()))
