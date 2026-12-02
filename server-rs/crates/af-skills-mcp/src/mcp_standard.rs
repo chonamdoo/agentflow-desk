@@ -1,7 +1,8 @@
+use af_skill_bundle::store::SKILL_MD;
 use serde_json::{Map, Value, json};
 
 use crate::catalog::{
-    PublishedSkillEntry, RpcErr, SkillCatalog, parse_optional_cursor, skill_inline_payload_json,
+    PublishedSkillFile, RpcErr, SkillCatalog, parse_optional_cursor, skill_inline_payload_json,
     skill_summary_json,
 };
 
@@ -77,28 +78,33 @@ pub fn initialize_payload(
 
 /// Handles standard MCP `resources/list`.
 pub fn handle_resources_list(catalog: &SkillCatalog, params: &Value) -> Result<Value, RpcErr> {
-    resources_list_with(catalog, params, |entry| entry.uri.as_str())
+    resources_list_with(catalog, params, |file| file.uri.as_str())
 }
 
-/// Lists resources using the caller-selected URI for each published skill.
+/// Lists all locked resources across published skills using the caller-selected URI per file.
 pub fn resources_list_with(
     catalog: &SkillCatalog,
     params: &Value,
-    uri_of: fn(&PublishedSkillEntry) -> &str,
+    uri_of: fn(&PublishedSkillFile) -> &str,
 ) -> Result<Value, RpcErr> {
     let cursor = parse_optional_cursor(params)?;
-    let (entries, next_cursor) = catalog.paginate(cursor)?;
-    let resources: Vec<Value> = entries
+    let (items, next_cursor) = catalog.paginate_resources(cursor)?;
+    let resources: Vec<Value> = items
         .into_iter()
-        .map(|entry| {
-            json!({
-                "uri": uri_of(entry),
-                "name": format!("{}/SKILL.md", entry.name),
-                "description": entry.description,
-                "mimeType": "text/markdown",
-                "size": entry.byte_len,
-                "digest": entry.digest
-            })
+        .map(|(entry, file)| {
+            let mut obj = Map::new();
+            obj.insert("uri".to_string(), json!(uri_of(file)));
+            obj.insert(
+                "name".to_string(),
+                json!(format!("{}/{}", entry.name, file.rel_path)),
+            );
+            if file.rel_path == SKILL_MD {
+                obj.insert("description".to_string(), json!(entry.description));
+            }
+            obj.insert("mimeType".to_string(), json!(file.mime_type));
+            obj.insert("size".to_string(), json!(file.byte_len));
+            obj.insert("digest".to_string(), json!(file.digest));
+            Value::Object(obj)
         })
         .collect();
     let mut obj = Map::new();
@@ -122,15 +128,15 @@ pub fn handle_resources_read(catalog: &SkillCatalog, params: &Value) -> Result<V
             "Missing required string parameter 'uri'".to_string(),
         )
     })?;
-    let Some(entry) = catalog.get_by_uri(uri) else {
+    let Some(file) = catalog.get_file_by_uri(uri) else {
         return Err((-32602, format!("Unknown resource URI: {uri}")));
     };
     Ok(json!({
         "contents": [
             {
-                "uri": entry.uri,
-                "mimeType": "text/markdown",
-                "text": entry.raw_text
+                "uri": file.uri,
+                "mimeType": file.mime_type,
+                "text": file.raw_text
             }
         ]
     }))

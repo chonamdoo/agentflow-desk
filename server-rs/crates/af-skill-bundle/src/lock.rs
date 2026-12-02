@@ -5,8 +5,11 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 
 use crate::SkillBundleError;
-use crate::fs_no_follow::read_single_desk_skill_subpath_no_follow;
+use crate::fs_no_follow::read_desk_skill_tree_no_follow;
 use crate::skill_md::{is_valid_skill_name, parse_desk_skill_md};
+use crate::store::gate::{GateFile, enforce_publish_gate};
+use crate::store::paths::validate_rel_path;
+use crate::store::{MAX_FILES, MAX_TEXT_FILE_BYTES, MAX_TEXT_TOTAL_BYTES, SKILL_MD};
 use crate::tree::{compute_desk_tree_v1, sha256_lower_hex};
 
 /// Root lockfile structure matching `skills/skills.lock.json`.
@@ -222,20 +225,46 @@ pub(crate) fn validate_release_metadata(
             ),
         ));
     }
-    if release.files.len() != 1 || release.files[0].rel_path != "SKILL.md" {
+    if release.files.is_empty() || release.files.len() > MAX_FILES {
         return Err(SkillBundleError::rejected(
             "invalid_release_files",
             format!(
-                "Release {skill_id}@{} must declare strictly SKILL.md",
+                "Release {skill_id}@{} must declare 1..={MAX_FILES} files",
                 release.version
             ),
         ));
     }
-    if !is_lower_hex(&release.files[0].sha256, 64) {
+    let mut seen_paths = BTreeSet::new();
+    let mut has_skill_md = false;
+    for file in &release.files {
+        validate_rel_path(&file.rel_path)?;
+        if !seen_paths.insert(file.rel_path.as_str()) {
+            return Err(SkillBundleError::rejected(
+                "invalid_release_files",
+                format!(
+                    "Release {skill_id}@{} declares duplicate file '{}'",
+                    release.version, file.rel_path
+                ),
+            ));
+        }
+        if file.rel_path == SKILL_MD {
+            has_skill_md = true;
+        }
+        if !is_lower_hex(&file.sha256, 64) {
+            return Err(SkillBundleError::rejected(
+                "invalid_file_sha256",
+                format!(
+                    "Release {skill_id}@{} '{}' sha256 must be 64 lowercase hex chars",
+                    release.version, file.rel_path
+                ),
+            ));
+        }
+    }
+    if !has_skill_md {
         return Err(SkillBundleError::rejected(
-            "invalid_file_sha256",
+            "invalid_release_files",
             format!(
-                "Release {skill_id}@{} SKILL.md sha256 must be 64 lowercase hex chars",
+                "Release {skill_id}@{} must declare SKILL.md",
                 release.version
             ),
         ));
@@ -243,26 +272,98 @@ pub(crate) fn validate_release_metadata(
     Ok(())
 }
 
-/// Verifies raw `SKILL.md` bytes against a locked `SkillRelease` metadata record.
-pub fn verify_release_bytes(
+/// Verifies all raw files of a release against its locked `SkillRelease` metadata and publication gate.
+pub fn verify_release_files(
     skill_id: &str,
     release: &SkillRelease,
-    raw_bytes: &[u8],
+    files: &[(&str, &[u8])],
 ) -> Result<crate::skill_md::ParsedDeskSkillMd, SkillBundleError> {
     validate_release_metadata(skill_id, release)?;
-    let locked_file = &release.files[0];
-    let actual_bytes = raw_bytes.len() as u64;
-    let actual_sha = sha256_lower_hex(raw_bytes);
-    if actual_bytes != locked_file.bytes || actual_sha != locked_file.sha256 {
+
+    let mut provided: BTreeMap<&str, &[u8]> = BTreeMap::new();
+    for &(rel_path, bytes) in files {
+        if provided.insert(rel_path, bytes).is_some() {
+            return Err(SkillBundleError::rejected(
+                "unexpected_skill_files",
+                format!(
+                    "Release {skill_id}@{} received duplicate file '{rel_path}'",
+                    release.version
+                ),
+            ));
+        }
+    }
+
+    let declared: BTreeSet<&str> = release.files.iter().map(|f| f.rel_path.as_str()).collect();
+    for &rel_path in provided.keys() {
+        if !declared.contains(rel_path) {
+            return Err(SkillBundleError::rejected(
+                "unexpected_skill_files",
+                format!(
+                    "Unexpected file '{rel_path}' in desk skill release {skill_id}@{}",
+                    release.version
+                ),
+            ));
+        }
+    }
+
+    let mut tree_entries = Vec::with_capacity(release.files.len());
+    let mut gate_files = Vec::with_capacity(release.files.len());
+    let mut text_total = 0u64;
+
+    for locked_file in &release.files {
+        let Some(&raw_bytes) = provided.get(locked_file.rel_path.as_str()) else {
+            return Err(SkillBundleError::rejected(
+                "missing_skill_file",
+                format!(
+                    "Release {skill_id}@{} missing locked file '{}'",
+                    release.version, locked_file.rel_path
+                ),
+            ));
+        };
+        let actual_bytes = raw_bytes.len() as u64;
+        if actual_bytes > MAX_TEXT_FILE_BYTES {
+            return Err(SkillBundleError::rejected(
+                "text_file_too_large",
+                format!(
+                    "Release {skill_id}@{} file '{}' is {actual_bytes} bytes; the limit is {MAX_TEXT_FILE_BYTES}",
+                    release.version, locked_file.rel_path
+                ),
+            ));
+        }
+        text_total = text_total.saturating_add(actual_bytes);
+        let actual_sha = sha256_lower_hex(raw_bytes);
+        if actual_bytes != locked_file.bytes || actual_sha != locked_file.sha256 {
+            return Err(SkillBundleError::rejected(
+                "file_digest_mismatch",
+                format!(
+                    "Release {skill_id}@{} '{}' mismatch: locked ({}, {}), got ({}, {})",
+                    release.version,
+                    locked_file.rel_path,
+                    locked_file.bytes,
+                    locked_file.sha256,
+                    actual_bytes,
+                    actual_sha
+                ),
+            ));
+        }
+        tree_entries.push((locked_file.rel_path.clone(), actual_bytes, actual_sha));
+        gate_files.push(GateFile {
+            path: locked_file.rel_path.as_str(),
+            bytes: raw_bytes,
+        });
+    }
+
+    if text_total > MAX_TEXT_TOTAL_BYTES {
         return Err(SkillBundleError::rejected(
-            "file_digest_mismatch",
+            "skill_text_too_large",
             format!(
-                "Release {skill_id}@{} SKILL.md mismatch: locked ({}, {}), got ({}, {})",
-                release.version, locked_file.bytes, locked_file.sha256, actual_bytes, actual_sha
+                "Release {skill_id}@{} text files total {text_total} bytes; the limit is {MAX_TEXT_TOTAL_BYTES}",
+                release.version
             ),
         ));
     }
-    let tree_sha = compute_desk_tree_v1(&[("SKILL.md".to_string(), actual_bytes, actual_sha)]);
+
+    let tree_sha = compute_desk_tree_v1(&tree_entries);
     if tree_sha != release.tree.sha256 {
         return Err(SkillBundleError::rejected(
             "tree_digest_mismatch",
@@ -272,7 +373,16 @@ pub fn verify_release_bytes(
             ),
         ));
     }
-    let parsed = parse_desk_skill_md(raw_bytes)?;
+
+    enforce_publish_gate(skill_id, &gate_files)?;
+
+    let skill_md_bytes = provided.get(SKILL_MD).copied().ok_or_else(|| {
+        SkillBundleError::rejected(
+            "missing_skill_file",
+            format!("Release {skill_id}@{} missing SKILL.md", release.version),
+        )
+    })?;
+    let parsed = parse_desk_skill_md(skill_md_bytes)?;
     if parsed.name != skill_id {
         return Err(SkillBundleError::rejected(
             "skill_name_mismatch",
@@ -314,6 +424,15 @@ pub fn verify_release_bytes(
         ));
     }
     Ok(parsed)
+}
+
+/// Verifies raw `SKILL.md` bytes against a single-file locked `SkillRelease` metadata record.
+pub fn verify_release_bytes(
+    skill_id: &str,
+    release: &SkillRelease,
+    raw_bytes: &[u8],
+) -> Result<crate::skill_md::ParsedDeskSkillMd, SkillBundleError> {
+    verify_release_files(skill_id, release, &[(SKILL_MD, raw_bytes)])
 }
 
 /// Checks immutability of previously reviewed releases when `--base-lock` is provided.
@@ -371,9 +490,12 @@ pub fn verify_lock_against_repo(
     }
     for entry in &lock.skills {
         for release in &entry.releases {
-            let raw_bytes =
-                read_single_desk_skill_subpath_no_follow(repo_root, &release.source.path)?;
-            let _ = verify_release_bytes(&entry.id, release, &raw_bytes)?;
+            let tree_files = read_desk_skill_tree_no_follow(repo_root, &release.source.path)?;
+            let borrowed: Vec<(&str, &[u8])> = tree_files
+                .iter()
+                .map(|(path, bytes)| (path.as_str(), bytes.as_slice()))
+                .collect();
+            let _ = verify_release_files(&entry.id, release, &borrowed)?;
         }
     }
     Ok(())
