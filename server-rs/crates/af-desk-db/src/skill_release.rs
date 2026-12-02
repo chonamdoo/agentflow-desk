@@ -3,7 +3,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use af_skill_bundle::fs_no_follow::{
-    read_desk_skill_dir_tree_no_follow, write_skill_file_no_follow,
+    MAX_DESK_SKILL_MD_BYTES, read_desk_skill_dir_tree_no_follow, read_regular_file_no_follow,
+    write_skill_file_no_follow,
 };
 use af_skill_bundle::lock::verify_release_files;
 use af_skill_bundle::registry::{ReviewedRelease, find_reviewed_release, reviewed_releases};
@@ -373,12 +374,13 @@ impl DeskDb {
                 message: e.to_string(),
             })?;
         for &(rel_path, bytes) in &reviewed.files {
-            let text = std::str::from_utf8(bytes).map_err(|_| DbError::InvalidInput {
+            std::str::from_utf8(bytes).map_err(|_| DbError::InvalidInput {
                 code: "invalid_skill_markdown",
                 message: format!("{rel_path} must be UTF-8"),
             })?;
-            inspect_text_clean(text)?;
         }
+        inspect_text_clean(&parsed.name)?;
+        inspect_text_clean(&parsed.description)?;
 
         let bot = self.get_bot(bot_id)?;
         let bid = bot
@@ -675,9 +677,36 @@ impl DeskDb {
 
         let _ = matched.git_commit;
         let skill_dir = bots_root.join(&bid).join("skills").join(&matched.skill_id);
-        let disk_tree = match read_desk_skill_dir_tree_no_follow(&skill_dir) {
-            Ok(files) => files,
-            Err(af_skill_bundle::SkillBundleError::Io(_)) => {
+        let is_reviewed_pin = reviewed_releases().is_ok_and(|releases| {
+            releases.iter().any(|rel| {
+                rel.id == matched.skill_id && rel.release.tree.sha256 == matched.tree_sha256
+            })
+        });
+
+        let (raw_bytes, release_binding) = if is_reviewed_pin {
+            let disk_tree = match read_desk_skill_dir_tree_no_follow(&skill_dir) {
+                Ok(files) => files,
+                Err(af_skill_bundle::SkillBundleError::Io(_)) => {
+                    return Err(DbError::Conflict {
+                        code: "skill_instructions_unavailable",
+                        message: format!(
+                            "Skill instructions missing on disk for pinned skill '{}'",
+                            matched.skill_id
+                        ),
+                    });
+                }
+                Err(err) => {
+                    return Err(DbError::Forbidden {
+                        code: "skill_instructions_unavailable",
+                        message: err.to_string(),
+                    });
+                }
+            };
+            let Some(skill_md_bytes) = disk_tree
+                .iter()
+                .find(|(path, _)| path == SKILL_MD)
+                .map(|(_, bytes)| bytes.clone())
+            else {
                 return Err(DbError::Conflict {
                     code: "skill_instructions_unavailable",
                     message: format!(
@@ -685,39 +714,13 @@ impl DeskDb {
                         matched.skill_id
                     ),
                 });
-            }
-            Err(err) => {
-                return Err(DbError::Forbidden {
-                    code: "skill_instructions_unavailable",
-                    message: err.to_string(),
-                });
-            }
-        };
-        let Some(raw_bytes) = disk_tree
-            .iter()
-            .find(|(path, _)| path == SKILL_MD)
-            .map(|(_, bytes)| bytes.as_slice())
-        else {
-            return Err(DbError::Conflict {
-                code: "skill_instructions_unavailable",
-                message: format!(
-                    "Skill instructions missing on disk for pinned skill '{}'",
-                    matched.skill_id
-                ),
-            });
-        };
-
-        let tree_entries: Vec<(String, u64, String)> = disk_tree
-            .iter()
-            .map(|(path, bytes)| (path.clone(), bytes.len() as u64, sha256_lower_hex(bytes)))
-            .collect();
-        let desk_tree = compute_desk_tree_v1(&tree_entries);
-        if desk_tree != matched.tree_sha256 {
-            let legacy_matches = matched.skill_id != "qa-summary"
-                && compute_skill_tree_sha256(&skill_dir)
-                    .map(|(legacy_sha, _)| legacy_sha == matched.tree_sha256)
-                    .unwrap_or(false);
-            if !legacy_matches {
+            };
+            let tree_entries: Vec<(String, u64, String)> = disk_tree
+                .iter()
+                .map(|(path, bytes)| (path.clone(), bytes.len() as u64, sha256_lower_hex(bytes)))
+                .collect();
+            let desk_tree = compute_desk_tree_v1(&tree_entries);
+            if desk_tree != matched.tree_sha256 {
                 return Err(DbError::Conflict {
                     code: "skill_pin_mismatch",
                     message: format!(
@@ -726,25 +729,68 @@ impl DeskDb {
                     ),
                 });
             }
-        }
+            let borrowed_files: Vec<(&str, &[u8])> = disk_tree
+                .iter()
+                .map(|(path, bytes)| (path.as_str(), bytes.as_slice()))
+                .collect();
+            let binding = verify_desk_release_binding_files(
+                &matched.skill_id,
+                matched.version.as_deref(),
+                &matched.tree_sha256,
+                &matched.allowed_tools,
+                &borrowed_files,
+            );
+            (skill_md_bytes, binding)
+        } else {
+            let skill_md_bytes =
+                match read_regular_file_no_follow(&skill_dir, SKILL_MD, MAX_DESK_SKILL_MD_BYTES) {
+                    Ok(bytes) => bytes,
+                    Err(af_skill_bundle::SkillBundleError::Io(_)) => {
+                        return Err(DbError::Conflict {
+                            code: "skill_instructions_unavailable",
+                            message: format!(
+                                "Skill instructions missing on disk for pinned skill '{}'",
+                                matched.skill_id
+                            ),
+                        });
+                    }
+                    Err(err) => {
+                        return Err(DbError::Forbidden {
+                            code: "skill_instructions_unavailable",
+                            message: err.to_string(),
+                        });
+                    }
+                };
+            let file_sha = sha256_lower_hex(&skill_md_bytes);
+            let desk_tree = compute_desk_tree_v1(&[(
+                SKILL_MD.to_string(),
+                skill_md_bytes.len() as u64,
+                file_sha,
+            )]);
+            if desk_tree != matched.tree_sha256 {
+                let legacy_matches = matched.skill_id != "qa-summary"
+                    && compute_skill_tree_sha256(&skill_dir)
+                        .map(|(legacy_sha, _)| legacy_sha == matched.tree_sha256)
+                        .unwrap_or(false);
+                if !legacy_matches {
+                    return Err(DbError::Conflict {
+                        code: "skill_pin_mismatch",
+                        message: format!(
+                            "Pinned treeSha256 {} does not match on-disk bytes ({desk_tree})",
+                            matched.tree_sha256
+                        ),
+                    });
+                }
+            }
+            (skill_md_bytes, None)
+        };
 
-        let borrowed_files: Vec<(&str, &[u8])> = disk_tree
-            .iter()
-            .map(|(path, bytes)| (path.as_str(), bytes.as_slice()))
-            .collect();
-        let release_binding = verify_desk_release_binding_files(
-            &matched.skill_id,
-            matched.version.as_deref(),
-            &matched.tree_sha256,
-            &matched.allowed_tools,
-            &borrowed_files,
-        );
         let instructions_md = if let Some(ref binding) = release_binding {
             binding.instructions_md.clone()
-        } else if let Ok(parsed) = parse_desk_skill_md(raw_bytes) {
+        } else if let Ok(parsed) = parse_desk_skill_md(&raw_bytes) {
             parsed.instructions_md
         } else {
-            extract_fallback_instructions(raw_bytes)?
+            extract_fallback_instructions(&raw_bytes)?
         };
 
         Ok(ResolvedBotSkill {

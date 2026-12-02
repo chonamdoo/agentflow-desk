@@ -714,3 +714,94 @@ fn multi_file_desk_skill_release_pins_resolves_and_rejects_companion_tamper() {
 
     let _ = fs::remove_dir_all(&bots_root);
 }
+
+#[test]
+fn legacy_promoted_skill_with_dotfile_and_large_asset_resolves_cleanly() {
+    let db = open_db();
+    seed_project_and_bot(&db);
+    let bots_root = temp_bots_root("legacy-dotfile-asset");
+
+    let skill_dir = bots_root.join("bot-qa/skills/legacy-diagram");
+    fs::create_dir_all(skill_dir.join("assets")).expect("mkdir assets");
+    fs::write(
+        skill_dir.join("SKILL.md"),
+        "---\nname: legacy-diagram\ndescription: Legacy promoted skill with dotfile and large asset.\n---\n\n# Legacy Diagram\n",
+    )
+    .expect("write SKILL.md");
+    fs::write(skill_dir.join(".editorconfig"), "root = true\n").expect("write dotfile");
+    fs::write(
+        skill_dir.join("assets/diagram.png"),
+        vec![0x89u8; 150 * 1024],
+    )
+    .expect("write 150KiB asset");
+
+    let (legacy_tree, _) =
+        af_desk_db::bot_home_skills::compute_skill_tree_sha256(&skill_dir).expect("legacy tree");
+    db.pin_bot_skill(PinBotSkillInput {
+        bot_id: "bot-qa",
+        skill_id: "legacy-diagram",
+        git_commit: &"b".repeat(40),
+        tree_sha256: &legacy_tree,
+        name: "legacy-diagram",
+        description: "Legacy promoted skill",
+        triggers: &[],
+        allowed_tools: &[],
+        version: Some("1.0.0"),
+        manifest: &json!([]),
+        instructions_bytes: 16,
+        origin: "imported",
+    })
+    .expect("pin legacy skill");
+
+    let resolved = db
+        .resolve_pinned_bot_skill_for_turn("bot-qa", &bots_root, "legacy-diagram")
+        .expect("legacy skill with dotfile and 150KiB asset resolves cleanly");
+    assert_eq!(resolved.skill_id, "legacy-diagram");
+    assert_eq!(resolved.tree_sha256, legacy_tree);
+    assert!(resolved.release_binding.is_none());
+    assert!(resolved.instructions_md.contains("# Legacy Diagram"));
+
+    let _ = fs::remove_dir_all(&bots_root);
+}
+
+#[test]
+fn all_72_reviewed_desk_releases_install_and_resolve_via_bot_pin() {
+    let db = open_db();
+    seed_project_and_bot(&db);
+    let bots_root = temp_bots_root("all-72-bot-pins");
+
+    let releases = reviewed_releases().expect("reviewed releases");
+    assert!(releases.len() >= 72);
+    for rel in releases {
+        let installed = db
+            .install_bot_skill_release(
+                "bot-qa",
+                &bots_root,
+                &rel.id,
+                &rel.release.version,
+                &rel.release.tree.sha256,
+            )
+            .unwrap_or_else(|err| {
+                panic!(
+                    "install_bot_skill_release failed for {}@{}: {err:?}",
+                    rel.id, rel.release.version
+                )
+            });
+        assert_eq!(installed["ok"], true);
+        let resolved = db
+            .resolve_pinned_bot_skill_for_turn("bot-qa", &bots_root, &rel.id)
+            .unwrap_or_else(|err| {
+                panic!(
+                    "resolve_pinned_bot_skill_for_turn failed for {}@{}: {err:?}",
+                    rel.id, rel.release.version
+                )
+            });
+        let binding = resolved
+            .release_binding
+            .unwrap_or_else(|| panic!("missing verified release binding for {}", rel.id));
+        assert_eq!(binding.skill_id, rel.id);
+        assert_eq!(binding.tree_sha256, rel.release.tree.sha256);
+    }
+
+    let _ = fs::remove_dir_all(&bots_root);
+}
