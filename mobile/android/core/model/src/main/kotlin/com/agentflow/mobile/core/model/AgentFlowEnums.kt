@@ -39,13 +39,13 @@ enum class CardState(
     WORKING("실행 중", CardGlyph.OPEN_ARC, StatusTone.RUNNING),
     NEEDS_YOU("확인 필요", CardGlyph.EXCLAMATION_CIRCLE, StatusTone.NEEDS),
     BLOCKED("막힘", CardGlyph.HORIZONTAL_BAR_CIRCLE, StatusTone.FAILED),
-    PAUSED("멈춤", CardGlyph.DOUBLE_VERTICAL_BAR, StatusTone.IDLE),
+    PAUSED("멈춤", CardGlyph.DOUBLE_VERTICAL_BAR, StatusTone.FAILED),
     READY_TO_MERGE("머지 준비", CardGlyph.CHECK_CIRCLE, StatusTone.DONE),
     PR_OPEN("PR 열림", CardGlyph.BRANCH_LINE, StatusTone.HUMAN),
     MERGED("머지됨", CardGlyph.MERGE_ARROW, StatusTone.MERGED),
     ABORTING("중단 처리 중", CardGlyph.DASHED_CIRCLE, StatusTone.REFUSAL),
     CANCELLED("취소됨", CardGlyph.CROSS_CIRCLE, StatusTone.IDLE),
-    IDLE("준비됨", CardGlyph.SOLID_DOT, StatusTone.IDLE),
+    IDLE("준비됨", CardGlyph.SOLID_DOT, StatusTone.DONE),
 }
 
 @Serializable
@@ -71,11 +71,11 @@ enum class BotCharacterState(val labelKo: String, val tone: StatusTone) {
     NEEDS_YOU("확인 필요", StatusTone.NEEDS),
     BLOCKED("막힘", StatusTone.FAILED),
     HUMAN_CONTROL("사람이 조작 중 · 봇 관측 차단", StatusTone.HUMAN),
-    PAUSED("멈춤", StatusTone.IDLE),
+    PAUSED("멈춤", StatusTone.FAILED),
     READY_TO_MERGE("머지 준비", StatusTone.DONE),
     CANCELLED("종료됨", StatusTone.IDLE),
     ESTOPPED("전체 봇 멈춤", StatusTone.FAILED),
-    IDLE("준비됨", StatusTone.IDLE),
+    IDLE("준비됨", StatusTone.DONE),
 }
 
 enum class ApprovalMode(val labelKo: String, val descriptionKo: String) {

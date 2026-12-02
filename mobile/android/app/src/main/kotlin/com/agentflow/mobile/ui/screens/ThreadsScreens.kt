@@ -1110,7 +1110,7 @@ private fun BotThreadHeader(
             when (connectionStatus) {
                 AgUiConnectionStatus.LIVE -> StatusPill("실시간", StatusTone.DONE)
                 AgUiConnectionStatus.RECONNECTING -> StatusPill("다시 연결 중…", StatusTone.NEEDS)
-                AgUiConnectionStatus.FAILED -> StatusPill("연결 끊김", StatusTone.REFUSAL)
+                AgUiConnectionStatus.FAILED -> StatusPill("연결 끊김", StatusTone.FAILED)
                 AgUiConnectionStatus.CONNECTING -> StatusPill("연결 중", tokens.fg3)
                 AgUiConnectionStatus.IDLE -> StatusPill("대기", tokens.fg3)
             }
@@ -2063,7 +2063,7 @@ private fun BotAutomationRowCard(
             }
             StatusPill(
                 text = if (automation.enabled) "켜짐" else "멈춤",
-                tone = if (automation.enabled) StatusTone.DONE else StatusTone.IDLE,
+                tone = if (automation.enabled) StatusTone.DONE else StatusTone.FAILED,
             )
         }
     }

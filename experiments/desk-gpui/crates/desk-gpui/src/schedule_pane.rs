@@ -273,7 +273,7 @@ pub fn occurrence_status_spec(status: &str) -> (&'static str, &'static str, Stat
         "completed" | "done" | "succeeded" => ("✓", "완료", StatusTone::Done),
         "running" | "active" => ("●", "실행 중", StatusTone::Running),
         "failed" | "error" => ("✕", "실패", StatusTone::Failed),
-        "paused" => ("⏸", "일시정지", StatusTone::Idle),
+        "paused" => ("⏸", "일시정지", StatusTone::Failed),
         _ => ("◷", "예정", StatusTone::Needs),
     }
 }

@@ -29,6 +29,7 @@ import com.agentflow.mobile.core.model.BotToolActivity
 import com.agentflow.mobile.core.model.BotToolActivityKind
 import com.agentflow.mobile.core.model.BotToolEventInput
 import com.agentflow.mobile.core.model.CardState
+import com.agentflow.mobile.core.model.StatusTone
 import com.agentflow.mobile.core.model.ConnectorHealthSummary
 import com.agentflow.mobile.core.model.DeskRealtimeEvent
 import com.agentflow.mobile.core.model.DeskSnapshot
@@ -577,10 +578,13 @@ class MobileParityViewModelsAndWorkingCardTest {
         assertEquals(listOf("bot-a", "bot-b", "bot-c"), lastUpdatedMembers)
         assertEquals(3, vm.state.value.room!!.members.size)
 
+        assertEquals(StatusTone.DONE, vm.state.value.room!!.stateTone)
+
         vm.stopRoom("owner_stopped")
         runCurrent()
         assertTrue(stopRequested)
         assertTrue(vm.state.value.room!!.isHalted)
+        assertEquals(StatusTone.FAILED, vm.state.value.room!!.stateTone)
         assertFalse(vm.state.value.room!!.canSendMessage)
     }
 

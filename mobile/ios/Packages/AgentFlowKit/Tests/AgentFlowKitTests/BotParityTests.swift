@@ -547,4 +547,31 @@ final class BotParityTests: XCTestCase {
         let wfLoaded = reducer.reduce(state: toggledRoutine.state, intent: .workflowsLoaded([waitingRun]))
         XCTAssertEqual(wfLoaded.effects, [.fetchWorkflowHandoffs(runId: "wfr_1")])
     }
+
+    func testUnifiedStatusTonesForBotsRoomsAndRoutines() {
+        XCTAssertEqual(CardState.idle.tone, .done)
+        XCTAssertEqual(CardState.paused.tone, .failed)
+        XCTAssertEqual(BotCharacterState.idle.tone, .done)
+        XCTAssertEqual(BotCharacterState.paused.tone, .failed)
+        XCTAssertEqual(BotCharacterState.estopped.tone, .failed)
+
+        let readyRoom = RoomSummary(id: "r1", name: "회의", mode: "pipeline", state: "IDLE", memberCount: 2, maxHops: 6)
+        let haltedRoom = RoomSummary(id: "r2", name: "멈춤", mode: "pipeline", state: "HALTED", memberCount: 2, maxHops: 6)
+        let pausedRoom = RoomSummary(id: "r3", name: "일시멈춤", mode: "pipeline", state: "PAUSED", memberCount: 2, maxHops: 6)
+        let archivedRoom = RoomSummary(id: "r4", name: "보관", mode: "pipeline", state: "ARCHIVED", memberCount: 2, maxHops: 6)
+        XCTAssertEqual(readyRoom.statusTone, .done)
+        XCTAssertEqual(haltedRoom.statusTone, .failed)
+        XCTAssertEqual(pausedRoom.statusTone, .failed)
+        XCTAssertEqual(archivedRoom.statusTone, .idle)
+
+        let pausedRoutine = BotRoutineSummary(routineId: "rt-p", title: "루틴", state: "paused", watchDisabled: true)
+        let activeRoutine = BotRoutineSummary(routineId: "rt-a", title: "루틴", state: "active", watchDisabled: false)
+        XCTAssertEqual(pausedRoutine.statusTone, .failed)
+        XCTAssertEqual(activeRoutine.statusTone, .done)
+
+        let offAutomation = BotAutomationSummary(id: "a1", name: "자동화", enabled: false)
+        let onAutomation = BotAutomationSummary(id: "a2", name: "자동화", enabled: true)
+        XCTAssertEqual(offAutomation.stateTone, .failed)
+        XCTAssertEqual(onAutomation.stateTone, .done)
+    }
 }

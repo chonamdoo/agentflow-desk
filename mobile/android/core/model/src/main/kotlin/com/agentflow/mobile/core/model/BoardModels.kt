@@ -142,7 +142,7 @@ data class RoomSummary(
 
     val isHalted: Boolean
         get() = chainStatus.equals("halted", ignoreCase = true) ||
-            state.uppercase() in setOf("HALTED_LOOP", "HALTED_BUDGET", "ESTOPPED", "HALTED")
+            state.uppercase() in setOf("HALTED_LOOP", "HALTED_BUDGET", "ESTOPPED", "HALTED", "STOPPED", "PAUSED")
 
     val isArchived: Boolean
         get() = chainStatus.equals("archived", ignoreCase = true) ||
@@ -167,15 +167,14 @@ data class RoomSummary(
             isCompleted -> "완료"
             isHalted -> "멈춤"
             isArchived -> "보관됨"
-            else -> "대기"
+            else -> "준비됨"
         }
 
     val stateTone: StatusTone
         get() = when {
-            isRunning -> StatusTone.RUNNING
-            isCompleted -> StatusTone.DONE
-            isHalted -> StatusTone.NEEDS
-            else -> StatusTone.IDLE
+            isHalted -> StatusTone.FAILED
+            isArchived -> StatusTone.IDLE
+            else -> StatusTone.DONE
         }
 
     val detailLine: String

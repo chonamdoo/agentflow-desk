@@ -117,9 +117,9 @@ pub fn connector_state_badge(state: ExternalConnectorState) -> (&'static str, St
     match state {
         ExternalConnectorState::Connected => ("연결됨", StatusTone::Done),
         ExternalConnectorState::Reconnecting => ("다시 연결 중", StatusTone::Needs),
-        ExternalConnectorState::Paused => ("일시 중지", StatusTone::Refusal),
+        ExternalConnectorState::Paused => ("일시 중지", StatusTone::Failed),
         ExternalConnectorState::Error => ("오류", StatusTone::Failed),
-        ExternalConnectorState::Disconnected => ("미연결", StatusTone::Refusal),
+        ExternalConnectorState::Disconnected => ("미연결", StatusTone::Idle),
     }
 }
 

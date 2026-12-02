@@ -2751,7 +2751,7 @@ impl SettingsPane {
                 .child(if gh_connected {
                     status_pill(palette, "●", "연결됨", StatusTone::Done)
                 } else {
-                    status_pill(palette, "○", "미연결", StatusTone::Needs)
+                    status_pill(palette, "○", "미연결", StatusTone::Idle)
                 })
                 .child(Self::render_action_button(
                     "settings-github-refresh",

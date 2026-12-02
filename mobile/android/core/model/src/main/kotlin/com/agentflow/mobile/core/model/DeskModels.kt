@@ -172,7 +172,7 @@ enum class ExternalConnectorState(
 ) {
     CONNECTED("connected", "연결됨", StatusTone.DONE),
     RECONNECTING("reconnecting", "다시 연결 중…", StatusTone.NEEDS),
-    PAUSED("paused", "일시 멈춤", StatusTone.IDLE),
+    PAUSED("paused", "일시 멈춤", StatusTone.FAILED),
     DISCONNECTED("disconnected", "미연결", StatusTone.IDLE),
     ERROR("error", "오류", StatusTone.FAILED);
 
@@ -252,7 +252,7 @@ data class BotRoutineSummary(
 
     val statusTone: StatusTone
         get() = when {
-            paused || state.equals("paused", ignoreCase = true) -> StatusTone.IDLE
+            paused || state.equals("paused", ignoreCase = true) -> StatusTone.FAILED
             state.equals("needs_you", ignoreCase = true) || !needsYouCardId.isNullOrBlank() -> StatusTone.NEEDS
             else -> StatusTone.DONE
         }

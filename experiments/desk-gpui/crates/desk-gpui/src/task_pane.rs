@@ -252,12 +252,12 @@ pub fn bot_live_status_badge(bot: &BotSidebarItem) -> Option<ProjectLiveBadge> {
     if bot.paused {
         return Some(ProjectLiveBadge {
             label: with_perm("멈춤"),
-            tone: StatusTone::Refusal,
+            tone: StatusTone::Failed,
         });
     }
     suffix.map(|p| ProjectLiveBadge {
         label: p.to_string(),
-        tone: StatusTone::Idle,
+        tone: StatusTone::Done,
     })
 }
 
@@ -325,10 +325,22 @@ pub fn room_live_status_badge(room: &RoomSidebarItem) -> ProjectLiveBadge {
             tone: StatusTone::Failed,
         };
     }
+    if matches!(state_upper.as_str(), "HALTED" | "STOPPED" | "PAUSED") {
+        return ProjectLiveBadge {
+            label: "멈춤".to_string(),
+            tone: StatusTone::Failed,
+        };
+    }
+    if state_upper == "ARCHIVED" {
+        return ProjectLiveBadge {
+            label: "보관됨".to_string(),
+            tone: StatusTone::Idle,
+        };
+    }
     if state_upper == "AWAITING_OWNER" {
         return ProjectLiveBadge {
             label: "확인 대기".to_string(),
-            tone: StatusTone::Needs,
+            tone: StatusTone::Done,
         };
     }
     if state_upper == "COMPLETED" {
@@ -337,31 +349,17 @@ pub fn room_live_status_badge(room: &RoomSidebarItem) -> ProjectLiveBadge {
             tone: StatusTone::Done,
         };
     }
-    if state_upper == "HALTED" {
-        return ProjectLiveBadge {
-            label: "멈춤".to_string(),
-            tone: StatusTone::Refusal,
-        };
-    }
     if room.mode.trim().eq_ignore_ascii_case("standup") {
         let done = (room.standup_next_index as usize).min(room.member_count);
         return ProjectLiveBadge {
             label: format!("{done}/{}", room.member_count),
-            tone: if state_upper == "IDLE" {
-                StatusTone::Idle
-            } else {
-                StatusTone::Running
-            },
+            tone: StatusTone::Done,
         };
     }
     let cap = if room.max_hops == 0 { 6 } else { room.max_hops };
     ProjectLiveBadge {
         label: format!("{}/{cap}", room.hop_count),
-        tone: if state_upper == "IDLE" {
-            StatusTone::Idle
-        } else {
-            StatusTone::Running
-        },
+        tone: StatusTone::Done,
     }
 }
 
@@ -1092,12 +1090,12 @@ fn session_status_spec(status: &str) -> StatusBadgeSpec {
         "paused" => StatusBadgeSpec {
             glyph: "⏸",
             label: "멈춤",
-            tone: StatusTone::Idle,
+            tone: StatusTone::Failed,
         },
         "stopped" | "closed" | "aborted" | "cancelled" | "interrupted" => StatusBadgeSpec {
             glyph: "✕",
             label: "종료됨",
-            tone: StatusTone::Refusal,
+            tone: StatusTone::Failed,
         },
         _ => StatusBadgeSpec {
             glyph: "●",
@@ -1737,7 +1735,7 @@ impl Render for TaskListPane {
                         live_badge
                             .as_ref()
                             .map(|b| b.tone)
-                            .unwrap_or(StatusTone::Idle),
+                            .unwrap_or(StatusTone::Done),
                     ),
                 );
                 flat_nav = flat_nav.child(render_sidebar_bot_row(
@@ -1968,7 +1966,7 @@ fn render_sidebar_room_row(
         .collect();
     let pip_hex = matches!(
         badge.tone,
-        StatusTone::Running | StatusTone::Needs | StatusTone::Failed
+        StatusTone::Running | StatusTone::Needs | StatusTone::Done | StatusTone::Failed
     )
     .then(|| palette.tone_hex(badge.tone));
     div()
@@ -3051,7 +3049,7 @@ mod tests {
         };
         assert_eq!(
             bot_live_status_badge(&mixed_bot).map(|b| (b.label, b.tone)),
-            Some(("맡김".to_string(), StatusTone::Idle))
+            Some(("맡김".to_string(), StatusTone::Done))
         );
 
         assert!(!should_show_sidebar_rooms(&[]));
@@ -3066,9 +3064,14 @@ mod tests {
             second_bot.clone()
         ]));
         let paused_bot = BotSidebarItem {
+            working: false,
             paused: true,
             ..second_bot
         };
+        assert_eq!(
+            bot_live_status_badge(&paused_bot).map(|b| b.tone),
+            Some(StatusTone::Failed)
+        );
         assert!(!should_show_create_group_room_button(&[bot, paused_bot]));
 
         let pipe_room = RoomSidebarItem {
@@ -3088,6 +3091,22 @@ mod tests {
         };
         assert!(should_show_sidebar_rooms(std::slice::from_ref(&pipe_room)));
         assert_eq!(room_live_status_badge(&pipe_room).label, "2/6");
+        assert_eq!(room_live_status_badge(&pipe_room).tone, StatusTone::Done);
+
+        let idle_room = RoomSidebarItem {
+            state: "IDLE".into(),
+            ..pipe_room.clone()
+        };
+        assert_eq!(room_live_status_badge(&idle_room).tone, StatusTone::Done);
+
+        let stopped_room = RoomSidebarItem {
+            state: "HALTED".into(),
+            ..pipe_room.clone()
+        };
+        assert_eq!(
+            room_live_status_badge(&stopped_room).tone,
+            StatusTone::Failed
+        );
 
         let halted_room = RoomSidebarItem {
             state: "HALTED_LOOP".into(),
@@ -3114,7 +3133,7 @@ mod tests {
         };
         assert_eq!(
             room_live_status_badge(&awaiting_room).tone,
-            StatusTone::Needs
+            StatusTone::Done
         );
     }
 

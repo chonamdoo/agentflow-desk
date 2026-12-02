@@ -741,7 +741,7 @@ public struct BotRoutineSummary: Identifiable, Codable, Sendable, Equatable, Has
         if state.lowercased() == "needs_you" || needsYouCardId != nil {
             return .needs
         }
-        return isPaused ? .idle : .done
+        return isPaused ? .failed : .done
     }
 
     public func withPaused(_ paused: Bool, state nextState: String? = nil) -> BotRoutineSummary {
@@ -973,8 +973,8 @@ public struct ConnectorHealthSummary: Identifiable, Codable, Sendable, Equatable
         switch state.lowercased() {
         case "connected": return .done
         case "reconnecting": return .needs
-        case "paused", "disconnected": return .idle
-        case "error": return .failed
+        case "paused", "error": return .failed
+        case "disconnected": return .idle
         default: return .idle
         }
     }
@@ -1339,8 +1339,15 @@ public struct BotIntegrationItem: Identifiable, Codable, Sendable, Equatable, Ha
         let lower = state.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         if isConnected { return .done }
         if lower == "connect_on_send" { return .needs }
-        if lower == "error" || lower == "failed" { return .failed }
+        if matchesStoppedOrError(lower) { return .failed }
         return .idle
+    }
+
+    private func matchesStoppedOrError(_ lower: String) -> Bool {
+        lower == "error"
+            || lower == "failed"
+            || lower == "paused"
+            || lower == "disabled"
     }
 }
 
@@ -1374,6 +1381,6 @@ public struct BotAutomationSummary: Identifiable, Codable, Sendable, Equatable, 
     }
 
     public var stateTone: StatusTone {
-        enabled ? .done : .idle
+        enabled ? .done : .failed
     }
 }

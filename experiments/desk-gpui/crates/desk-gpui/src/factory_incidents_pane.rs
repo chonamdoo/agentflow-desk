@@ -132,8 +132,8 @@ pub fn factory_loop_state_badge(state: Option<&str>) -> (&'static str, StatusTon
         Some("verifying") => ("검증 중", StatusTone::Running),
         Some("draining") => ("남은 작업 처리 중", StatusTone::Needs),
         Some("stopped") => ("중지됨", StatusTone::Failed),
-        Some("paused") => ("일시정지", StatusTone::Needs),
-        Some("idle") => ("쉬는 중", StatusTone::Idle),
+        Some("paused") => ("일시정지", StatusTone::Failed),
+        Some("idle") => ("준비됨", StatusTone::Done),
         _ => ("실행 상태 미확인", StatusTone::Idle),
     }
 }
@@ -2349,7 +2349,11 @@ mod tests {
         );
         assert_eq!(
             factory_loop_state_badge(Some("paused")),
-            ("일시정지", StatusTone::Needs)
+            ("일시정지", StatusTone::Failed)
+        );
+        assert_eq!(
+            factory_loop_state_badge(Some("idle")),
+            ("준비됨", StatusTone::Done)
         );
         assert_eq!(
             factory_loop_state_badge(Some("stopped")),

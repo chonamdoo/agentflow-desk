@@ -495,7 +495,7 @@ public struct RoomDetailView: View {
     @ViewBuilder
     private func roomHeaderCard(_ room: RoomSummary, palette: AgentFlowPalette) -> some View {
         let isDark = colorScheme == .dark
-        let tone = statusTone(for: room)
+        let tone = room.statusTone
         let tint = palette.color(for: tone)
 
         VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
@@ -522,7 +522,7 @@ public struct RoomDetailView: View {
                         HStack(spacing: 5) {
                             BotCharacterView(
                                 seed: member.slug ?? botById[member.botId]?.slug ?? member.botId,
-                                state: room.turnOwner == member.botId ? .working : .idle,
+                                state: memberCharacterState(for: member, in: room),
                                 size: 16,
                                 groundColor: palette.s2
                             )
@@ -784,10 +784,18 @@ public struct RoomDetailView: View {
         }
     }
 
-    private func statusTone(for room: RoomSummary) -> StatusTone {
-        if room.isActive { return .running }
-        if room.isCompleted { return .done }
-        if room.isHalted { return .needs }
+    private func memberCharacterState(for member: RoomMemberDetail, in room: RoomSummary) -> BotCharacterState {
+        let botState = botById[member.botId]?.state
+        let rawState = member.state?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if botState == .estopped || rawState == "estopped" {
+            return .estopped
+        }
+        if botState == .paused || rawState == "paused" {
+            return .paused
+        }
+        if room.turnOwner == member.botId && room.isActive {
+            return .working
+        }
         return .idle
     }
 

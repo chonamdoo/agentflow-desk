@@ -63,11 +63,11 @@ public enum CardState: String, CaseIterable, Codable, Sendable, Equatable, Hasha
 
     public var tone: StatusTone {
         switch self {
-        case .queued, .paused, .cancelled, .idle: return .idle
+        case .queued, .cancelled: return .idle
         case .working: return .running
         case .needsYou: return .needs
-        case .blocked: return .failed
-        case .readyToMerge: return .done
+        case .blocked, .paused: return .failed
+        case .readyToMerge, .idle: return .done
         case .prOpen: return .human
         case .merged: return .merged
         case .aborting: return .refusal
@@ -138,10 +138,10 @@ public enum BotCharacterState: String, CaseIterable, Codable, Sendable, Equatabl
         switch self {
         case .working: return .running
         case .needsYou: return .needs
-        case .blocked, .estopped: return .failed
+        case .blocked, .paused, .estopped: return .failed
         case .humanControl: return .human
-        case .paused, .cancelled, .idle: return .idle
-        case .readyToMerge: return .done
+        case .cancelled: return .idle
+        case .readyToMerge, .idle: return .done
         }
     }
 

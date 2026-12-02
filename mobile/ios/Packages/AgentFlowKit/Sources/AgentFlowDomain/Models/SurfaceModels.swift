@@ -805,7 +805,20 @@ public struct RoomSummary: Identifiable, Sendable, Equatable, Hashable {
     }
 
     public var isHalted: Bool {
-        normalizedState.hasPrefix("HALTED") || normalizedState == "STOPPED" || normalizedState == "ESTOPPED"
+        normalizedState.hasPrefix("HALTED")
+            || normalizedState == "STOPPED"
+            || normalizedState == "PAUSED"
+            || normalizedState == "ESTOPPED"
+    }
+
+    public var isArchived: Bool {
+        normalizedState == "ARCHIVED" || normalizedState == "CLOSED"
+    }
+
+    public var statusTone: StatusTone {
+        if isHalted { return .failed }
+        if isArchived { return .idle }
+        return .done
     }
 
     public var canSendMessage: Bool {

@@ -1014,12 +1014,12 @@ pub fn badge_for_session_status(status: &str) -> StatusBadgeSpec {
         "paused" => StatusBadgeSpec {
             glyph: "⏸",
             label: "멈춤",
-            tone: StatusTone::Idle,
+            tone: StatusTone::Failed,
         },
         "stopped" | "closed" | "aborted" | "cancelled" | "interrupted" => StatusBadgeSpec {
             glyph: "✕",
             label: "종료됨",
-            tone: StatusTone::Refusal,
+            tone: StatusTone::Failed,
         },
         _ => StatusBadgeSpec {
             glyph: "•",

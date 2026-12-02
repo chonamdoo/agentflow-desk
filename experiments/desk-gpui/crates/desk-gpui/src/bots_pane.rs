@@ -789,7 +789,7 @@ fn badge_for_bot_state(state: &str) -> StatusBadgeSpec {
         "paused" => StatusBadgeSpec {
             glyph: "⏸",
             label: "멈춤",
-            tone: StatusTone::Refusal,
+            tone: StatusTone::Failed,
         },
         "estopped" => StatusBadgeSpec {
             glyph: "⊘",
@@ -799,7 +799,7 @@ fn badge_for_bot_state(state: &str) -> StatusBadgeSpec {
         "archived" => StatusBadgeSpec {
             glyph: "▣",
             label: "숨김",
-            tone: StatusTone::Refusal,
+            tone: StatusTone::Idle,
         },
         "error" | "failed" => StatusBadgeSpec {
             glyph: "⊘",
@@ -6914,14 +6914,22 @@ impl BotsPane {
                 resolve_bot_avatar(seed, bot_id, palette.agents.len())
             })
             .collect();
-        let header_pip_hex = if is_running {
-            Some(palette.running)
-        } else if room.is_halted_loop() || state_upper == "HALTED_BUDGET" || state_upper == "ESTOPPED" {
-            Some(palette.failed)
-        } else if state_upper == "AWAITING_OWNER" {
-            Some(palette.needs)
+        let is_room_stopped = matches!(
+            state_upper.as_str(),
+            "HALTED_LOOP" | "HALTED" | "HALTED_BUDGET" | "STOPPED" | "PAUSED" | "ESTOPPED"
+        );
+        let is_archived = state_upper == "ARCHIVED";
+        let room_status_tone = if is_room_stopped {
+            StatusTone::Failed
+        } else if is_archived {
+            StatusTone::Idle
         } else {
+            StatusTone::Done
+        };
+        let header_pip_hex = if is_archived {
             None
+        } else {
+            Some(palette.tone_hex(room_status_tone))
         };
 
         let mut header_badges = div()
@@ -6950,18 +6958,7 @@ impl BotsPane {
                     .child(format!("그룹 대화 · {}", room.name)),
             )
             .child(status_pill(palette, "⇄", mode_label, StatusTone::Idle))
-            .child(status_pill(
-                palette,
-                "•",
-                progress_label,
-                if terminal {
-                    StatusTone::Refusal
-                } else if is_completed {
-                    StatusTone::Done
-                } else {
-                    StatusTone::Running
-                },
-            ));
+            .child(status_pill(palette, "•", progress_label, room_status_tone));
 
         if room.is_halted_loop() {
             header_badges = header_badges.child(status_pill(
@@ -6982,7 +6979,7 @@ impl BotsPane {
                 palette,
                 "▣",
                 room.state.clone(),
-                StatusTone::Refusal,
+                room_status_tone,
             ));
         }
 
@@ -7162,7 +7159,13 @@ impl BotsPane {
                 .child(render_resolved_bot_avatar(
                     &avatar,
                     palette,
-                    is_speaking.then_some(palette.running),
+                    Some(if is_speaking {
+                        palette.running
+                    } else if bot_view.is_some_and(is_bot_paused) {
+                        palette.failed
+                    } else {
+                        palette.done
+                    }),
                     16.0,
                     pill_ground,
                 ))
@@ -10114,7 +10117,7 @@ impl BotsPane {
                                 if is_paused { "⏸" } else { "●" },
                                 if is_paused { "일시정지" } else { "활성" },
                                 if is_paused {
-                                    StatusTone::Idle
+                                    StatusTone::Failed
                                 } else {
                                     StatusTone::Done
                                 },
@@ -14286,7 +14289,7 @@ mod tests {
         assert_eq!(badge_for_bot_state("estopped").label, "전체 봇 멈춤");
         assert_eq!(badge_for_bot_state("estopped").tone, StatusTone::Failed);
         assert_eq!(badge_for_bot_state("archived").label, "숨김");
-        assert_eq!(badge_for_bot_state("archived").tone, StatusTone::Refusal);
+        assert_eq!(badge_for_bot_state("archived").tone, StatusTone::Idle);
 
         let mut composer = ComposerBuffer::new();
         let mut auto_fill = StarterAutoFillState::default();
@@ -14494,7 +14497,7 @@ mod tests {
         assert_eq!(roster_status_badge(&bot, &running, &[]).label, "멈춤");
         assert_eq!(
             roster_status_badge(&bot, &running, &[]).tone,
-            StatusTone::Refusal
+            StatusTone::Failed
         );
     }
 

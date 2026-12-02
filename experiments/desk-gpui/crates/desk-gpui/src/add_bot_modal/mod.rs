@@ -610,15 +610,15 @@ impl PickerBotEntry {
             return format!("{n}건 작업 중");
         }
         if let Some(msg) = &self.last_message {
-            return format!("쉬는 중 · {}", msg.timestamp_label);
+            return format!("준비됨 · {}", msg.timestamp_label);
         }
-        "쉬는 중".to_string()
+        "준비됨".to_string()
     }
 
     pub fn status_tone(&self) -> StatusTone {
         let lower = self.state.trim().to_ascii_lowercase();
-        if lower == "paused" {
-            return StatusTone::Refusal;
+        if matches!(lower.as_str(), "paused" | "estopped") {
+            return StatusTone::Failed;
         }
         if matches!(
             lower.as_str(),
@@ -634,7 +634,7 @@ impl PickerBotEntry {
         {
             return StatusTone::Running;
         }
-        StatusTone::Idle
+        StatusTone::Done
     }
 }
 

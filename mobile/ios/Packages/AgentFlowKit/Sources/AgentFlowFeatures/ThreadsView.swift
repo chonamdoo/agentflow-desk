@@ -201,6 +201,10 @@ public struct ThreadsView: View {
                                                 .foregroundStyle(palette.fg3)
                                         }
                                         Spacer(minLength: 0)
+                                        StatusPill(
+                                            text: UserFacingCopy.roomStateLabelKo(room.state),
+                                            tone: room.statusTone
+                                        )
                                         Image(systemName: "chevron.right")
                                             .font(.system(size: 12, weight: .semibold))
                                             .foregroundStyle(palette.fg4)
