@@ -286,10 +286,14 @@ fn adapter_security_rejects_symlinks_kills_grandchild_and_omits_mode_env() {
         "AF_ARCH_MODE must never be injected"
     );
 
+    let gc_pid_file = dir.join("grandchild.pid");
     let grandchild = checks.join("grandchild.sh");
     write_executable(
         &grandchild,
-        "#!/bin/sh\nsleep 30 &\necho '{\"schemaVersion\":\"af-arch-graph/1\",\"nodes\":[],\"edges\":[]}'\nexit 0\n",
+        &format!(
+            "#!/bin/sh\nsleep 30 &\necho $! > \"{}\"\necho '{{\"schemaVersion\":\"af-arch-graph/1\",\"nodes\":[],\"edges\":[]}}'\nexit 0\n",
+            gc_pid_file.display()
+        ),
     );
     let start = Instant::now();
     let gc_err = run_graph_adapter(&AdapterInvocation {
@@ -304,6 +308,27 @@ fn adapter_security_rejects_symlinks_kills_grandchild_and_omits_mode_env() {
     assert!(
         start.elapsed() < Duration::from_secs(6),
         "must not block for 30s grandchild sleep"
+    );
+    let gc_pid = fs::read_to_string(&gc_pid_file)
+        .expect("grandchild pid recorded")
+        .trim()
+        .to_string();
+    assert!(!gc_pid.is_empty());
+    let mut alive = true;
+    for _ in 0..20 {
+        let probe = Command::new("/bin/kill")
+            .args(["-0", &gc_pid])
+            .status()
+            .expect("kill -0 probe");
+        if !probe.success() {
+            alive = false;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(
+        !alive,
+        "grandchild process {gc_pid} must be terminated after process-group kill"
     );
 
     let bad_proto = checks.join("bad-proto.sh");
@@ -458,6 +483,22 @@ fn paired_fixtures_fail_closed_on_vacuous_adapter_and_support_frozen_path() {
     assert_eq!(report.exit_code, 0);
     assert_eq!(report.fixture_verification.verified_rules, 2);
 
+    fs::write(
+        dir.join("graph.json"),
+        r#"{"schemaVersion":"af-arch-graph/1","nodes":["domain","infra"],"edges":[{"from":"domain","to":"infra","file":"domain/bad.rs","line":42}]}"#,
+    )
+    .expect("inject graph violation");
+    let failed = run_check(&CheckOptions {
+        repo_root: dir.clone(),
+        config_path: cfg_path,
+        diff_source: None,
+        allow_policy_update: false,
+    })
+    .expect("full-mode check reports blocking graph violation");
+    assert_eq!(failed.exit_code, 1);
+    assert_eq!(failed.blocking_count, 1);
+    assert_eq!(failed.violations[0].fingerprint, "layer_deny:domain->infra");
+
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -555,8 +596,66 @@ fn b1_b2_m2_meta_guard_blocks_baseline_swap_adapter_edit_and_fails_closed_on_unr
         diff_source: Some(DiffSource::Base("main".to_string())),
         allow_policy_update: true,
     })
-    .expect("explicit allow_policy_update bypasses meta guard");
+    .expect("explicit allow_policy_update allows adapter/fixture updates");
     assert_eq!(approved_report.exit_code, 0);
+    assert!(approved_report.policy_update_allowed);
+
+    for (downgraded_mode, expected_fp) in [
+        (RuleMode::Shadow, "mode_downgraded:universal-secret-file-hygiene:blocking->shadow"),
+        (
+            RuleMode::RatchetDiff,
+            "mode_downgraded:universal-secret-file-hygiene:blocking->ratchet_diff",
+        ),
+    ] {
+        let mut weakened_cfg = plan.config.clone();
+        weakened_cfg.rules[0].mode = downgraded_mode;
+        fs::write(&cfg_path, serialize_rules_toml(&weakened_cfg)).expect("downgrade mode");
+        let mode_report = run_check(&CheckOptions {
+            repo_root: dir.clone(),
+            config_path: cfg_path.clone(),
+            diff_source: Some(DiffSource::Base("main".to_string())),
+            allow_policy_update: true,
+        })
+        .expect("mode downgrade must remain blocked even with allow_policy_update");
+        assert_eq!(mode_report.exit_code, 1);
+        assert!(mode_report.policy_update_allowed);
+        assert!(
+            mode_report
+                .violations
+                .iter()
+                .any(|v| v.rule_id == META_WEAKENED_RULE_ID && v.fingerprint.contains(expected_fp)),
+            "expected {expected_fp} in {:?}",
+            mode_report.violations
+        );
+    }
+    fs::write(&cfg_path, serialize_rules_toml(&plan.config)).expect("restore cfg");
+
+    fs::write(&bl_path, alt_bl.to_pretty_json().expect("json")).expect("expand baseline");
+    let bl_still_blocked = run_check(&CheckOptions {
+        repo_root: dir.clone(),
+        config_path: cfg_path.clone(),
+        diff_source: Some(DiffSource::Base("main".to_string())),
+        allow_policy_update: true,
+    })
+    .expect("baseline expansion must remain blocked even with allow_policy_update");
+    assert_eq!(bl_still_blocked.exit_code, 1);
+    assert!(
+        bl_still_blocked
+            .violations
+            .iter()
+            .any(|v| v.rule_id == META_WEAKENED_RULE_ID
+                && v.fingerprint.contains("baseline_expanded"))
+    );
+    fs::write(&bl_path, plan.baseline_json.as_str()).expect("restore baseline");
+
+    let tampered_bl = alt_bl
+        .to_pretty_json()
+        .expect("json")
+        .replace(&alt_bl.sha256, "0000000000000000");
+    assert!(
+        parse_baseline_json(&tampered_bl).is_err(),
+        "corrupted baseline sha256 must be rejected"
+    );
 
     let outside_dir = temp_dir("outside-cfg");
     let outside_cfg = outside_dir.join("arch-rules.toml");
@@ -1005,12 +1104,25 @@ fn backtest_is_deterministic_rejects_git_option_injection_and_marks_skipped_adap
         .iter()
         .find(|p| p.kind == "arch_rule_proposal")
         .expect("arch_rule_proposal");
+    assert_eq!(add_prop.device_class, "J");
+    assert!(!add_prop.apply_candidate);
+    assert_eq!(add_prop.recommended_mode, RuleMode::RatchetDiff);
+    assert_eq!(add_prop.fp_ratio, 0.0);
     assert!(
         add_prop
             .proposed_toml_patch
             .contains("id = \"no-\\\"quoted\\\"-token\""),
         "rule id must be safely TOML-quoted"
     );
+
+    let sub_prop = r1
+        .proposals
+        .iter()
+        .find(|p| p.kind == "subtract_arch_rule" && p.rule_id == "noisy-rule")
+        .expect("subtract_arch_rule");
+    assert_eq!(sub_prop.device_class, "J");
+    assert!(!sub_prop.apply_candidate);
+    assert_eq!(sub_prop.recommended_mode, RuleMode::Shadow);
 
     let tiny_opts = BacktestOptions {
         branch: Some("main".to_string()),
@@ -1033,4 +1145,60 @@ fn backtest_is_deterministic_rejects_git_option_injection_and_marks_skipped_adap
     );
 
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cli_handles_relative_repo_root_for_bootstrap_and_check() {
+    let parent = temp_dir("rel-root-parent");
+    let repo = parent.join("myrepo");
+    fs::create_dir_all(&repo).expect("create myrepo");
+    init_git_repo(&repo);
+    fs::write(repo.join("README.md"), "# Demo\n").expect("write readme");
+    run_git(&repo, &["add", "."]);
+    run_git(&repo, &["commit", "-m", "feat: init"]);
+
+    let bin = env!("CARGO_BIN_EXE_af-arch-lint");
+
+    let boot = Command::new(bin)
+        .current_dir(&parent)
+        .args(["bootstrap", "--repo-root", "myrepo"])
+        .output()
+        .expect("run bootstrap with relative repo-root");
+    assert!(
+        boot.status.success(),
+        "bootstrap failed: {}",
+        String::from_utf8_lossy(&boot.stderr)
+    );
+    assert!(repo.join(".agent-flow/arch-rules.toml").is_file());
+    assert!(!repo.join("myrepo").exists());
+
+    let check_default = Command::new(bin)
+        .current_dir(&parent)
+        .args(["check", "--repo-root", "myrepo"])
+        .output()
+        .expect("run check with relative repo-root and default config");
+    assert!(
+        check_default.status.success(),
+        "check (default config) failed: {}",
+        String::from_utf8_lossy(&check_default.stderr)
+    );
+
+    let check_explicit = Command::new(bin)
+        .current_dir(&parent)
+        .args([
+            "check",
+            "--repo-root",
+            "myrepo",
+            "--config",
+            "myrepo/.agent-flow/arch-rules.toml",
+        ])
+        .output()
+        .expect("run check with relative repo-root and prefixed config");
+    assert!(
+        check_explicit.status.success(),
+        "check (prefixed config) failed: {}",
+        String::from_utf8_lossy(&check_explicit.stderr)
+    );
+
+    let _ = fs::remove_dir_all(&parent);
 }

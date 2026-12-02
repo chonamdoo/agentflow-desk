@@ -223,6 +223,8 @@ pub fn resolve_contained_write_path(
                 ),
             ));
         }
+    } else if let Ok(stripped) = target.strip_prefix(repo_root) {
+        stripped.to_path_buf()
     } else {
         target.to_path_buf()
     };
@@ -449,6 +451,42 @@ fn run_contained_adapter(inv: &AdapterInvocation<'_>) -> Result<String, AdapterE
     let timeout = Duration::from_secs(inv.timeout_sec.clamp(1, MAX_ADAPTER_TIMEOUT_SEC));
     let deadline = Instant::now() + timeout;
 
+    let rem_stdout = deadline.saturating_duration_since(Instant::now());
+    let stdout_res = match stdout_rx.recv_timeout(rem_stdout) {
+        Ok(res) => res,
+        Err(_) => {
+            terminate_process_group(child_pid);
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(AdapterError::new(
+                "adapter_timeout",
+                format!(
+                    "adapter '{}' timed out after {}s while draining stdout",
+                    program_rel,
+                    timeout.as_secs()
+                ),
+            ));
+        }
+    };
+
+    let rem_stderr = deadline.saturating_duration_since(Instant::now());
+    let stderr_res = match stderr_rx.recv_timeout(rem_stderr) {
+        Ok(res) => res,
+        Err(_) => {
+            terminate_process_group(child_pid);
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(AdapterError::new(
+                "adapter_timeout",
+                format!(
+                    "adapter '{}' timed out after {}s while draining stderr",
+                    program_rel,
+                    timeout.as_secs()
+                ),
+            ));
+        }
+    };
+
     let status = loop {
         match child.try_wait() {
             Ok(Some(st)) => break st,
@@ -460,7 +498,7 @@ fn run_contained_adapter(inv: &AdapterInvocation<'_>) -> Result<String, AdapterE
                     return Err(AdapterError::new(
                         "adapter_timeout",
                         format!(
-                            "adapter '{}' timed out after {}s",
+                            "adapter '{}' timed out after {}s waiting for exit",
                             program_rel,
                             timeout.as_secs()
                         ),
@@ -479,40 +517,6 @@ fn run_contained_adapter(inv: &AdapterInvocation<'_>) -> Result<String, AdapterE
             }
         }
     };
-
-    let rem_stdout = deadline.saturating_duration_since(Instant::now());
-    let stdout_res = match stdout_rx.recv_timeout(rem_stdout) {
-        Ok(res) => res,
-        Err(_) => {
-            terminate_process_group(child_pid);
-            return Err(AdapterError::new(
-                "adapter_timeout",
-                format!(
-                    "adapter '{}' stdout pipe stayed open past {}s timeout (possible orphan descendant)",
-                    program_rel,
-                    timeout.as_secs()
-                ),
-            ));
-        }
-    };
-
-    let rem_stderr = deadline.saturating_duration_since(Instant::now());
-    let stderr_res = match stderr_rx.recv_timeout(rem_stderr) {
-        Ok(res) => res,
-        Err(_) => {
-            terminate_process_group(child_pid);
-            return Err(AdapterError::new(
-                "adapter_timeout",
-                format!(
-                    "adapter '{}' stderr pipe stayed open past {}s timeout (possible orphan descendant)",
-                    program_rel,
-                    timeout.as_secs()
-                ),
-            ));
-        }
-    };
-
-    terminate_process_group(child_pid);
 
     let (stdout_bytes, stdout_truncated) =
         stdout_res.map_err(|err| AdapterError::new("adapter_io_failed", err))?;

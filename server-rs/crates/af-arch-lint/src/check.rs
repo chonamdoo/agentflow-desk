@@ -35,6 +35,7 @@ pub struct CheckOptions {
 pub struct CheckReport {
     pub schema_version: String,
     pub exit_code: i32,
+    pub policy_update_allowed: bool,
     pub fixture_verification: FixtureVerificationReport,
     pub blocking_count: usize,
     pub shadow_count: usize,
@@ -159,6 +160,7 @@ pub fn run_check(options: &CheckOptions) -> Result<CheckReport, CheckFailClosedE
     Ok(CheckReport {
         schema_version: "af-arch-check-report/1".to_string(),
         exit_code,
+        policy_update_allowed: options.allow_policy_update,
         fixture_verification: fixture_report,
         blocking_count,
         shadow_count,
@@ -357,6 +359,20 @@ fn resolve_contained_config_path(
                     ),
                 )
             })?;
+        normalize_posix_path(&stripped.to_string_lossy())
+    } else if let Ok(stripped) = config_path.strip_prefix(repo_root) {
+        normalize_posix_path(&stripped.to_string_lossy())
+    } else if let Ok(cfg_canon) = fs::canonicalize(config_path) {
+        let stripped = cfg_canon.strip_prefix(&root_canon).map_err(|_| {
+            CheckFailClosedError::new(
+                "config_outside_repo",
+                format!(
+                    "config '{}' must reside inside repo root '{}'",
+                    config_path.display(),
+                    root_canon.display()
+                ),
+            )
+        })?;
         normalize_posix_path(&stripped.to_string_lossy())
     } else {
         normalize_posix_path(&config_path.to_string_lossy())

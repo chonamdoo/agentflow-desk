@@ -103,6 +103,7 @@ fn cmd_bootstrap(args: &[String]) -> ExitCode {
         }
     }
 
+    let repo_root = fs::canonicalize(&repo_root).unwrap_or(repo_root);
     let fixtures_rel = match &fixtures_dir {
         Some(dir) if dir.is_absolute() => {
             let stripped = dir
@@ -120,7 +121,16 @@ fn cmd_bootstrap(args: &[String]) -> ExitCode {
                 }
             }
         }
-        Some(dir) => normalize_posix_path(&dir.to_string_lossy()),
+        Some(dir) => {
+            let candidate = if let Ok(canon) = fs::canonicalize(dir)
+                && let Ok(stripped) = canon.strip_prefix(&repo_root)
+            {
+                stripped.to_path_buf()
+            } else {
+                dir.clone()
+            };
+            normalize_posix_path(&candidate.to_string_lossy())
+        }
         None => ".agent-flow/fixtures".to_string(),
     };
 

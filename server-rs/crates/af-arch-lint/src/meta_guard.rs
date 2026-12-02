@@ -45,10 +45,6 @@ pub struct MetaGuardInput<'a> {
 pub fn check_meta_policy_weakening(
     input: &MetaGuardInput<'_>,
 ) -> Result<Vec<ArchViolation>, MetaGuardError> {
-    if input.allow_policy_update {
-        return Ok(Vec::new());
-    }
-
     let mut violations = Vec::new();
     let norm_config = normalize_posix_path(input.config_rel_path);
     let base_ref = resolve_base_ref(input.repo_root, input.diff_source)?;
@@ -131,7 +127,7 @@ pub fn check_meta_policy_weakening(
                 ));
             }
 
-            if path.starts_with(".agent-flow/checks/") {
+            if !input.allow_policy_update && path.starts_with(".agent-flow/checks/") {
                 violations.push(meta_violation(
                     &path,
                     &format!("adapter_modified:{path}"),
@@ -141,7 +137,7 @@ pub fn check_meta_policy_weakening(
                 ));
             }
 
-            if is_protected_fixture_path(&path, &protected_fixture_roots) {
+            if !input.allow_policy_update && is_protected_fixture_path(&path, &protected_fixture_roots) {
                 violations.push(meta_violation(
                     &path,
                     &format!("fixture_modified:{path}"),

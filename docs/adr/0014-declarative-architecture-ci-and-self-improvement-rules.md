@@ -28,7 +28,7 @@ scope: agentflow-desk (server-rs/crates/af-arch-lint, server-rs/crates/af-adr-li
 | --- | --- | --- | --- |
 | 크레이트 경계 | 별도 크레이트 `server-rs/crates/af-arch-lint` (`af-adr-lint`, `serde`, `serde_json`, `sha2`만 의존, 신규 서드파티 0개) | `af-adr-lint`에 병합 | `af-adr-lint`의 외부 의존성 0개 불변식 유지. `Cargo.lock` 신규 서드파티 0개, 릴리스 바이너리 1.3 MB, `env -i` 단독 실행 가능. |
 | 언어별 그래프/린트 분석 | 프로젝트 로컬 어댑터 프로토콜(`af-arch-graph/1`, `af-arch-check/1`) + 언어 중립 코어 평가기 | Desk 내부에 5개 언어 파서 하드코딩 | 모든 언어(Go·Dart·Kotlin·Swift·Rust·TS·Python·.NET 등)에 즉시 확장 가능. 단, 어댑터 품질 보증을 위해 4단계 하드 신뢰 게이트(쌍 픽스처 증명·메타 약화 차단·단조 베이스라인·보안 격리)를 코어에서 강제한다. |
-| AI/프로젝트 생성 어댑터 신뢰성 | **Stage 1 쌍 픽스처 증명(fail-closed `exit 2`, 픽스처/실검사 동일 환경)** + **Stage 2 메타 정책 약화 감시** + **프로세스 그룹 격리·경로 격리·심볼릭 링크 차단·환경변수 스크럽·타임아웃** | 어댑터 출력을 검증 없이 신뢰 | 빈 출력(vacuous) 어댑터나 오탐 어댑터, 픽스처/실검사 분기(`AF_ARCH_MODE`) 변조를 `exit 2` 또는 `ARCH-META-POLICY-WEAKENED`로 기계 차단. |
+| AI/프로젝트 생성 어댑터 신뢰성 | **Stage 1 쌍 픽스처 증명(fail-closed `exit 2`, `AF_ARCH_MODE` 분기 제거)** + **Stage 2 메타 정책 약화 감시** + **프로세스 그룹 격리·경로 격리·심볼릭 링크 차단·환경변수 스크럽·타임아웃** | 어댑터 출력을 검증 없이 신뢰 | 빈 출력(vacuous) 어댑터나 오탐 어댑터, 명시적 모드 분기(`AF_ARCH_MODE`) 변조를 `exit 2` 또는 `ARCH-META-POLICY-WEAKENED`로 기계 차단. |
 | 기존 부채 도입 | **Stage 3 단조 감소 베이스라인 래칫(`.agent-flow/arch-baseline.json`, SHA-256 무결성 검증 + `meta_guard`의 base git ref 대비 단조성 강제)** | 기존 저장소 전체를 즉시 `blocking` | 기존 레거시 저장소도 도입 당일 기본 브랜치 차단 0건으로 시작하고, 부채가 늘어나거나 `baseline_file` 경로를 바꿔 우회하면 `meta_guard`가 즉시 차단하며 `baseline --prune`으로만 줄인다. |
 | 자가개선 브리지 | **Stage 4 0-LLM 결정론적 역추적(`N=100`, 결정론적 총 16 MiB / 커밋당 2 MiB diff 예산, `fpRatio <= 0.05`, `max_dismissal_rate = 0.25`)** + `Class J` 읽기 전용 투영(`403 promotion_gated_by_m7_g7`) | 월클락 타임아웃 또는 LLM 호출 기반 자동 규칙 적용 | `design/SPEC/CONTRACTS.md` (§0, §5.3, §5.4, §18.1) 준수. CPU 부하와 무관한 100% 바이트 동일 결정론, 0-LLM, 사용자 저장소 무쓰기(0 disk writes) 보장. |
 
@@ -50,10 +50,11 @@ scope: agentflow-desk (server-rs/crates/af-arch-lint, server-rs/crates/af-adr-li
 
 ### 3.3 4단계 신뢰 게이트와 실행 보안
 
-1. **Stage 1 — 쌍 픽스처 증명 (`src/fixtures.rs`)**: 활성화된 모든 어댑터 규칙(및 픽스처 선언 규칙)을 매 검사마다 `positive`(위반 0건 필수)와 `negative`(동일 `rule_id` 위반 1건 이상 필수)에 대해 실행한다. 픽스처 실행과 실제 검사는 완전히 동일한 환경 변수를 받으며(`AF_ARCH_MODE` 분기 없음), 하나라도 어긋나면 `exit 2 (invalid_rule_fixture)`로 즉시 실패한다.
+1. **Stage 1 — 쌍 픽스처 증명 (`src/fixtures.rs`)**: 활성화된 모든 어댑터 규칙(및 픽스처 선언 규칙)을 매 검사마다 `positive`(위반 0건 필수)와 `negative`(동일 `rule_id` 위반 1건 이상 필수)에 대해 실행한다. 명시적 모드 변수(`AF_ARCH_MODE`)는 주입하지 않으며(`AF_ARCH_TARGET_DIR`만 픽스처 디렉터리와 저장소 루트 간에 달라진다), 하나라도 어긋나면 `exit 2 (invalid_rule_fixture)`로 즉시 실패한다.
 2. **Stage 2 — 메타 정책 약화 감시 (`src/meta_guard.rs`, `ARCH-META-POLICY-WEAKENED`)**:
    - PR diff에서 규칙 삭제·비활성화, 모드 하향, `kind`/`graph_policy`/`command`/`fixtures` 변경, `exclude_globs` 확장, `scope_globs`·`from_modules`·`deny_targets` 축소, `tokens` 삭제, `net_delta: false -> true` 약화, `allowed_entries` 확장, `transitive: true -> false` 약화, `repo.baseline_file` 변경을 전부 차단한다.
-   - `.agent-flow/checks/**` 또는 기준/현재 설정이 참조하는 픽스처 경로의 추가·수정·이름 변경·삭제도 기본 PR 검사에서 `ARCH-META-POLICY-WEAKENED`로 차단하며, 명시적 인간 승인 플래그(`--allow-policy-update`)로만 정책 갱신 PR을 허용한다.
+   - `.agent-flow/checks/**` 또는 기준/현재 설정이 참조하는 픽스처 경로의 추가·수정·이름 변경·삭제도 기본 PR 검사에서 `ARCH-META-POLICY-WEAKENED`로 차단한다. `--allow-policy-update`는 어댑터·픽스처 파일 갱신만 허용하며(`policyUpdateAllowed: true` 기록), 베이스라인 확장·`baseline_file` 변경·모드 하향 등 정책 약화는 여전히 차단한다.
+   - 신뢰 경계: Stage 2는 `.agent-flow/checks/**`와 참조 픽스처를 직접 보호하며, 어댑터가 호출하는 외부 빌드 스크립트·도구는 저장소 코드 리뷰 또는 별도 `frozen_path` 규칙으로 보호한다.
    - `--config`가 저장소 밖이거나 기준 git 커밋/설정을 해석할 수 없으면 fail-closed(`exit 2`, `config_outside_repo` / `meta_base_unresolved`)로 실패한다.
 3. **Stage 3 — 단조 베이스라인 래칫 (`src/baseline.rs`)**:
    - `.agent-flow/arch-baseline.json`의 `sha256`은 파일 손상·비정상 편집을 감지하는 무결성 검사이며(암호학적 변조 방지가 아님), 단조성(확장 금지)은 `meta_guard`가 기준 git 커밋의 `baseline_file` 내용과 현재 베이스라인을 항상 직접 대조하여 강제한다(기준 커밋에 베이스라인이 없었는데 비어 있지 않은 베이스라인을 도입한 경우도 확장으로 차단).
