@@ -28,10 +28,10 @@ const LOCAL_QA_SECTION_BADGE: &str = "PR 없이 즉시 실행";
 const LOCAL_QA_PRIMARY_ACTION: &str = "브라우저 · 로컬 기기 점검 열기";
 const LOCAL_QA_SUMMARY: &str = "PR을 만들기 전에도 로컬 웹 브라우저와 연결된 Android·iOS 시뮬레이터에서 바로 화면을 점검할 수 있습니다.";
 const LOCAL_QA_BOT_TITLE: &str = "대화에서 QA 검증 봇에게 맡기기";
-const LOCAL_QA_BOT_GUIDE: &str = "작업 대화나 봇 대화에서 @qa-verifier에게 URL이나 앱 점검을 요청하면 화면 캡처, UI 계층, 전후 비교 증거를 함께 정리해 줍니다. iOS 시뮬레이터는 부팅·앱 실행·화면 캡처만 지원합니다.";
+const LOCAL_QA_BOT_GUIDE: &str = "작업 대화나 봇 대화에서 @app-qa-verifier에게 기기 상태 확인, 부팅, 화면 캡처, QA 결과 요약을 맡길 수 있습니다. iOS 시뮬레이터는 부팅·앱 실행·화면 캡처만 지원하며 터치 자동 입력은 지원되지 않습니다.";
 const REMOTE_PR_SECTION_TITLE: &str = "원격 PR 검증";
-const REMOTE_PR_SECTION_BADGE: &str = "릴리스용 커밋 결속";
-const REMOTE_PR_SECTION_SUMMARY: &str = "원격 QA 노드가 PR 커밋을 받아 빌드·설치·실행하고 6단계 해시 대조 증거를 남깁니다.";
+const REMOTE_PR_SECTION_BADGE: &str = "PR 커밋 기준 검증";
+const REMOTE_PR_SECTION_SUMMARY: &str = "원격 QA 노드가 PR 커밋을 받아 빌드·설치·실행하고 승인·빌드·설치·실행 일치 여부를 순서대로 확인해 증거를 남깁니다.";
 const QA_EVIDENCE_BOUNDARY_TITLE: &str = "점검 결과는 참고 증거이며 머지·완료 승인을 대신하지 않습니다";
 const QA_EVIDENCE_BOUNDARY_SUBTITLE: &str = "코딩 완료 판정은 AgentFlow 검증 절차에서만 결정됩니다";
 
@@ -177,7 +177,6 @@ impl QaPane {
     fn render_local_qa_track(&self, palette: &'static ThemePalette) -> Div {
         let on_open_browser = self.callbacks.on_open_browser.clone();
         let (action_bg, action_fg) = primary_action_style(palette, true);
-        let (badge_fg, badge_bg, badge_border) = palette.badge_colors(StatusTone::Done);
 
         div()
             .relative()
@@ -206,21 +205,7 @@ impl QaPane {
                             .flex_wrap()
                             .items_center()
                             .gap(px(8.0))
-                            .child(
-                                div()
-                                    .flex_shrink_0()
-                                    .whitespace_nowrap()
-                                    .px(px(7.0))
-                                    .py(px(2.0))
-                                    .rounded(px(radius::PILL))
-                                    .bg(badge_bg)
-                                    .border_1()
-                                    .border_color(badge_border)
-                                    .text_size(px(10.5))
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(badge_fg)
-                                    .child("1"),
-                            )
+                            .child(render_step_badge(palette, "1", StatusTone::Done))
                             .child(
                                 div()
                                     .flex_shrink_0()
@@ -293,8 +278,6 @@ impl QaPane {
     }
 
     fn render_remote_pr_track_header(&self, palette: &'static ThemePalette) -> Div {
-        let (badge_fg, badge_bg, badge_border) = palette.badge_colors(StatusTone::Idle);
-
         div()
             .w_full()
             .flex_shrink_0()
@@ -309,21 +292,7 @@ impl QaPane {
                     .flex_wrap()
                     .items_center()
                     .gap(px(8.0))
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .whitespace_nowrap()
-                            .px(px(7.0))
-                            .py(px(2.0))
-                            .rounded(px(radius::PILL))
-                            .bg(badge_bg)
-                            .border_1()
-                            .border_color(badge_border)
-                            .text_size(px(10.5))
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(badge_fg)
-                            .child("2"),
-                    )
+                    .child(render_step_badge(palette, "2", StatusTone::Idle))
                     .child(
                         div()
                             .flex_shrink_0()
@@ -1446,6 +1415,23 @@ fn render_binding_chain_row(links: &[BindingChainLink], palette: &'static ThemeP
         .child(chain_row)
 }
 
+fn render_step_badge(palette: &'static ThemePalette, step: &'static str, tone: StatusTone) -> Div {
+    let (badge_fg, badge_bg, badge_border) = palette.badge_colors(tone);
+    div()
+        .flex_shrink_0()
+        .whitespace_nowrap()
+        .px(px(7.0))
+        .py(px(2.0))
+        .rounded(px(radius::PILL))
+        .bg(badge_bg)
+        .border_1()
+        .border_color(badge_border)
+        .text_size(px(10.5))
+        .font_weight(FontWeight::BOLD)
+        .text_color(badge_fg)
+        .child(step)
+}
+
 fn short_sha(raw: &str) -> String {
     crate::ui_components::truncate_utf8_chars(raw.trim(), 12).to_string()
 }
@@ -1473,8 +1459,11 @@ mod tests {
         assert_eq!(LOCAL_QA_PRIMARY_ACTION, "브라우저 · 로컬 기기 점검 열기");
         assert!(LOCAL_QA_SUMMARY.contains("Android"));
         assert!(LOCAL_QA_SUMMARY.contains("iOS"));
-        assert!(LOCAL_QA_BOT_GUIDE.contains("@qa-verifier"));
+        assert!(LOCAL_QA_BOT_GUIDE.contains("@app-qa-verifier"));
         assert!(LOCAL_QA_BOT_GUIDE.contains("부팅·앱 실행·화면 캡처만 지원"));
+        assert_eq!(REMOTE_PR_SECTION_BADGE, "PR 커밋 기준 검증");
+        assert!(!REMOTE_PR_SECTION_BADGE.contains("결속"));
+        assert!(!REMOTE_PR_SECTION_SUMMARY.contains("해시 대조"));
 
         let no_pr = remote_pr_hint(None);
         assert!(no_pr.contains("아직 PR이 없어 원격 PR 검증 요청은 만들 수 없습니다"));

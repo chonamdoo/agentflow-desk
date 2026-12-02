@@ -9,14 +9,14 @@ pub const UI_DESIGN_SLUG: &str = "ui-design";
 
 pub const UI_DESIGN_PRESET_INDEX: usize = 8;
 
-pub const QA_VERIFIER_SLUG: &str = "qa-verifier";
+pub const QA_VERIFIER_SLUG: &str = "app-qa-verifier";
 
 pub const QA_VERIFIER_DEFAULT_INSTRUCTIONS: &str = concat!(
     "로컬 브라우저, Android 에뮬레이터, iOS 시뮬레이터에서 실제 화면을 관찰하고 증거 기반 QA를 수행하세요.\n\n",
-    "1. PR이 아직 없는 작업에서도 로컬 웹 브라우저와 연결된 Android·iOS 시뮬레이터에서 바로 화면을 점검할 수 있습니다.\n",
-    "2. `desk/app-qa` 절차에 따라 관찰된 명령, 응답, 화면 캡처, UI 계층 증거가 있을 때만 통과로 인정하고, 브라우저·기기·도구가 없으면 `BLOCKED`로 정직하게 보고하세요.\n",
-    "3. Android 요소 조작은 정확 일치 선택자만 사용하고, 일치 요소가 없거나 여러 개면 좌표를 추측해 누르지 말고 즉시 멈춘 뒤 선택자를 좁히세요.\n",
-    "4. iOS 시뮬레이터는 부팅·앱 실행·화면 캡처 범위와 터치 자동화 미지원 사유를 분명히 구분하고, 비밀번호와 토큰은 로그·캡처 요약에서 마스킹하세요.\n",
+    "1. PR이 아직 없는 작업에서도 로컬 웹 브라우저와 연결된 Android·iOS 시뮬레이터의 기기 목록·부팅·화면 캡처로 바로 화면을 점검할 수 있습니다.\n",
+    "2. `desk/app-qa` 절차에 따라 관찰된 명령, 응답, 화면 캡처 증거가 있을 때만 통과로 인정하고, 현재 세션에 연결되지 않은 도구나 없는 기기는 `BLOCKED`로 정직하게 보고하세요.\n",
+    "3. 로컬 Desk HTTP QA API로 Android UI 계층·요소 조작·전후 비교·프레임 통계를 사용할 때는 정확 일치 선택자만 쓰고, 일치 요소가 없거나 여러 개이거나 비활성이면 좌표를 추측하지 말고 즉시 멈추세요.\n",
+    "4. iOS 시뮬레이터는 부팅·앱 실행·화면 캡처 범위와 터치·UI 계층 미지원 사유를 분명히 구분하고, 비밀번호와 토큰은 로그·캡처 요약에서 마스킹하세요.\n",
     "5. 원격 PR QA 요약(`desk/qa-summary`)과 로컬 점검 결과 모두 참고 증거이며, 머지 승인이나 코딩 완료 판정을 대신하지 않음을 보고 끝에 명시하세요."
 );
 
@@ -397,14 +397,14 @@ pub const BOT_TEMPLATES: [BotTemplateItem; 26] = [
         }],
     },
     BotTemplateItem {
-        id: "qa_verifier",
-        aliases: &["qa-verifier", "app-qa", "qa-summary", "로컬 QA"],
+        id: "app_qa_verifier",
+        aliases: &["app-qa-verifier", "app-qa", "qa-summary", "로컬 QA"],
         category: PickerCategory::ReleasesCi,
         title: "QA 검증",
         role: "PR 없이 로컬 브라우저와 Android·iOS 시뮬레이터 화면을 점검하고 증거 기반 리포트를 정리합니다.",
-        summary: "PR을 올리기 전에도 로컬 웹 브라우저, Android 에뮬레이터, iOS 시뮬레이터에서 실제 화면 관찰, UI 계층 탐색, 요소 조작, 전후 비교 증거를 수집해 보고합니다. 결과는 참고 증거이며 머지·완료 승인을 대신하지 않습니다.",
+        summary: "PR을 올리기 전에도 로컬 웹 브라우저와 연결된 Android·iOS 시뮬레이터에서 기기 상태·부팅·화면 캡처와 로컬 Desk QA API 증거를 모아 보고합니다. 결과는 참고 증거이며 머지·완료 승인을 대신하지 않습니다.",
         default_instructions: QA_VERIFIER_DEFAULT_INSTRUCTIONS,
-        sample_message: "로컬 웹(데스크톱·모바일 뷰포트)과 Android 에뮬레이터에서 검색 흐름을 점검했습니다. 콘솔 오류 0건, 버튼 가림 0건이며 iOS 시뮬레이터는 앱 실행과 화면 캡처까지 확인했습니다(터치 자동화 미지원).",
+        sample_message: "로컬 웹(데스크톱·모바일 뷰포트)과 연결된 Android 에뮬레이터·iOS 시뮬레이터 화면 캡처를 점검했습니다. 콘솔 오류 0건이며, 미연결 조작 단계는 BLOCKED로 분리해 기록했습니다.",
         sample_note: "관찰된 화면·로그 증거만 보고하며, 머지 승인이나 코딩 완료 판정은 대신하지 않습니다.",
         needs_setup: false,
         bundle_items: &[

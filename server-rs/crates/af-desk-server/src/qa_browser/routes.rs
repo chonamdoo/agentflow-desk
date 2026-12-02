@@ -6,7 +6,8 @@ use tokio::time::Instant;
 use uuid::Uuid;
 
 use super::mobile::{
-    self, ElementAction, IOS_TOUCH_BLOCKED_REASON, Platform, ScrollDirection, UiSelector,
+    self, ElementAction, IOS_BASELINE_BLOCKED_REASON, IOS_FRAMESTATS_BLOCKED_REASON,
+    IOS_HIERARCHY_BLOCKED_REASON, IOS_TOUCH_BLOCKED_REASON, Platform, ScrollDirection, UiSelector,
 };
 use super::policy::{Viewport, browser_url};
 use super::session::{Assertions, Input, Key, Session};
@@ -179,7 +180,7 @@ async fn mobile_boot(platform: &str, id: &str) -> QaResult<Reply> {
 async fn mobile_hierarchy(platform: &str, id: &str) -> QaResult<Reply> {
     let platform = Platform::parse(platform)?;
     if platform == Platform::Ios {
-        return Err(QaError::unavailable(IOS_TOUCH_BLOCKED_REASON));
+        return Err(QaError::unavailable(IOS_HIERARCHY_BLOCKED_REASON));
     }
     mobile::android_hierarchy(id).await.map(Reply::ok)
 }
@@ -203,7 +204,7 @@ async fn mobile_baseline(
 ) -> QaResult<Reply> {
     let platform = Platform::parse(platform)?;
     if platform == Platform::Ios {
-        return Err(QaError::unavailable(IOS_TOUCH_BLOCKED_REASON));
+        return Err(QaError::unavailable(IOS_BASELINE_BLOCKED_REASON));
     }
     mobile::android_capture_baseline(id, manager.mobile_baselines())
         .await
@@ -217,7 +218,7 @@ async fn mobile_compare(
 ) -> QaResult<Reply> {
     let platform = Platform::parse(platform)?;
     if platform == Platform::Ios {
-        return Err(QaError::unavailable(IOS_TOUCH_BLOCKED_REASON));
+        return Err(QaError::unavailable(IOS_BASELINE_BLOCKED_REASON));
     }
     mobile::android_compare_baseline(id, manager.mobile_baselines())
         .await
@@ -243,7 +244,7 @@ async fn mobile_framestats_from_body(platform: &str, id: &str, body: &[u8]) -> Q
 async fn mobile_framestats(platform: &str, id: &str, package: &str) -> QaResult<Reply> {
     let platform = Platform::parse(platform)?;
     if platform == Platform::Ios {
-        return Err(QaError::unavailable(IOS_TOUCH_BLOCKED_REASON));
+        return Err(QaError::unavailable(IOS_FRAMESTATS_BLOCKED_REASON));
     }
     mobile::android_framestats(id, package).await.map(Reply::ok)
 }
@@ -549,7 +550,33 @@ mod tests {
         .unwrap();
         assert_eq!(ios_hierarchy.status, StatusCode::NOT_IMPLEMENTED);
         assert_eq!(ios_hierarchy.code, "capability_unavailable");
-        assert_eq!(ios_hierarchy.message, IOS_TOUCH_BLOCKED_REASON);
+        assert_eq!(ios_hierarchy.message, IOS_HIERARCHY_BLOCKED_REASON);
+
+        let ios_baseline = handle(
+            &Method::POST,
+            "/api/qa/mobile/devices/ios/8010C576-41B5-4C64-BA6C-8D3CE304109B/baseline",
+            &manager,
+            b"{}",
+        )
+        .await
+        .unwrap()
+        .err()
+        .unwrap();
+        assert_eq!(ios_baseline.status, StatusCode::NOT_IMPLEMENTED);
+        assert_eq!(ios_baseline.message, IOS_BASELINE_BLOCKED_REASON);
+
+        let ios_framestats = handle(
+            &Method::GET,
+            "/api/qa/mobile/devices/ios/8010C576-41B5-4C64-BA6C-8D3CE304109B/framestats?package=com.example.app",
+            &manager,
+            b"",
+        )
+        .await
+        .unwrap()
+        .err()
+        .unwrap();
+        assert_eq!(ios_framestats.status, StatusCode::NOT_IMPLEMENTED);
+        assert_eq!(ios_framestats.message, IOS_FRAMESTATS_BLOCKED_REASON);
 
         let ios_bad_bundle = handle(
             &Method::POST,

@@ -28,6 +28,12 @@ const JANK_FRAME_THRESHOLD_MS: f64 = 16.666_667;
 
 pub(crate) const IOS_TOUCH_BLOCKED_REASON: &str =
     "iOS 시뮬레이터는 현재 부팅, 앱 실행, 화면 캡처만 지원합니다. 터치와 텍스트 자동 입력은 지원되지 않습니다.";
+pub(crate) const IOS_HIERARCHY_BLOCKED_REASON: &str =
+    "iOS 시뮬레이터는 현재 UI 계층 조회를 지원하지 않습니다. 부팅, 앱 실행, 화면 캡처만 지원합니다.";
+pub(crate) const IOS_BASELINE_BLOCKED_REASON: &str =
+    "iOS 시뮬레이터는 현재 UI 계층 기반 전후 비교를 지원하지 않습니다. 화면 캡처로 직접 확인해 주세요.";
+pub(crate) const IOS_FRAMESTATS_BLOCKED_REASON: &str =
+    "iOS 시뮬레이터는 현재 프레임 통계 수집을 지원하지 않습니다. Android 에뮬레이터·기기에서만 사용할 수 있습니다.";
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub(crate) enum Platform {
@@ -92,15 +98,21 @@ pub(crate) struct UiBounds {
 
 impl UiBounds {
     pub(crate) fn center_x(self) -> i32 {
-        self.left + (self.right - self.left) / 2
+        ((i64::from(self.left) + i64::from(self.right)) / 2) as i32
     }
 
     pub(crate) fn center_y(self) -> i32 {
-        self.top + (self.bottom - self.top) / 2
+        ((i64::from(self.top) + i64::from(self.bottom)) / 2) as i32
     }
 
     pub(crate) fn is_non_empty(self) -> bool {
         self.right > self.left && self.bottom > self.top
+    }
+
+    fn area(self) -> i64 {
+        let w = (i64::from(self.right) - i64::from(self.left)).max(0);
+        let h = (i64::from(self.bottom) - i64::from(self.top)).max(0);
+        w.saturating_mul(h)
     }
 
     fn json(self) -> Value {
@@ -211,12 +223,22 @@ impl ScrollDirection {
         }
     }
 
-    fn swipe_coords(self) -> (i32, i32, i32, i32) {
+    fn swipe_coords(self, bounds: UiBounds) -> (i32, i32, i32, i32) {
+        let left = i64::from(bounds.left);
+        let top = i64::from(bounds.top);
+        let width = (i64::from(bounds.right) - left).max(1);
+        let height = (i64::from(bounds.bottom) - top).max(1);
+        let cx = (left + width / 2) as i32;
+        let cy = (top + height / 2) as i32;
+        let y_low = (top + (height * 3) / 4) as i32;
+        let y_high = (top + height / 4) as i32;
+        let x_right = (left + (width * 4) / 5) as i32;
+        let x_left = (left + width / 5) as i32;
         match self {
-            Self::Down => (540, 1500, 540, 500),
-            Self::Up => (540, 500, 540, 1500),
-            Self::Left => (900, 1000, 180, 1000),
-            Self::Right => (180, 1000, 900, 1000),
+            Self::Down => (cx, y_low, cx, y_high),
+            Self::Up => (cx, y_high, cx, y_low),
+            Self::Left => (x_right, cy, x_left, cy),
+            Self::Right => (x_left, cy, x_right, cy),
         }
     }
 }
@@ -255,6 +277,7 @@ pub(crate) struct HierarchySnapshot {
 #[derive(Debug, Clone)]
 pub(crate) struct MobileBaseline {
     pub captured_at_ms: i64,
+    pub last_accessed_seq: u64,
     pub screenshot_png: Vec<u8>,
     pub nodes: Vec<UiNode>,
 }
@@ -262,24 +285,46 @@ pub(crate) struct MobileBaseline {
 #[derive(Default)]
 pub(crate) struct BaselineStore {
     entries: BTreeMap<String, MobileBaseline>,
+    next_seq: u64,
 }
 
 impl BaselineStore {
-    pub(crate) fn insert(&mut self, device_id: String, baseline: MobileBaseline) {
-        if !self.entries.contains_key(&device_id) && self.entries.len() >= MAX_MOBILE_BASELINES
-            && let Some(oldest_key) = self
+    pub(crate) fn insert(
+        &mut self,
+        device_id: String,
+        captured_at_ms: i64,
+        screenshot_png: Vec<u8>,
+        nodes: Vec<UiNode>,
+    ) {
+        self.next_seq = self.next_seq.saturating_add(1);
+        let seq = self.next_seq;
+        if !self.entries.contains_key(&device_id)
+            && self.entries.len() >= MAX_MOBILE_BASELINES
+            && let Some(lru_key) = self
                 .entries
                 .iter()
-                .min_by_key(|(_, entry)| entry.captured_at_ms)
+                .min_by_key(|(_, entry)| entry.last_accessed_seq)
                 .map(|(k, _)| k.clone())
         {
-            self.entries.remove(&oldest_key);
+            self.entries.remove(&lru_key);
         }
-        self.entries.insert(device_id, baseline);
+        self.entries.insert(
+            device_id,
+            MobileBaseline {
+                captured_at_ms,
+                last_accessed_seq: seq,
+                screenshot_png,
+                nodes,
+            },
+        );
     }
 
-    pub(crate) fn get(&self, device_id: &str) -> Option<&MobileBaseline> {
-        self.entries.get(device_id)
+    pub(crate) fn get_touch(&mut self, device_id: &str) -> Option<MobileBaseline> {
+        self.next_seq = self.next_seq.saturating_add(1);
+        let seq = self.next_seq;
+        let entry = self.entries.get_mut(device_id)?;
+        entry.last_accessed_seq = seq;
+        Some(entry.clone())
     }
 
     pub(crate) fn clear(&mut self) {
@@ -303,9 +348,17 @@ pub(crate) struct FrameStatsSummary {
 
 impl FrameStatsSummary {
     fn json(&self, device_id: &str) -> Value {
+        let has_frames = self.total_frames > 0;
+        let status = if has_frames {
+            "collected"
+        } else {
+            "no_frames_recorded"
+        };
         json!({
             "deviceId": device_id,
             "package": self.package,
+            "hasFrames": has_frames,
+            "status": status,
             "totalFrames": self.total_frames,
             "jankyFrames": self.janky_frames,
             "jankRatio": self.jank_ratio,
@@ -530,24 +583,12 @@ pub(crate) async fn android_element_action(id: &str, action: ElementAction) -> Q
             validate_android_package(&package)?;
             if let Some(act) = activity.as_deref() {
                 validate_android_activity(act)?;
-                let component = format!("{package}/{act}");
-                tool("adb", &["-s", id, "shell", "am", "start", "-n", &component]).await?;
+                let shell_cmd = build_am_start_command(&package, act);
+                let output = tool_output("adb", &["-s", id, "shell", &shell_cmd]).await?;
+                verify_am_start_output(&output)?;
             } else {
-                tool(
-                    "adb",
-                    &[
-                        "-s",
-                        id,
-                        "shell",
-                        "monkey",
-                        "-p",
-                        &package,
-                        "-c",
-                        "android.intent.category.LAUNCHER",
-                        "1",
-                    ],
-                )
-                .await?;
+                let shell_cmd = build_monkey_command(&package);
+                tool("adb", &["-s", id, "shell", &shell_cmd]).await?;
             }
             Ok(json!({
                 "ok": true,
@@ -562,6 +603,9 @@ pub(crate) async fn android_element_action(id: &str, action: ElementAction) -> Q
             ensure_selector_non_empty(&selector)?;
             let snapshot = fetch_android_hierarchy(id).await?;
             let node = resolve_unique_node(&snapshot.nodes, &selector)?.clone();
+            if !node.enabled {
+                return Err(QaError::element_disabled());
+            }
             let cx = node.bounds.center_x();
             let cy = node.bounds.center_y();
             tap(id, f64::from(cx), f64::from(cy)).await?;
@@ -574,11 +618,17 @@ pub(crate) async fn android_element_action(id: &str, action: ElementAction) -> Q
                 "isAfRunDone": false,
             }))
         }
-        ElementAction::Input { selector, text: input_text } => {
+        ElementAction::Input {
+            selector,
+            text: input_text,
+        } => {
             ensure_selector_non_empty(&selector)?;
             text_command(&input_text)?;
             let snapshot = fetch_android_hierarchy(id).await?;
             let node = resolve_unique_node(&snapshot.nodes, &selector)?.clone();
+            if !node.enabled {
+                return Err(QaError::element_disabled());
+            }
             let cx = node.bounds.center_x();
             let cy = node.bounds.center_y();
             tap(id, f64::from(cx), f64::from(cy)).await?;
@@ -637,6 +687,7 @@ pub(crate) async fn android_element_action(id: &str, action: ElementAction) -> Q
         } => {
             ensure_selector_non_empty(&selector)?;
             let limit = max_swipes.clamp(1, MAX_SCROLL_SWIPES);
+            let mut cached_screen_bounds: Option<UiBounds> = None;
             for swipe_idx in 0..=limit {
                 let snapshot = fetch_android_hierarchy(id).await?;
                 match resolve_unique_node(&snapshot.nodes, &selector) {
@@ -654,7 +705,21 @@ pub(crate) async fn android_element_action(id: &str, action: ElementAction) -> Q
                     Err(_) => {}
                 }
                 if swipe_idx < limit {
-                    let (x1, y1, x2, y2) = direction.swipe_coords();
+                    let bounds = match scrollable_bounds_from_hierarchy(&snapshot.nodes) {
+                        Some(container) => container,
+                        None => {
+                            if cached_screen_bounds.is_none() {
+                                cached_screen_bounds = Some(resolve_screen_bounds(id, &snapshot.nodes).await);
+                            }
+                            cached_screen_bounds.unwrap_or(UiBounds {
+                                left: 0,
+                                top: 0,
+                                right: 720,
+                                bottom: 1280,
+                            })
+                        }
+                    };
+                    let (x1, y1, x2, y2) = direction.swipe_coords(bounds);
                     swipe(id, x1, y1, x2, y2, 300).await?;
                 }
             }
@@ -677,14 +742,10 @@ pub(crate) async fn android_capture_baseline(
     let captured_at_ms = now_ms();
     let screenshot_bytes = screenshot_png.len();
     let node_count = snapshot.nodes.len();
-    store.lock().await.insert(
-        id.to_string(),
-        MobileBaseline {
-            captured_at_ms,
-            screenshot_png,
-            nodes: snapshot.nodes,
-        },
-    );
+    store
+        .lock()
+        .await
+        .insert(id.to_string(), captured_at_ms, screenshot_png, snapshot.nodes);
     Ok(json!({
         "ok": true,
         "deviceId": id,
@@ -704,18 +765,18 @@ pub(crate) async fn android_compare_baseline(
     let baseline = store
         .lock()
         .await
-        .get(id)
-        .cloned()
+        .get_touch(id)
         .ok_or_else(|| QaError::baseline_not_found(id))?;
     let (current_png, current_snapshot) = tokio::try_join!(
         screenshot(Platform::Android, id),
         fetch_android_hierarchy(id),
     )?;
-    let pixel_diff = compare_pngs(
-        &baseline.screenshot_png,
-        &current_png,
-        DEFAULT_PIXEL_THRESHOLD,
-    )?;
+    let baseline_png = baseline.screenshot_png;
+    let pixel_diff = tokio::task::spawn_blocking(move || {
+        compare_pngs(&baseline_png, &current_png, DEFAULT_PIXEL_THRESHOLD)
+    })
+    .await
+    .map_err(|_| QaError::browser("Image comparison task failed"))??;
     let (added, removed) = diff_ui_elements(&baseline.nodes, &current_snapshot.nodes);
     Ok(json!({
         "deviceId": id,
@@ -741,13 +802,118 @@ pub(crate) async fn android_compare_baseline(
 pub(crate) async fn android_framestats(id: &str, package: &str) -> QaResult<Value> {
     check_id(Platform::Android, id)?;
     validate_android_package(package)?;
-    let raw = tool(
-        "adb",
-        &["-s", id, "shell", "dumpsys", "gfxinfo", package, "framestats"],
-    )
-    .await?;
+    let shell_cmd = build_framestats_command(package);
+    let raw = tool("adb", &["-s", id, "shell", &shell_cmd]).await?;
     let summary = parse_framestats(package, &String::from_utf8_lossy(&raw))?;
     Ok(summary.json(id))
+}
+
+fn shell_single_quote(raw: &str) -> String {
+    let mut quoted = String::with_capacity(raw.len() + 2);
+    quoted.push('\'');
+    quoted.push_str(&raw.replace('\'', "'\\''"));
+    quoted.push('\'');
+    quoted
+}
+
+fn build_am_start_command(package: &str, activity: &str) -> String {
+    let component = format!("{package}/{activity}");
+    format!("am start -n {}", shell_single_quote(&component))
+}
+
+fn build_monkey_command(package: &str) -> String {
+    format!(
+        "monkey -p {} -c android.intent.category.LAUNCHER 1",
+        shell_single_quote(package)
+    )
+}
+
+fn build_framestats_command(package: &str) -> String {
+    format!("dumpsys gfxinfo {} framestats", shell_single_quote(package))
+}
+
+fn verify_am_start_output(output: &std::process::Output) -> QaResult<()> {
+    if !output.status.success() {
+        return Err(QaError::browser("Android activity launch failed"));
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let combined = format!("{stdout}\n{stderr}");
+    if combined
+        .lines()
+        .any(|line| {
+            let trimmed = line.trim_start();
+            trimmed.starts_with("Error:")
+                || trimmed.starts_with("Error type")
+                || trimmed.contains("Activity class") && trimmed.contains("does not exist")
+                || trimmed.contains("SecurityException")
+        })
+    {
+        return Err(QaError::browser("Android activity launch reported an error"));
+    }
+    Ok(())
+}
+
+fn scrollable_bounds_from_hierarchy(nodes: &[UiNode]) -> Option<UiBounds> {
+    nodes
+        .iter()
+        .filter(|n| n.scrollable && n.bounds.is_non_empty())
+        .max_by_key(|n| n.bounds.area())
+        .map(|n| n.bounds)
+}
+
+async fn resolve_screen_bounds(id: &str, nodes: &[UiNode]) -> UiBounds {
+    if let Ok(bytes) = tool("adb", &["-s", id, "shell", "wm", "size"]).await
+        && let Some((w, h)) = parse_wm_size(&String::from_utf8_lossy(&bytes))
+    {
+        return UiBounds {
+            left: 0,
+            top: 0,
+            right: w,
+            bottom: h,
+        };
+    }
+    let max_right = nodes.iter().map(|n| n.bounds.right).max().unwrap_or(0);
+    let max_bottom = nodes.iter().map(|n| n.bounds.bottom).max().unwrap_or(0);
+    if max_right > 0 && max_bottom > 0 {
+        UiBounds {
+            left: 0,
+            top: 0,
+            right: max_right,
+            bottom: max_bottom,
+        }
+    } else {
+        UiBounds {
+            left: 0,
+            top: 0,
+            right: 720,
+            bottom: 1280,
+        }
+    }
+}
+
+fn parse_wm_size(raw: &str) -> Option<(i32, i32)> {
+    let mut physical: Option<(i32, i32)> = None;
+    let mut override_size: Option<(i32, i32)> = None;
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        let target = if let Some(rest) = trimmed.strip_prefix("Override size:") {
+            Some((rest.trim(), &mut override_size))
+        } else {
+            trimmed
+                .strip_prefix("Physical size:")
+                .map(|rest| (rest.trim(), &mut physical))
+        };
+        if let Some((dim_str, slot)) = target
+            && let Some((w_raw, h_raw)) = dim_str.split_once('x')
+            && let (Ok(w), Ok(h)) = (w_raw.trim().parse::<i32>(), h_raw.trim().parse::<i32>())
+            && w > 0
+            && h > 0
+        {
+            *slot = Some((w, h));
+        }
+    }
+    override_size.or(physical)
 }
 
 fn ensure_selector_non_empty(selector: &UiSelector) -> QaResult<()> {
@@ -1674,21 +1840,87 @@ Flags,IntendedVsync,Vsync,OldestInputEvent,NewestInputEvent,HandleInputStart,Ani
     }
 
     #[test]
-    fn baseline_store_bounds_capacity_and_evicts_oldest() {
+    fn baseline_store_evicts_least_recently_used_entry() {
         let mut store = BaselineStore::default();
-        for idx in 0..(MAX_MOBILE_BASELINES + 2) {
-            store.insert(
-                format!("emulator-{idx}"),
-                MobileBaseline {
-                    captured_at_ms: idx as i64,
-                    screenshot_png: Vec::new(),
-                    nodes: Vec::new(),
-                },
-            );
+        for idx in 0..MAX_MOBILE_BASELINES {
+            store.insert(format!("emulator-{idx}"), idx as i64, Vec::new(), Vec::new());
         }
+        assert!(store.get_touch("emulator-0").is_some());
+        store.insert("emulator-new".into(), 999, Vec::new(), Vec::new());
         assert_eq!(store.entries.len(), MAX_MOBILE_BASELINES);
-        assert!(store.get("emulator-0").is_none());
-        assert!(store.get("emulator-1").is_none());
-        assert!(store.get("emulator-2").is_some());
+        assert!(store.entries.contains_key("emulator-0"));
+        assert!(!store.entries.contains_key("emulator-1"));
+        assert!(store.entries.contains_key("emulator-new"));
+    }
+
+    #[test]
+    fn adb_shell_commands_single_quote_dollar_and_dynamic_arguments() {
+        assert_eq!(
+            build_am_start_command("com.example.shop", "com.example.Main$Inner"),
+            "am start -n 'com.example.shop/com.example.Main$Inner'"
+        );
+        assert_eq!(
+            build_am_start_command("com.example.shop", "com.example.A$IFS"),
+            "am start -n 'com.example.shop/com.example.A$IFS'"
+        );
+        assert_eq!(
+            build_monkey_command("com.example.shop"),
+            "monkey -p 'com.example.shop' -c android.intent.category.LAUNCHER 1"
+        );
+        assert_eq!(
+            build_framestats_command("com.example.shop"),
+            "dumpsys gfxinfo 'com.example.shop' framestats"
+        );
+    }
+
+    #[test]
+    fn swipe_coordinates_adapt_to_720p_1080p_and_scrollable_containers() {
+        assert_eq!(parse_wm_size("Physical size: 720x1280\n"), Some((720, 1280)));
+        assert_eq!(
+            parse_wm_size("Physical size: 1080x2400\nOverride size: 720x1280\n"),
+            Some((720, 1280))
+        );
+
+        let hd = UiBounds {
+            left: 0,
+            top: 0,
+            right: 720,
+            bottom: 1280,
+        };
+        assert_eq!(ScrollDirection::Down.swipe_coords(hd), (360, 960, 360, 320));
+        assert_eq!(ScrollDirection::Left.swipe_coords(hd), (576, 640, 144, 640));
+
+        let fhd = UiBounds {
+            left: 0,
+            top: 0,
+            right: 1080,
+            bottom: 2400,
+        };
+        assert_eq!(
+            ScrollDirection::Down.swipe_coords(fhd),
+            (540, 1800, 540, 600)
+        );
+        assert_eq!(
+            ScrollDirection::Up.swipe_coords(fhd),
+            (540, 600, 540, 1800)
+        );
+
+        let large = UiBounds {
+            left: i32::MAX - 10,
+            top: i32::MAX - 20,
+            right: i32::MAX,
+            bottom: i32::MAX,
+        };
+        assert_eq!(large.center_x(), i32::MAX - 5);
+        assert_eq!(large.center_y(), i32::MAX - 10);
+    }
+
+    #[test]
+    fn empty_framestats_reports_no_frames_recorded_status() {
+        let summary = parse_framestats("com.example.app", "No data").unwrap();
+        let json = summary.json("emulator-5554");
+        assert_eq!(json["hasFrames"], false);
+        assert_eq!(json["status"], "no_frames_recorded");
+        assert_eq!(json["totalFrames"], 0);
     }
 }

@@ -257,6 +257,14 @@ impl QaError {
         )
     }
 
+    pub(crate) fn element_disabled() -> Self {
+        Self::new(
+            StatusCode::CONFLICT,
+            "element_disabled",
+            "Matched UI node is disabled and cannot receive input",
+        )
+    }
+
     pub(crate) fn baseline_not_found(device_id: &str) -> Self {
         Self::new(
             StatusCode::NOT_FOUND,

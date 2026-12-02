@@ -55,7 +55,12 @@ pub(crate) fn compare_pngs(
         let dr = b_px[0].abs_diff(c_px[0]);
         let dg = b_px[1].abs_diff(c_px[1]);
         let db = b_px[2].abs_diff(c_px[2]);
-        if dr > channel_threshold || dg > channel_threshold || db > channel_threshold {
+        let da = b_px[3].abs_diff(c_px[3]);
+        if dr > channel_threshold
+            || dg > channel_threshold
+            || db > channel_threshold
+            || da > channel_threshold
+        {
             changed_pixels = changed_pixels.saturating_add(1);
         }
     }
@@ -703,5 +708,165 @@ mod tests {
             compare_pngs(fixed_huffman_1x1, fixed_huffman_1x1, DEFAULT_PIXEL_THRESHOLD).unwrap();
         assert_eq!(self_diff.changed_pixels, 0);
         assert_eq!(self_diff.total_pixels, 1);
+    }
+
+    #[test]
+    fn opacity_only_alpha_change_is_detected() {
+        let opaque = encode_rgba_png(1, 1, &[[10, 20, 30, 255]]);
+        let translucent = encode_rgba_png(1, 1, &[[10, 20, 30, 120]]);
+        let diff = compare_pngs(&opaque, &translucent, DEFAULT_PIXEL_THRESHOLD).unwrap();
+        assert_eq!(diff.changed_pixels, 1);
+        assert_eq!(diff.total_pixels, 1);
+        assert_eq!(diff.pixel_change_ratio, 1.0);
+    }
+
+    struct BitWriter {
+        bytes: Vec<u8>,
+        cur: u8,
+        used: u8,
+    }
+
+    impl BitWriter {
+        fn new() -> Self {
+            Self {
+                bytes: Vec::new(),
+                cur: 0,
+                used: 0,
+            }
+        }
+
+        fn push_lsb(&mut self, value: u32, bits: u8) {
+            for i in 0..bits {
+                let bit = ((value >> i) & 1) as u8;
+                self.cur |= bit << self.used;
+                self.used += 1;
+                if self.used == 8 {
+                    self.bytes.push(self.cur);
+                    self.cur = 0;
+                    self.used = 0;
+                }
+            }
+        }
+
+        fn push_msb(&mut self, value: u32, bits: u8) {
+            for i in (0..bits).rev() {
+                let bit = ((value >> i) & 1) as u8;
+                self.cur |= bit << self.used;
+                self.used += 1;
+                if self.used == 8 {
+                    self.bytes.push(self.cur);
+                    self.cur = 0;
+                    self.used = 0;
+                }
+            }
+        }
+
+        fn finish(mut self) -> Vec<u8> {
+            if self.used > 0 {
+                self.bytes.push(self.cur);
+            }
+            self.bytes
+        }
+    }
+
+    fn build_raw_png(
+        width: u32,
+        height: u32,
+        color_type: u8,
+        plte: Option<&[u8]>,
+        idat: &[u8],
+    ) -> Vec<u8> {
+        let mut png = PNG_MAGIC.to_vec();
+        let mut ihdr = Vec::with_capacity(13);
+        ihdr.extend_from_slice(&width.to_be_bytes());
+        ihdr.extend_from_slice(&height.to_be_bytes());
+        ihdr.extend_from_slice(&[8, color_type, 0, 0, 0]);
+        push_chunk(&mut png, b"IHDR", &ihdr);
+        if let Some(palette) = plte {
+            push_chunk(&mut png, b"PLTE", palette);
+        }
+        push_chunk(&mut png, b"IDAT", idat);
+        push_chunk(&mut png, b"IEND", &[]);
+        png
+    }
+
+    fn wrap_zlib(deflate: &[u8]) -> Vec<u8> {
+        let mut out = vec![0x78, 0x01];
+        out.extend_from_slice(deflate);
+        out.extend_from_slice(&[0, 0, 0, 1]);
+        out
+    }
+
+    #[test]
+    fn rejects_oversized_dimensions_and_pixel_count() {
+        let valid = encode_rgba_png(1, 1, &[[0, 0, 0, 255]]);
+        let too_wide = build_raw_png(MAX_IMAGE_DIM + 1, 1, 6, None, &[0x78, 0x01, 0, 0, 0, 1]);
+        let err_wide = compare_pngs(&too_wide, &valid, DEFAULT_PIXEL_THRESHOLD).unwrap_err();
+        assert!(err_wide.message.contains("dimensions out of bounds"));
+
+        let too_many_pixels = build_raw_png(8000, 8000, 6, None, &[0x78, 0x01, 0, 0, 0, 1]);
+        let err_pixels =
+            compare_pngs(&too_many_pixels, &valid, DEFAULT_PIXEL_THRESHOLD).unwrap_err();
+        assert!(err_pixels.message.contains("dimensions out of bounds"));
+    }
+
+    #[test]
+    fn rejects_zlib_decompression_bomb() {
+        let valid = encode_rgba_png(1, 1, &[[0, 0, 0, 255]]);
+        let mut bw = BitWriter::new();
+        bw.push_lsb(1, 1);
+        bw.push_lsb(1, 2);
+        bw.push_msb(48, 8);
+        for _ in 0..8 {
+            bw.push_msb(197, 8);
+            bw.push_msb(0, 5);
+        }
+        bw.push_msb(0, 7);
+        let zlib = wrap_zlib(&bw.finish());
+        let bomb = build_raw_png(1, 1, 6, None, &zlib);
+        let err = compare_pngs(&bomb, &valid, DEFAULT_PIXEL_THRESHOLD).unwrap_err();
+        assert!(err.message.contains("exceeds expected size"));
+    }
+
+    #[test]
+    fn rejects_truncated_idat_stream() {
+        let valid = encode_rgba_png(1, 1, &[[0, 0, 0, 255]]);
+        let truncated_zlib = vec![
+            0x78, 0x01, 0x01, 0x14, 0x00, 0xEB, 0xFF, 0x00, 0x00, 0x00, 0x01,
+        ];
+        let broken = build_raw_png(2, 2, 6, None, &truncated_zlib);
+        assert!(compare_pngs(&broken, &valid, DEFAULT_PIXEL_THRESHOLD).is_err());
+    }
+
+    #[test]
+    fn rejects_out_of_range_back_reference_distance() {
+        let valid = encode_rgba_png(1, 1, &[[0, 0, 0, 255]]);
+        let mut bw = BitWriter::new();
+        bw.push_lsb(1, 1);
+        bw.push_lsb(1, 2);
+        bw.push_msb(48, 8);
+        bw.push_msb(1, 7);
+        bw.push_msb(4, 5);
+        bw.push_lsb(0, 1);
+        bw.push_msb(0, 7);
+        let zlib = wrap_zlib(&bw.finish());
+        let bad_dist = build_raw_png(1, 1, 6, None, &zlib);
+        let err = compare_pngs(&bad_dist, &valid, DEFAULT_PIXEL_THRESHOLD).unwrap_err();
+        assert!(err.message.contains("back-reference distance"));
+    }
+
+    #[test]
+    fn rejects_out_of_range_palette_index() {
+        let valid = encode_rgba_png(1, 1, &[[0, 0, 0, 255]]);
+        let raw = [0u8, 5u8];
+        let mut zlib = vec![0x78, 0x01, 0x01];
+        let len = raw.len() as u16;
+        zlib.extend_from_slice(&len.to_le_bytes());
+        zlib.extend_from_slice(&(!len).to_le_bytes());
+        zlib.extend_from_slice(&raw);
+        zlib.extend_from_slice(&adler32(&raw).to_be_bytes());
+        let bad_palette = build_raw_png(1, 1, 3, Some(&[10, 20, 30]), &zlib);
+        let err = compare_pngs(&bad_palette, &valid, DEFAULT_PIXEL_THRESHOLD).unwrap_err();
+        assert!(err.message.contains("palette index out of range"));
     }
 }

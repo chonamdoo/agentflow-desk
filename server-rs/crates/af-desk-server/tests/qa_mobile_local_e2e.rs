@@ -140,14 +140,17 @@ UI hierchary dumped to: /dev/tty
   <node text="Duplicate" resource-id="com.example.shop:id/dup_1" class="android.widget.Button" package="com.example.shop" content-desc="" clickable="true" enabled="true" focused="false" scrollable="false" bounds="[20,240][200,320]" />
   <node text="Duplicate" resource-id="com.example.shop:id/dup_2" class="android.widget.Button" package="com.example.shop" content-desc="" clickable="true" enabled="true" focused="false" scrollable="false" bounds="[220,240][400,320]" />
   <node text="secret-pw-123" password="true" resource-id="com.example.shop:id/pw" class="android.widget.EditText" package="com.example.shop" content-desc="" clickable="true" enabled="true" focused="false" scrollable="false" bounds="[20,360][400,440]" />
+  <node text="Submit Disabled" resource-id="com.example.shop:id/disabled_btn" class="android.widget.Button" package="com.example.shop" content-desc="" clickable="true" enabled="false" focused="false" scrollable="false" bounds="[20,460][400,540]" />
 </hierarchy>
 EOF
       fi
     fi
     ;;
   shell)
-    if [ "$2" = "dumpsys" ]; then
-      cat <<'EOF'
+    CMD="$2"
+    case "$CMD" in
+      dumpsys*)
+        cat <<'EOF'
 Applications Graphics Acceleration Info:
 ---PROFILEDATA---
 Flags,IntendedVsync,Vsync,FrameCompleted,
@@ -157,9 +160,21 @@ Flags,IntendedVsync,Vsync,FrameCompleted,
 1,4000000000,4000000000,4090000000,
 ---PROFILEDATA---
 EOF
-    elif [ "$2" = "input" ] && [ "$3" = "swipe" ]; then
-      printf 'changed' > "$STATE/mode"
-    fi
+        ;;
+      "wm")
+        printf 'Physical size: 720x1280\n'
+        ;;
+      "input")
+        if [ "${{3:-}}" = "swipe" ]; then
+          printf 'changed' > "$STATE/mode"
+        fi
+        ;;
+      "am start"*)
+        if printf '%s' "$CMD" | grep -q 'BrokenActivity'; then
+          printf 'Error type 3\nError: Activity class {{com.example.shop/.BrokenActivity}} does not exist.\n'
+        fi
+        ;;
+    esac
     ;;
 esac
 "#,
@@ -347,6 +362,27 @@ fn encode_rgba_png(width: u32, height: u32, pixels: &[[u8; 4]]) -> Vec<u8> {
     png
 }
 
+fn contains_png_file(dir: &Path) -> bool {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return false;
+    };
+    for entry in entries.filter_map(Result::ok) {
+        let path = entry.path();
+        if path.is_dir() {
+            if contains_png_file(&path) {
+                return true;
+            }
+        } else if path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("png"))
+        {
+            return true;
+        }
+    }
+    false
+}
+
 #[tokio::test]
 async fn local_mobile_qa_endpoints_enforce_determinism_security_and_honest_ios_status() {
     let fixture = LiveMobileFixture::start();
@@ -386,10 +422,21 @@ async fn local_mobile_qa_endpoints_enforce_determinism_security_and_honest_ios_s
         )
         .await;
     assert_eq!(hier_status, StatusCode::OK);
-    assert_eq!(hier["nodeCount"], 4);
+    assert_eq!(hier["nodeCount"], 5);
     assert_eq!(hier["isAfRunDone"], false);
     assert!(!hier.to_string().contains("secret-pw-123"));
     assert!(hier.to_string().contains("[REDACTED]"));
+
+    let (dis_status, dis) = fixture
+        .request(
+            Method::POST,
+            &format!("/api/qa/mobile/devices/android/{ANDROID_ID}/element-action"),
+            Some(json!({"action": "tap", "resourceId": "com.example.shop:id/disabled_btn"})),
+            true,
+        )
+        .await;
+    assert_eq!(dis_status, StatusCode::CONFLICT);
+    assert_eq!(dis["error"]["code"], "element_disabled");
 
     let (amb_status, amb) = fixture
         .request(
@@ -458,7 +505,7 @@ async fn local_mobile_qa_endpoints_enforce_determinism_security_and_honest_ios_s
             Some(json!({
                 "action": "launch_app",
                 "package": "com.example.shop",
-                "activity": ".MainActivity"
+                "activity": "com.example.Main$Inner"
             })),
             true,
         )
@@ -466,6 +513,20 @@ async fn local_mobile_qa_endpoints_enforce_determinism_security_and_honest_ios_s
     assert_eq!(launch_status, StatusCode::OK);
     assert_eq!(launch_body["action"], "launch_app");
     assert_eq!(launch_body["isAfRunDone"], false);
+
+    let (broken_launch_status, _) = fixture
+        .request(
+            Method::POST,
+            &format!("/api/qa/mobile/devices/android/{ANDROID_ID}/element-action"),
+            Some(json!({
+                "action": "launch_app",
+                "package": "com.example.shop",
+                "activity": ".BrokenActivity"
+            })),
+            true,
+        )
+        .await;
+    assert_eq!(broken_launch_status, StatusCode::BAD_GATEWAY);
 
     let (no_base_status, no_base) = fixture
         .request(
@@ -487,14 +548,9 @@ async fn local_mobile_qa_endpoints_enforce_determinism_security_and_honest_ios_s
         )
         .await;
     assert_eq!(base_status, StatusCode::OK);
-    assert_eq!(base_body["nodeCount"], 4);
+    assert_eq!(base_body["nodeCount"], 5);
     assert_eq!(base_body["isAfRunDone"], false);
-    assert!(
-        !fs::read_dir(&fixture.data_dir)
-            .unwrap()
-            .filter_map(Result::ok)
-            .any(|entry| entry.file_name().to_string_lossy().ends_with(".png"))
-    );
+    assert!(!contains_png_file(&fixture.data_dir));
 
     fixture.set_mode("changed");
     let (cmp_status, cmp_body) = fixture
@@ -510,7 +566,7 @@ async fn local_mobile_qa_endpoints_enforce_determinism_security_and_honest_ios_s
     assert_eq!(cmp_body["totalPixels"], 4);
     assert!((cmp_body["pixelChangeRatio"].as_f64().unwrap() - 0.25).abs() < 1e-9);
     assert_eq!(cmp_body["addedCount"], 1);
-    assert_eq!(cmp_body["removedCount"], 3);
+    assert_eq!(cmp_body["removedCount"], 4);
     assert_eq!(cmp_body["isAfRunDone"], false);
     assert!(cmp_body.get("verdict").is_none());
     assert!(cmp_body.get("passed").is_none());
@@ -558,6 +614,8 @@ async fn local_mobile_qa_endpoints_enforce_determinism_security_and_honest_ios_s
         )
         .await;
     assert_eq!(fs_status, StatusCode::OK);
+    assert_eq!(fs_body["hasFrames"], true);
+    assert_eq!(fs_body["status"], "collected");
     assert_eq!(fs_body["totalFrames"], 3);
     assert_eq!(fs_body["jankyFrames"], 1);
     assert!((fs_body["maxMs"].as_f64().unwrap() - 22.0).abs() < 1e-6);
@@ -625,10 +683,13 @@ async fn local_mobile_qa_endpoints_enforce_determinism_security_and_honest_ios_s
     let adb_log = fs::read_to_string(&fixture.adb_log).unwrap();
     assert!(adb_log.contains(&format!("-s {ANDROID_ID} shell input tap 310 280")));
     assert!(adb_log.contains(&format!(
-        "-s {ANDROID_ID} shell am start -n com.example.shop/.MainActivity"
+        "-s {ANDROID_ID} shell am start -n 'com.example.shop/com.example.Main$Inner'"
     )));
     assert!(adb_log.contains(&format!(
-        "-s {ANDROID_ID} shell dumpsys gfxinfo com.example.shop framestats"
+        "-s {ANDROID_ID} shell input swipe 360 960 360 320 300"
+    )));
+    assert!(adb_log.contains(&format!(
+        "-s {ANDROID_ID} shell dumpsys gfxinfo 'com.example.shop' framestats"
     )));
     assert!(!adb_log.contains("rm -rf"));
 
