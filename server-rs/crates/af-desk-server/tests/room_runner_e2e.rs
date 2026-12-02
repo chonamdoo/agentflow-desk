@@ -569,17 +569,20 @@ async fn two_bot_sequential_relay_shared_history_wire_schema_and_ws_events() {
     let chain_id = final_room["activeChainId"]
         .as_str()
         .expect("activeChainId on completed room");
-    let chain_cp = af_desk_db::DeskDb::open(
-        &fixture.root.join("data").join("agentflow.db"),
-        None,
+    let chain_summary: String = af_desk_db::rusqlite::Connection::open_with_flags(
+        fixture.root.join("data").join("agentflow.db"),
+        af_desk_db::rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
     )
-    .expect("open db")
-    .get_prompt_checkpoint("chain", chain_id)
-    .expect("query chain checkpoint")
+    .expect("open db readonly")
+    .query_row(
+        "SELECT summary FROM prompt_checkpoint WHERE kind = 'chain' AND scope_id = ?1",
+        [chain_id],
+        |r| r.get(0),
+    )
     .expect("chain checkpoint persisted during real room run");
     assert!(
-        chain_cp.summary.contains("Codex proposed bounded LRU cache")
-            || chain_cp.summary.contains("CLAUDE_REVIEW_V2")
+        chain_summary.contains("Codex proposed bounded LRU cache")
+            || chain_summary.contains("CLAUDE_REVIEW_V2")
     );
 
     fixture.finish().await;
@@ -756,10 +759,11 @@ async fn stop_cancels_active_slow_cli_cleanly_and_blocks_second_bot() {
     assert_eq!(st, StatusCode::OK);
     assert_eq!(after["state"], "HALTED_LOOP");
     assert_eq!(after["haltReason"], "owner_clicked_stop");
-    let leaked_passes: i64 = af_desk_db::rusqlite::Connection::open(
+    let leaked_passes: i64 = af_desk_db::rusqlite::Connection::open_with_flags(
         fixture.root.join("data").join("agentflow.db"),
+        af_desk_db::rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
     )
-    .expect("open db")
+    .expect("open db readonly")
     .query_row(
         "SELECT COUNT(*) FROM chain_pass WHERE actual IS NULL",
         [],

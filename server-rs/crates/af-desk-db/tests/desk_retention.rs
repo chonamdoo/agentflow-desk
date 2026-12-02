@@ -603,5 +603,59 @@ fn temp_blob_gc_avoids_starvation_checkpoint_rolls_tail_and_archived_bot_filter_
     );
     assert!(append_err.is_err());
 
+    db.with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO usage_ledger (
+                session_id, turn_id, thread_id, provider, model, role, source,
+                input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens,
+                ts, updated_at
+             ) VALUES
+             ('bot:bot-target-arch', 'turn-big', 'conv-usage-1', 'claude', 'claude-sonnet-4-5', 'researcher', 'bot', 92000, 500, 3000, 0, 0, '2026-12-01T00:00:01Z', '2026-12-01T00:00:01Z'),
+             ('bot:bot-target-arch', 'turn-pass1', 'conv-usage-1', 'claude', 'claude-sonnet-4-5', 'researcher', 'bot', 450, 80, 0, 0, 0, '2026-12-01T00:00:02Z', '2026-12-01T00:00:02Z')",
+            [],
+        )?;
+        Ok(())
+    })
+    .expect("seed usage_ledger rows");
+    let peak_input = db
+        .latest_bot_conversation_input_tokens("bot-target-arch", "conv-usage-1")
+        .expect("query peak recent input tokens");
+    assert_eq!(peak_input, 95_000);
+
+    let wal_busy_path = root.join("wal-busy.db");
+    {
+        let writer = af_desk_db::rusqlite::Connection::open(&wal_busy_path).expect("open wal db");
+        writer
+            .execute_batch(
+                "PRAGMA auto_vacuum = NONE;
+                 PRAGMA journal_mode = WAL;
+                 CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT);
+                 INSERT INTO t VALUES (1, 'v1');",
+            )
+            .expect("seed wal db");
+        let reader = af_desk_db::rusqlite::Connection::open(&wal_busy_path).expect("open reader");
+        reader
+            .execute_batch("BEGIN DEFERRED; SELECT COUNT(*) FROM t;")
+            .expect("hold read txn");
+        writer
+            .execute("INSERT INTO t VALUES (2, 'v2')", [])
+            .expect("write uncheckpointed wal frame");
+        let err = migrate_db_to_incremental_auto_vacuum_staged(&wal_busy_path)
+            .expect_err("must fail closed when WAL checkpoint cannot truncate");
+        assert!(
+            err.to_string().contains("wal_checkpoint_incomplete")
+                || err.to_string().contains("Incomplete WAL checkpoint"),
+            "unexpected error: {err}"
+        );
+        reader.execute_batch("COMMIT;").expect("release read txn");
+        drop(reader);
+        drop(writer);
+    }
+    let after_release = af_desk_db::rusqlite::Connection::open(&wal_busy_path).expect("reopen");
+    let rows_intact: i64 = after_release
+        .query_row("SELECT COUNT(*) FROM t", [], |r| r.get(0))
+        .expect("count intact rows");
+    assert_eq!(rows_intact, 2, "live DB and WAL frames must remain completely intact on abort");
+
     let _ = fs::remove_dir_all(root);
 }

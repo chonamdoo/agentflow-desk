@@ -330,7 +330,7 @@ async fn room_and_bot_cursor_paging_tool_output_blobs_and_verified_backups_work(
             "/api/bots/rooms/room-page-e2e/messages",
             json!({
                 "originClass": "owner",
-                "content": format!("BIG_ROOM_MSG_{}", "z".repeat(22_000)),
+                "content": format!("BIG_ROOM_PROSE_{}", "z".repeat(22_000)),
                 "autoRun": false
             }),
         )
@@ -345,20 +345,77 @@ async fn room_and_bot_cursor_paging_tool_output_blobs_and_verified_backups_work(
         .await;
     assert_eq!(st, StatusCode::OK, "{room_big_page}");
     let latest_room_msg = &room_big_page["messages"][0];
-    let room_blob_id = latest_room_msg["toolOutputBlobId"]
+    assert!(
+        latest_room_msg["content"].as_str().unwrap_or("").len() > 22_000,
+        "user-visible Markdown prose must NOT be destructively truncated in DB"
+    );
+
+    let big_tool_turn = db
+        .upsert_bot_chat_turn_with_initial_content(
+            "bot-hist-1",
+            &json!({
+                "conversationId": "conv-tool-spill",
+                "content": "run tool"
+            }),
+            Some("pending"),
+        )
+        .expect("create bot chat turn for tool spill");
+    let assistant_mid = big_tool_turn["assistantMessage"]["messageId"]
         .as_str()
-        .expect("auto-spilled room toolOutputBlobId");
-    assert_eq!(latest_room_msg["truncated"], true);
-    assert!(latest_room_msg["content"].as_str().unwrap_or("").len() <= 16_384);
-    let (st, fetched_room_blob) = fixture
+        .expect("assistant messageId");
+    let big_secret_prose = format!(
+        "Secret prose {} sk-ant-api03-abcdefghijklmnopqrstuvwxyz0123456789ABCDEF",
+        "p".repeat(20_000)
+    );
+    assert!(
+        db.update_bot_chat_message_content(assistant_mid, &big_secret_prose)
+            .is_err(),
+        "check_secret_verdict must reject >16KiB secret prose rather than silently spilling it"
+    );
+    let big_tool_events = vec![json!({
+        "name": "shell",
+        "output": format!("TOOL_OUT_START_{}", "t".repeat(25_000))
+    })];
+    db.update_bot_chat_message_content_with_phase_and_tool_events(
+        assistant_mid,
+        "Clean assistant summary intact",
+        "completed",
+        &big_tool_events,
+    )
+    .expect("update assistant with oversized tool event");
+    let (st, tool_page) = fixture
         .request(
             Method::GET,
-            &format!("/api/bots/tool-output/{room_blob_id}"),
+            "/api/bots/bot-hist-1/messages?conversationId=conv-tool-spill&limit=5",
             Value::Null,
         )
         .await;
-    assert_eq!(st, StatusCode::OK, "{fetched_room_blob}");
-    assert!(fetched_room_blob["content"].as_str().unwrap_or("").starts_with("BIG_ROOM_MSG_"));
+    assert_eq!(st, StatusCode::OK, "{tool_page}");
+    let tool_msg = tool_page["messages"]
+        .as_array()
+        .expect("msgs")
+        .iter()
+        .find(|m| m["messageId"].as_str() == Some(assistant_mid))
+        .expect("spilled assistant message");
+    assert_eq!(tool_msg["content"], "Clean assistant summary intact");
+    assert_eq!(tool_msg["truncated"], true);
+    let auto_tool_blob_id = tool_msg["toolOutputBlobId"]
+        .as_str()
+        .expect("auto-spilled toolOutputBlobId");
+    let (st, fetched_tool_blob) = fixture
+        .request(
+            Method::GET,
+            &format!("/api/bots/tool-output/{auto_tool_blob_id}"),
+            Value::Null,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{fetched_tool_blob}");
+    assert!(
+        fetched_tool_blob["content"]
+            .as_str()
+            .unwrap_or("")
+            .starts_with("TOOL_OUT_START_")
+    );
 
     let proj_seq: i64 = db
         .with_conn(|conn| {
@@ -389,17 +446,23 @@ async fn room_and_bot_cursor_paging_tool_output_blobs_and_verified_backups_work(
         )
         .await;
     assert_eq!(st, StatusCode::OK, "{att_post}");
-    let registered_blobs: i64 = db
+    let (registered_blobs, pinned_blobs): (i64, i64) = db
         .with_conn(|conn| {
-            conn.query_row(
+            let reg: i64 = conn.query_row(
                 "SELECT COUNT(*) FROM temp_blob WHERE kind = 'chat_attachment'",
                 [],
                 |r| r.get(0),
-            )
-            .map_err(Into::into)
+            )?;
+            let pins: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM blob_pin WHERE kind = 'chat_message' AND owner_id = 'room-page-e2e'",
+                [],
+                |r| r.get(0),
+            )?;
+            Ok((reg, pins))
         })
-        .expect("temp_blob registered from real attachment upload");
+        .expect("temp_blob registered and pinned from real attachment upload");
     assert!(registered_blobs >= 1);
+    assert!(pinned_blobs >= 1, "committed attachments must be pinned against 24h auto-deletion");
 
     let (st, del_room) = fixture
         .request(
@@ -410,10 +473,47 @@ async fn room_and_bot_cursor_paging_tool_output_blobs_and_verified_backups_work(
         .await;
     assert_eq!(st, StatusCode::OK, "{del_room}");
     assert_eq!(del_room["purgeQueued"], true);
+    let remaining_room_pins: i64 = db
+        .with_conn(|conn| {
+            conn.query_row(
+                "SELECT COUNT(*) FROM blob_pin WHERE kind = 'chat_message' AND owner_id = 'room-page-e2e'",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(Into::into)
+        })
+        .expect("query pins after room delete");
+    assert_eq!(remaining_room_pins, 0, "room delete must unpin room attachments for GC");
     let (st, gone_room) = fixture
         .request(Method::GET, "/api/bots/rooms/room-page-e2e", Value::Null)
         .await;
     assert_eq!(st, StatusCode::NOT_FOUND, "{gone_room}");
+
+    db.create_bot(&json!({
+        "botId": "bot-hist-other",
+        "displayName": "Other Bot",
+        "role": "researcher"
+    }))
+    .expect("create other bot");
+    let (st, cross_bot_del) = fixture
+        .request(
+            Method::DELETE,
+            "/api/bots/bot-hist-other/conversations/conv-e2e",
+            Value::Null,
+        )
+        .await;
+    assert_eq!(st, StatusCode::NOT_FOUND, "{cross_bot_del}");
+    assert_eq!(cross_bot_del["error"]["code"], "conversation_not_found");
+
+    let (st, missing_conv_del) = fixture
+        .request(
+            Method::DELETE,
+            "/api/bots/bot-hist-1/conversations/conv-does-not-exist",
+            Value::Null,
+        )
+        .await;
+    assert_eq!(st, StatusCode::NOT_FOUND, "{missing_conv_del}");
+    assert_eq!(missing_conv_del["error"]["code"], "conversation_not_found");
 
     let (st, del_conv) = fixture
         .request(
@@ -424,6 +524,15 @@ async fn room_and_bot_cursor_paging_tool_output_blobs_and_verified_backups_work(
         .await;
     assert_eq!(st, StatusCode::OK, "{del_conv}");
     assert_eq!(del_conv["purgeQueued"], true);
+    assert!(
+        db.upsert_bot_chat_turn_with_initial_content(
+            "bot-hist-1",
+            &json!({ "conversationId": "conv-e2e", "content": "late append" }),
+            None,
+        )
+        .is_err(),
+        "appending to a conversation queued for purge must be rejected"
+    );
 
     fixture.finish().await;
 }
@@ -488,8 +597,31 @@ async fn dc1_compaction_excludes_approval_and_run_messages_and_estop_guards_main
             .expect("compact under estop");
     assert!(blocked_estop.is_none());
 
-    let cp = compact_bot_conversation_checkpoint(&db, "bot-dc1", "conv-dc1", 26, false)
-        .expect("compact normal")
+    let no_resume_compact = af_desk_server::bot_chat_runner::resolve_bot_resume_decision(
+        &db,
+        &af_desk_server::bot_chat_runner::BotResumeDecisionInput {
+            bot_id: "bot-dc1",
+            conversation_id: "conv-dc1",
+            before_seq: 26,
+            incoming_resume_token: None,
+            last_input_tokens: 1_000,
+            model_context_window: 200_000,
+            estop_active: false,
+        },
+    )
+    .expect("resolve without resume token compacts older turns");
+    assert!(!no_resume_compact.reseeded);
+    assert!(no_resume_compact.effective_resume_token.is_none());
+    let no_resume_handoff = no_resume_compact
+        .handoff_context
+        .as_deref()
+        .expect("no-resume handoff");
+    assert!(no_resume_handoff.contains("[Conversation Summary]"));
+    assert!(no_resume_handoff.contains("Ordinary research finding"));
+
+    let cp = db
+        .get_prompt_checkpoint("conversation", "conv-dc1")
+        .expect("read checkpoint")
         .expect("checkpoint persisted");
     assert!(!cp.summary.contains("APPROVAL_SECRET_DECISION_COPY"));
     assert!(!cp.summary.contains("CODING_RUN_STATE_COPY"));

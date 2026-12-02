@@ -1134,7 +1134,8 @@ pub struct BotResumeDecisionInput<'a> {
 }
 
 /// Evaluates the 1:1 `--resume` re-seed protocol against token threshold `min(90K, 50% window)`.
-/// When triggered, drops `--resume`, compacts older DC1-safe turns when `!estop_active`, and returns `[Conversation Summary] + last 20 messages`.
+/// When `incoming_resume_token` is present and threshold is met, drops `--resume`, compacts DC1-safe turns when `!estop_active`, and returns `[Conversation Summary] + last 20 messages`.
+/// When `incoming_resume_token` is absent and `before_seq > 20`, compacts older DC1-safe turns into `prompt_checkpoint` so older context is summarized rather than dropped.
 pub fn resolve_bot_resume_decision(
     db: &DeskDb,
     input: &BotResumeDecisionInput<'_>,
@@ -1144,41 +1145,47 @@ pub fn resolve_bot_resume_decision(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned);
-    if should_reseed_bot_resume(input.last_input_tokens, input.model_context_window) {
-        let checkpoint = compact_bot_conversation_checkpoint(
-            db,
-            input.bot_id,
-            input.conversation_id,
-            input.before_seq,
-            input.estop_active,
-        )?;
-        let handoff_context = build_bot_handoff_context(
-            db,
-            input.bot_id,
-            input.conversation_id,
-            input.before_seq,
-            checkpoint,
-        )?;
-        return Ok(BotResumeDecision {
-            effective_resume_token: None,
-            reseeded: true,
-            handoff_context,
-        });
-    }
     if let Some(tok) = clean_resume {
+        if should_reseed_bot_resume(input.last_input_tokens, input.model_context_window) {
+            let checkpoint = compact_bot_conversation_checkpoint(
+                db,
+                input.bot_id,
+                input.conversation_id,
+                input.before_seq,
+                input.estop_active,
+            )?;
+            let handoff_context = build_bot_handoff_context(
+                db,
+                input.bot_id,
+                input.conversation_id,
+                input.before_seq,
+                checkpoint,
+            )?;
+            return Ok(BotResumeDecision {
+                effective_resume_token: None,
+                reseeded: true,
+                handoff_context,
+            });
+        }
         return Ok(BotResumeDecision {
             effective_resume_token: Some(tok),
             reseeded: false,
             handoff_context: None,
         });
     }
-    let existing = db.get_prompt_checkpoint("conversation", input.conversation_id)?;
+    let checkpoint = compact_bot_conversation_checkpoint(
+        db,
+        input.bot_id,
+        input.conversation_id,
+        input.before_seq,
+        input.estop_active,
+    )?;
     let handoff_context = build_bot_handoff_context(
         db,
         input.bot_id,
         input.conversation_id,
         input.before_seq,
-        existing,
+        checkpoint,
     )?;
     Ok(BotResumeDecision {
         effective_resume_token: None,
@@ -4443,10 +4450,65 @@ pub(crate) async fn execute_bot_turn(
     execute_bot_turn_with_semaphore(runtime, turn, cancel, shared_bot_turn_semaphore()).await
 }
 
+type BotConversationCancelMap =
+    std::collections::HashMap<String, Vec<(u64, oneshot::Sender<()>)>>;
+
+static ACTIVE_BOT_CONVERSATION_TURNS: OnceLock<std::sync::Mutex<BotConversationCancelMap>> =
+    OnceLock::new();
+static NEXT_BOT_TURN_CANCEL_ID: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(1);
+
+fn active_bot_conversation_turns() -> &'static std::sync::Mutex<BotConversationCancelMap> {
+    ACTIVE_BOT_CONVERSATION_TURNS
+        .get_or_init(|| std::sync::Mutex::new(BotConversationCancelMap::new()))
+}
+
+struct BotConversationTurnGuard {
+    conversation_id: String,
+    token_id: u64,
+}
+
+impl Drop for BotConversationTurnGuard {
+    fn drop(&mut self) {
+        if let Ok(mut map) = active_bot_conversation_turns().lock()
+            && let Some(entries) = map.get_mut(&self.conversation_id)
+        {
+            entries.retain(|(id, _)| *id != self.token_id);
+            if entries.is_empty() {
+                map.remove(&self.conversation_id);
+            }
+        }
+    }
+}
+
+pub(crate) fn cancel_active_bot_conversation_turns(conversation_id: &str) {
+    let senders = if let Ok(mut map) = active_bot_conversation_turns().lock() {
+        map.remove(conversation_id).unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    for (_, tx) in senders {
+        let _ = tx.send(());
+    }
+}
+
 pub(crate) fn spawn_bot_chat_turn(runtime: BotChatRuntime, turn: BotChatTurn) {
     let semaphore = shared_bot_turn_semaphore();
+    let token_id = NEXT_BOT_TURN_CANCEL_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let (cancel_tx, mut cancel_rx) = oneshot::channel();
+    let conv_id = turn.conversation_id.clone();
+    if let Ok(mut map) = active_bot_conversation_turns().lock() {
+        map.entry(conv_id.clone())
+            .or_default()
+            .push((token_id, cancel_tx));
+    }
     tokio::spawn(async move {
-        let _ = execute_bot_turn_with_semaphore(&runtime, &turn, None, semaphore).await;
+        let _guard = BotConversationTurnGuard {
+            conversation_id: conv_id,
+            token_id,
+        };
+        let _ = execute_bot_turn_with_semaphore(&runtime, &turn, Some(&mut cancel_rx), semaphore)
+            .await;
     });
 }
 

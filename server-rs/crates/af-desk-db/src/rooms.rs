@@ -816,24 +816,22 @@ fn insert_room_message_tx(
         });
     }
     let msg_id = format!("rmsg_{}", new_uuid());
-    let persisted_body = if body_text.len() > crate::history_paging::TOOL_OUTPUT_PREVIEW_MAX_BYTES {
-        let stored = crate::history_paging::store_tool_output_blob_on_conn(
+    let mut effective_meta = meta.clone();
+    if !effective_meta.tool_events.is_empty() {
+        let _ = crate::history_paging::spill_oversized_tool_events_on_conn(
             tx,
             "room_message",
             &msg_id,
-            body_text,
+            &mut effective_meta.tool_events,
         )?;
-        std::borrow::Cow::Owned(stored.preview)
-    } else {
-        std::borrow::Cow::Borrowed(body_text)
-    };
+    }
     let seq_order: i64 = tx.query_row(
         "SELECT COALESCE(MAX(seq_order), -1) + 1 FROM p4_room_messages WHERE room_id = ?1",
         [room_id],
         |r| r.get(0),
     )?;
-    let body_sha = sha256_lower_hex(persisted_body.as_bytes());
-    let meta_json = serde_json::to_string(meta)?;
+    let body_sha = sha256_lower_hex(body_text.as_bytes());
+    let meta_json = serde_json::to_string(&effective_meta)?;
     tx.execute(
         "INSERT INTO p4_room_messages (
             msg_id, room_id, chain_id, origin_class, author_ref, taint,
@@ -846,7 +844,7 @@ fn insert_room_message_tx(
             origin_class,
             author_ref,
             format!("msg:{msg_id}"),
-            persisted_body.as_ref(),
+            body_text,
             body_sha,
             meta_json,
             now_ms,
@@ -860,11 +858,11 @@ fn insert_room_message_tx(
         origin_class,
         author_ref,
         taint: 0,
-        body_text: persisted_body.as_ref(),
+        body_text,
         body_sha256: &body_sha,
         created_at: now_ms,
         seq_order,
-        meta,
+        meta: &effective_meta,
     }))
 }
 

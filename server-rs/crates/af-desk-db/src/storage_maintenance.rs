@@ -168,9 +168,7 @@ fn capture_migration_parity(conn: &Connection) -> Result<MigrationParitySnapshot
 }
 
 fn fsync_path(path: &Path) -> Result<(), DbError> {
-    if let Ok(file) = fs::File::open(path) {
-        let _ = file.sync_all();
-    }
+    fs::File::open(path)?.sync_all()?;
     Ok(())
 }
 
@@ -228,7 +226,18 @@ pub fn migrate_db_to_incremental_auto_vacuum_staged(
         if current_mode == 2 {
             return Ok(StagedAutoVacuumOutcome::AlreadyIncremental);
         }
-        src_conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
+        let (busy, log_frames, checkpointed_frames): (i64, i64, i64) =
+            src_conn.query_row("PRAGMA wal_checkpoint(TRUNCATE);", [], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })?;
+        if busy != 0 || log_frames != checkpointed_frames {
+            return Err(DbError::Conflict {
+                code: "wal_checkpoint_incomplete",
+                message: format!(
+                    "Incomplete WAL checkpoint before staged auto_vacuum migration (busy={busy}, log={log_frames}, checkpointed={checkpointed_frames})"
+                ),
+            });
+        }
         capture_migration_parity(&src_conn)?
     };
 
@@ -477,10 +486,67 @@ impl DeskDb {
                     )?;
                 }
                 tx.execute(
+                    "DELETE FROM blob_pin WHERE kind = 'chat_message' AND owner_id = ?1",
+                    [owner_id],
+                )?;
+                tx.execute(
                     "INSERT INTO history_purge (kind, owner_id, cursor_seq, requested_ms, done, finished_ms)
                      VALUES (?1, ?2, -1, ?3, 0, NULL)
                      ON CONFLICT(kind, owner_id) DO NOTHING",
                     params![kind, owner_id, now],
+                )?;
+                Ok(())
+            })
+        })
+    }
+
+    /// Verifies conversation ownership for `bot_id`, archives it, unpins its attachments, and queues background history purge.
+    pub fn enqueue_bot_conversation_purge(
+        &self,
+        bot_id: &str,
+        conversation_id: &str,
+    ) -> Result<(), DbError> {
+        let trimmed_conv = conversation_id.trim();
+        if trimmed_conv.is_empty() {
+            return Err(DbError::NotFound {
+                code: "conversation_not_found",
+                message: "Conversation not found".to_string(),
+            });
+        }
+        let bot = self.get_bot(bot_id)?;
+        let canonical_bot_id = bot["botId"].as_str().unwrap_or(bot_id).to_string();
+        let now = now_millis();
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                let owned: bool = tx.query_row(
+                    "SELECT EXISTS(
+                         SELECT 1 FROM bot_conversations
+                         WHERE conversation_id = ?1 AND bot_id = ?2
+                     )",
+                    params![trimmed_conv, canonical_bot_id],
+                    |r| r.get(0),
+                )?;
+                if !owned {
+                    return Err(DbError::NotFound {
+                        code: "conversation_not_found",
+                        message: format!("No conversation {trimmed_conv} for bot {canonical_bot_id}"),
+                    });
+                }
+                tx.execute(
+                    "UPDATE bot_conversations
+                     SET archived_at = COALESCE(archived_at, ?1), updated_at = ?1
+                     WHERE conversation_id = ?2 AND bot_id = ?3",
+                    params![now, trimmed_conv, canonical_bot_id],
+                )?;
+                tx.execute(
+                    "DELETE FROM blob_pin WHERE kind = 'chat_message' AND owner_id = ?1",
+                    [trimmed_conv],
+                )?;
+                tx.execute(
+                    "INSERT INTO history_purge (kind, owner_id, cursor_seq, requested_ms, done, finished_ms)
+                     VALUES ('bot_conversation', ?1, -1, ?2, 0, NULL)
+                     ON CONFLICT(kind, owner_id) DO NOTHING",
+                    params![trimmed_conv, now],
                 )?;
                 Ok(())
             })

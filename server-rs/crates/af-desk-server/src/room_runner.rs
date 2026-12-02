@@ -1736,23 +1736,59 @@ fn pick_initial_bot(
     active_members.first().cloned()
 }
 
-async fn settle_reserved_chain_pass(
-    db: &Arc<DeskDb>,
-    reserved_chain: bool,
-    expected_chain_id: Option<&str>,
-    pass_id: &str,
-    actual_tokens: i64,
-) -> bool {
-    if !reserved_chain {
-        return false;
+struct ChainPassGuard {
+    db: Arc<DeskDb>,
+    chain_id: Option<String>,
+    pass_id: String,
+    settled: bool,
+}
+
+impl ChainPassGuard {
+    fn new(db: Arc<DeskDb>, chain_id: Option<String>, pass_id: String, active: bool) -> Self {
+        Self {
+            db,
+            chain_id,
+            pass_id,
+            settled: !active,
+        }
     }
-    let Some(cid) = expected_chain_id.map(ToString::to_string) else {
-        return false;
-    };
-    let pid = pass_id.to_string();
-    run_db(db, move |d| d.settle_chain_pass(&cid, &pid, actual_tokens))
+
+    async fn settle_now(&mut self, actual_tokens: i64) -> bool {
+        if self.settled {
+            return false;
+        }
+        self.settled = true;
+        let Some(cid) = self.chain_id.clone() else {
+            return false;
+        };
+        let pid = self.pass_id.clone();
+        run_db(&self.db, move |d| {
+            d.settle_chain_pass(&cid, &pid, actual_tokens)
+        })
         .await
         .is_ok()
+    }
+}
+
+impl Drop for ChainPassGuard {
+    fn drop(&mut self) {
+        if self.settled {
+            return;
+        }
+        self.settled = true;
+        let Some(cid) = self.chain_id.clone() else {
+            return;
+        };
+        let db = Arc::clone(&self.db);
+        let pid = self.pass_id.clone();
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                let _ = run_db(&db, move |d| d.settle_chain_pass(&cid, &pid, 0)).await;
+            });
+        } else {
+            let _ = db.settle_chain_pass(&cid, &pid, 0);
+        }
+    }
 }
 
 fn persist_chain_checkpoint_from_room(
@@ -2015,6 +2051,13 @@ async fn execute_room_chain(
             false
         };
 
+        let mut pass_guard = ChainPassGuard::new(
+            Arc::clone(&runtime.db),
+            expected_chain_id.clone(),
+            pass_id.clone(),
+            reserved_chain,
+        );
+
         let (turn_prompt, exclude_msg_id) = if turns_executed == 0 {
             let prompt_text = if initial_task_prompt.trim().is_empty() {
                 "Please review the shared room transcript and provide your response.".to_string()
@@ -2059,25 +2102,11 @@ async fn execute_room_chain(
         .await
         {
             TurnExecutionResult::Cancelled => {
-                settle_reserved_chain_pass(
-                    &runtime.db,
-                    reserved_chain,
-                    expected_chain_id.as_deref(),
-                    &pass_id,
-                    0,
-                )
-                .await;
+                pass_guard.settle_now(0).await;
                 return;
             }
             TurnExecutionResult::Stopped(StopTrigger::Estop) => {
-                settle_reserved_chain_pass(
-                    &runtime.db,
-                    reserved_chain,
-                    expected_chain_id.as_deref(),
-                    &pass_id,
-                    0,
-                )
-                .await;
+                pass_guard.settle_now(0).await;
                 halt_room_with_guard(
                     runtime,
                     &req.room_id,
@@ -2087,14 +2116,7 @@ async fn execute_room_chain(
                 return;
             }
             TurnExecutionResult::Stopped(StopTrigger::RoomInactive) => {
-                settle_reserved_chain_pass(
-                    &runtime.db,
-                    reserved_chain,
-                    expected_chain_id.as_deref(),
-                    &pass_id,
-                    0,
-                )
-                .await;
+                pass_guard.settle_now(0).await;
                 return;
             }
             TurnExecutionResult::Failed(BotTurnFailure {
@@ -2104,14 +2126,7 @@ async fn execute_room_chain(
                 tokens_used,
             }) => {
                 let sanitized = sanitize_room_cli_failure(&cli_err.message);
-                let settled_via_pass = settle_reserved_chain_pass(
-                    &runtime.db,
-                    reserved_chain,
-                    expected_chain_id.as_deref(),
-                    &pass_id,
-                    tokens_used,
-                )
-                .await;
+                let settled_via_pass = pass_guard.settle_now(tokens_used).await;
                 let commit_tokens_delta = if settled_via_pass { 0 } else { tokens_used };
                 let commit = RoomBotTurnCommit {
                     room_id: req.room_id.clone(),
@@ -2174,14 +2189,7 @@ async fn execute_room_chain(
                     effective_max_hops,
                 });
 
-                let settled_via_pass = settle_reserved_chain_pass(
-                    &runtime.db,
-                    reserved_chain,
-                    expected_chain_id.as_deref(),
-                    &pass_id,
-                    tokens_used,
-                )
-                .await;
+                let settled_via_pass = pass_guard.settle_now(tokens_used).await;
                 let commit_tokens_delta = if settled_via_pass { 0 } else { tokens_used };
                 let commit = RoomBotTurnCommit {
                     room_id: req.room_id.clone(),

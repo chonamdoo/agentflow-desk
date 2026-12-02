@@ -442,6 +442,7 @@ const MAX_RETAINED_BACKUPS: usize = 10;
 async fn register_saved_attachments_as_temp_blobs(
     db: &Arc<af_desk_db::DeskDb>,
     data_dir: &std::path::Path,
+    owner_id: &str,
     attachments: &[crate::chat_attachments::SavedChatAttachment],
 ) {
     if attachments.is_empty() {
@@ -473,9 +474,14 @@ async fn register_saved_attachments_as_temp_blobs(
     if items.is_empty() {
         return;
     }
+    let pin_owner = owner_id.to_string();
     let _ = run_db(db, move |d| {
         for (id, relpath) in items {
-            let _ = d.register_temp_blob(&id, &relpath, "chat_attachment", expires_ms);
+            if d.register_temp_blob(&id, &relpath, "chat_attachment", expires_ms)
+                .is_ok()
+            {
+                let _ = d.pin_temp_blob(&id, "chat_message", &pin_owner);
+            }
         }
         Ok(())
     })
@@ -737,7 +743,13 @@ async fn handle_rooms_route(
                     ));
                 }
             };
-            register_saved_attachments_as_temp_blobs(ctx.db, ctx.data_dir, &saved_attachments).await;
+            register_saved_attachments_as_temp_blobs(
+                ctx.db,
+                ctx.data_dir,
+                &room_id,
+                &saved_attachments,
+            )
+            .await;
             if let Some(summary) = format_attachments_summary(&saved_attachments)
                 && let Some(obj) = body.as_object_mut()
             {
@@ -2399,12 +2411,14 @@ async fn handle_bot_subroute(
     {
         let bid = bot_id.clone();
         let cid = conv_id.to_string();
+        let cid_cancel = cid.clone();
         let res = run_db(ctx.db, move |db| {
-            db.get_bot(&bid)?;
-            db.enqueue_history_purge("bot_conversation", &cid)?;
-            Ok(())
+            db.enqueue_bot_conversation_purge(&bid, &cid)
         })
         .await;
+        if res.is_ok() {
+            crate::bot_chat_runner::cancel_active_bot_conversation_turns(&cid_cancel);
+        }
         return Some(match res {
             Ok(()) => json_response_opts(
                 StatusCode::OK,
@@ -2489,7 +2503,20 @@ async fn handle_bot_subroute(
                     ));
                 }
             };
-            register_saved_attachments_as_temp_blobs(ctx.db, ctx.data_dir, &saved_attachments).await;
+            let att_owner_id = body
+                .get("conversationId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&bot_id)
+                .to_string();
+            register_saved_attachments_as_temp_blobs(
+                ctx.db,
+                ctx.data_dir,
+                &att_owner_id,
+                &saved_attachments,
+            )
+            .await;
             if let Some(summary) = format_attachments_summary(&saved_attachments)
                 && let Some(obj) = body.as_object_mut()
             {

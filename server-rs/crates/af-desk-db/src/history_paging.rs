@@ -652,7 +652,7 @@ impl DeskDb {
         })
     }
 
-    /// Returns the most recent turn's total input token count recorded in `usage_ledger` for a bot conversation.
+    /// Returns the peak input token count across the most recent turns recorded in `usage_ledger` for a bot conversation.
     pub fn latest_bot_conversation_input_tokens(
         &self,
         bot_id: &str,
@@ -663,18 +663,72 @@ impl DeskDb {
         self.with_conn(|conn| {
             let hit: Option<i64> = conn
                 .query_row(
-                    "SELECT input_tokens + cache_read_tokens + cache_write_tokens
-                     FROM usage_ledger
-                     WHERE session_id = ?1 OR (session_id = ?2 AND thread_id = ?3)
-                     ORDER BY updated_at DESC, ts DESC
-                     LIMIT 1",
+                    "SELECT MAX(turn_input) FROM (
+                         SELECT (input_tokens + cache_read_tokens + cache_write_tokens) AS turn_input
+                         FROM usage_ledger
+                         WHERE session_id = ?1 OR (session_id = ?2 AND thread_id = ?3)
+                         ORDER BY updated_at DESC, ts DESC
+                         LIMIT 3
+                     )",
                     params![conv_session_id, bot_session_id, conversation_id],
                     |r| r.get(0),
                 )
-                .optional()?;
+                .optional()?
+                .flatten();
             Ok(hit.unwrap_or(0).max(0))
         })
     }
+}
+
+fn spill_tool_event_object_fields(
+    tx: &Connection,
+    owner_kind: &str,
+    owner_id: &str,
+    obj: &mut serde_json::Map<String, Value>,
+) -> Result<Option<String>, DbError> {
+    const OUTPUT_KEYS: [&str; 6] = ["output", "result", "stdout", "stderr", "detail", "content"];
+    let mut spilled_blob_id = None;
+    for key in OUTPUT_KEYS {
+        let oversized = obj
+            .get(key)
+            .and_then(Value::as_str)
+            .filter(|raw| raw.len() > TOOL_OUTPUT_PREVIEW_MAX_BYTES)
+            .map(ToOwned::to_owned);
+        if let Some(raw) = oversized {
+            let stored = store_tool_output_blob_on_conn(tx, owner_kind, owner_id, &raw)?;
+            obj.insert(key.to_string(), Value::String(stored.preview));
+            spilled_blob_id = Some(stored.blob_id);
+        }
+    }
+    if let Some(payload_obj) = obj.get_mut("payload").and_then(Value::as_object_mut)
+        && let Some(nested_id) =
+            spill_tool_event_object_fields(tx, owner_kind, owner_id, payload_obj)?
+        && spilled_blob_id.is_none()
+    {
+        spilled_blob_id = Some(nested_id);
+    }
+    if let Some(ref bid) = spilled_blob_id {
+        obj.insert("toolOutputBlobId".to_string(), Value::String(bid.clone()));
+        obj.insert("truncated".to_string(), Value::Bool(true));
+    }
+    Ok(spilled_blob_id)
+}
+
+pub(crate) fn spill_oversized_tool_events_on_conn(
+    tx: &Connection,
+    owner_kind: &str,
+    owner_id: &str,
+    tool_events: &mut [Value],
+) -> Result<bool, DbError> {
+    let mut any_spilled = false;
+    for ev in tool_events.iter_mut() {
+        if let Some(obj) = ev.as_object_mut()
+            && spill_tool_event_object_fields(tx, owner_kind, owner_id, obj)?.is_some()
+        {
+            any_spilled = true;
+        }
+    }
+    Ok(any_spilled)
 }
 
 pub(crate) fn store_tool_output_blob_on_conn(
