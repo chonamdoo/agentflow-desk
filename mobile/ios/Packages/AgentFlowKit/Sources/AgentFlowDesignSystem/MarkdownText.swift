@@ -1,0 +1,527 @@
+import AgentFlowDomain
+import SwiftUI
+
+public struct MarkdownListItem: Sendable, Equatable {
+    public let marker: String
+    public let text: String
+    public let depth: Int
+
+    public init(marker: String, text: String, depth: Int = 0) {
+        self.marker = marker
+        self.text = text
+        self.depth = depth
+    }
+}
+
+public enum MarkdownBlock: Sendable, Equatable {
+    case paragraph(String)
+    case heading(level: Int, text: String)
+    case list([MarkdownListItem])
+    case table(header: [String], rows: [[String]])
+    case code(String)
+}
+
+public enum MarkdownBlockParser {
+    public static let bulletMarker = "•"
+
+    public static func parse(_ text: String) -> [MarkdownBlock] {
+        let lines = normalizedLines(text)
+        var blocks: [MarkdownBlock] = []
+        var index = 0
+        while index < lines.count {
+            let line = lines[index]
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            if trimmed.isEmpty {
+                index += 1
+                continue
+            }
+            if isFence(trimmed) {
+                var body: [String] = []
+                index += 1
+                while index < lines.count, !isFence(lines[index].trimmingCharacters(in: .whitespaces)) {
+                    body.append(lines[index])
+                    index += 1
+                }
+                index += 1
+                blocks.append(.code(body.joined(separator: "\n")))
+                continue
+            }
+            if let heading = heading(in: line) {
+                blocks.append(heading)
+                index += 1
+                continue
+            }
+            if startsTable(lines, at: index) {
+                let header = cells(in: line)
+                var rows: [[String]] = []
+                index += 2
+                while index < lines.count, lines[index].trimmingCharacters(in: .whitespaces).hasPrefix("|") {
+                    rows.append(cells(in: lines[index]))
+                    index += 1
+                }
+                blocks.append(.table(header: header, rows: rows))
+                continue
+            }
+            if listItem(in: line) != nil {
+                var items: [MarkdownListItem] = []
+                while index < lines.count, let item = listItem(in: lines[index]) {
+                    items.append(item)
+                    index += 1
+                }
+                blocks.append(.list(items))
+                continue
+            }
+            var paragraph: [String] = [line]
+            index += 1
+            while index < lines.count, continuesParagraph(lines, at: index) {
+                paragraph.append(lines[index])
+                index += 1
+            }
+            blocks.append(.paragraph(paragraph.joined(separator: "\n")))
+        }
+        return blocks
+    }
+
+    static func normalizedLines(_ text: String) -> [String] {
+        text
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+            .components(separatedBy: "\n")
+    }
+
+    static func isFence(_ trimmedLine: String) -> Bool {
+        trimmedLine.hasPrefix("```")
+    }
+
+    static func heading(in line: String) -> MarkdownBlock? {
+        let body = String(line.drop(while: { $0 == " " || $0 == "\t" }))
+        guard let match = body.wholeMatch(of: #/(#{1,3})[ \t]+(.*)/#) else { return nil }
+        return .heading(level: match.1.count, text: String(match.2))
+    }
+
+    static func listItem(in line: String) -> MarkdownListItem? {
+        let leadingSpaces = line.prefix(while: { $0 == " " || $0 == "\t" }).count
+        let body = String(line.drop(while: { $0 == " " || $0 == "\t" }))
+        guard let match = body.wholeMatch(of: #/([-*]|[0-9]{1,9}[.)])[ \t]+(.*)/#) else { return nil }
+        let rawMarker = String(match.1)
+        let marker = (rawMarker == "-" || rawMarker == "*") ? bulletMarker : rawMarker
+        return MarkdownListItem(marker: marker, text: String(match.2), depth: leadingSpaces / 2)
+    }
+
+    static func isSeparatorLine(_ line: String) -> Bool {
+        let trimmed = line.trimmingCharacters(in: .whitespaces)
+        return !trimmed.isEmpty
+            && trimmed.contains("-")
+            && trimmed.allSatisfy { $0 == "|" || $0 == "-" || $0 == ":" || $0 == " " || $0 == "\t" }
+    }
+
+    static func startsTable(_ lines: [String], at index: Int) -> Bool {
+        index + 1 < lines.count
+            && lines[index].trimmingCharacters(in: .whitespaces).hasPrefix("|")
+            && isSeparatorLine(lines[index + 1])
+    }
+
+    static func continuesParagraph(_ lines: [String], at index: Int) -> Bool {
+        let line = lines[index]
+        let trimmed = line.trimmingCharacters(in: .whitespaces)
+        if trimmed.isEmpty || isFence(trimmed) { return false }
+        return heading(in: line) == nil && listItem(in: line) == nil && !startsTable(lines, at: index)
+    }
+
+    static func cells(in line: String) -> [String] {
+        var body = Substring(line.trimmingCharacters(in: .whitespaces))
+        if body.hasPrefix("|") { body = body.dropFirst() }
+        var cells: [String] = []
+        var current = ""
+        var inCode = false
+        var endedOnSeparator = false
+        var index = body.startIndex
+        while index < body.endIndex {
+            let character = body[index]
+            let next = body.index(after: index)
+            endedOnSeparator = false
+            if character == "\\", !inCode, next < body.endIndex, body[next] == "|" {
+                current.append("|")
+                index = body.index(after: next)
+                continue
+            }
+            if character == "`" {
+                if inCode {
+                    inCode = false
+                } else if body[next...].firstIndex(of: "`") != nil {
+                    inCode = true
+                }
+            }
+            if character == "|", !inCode {
+                cells.append(current.trimmingCharacters(in: .whitespaces))
+                current = ""
+                endedOnSeparator = true
+                index = next
+                continue
+            }
+            current.append(character)
+            index = next
+        }
+        if !endedOnSeparator {
+            cells.append(current.trimmingCharacters(in: .whitespaces))
+        }
+        return cells
+    }
+}
+
+public struct MarkdownInlineSpan: Sendable, Equatable {
+    public let text: String
+    public let isBold: Bool
+    public let isCode: Bool
+    public let isMention: Bool
+
+    public init(text: String, isBold: Bool = false, isCode: Bool = false, isMention: Bool = false) {
+        self.text = text
+        self.isBold = isBold
+        self.isCode = isCode
+        self.isMention = isMention
+    }
+}
+
+public enum MarkdownInlineParser {
+    public static func spans(_ text: String, highlightsMentions: Bool = false) -> [MarkdownInlineSpan] {
+        var raw: [MarkdownInlineSpan] = []
+        scan(Substring(text), bold: false, into: &raw)
+        let merged = merge(raw)
+        return highlightsMentions ? merged.flatMap(splitMentions) : merged
+    }
+
+    public static func mentionRanges(in text: String) -> [Range<String.Index>] {
+        text.ranges(of: #/@[^\s@]+/#)
+    }
+
+    public static func attributed(_ spans: [MarkdownInlineSpan], palette: AgentFlowPalette) -> AttributedString {
+        var result = AttributedString()
+        for span in spans {
+            var container = AttributeContainer()
+            var intent: InlinePresentationIntent = []
+            if span.isBold { intent.insert(.stronglyEmphasized) }
+            if span.isCode {
+                intent.insert(.code)
+                container[AttributeScopes.SwiftUIAttributes.BackgroundColorAttribute.self] = palette.s2
+            }
+            if !intent.isEmpty {
+                container[AttributeScopes.FoundationAttributes.InlinePresentationIntentAttribute.self] = intent
+            }
+            if span.isMention {
+                container[AttributeScopes.SwiftUIAttributes.ForegroundColorAttribute.self] = palette.running
+            }
+            result.append(AttributedString(span.text, attributes: container))
+        }
+        return result
+    }
+
+    private static func scan(_ text: Substring, bold: Bool, into spans: inout [MarkdownInlineSpan]) {
+        var plain = ""
+        var index = text.startIndex
+        while index < text.endIndex {
+            let character = text[index]
+            let next = text.index(after: index)
+            if character == "`", let close = text[next...].firstIndex(of: "`"), close > next {
+                appendPlain(&plain, bold: bold, into: &spans)
+                spans.append(MarkdownInlineSpan(text: String(text[next..<close]), isBold: bold, isCode: true))
+                index = text.index(after: close)
+                continue
+            }
+            if !bold, text[index...].hasPrefix("**") {
+                let contentStart = text.index(index, offsetBy: 2)
+                if let close = text[contentStart...].range(of: "**"), close.lowerBound > contentStart {
+                    appendPlain(&plain, bold: bold, into: &spans)
+                    scan(text[contentStart..<close.lowerBound], bold: true, into: &spans)
+                    index = close.upperBound
+                    continue
+                }
+            }
+            plain.append(character)
+            index = next
+        }
+        appendPlain(&plain, bold: bold, into: &spans)
+    }
+
+    private static func appendPlain(_ plain: inout String, bold: Bool, into spans: inout [MarkdownInlineSpan]) {
+        guard !plain.isEmpty else { return }
+        spans.append(MarkdownInlineSpan(text: plain, isBold: bold))
+        plain = ""
+    }
+
+    private static func merge(_ spans: [MarkdownInlineSpan]) -> [MarkdownInlineSpan] {
+        var merged: [MarkdownInlineSpan] = []
+        for span in spans {
+            if let last = merged.last,
+               last.isBold == span.isBold, last.isCode == span.isCode, last.isMention == span.isMention {
+                merged[merged.count - 1] = MarkdownInlineSpan(
+                    text: last.text + span.text,
+                    isBold: span.isBold,
+                    isCode: span.isCode,
+                    isMention: span.isMention
+                )
+            } else {
+                merged.append(span)
+            }
+        }
+        return merged
+    }
+
+    private static func splitMentions(_ span: MarkdownInlineSpan) -> [MarkdownInlineSpan] {
+        guard !span.isCode else { return [span] }
+        let ranges = mentionRanges(in: span.text)
+        guard !ranges.isEmpty else { return [span] }
+        var pieces: [MarkdownInlineSpan] = []
+        var cursor = span.text.startIndex
+        for range in ranges {
+            if cursor < range.lowerBound {
+                pieces.append(MarkdownInlineSpan(text: String(span.text[cursor..<range.lowerBound]), isBold: span.isBold))
+            }
+            pieces.append(MarkdownInlineSpan(text: String(span.text[range]), isBold: span.isBold, isMention: true))
+            cursor = range.upperBound
+        }
+        if cursor < span.text.endIndex {
+            pieces.append(MarkdownInlineSpan(text: String(span.text[cursor...]), isBold: span.isBold))
+        }
+        return pieces
+    }
+}
+
+public struct MarkdownTableField: Sendable, Equatable {
+    public let label: String
+    public let value: String
+
+    public init(label: String, value: String) {
+        self.label = label
+        self.value = value
+    }
+}
+
+public enum MarkdownTableCards {
+    public static func cards(header: [String], rows: [[String]]) -> [[MarkdownTableField]] {
+        guard !rows.isEmpty else {
+            return [header.enumerated().map { MarkdownTableField(label: "\($0.offset + 1)", value: $0.element) }]
+        }
+        return rows.map { row in
+            row.enumerated().map { column, value in
+                let label = column < header.count ? plainLabel(header[column]) : ""
+                return MarkdownTableField(label: label.isEmpty ? "\(column + 1)" : label, value: value)
+            }
+        }
+    }
+
+    public static func plainLabel(_ text: String) -> String {
+        text
+            .replacingOccurrences(of: "**", with: "")
+            .replacingOccurrences(of: "`", with: "")
+            .trimmingCharacters(in: .whitespaces)
+    }
+}
+
+struct MarkdownRenderedField: Sendable {
+    let label: AttributedString
+    let value: AttributedString
+}
+
+struct MarkdownRenderedListItem: Sendable {
+    let marker: String
+    let text: AttributedString
+    let depth: Int
+}
+
+enum MarkdownRenderedBlock: Sendable {
+    case paragraph(AttributedString)
+    case heading(AttributedString)
+    case list([MarkdownRenderedListItem])
+    case tableCards([[MarkdownRenderedField]])
+    case code(String)
+
+    static func render(_ blocks: [MarkdownBlock], highlightsMentions: Bool, palette: AgentFlowPalette) -> [MarkdownRenderedBlock] {
+        func inline(_ text: String) -> AttributedString {
+            MarkdownInlineParser.attributed(
+                MarkdownInlineParser.spans(text, highlightsMentions: highlightsMentions),
+                palette: palette
+            )
+        }
+        return blocks.map { block in
+            switch block {
+            case .paragraph(let text):
+                return .paragraph(inline(text))
+            case .heading(_, let text):
+                return .heading(inline(text))
+            case .list(let items):
+                return .list(items.map { MarkdownRenderedListItem(marker: $0.marker, text: inline($0.text), depth: $0.depth) })
+            case .table(let header, let rows):
+                return .tableCards(
+                    MarkdownTableCards.cards(header: header, rows: rows).map { fields in
+                        fields.map { MarkdownRenderedField(label: AttributedString($0.label), value: inline($0.value)) }
+                    }
+                )
+            case .code(let text):
+                return .code(text)
+            }
+        }
+    }
+}
+
+final class MarkdownRenderCache: @unchecked Sendable {
+    struct Key: Hashable {
+        let text: String
+        let highlightsMentions: Bool
+        let isDark: Bool
+    }
+
+    static let shared = MarkdownRenderCache(capacity: 256)
+    static let maxCacheableCharacters = 16_000
+
+    static func isCacheable(_ text: String) -> Bool {
+        text.count <= maxCacheableCharacters
+    }
+
+    private let capacity: Int
+    private let lock = NSLock()
+    private var entries: [Key: [MarkdownRenderedBlock]] = [:]
+    private var order: [Key] = []
+
+    init(capacity: Int) {
+        self.capacity = capacity
+    }
+
+    func rendered(for key: Key, build: () -> [MarkdownRenderedBlock]) -> [MarkdownRenderedBlock] {
+        guard Self.isCacheable(key.text) else { return build() }
+        lock.lock()
+        if let hit = entries[key] {
+            lock.unlock()
+            return hit
+        }
+        lock.unlock()
+        let value = build()
+        lock.lock()
+        defer { lock.unlock() }
+        if entries[key] == nil {
+            entries[key] = value
+            order.append(key)
+            if order.count > capacity {
+                entries.removeValue(forKey: order.removeFirst())
+            }
+        }
+        return value
+    }
+}
+
+public struct MarkdownText: View {
+    @Environment(\.colorScheme) private var colorScheme
+    public let text: String
+    private let font: Font
+    private let color: Color?
+    private let lineSpacing: CGFloat
+    public let highlightsMentions: Bool
+
+    public init(
+        _ text: String,
+        font: Font = AgentFlowFont.body,
+        color: Color? = nil,
+        lineSpacing: CGFloat = 4,
+        highlightsMentions: Bool = false
+    ) {
+        self.text = UnicodeSafeText.preserveTranscriptBlock(text)
+        self.font = font
+        self.color = color
+        self.lineSpacing = lineSpacing
+        self.highlightsMentions = highlightsMentions
+    }
+
+    public var blocks: [MarkdownBlock] {
+        MarkdownBlockParser.parse(text)
+    }
+
+    public var body: some View {
+        let isDark = colorScheme == .dark
+        let palette = AgentFlowPalette.resolved(for: colorScheme)
+        let textColor = color ?? palette.fg
+        let rendered = MarkdownRenderCache.shared.rendered(
+            for: MarkdownRenderCache.Key(text: text, highlightsMentions: highlightsMentions, isDark: isDark)
+        ) {
+            MarkdownRenderedBlock.render(
+                MarkdownBlockParser.parse(text),
+                highlightsMentions: highlightsMentions,
+                palette: palette
+            )
+        }
+        VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
+            ForEach(Array(rendered.enumerated()), id: \.offset) { _, block in
+                blockView(block, palette: palette, textColor: textColor)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    @ViewBuilder
+    private func blockView(_ block: MarkdownRenderedBlock, palette: AgentFlowPalette, textColor: Color) -> some View {
+        let shape = RoundedRectangle(cornerRadius: AgentFlowRadius.sm, style: .continuous)
+        switch block {
+        case .paragraph(let text):
+            Text(text)
+                .font(font)
+                .foregroundStyle(textColor)
+                .lineSpacing(lineSpacing)
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+        case .heading(let text):
+            Text(text)
+                .font(font.weight(.bold))
+                .foregroundStyle(textColor)
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+        case .list(let items):
+            VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
+                ForEach(Array(items.enumerated()), id: \.offset) { _, item in
+                    HStack(alignment: .firstTextBaseline, spacing: 6) {
+                        Text(verbatim: item.marker)
+                            .font(font)
+                            .foregroundStyle(textColor)
+                        Text(item.text)
+                            .font(font)
+                            .foregroundStyle(textColor)
+                            .lineSpacing(lineSpacing)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .padding(.leading, CGFloat(item.depth) * AgentFlowSpace.u3)
+                }
+            }
+
+        case .tableCards(let cards):
+            VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
+                ForEach(Array(cards.enumerated()), id: \.offset) { _, fields in
+                    VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
+                        ForEach(Array(fields.enumerated()), id: \.offset) { _, field in
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(field.label)
+                                    .font(AgentFlowFont.xxs)
+                                    .foregroundStyle(palette.fg3)
+                                Text(field.value)
+                                    .font(font)
+                                    .foregroundStyle(textColor)
+                                    .lineSpacing(lineSpacing)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                            }
+                        }
+                    }
+                    .padding(AgentFlowSpace.u2)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(shape.fill(palette.s2))
+                    .overlay(shape.strokeBorder(palette.line, lineWidth: 1))
+                }
+            }
+
+        case .code(let text):
+            Text(verbatim: text)
+                .font(AgentFlowFont.monoSmall)
+                .foregroundStyle(textColor)
+                .lineSpacing(lineSpacing)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(AgentFlowSpace.u2)
+                .background(shape.fill(palette.s2))
+        }
+    }
+}

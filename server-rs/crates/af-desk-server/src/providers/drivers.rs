@@ -26,7 +26,8 @@ use crate::session_runner::{
     CliProgressSignal, CliTurnError, CliUsageSnapshot, FileEvidenceSink, MAX_CLI_STDERR_BYTES,
     MAX_CLI_STDOUT_BYTES, MIN_PROGRESS_HEARTBEAT_INTERVAL, ParsedCliOutput, ProviderCliOutput,
     UsageSnapshotSink, classify_cli_turn_error, codex_startup_timeout_duration,
-    collect_rate_limits_from_value, pgid_reap_grace_duration, turn_timeout_duration,
+    collect_rate_limits_from_value, inactivity_timeout_duration, pgid_reap_grace_duration,
+    turn_timeout_duration,
 };
 use crate::turn_files::FileEvidence;
 
@@ -231,6 +232,7 @@ where
     let reap_grace = pgid_reap_grace_duration();
     let mut pgid_guard = ProcessGroupGuard::new(child_pgid, reap_grace);
     let timeout = turn_timeout_duration();
+    let inactivity_timeout = inactivity_timeout_duration().min(timeout);
     let startup_timeout = match startup_timeout_policy {
         StartupTimeout::Standard => None,
         StartupTimeout::CodexAppServer => Some(codex_startup_timeout_duration()),
@@ -265,6 +267,7 @@ where
                     stderr_cap: MAX_CLI_STDERR_BYTES,
                     heartbeat_interval: handles.heartbeat_interval,
                     startup_timeout,
+                    inactivity_timeout: Some(inactivity_timeout),
                 },
                 tracker,
                 on_progress,
@@ -293,6 +296,16 @@ where
                 CliTurnError::new(
                     "cli_startup_timeout",
                     "Codex CLI startup timed out before emitting output",
+                )
+            } else if err.kind() == ErrorKind::TimedOut
+                && err.to_string() == "cli_inactivity_timeout"
+            {
+                CliTurnError::new(
+                    "turn_timeout",
+                    format!(
+                        "Turn timed out after {}s of inactivity",
+                        inactivity_timeout.as_secs()
+                    ),
                 )
             } else {
                 CliTurnError::new(
@@ -1612,6 +1625,7 @@ pub(crate) struct ChildCollectConfig {
     pub(crate) stderr_cap: usize,
     pub(crate) heartbeat_interval: Duration,
     pub(crate) startup_timeout: Option<Duration>,
+    pub(crate) inactivity_timeout: Option<Duration>,
 }
 
 pub(crate) struct CollectedChildOutput {
@@ -1648,6 +1662,7 @@ where
         stderr_cap,
         heartbeat_interval,
         startup_timeout,
+        inactivity_timeout,
     } = cfg;
     #[cfg(not(unix))]
     let _ = (child_pgid, reap_grace);
@@ -1670,6 +1685,7 @@ where
     let mut last_progress = tokio::time::Instant::now();
     let mut saw_output = false;
     let mut startup_deadline = startup_timeout.map(|d| tokio::time::Instant::now() + d);
+    let mut inactivity_deadline = inactivity_timeout.map(|d| tokio::time::Instant::now() + d);
 
     let mut wait_fut = std::pin::pin!(child.wait());
     let mut exit_status: Option<std::process::ExitStatus> = None;
@@ -1681,6 +1697,7 @@ where
             res = &mut wait_fut, if exit_status.is_none() => {
                 exit_status = Some(res?);
                 startup_deadline = None;
+                inactivity_deadline = None;
                 post_exit_deadline = Some(tokio::time::Instant::now() + POST_EXIT_PIPE_DRAIN_GRACE);
             }
             res = read_opt_pipe(&mut stdout_reader, &mut stdout_chunk), if stdout_reader.is_some() => {
@@ -1696,6 +1713,9 @@ where
                         );
                         saw_output = true;
                         startup_deadline = None;
+                        if exit_status.is_none() {
+                            inactivity_deadline = inactivity_timeout.map(|d| tokio::time::Instant::now() + d);
+                        }
                         if exit_status.is_some() {
                             post_exit_deadline = Some(tokio::time::Instant::now() + POST_EXIT_PIPE_DRAIN_GRACE);
                         } else if tracker.take_activity_changed() || last_progress.elapsed() >= stdout_throttle {
@@ -1718,6 +1738,9 @@ where
                             stderr_cap,
                             &stderr_chunk[..n],
                         );
+                        if exit_status.is_none() {
+                            inactivity_deadline = inactivity_timeout.map(|d| tokio::time::Instant::now() + d);
+                        }
                         if exit_status.is_some() {
                             post_exit_deadline = Some(tokio::time::Instant::now() + POST_EXIT_PIPE_DRAIN_GRACE);
                         }
@@ -1733,6 +1756,9 @@ where
             }
             _ = sleep_until_opt(startup_deadline), if startup_deadline.is_some() && !saw_output && exit_status.is_none() => {
                 return Err(std::io::Error::new(ErrorKind::TimedOut, "cli_startup_timeout"));
+            }
+            _ = sleep_until_opt(inactivity_deadline), if inactivity_deadline.is_some() && exit_status.is_none() => {
+                return Err(std::io::Error::new(ErrorKind::TimedOut, "cli_inactivity_timeout"));
             }
             _ = sleep_until_opt(post_exit_deadline), if post_exit_deadline.is_some() && (stdout_reader.is_some() || stderr_reader.is_some()) => {
                 if !reaped_after_exit {

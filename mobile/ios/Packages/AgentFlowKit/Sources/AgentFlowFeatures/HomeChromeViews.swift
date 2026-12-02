@@ -202,12 +202,13 @@ struct HomeAssistantProse: View {
                     .font(AgentFlowFont.xxs.weight(.semibold))
                     .foregroundStyle(palette.fg3)
             }
-            Text(verbatim: text)
-                .font(AgentFlowFont.body)
-                .lineSpacing(5)
-                .foregroundStyle(palette.fg)
-                .textSelection(.enabled)
-                .frame(maxWidth: .infinity, alignment: .leading)
+            MarkdownText(
+                text,
+                font: AgentFlowFont.body,
+                color: palette.fg,
+                lineSpacing: 5
+            )
+            .textSelection(.enabled)
         }
         .padding(.vertical, AgentFlowSpace.u1)
     }

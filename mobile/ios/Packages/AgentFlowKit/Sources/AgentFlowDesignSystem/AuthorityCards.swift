@@ -135,11 +135,7 @@ public struct BotProseCard: View {
                     .foregroundStyle(palette.refusal)
             }
 
-            Text(verbatim: text)
-                .font(AgentFlowFont.monoSmall)
-                .lineSpacing(4)
-                .foregroundStyle(palette.fg3)
-                .frame(maxWidth: .infinity, alignment: .leading)
+            bodyMarkdown(palette: palette)
                 .textSelection(.enabled)
 
             if !toolEvents.isEmpty {
@@ -155,6 +151,10 @@ public struct BotProseCard: View {
                 style: StrokeStyle(lineWidth: 1, dash: [5, 4])
             )
         )
+    }
+
+    func bodyMarkdown(palette: AgentFlowPalette) -> MarkdownText {
+        MarkdownText(text, font: AgentFlowFont.monoSmall, color: palette.fg3, lineSpacing: 4)
     }
 }
 

@@ -243,11 +243,13 @@ public struct ProjectSessionView: View {
                         CopyTextButton(text: message.content)
                     }
                 }
-                Text(message.content)
-                    .font(AgentFlowFont.ui)
-                    .foregroundStyle(palette.fg)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .textSelection(.enabled)
+                MarkdownText(
+                    message.content,
+                    font: AgentFlowFont.ui,
+                    color: palette.fg,
+                    lineSpacing: 4
+                )
+                .textSelection(.enabled)
             }
             .padding(AgentFlowSpace.u3)
             .frame(maxWidth: .infinity, alignment: .leading)

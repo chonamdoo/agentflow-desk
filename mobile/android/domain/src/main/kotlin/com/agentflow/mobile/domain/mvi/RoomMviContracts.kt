@@ -27,12 +27,14 @@ data class RoomThreadUiState(
     val attachments: ImmutableList<ChatAttachmentDraft> = persistentListOf(),
     val errorMessage: String? = null,
     val activeProgress: RoomProgressState? = null,
+    val awaitingReplySinceMs: Long? = null,
     val terminalChainIds: ImmutableSet<String> = persistentSetOf(),
     val terminalMessageIds: ImmutableSet<String> = persistentSetOf(),
 )
 
 object RoomThreadReducer {
     private const val MAX_TERMINAL_IDS: Int = 256
+    const val AWAITING_REPLY_CAP_MS: Long = 10 * 60_000L
 
     fun opening(roomId: String, cached: RoomSummary? = null): RoomThreadUiState =
         RoomThreadUiState(
@@ -59,9 +61,33 @@ object RoomThreadReducer {
             isStopping = false,
             errorMessage = null,
             activeProgress = keepProgress,
+            awaitingReplySinceMs = if (room.isRunning && !hasReplyAfterLastUserMessage(room.messages)) {
+                state.awaitingReplySinceMs
+            } else {
+                null
+            },
             terminalChainIds = nextTerminalChains,
             terminalMessageIds = nextTerminalMsgs,
         )
+    }
+
+    fun refreshedAfterSend(state: RoomThreadUiState, room: RoomSummary): RoomThreadUiState {
+        val next = loaded(state, room)
+        if (isReplyClosed(room)) return next
+        val isIdleSnapshot = !room.isRunning && !room.isAwaitingOwner
+        val keepAwaiting = (room.isRunning || isIdleSnapshot) && !hasReplyAfterLastUserMessage(room.messages)
+        return next.copy(
+            activeProgress = state.activeProgress,
+            awaitingReplySinceMs = if (keepAwaiting) state.awaitingReplySinceMs else null,
+        )
+    }
+
+    fun isAwaitingReplyExpired(sinceMs: Long, nowEpochMs: Long): Boolean =
+        nowEpochMs - sinceMs >= AWAITING_REPLY_CAP_MS
+
+    fun expireAwaitingReply(state: RoomThreadUiState, nowEpochMs: Long): RoomThreadUiState {
+        val since = state.awaitingReplySinceMs ?: return state
+        return if (isAwaitingReplyExpired(since, nowEpochMs)) state.copy(awaitingReplySinceMs = null) else state
     }
 
     fun loadFailed(state: RoomThreadUiState, message: String): RoomThreadUiState =
@@ -101,6 +127,7 @@ object RoomThreadReducer {
         updatedRoom: RoomSummary?,
         sentMessage: RoomMessage?,
         sentAttachmentIds: Set<String> = emptySet(),
+        nowEpochMs: Long = System.currentTimeMillis(),
     ): RoomThreadUiState {
         val baseRoom = updatedRoom ?: state.room
         val mergedRoom = when {
@@ -127,12 +154,17 @@ object RoomThreadReducer {
             composerInput = "",
             attachments = remainingAttachments,
             errorMessage = null,
+            awaitingReplySinceMs = if (updatedRoom != null && (updatedRoom.isHalted || updatedRoom.isArchived)) {
+                null
+            } else {
+                nowEpochMs
+            },
             terminalChainIds = nextTerminalChains,
         )
     }
 
     fun sendFailed(state: RoomThreadUiState, message: String): RoomThreadUiState =
-        state.copy(isSending = false, sendingAttachmentCount = 0, errorMessage = message)
+        state.copy(isSending = false, sendingAttachmentCount = 0, errorMessage = message, awaitingReplySinceMs = null)
 
     fun updateStarted(state: RoomThreadUiState): RoomThreadUiState =
         state.copy(isUpdating = true, errorMessage = null)
@@ -146,6 +178,7 @@ object RoomThreadReducer {
     fun stopSucceeded(state: RoomThreadUiState, updatedRoom: RoomSummary): RoomThreadUiState =
         loaded(state, updatedRoom).copy(
             activeProgress = null,
+            awaitingReplySinceMs = null,
             terminalChainIds = appendBounded(state.terminalChainIds, updatedRoom.activeChainId ?: state.room?.activeChainId),
         )
 
@@ -179,6 +212,7 @@ object RoomThreadReducer {
                 state.copy(
                     room = updated,
                     activeProgress = if (clearProgress) null else state.activeProgress,
+                    awaitingReplySinceMs = if (event.message.isAssistant) null else state.awaitingReplySinceMs,
                     terminalMessageIds = if (isMessageTerminal) {
                         appendBounded(state.terminalMessageIds, event.message.messageId)
                     } else {
@@ -217,6 +251,11 @@ object RoomThreadReducer {
                 state.copy(
                     room = updated,
                     activeProgress = if (updated.isRunning) state.activeProgress else null,
+                    awaitingReplySinceMs = if (isReplyClosed(updated) || updated.isAwaitingOwner) {
+                        null
+                    } else {
+                        state.awaitingReplySinceMs
+                    },
                     terminalChainIds = nextTerminalChains,
                 )
             }
@@ -237,6 +276,7 @@ object RoomThreadReducer {
                 state.copy(
                     room = updated,
                     activeProgress = null,
+                    awaitingReplySinceMs = null,
                     terminalChainIds = appendBounded(state.terminalChainIds, terminalChain),
                 )
             }
@@ -256,6 +296,7 @@ object RoomThreadReducer {
                 state.copy(
                     room = updated,
                     activeProgress = null,
+                    awaitingReplySinceMs = null,
                     terminalChainIds = appendBounded(state.terminalChainIds, terminalChain),
                 )
             }
@@ -279,7 +320,7 @@ object RoomThreadReducer {
                     label = progress.label.trim().ifBlank { prev?.label.orEmpty() },
                     updatedAtEpochMs = nextTimestamp,
                 )
-                state.copy(activeProgress = mergedProgress)
+                state.copy(activeProgress = mergedProgress, awaitingReplySinceMs = null)
             }
 
             else -> state
@@ -317,6 +358,16 @@ object RoomThreadReducer {
         existing.forEach { byId[it.messageId] = it }
         byId[incoming.messageId] = incoming
         return sortMessages(byId.values.toList())
+    }
+
+    private fun isReplyClosed(room: RoomSummary): Boolean =
+        room.isCompleted || room.isHalted || room.isArchived
+
+    private fun hasReplyAfterLastUserMessage(messages: List<RoomMessage>): Boolean {
+        val sorted = sortMessages(messages)
+        val lastUserIndex = sorted.indexOfLast { it.isUser }
+        if (lastUserIndex < 0) return false
+        return sorted.drop(lastUserIndex + 1).any { it.isAssistant }
     }
 
     private fun sortMessages(messages: List<RoomMessage>): List<RoomMessage> =

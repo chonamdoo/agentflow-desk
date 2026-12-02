@@ -163,8 +163,8 @@ fun BotProseCard(
         }
         if (text.isNotBlank() || footer == null) {
             SelectionContainer {
-                Text(
-                    text = text,
+                MarkdownBlocks(
+                    blocks = remember(text) { botProseBlocks(text) },
                     style = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace),
                     color = tokens.fg3,
                 )

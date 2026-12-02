@@ -59,6 +59,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.agentflow.mobile.core.designsystem.components.AgentFlowModalBottomSheet
 import com.agentflow.mobile.core.designsystem.components.BrandLogo
+import com.agentflow.mobile.core.designsystem.components.MarkdownText
 import com.agentflow.mobile.core.designsystem.components.CardStateBadge
 import com.agentflow.mobile.core.designsystem.components.DsCard
 import com.agentflow.mobile.core.designsystem.components.NoticeBox
@@ -685,7 +686,7 @@ private fun HomeAssistantProse(text: String) {
             tint = tokens.ember,
             modifier = Modifier.padding(top = 2.dp),
         )
-        Text(
+        MarkdownText(
             text = text,
             style = MaterialTheme.typography.bodyMedium,
             color = tokens.fg,

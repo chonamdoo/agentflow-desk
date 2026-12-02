@@ -401,6 +401,21 @@ public struct RoomDetailView: View {
                         .padding(.vertical, AgentFlowSpace.u6)
                 }
 
+                if let room {
+                    if room.messages.isEmpty && state.liveProgress == nil {
+                        EmptyStateCard(
+                            title: "아직 메시지가 없습니다",
+                            detail: "아래 입력창에서 @봇 이름으로 특정 봇을 부르거나 전체 그룹에 메시지를 보내 보세요."
+                        )
+                    } else {
+                        VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
+                            ForEach(room.messages) { message in
+                                messageCard(message, room: room, palette: palette)
+                            }
+                        }
+                    }
+                }
+
                 if state.isSending {
                     let uploadLabel = state.sendingAttachmentCount > 0
                         ? "파일 전송 중… (\(state.sendingAttachmentCount)개)"
@@ -429,26 +444,36 @@ public struct RoomDetailView: View {
                             onStop: canMutate ? { store.send(.stopRoom) } : nil
                         )
                     }
-                }
-
-                if let room {
-                    if room.messages.isEmpty && state.liveProgress == nil {
-                        EmptyStateCard(
-                            title: "아직 메시지가 없습니다",
-                            detail: "아래 입력창에서 @봇 이름으로 특정 봇을 부르거나 전체 그룹에 메시지를 보내 보세요."
-                        )
-                    } else {
-                        VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
-                            ForEach(room.messages) { message in
-                                messageCard(message, room: room, palette: palette)
-                            }
+                } else if let since = state.awaitingReplySince {
+                    TimelineView(.periodic(from: .now, by: 1)) { context in
+                        if state.showsAwaitingReply(at: context.date) {
+                            WorkingCardView(
+                                model: RoomAwaitingReplyCard.model(
+                                    roomId: roomId,
+                                    elapsedSeconds: max(0, context.date.timeIntervalSince(since))
+                                ),
+                                isInRoom: true,
+                                onStop: canMutate ? { store.send(.stopRoom) } : nil
+                            )
                         }
+                    }
+                    .accessibilityIdentifier("room-awaiting-reply-card")
+                    .task(id: since) {
+                        let remaining = RoomDetailState.awaitingReplyTimeoutSeconds - Date().timeIntervalSince(since)
+                        if remaining > 0 {
+                            try? await Task.sleep(for: .seconds(remaining))
+                        }
+                        guard !Task.isCancelled else { return }
+                        store.send(.awaitingReplyTimedOut(since: since))
                     }
                 }
             }
             .padding(.horizontal, AgentFlowSpace.u4)
             .padding(.top, AgentFlowSpace.u3)
             .padding(.bottom, AgentFlowLayout.scrollBottomClearance)
+            #if os(iOS)
+            .background(ChatBottomAnchor())
+            #endif
         }
         .refreshable {
             store.send(.refresh)
@@ -639,11 +664,7 @@ public struct RoomDetailView: View {
                     }
                 }
 
-                Text(verbatim: UnicodeSafeText.preserveTranscriptBlock(message.content))
-                    .font(AgentFlowFont.body)
-                    .foregroundStyle(palette.fg2)
-                    .lineSpacing(5)
-                    .frame(maxWidth: .infinity, alignment: .leading)
+                Self.botMessageBody(message.content, palette: palette)
                     .textSelection(.enabled)
 
                 if !message.toolEvents.isEmpty {
@@ -800,6 +821,37 @@ public struct RoomDetailView: View {
             ],
             liveHeartbeatLabel: cardState == .running ? progress.label : nil,
             note: isLate ? .lateSilence(seconds: max(20, Int(silenceSeconds.rounded(.down)))) : nil
+        )
+    }
+
+    static func botMessageBody(_ content: String, palette: AgentFlowPalette) -> MarkdownText {
+        MarkdownText(
+            UnicodeSafeText.preserveTranscriptBlock(content),
+            font: AgentFlowFont.body,
+            color: palette.fg2,
+            lineSpacing: 5,
+            highlightsMentions: true
+        )
+    }
+}
+
+enum RoomAwaitingReplyCard {
+    static let label = "응답 준비 중…"
+
+    static func model(roomId: String, elapsedSeconds: Double) -> WorkingCardModel {
+        let isLate = elapsedSeconds >= WorkingElapsedFormatter.lateSilenceThresholdSeconds
+        let cardState: WorkingCardState = isLate ? .late : .running
+        return WorkingCardModel(
+            id: "\(roomId)-awaiting-reply",
+            isPlain: true,
+            stage: .thinking,
+            state: cardState,
+            elapsedSeconds: elapsedSeconds,
+            steps: [
+                WorkingStep(id: "room-awaiting-reply", kind: .thinking, label: label, status: .running)
+            ],
+            liveHeartbeatLabel: cardState == .running ? label : nil,
+            note: isLate ? .lateSilence(seconds: max(20, Int(elapsedSeconds.rounded(.down)))) : nil
         )
     }
 }

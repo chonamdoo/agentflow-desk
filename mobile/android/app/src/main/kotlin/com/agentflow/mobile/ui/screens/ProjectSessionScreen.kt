@@ -41,6 +41,7 @@ import com.agentflow.mobile.core.designsystem.components.CardStateBadge
 import com.agentflow.mobile.core.designsystem.components.CopyTextButton
 import com.agentflow.mobile.core.designsystem.components.DsCard
 import com.agentflow.mobile.core.designsystem.components.EmptyStateCard
+import com.agentflow.mobile.core.designsystem.components.MarkdownText
 import com.agentflow.mobile.core.designsystem.components.MonoTag
 import com.agentflow.mobile.core.designsystem.components.NoticeBox
 import com.agentflow.mobile.core.designsystem.components.NoticeTone
@@ -354,7 +355,7 @@ private fun SessionMessageRow(message: ProjectSessionMessage) {
                     }
                 }
                 SelectionContainer {
-                    Text(
+                    MarkdownText(
                         text = message.content,
                         style = MaterialTheme.typography.bodyMedium,
                         color = tokens.fg,

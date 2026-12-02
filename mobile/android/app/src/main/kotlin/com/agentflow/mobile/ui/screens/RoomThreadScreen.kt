@@ -62,6 +62,9 @@ import com.agentflow.mobile.core.designsystem.components.DangerActionButton
 import com.agentflow.mobile.core.designsystem.components.DsCard
 import com.agentflow.mobile.core.designsystem.components.EmptyStateCard
 import com.agentflow.mobile.core.designsystem.components.FilterPill
+import com.agentflow.mobile.core.designsystem.components.MarkdownBlock
+import com.agentflow.mobile.core.designsystem.components.MarkdownBlocks
+import com.agentflow.mobile.core.designsystem.components.MarkdownParser
 import com.agentflow.mobile.core.designsystem.components.MonoTag
 import com.agentflow.mobile.core.designsystem.components.NoticeBox
 import com.agentflow.mobile.core.designsystem.components.NoticeTone
@@ -101,7 +104,7 @@ import com.agentflow.mobile.core.model.formatProviderModelBadge
 import com.agentflow.mobile.domain.mvi.RoomThreadReducer
 import com.agentflow.mobile.domain.mvi.RoomThreadUiState
 import com.agentflow.mobile.ui.components.BotAvatar
-import com.agentflow.mobile.ui.components.ScreenList
+import com.agentflow.mobile.ui.components.ChatScreenList
 import kotlinx.collections.immutable.ImmutableList
 import kotlinx.coroutines.delay
 
@@ -168,7 +171,10 @@ fun RoomThreadScreen(
     val progressStartedAtMs = remember(room?.roomId, state.activeProgress?.botId, state.activeProgress?.chainId) {
         state.activeProgress?.updatedAtEpochMs?.takeIf { it > 0L } ?: maxOf(nowMs, System.currentTimeMillis())
     }
-    val isLiveActive = room?.isRunning == true || state.activeProgress != null
+    val visibleAwaitingSinceMs = state.awaitingReplySinceMs?.takeIf {
+        !RoomThreadReducer.isAwaitingReplyExpired(it, liveNowMs)
+    }
+    val isLiveActive = room?.isRunning == true || state.activeProgress != null || visibleAwaitingSinceMs != null
     LaunchedEffect(isLiveActive, room?.roomId) {
         if (!isLiveActive) {
             liveNowMs = maxOf(nowMs, System.currentTimeMillis())
@@ -198,21 +204,30 @@ fun RoomThreadScreen(
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
-    val workingCard = remember(state.activeProgress, room, liveNowMs, progressStartedAtMs) {
-        state.activeProgress?.let { progress ->
-            buildRoomProgressWorkingCard(
+    val workingCard = remember(state.activeProgress, visibleAwaitingSinceMs, room, liveNowMs, progressStartedAtMs) {
+        val progress = state.activeProgress
+        val awaitingSinceMs = visibleAwaitingSinceMs
+        when {
+            progress != null -> buildRoomProgressWorkingCard(
                 progress = progress,
                 nowMs = liveNowMs,
                 startedAtMs = progressStartedAtMs,
             )
+            awaitingSinceMs != null && room != null -> buildRoomAwaitingWorkingCard(
+                roomId = room.roomId,
+                sinceMs = awaitingSinceMs,
+                nowMs = liveNowMs,
+            )
+            else -> null
         }
     }
 
     Column(modifier = modifier.fillMaxSize().background(tokens.bg).imePadding()) {
-        ScreenList(
+        ChatScreenList(
+            conversationKey = room?.roomId ?: state.roomId,
+            hasMessages = room != null && (room.messages.isNotEmpty() || workingCard != null || state.isSending),
             modifier = Modifier.weight(1f),
             bottomPadding = 20.dp,
-            applyImePadding = false,
         ) {
             item(key = "back", contentType = "back") {
                 BackHeader(
@@ -252,7 +267,7 @@ fun RoomThreadScreen(
                         )
                     }
                 }
-                return@ScreenList
+                return@ChatScreenList
             }
             item(key = "room-header", contentType = "room-header") {
                 RoomHeaderSection(
@@ -280,14 +295,6 @@ fun RoomThreadScreen(
                         title = "그룹 대화 알림",
                         body = roomErrorMessage,
                         tone = NoticeTone.DANGER,
-                    )
-                }
-            }
-            if (workingCard != null) {
-                item(key = "room-working-card", contentType = "working-card") {
-                    WorkingCard(
-                        model = workingCard,
-                        onStop = if (canMutate && !state.isStopping) onStopRoom else null,
                     )
                 }
             }
@@ -357,6 +364,14 @@ fun RoomThreadScreen(
                             )
                         }
                     }
+                }
+            }
+            if (workingCard != null) {
+                item(key = "room-working-card", contentType = "working-card") {
+                    WorkingCard(
+                        model = workingCard,
+                        onStop = if (canMutate && !state.isStopping) onStopRoom else null,
+                    )
                 }
             }
             if (room.isCompleted) {
@@ -460,6 +475,36 @@ internal fun buildRoomProgressWorkingCard(
             null
         },
         liveHeartbeatLabel = progress.label.trim().takeIf { it.isNotEmpty() },
+    )
+}
+
+internal const val ROOM_AWAITING_REPLY_LABEL = "응답 준비 중…"
+
+internal fun roomBotMessageBlocks(content: String): List<MarkdownBlock> =
+    MarkdownParser.parseBlocks(content, MENTION_REGEX)
+
+internal fun buildRoomAwaitingWorkingCard(
+    roomId: String,
+    sinceMs: Long,
+    nowMs: Long,
+): WorkingCardModel {
+    val elapsedMs = (nowMs - sinceMs).coerceAtLeast(0L)
+    val isLate = elapsedMs >= WORKING_LATE_THRESHOLD_MS
+    return WorkingCardModel(
+        id = "room-awaiting-$roomId",
+        stage = WorkingStage.THINKING,
+        status = if (isLate) WorkingStatus.LATE else WorkingStatus.RUNNING,
+        elapsedMs = elapsedMs,
+        steps = listOf(
+            WorkingStep(
+                id = "room-awaiting-step-$roomId",
+                kind = WorkingStepKind.GENERIC,
+                label = ROOM_AWAITING_REPLY_LABEL,
+                state = WorkingStepState.RUNNING,
+            ),
+        ),
+        note = if (isLate) WorkingCopy.lateNote(elapsedMs / 1000L) else null,
+        liveHeartbeatLabel = ROOM_AWAITING_REPLY_LABEL,
     )
 }
 
@@ -660,8 +705,8 @@ private fun RoomMessageRow(
                 }
                 if (message.content.isNotBlank()) {
                     SelectionContainer {
-                        Text(
-                            text = message.content,
+                        MarkdownBlocks(
+                            blocks = remember(message.content) { roomBotMessageBlocks(message.content) },
                             style = MaterialTheme.typography.bodyMedium,
                             color = tokens.fg,
                         )

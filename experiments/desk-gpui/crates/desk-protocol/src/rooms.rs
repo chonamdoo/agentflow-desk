@@ -93,47 +93,132 @@ impl RoomMemberRef {
     }
 }
 
-/// Message or handoff turn entry recorded in a group room transcript.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RoomMessage {
-    #[serde(default, alias = "id", alias = "msgId", deserialize_with = "null_as_default")]
     pub message_id: String,
-    #[serde(default, deserialize_with = "null_as_default")]
     pub room_id: String,
-    #[serde(default, alias = "botId", alias = "senderId", alias = "authorRef")]
     pub sender_bot_id: Option<String>,
-    #[serde(
-        default,
-        alias = "role",
-        alias = "originClass",
-        deserialize_with = "null_as_default"
-    )]
     pub sender_role: String,
-    #[serde(default, alias = "bodyText", deserialize_with = "null_as_default")]
     pub content: String,
-    #[serde(default, alias = "hopIndex")]
     pub hop: Option<u32>,
-    #[serde(default, alias = "seqOrder")]
     pub turn_seq: Option<i64>,
-    #[serde(default)]
     pub handoff_to: Option<String>,
-    #[serde(default)]
     pub handoff_summary: Option<String>,
-    #[serde(default, deserialize_with = "null_as_default")]
     pub in_room_handoff: bool,
-    #[serde(default)]
     pub qa_request_id: Option<String>,
-    #[serde(default)]
     pub provider: Option<String>,
-    #[serde(default)]
     pub model: Option<String>,
-    #[serde(default)]
     pub status: Option<String>,
-    #[serde(default, alias = "toolCalls", deserialize_with = "null_as_default")]
     pub tool_events: Vec<Value>,
-    #[serde(default)]
     pub created_at: Option<Value>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RoomMessageWire {
+    #[serde(default)]
+    message_id: Option<String>,
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    msg_id: Option<String>,
+    #[serde(default, deserialize_with = "null_as_default")]
+    room_id: String,
+    #[serde(default)]
+    sender_bot_id: Option<String>,
+    #[serde(default)]
+    bot_id: Option<String>,
+    #[serde(default)]
+    sender_id: Option<String>,
+    #[serde(default)]
+    author_ref: Option<String>,
+    #[serde(default)]
+    sender_role: Option<String>,
+    #[serde(default)]
+    role: Option<String>,
+    #[serde(default)]
+    origin_class: Option<String>,
+    #[serde(default)]
+    content: Option<String>,
+    #[serde(default)]
+    body_text: Option<String>,
+    #[serde(default)]
+    hop: Option<u32>,
+    #[serde(default)]
+    hop_index: Option<u32>,
+    #[serde(default)]
+    turn_seq: Option<i64>,
+    #[serde(default)]
+    seq_order: Option<i64>,
+    #[serde(default)]
+    handoff_to: Option<String>,
+    #[serde(default)]
+    handoff_summary: Option<String>,
+    #[serde(default, deserialize_with = "null_as_default")]
+    in_room_handoff: bool,
+    #[serde(default)]
+    qa_request_id: Option<String>,
+    #[serde(default)]
+    provider: Option<String>,
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
+    status: Option<String>,
+    #[serde(default, deserialize_with = "null_as_default")]
+    tool_events: Vec<Value>,
+    #[serde(default, deserialize_with = "null_as_default")]
+    tool_calls: Vec<Value>,
+    #[serde(default)]
+    created_at: Option<Value>,
+}
+
+impl<'de> Deserialize<'de> for RoomMessage {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let raw = RoomMessageWire::deserialize(deserializer)?;
+        let message_id = raw
+            .message_id
+            .or(raw.id)
+            .or(raw.msg_id)
+            .unwrap_or_default();
+        let sender_bot_id = raw
+            .sender_bot_id
+            .or(raw.bot_id)
+            .or(raw.sender_id)
+            .or(raw.author_ref);
+        let sender_role = raw
+            .sender_role
+            .or(raw.role)
+            .or(raw.origin_class)
+            .unwrap_or_default();
+        let content = raw.content.or(raw.body_text).unwrap_or_default();
+        let tool_events = if !raw.tool_events.is_empty() {
+            raw.tool_events
+        } else {
+            raw.tool_calls
+        };
+        Ok(Self {
+            message_id,
+            room_id: raw.room_id,
+            sender_bot_id,
+            sender_role,
+            content,
+            hop: raw.hop.or(raw.hop_index),
+            turn_seq: raw.turn_seq.or(raw.seq_order),
+            handoff_to: raw.handoff_to,
+            handoff_summary: raw.handoff_summary,
+            in_room_handoff: raw.in_room_handoff,
+            qa_request_id: raw.qa_request_id,
+            provider: raw.provider,
+            model: raw.model,
+            status: raw.status,
+            tool_events,
+            created_at: raw.created_at,
+        })
+    }
 }
 
 impl RoomMessage {
@@ -146,49 +231,108 @@ impl RoomMessage {
     }
 }
 
-/// Bounded multi-bot room summary and runtime state.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RoomSummary {
     pub room_id: String,
-    #[serde(default, deserialize_with = "null_as_default")]
     pub name: String,
-    #[serde(default, deserialize_with = "null_as_default")]
     pub mode: String,
-    #[serde(default, deserialize_with = "null_as_default")]
     pub state: String,
-    #[serde(default)]
     pub coordinator_bot_id: Option<String>,
-    #[serde(default)]
     pub turn_owner: Option<String>,
-    #[serde(default, deserialize_with = "null_as_default")]
     pub turn_seq: i64,
-    #[serde(default, alias = "hops", deserialize_with = "null_as_default")]
     pub hop_count: u32,
-    #[serde(default, deserialize_with = "null_as_default")]
     pub max_hops: u32,
-    #[serde(default, deserialize_with = "null_as_default")]
     pub standup_next_index: u32,
-    #[serde(default, deserialize_with = "null_as_default")]
     pub policy_epoch: u64,
-    #[serde(default, deserialize_with = "null_as_default")]
     pub taint: u32,
-    #[serde(default)]
     pub starter_prompt: Option<String>,
-    #[serde(default, deserialize_with = "null_as_default")]
     pub members: Vec<RoomMemberRef>,
-    #[serde(default, deserialize_with = "null_as_default")]
     pub messages: Vec<RoomMessage>,
-    #[serde(default, deserialize_with = "null_as_default")]
     pub qa_requests: Vec<QaRequest>,
-    #[serde(default)]
     pub active_chain_id: Option<String>,
-    #[serde(default, deserialize_with = "null_as_default")]
     pub interrupt_requested: bool,
-    #[serde(default, deserialize_with = "null_as_default")]
     pub in_room_handoff: bool,
-    #[serde(default, alias = "haltedReason")]
     pub halt_reason: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RoomSummaryWire {
+    room_id: String,
+    #[serde(default, deserialize_with = "null_as_default")]
+    name: String,
+    #[serde(default, deserialize_with = "null_as_default")]
+    mode: String,
+    #[serde(default, deserialize_with = "null_as_default")]
+    state: String,
+    #[serde(default)]
+    coordinator_bot_id: Option<String>,
+    #[serde(default)]
+    turn_owner: Option<String>,
+    #[serde(default, deserialize_with = "null_as_default")]
+    turn_seq: i64,
+    #[serde(default)]
+    hop_count: Option<u32>,
+    #[serde(default)]
+    hops: Option<u32>,
+    #[serde(default, deserialize_with = "null_as_default")]
+    max_hops: u32,
+    #[serde(default, deserialize_with = "null_as_default")]
+    standup_next_index: u32,
+    #[serde(default, deserialize_with = "null_as_default")]
+    policy_epoch: u64,
+    #[serde(default, deserialize_with = "null_as_default")]
+    taint: u32,
+    #[serde(default)]
+    starter_prompt: Option<String>,
+    #[serde(default, deserialize_with = "null_as_default")]
+    members: Vec<RoomMemberRef>,
+    #[serde(default, deserialize_with = "null_as_default")]
+    messages: Vec<RoomMessage>,
+    #[serde(default, deserialize_with = "null_as_default")]
+    qa_requests: Vec<QaRequest>,
+    #[serde(default)]
+    active_chain_id: Option<String>,
+    #[serde(default, deserialize_with = "null_as_default")]
+    interrupt_requested: bool,
+    #[serde(default, deserialize_with = "null_as_default")]
+    in_room_handoff: bool,
+    #[serde(default)]
+    halt_reason: Option<String>,
+    #[serde(default)]
+    halted_reason: Option<String>,
+}
+
+impl<'de> Deserialize<'de> for RoomSummary {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let raw = RoomSummaryWire::deserialize(deserializer)?;
+        Ok(Self {
+            room_id: raw.room_id,
+            name: raw.name,
+            mode: raw.mode,
+            state: raw.state,
+            coordinator_bot_id: raw.coordinator_bot_id,
+            turn_owner: raw.turn_owner,
+            turn_seq: raw.turn_seq,
+            hop_count: raw.hop_count.or(raw.hops).unwrap_or(0),
+            max_hops: raw.max_hops,
+            standup_next_index: raw.standup_next_index,
+            policy_epoch: raw.policy_epoch,
+            taint: raw.taint,
+            starter_prompt: raw.starter_prompt,
+            members: raw.members,
+            messages: raw.messages,
+            qa_requests: raw.qa_requests,
+            active_chain_id: raw.active_chain_id,
+            interrupt_requested: raw.interrupt_requested,
+            in_room_handoff: raw.in_room_handoff,
+            halt_reason: raw.halt_reason.or(raw.halted_reason),
+        })
+    }
 }
 
 impl RoomSummary {
@@ -640,6 +784,50 @@ mod tests {
         assert_eq!(d.messages[0].content, "안녕하세요");
         assert_eq!(d.messages[0].turn_seq, Some(2));
         assert_eq!(d.messages[0].tool_events.len(), 1);
+        assert!(d.messages[0].is_user_sender());
+    }
+
+    #[test]
+    fn room_detail_accepts_simultaneous_canonical_and_legacy_keys() {
+        let raw = r#"{
+            "room": {
+                "roomId": "room-dual",
+                "name": "Dual Keys",
+                "mode": "standup",
+                "state": "COMPLETED",
+                "hopCount": 2,
+                "hops": 2,
+                "maxHops": 6,
+                "standupNextIndex": 3,
+                "haltReason": null,
+                "haltedReason": null,
+                "members": ["bot-1", "bot-2"],
+                "messages": [{
+                    "messageId": "m-1",
+                    "msgId": "m-1",
+                    "roomId": "room-dual",
+                    "senderRole": "user",
+                    "originClass": "owner",
+                    "senderBotId": null,
+                    "authorRef": "owner",
+                    "content": "hello",
+                    "bodyText": "hello",
+                    "hop": null,
+                    "turnSeq": 1,
+                    "seqOrder": 1,
+                    "status": null,
+                    "toolEvents": []
+                }]
+            }
+        }"#;
+        let detail: RoomDetailOrEnvelope =
+            serde_json::from_str(raw).expect("parse dual canonical+legacy keys");
+        let d = detail.into_detail();
+        assert_eq!(d.room.room_id, "room-dual");
+        assert_eq!(d.room.hop_count, 2);
+        assert_eq!(d.messages.len(), 1);
+        assert_eq!(d.messages[0].message_id, "m-1");
+        assert_eq!(d.messages[0].content, "hello");
         assert!(d.messages[0].is_user_sender());
     }
 }

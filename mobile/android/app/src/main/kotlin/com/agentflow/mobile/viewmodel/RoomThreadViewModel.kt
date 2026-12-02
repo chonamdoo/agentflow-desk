@@ -11,6 +11,7 @@ import dagger.hilt.android.lifecycle.HiltViewModel
 import javax.inject.Inject
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -37,6 +38,7 @@ class RoomThreadViewModel @Inject constructor(
 
     private var loadJob: Job? = null
     private var realtimeJob: Job? = null
+    private var awaitingExpiryJob: Job? = null
 
     fun openRoom(roomId: String, cached: RoomSummary? = null) {
         val current = mutableState.value
@@ -159,10 +161,11 @@ class RoomThreadViewModel @Inject constructor(
                         sentMessage = result.message,
                         sentAttachmentIds = sentIds,
                     )
+                    scheduleAwaitingReplyExpiry()
                     mutatedChannel.trySend(roomId)
                     if (result.room == null) {
                         roomRepository.getRoom(roomId).onSuccess { refreshed ->
-                            mutableState.value = RoomThreadReducer.loaded(mutableState.value, refreshed)
+                            mutableState.value = RoomThreadReducer.refreshedAfterSend(mutableState.value, refreshed)
                         }
                     }
                 }
@@ -171,6 +174,15 @@ class RoomThreadViewModel @Inject constructor(
                     mutableState.value = RoomThreadReducer.sendFailed(mutableState.value, msg)
                     messageChannel.trySend(msg)
                 }
+        }
+    }
+
+    private fun scheduleAwaitingReplyExpiry() {
+        awaitingExpiryJob?.cancel()
+        if (mutableState.value.awaitingReplySinceMs == null) return
+        awaitingExpiryJob = viewModelScope.launch {
+            delay(RoomThreadReducer.AWAITING_REPLY_CAP_MS)
+            mutableState.value = RoomThreadReducer.expireAwaitingReply(mutableState.value, System.currentTimeMillis())
         }
     }
 
@@ -230,6 +242,7 @@ class RoomThreadViewModel @Inject constructor(
     override fun onCleared() {
         loadJob?.cancel()
         realtimeJob?.cancel()
+        awaitingExpiryJob?.cancel()
         super.onCleared()
     }
 }

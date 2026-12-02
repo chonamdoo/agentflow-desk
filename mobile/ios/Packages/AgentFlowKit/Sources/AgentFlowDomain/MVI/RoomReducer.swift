@@ -16,6 +16,9 @@ public struct RoomDetailState: Sendable, Equatable {
     public var heartbeatSequence: Int
     public var progressGuard: ProgressLivenessGuard
     public var errorMessage: String?
+    public var awaitingReplySince: Date?
+
+    public static let awaitingReplyTimeoutSeconds: TimeInterval = 600
 
     public init(
         roomId: String? = nil,
@@ -32,7 +35,8 @@ public struct RoomDetailState: Sendable, Equatable {
         lastProgressAt: Date? = nil,
         heartbeatSequence: Int = 0,
         progressGuard: ProgressLivenessGuard = ProgressLivenessGuard(),
-        errorMessage: String? = nil
+        errorMessage: String? = nil,
+        awaitingReplySince: Date? = nil
     ) {
         self.roomId = roomId
         self.room = room
@@ -49,10 +53,20 @@ public struct RoomDetailState: Sendable, Equatable {
         self.heartbeatSequence = heartbeatSequence
         self.progressGuard = progressGuard
         self.errorMessage = errorMessage
+        self.awaitingReplySince = awaitingReplySince
     }
 
     public var isRunning: Bool {
         (room?.isActive ?? false) || liveProgress != nil
+    }
+
+    public var isAwaitingReply: Bool {
+        awaitingReplySince != nil
+    }
+
+    public func showsAwaitingReply(at now: Date) -> Bool {
+        guard liveProgress == nil, let since = awaitingReplySince else { return false }
+        return now.timeIntervalSince(since) < Self.awaitingReplyTimeoutSeconds
     }
 }
 
@@ -75,6 +89,7 @@ public enum RoomDetailIntent: Sendable, Equatable {
     case roomUpdated(RoomSummary)
     case updateFailed(String)
     case realtimeEvent(DeskRoomEvent, receivedAt: Date)
+    case awaitingReplyTimedOut(since: Date)
     case dismissError
 }
 
@@ -104,6 +119,7 @@ public struct RoomDetailReducer: MviReducer {
                 next.liveProgress = nil
                 next.progressStartedAt = nil
                 next.lastProgressAt = nil
+                next.awaitingReplySince = nil
             }
             next.isLoading = true
             next.errorMessage = nil
@@ -119,6 +135,9 @@ public struct RoomDetailReducer: MviReducer {
             next.isLoading = false
             next.roomId = room.id
             next.room = room
+            if Self.blocksAwaitingReply(room) || Self.hasBotReplyAfterLastUserMessage(room) {
+                next.awaitingReplySince = nil
+            }
             if !room.isActive {
                 next.liveProgress = nil
                 next.progressStartedAt = nil
@@ -179,6 +198,7 @@ public struct RoomDetailReducer: MviReducer {
             next.isSending = false
             next.sendingAttachmentCount = 0
             next.room = updatedRoom
+            next.awaitingReplySince = Self.blocksAwaitingReply(updatedRoom) ? nil : next.lastProgressAt
             if updatedRoom.isActive {
                 next.progressGuard.clearRoomChainTerminal(roomId: updatedRoom.id, chainId: updatedRoom.activeChainId)
             } else if updatedRoom.isCompleted || updatedRoom.isHalted {
@@ -190,6 +210,7 @@ public struct RoomDetailReducer: MviReducer {
         case .sendFailed(let message):
             next.isSending = false
             next.sendingAttachmentCount = 0
+            next.awaitingReplySince = nil
             next.errorMessage = message
             return ReduceResult(state: next)
 
@@ -206,6 +227,7 @@ public struct RoomDetailReducer: MviReducer {
             next.room = updatedRoom
             next.liveProgress = nil
             next.progressStartedAt = nil
+            next.awaitingReplySince = nil
             next.progressGuard.markRoomChainTerminal(roomId: updatedRoom.id, chainId: updatedRoom.activeChainId)
             return ReduceResult(state: next)
 
@@ -250,6 +272,12 @@ public struct RoomDetailReducer: MviReducer {
             applyRealtimeEvent(event, receivedAt: receivedAt, to: &next)
             return ReduceResult(state: next)
 
+        case .awaitingReplyTimedOut(let since):
+            if next.awaitingReplySince == since {
+                next.awaitingReplySince = nil
+            }
+            return ReduceResult(state: next)
+
         case .dismissError:
             next.errorMessage = nil
             return ReduceResult(state: next)
@@ -272,6 +300,7 @@ public struct RoomDetailReducer: MviReducer {
                 )
             }
             if message.senderRole == .assistant {
+                state.awaitingReplySince = nil
                 if state.liveProgress?.botId == message.senderBotId {
                     state.liveProgress = nil
                 }
@@ -284,6 +313,9 @@ public struct RoomDetailReducer: MviReducer {
             if let existing = state.room {
                 let updated = existing.applying(patch)
                 state.room = updated
+                if Self.blocksAwaitingReply(updated) || updated.normalizedState == "AWAITING_OWNER" {
+                    state.awaitingReplySince = nil
+                }
                 if updated.isActive {
                     state.progressGuard.clearRoomChainTerminal(roomId: updated.id, chainId: updated.activeChainId)
                 } else {
@@ -312,6 +344,7 @@ public struct RoomDetailReducer: MviReducer {
             )
             state.liveProgress = nil
             state.progressStartedAt = nil
+            state.awaitingReplySince = nil
 
         case .roomHalted(let roomId, let haltedState, let chainId, let reason):
             if let existing = state.room {
@@ -329,6 +362,7 @@ public struct RoomDetailReducer: MviReducer {
             )
             state.liveProgress = nil
             state.progressStartedAt = nil
+            state.awaitingReplySince = nil
 
         case .roomProgress(let progress):
             let currentState = state.room?.state ?? "ACTIVE"
@@ -339,8 +373,18 @@ public struct RoomDetailReducer: MviReducer {
                 state.progressStartedAt = receivedAt
             }
             state.liveProgress = progress
+            state.awaitingReplySince = nil
             state.lastProgressAt = receivedAt
             state.heartbeatSequence += 1
         }
+    }
+
+    private static func blocksAwaitingReply(_ room: RoomSummary) -> Bool {
+        room.isHalted || room.isArchived
+    }
+
+    private static func hasBotReplyAfterLastUserMessage(_ room: RoomSummary) -> Bool {
+        guard let lastUser = room.messages.lastIndex(where: { $0.senderRole == .user }) else { return false }
+        return room.messages[(lastUser + 1)...].contains { $0.senderRole == .assistant }
     }
 }

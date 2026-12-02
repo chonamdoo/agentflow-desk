@@ -43,7 +43,8 @@ pub use crate::providers::drivers::{
 };
 pub(crate) use crate::providers::drivers::append_capped_chunk;
 
-const DEFAULT_TURN_TIMEOUT_SECS: u64 = 600;
+const DEFAULT_TURN_TIMEOUT_SECS: u64 = 3600;
+const DEFAULT_INACTIVITY_TIMEOUT_SECS: u64 = 600;
 const DEFAULT_CANCEL_TIMEOUT_MS: u64 = 600;
 /// Codex server-side startup budget before client startup timeout expires.
 pub const CODEX_SERVER_STARTUP_TIMEOUT: Duration = Duration::from_secs(15);
@@ -1820,6 +1821,15 @@ pub(crate) fn turn_timeout_duration() -> Duration {
         .and_then(|raw| raw.trim().parse::<u64>().ok())
         .filter(|&s| s > 0)
         .unwrap_or(DEFAULT_TURN_TIMEOUT_SECS);
+    Duration::from_secs(secs)
+}
+
+pub(crate) fn inactivity_timeout_duration() -> Duration {
+    let secs = std::env::var("AFDESK_INACTIVITY_TIMEOUT_SECS")
+        .ok()
+        .and_then(|raw| raw.trim().parse::<u64>().ok())
+        .filter(|&s| s > 0)
+        .unwrap_or(DEFAULT_INACTIVITY_TIMEOUT_SECS);
     Duration::from_secs(secs)
 }
 
@@ -5355,6 +5365,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
                     stderr_cap: super::MAX_CLI_STDERR_BYTES,
                     heartbeat_interval: std::time::Duration::from_millis(50),
                     startup_timeout: None,
+                    inactivity_timeout: None,
                 },
                 tracker,
                 |_| {},
@@ -5805,6 +5816,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
                 stderr_cap: super::MAX_CLI_STDERR_BYTES,
                 heartbeat_interval: std::time::Duration::from_millis(25),
                 startup_timeout: Some(std::time::Duration::from_millis(90)),
+                inactivity_timeout: None,
             },
             tracker,
             |_| {},
@@ -5824,6 +5836,84 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
             assert!(!crate::providers::drivers::is_process_group_alive(pgid));
         }
         std::fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn inactivity_timeout_allows_active_stream_and_reaps_silent_process() {
+        let mut active_cmd = tokio::process::Command::new("sh");
+        active_cmd
+            .args([
+                "-c",
+                "printf 'tick1\\n'; sleep 0.05; printf 'tick2\\n'; sleep 0.05; printf 'tick3\\n'",
+            ])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .process_group(0);
+        let active_child = active_cmd.spawn().expect("spawn active child");
+        let active_pgid = active_child.id();
+        let active_tracker = crate::providers::drivers::StreamingUsageTracker::new(
+            crate::providers::StreamDialect::ClaudeStreamJson,
+            None,
+        );
+        let active_out = crate::providers::drivers::collect_child_output_with_limits(
+            active_child,
+            crate::providers::drivers::ChildCollectConfig {
+                child_pgid: active_pgid,
+                reap_grace: std::time::Duration::from_millis(80),
+                stdout_cap: super::MAX_CLI_STDOUT_BYTES,
+                stderr_cap: super::MAX_CLI_STDERR_BYTES,
+                heartbeat_interval: std::time::Duration::from_millis(25),
+                startup_timeout: None,
+                inactivity_timeout: Some(std::time::Duration::from_millis(120)),
+            },
+            active_tracker,
+            |_| {},
+        )
+        .await
+        .expect("active child emitting output must not hit inactivity timeout");
+        assert!(active_out.stdout.contains("tick3"));
+
+        let mut silent_cmd = tokio::process::Command::new("sh");
+        silent_cmd
+            .args(["-c", "sleep 30"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .process_group(0);
+        let silent_child = silent_cmd.spawn().expect("spawn silent child");
+        let silent_pgid = silent_child.id();
+        let silent_tracker = crate::providers::drivers::StreamingUsageTracker::new(
+            crate::providers::StreamDialect::ClaudeStreamJson,
+            None,
+        );
+        let err = crate::providers::drivers::collect_child_output_with_limits(
+            silent_child,
+            crate::providers::drivers::ChildCollectConfig {
+                child_pgid: silent_pgid,
+                reap_grace: std::time::Duration::from_millis(80),
+                stdout_cap: super::MAX_CLI_STDOUT_BYTES,
+                stderr_cap: super::MAX_CLI_STDERR_BYTES,
+                heartbeat_interval: std::time::Duration::from_millis(25),
+                startup_timeout: None,
+                inactivity_timeout: Some(std::time::Duration::from_millis(90)),
+            },
+            silent_tracker,
+            |_| {},
+        )
+        .await
+        .err()
+        .expect("silent child must hit inactivity timeout");
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+        assert_eq!(err.to_string(), "cli_inactivity_timeout");
+        crate::providers::drivers::reap_child_process_group(
+            silent_pgid,
+            std::time::Duration::from_millis(80),
+        )
+        .await;
     }
 
     #[cfg(unix)]

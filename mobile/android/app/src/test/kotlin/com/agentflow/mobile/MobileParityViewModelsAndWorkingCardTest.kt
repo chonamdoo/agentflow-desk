@@ -7,6 +7,8 @@ import com.agentflow.mobile.core.agui.AgUiEventParser
 import com.agentflow.mobile.core.agui.AgUiStateReducer
 import com.agentflow.mobile.core.agui.AgUiStreamSignal
 import com.agentflow.mobile.core.agui.AgUiStreamState
+import com.agentflow.mobile.core.designsystem.components.MarkdownBlock
+import com.agentflow.mobile.core.designsystem.components.MarkdownInline
 import com.agentflow.mobile.core.designsystem.components.WORKING_LATE_THRESHOLD_MS
 import com.agentflow.mobile.core.designsystem.components.WorkingStatus
 import com.agentflow.mobile.core.model.ActionClass
@@ -57,6 +59,8 @@ import com.agentflow.mobile.domain.usecase.ObserveBotLiveRunUseCase
 import com.agentflow.mobile.navigation.AppDestination
 import com.agentflow.mobile.ui.screens.CANONICAL_ROOM_MODE_OPTIONS
 import com.agentflow.mobile.ui.screens.buildBotWorkingCardModel
+import com.agentflow.mobile.ui.screens.buildRoomAwaitingWorkingCard
+import com.agentflow.mobile.ui.screens.roomBotMessageBlocks
 import com.agentflow.mobile.ui.screens.buildRoomProgressWorkingCard
 import com.agentflow.mobile.viewmodel.BotCatalogViewModel
 import com.agentflow.mobile.viewmodel.BotLiveViewModel
@@ -586,6 +590,262 @@ class MobileParityViewModelsAndWorkingCardTest {
         assertTrue(vm.state.value.room!!.isHalted)
         assertEquals(StatusTone.FAILED, vm.state.value.room!!.stateTone)
         assertFalse(vm.state.value.room!!.canSendMessage)
+    }
+
+    private fun awaitingRoom(state: String = "TURN_ACTIVE", chainStatus: String = "running") = RoomSummary(
+        roomId = "room-await",
+        name = "대기 방",
+        mode = "coordinator",
+        memberCount = 2,
+        turnSeq = 1,
+        maxHops = 4,
+        chainStatus = chainStatus,
+        state = state,
+        activeChainId = "chain-a",
+        members = listOf("bot-a", "bot-b"),
+    )
+
+    private fun awaitingUserMessage() = RoomMessage(
+        messageId = "m-user",
+        roomId = "room-await",
+        senderRole = "user",
+        content = "@bot-a 요약해줘",
+        turnSeq = 1,
+    )
+
+    private fun sentAwaitingState() = RoomThreadReducer.sendSucceeded(
+        state = RoomThreadReducer.loaded(RoomThreadReducer.opening("room-await"), awaitingRoom("IDLE", "idle")),
+        updatedRoom = null,
+        sentMessage = awaitingUserMessage(),
+        nowEpochMs = 1_000L,
+    )
+
+    @Test
+    fun roomAwaitingReplyIsSetOnSendAndClearedByBotMessageNotUserEcho() {
+        val sent = sentAwaitingState()
+        assertEquals(1_000L, sent.awaitingReplySinceMs)
+
+        val echoed = RoomThreadReducer.applyRealtime(
+            sent,
+            DeskRealtimeEvent.RoomMessageReceived(
+                roomId = "room-await",
+                message = awaitingUserMessage(),
+                timestampEpochMs = 1_100L,
+            ),
+        )
+        assertEquals(1_000L, echoed.awaitingReplySinceMs)
+
+        val replied = RoomThreadReducer.applyRealtime(
+            echoed,
+            DeskRealtimeEvent.RoomMessageReceived(
+                roomId = "room-await",
+                message = RoomMessage(
+                    messageId = "m-bot",
+                    roomId = "room-await",
+                    senderRole = "assistant",
+                    senderBotId = "bot-a",
+                    content = "**요약**",
+                    turnSeq = 2,
+                ),
+                timestampEpochMs = 1_200L,
+            ),
+        )
+        assertNull(replied.awaitingReplySinceMs)
+    }
+
+    @Test
+    fun roomAwaitingReplyIsClearedByProgressTerminalEventsStopAndSendFailure() {
+        val sent = sentAwaitingState()
+        val progress = RoomProgressState(
+            roomId = "room-await",
+            chainId = "chain-a",
+            botId = "bot-a",
+            displayName = "설계 봇",
+            label = "생각 중",
+            updatedAtEpochMs = 1_500L,
+        )
+        val withProgress = RoomThreadReducer.applyRealtime(sent, DeskRealtimeEvent.RoomProgressReceived(progress))
+        assertNull(withProgress.awaitingReplySinceMs)
+        assertNotNull(withProgress.activeProgress)
+
+        val completed = RoomThreadReducer.applyRealtime(
+            sent,
+            DeskRealtimeEvent.RoomCompleted(roomId = "room-await", chainId = "chain-a", timestampEpochMs = 2_000L),
+        )
+        assertNull(completed.awaitingReplySinceMs)
+
+        val halted = RoomThreadReducer.applyRealtime(
+            sent,
+            DeskRealtimeEvent.RoomHalted(roomId = "room-await", chainId = "chain-a", timestampEpochMs = 2_000L),
+        )
+        assertNull(halted.awaitingReplySinceMs)
+
+        val awaitingOwner = RoomThreadReducer.applyRealtime(
+            sent,
+            DeskRealtimeEvent.RoomUpdated(roomId = "room-await", state = "AWAITING_OWNER", timestampEpochMs = 2_000L),
+        )
+        assertNull(awaitingOwner.awaitingReplySinceMs)
+
+        val runningUpdate = RoomThreadReducer.applyRealtime(
+            sent,
+            DeskRealtimeEvent.RoomUpdated(roomId = "room-await", state = "TURN_ACTIVE", timestampEpochMs = 2_000L),
+        )
+        assertEquals(1_000L, runningUpdate.awaitingReplySinceMs)
+
+        val stopped = RoomThreadReducer.stopSucceeded(sent, awaitingRoom("HALTED", "halted"))
+        assertNull(stopped.awaitingReplySinceMs)
+
+        val failed = RoomThreadReducer.sendFailed(sent, "전송 실패")
+        assertNull(failed.awaitingReplySinceMs)
+
+        val haltedOnSend = RoomThreadReducer.sendSucceeded(
+            state = sent.copy(awaitingReplySinceMs = null),
+            updatedRoom = awaitingRoom("HALTED", "halted"),
+            sentMessage = awaitingUserMessage(),
+            nowEpochMs = 3_000L,
+        )
+        assertNull(haltedOnSend.awaitingReplySinceMs)
+
+        val archivedOnSend = RoomThreadReducer.sendSucceeded(
+            state = sent.copy(awaitingReplySinceMs = null),
+            updatedRoom = awaitingRoom("ARCHIVED", "archived"),
+            sentMessage = awaitingUserMessage(),
+            nowEpochMs = 3_000L,
+        )
+        assertNull(archivedOnSend.awaitingReplySinceMs)
+    }
+
+    @Test
+    fun roomAwaitingReplyIsSetOnSendToCompletedOrIdleRoom() {
+        val base = RoomThreadReducer.loaded(
+            RoomThreadReducer.opening("room-await"),
+            awaitingRoom("COMPLETED", "completed"),
+        )
+        assertNull(base.awaitingReplySinceMs)
+        val toCompleted = RoomThreadReducer.sendSucceeded(
+            state = base,
+            updatedRoom = awaitingRoom("COMPLETED", "completed"),
+            sentMessage = awaitingUserMessage(),
+            nowEpochMs = 5_000L,
+        )
+        assertEquals(5_000L, toCompleted.awaitingReplySinceMs)
+        val toIdle = RoomThreadReducer.sendSucceeded(
+            state = base,
+            updatedRoom = awaitingRoom("IDLE", "idle"),
+            sentMessage = awaitingUserMessage(),
+            nowEpochMs = 6_000L,
+        )
+        assertEquals(6_000L, toIdle.awaitingReplySinceMs)
+    }
+
+    @Test
+    fun roomRefreshKeepsAwaitingWhileRunningAndPostSendRefreshKeepsArrivedProgress() {
+        val sent = sentAwaitingState()
+        val refreshedRunning = RoomThreadReducer.loaded(sent, awaitingRoom())
+        assertEquals(1_000L, refreshedRunning.awaitingReplySinceMs)
+
+        val refreshedCompleted = RoomThreadReducer.loaded(sent, awaitingRoom("COMPLETED", "completed"))
+        assertNull(refreshedCompleted.awaitingReplySinceMs)
+
+        val progress = RoomProgressState(
+            roomId = "room-await",
+            chainId = "chain-a",
+            botId = "bot-a",
+            displayName = "설계 봇",
+            label = "생각 중",
+            updatedAtEpochMs = 1_500L,
+        )
+        val withProgress = RoomThreadReducer.applyRealtime(sent, DeskRealtimeEvent.RoomProgressReceived(progress))
+        val staleSnapshot = awaitingRoom("AWAITING_OWNER", "awaiting_owner")
+        assertNull(RoomThreadReducer.loaded(withProgress, staleSnapshot).activeProgress)
+        assertEquals(progress, RoomThreadReducer.refreshedAfterSend(withProgress, staleSnapshot).activeProgress)
+        assertNull(
+            RoomThreadReducer.refreshedAfterSend(withProgress, awaitingRoom("COMPLETED", "completed")).activeProgress,
+        )
+    }
+
+    @Test
+    fun roomAwaitingWorkingCardIsRunningWithReplyLabel() {
+        val card = buildRoomAwaitingWorkingCard(roomId = "room-await", sinceMs = 1_000L, nowMs = 4_500L)
+        assertEquals(WorkingStatus.RUNNING, card.status)
+        assertEquals(3_500L, card.elapsedMs)
+        assertNull(card.note)
+        assertEquals("응답 준비 중…", card.resolvedHeartbeatLabel)
+        assertEquals("응답 준비 중…", card.steps.single().label)
+    }
+
+    @Test
+    fun roomAwaitingWorkingCardTurnsLateAfterThreshold() {
+        val card = buildRoomAwaitingWorkingCard(
+            roomId = "room-await",
+            sinceMs = 1_000L,
+            nowMs = 1_000L + WORKING_LATE_THRESHOLD_MS,
+        )
+        assertEquals(WorkingStatus.LATE, card.status)
+        assertNotNull(card.note)
+    }
+
+    @Test
+    fun roomAwaitingReplyIsClearedAfterHardCap() {
+        val sent = sentAwaitingState()
+        val beforeCap = RoomThreadReducer.expireAwaitingReply(sent, 1_000L + RoomThreadReducer.AWAITING_REPLY_CAP_MS - 1L)
+        assertEquals(1_000L, beforeCap.awaitingReplySinceMs)
+        assertFalse(RoomThreadReducer.isAwaitingReplyExpired(1_000L, 1_000L + RoomThreadReducer.AWAITING_REPLY_CAP_MS - 1L))
+        val atCap = RoomThreadReducer.expireAwaitingReply(sent, 1_000L + RoomThreadReducer.AWAITING_REPLY_CAP_MS)
+        assertNull(atCap.awaitingReplySinceMs)
+        assertTrue(RoomThreadReducer.isAwaitingReplyExpired(1_000L, 1_000L + RoomThreadReducer.AWAITING_REPLY_CAP_MS))
+    }
+
+    @Test
+    fun roomSnapshotWithAssistantReplyAfterLastUserMessageClearsAwaiting() {
+        val sent = sentAwaitingState()
+        val reply = RoomMessage(
+            messageId = "m-bot",
+            roomId = "room-await",
+            senderRole = "assistant",
+            senderBotId = "bot-a",
+            content = "완료",
+            turnSeq = 2,
+        )
+        val olderReply = reply.copy(messageId = "m-bot-old", turnSeq = 0)
+        val withReply = awaitingRoom().copy(messages = listOf(awaitingUserMessage(), reply))
+        assertNull(RoomThreadReducer.loaded(sent, withReply).awaitingReplySinceMs)
+        assertNull(RoomThreadReducer.refreshedAfterSend(sent, withReply).awaitingReplySinceMs)
+
+        val onlyOlderReply = awaitingRoom().copy(messages = listOf(olderReply, awaitingUserMessage()))
+        assertEquals(1_000L, RoomThreadReducer.loaded(sent, onlyOlderReply).awaitingReplySinceMs)
+    }
+
+    @Test
+    fun roomAwaitingOwnerSnapshotClearsAwaitingAndIdleOnlyKeptInPostSendRefresh() {
+        val sent = sentAwaitingState()
+        val awaitingOwner = awaitingRoom("AWAITING_OWNER", "awaiting_owner")
+        assertNull(RoomThreadReducer.loaded(sent, awaitingOwner).awaitingReplySinceMs)
+        assertNull(RoomThreadReducer.refreshedAfterSend(sent, awaitingOwner).awaitingReplySinceMs)
+
+        val idle = awaitingRoom("IDLE", "idle")
+        assertNull(RoomThreadReducer.loaded(sent, idle).awaitingReplySinceMs)
+        assertEquals(1_000L, RoomThreadReducer.refreshedAfterSend(sent, idle).awaitingReplySinceMs)
+    }
+
+    @Test
+    fun roomBotMessageBodyRoutesThroughMarkdownParserWithMentions() {
+        assertEquals(
+            listOf(
+                MarkdownBlock.Heading(2, listOf(MarkdownInline("결과"))),
+                MarkdownBlock.ListItem(
+                    "•",
+                    ordered = false,
+                    indentLevel = 0,
+                    inlines = listOf(
+                        MarkdownInline("통과", bold = true),
+                        MarkdownInline(" → "),
+                        MarkdownInline("@bot-b", mention = true),
+                    ),
+                ),
+            ),
+            roomBotMessageBlocks("## 결과\n- **통과** → @bot-b"),
+        )
     }
 
     @Test
