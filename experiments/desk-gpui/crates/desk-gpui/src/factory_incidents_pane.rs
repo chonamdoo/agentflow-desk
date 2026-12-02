@@ -20,8 +20,8 @@ use crate::theme::{
     MONO_FONT_FAMILY, StatusTone, ThemeMode, ThemePalette, danger_pill_colors, panel_border,
     primary_action_style, radius, status_pill, type_scale,
 };
-use crate::ui_components::render_block_scroll_viewport;
 use crate::ui_components::factory_stop::FactoryStopControl;
+use crate::ui_components::render_centered_block_scroll_viewport;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum FactoryIncidentsTab {
@@ -41,6 +41,222 @@ impl FactoryIncidentsTab {
             Self::Incidents => "장애 접수",
         }
     }
+
+    pub fn subtitle_ko(self) -> &'static str {
+        match self {
+            Self::Factory => "실행 방식을 고르고 할 일을 추가하거나 자동 개발 진행 상황을 확인합니다.",
+            Self::Vision => "자동 실행의 기준이 되는 목표, 대상 사용자, 원칙, 제외 범위, 품질 기준을 마크다운으로 관리합니다.",
+            Self::Incidents => "발생한 문제를 초안으로 기록하고 검토·승인·게시 단계를 직접 결정합니다.",
+        }
+    }
+}
+
+/// Starter markdown template containing all 5 required Vision sections and protected paths.
+pub const VISION_STARTER_TEMPLATE: &str = "\
+# Goals
+- 이 프로젝트가 해결하려는 핵심 문제와 목표를 적습니다.
+
+# Target users
+- 이 기능을 실제로 사용하는 대상과 주요 사용 상황을 적습니다.
+
+# Principles
+- 구현할 때 반드시 지켜야 할 설계·운영 원칙을 적습니다.
+
+# Out of scope
+- 이번 단계에서 자동으로 건드리지 않을 범위를 적습니다.
+
+# Quality bar
+- 완료 전 반드시 통과해야 할 테스트와 검증 기준을 적습니다.
+
+# Protected areas
+- `auth/**`
+- `billing/**`
+";
+
+/// Plain Korean label for a [`FactoryAutonomyMode`] shown in the workbench.
+pub const fn autonomy_mode_label_ko(mode: FactoryAutonomyMode) -> &'static str {
+    match mode {
+        FactoryAutonomyMode::Manual => "직접 실행",
+        FactoryAutonomyMode::Assisted => "제안 후 승인",
+        FactoryAutonomyMode::SoftwareFactory => "자동 개발 · 사람 병합",
+        FactoryAutonomyMode::DarkFactory => "무인 자동 운영",
+    }
+}
+
+/// Plain Korean 1-line explanation of what a [`FactoryAutonomyMode`] does.
+pub const fn autonomy_mode_description_ko(mode: FactoryAutonomyMode) -> &'static str {
+    match mode {
+        FactoryAutonomyMode::Manual => "사용자가 작업을 직접 추가하고 실행할 때만 동작합니다.",
+        FactoryAutonomyMode::Assisted => "할 일을 찾아 제안하면, 사용자가 승인한 뒤 실행합니다.",
+        FactoryAutonomyMode::SoftwareFactory => "비전 문서를 기준으로 구현·검증·PR까지 자동 진행하고, 병합만 사람이 승인합니다.",
+        FactoryAutonomyMode::DarkFactory => "비전 문서와 안전 기준을 통과하면 탐색부터 완료까지 자동으로 반복 실행합니다.",
+    }
+}
+
+/// Categorized error kind for actionable Factory workbench banners.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FactoryErrorKind {
+    VisionRequired,
+    General,
+}
+
+/// User-facing plain Korean banner error parsed from server or transport errors.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FactoryBannerError {
+    pub kind: FactoryErrorKind,
+    pub message: String,
+}
+
+/// Parses raw HTTP/JSON or transport error strings into plain Korean guidance.
+pub fn format_factory_error(raw: &str) -> FactoryBannerError {
+    let trimmed = raw.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    let parsed_code = trimmed
+        .find('{')
+        .and_then(|start| serde_json::from_str::<Value>(&trimmed[start..]).ok())
+        .and_then(|json_val| {
+            json_val
+                .get("error")
+                .and_then(|err| err.get("code"))
+                .or_else(|| json_val.get("code"))
+                .and_then(Value::as_str)
+                .map(str::to_ascii_lowercase)
+        });
+
+    if parsed_code.as_deref() == Some("vision_required")
+        || (parsed_code.is_none()
+            && (lower.contains("\"vision_required\"")
+                || lower.contains(" vision_required")
+                || lower.starts_with("vision_required")
+                || lower.contains("vision.md")))
+    {
+        return FactoryBannerError {
+            kind: FactoryErrorKind::VisionRequired,
+            message: "자동 실행 모드를 켜려면 먼저 비전 문서를 작성하고 저장해 주세요.".to_string(),
+        };
+    }
+
+    if matches!(
+        parsed_code.as_deref(),
+        Some("factory_revision_required" | "conflict" | "revision_conflict")
+    ) || lower.contains("http error 409")
+    {
+        return FactoryBannerError {
+            kind: FactoryErrorKind::General,
+            message: "다른 변경이 먼저 반영되어 요청을 처리하지 못했습니다. 새로고침한 뒤 다시 시도해 주세요.".to_string(),
+        };
+    }
+
+    if matches!(
+        parsed_code.as_deref(),
+        Some("not_found" | "project_not_found" | "item_not_found")
+    ) || lower.contains("http error 404")
+    {
+        return FactoryBannerError {
+            kind: FactoryErrorKind::General,
+            message: "선택한 프로젝트나 작업 항목을 찾지 못했습니다. 새로고침한 뒤 확인해 주세요.".to_string(),
+        };
+    }
+
+    if matches!(
+        parsed_code.as_deref(),
+        Some("unauthorized" | "forbidden")
+    ) || lower.contains("http error 401")
+        || lower.contains("http error 403")
+    {
+        return FactoryBannerError {
+            kind: FactoryErrorKind::General,
+            message: "권한이 없어 요청을 처리하지 못했습니다. 연결 상태를 확인해 주세요.".to_string(),
+        };
+    }
+
+    if matches!(
+        parsed_code.as_deref(),
+        Some("bad_request" | "validation_error" | "invalid_argument" | "invalid_request")
+    ) || lower.contains("http error 400")
+        || lower.contains("http error 422")
+    {
+        return FactoryBannerError {
+            kind: FactoryErrorKind::General,
+            message: "입력한 내용을 처리하지 못했습니다. 필수 항목을 확인한 뒤 다시 시도해 주세요.".to_string(),
+        };
+    }
+
+    if lower.contains("http error 500")
+        || lower.contains("http error 502")
+        || lower.contains("http error 503")
+        || lower.contains("http error 504")
+    {
+        return FactoryBannerError {
+            kind: FactoryErrorKind::General,
+            message: "서버에서 요청을 처리하지 못했습니다. 잠시 뒤 다시 시도해 주세요.".to_string(),
+        };
+    }
+
+    if lower.contains("connection refused")
+        || lower.contains("timed out")
+        || lower.contains("timeout")
+        || lower.contains("broken pipe")
+        || lower.contains("connect error")
+        || lower.contains("error sending request")
+        || lower.contains("channel closed")
+    {
+        return FactoryBannerError {
+            kind: FactoryErrorKind::General,
+            message: "로컬 서버에 연결하지 못했습니다. 서버 실행 상태를 확인한 뒤 다시 시도해 주세요.".to_string(),
+        };
+    }
+
+    let has_korean = trimmed.chars().any(|c| ('\u{AC00}'..='\u{D7A3}').contains(&c));
+    let looks_raw_protocol = lower.contains("http error")
+        || trimmed.contains('{')
+        || trimmed.contains('}')
+        || lower.contains("error:");
+    if has_korean && !looks_raw_protocol {
+        return FactoryBannerError {
+            kind: FactoryErrorKind::General,
+            message: trimmed.to_string(),
+        };
+    }
+
+    FactoryBannerError {
+        kind: FactoryErrorKind::General,
+        message: "요청을 처리하지 못했습니다. 잠시 뒤 다시 시도해 주세요.".to_string(),
+    }
+}
+
+fn factory_control_success_ko(action: &str) -> String {
+    match action {
+        "factory/tick" => "다음 단계를 실행했습니다.".to_string(),
+        "factory/scout" => "할 일 찾기를 실행했습니다.".to_string(),
+        "factory/resume" => "자동 실행을 다시 시작했습니다.".to_string(),
+        "kill-switch" => "이 프로젝트의 자동 실행을 멈췄습니다.".to_string(),
+        _ => "요청을 완료했습니다.".to_string(),
+    }
+}
+
+fn incident_action_label_ko(action: &str) -> &'static str {
+    match action.trim() {
+        "report" => "초안 등록",
+        "forward-diagnostic" => "진단 전달",
+        "reassign" => "담당자 변경",
+        "merge" => "합치기",
+        "split" => "나누기",
+        "link" => "항목 연결",
+        "approve" => "승인",
+        "publish" => "게시",
+        "tracking" => "추적 기록",
+        "evaluate-reopen" => "재확인 평가",
+        _ => "초안 처리",
+    }
+}
+
+fn floor_char_boundary_idx(s: &str, idx: usize) -> usize {
+    let mut clamped = idx.min(s.len());
+    while clamped > 0 && !s.is_char_boundary(clamped) {
+        clamped -= 1;
+    }
+    clamped
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -113,13 +329,13 @@ pub fn analyze_vision_markdown(markdown: &str) -> VisionSectionSummary {
 /// Maps a Factory item stage to a Korean label and [`StatusTone`].
 pub fn factory_stage_badge(stage: &str) -> (&'static str, StatusTone) {
     match stage.trim().to_ascii_lowercase().as_str() {
-        "queued" => ("대기열", StatusTone::Idle),
+        "queued" => ("대기 중", StatusTone::Idle),
         "scouting" | "building" | "verifying" => ("진행 중", StatusTone::Running),
         "reviewing" => ("검토 중", StatusTone::Needs),
         "held" => ("보류", StatusTone::Needs),
-        "merged" | "shipped" => ("머지됨", StatusTone::Merged),
-        "rejected" | "failed" | "reverted" => ("반려·실패", StatusTone::Failed),
-        _ => ("대기", StatusTone::Idle),
+        "merged" | "shipped" => ("병합됨", StatusTone::Merged),
+        "rejected" | "failed" | "reverted" => ("실패·반려", StatusTone::Failed),
+        _ => ("대기 중", StatusTone::Idle),
     }
 }
 
@@ -127,26 +343,26 @@ pub fn factory_stage_badge(stage: &str) -> (&'static str, StatusTone) {
 pub fn factory_loop_state_badge(state: Option<&str>) -> (&'static str, StatusTone) {
     match state.map(str::trim) {
         Some("running") => ("실행 중", StatusTone::Running),
-        Some("discovering") => ("탐색 중", StatusTone::Running),
+        Some("discovering") => ("할 일 찾는 중", StatusTone::Running),
         Some("building") => ("구현 중", StatusTone::Running),
         Some("verifying") => ("검증 중", StatusTone::Running),
         Some("draining") => ("남은 작업 처리 중", StatusTone::Needs),
-        Some("stopped") => ("중지됨", StatusTone::Failed),
-        Some("paused") => ("일시정지", StatusTone::Failed),
-        Some("idle") => ("준비됨", StatusTone::Done),
-        _ => ("실행 상태 미확인", StatusTone::Idle),
+        Some("stopped") => ("멈춤", StatusTone::Failed),
+        Some("paused") => ("일시 정지", StatusTone::Needs),
+        Some("idle") | Some("") | None => ("대기 중", StatusTone::Idle),
+        Some(_) => ("확인 필요", StatusTone::Needs),
     }
 }
 
 /// Maps an incident action string to a Korean status label and [`StatusTone`].
 pub fn incident_action_badge(action: &str) -> (&'static str, StatusTone) {
     match action.trim() {
-        "report" => ("초안 접수", StatusTone::Needs),
+        "report" => ("초안 등록", StatusTone::Needs),
         "forward-diagnostic" => ("진단 전달", StatusTone::Running),
         "approve" => ("승인됨", StatusTone::Done),
         "publish" => ("게시됨", StatusTone::Merged),
         "tracking" => ("추적 중", StatusTone::Running),
-        "evaluate-reopen" => ("재오픈 평가", StatusTone::Needs),
+        "evaluate-reopen" => ("재확인 평가", StatusTone::Needs),
         _ => ("처리 기록", StatusTone::Idle),
     }
 }
@@ -177,7 +393,7 @@ pub struct FactoryIncidentsPane {
     read_generation: u64,
     loading: bool,
     busy: bool,
-    error_message: Option<String>,
+    error_message: Option<FactoryBannerError>,
     status_message: Option<String>,
     admit_work_key: ComposerBuffer,
     admit_title: ComposerBuffer,
@@ -187,7 +403,7 @@ pub struct FactoryIncidentsPane {
     active_field: Option<FiField>,
     cursor_blink: CursorBlink,
     field_bounds: [Option<Bounds<Pixels>>; 5],
-    field_caret_x: [Option<Pixels>; 5],
+    field_caret_pos: [Option<Point<Pixels>>; 5],
     main_scroll: ScrollHandle,
 }
 
@@ -222,7 +438,7 @@ impl FactoryIncidentsPane {
             active_field: None,
             cursor_blink: CursorBlink::default(),
             field_bounds: [None, None, None, None, None],
-            field_caret_x: [None, None, None, None, None],
+            field_caret_pos: [None, None, None, None, None],
             main_scroll: ScrollHandle::new(),
         }
     }
@@ -230,6 +446,10 @@ impl FactoryIncidentsPane {
     pub fn set_theme(&mut self, mode: ThemeMode, cx: &mut Context<Self>) {
         if self.theme_mode != mode {
             self.theme_mode = mode;
+            self.factory_stop.update(cx, |ctrl, cx| {
+                ctrl.theme_mode = mode;
+                cx.notify();
+            });
             cx.notify();
         }
     }
@@ -237,8 +457,57 @@ impl FactoryIncidentsPane {
     pub fn set_tab(&mut self, tab: FactoryIncidentsTab, cx: &mut Context<Self>) {
         if self.active_tab != tab {
             self.active_tab = tab;
+            self.error_message = None;
+            self.status_message = None;
             cx.notify();
         }
+    }
+
+    pub fn active_tab(&self) -> FactoryIncidentsTab {
+        self.active_tab
+    }
+
+    pub fn record_error(&mut self, raw: &str, cx: &mut Context<Self>) {
+        self.error_message = Some(format_factory_error(raw));
+        self.status_message = None;
+        cx.notify();
+    }
+
+    pub fn clear_error(&mut self, cx: &mut Context<Self>) {
+        if self.error_message.is_some() {
+            self.error_message = None;
+            cx.notify();
+        }
+    }
+
+    pub fn clear_status(&mut self, cx: &mut Context<Self>) {
+        if self.status_message.is_some() {
+            self.status_message = None;
+            cx.notify();
+        }
+    }
+
+    pub fn error_banner(&self) -> Option<&FactoryBannerError> {
+        self.error_message.as_ref()
+    }
+
+    pub fn vision_text(&self) -> &str {
+        self.vision_composer.text()
+    }
+
+    pub fn apply_vision_template(&mut self, cx: &mut Context<Self>) {
+        set_composer(&mut self.vision_composer, VISION_STARTER_TEMPLATE);
+        self.error_message = None;
+        self.status_message =
+            Some("기본 템플릿을 채웠습니다. 내용을 수정한 뒤 '비전 저장'을 눌러 주세요.".to_string());
+        cx.notify();
+    }
+
+    pub fn open_vision_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.active_tab = FactoryIncidentsTab::Vision;
+        self.error_message = None;
+        self.status_message = None;
+        self.focus_field(FiField::VisionText, window, cx);
     }
 
     pub fn set_context(
@@ -252,6 +521,8 @@ impl FactoryIncidentsPane {
         if self.active_project_id != project_id {
             self.vision_raw.clear();
             self.vision_composer.clear();
+            self.error_message = None;
+            self.status_message = None;
         }
         self.factory_state = None;
         self.scorecard = None;
@@ -319,7 +590,7 @@ impl FactoryIncidentsPane {
                             }
                             pane.incidents_store = Some(store);
                         }
-                        Err(err) => pane.error_message = Some(err.to_string()),
+                        Err(err) => pane.record_error(&err.to_string(), cx),
                     }
                     if let Some((factory_res, sc_res, vision_res)) = project_bundle {
                         match factory_res {
@@ -329,7 +600,7 @@ impl FactoryIncidentsPane {
                             Ok(_) => pane.factory_state = None,
                             Err(err) => {
                                 pane.factory_state = None;
-                                pane.error_message = Some(err.to_string());
+                                pane.record_error(&err.to_string(), cx);
                             }
                         }
                         if let Ok(sc) = sc_res {
@@ -391,8 +662,7 @@ impl FactoryIncidentsPane {
             return;
         };
         let Some(pid) = self.active_project_id.clone() else {
-            self.error_message = Some("활성 프로젝트를 먼저 선택해 주세요.".to_string());
-            cx.notify();
+            self.record_error("활성 프로젝트를 먼저 선택해 주세요.", cx);
             return;
         };
         self.busy = true;
@@ -410,14 +680,12 @@ impl FactoryIncidentsPane {
                 let _ = this.update(cx, |pane, cx| {
                     pane.busy = false;
                     match res {
-                        Ok(loop_rec) => {
-                            pane.status_message = Some(format!(
-                                "팩토리 제어 완료 ({action} → {})",
-                                loop_rec.state
-                            ));
+                        Ok(_loop_rec) => {
+                            pane.error_message = None;
+                            pane.status_message = Some(factory_control_success_ko(action));
                             pane.reload(cx);
                         }
-                        Err(err) => pane.error_message = Some(err),
+                        Err(err) => pane.record_error(&err, cx),
                     }
                     cx.notify();
                 });
@@ -431,10 +699,12 @@ impl FactoryIncidentsPane {
             return;
         };
         let Some(pid) = self.active_project_id.clone() else {
+            self.record_error("활성 프로젝트를 먼저 선택해 주세요.", cx);
             return;
         };
         let mode_wire = mode.as_str();
         self.busy = true;
+        self.error_message = None;
         let (tx, rx) = async_channel::bounded(1);
         self.runtime.spawn(async move {
             let res = client
@@ -452,12 +722,15 @@ impl FactoryIncidentsPane {
                     }
                     match res {
                         Ok(_) => {
+                            pane.error_message = None;
                             pane.autonomy_mode = Some(mode_wire.to_owned());
-                            pane.status_message =
-                                Some(format!("실행 방식 변경: {}", mode.label_ko()));
+                            pane.status_message = Some(format!(
+                                "실행 방식을 '{}' 모드로 바꿨습니다.",
+                                autonomy_mode_label_ko(mode)
+                            ));
                             pane.reload(cx);
                         }
-                        Err(err) => pane.error_message = Some(err),
+                        Err(err) => pane.record_error(&err, cx),
                     }
                     cx.notify();
                 });
@@ -471,12 +744,12 @@ impl FactoryIncidentsPane {
             return;
         };
         let Some(pid) = self.active_project_id.clone() else {
+            self.record_error("활성 프로젝트를 먼저 선택해 주세요.", cx);
             return;
         };
         let work_key = self.admit_work_key.text().trim().to_string();
         if work_key.is_empty() {
-            self.error_message = Some("작업 키(workKey)를 입력해 주세요.".to_string());
-            cx.notify();
+            self.record_error("이슈·작업 번호를 입력해 주세요.", cx);
             return;
         }
         let title_raw = self.admit_title.text().trim().to_string();
@@ -491,6 +764,7 @@ impl FactoryIncidentsPane {
             description: None,
         };
         self.busy = true;
+        self.error_message = None;
         let (tx, rx) = async_channel::bounded(1);
         self.runtime.spawn(async move {
             let res = client
@@ -505,12 +779,14 @@ impl FactoryIncidentsPane {
                     pane.busy = false;
                     match res {
                         Ok(item) => {
+                            pane.error_message = None;
                             set_composer(&mut pane.admit_work_key, "");
                             set_composer(&mut pane.admit_title, "");
-                            pane.status_message = Some(format!("작업 등록됨 ({})", item.work_key));
+                            pane.status_message =
+                                Some(format!("할 일을 목록에 추가했습니다 ({}).", item.work_key));
                             pane.reload(cx);
                         }
-                        Err(err) => pane.error_message = Some(err),
+                        Err(err) => pane.record_error(&err, cx),
                     }
                     cx.notify();
                 });
@@ -524,9 +800,11 @@ impl FactoryIncidentsPane {
             return;
         };
         let Some(pid) = self.active_project_id.clone() else {
+            self.record_error("활성 프로젝트를 먼저 선택해 주세요.", cx);
             return;
         };
         self.busy = true;
+        self.error_message = None;
         let (tx, rx) = async_channel::bounded(1);
         self.runtime.spawn(async move {
             let res = client
@@ -541,10 +819,12 @@ impl FactoryIncidentsPane {
                     pane.busy = false;
                     match res {
                         Ok(digest) => {
-                            pane.status_message = Some(format!("다이제스트 생성됨 ({})", digest.day));
+                            pane.error_message = None;
+                            pane.status_message =
+                                Some(format!("진행 요약을 만들었습니다 ({}).", digest.day));
                             pane.reload(cx);
                         }
-                        Err(err) => pane.error_message = Some(err),
+                        Err(err) => pane.record_error(&err, cx),
                     }
                     cx.notify();
                 });
@@ -561,6 +841,7 @@ impl FactoryIncidentsPane {
             return;
         };
         self.busy = true;
+        self.error_message = None;
         let (tx, rx) = async_channel::bounded(1);
         self.runtime.spawn(async move {
             let res = client
@@ -574,8 +855,11 @@ impl FactoryIncidentsPane {
                 let _ = this.update(cx, |pane, cx| {
                     pane.busy = false;
                     match res {
-                        Ok(_) => pane.reload(cx),
-                        Err(err) => pane.error_message = Some(err),
+                        Ok(_) => {
+                            pane.error_message = None;
+                            pane.reload(cx);
+                        }
+                        Err(err) => pane.record_error(&err, cx),
                     }
                     cx.notify();
                 });
@@ -592,6 +876,7 @@ impl FactoryIncidentsPane {
             return;
         };
         self.busy = true;
+        self.error_message = None;
         let (tx, rx) = async_channel::bounded(1);
         self.runtime.spawn(async move {
             let res = client
@@ -605,8 +890,11 @@ impl FactoryIncidentsPane {
                 let _ = this.update(cx, |pane, cx| {
                     pane.busy = false;
                     match res {
-                        Ok(_) => pane.reload(cx),
-                        Err(err) => pane.error_message = Some(err),
+                        Ok(_) => {
+                            pane.error_message = None;
+                            pane.reload(cx);
+                        }
+                        Err(err) => pane.record_error(&err, cx),
                     }
                     cx.notify();
                 });
@@ -623,6 +911,7 @@ impl FactoryIncidentsPane {
             return;
         };
         self.busy = true;
+        self.error_message = None;
         let (tx, rx) = async_channel::bounded(1);
         self.runtime.spawn(async move {
             let res = client
@@ -636,8 +925,11 @@ impl FactoryIncidentsPane {
                 let _ = this.update(cx, |pane, cx| {
                     pane.busy = false;
                     match res {
-                        Ok(_) => pane.reload(cx),
-                        Err(err) => pane.error_message = Some(err),
+                        Ok(_) => {
+                            pane.error_message = None;
+                            pane.reload(cx);
+                        }
+                        Err(err) => pane.record_error(&err, cx),
                     }
                     cx.notify();
                 });
@@ -654,6 +946,7 @@ impl FactoryIncidentsPane {
             return;
         };
         self.busy = true;
+        self.error_message = None;
         let (tx, rx) = async_channel::bounded(1);
         self.runtime.spawn(async move {
             let res = client
@@ -668,10 +961,16 @@ impl FactoryIncidentsPane {
                     pane.busy = false;
                     match res {
                         Ok(_) => {
-                            pane.status_message = Some(format!("현장 점검 기록됨 ({state})"));
+                            pane.error_message = None;
+                            let note = if state == "looks_good" {
+                                "문제 없음으로 기록했습니다."
+                            } else {
+                                "문제 표시를 기록했습니다."
+                            };
+                            pane.status_message = Some(note.to_string());
                             pane.reload(cx);
                         }
-                        Err(err) => pane.error_message = Some(err),
+                        Err(err) => pane.record_error(&err, cx),
                     }
                     cx.notify();
                 });
@@ -685,12 +984,12 @@ impl FactoryIncidentsPane {
             return;
         };
         let Some(pid) = self.active_project_id.clone() else {
-            self.error_message = Some("활성 프로젝트를 먼저 선택해 주세요.".to_string());
-            cx.notify();
+            self.record_error("활성 프로젝트를 먼저 선택해 주세요.", cx);
             return;
         };
-        let next_text = self.vision_composer.text().to_string();
+        let next_text = self.vision_text().to_string();
         self.busy = true;
+        self.error_message = None;
         let (tx, rx) = async_channel::bounded(1);
         self.runtime.spawn(async move {
             let res = client
@@ -705,10 +1004,11 @@ impl FactoryIncidentsPane {
                     pane.busy = false;
                     match res {
                         Ok(_) => {
-                            pane.vision_raw = pane.vision_composer.text().to_string();
+                            pane.error_message = None;
+                            pane.vision_raw = pane.vision_text().to_string();
                             pane.status_message = Some("비전 문서를 저장했습니다.".to_string());
                         }
-                        Err(err) => pane.error_message = Some(err),
+                        Err(err) => pane.record_error(&err, cx),
                     }
                     cx.notify();
                 });
@@ -727,6 +1027,10 @@ impl FactoryIncidentsPane {
             return;
         };
         let summary = self.incident_summary.text().trim().to_string();
+        if action == "report" && summary.is_empty() {
+            self.record_error("장애 증상이나 재현 방법을 먼저 입력해 주세요.", cx);
+            return;
+        }
         let target = self.incident_target.text().trim().to_string();
         let mut payload = serde_json::Map::new();
         if let Some(id) = draft_id.filter(|s| !s.is_empty()) {
@@ -759,15 +1063,19 @@ impl FactoryIncidentsPane {
                     pane.busy = false;
                     match res {
                         Ok(ack) => {
+                            pane.error_message = None;
                             if action == "report" {
                                 set_composer(&mut pane.incident_summary, "");
                             }
                             pane.selected_incident_id = Some(ack.id.clone());
-                            pane.status_message =
-                                Some(format!("장애 액션 기록됨: {action} ({})", ack.id));
+                            pane.status_message = Some(format!(
+                                "{} 처리를 기록했습니다 ({}).",
+                                incident_action_label_ko(action),
+                                ack.id
+                            ));
                             pane.reload(cx);
                         }
-                        Err(err) => pane.error_message = Some(err),
+                        Err(err) => pane.record_error(&err, cx),
                     }
                     cx.notify();
                 });
@@ -782,14 +1090,42 @@ impl FactoryIncidentsPane {
         };
         let ks = &event.keystroke;
         if ks.modifiers.platform || ks.modifiers.control {
-            if ks.key.as_str() == "v"
-                && let Some(text) = cx.read_from_clipboard().and_then(|item| item.text())
-            {
-                self.composer_for_mut(field)
-                    .replace_text_in_range(None, &text);
-                CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
-                cx.notify();
-                cx.stop_propagation();
+            match ks.key.as_str() {
+                "v" => {
+                    if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+                        let normalized = if field == FiField::VisionText {
+                            text
+                        } else {
+                            text.replace('\n', " ")
+                        };
+                        self.composer_for_mut(field)
+                            .replace_text_in_range(None, &normalized);
+                        CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
+                        cx.notify();
+                        cx.stop_propagation();
+                    }
+                }
+                "a" => {
+                    self.composer_for_mut(field).select_all();
+                    cx.notify();
+                    cx.stop_propagation();
+                }
+                "c" => {
+                    if let Some(sel) = self.composer_for(field).selected_text() {
+                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(sel));
+                        cx.stop_propagation();
+                    }
+                }
+                "x" => {
+                    if let Some(sel) = self.composer_for(field).selected_text() {
+                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(sel));
+                        self.composer_for_mut(field).backspace();
+                        CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
+                        cx.notify();
+                        cx.stop_propagation();
+                    }
+                }
+                _ => {}
             }
             return;
         }
@@ -829,7 +1165,7 @@ impl FactoryIncidentsPane {
                 cx.notify();
             }
             "enter" if field == FiField::VisionText => {
-                buf.replace_text_in_range(None, "\n");
+                buf.insert_newline();
                 cx.stop_propagation();
                 cx.notify();
             }
@@ -846,20 +1182,13 @@ impl FactoryIncidentsPane {
         palette: &'static ThemePalette,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
-        let height_px = if field == FiField::VisionText {
-            160.0
-        } else {
-            34.0
-        };
+        let is_multiline = field == FiField::VisionText;
         let focused = self.active_field == Some(field) && self.focus_handle.is_focused(window);
         let buf = self.composer_for(field);
-        div()
+        let mut box_el = div()
             .id(id)
             .w_full()
             .min_w_0()
-            .h(px(height_px))
-            .px(px(10.0))
-            .py(px(5.0))
             .rounded(px(radius::MD))
             .bg(rgb(palette.sunk))
             .border_1()
@@ -874,27 +1203,41 @@ impl FactoryIncidentsPane {
                     cx.stop_propagation();
                     this.focus_field(field, window, cx);
                 }),
-            )
-            .child(FiFieldHook {
-                pane: cx.entity().clone(),
-                field,
-                palette,
-                placeholder,
-                text: buf.text().to_string(),
-                selected: buf.selected_range(),
-                marked: buf.marked_range(),
-                focused,
-                caret_visible: focused,
-            })
+            );
+        if is_multiline {
+            box_el = box_el.min_h(px(240.0)).px(px(12.0)).py(px(10.0));
+        } else {
+            box_el = box_el.h(px(36.0)).px(px(10.0)).py(px(6.0));
+        }
+        box_el.child(FiFieldHook {
+            pane: cx.entity().clone(),
+            field,
+            palette,
+            placeholder,
+            text: buf.text().to_string(),
+            selected: buf.selected_range(),
+            marked: buf.marked_range(),
+            focused,
+            caret_visible: focused,
+        })
     }
 
-    fn render_top_bar(&self, palette: &'static ThemePalette, cx: &mut Context<Self>) -> gpui::Div {
+    fn render_tab_intro(&self, palette: &'static ThemePalette) -> gpui::Div {
+        div()
+            .w_full()
+            .text_size(px(type_scale::UI))
+            .line_height(px(type_scale::LH_UI))
+            .text_color(rgb(palette.fg3))
+            .child(self.active_tab.subtitle_ko())
+    }
+
+    pub(crate) fn render_top_bar(&self, palette: &'static ThemePalette, cx: &mut Context<Self>) -> gpui::Div {
         let mut tabs = div()
             .flex()
             .flex_wrap()
             .items_center()
             .gap(px(4.0))
-            .p(px(2.0))
+            .p(px(3.0))
             .rounded(px(radius::MD))
             .bg(rgb(palette.s2))
             .border_1()
@@ -905,8 +1248,8 @@ impl FactoryIncidentsPane {
             tabs = tabs.child(
                 div()
                     .id(("fi-tab", ix))
-                    .px(px(10.0))
-                    .py(px(4.0))
+                    .px(px(11.0))
+                    .py(px(4.5))
                     .rounded(px(radius::SM))
                     .bg(if active {
                         rgb(palette.surface_card)
@@ -945,8 +1288,8 @@ impl FactoryIncidentsPane {
         div()
             .w_full()
             .flex_shrink_0()
-            .px(px(16.0))
-            .py(px(10.0))
+            .px(px(18.0))
+            .py(px(11.0))
             .bg(rgb(palette.surface_card))
             .border_b_1()
             .border_color(rgba(palette.border_subtle))
@@ -957,7 +1300,7 @@ impl FactoryIncidentsPane {
             .gap(px(10.0))
             .child(
                 div()
-                    .min_w(px(180.0))
+                    .min_w(px(220.0))
                     .max_w_full()
                     .flex_1()
                     .flex()
@@ -980,12 +1323,13 @@ impl FactoryIncidentsPane {
                     .flex()
                     .flex_wrap()
                     .items_center()
-                    .gap(px(6.0))
+                    .gap(px(8.0))
+                    .flex_shrink_0()
                     .child(self.factory_stop.clone())
                     .child(
                         div()
                             .id("fi-refresh-btn")
-                            .px(px(9.0))
+                            .px(px(10.0))
                             .py(px(5.0))
                             .rounded(px(radius::MD))
                             .bg(rgb(palette.s2))
@@ -1011,38 +1355,40 @@ impl FactoryIncidentsPane {
             )
     }
 
-    fn render_factory_tab(
+    pub(crate) fn render_autonomy_chips(
         &self,
-        window: &mut Window,
         palette: &'static ThemePalette,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
-        let mut col = div().w_full().flex().flex_col().gap(px(12.0));
-        let loop_record = self.factory_state.as_ref().and_then(|s| s.loop_state.as_ref()
-            .filter(|l| l.project_id == s.project_id));
-        let (loop_label, loop_tone) =
-            factory_loop_state_badge(loop_record.map(|l| l.state.as_str()));
-        let (cta_bg, cta_fg) = primary_action_style(palette, !self.busy);
-        let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
-
-        let mut autonomy_chips = div().flex().flex_wrap().items_center().gap(px(4.0))
-            .child(div().text_size(px(type_scale::XS2)).text_color(rgb(palette.fg3)).child("실행 방식 설정"));
         let current_mode = self
             .autonomy_mode
             .as_deref()
             .and_then(FactoryAutonomyMode::parse);
+        let mut autonomy_chips = div()
+            .w_full()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(6.0));
         for (ix, mode) in FactoryAutonomyMode::ALL.into_iter().enumerate() {
             let active = current_mode == Some(mode);
             autonomy_chips = autonomy_chips.child(
                 div()
                     .id(("fi-autonomy", ix))
-                    .px(px(9.0))
-                    .py(px(4.0))
+                    .px(px(11.0))
+                    .py(px(5.5))
                     .rounded(px(radius::PILL))
                     .bg(if active {
-                        rgb(palette.s3)
+                        rgb(palette.action_bg)
                     } else {
                         rgb(palette.s2)
+                    })
+                    .hover(|s| {
+                        s.bg(if active {
+                            rgb(palette.action_bg)
+                        } else {
+                            rgb(palette.s3)
+                        })
                     })
                     .border_1()
                     .border_color(if active {
@@ -1051,27 +1397,230 @@ impl FactoryIncidentsPane {
                         rgba(palette.line)
                     })
                     .text_size(px(type_scale::XS2))
-                    .text_color(rgb(if active { palette.fg } else { palette.fg3 }))
+                    .font_weight(if active {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::MEDIUM
+                    })
+                    .text_color(rgb(if active {
+                        palette.action_fg
+                    } else {
+                        palette.fg2
+                    }))
                     .whitespace_nowrap()
+                    .flex_shrink_0()
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.update_autonomy(mode, cx);
                     }))
-                    .child(mode.label_ko()),
+                    .child(autonomy_mode_label_ko(mode)),
             );
         }
+        autonomy_chips
+    }
+
+    pub(crate) fn render_kpi_strip(&self, palette: &'static ThemePalette) -> gpui::Div {
+        let sc = self.scorecard.as_ref();
+        let metrics = [
+            (
+                "완료",
+                sc.map(|s| s.finished.to_string())
+                    .unwrap_or_else(|| "0".to_string()),
+            ),
+            (
+                "병합됨",
+                sc.map(|s| s.merged.to_string())
+                    .unwrap_or_else(|| "0".to_string()),
+            ),
+            (
+                "한 번에 통과",
+                sc.map(|s| s.first_pass.to_string())
+                    .unwrap_or_else(|| "0".to_string()),
+            ),
+            (
+                "실패",
+                sc.map(|s| s.failed.to_string())
+                    .unwrap_or_else(|| "0".to_string()),
+            ),
+            (
+                "미해결 점검",
+                sc.map(|s| format!("{}/{}", s.spot_problems, s.spot_checked))
+                    .unwrap_or_else(|| "0/0".to_string()),
+            ),
+            (
+                "최근 30일 비용",
+                sc.map(|s| format!("${:.2}", s.cost_usd))
+                    .unwrap_or_else(|| "$0.00".to_string()),
+            ),
+        ];
+        let mut scorecard_row = div().w_full().flex().flex_wrap().gap(px(8.0));
+        for (label, val) in metrics {
+            scorecard_row = scorecard_row.child(
+                div()
+                    .min_w(px(124.0))
+                    .flex_1()
+                    .px(px(12.0))
+                    .py(px(11.0))
+                    .rounded(px(radius::MD))
+                    .bg(rgb(palette.surface_card))
+                    .border_1()
+                    .border_color(rgba(palette.border_subtle))
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .child(
+                        div()
+                            .whitespace_nowrap()
+                            .text_size(px(type_scale::XS2))
+                            .text_color(rgb(palette.fg3))
+                            .child(label),
+                    )
+                    .child(
+                        div()
+                            .whitespace_nowrap()
+                            .font_family(MONO_FONT_FAMILY)
+                            .text_size(px(type_scale::TITLE))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(palette.fg))
+                            .child(val),
+                    ),
+            );
+        }
+        scorecard_row
+    }
+
+    pub(crate) fn render_vision_checklist(&self, palette: &'static ThemePalette) -> gpui::Div {
+        let summary = analyze_vision_markdown(self.vision_text());
+        let checks = [
+            ("목표", "# Goals", summary.has_goals),
+            ("대상 사용자", "# Target users", summary.has_users),
+            ("원칙", "# Principles", summary.has_principles),
+            ("제외 범위", "# Out of scope", summary.has_out_of_scope),
+            ("품질 기준", "# Quality bar", summary.has_quality_bar),
+        ];
+
+        let mut checklist_grid = div().w_full().flex().flex_wrap().gap(px(8.0));
+        for (title, heading_hint, ok) in checks {
+            let tone = if ok {
+                StatusTone::Done
+            } else {
+                StatusTone::Needs
+            };
+            checklist_grid = checklist_grid.child(
+                div()
+                    .min_w(px(156.0))
+                    .flex_1()
+                    .px(px(11.0))
+                    .py(px(9.0))
+                    .rounded(px(radius::MD))
+                    .bg(if ok {
+                        palette.tint_bg(palette.done)
+                    } else {
+                        rgb(palette.s2)
+                    })
+                    .border_1()
+                    .border_color(if ok {
+                        palette.tint_border(palette.done)
+                    } else {
+                        rgba(palette.line)
+                    })
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .whitespace_nowrap()
+                                    .text_size(px(type_scale::XS2))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(palette.fg))
+                                    .child(title),
+                            )
+                            .child(
+                                status_pill(
+                                    palette,
+                                    if ok { "✓" } else { "•" },
+                                    if ok { "충족" } else { "미작성" },
+                                    tone,
+                                )
+                                .flex_shrink_0(),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .whitespace_nowrap()
+                            .font_family(MONO_FONT_FAMILY)
+                            .text_size(px(type_scale::XS3))
+                            .text_color(rgb(palette.fg3))
+                            .child(heading_hint),
+                    ),
+            );
+        }
+        checklist_grid
+    }
+
+    pub(crate) fn render_factory_tab(
+        &self,
+        window: &mut Window,
+        palette: &'static ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let mut col = div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(14.0))
+            .child(self.render_tab_intro(palette));
+        let loop_record = self.factory_state.as_ref().and_then(|s| {
+            s.loop_state
+                .as_ref()
+                .filter(|l| l.project_id == s.project_id)
+        });
+        let (loop_label, loop_tone) =
+            factory_loop_state_badge(loop_record.map(|l| l.state.as_str()));
+        let (cta_bg, cta_fg) = primary_action_style(palette, !self.busy);
+        let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
+        let vision_summary = analyze_vision_markdown(self.vision_text());
+        let vision_is_empty =
+            self.vision_raw.trim().is_empty() && vision_summary.filled_sections == 0;
+
+        let current_mode = self
+            .autonomy_mode
+            .as_deref()
+            .and_then(FactoryAutonomyMode::parse);
+        let autonomy_chips = self.render_autonomy_chips(palette, cx);
+
+        let mode_description = match current_mode {
+            Some(mode) => format!(
+                "{}: {}",
+                autonomy_mode_label_ko(mode),
+                autonomy_mode_description_ko(mode)
+            ),
+            None => format!(
+                "기본 실행 방식은 '{}'입니다. {}",
+                autonomy_mode_label_ko(FactoryAutonomyMode::Assisted),
+                autonomy_mode_description_ko(FactoryAutonomyMode::Assisted)
+            ),
+        };
 
         col = col.child(
             div()
                 .w_full()
-                .p(px(14.0))
+                .p(px(16.0))
                 .rounded(px(radius::LG))
                 .bg(rgb(palette.surface_card))
                 .border_1()
                 .border_color(rgba(palette.border_subtle))
                 .flex()
                 .flex_col()
-                .gap(px(10.0))
+                .gap(px(12.0))
                 .child(
                     div()
                         .w_full()
@@ -1088,170 +1637,246 @@ impl FactoryIncidentsPane {
                                 .gap(px(8.0))
                                 .child(
                                     div()
-                                        .text_size(px(type_scale::UI))
+                                        .flex_shrink_0()
+                                        .whitespace_nowrap()
+                                        .text_size(px(type_scale::BODY))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(rgb(palette.fg))
-                                        .child("팩토리 실행 기록"),
+                                        .child("자동 실행 설정"),
                                 )
                                 .child(
                                     status_pill(palette, "●", loop_label, loop_tone)
                                         .flex_shrink_0(),
                                 ),
                         )
-                        .child(autonomy_chips),
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .whitespace_nowrap()
+                                .text_size(px(type_scale::XS2))
+                                .text_color(rgb(palette.fg3))
+                                .child(format!(
+                                    "비전 문서 {}/{}",
+                                    vision_summary.filled_sections, vision_summary.total_sections
+                                )),
+                        ),
                 )
                 .child(
                     div()
                         .w_full()
                         .flex()
-                        .flex_wrap()
-                        .items_center()
+                        .flex_col()
                         .gap(px(6.0))
                         .child(
                             div()
-                                .id("fi-ctrl-tick")
-                                .px(px(10.0))
-                                .py(px(5.0))
-                                .rounded(px(radius::MD))
-                                .bg(cta_bg)
-                                .text_color(cta_fg)
                                 .text_size(px(type_scale::XS2))
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .whitespace_nowrap()
-                                .cursor_pointer()
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.run_factory_control("factory/tick", cx);
-                                }))
-                                .child("틱 실행"),
+                                .text_color(rgb(palette.fg3))
+                                .child("실행 방식"),
                         )
+                        .child(autonomy_chips)
                         .child(
                             div()
-                                .id("fi-ctrl-scout")
-                                .px(px(10.0))
-                                .py(px(5.0))
+                                .w_full()
+                                .px(px(11.0))
+                                .py(px(8.0))
                                 .rounded(px(radius::MD))
                                 .bg(rgb(palette.s2))
                                 .border_1()
                                 .border_color(rgba(palette.line))
                                 .text_size(px(type_scale::XS2))
-                                .text_color(rgb(palette.fg))
-                                .whitespace_nowrap()
-                                .cursor_pointer()
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.run_factory_control("factory/scout", cx);
-                                }))
-                                .child("스카우트"),
+                                .line_height(px(type_scale::LH_UI))
+                                .text_color(rgb(palette.fg2))
+                                .child(mode_description),
+                        ),
+                )
+                .when(vision_is_empty, |d| {
+                    d.child(
+                        div()
+                            .w_full()
+                            .px(px(11.0))
+                            .py(px(8.0))
+                            .rounded(px(radius::MD))
+                            .bg(palette.tint_bg(palette.needs))
+                            .border_1()
+                            .border_color(palette.tint_border(palette.needs))
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .min_w(px(200.0))
+                                    .flex_1()
+                                    .text_size(px(type_scale::XS2))
+                                    .line_height(px(type_scale::LH_UI))
+                                    .text_color(rgb(palette.fg2))
+                                    .child("비전 문서가 비어 있습니다. '자동 개발 · 사람 병합'이나 '무인 자동 운영'을 쓰려면 먼저 비전 문서를 작성해 주세요."),
+                            )
+                            .child(
+                                div()
+                                    .id("fi-vision-hint-jump")
+                                    .flex_shrink_0()
+                                    .whitespace_nowrap()
+                                    .px(px(10.0))
+                                    .py(px(4.5))
+                                    .rounded(px(radius::SM))
+                                    .bg(rgb(palette.surface_card))
+                                    .hover(|s| s.bg(rgb(palette.s3)))
+                                    .border_1()
+                                    .border_color(palette.tint_border(palette.needs))
+                                    .text_size(px(type_scale::XS2))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(palette.fg))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.open_vision_editor(window, cx);
+                                    }))
+                                    .child("비전 문서 작성"),
+                            ),
+                    )
+                })
+                .child(
+                    div()
+                        .w_full()
+                        .pt(px(4.0))
+                        .border_t_1()
+                        .border_color(rgba(palette.border_subtle))
+                        .flex()
+                        .flex_col()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .w_full()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(8.0))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_wrap()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .child(
+                                            div()
+                                                .id("fi-ctrl-tick")
+                                                .flex_shrink_0()
+                                                .whitespace_nowrap()
+                                                .px(px(12.0))
+                                                .py(px(6.0))
+                                                .rounded(px(radius::MD))
+                                                .bg(cta_bg)
+                                                .text_color(cta_fg)
+                                                .text_size(px(type_scale::XS2))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .cursor_pointer()
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.run_factory_control("factory/tick", cx);
+                                                }))
+                                                .child("다음 단계 진행"),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("fi-ctrl-scout")
+                                                .flex_shrink_0()
+                                                .whitespace_nowrap()
+                                                .px(px(11.0))
+                                                .py(px(6.0))
+                                                .rounded(px(radius::MD))
+                                                .bg(rgb(palette.s2))
+                                                .hover(|s| s.bg(rgb(palette.s3)))
+                                                .border_1()
+                                                .border_color(rgba(palette.line))
+                                                .text_size(px(type_scale::XS2))
+                                                .text_color(rgb(palette.fg))
+                                                .cursor_pointer()
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.run_factory_control("factory/scout", cx);
+                                                }))
+                                                .child("할 일 찾기"),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("fi-ctrl-resume")
+                                                .flex_shrink_0()
+                                                .whitespace_nowrap()
+                                                .px(px(11.0))
+                                                .py(px(6.0))
+                                                .rounded(px(radius::MD))
+                                                .bg(rgb(palette.s2))
+                                                .hover(|s| s.bg(rgb(palette.s3)))
+                                                .border_1()
+                                                .border_color(rgba(palette.line))
+                                                .text_size(px(type_scale::XS2))
+                                                .text_color(rgb(palette.fg))
+                                                .cursor_pointer()
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.run_factory_control("factory/resume", cx);
+                                                }))
+                                                .child("다시 시작"),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("fi-ctrl-digest")
+                                                .flex_shrink_0()
+                                                .whitespace_nowrap()
+                                                .px(px(11.0))
+                                                .py(px(6.0))
+                                                .rounded(px(radius::MD))
+                                                .bg(rgb(palette.s2))
+                                                .hover(|s| s.bg(rgb(palette.s3)))
+                                                .border_1()
+                                                .border_color(rgba(palette.line))
+                                                .text_size(px(type_scale::XS2))
+                                                .text_color(rgb(palette.fg))
+                                                .cursor_pointer()
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.generate_digest(cx);
+                                                }))
+                                                .child("진행 요약 만들기"),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .id("fi-ctrl-kill")
+                                        .flex_shrink_0()
+                                        .whitespace_nowrap()
+                                        .px(px(11.0))
+                                        .py(px(6.0))
+                                        .rounded(px(radius::MD))
+                                        .bg(danger_bg)
+                                        .border_1()
+                                        .border_color(danger_border)
+                                        .text_size(px(type_scale::XS2))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(danger_fg)
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.run_factory_control("kill-switch", cx);
+                                        }))
+                                        .child("이 프로젝트 멈춤"),
+                                ),
                         )
                         .child(
                             div()
-                                .id("fi-ctrl-resume")
-                                .px(px(10.0))
-                                .py(px(5.0))
-                                .rounded(px(radius::MD))
-                                .bg(rgb(palette.s2))
-                                .border_1()
-                                .border_color(rgba(palette.line))
+                                .w_full()
                                 .text_size(px(type_scale::XS2))
-                                .text_color(rgb(palette.fg))
-                                .whitespace_nowrap()
-                                .cursor_pointer()
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.run_factory_control("factory/resume", cx);
-                                }))
-                                .child("재개"),
-                        )
-                        .child(
-                            div()
-                                .id("fi-ctrl-digest")
-                                .px(px(10.0))
-                                .py(px(5.0))
-                                .rounded(px(radius::MD))
-                                .bg(rgb(palette.s2))
-                                .border_1()
-                                .border_color(rgba(palette.line))
-                                .text_size(px(type_scale::XS2))
-                                .text_color(rgb(palette.fg))
-                                .whitespace_nowrap()
-                                .cursor_pointer()
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.generate_digest(cx);
-                                }))
-                                .child("다이제스트 생성"),
-                        )
-                        .child(
-                            div()
-                                .id("fi-ctrl-kill")
-                                .px(px(10.0))
-                                .py(px(5.0))
-                                .rounded(px(radius::MD))
-                                .bg(danger_bg)
-                                .border_1()
-                                .border_color(danger_border)
-                                .text_size(px(type_scale::XS2))
-                                .text_color(danger_fg)
-                                .whitespace_nowrap()
-                                .cursor_pointer()
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.run_factory_control("kill-switch", cx);
-                                }))
-                                .child("프로젝트 긴급 정지"),
+                                .line_height(px(type_scale::LH_XS2))
+                                .text_color(rgb(palette.fg3))
+                                .child("다음 단계 진행은 대기 중인 일을 한 단계 실행하고, 할 일 찾기는 새 작업 후보를 찾습니다. 진행 요약 만들기는 최근 결과를 정리합니다."),
                         ),
                 ),
         );
 
-        let sc = self.scorecard.as_ref();
-        let metrics = [
-            ("완료", sc.map(|s| s.finished.to_string()).unwrap_or_else(|| "0".to_string())),
-            ("머지", sc.map(|s| s.merged.to_string()).unwrap_or_else(|| "0".to_string())),
-            ("첫 패스", sc.map(|s| s.first_pass.to_string()).unwrap_or_else(|| "0".to_string())),
-            ("실패", sc.map(|s| s.failed.to_string()).unwrap_or_else(|| "0".to_string())),
-            (
-                "점검 문제",
-                sc.map(|s| format!("{}/{}", s.spot_problems, s.spot_checked))
-                    .unwrap_or_else(|| "0/0".to_string()),
-            ),
-            (
-                "30일 비용",
-                sc.map(|s| format!("${:.2}", s.cost_usd))
-                    .unwrap_or_else(|| "$0.00".to_string()),
-            ),
-        ];
-        let mut scorecard_row = div().w_full().flex().flex_wrap().gap(px(8.0));
-        for (label, val) in metrics {
-            scorecard_row = scorecard_row.child(
-                div()
-                    .min_w(px(110.0))
-                    .flex_1()
-                    .p(px(10.0))
-                    .rounded(px(radius::MD))
-                    .bg(rgb(palette.surface_card))
-                    .border_1()
-                    .border_color(rgba(palette.border_subtle))
-                    .flex()
-                    .flex_col()
-                    .gap(px(2.0))
-                    .child(
-                        div()
-                            .text_size(px(type_scale::XS3))
-                            .text_color(rgb(palette.fg3))
-                            .child(label),
-                    )
-                    .child(
-                        div()
-                            .font_family(MONO_FONT_FAMILY)
-                            .text_size(px(type_scale::BODY))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(palette.fg))
-                            .child(val),
-                    ),
-            );
-        }
-        col = col.child(scorecard_row);
+        col = col.child(self.render_kpi_strip(palette));
 
         col = col.child(
             div()
                 .w_full()
-                .p(px(12.0))
+                .p(px(14.0))
                 .rounded(px(radius::LG))
                 .bg(rgb(palette.surface_card))
                 .border_1()
@@ -1261,10 +1886,22 @@ impl FactoryIncidentsPane {
                 .gap(px(8.0))
                 .child(
                     div()
-                        .text_size(px(type_scale::UI))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(palette.fg))
-                        .child("작업 직접 투입 (Admit)"),
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .child(
+                            div()
+                                .text_size(px(type_scale::UI))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(palette.fg))
+                                .child("할 일 직접 추가"),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(type_scale::XS2))
+                                .text_color(rgb(palette.fg3))
+                                .child("이슈 번호나 작업 ID를 넣으면 바로 대기 목록에 등록됩니다."),
+                        ),
                 )
                 .child(
                     div()
@@ -1273,10 +1910,10 @@ impl FactoryIncidentsPane {
                         .flex_wrap()
                         .items_center()
                         .gap(px(8.0))
-                        .child(div().min_w(px(160.0)).flex_1().child(self.render_input_box(
+                        .child(div().min_w(px(180.0)).flex_1().child(self.render_input_box(
                             "fi-admit-key",
                             FiField::AdmitWorkKey,
-                            "workKey (예: issue:42)",
+                            "이슈·작업 번호 (예: issue:42)",
                             window,
                             palette,
                             cx,
@@ -1284,7 +1921,7 @@ impl FactoryIncidentsPane {
                         .child(div().min_w(px(200.0)).flex_1().child(self.render_input_box(
                             "fi-admit-title",
                             FiField::AdmitTitle,
-                            "제목 (선택)",
+                            "작업 제목 (선택)",
                             window,
                             palette,
                             cx,
@@ -1292,8 +1929,8 @@ impl FactoryIncidentsPane {
                         .child(
                             div()
                                 .id("fi-admit-btn")
-                                .px(px(12.0))
-                                .py(px(7.0))
+                                .px(px(14.0))
+                                .py(px(8.0))
                                 .rounded(px(radius::MD))
                                 .bg(cta_bg)
                                 .text_color(cta_fg)
@@ -1303,7 +1940,7 @@ impl FactoryIncidentsPane {
                                 .flex_shrink_0()
                                 .cursor_pointer()
                                 .on_click(cx.listener(|this, _, _, cx| this.admit_work(cx)))
-                                .child("대기열 투입"),
+                                .child("목록에 추가"),
                         ),
                 ),
         );
@@ -1318,21 +1955,35 @@ impl FactoryIncidentsPane {
                 .text_size(px(type_scale::XS2))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(rgb(palette.fg3))
-                .child(format!("작업 항목 ({})", items.len())),
+                .child(format!("할 일 목록 ({})", items.len())),
         );
         if items.is_empty() {
             col = col.child(
                 div()
                     .w_full()
-                    .p(px(20.0))
+                    .px(px(20.0))
+                    .py(px(24.0))
                     .rounded(px(radius::LG))
                     .bg(rgb(palette.surface_card))
                     .border_1()
                     .border_color(rgba(palette.border_subtle))
-                    .text_center()
-                    .text_size(px(type_scale::XS2))
-                    .text_color(rgb(palette.fg3))
-                    .child("등록된 팩토리 작업 항목이 없습니다."),
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .text_size(px(type_scale::UI))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(palette.fg2))
+                            .child("등록된 할 일이 없습니다"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(type_scale::XS2))
+                            .text_color(rgb(palette.fg3))
+                            .child("위에서 할 일을 직접 추가하거나 '할 일 찾기'를 눌러 작업을 가져오세요."),
+                    ),
             );
         } else {
             for (ix, item) in items.iter().enumerate() {
@@ -1362,7 +2013,7 @@ impl FactoryIncidentsPane {
                     div()
                         .id(("fi-item", ix))
                         .w_full()
-                        .p(px(12.0))
+                        .p(px(13.0))
                         .rounded(px(radius::LG))
                         .bg(rgb(palette.surface_card))
                         .border_1()
@@ -1371,16 +2022,17 @@ impl FactoryIncidentsPane {
                         .flex_wrap()
                         .items_center()
                         .justify_between()
-                        .gap(px(8.0))
+                        .gap(px(10.0))
                         .child(
                             div()
-                                .min_w_0()
+                                .min_w(px(220.0))
                                 .flex_1()
                                 .flex()
                                 .flex_col()
-                                .gap(px(3.0))
+                                .gap(px(4.0))
                                 .child(
                                     div()
+                                        .w_full()
                                         .flex()
                                         .flex_wrap()
                                         .items_center()
@@ -1391,6 +2043,8 @@ impl FactoryIncidentsPane {
                                         )
                                         .child(
                                             div()
+                                                .min_w(px(140.0))
+                                                .flex_1()
                                                 .truncate()
                                                 .text_size(px(type_scale::UI))
                                                 .font_weight(FontWeight::SEMIBOLD)
@@ -1413,37 +2067,40 @@ impl FactoryIncidentsPane {
                                 .flex_wrap()
                                 .items_center()
                                 .gap(px(5.0))
+                                .flex_shrink_0()
                                 .when(spec_pending, |d| {
                                     d.child(
                                         div()
                                             .id(("fi-spec-approve", ix))
+                                            .flex_shrink_0()
+                                            .whitespace_nowrap()
                                             .px(px(8.0))
-                                            .py(px(4.0))
+                                            .py(px(4.5))
                                             .rounded(px(radius::SM))
                                             .bg(palette.tint_bg(palette.done))
                                             .border_1()
                                             .border_color(palette.tint_border(palette.done))
                                             .text_size(px(type_scale::XS2))
                                             .text_color(rgb(palette.done))
-                                            .whitespace_nowrap()
                                             .cursor_pointer()
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 this.item_spec(id_spec_ok.clone(), "approve", cx);
                                             }))
-                                            .child("스펙 승인"),
+                                            .child("계획 승인"),
                                     )
                                     .child(
                                         div()
                                             .id(("fi-spec-changes", ix))
+                                            .flex_shrink_0()
+                                            .whitespace_nowrap()
                                             .px(px(8.0))
-                                            .py(px(4.0))
+                                            .py(px(4.5))
                                             .rounded(px(radius::SM))
                                             .bg(rgb(palette.s2))
                                             .border_1()
                                             .border_color(rgba(palette.line))
                                             .text_size(px(type_scale::XS2))
                                             .text_color(rgb(palette.fg2))
-                                            .whitespace_nowrap()
                                             .cursor_pointer()
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 this.item_spec(
@@ -1458,51 +2115,54 @@ impl FactoryIncidentsPane {
                                 .child(
                                     div()
                                         .id(("fi-retry-review", ix))
+                                        .flex_shrink_0()
+                                        .whitespace_nowrap()
                                         .px(px(8.0))
-                                        .py(px(4.0))
+                                        .py(px(4.5))
                                         .rounded(px(radius::SM))
                                         .bg(rgb(palette.s2))
                                         .border_1()
                                         .border_color(rgba(palette.line))
                                         .text_size(px(type_scale::XS2))
                                         .text_color(rgb(palette.fg))
-                                        .whitespace_nowrap()
                                         .cursor_pointer()
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.item_retry(id_retry.clone(), "rereview", cx);
                                         }))
-                                        .child("재검토"),
+                                        .child("다시 검토"),
                                 )
                                 .child(
                                     div()
                                         .id(("fi-retry-rebuild", ix))
+                                        .flex_shrink_0()
+                                        .whitespace_nowrap()
                                         .px(px(8.0))
-                                        .py(px(4.0))
+                                        .py(px(4.5))
                                         .rounded(px(radius::SM))
                                         .bg(rgb(palette.s2))
                                         .border_1()
                                         .border_color(rgba(palette.line))
                                         .text_size(px(type_scale::XS2))
                                         .text_color(rgb(palette.fg2))
-                                        .whitespace_nowrap()
                                         .cursor_pointer()
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.item_retry(id_rebuild.clone(), "rebuild", cx);
                                         }))
-                                        .child("재빌드"),
+                                        .child("다시 구현"),
                                 )
                                 .child(
                                     div()
                                         .id(("fi-spot-ok", ix))
+                                        .flex_shrink_0()
+                                        .whitespace_nowrap()
                                         .px(px(8.0))
-                                        .py(px(4.0))
+                                        .py(px(4.5))
                                         .rounded(px(radius::SM))
                                         .bg(rgb(palette.s2))
                                         .border_1()
                                         .border_color(rgba(palette.line))
                                         .text_size(px(type_scale::XS2))
                                         .text_color(rgb(palette.done))
-                                        .whitespace_nowrap()
                                         .cursor_pointer()
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.item_spot_check(
@@ -1511,20 +2171,21 @@ impl FactoryIncidentsPane {
                                                 cx,
                                             );
                                         }))
-                                        .child("양호"),
+                                        .child("문제 없음"),
                                 )
                                 .child(
                                     div()
                                         .id(("fi-spot-problem", ix))
+                                        .flex_shrink_0()
+                                        .whitespace_nowrap()
                                         .px(px(8.0))
-                                        .py(px(4.0))
+                                        .py(px(4.5))
                                         .rounded(px(radius::SM))
                                         .bg(rgb(palette.s2))
                                         .border_1()
                                         .border_color(rgba(palette.line))
                                         .text_size(px(type_scale::XS2))
                                         .text_color(rgb(palette.needs))
-                                        .whitespace_nowrap()
                                         .cursor_pointer()
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.item_spot_check(
@@ -1533,25 +2194,26 @@ impl FactoryIncidentsPane {
                                                 cx,
                                             );
                                         }))
-                                        .child("문제 보고"),
+                                        .child("문제 표시"),
                                 )
                                 .child(
                                     div()
                                         .id(("fi-dismiss", ix))
+                                        .flex_shrink_0()
+                                        .whitespace_nowrap()
                                         .px(px(8.0))
-                                        .py(px(4.0))
+                                        .py(px(4.5))
                                         .rounded(px(radius::SM))
                                         .bg(danger_bg)
                                         .border_1()
                                         .border_color(danger_border)
                                         .text_size(px(type_scale::XS2))
                                         .text_color(danger_fg)
-                                        .whitespace_nowrap()
                                         .cursor_pointer()
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.item_dismiss(id_dismiss.clone(), cx);
                                         }))
-                                        .child("무시"),
+                                        .child("제외"),
                                 ),
                         ),
                 );
@@ -1561,97 +2223,135 @@ impl FactoryIncidentsPane {
         col
     }
 
-    fn render_vision_tab(
+    pub(crate) fn render_vision_tab(
         &self,
         window: &mut Window,
         palette: &'static ThemePalette,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
-        let summary = analyze_vision_markdown(self.vision_composer.text());
+        let vision_text = self.vision_text();
+        let summary = analyze_vision_markdown(vision_text);
         let (cta_bg, cta_fg) = primary_action_style(palette, !self.busy);
+        let checklist_grid = self.render_vision_checklist(palette);
 
-        let checks = [
-            ("목표 (Goals)", summary.has_goals),
-            ("대상 사용자 (Target users)", summary.has_users),
-            ("원칙 (Principles)", summary.has_principles),
-            ("제외 범위 (Out of scope)", summary.has_out_of_scope),
-            ("품질 기준 (Quality bar)", summary.has_quality_bar),
-        ];
-
-        let mut check_chips = div().flex().flex_wrap().gap(px(6.0));
-        for (label, ok) in checks {
-            check_chips = check_chips.child(
-                status_pill(
-                    palette,
-                    if ok { "✓" } else { "!" },
-                    label,
-                    if ok {
-                        StatusTone::Done
-                    } else {
-                        StatusTone::Needs
-                    },
-                )
-                .flex_shrink_0(),
-            );
-        }
+        let line_count_label = if vision_text.trim().is_empty() {
+            "비어 있음".to_string()
+        } else {
+            format!("{}줄", vision_text.lines().count())
+        };
 
         div()
             .w_full()
             .flex()
             .flex_col()
-            .gap(px(12.0))
+            .gap(px(14.0))
+            .child(self.render_tab_intro(palette))
             .child(
                 div()
                     .w_full()
-                    .p(px(14.0))
+                    .p(px(16.0))
                     .rounded(px(radius::LG))
                     .bg(rgb(palette.surface_card))
                     .border_1()
                     .border_color(rgba(palette.border_subtle))
                     .flex()
                     .flex_col()
-                    .gap(px(8.0))
+                    .gap(px(12.0))
                     .child(
                         div()
+                            .w_full()
                             .flex()
                             .flex_wrap()
                             .items_center()
                             .justify_between()
-                            .gap(px(8.0))
+                            .gap(px(10.0))
                             .child(
                                 div()
-                                    .text_size(px(type_scale::UI))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(palette.fg))
-                                    .child(format!(
-                                        "비전 섹션 충족도 ({}/{})",
-                                        summary.filled_sections, summary.total_sections
-                                    )),
+                                    .min_w(px(200.0))
+                                    .flex_1()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(3.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(type_scale::BODY))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(palette.fg))
+                                            .child(format!(
+                                                "비전 필수 항목 ({}/{})",
+                                                summary.filled_sections, summary.total_sections
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(type_scale::XS2))
+                                            .text_color(rgb(palette.fg3))
+                                            .child("자동 실행을 켜려면 아래 5개 항목을 포함한 비전 문서를 저장해야 합니다."),
+                                    ),
                             )
                             .child(
                                 div()
-                                    .id("fi-vision-save")
-                                    .px(px(12.0))
-                                    .py(px(5.0))
-                                    .rounded(px(radius::MD))
-                                    .bg(cta_bg)
-                                    .text_color(cta_fg)
-                                    .text_size(px(type_scale::XS2))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .whitespace_nowrap()
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(|this, _, _, cx| this.save_vision(cx)))
-                                    .child("비전 저장"),
+                                    .flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .flex_shrink_0()
+                                    .child(
+                                        div()
+                                            .id("fi-vision-fill-template")
+                                            .flex_shrink_0()
+                                            .whitespace_nowrap()
+                                            .px(px(11.0))
+                                            .py(px(6.0))
+                                            .rounded(px(radius::MD))
+                                            .bg(rgb(palette.s2))
+                                            .hover(|s| s.bg(rgb(palette.s3)))
+                                            .border_1()
+                                            .border_color(rgba(palette.line))
+                                            .text_size(px(type_scale::XS2))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(palette.fg))
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.apply_vision_template(cx);
+                                            }))
+                                            .child("기본 템플릿 채우기"),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("fi-vision-save")
+                                            .flex_shrink_0()
+                                            .whitespace_nowrap()
+                                            .px(px(13.0))
+                                            .py(px(6.0))
+                                            .rounded(px(radius::MD))
+                                            .bg(cta_bg)
+                                            .text_color(cta_fg)
+                                            .text_size(px(type_scale::XS2))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.save_vision(cx);
+                                            }))
+                                            .child("비전 저장"),
+                                    ),
                             ),
                     )
-                    .child(check_chips)
+                    .child(checklist_grid)
                     .when(!summary.protected_globs.is_empty(), |d| {
                         d.child(
                             div()
+                                .w_full()
+                                .px(px(10.0))
+                                .py(px(6.0))
+                                .rounded(px(radius::SM))
+                                .bg(rgb(palette.s2))
+                                .border_1()
+                                .border_color(rgba(palette.line))
                                 .text_size(px(type_scale::XS2))
-                                .text_color(rgb(palette.fg3))
+                                .text_color(rgb(palette.fg2))
                                 .child(format!(
-                                    "보호 경로: {}",
+                                    "수정 금지 경로: {}",
                                     summary.protected_globs.join(", ")
                                 )),
                         )
@@ -1660,25 +2360,45 @@ impl FactoryIncidentsPane {
             .child(
                 div()
                     .w_full()
-                    .p(px(14.0))
+                    .p(px(16.0))
                     .rounded(px(radius::LG))
                     .bg(rgb(palette.surface_card))
                     .border_1()
                     .border_color(rgba(palette.border_subtle))
                     .flex()
                     .flex_col()
-                    .gap(px(8.0))
+                    .gap(px(10.0))
                     .child(
                         div()
-                            .text_size(px(type_scale::XS2))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(palette.fg2))
-                            .child("비전 마크다운 편집기"),
+                            .w_full()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .whitespace_nowrap()
+                                    .text_size(px(type_scale::UI))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(palette.fg))
+                                    .child("비전 문서 편집"),
+                            )
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .whitespace_nowrap()
+                                    .font_family(MONO_FONT_FAMILY)
+                                    .text_size(px(type_scale::XS3))
+                                    .text_color(rgb(palette.fg3))
+                                    .child(format!(".agent-flow/VISION.md · {line_count_label}")),
+                            ),
                     )
                     .child(self.render_input_box(
                         "fi-vision-editor",
                         FiField::VisionText,
-                        "# Goals\n- ...\n# Target users\n# Principles\n# Out of scope\n# Quality bar\n# Protected areas",
+                        "목표, 대상 사용자, 원칙, 제외 범위, 품질 기준을 적거나 '기본 템플릿 채우기'를 눌러 시작하세요.",
                         window,
                         palette,
                         cx,
@@ -1686,7 +2406,7 @@ impl FactoryIncidentsPane {
             )
     }
 
-    fn render_incidents_tab(
+    pub(crate) fn render_incidents_tab(
         &self,
         window: &mut Window,
         palette: &'static ThemePalette,
@@ -1708,36 +2428,51 @@ impl FactoryIncidentsPane {
             .w_full()
             .flex()
             .flex_col()
-            .gap(px(12.0))
+            .gap(px(14.0))
+            .child(self.render_tab_intro(palette))
             .child(
                 div()
                     .w_full()
-                    .p(px(12.0))
+                    .px(px(14.0))
+                    .py(px(11.0))
                     .rounded(px(radius::LG))
                     .bg(palette.tint_bg(palette.needs))
                     .border_1()
                     .border_color(palette.tint_border(palette.needs))
                     .text_size(px(type_scale::XS2))
+                    .line_height(px(type_scale::LH_UI))
                     .text_color(rgb(palette.fg2))
-                    .child("외부 전송은 기본으로 꺼져 있습니다. 이슈 본문은 실행 지시로 취급하지 않으며, 모든 분류·승인·게시는 명시적 사용자 동작으로만 기록됩니다."),
+                    .child("외부 전송은 기본으로 꺼져 있습니다. 접수된 내용은 바로 실행되지 않으며, 분류·승인·게시 모두 사용자가 직접 누를 때만 기록됩니다."),
             )
             .child(
                 div()
                     .w_full()
-                    .p(px(12.0))
+                    .p(px(15.0))
                     .rounded(px(radius::LG))
                     .bg(rgb(palette.surface_card))
                     .border_1()
                     .border_color(rgba(palette.border_subtle))
                     .flex()
                     .flex_col()
-                    .gap(px(8.0))
+                    .gap(px(9.0))
                     .child(
                         div()
-                            .text_size(px(type_scale::UI))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(palette.fg))
-                            .child("새 장애 초안 접수"),
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .child(
+                                div()
+                                    .text_size(px(type_scale::UI))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(palette.fg))
+                                    .child("새 장애 초안 등록"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(type_scale::XS2))
+                                    .text_color(rgb(palette.fg3))
+                                    .child("발생한 오류나 이상 동작을 짧게 적어 로컬 초안으로 저장합니다."),
+                            ),
                     )
                     .child(
                         div()
@@ -1749,7 +2484,7 @@ impl FactoryIncidentsPane {
                             .child(div().min_w(px(220.0)).flex_1().child(self.render_input_box(
                                 "fi-inc-summary",
                                 FiField::IncidentSummary,
-                                "장애 요약 또는 재현 증상",
+                                "발생한 문제나 재현 방법을 간단히 적어 주세요.",
                                 window,
                                 palette,
                                 cx,
@@ -1757,8 +2492,8 @@ impl FactoryIncidentsPane {
                             .child(
                                 div()
                                     .id("fi-inc-report-btn")
-                                    .px(px(12.0))
-                                    .py(px(7.0))
+                                    .px(px(14.0))
+                                    .py(px(8.0))
                                     .rounded(px(radius::MD))
                                     .bg(cta_bg)
                                     .text_color(cta_fg)
@@ -1770,24 +2505,79 @@ impl FactoryIncidentsPane {
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.submit_incident_action("report", None, cx);
                                     }))
-                                    .child("초안 접수"),
+                                    .child("초안 등록"),
                             ),
                     ),
             );
 
         if drafts.is_empty() {
+            let steps = [
+                ("1. 초안 등록", "증상과 재현 방법을 로컬 초안으로 기록합니다."),
+                ("2. 원인 확인·분류", "진단 전달, 담당자 변경, 중복 항목 합치기를 진행합니다."),
+                ("3. 승인 후 게시", "검토를 마친 뒤 사용자가 직접 승인하고 게시합니다."),
+            ];
+            let mut step_row = div().w_full().flex().flex_wrap().gap(px(8.0));
+            for (title, body) in steps {
+                step_row = step_row.child(
+                    div()
+                        .min_w(px(180.0))
+                        .flex_1()
+                        .p(px(12.0))
+                        .rounded(px(radius::MD))
+                        .bg(rgb(palette.s2))
+                        .border_1()
+                        .border_color(rgba(palette.line))
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.0))
+                        .child(
+                            div()
+                                .text_size(px(type_scale::XS2))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(palette.fg))
+                                .child(title),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(type_scale::XS2))
+                                .line_height(px(type_scale::LH_XS2))
+                                .text_color(rgb(palette.fg3))
+                                .child(body),
+                        ),
+                );
+            }
+
             return col.child(
                 div()
                     .w_full()
-                    .p(px(24.0))
+                    .p(px(20.0))
                     .rounded(px(radius::LG))
                     .bg(rgb(palette.surface_card))
                     .border_1()
                     .border_color(rgba(palette.border_subtle))
-                    .text_center()
-                    .text_size(px(type_scale::XS2))
-                    .text_color(rgb(palette.fg3))
-                    .child("등록된 장애 초안이 없습니다."),
+                    .flex()
+                    .flex_col()
+                    .gap(px(14.0))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.0))
+                            .child(
+                                div()
+                                    .text_size(px(type_scale::UI))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(palette.fg2))
+                                    .child("접수된 장애 초안이 없습니다"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(type_scale::XS2))
+                                    .text_color(rgb(palette.fg3))
+                                    .child("문제가 생기면 위 입력란에 증상을 적어 초안을 만드세요. 접수된 초안은 아래 순서로 처리합니다."),
+                            ),
+                    )
+                    .child(step_row),
             );
         }
 
@@ -1807,7 +2597,7 @@ impl FactoryIncidentsPane {
                 div()
                     .id(("fi-inc-row", ix))
                     .w_full()
-                    .p(px(11.0))
+                    .p(px(12.0))
                     .rounded(px(radius::LG))
                     .bg(if is_selected {
                         rgb(palette.s2)
@@ -1832,13 +2622,14 @@ impl FactoryIncidentsPane {
                     }))
                     .child(
                         div()
-                            .min_w_0()
+                            .min_w(px(200.0))
                             .flex_1()
                             .flex()
                             .flex_col()
-                            .gap(px(2.0))
+                            .gap(px(3.0))
                             .child(
                                 div()
+                                    .w_full()
                                     .flex()
                                     .flex_wrap()
                                     .items_center()
@@ -1849,6 +2640,8 @@ impl FactoryIncidentsPane {
                                     )
                                     .child(
                                         div()
+                                            .min_w(px(120.0))
+                                            .flex_1()
                                             .truncate()
                                             .font_family(MONO_FONT_FAMILY)
                                             .text_size(px(type_scale::XS2))
@@ -1873,14 +2666,14 @@ impl FactoryIncidentsPane {
             let mut action_row = div().flex().flex_wrap().items_center().gap(px(6.0));
             for (ix, (act, label)) in [
                 ("forward-diagnostic", "진단 전달"),
-                ("reassign", "재할당"),
-                ("merge", "병합"),
-                ("split", "분할"),
-                ("link", "연결"),
+                ("reassign", "담당자 변경"),
+                ("merge", "합치기"),
+                ("split", "나누기"),
+                ("link", "항목 연결"),
                 ("approve", "승인"),
                 ("publish", "게시"),
                 ("tracking", "추적 기록"),
-                ("evaluate-reopen", "재오픈 평가"),
+                ("evaluate-reopen", "재확인 평가"),
             ]
             .into_iter()
             .enumerate()
@@ -1889,8 +2682,10 @@ impl FactoryIncidentsPane {
                 action_row = action_row.child(
                     div()
                         .id(("fi-inc-act", ix))
-                        .px(px(9.0))
-                        .py(px(4.5))
+                        .flex_shrink_0()
+                        .whitespace_nowrap()
+                        .px(px(10.0))
+                        .py(px(5.0))
                         .rounded(px(radius::SM))
                         .bg(rgb(palette.s2))
                         .hover(|s| s.bg(rgb(palette.s3)))
@@ -1898,7 +2693,6 @@ impl FactoryIncidentsPane {
                         .border_color(rgba(palette.line))
                         .text_size(px(type_scale::XS2))
                         .text_color(rgb(palette.fg))
-                        .whitespace_nowrap()
                         .cursor_pointer()
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.submit_incident_action(act, Some(target_id.clone()), cx);
@@ -1910,7 +2704,7 @@ impl FactoryIncidentsPane {
             col = col.child(
                 div()
                     .w_full()
-                    .p(px(14.0))
+                    .p(px(15.0))
                     .rounded(px(radius::LG))
                     .bg(rgb(palette.surface_card))
                     .border_1()
@@ -1923,12 +2717,12 @@ impl FactoryIncidentsPane {
                             .text_size(px(type_scale::UI))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(palette.fg))
-                            .child(format!("선택 초안 트리아지 · {}", sel.id)),
+                            .child(format!("선택한 초안 처리 · {}", sel.id)),
                     )
                     .child(self.render_input_box(
                         "fi-inc-target",
                         FiField::IncidentTarget,
-                        "대상 저장소 / 담당자 / 연결 ID (선택)",
+                        "대상 저장소, 담당자, 연결할 이슈 번호 (선택)",
                         window,
                         palette,
                         cx,
@@ -1938,6 +2732,90 @@ impl FactoryIncidentsPane {
         }
 
         col
+    }
+    pub(crate) fn render_error_banner(
+        &self,
+        err: &FactoryBannerError,
+        palette: &'static ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
+        let show_vision_cta = err.kind == FactoryErrorKind::VisionRequired
+            && self.active_tab() != FactoryIncidentsTab::Vision;
+        div()
+            .w_full()
+            .flex_shrink_0()
+            .px(px(18.0))
+            .py(px(10.0))
+            .bg(danger_bg)
+            .border_b_1()
+            .border_color(danger_border)
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap(px(10.0))
+            .child(
+                div()
+                    .min_w(px(200.0))
+                    .flex_1()
+                    .text_size(px(type_scale::XS2))
+                    .line_height(px(type_scale::LH_UI))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(danger_fg)
+                    .child(err.message.clone()),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(6.0))
+                    .flex_shrink_0()
+                    .when(show_vision_cta, |d| {
+                        d.child(
+                            div()
+                                .id("fi-error-open-vision")
+                                .flex_shrink_0()
+                                .whitespace_nowrap()
+                                .px(px(10.0))
+                                .py(px(4.5))
+                                .rounded(px(radius::SM))
+                                .bg(rgb(palette.surface_card))
+                                .hover(|s| s.bg(rgb(palette.s3)))
+                                .border_1()
+                                .border_color(danger_border)
+                                .text_size(px(type_scale::XS2))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(palette.fg))
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.open_vision_editor(window, cx);
+                                }))
+                                .child("비전 문서 작성하기"),
+                        )
+                    })
+                    .child(
+                        div()
+                            .id("fi-error-dismiss")
+                            .flex_shrink_0()
+                            .whitespace_nowrap()
+                            .px(px(9.0))
+                            .py(px(4.5))
+                            .rounded(px(radius::SM))
+                            .bg(rgb(palette.surface_card))
+                            .hover(|s| s.bg(rgb(palette.s3)))
+                            .border_1()
+                            .border_color(danger_border)
+                            .text_size(px(type_scale::XS2))
+                            .text_color(rgb(palette.fg2))
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.clear_error(cx);
+                            }))
+                            .child("닫기"),
+                    ),
+            )
     }
 }
 
@@ -2037,11 +2915,9 @@ impl EntityInputHandler for FactoryIncidentsPane {
     ) -> Option<Bounds<Pixels>> {
         let ix = self.active_field.map(Self::field_index).unwrap_or(0);
         let base = self.field_bounds[ix].unwrap_or(element_bounds);
-        let x = self.field_caret_x[ix].unwrap_or_else(|| base.left() + px(4.0));
-        Some(Bounds::new(
-            gpui::point(x, base.top() + px(4.0)),
-            size(px(12.0), px(20.0)),
-        ))
+        let caret = self.field_caret_pos[ix]
+            .unwrap_or_else(|| gpui::point(base.left() + px(4.0), base.top() + px(4.0)));
+        Some(Bounds::new(caret, size(px(12.0), px(20.0))))
     }
 
     fn character_index_for_point(
@@ -2057,22 +2933,21 @@ impl EntityInputHandler for FactoryIncidentsPane {
 impl Render for FactoryIncidentsPane {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = ThemePalette::for_mode(self.theme_mode);
-        let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
+        let current_tab = self.active_tab();
 
-        let body_content = match self.active_tab {
+        let body_content = match current_tab {
             FactoryIncidentsTab::Factory => self.render_factory_tab(window, palette, cx),
             FactoryIncidentsTab::Vision => self.render_vision_tab(window, palette, cx),
             FactoryIncidentsTab::Incidents => self.render_incidents_tab(window, palette, cx),
         };
 
-        let padded = div()
+        let centered_col = div()
             .w_full()
-            .max_w(px(980.0))
-            .mx_auto()
-            .p(px(16.0))
+            .max_w(px(960.0))
+            .min_w_0()
             .flex()
             .flex_col()
-            .gap(px(12.0))
+            .gap(px(14.0))
             .child(body_content);
 
         let mut root = div()
@@ -2089,33 +2964,53 @@ impl Render for FactoryIncidentsPane {
             .overflow_hidden()
             .child(self.render_top_bar(palette, cx));
 
-        if let Some(err) = &self.error_message {
-            root = root.child(
-                div()
-                    .w_full()
-                    .flex_shrink_0()
-                    .px(px(16.0))
-                    .py(px(8.0))
-                    .bg(danger_bg)
-                    .border_b_1()
-                    .border_color(danger_border)
-                    .text_size(px(type_scale::XS2))
-                    .text_color(danger_fg)
-                    .child(err.clone()),
-            );
+        if let Some(err) = self.error_banner().cloned() {
+            root = root.child(self.render_error_banner(&err, palette, cx));
         } else if let Some(msg) = &self.status_message {
             root = root.child(
                 div()
+                    .id("fi-status-banner")
                     .w_full()
                     .flex_shrink_0()
-                    .px(px(16.0))
-                    .py(px(8.0))
+                    .px(px(18.0))
+                    .py(px(9.0))
                     .bg(palette.tint_bg(palette.done))
                     .border_b_1()
                     .border_color(palette.tint_border(palette.done))
-                    .text_size(px(type_scale::XS2))
-                    .text_color(rgb(palette.done))
-                    .child(msg.clone()),
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(10.0))
+                    .child(
+                        div()
+                            .min_w(px(200.0))
+                            .flex_1()
+                            .text_size(px(type_scale::XS2))
+                            .line_height(px(type_scale::LH_UI))
+                            .text_color(rgb(palette.done))
+                            .child(msg.clone()),
+                    )
+                    .child(
+                        div()
+                            .id("fi-status-dismiss")
+                            .flex_shrink_0()
+                            .whitespace_nowrap()
+                            .px(px(9.0))
+                            .py(px(4.0))
+                            .rounded(px(radius::SM))
+                            .bg(rgb(palette.surface_card))
+                            .hover(|s| s.bg(rgb(palette.s3)))
+                            .border_1()
+                            .border_color(palette.tint_border(palette.done))
+                            .text_size(px(type_scale::XS2))
+                            .text_color(rgb(palette.fg2))
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.clear_status(cx);
+                            }))
+                            .child("닫기"),
+                    ),
             );
         }
 
@@ -2126,14 +3021,20 @@ impl Render for FactoryIncidentsPane {
                 .min_h_0()
                 .flex()
                 .flex_col()
-                .child(render_block_scroll_viewport(
+                .child(render_centered_block_scroll_viewport(
                     "factory-incidents-scroll",
                     &self.main_scroll,
-                    padded,
+                    20.0,
+                    16.0,
+                    16.0,
+                    centered_col,
                 )),
         )
     }
 }
+
+const VISION_LINE_HEIGHT_PX: f32 = 20.0;
+const VISION_MIN_CONTENT_HEIGHT_PX: f32 = 220.0;
 
 struct FiFieldHook {
     pane: Entity<FactoryIncidentsPane>,
@@ -2147,6 +3048,12 @@ struct FiFieldHook {
     caret_visible: bool,
 }
 
+struct FiFieldPrepaint {
+    lines: Vec<gpui::ShapedLine>,
+    line_height_px: f32,
+    caret_pos: Point<Pixels>,
+}
+
 impl IntoElement for FiFieldHook {
     type Element = Self;
 
@@ -2155,58 +3062,18 @@ impl IntoElement for FiFieldHook {
     }
 }
 
-impl gpui::Element for FiFieldHook {
-    type RequestLayoutState = ();
-    type PrepaintState = Option<gpui::ShapedLine>;
-
-    fn id(&self) -> Option<ElementId> {
-        None
-    }
-
-    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
-        None
-    }
-
-    fn request_layout(
-        &mut self,
-        _id: Option<&gpui::GlobalElementId>,
-        _inspector_id: Option<&gpui::InspectorElementId>,
-        window: &mut Window,
-        cx: &mut App,
-    ) -> (gpui::LayoutId, Self::RequestLayoutState) {
-        let mut style = gpui::Style::default();
-        style.size.width = gpui::relative(1.0).into();
-        style.size.height = px(24.0).into();
-        (window.request_layout(style, [], cx), ())
-    }
-
-    fn prepaint(
-        &mut self,
-        _id: Option<&gpui::GlobalElementId>,
-        _inspector_id: Option<&gpui::InspectorElementId>,
-        bounds: Bounds<Pixels>,
-        _request_layout: &mut Self::RequestLayoutState,
-        window: &mut Window,
-        cx: &mut App,
-    ) -> Self::PrepaintState {
-        let single_line = self.text.replace('\n', " ⏎ ");
-        let display: SharedString = if self.text.is_empty() {
-            self.placeholder.into()
-        } else {
-            single_line.clone().into()
-        };
-        let color = if self.text.is_empty() {
-            rgb(self.palette.fg4).into()
-        } else {
-            rgb(self.palette.fg).into()
-        };
-        let font = gpui::font(type_scale::FONT_SANS);
+impl FiFieldHook {
+    fn build_line_runs(
+        &self,
+        line_len: usize,
+        local_marked: Option<Range<usize>>,
+        font: &gpui::Font,
+        color: Hsla,
+    ) -> Vec<TextRun> {
         let mut runs = Vec::new();
-        if !self.text.is_empty()
-            && let Some(marked) = &self.marked
-        {
-            let m_start = marked.start.min(display.len());
-            let m_end = marked.end.min(display.len());
+        if let Some(m) = local_marked {
+            let m_start = m.start.min(line_len);
+            let m_end = m.end.min(line_len);
             if m_start > 0 {
                 runs.push(TextRun {
                     len: m_start,
@@ -2231,10 +3098,10 @@ impl gpui::Element for FiFieldHook {
                     strikethrough: None,
                 });
             }
-            if display.len() > m_end {
+            if line_len > m_end {
                 runs.push(TextRun {
-                    len: display.len() - m_end,
-                    font,
+                    len: line_len - m_end,
+                    font: font.clone(),
                     color,
                     background_color: None,
                     underline: None,
@@ -2243,29 +3110,177 @@ impl gpui::Element for FiFieldHook {
             }
         } else {
             runs.push(TextRun {
-                len: display.len(),
-                font,
+                len: line_len,
+                font: font.clone(),
                 color,
                 background_color: None,
                 underline: None,
                 strikethrough: None,
             });
         }
-        let shaped = window
-            .text_system()
-            .shape_line(display, px(12.5), &runs, None);
-        let cursor_utf8 = if self.text.is_empty() {
-            0
+        runs
+    }
+}
+
+impl gpui::Element for FiFieldHook {
+    type RequestLayoutState = ();
+    type PrepaintState = Option<FiFieldPrepaint>;
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _id: Option<&gpui::GlobalElementId>,
+        _inspector_id: Option<&gpui::InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (gpui::LayoutId, Self::RequestLayoutState) {
+        let mut style = gpui::Style::default();
+        style.size.width = gpui::relative(1.0).into();
+        let height = if self.field == FiField::VisionText {
+            let line_count = if self.text.is_empty() {
+                1
+            } else {
+                self.text.split('\n').count().max(1)
+            };
+            ((line_count as f32 * VISION_LINE_HEIGHT_PX) + 8.0).max(VISION_MIN_CONTENT_HEIGHT_PX)
         } else {
-            self.selected.end.min(single_line.len())
+            24.0
         };
-        let caret_x = bounds.left() + shaped.x_for_index(cursor_utf8);
+        style.size.height = px(height).into();
+        (window.request_layout(style, [], cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _id: Option<&gpui::GlobalElementId>,
+        _inspector_id: Option<&gpui::InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self::PrepaintState {
+        let is_multiline = self.field == FiField::VisionText;
+        let line_height_px = if is_multiline {
+            VISION_LINE_HEIGHT_PX
+        } else {
+            18.0
+        };
+        let font = if is_multiline && !self.text.is_empty() {
+            gpui::font(MONO_FONT_FAMILY)
+        } else {
+            gpui::font(type_scale::FONT_SANS)
+        };
         let ix = FactoryIncidentsPane::field_index(self.field);
+
+        if self.text.is_empty() {
+            let display: SharedString = self.placeholder.into();
+            let color: Hsla = rgb(self.palette.fg4).into();
+            let runs = self.build_line_runs(display.len(), None, &font, color);
+            let shaped = window
+                .text_system()
+                .shape_line(display, px(type_scale::UI), &runs, None);
+            let caret_pos = gpui::point(bounds.left(), bounds.top() + px(2.0));
+            self.pane.update(cx, |pane, _| {
+                pane.field_bounds[ix] = Some(bounds);
+                pane.field_caret_pos[ix] = Some(caret_pos);
+            });
+            return Some(FiFieldPrepaint {
+                lines: vec![shaped],
+                line_height_px,
+                caret_pos,
+            });
+        }
+
+        let color: Hsla = rgb(self.palette.fg).into();
+        if !is_multiline {
+            let single_line = self.text.replace('\n', " ");
+            let display: SharedString = single_line.clone().into();
+            let local_marked = self.marked.as_ref().map(|m| {
+                let s = floor_char_boundary_idx(&single_line, m.start);
+                let e = floor_char_boundary_idx(&single_line, m.end);
+                s..e.max(s)
+            });
+            let runs = self.build_line_runs(display.len(), local_marked, &font, color);
+            let shaped = window
+                .text_system()
+                .shape_line(display, px(type_scale::UI), &runs, None);
+            let cursor_utf8 = floor_char_boundary_idx(&single_line, self.selected.end);
+            let caret_pos = gpui::point(
+                bounds.left() + shaped.x_for_index(cursor_utf8),
+                bounds.top() + px(2.0),
+            );
+            self.pane.update(cx, |pane, _| {
+                pane.field_bounds[ix] = Some(bounds);
+                pane.field_caret_pos[ix] = Some(caret_pos);
+            });
+            return Some(FiFieldPrepaint {
+                lines: vec![shaped],
+                line_height_px,
+                caret_pos,
+            });
+        }
+
+        let cursor_utf8 = floor_char_boundary_idx(&self.text, self.selected.end);
+        let mut shaped_lines = Vec::new();
+        let mut caret_pos = gpui::point(bounds.left(), bounds.top() + px(2.0));
+        let mut caret_found = false;
+        let mut offset = 0usize;
+
+        for (line_idx, raw_line) in self.text.split('\n').enumerate() {
+            let line_start = offset;
+            let line_end = line_start + raw_line.len();
+            let clean_line = raw_line.trim_end_matches('\r').replace('\r', " ");
+            let display: SharedString = if clean_line.is_empty() {
+                " ".into()
+            } else {
+                clean_line.clone().into()
+            };
+            let local_marked = if clean_line.is_empty() {
+                None
+            } else {
+                self.marked.as_ref().and_then(|m| {
+                    let s = m.start.max(line_start);
+                    let e = m.end.min(line_start + clean_line.len());
+                    if e > s {
+                        let ls = floor_char_boundary_idx(&clean_line, s - line_start);
+                        let le = floor_char_boundary_idx(&clean_line, e - line_start);
+                        (le > ls).then_some(ls..le)
+                    } else {
+                        None
+                    }
+                })
+            };
+            let runs = self.build_line_runs(display.len(), local_marked, &font, color);
+            let shaped = window
+                .text_system()
+                .shape_line(display, px(type_scale::UI), &runs, None);
+            if !caret_found && cursor_utf8 >= line_start && cursor_utf8 <= line_end {
+                let col = floor_char_boundary_idx(&clean_line, cursor_utf8 - line_start);
+                let x = bounds.left() + shaped.x_for_index(col);
+                let y = bounds.top() + px(line_idx as f32 * line_height_px + 2.0);
+                caret_pos = gpui::point(x, y);
+                caret_found = true;
+            }
+            shaped_lines.push(shaped);
+            offset = line_end + 1;
+        }
+
         self.pane.update(cx, |pane, _| {
             pane.field_bounds[ix] = Some(bounds);
-            pane.field_caret_x[ix] = Some(caret_x);
+            pane.field_caret_pos[ix] = Some(caret_pos);
         });
-        Some(shaped)
+        Some(FiFieldPrepaint {
+            lines: shaped_lines,
+            line_height_px,
+            caret_pos,
+        })
     }
 
     fn paint(
@@ -2287,21 +3302,17 @@ impl gpui::Element for FiFieldHook {
             );
         }
         window.with_content_mask(Some(ContentMask { bounds }), |window| {
-            if let Some(line) = prepaint.take() {
-                let origin = gpui::point(bounds.left(), bounds.top() + px(2.0));
-                let _ = line.paint(origin, px(18.0), window, cx);
+            if let Some(state) = prepaint.take() {
+                for (line_idx, line) in state.lines.into_iter().enumerate() {
+                    let origin = gpui::point(
+                        bounds.left(),
+                        bounds.top() + px(line_idx as f32 * state.line_height_px + 2.0),
+                    );
+                    let _ = line.paint(origin, px(state.line_height_px), window, cx);
+                }
                 if self.caret_visible {
-                    let cursor_utf8 = if self.text.is_empty() {
-                        0
-                    } else {
-                        self.selected.end.min(line.len())
-                    };
-                    let caret_x = bounds.left() + line.x_for_index(cursor_utf8);
                     window.paint_quad(gpui::fill(
-                        Bounds::new(
-                            gpui::point(caret_x, bounds.top() + px(2.0)),
-                            size(px(1.5), px(18.0)),
-                        ),
+                        Bounds::new(state.caret_pos, size(px(1.5), px(18.0))),
                         rgb(self.palette.term_cursor),
                     ));
                 }
@@ -2312,8 +3323,6 @@ impl gpui::Element for FiFieldHook {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-
     #[test]
     fn analyze_vision_markdown_counts_sections_and_protected_globs() {
         let doc = "\
@@ -2329,7 +3338,7 @@ mod tests {
 - `server-rs/**`
 - auth/*
 ";
-        let summary = analyze_vision_markdown(doc);
+        let summary = super::analyze_vision_markdown(doc);
         assert_eq!(summary.filled_sections, 4);
         assert!(!summary.has_out_of_scope);
         assert_eq!(
@@ -2339,34 +3348,134 @@ mod tests {
     }
 
     #[test]
+    fn vision_starter_template_satisfies_all_five_required_sections() {
+        let summary = super::analyze_vision_markdown(super::VISION_STARTER_TEMPLATE);
+        assert_eq!(summary.filled_sections, 5);
+        assert_eq!(summary.total_sections, 5);
+        assert!(summary.has_goals);
+        assert!(summary.has_users);
+        assert!(summary.has_principles);
+        assert!(summary.has_out_of_scope);
+        assert!(summary.has_quality_bar);
+        assert!(!summary.protected_globs.is_empty());
+    }
+
+    #[test]
+    fn format_factory_error_maps_raw_http_json_and_transport_errors_to_plain_korean() {
+        let raw_409 = r#"http error 409: {"error":{"code":"vision_required","message":"A non-empty VISION.md document is required before enabling software_factory or dark_factory mode"}}"#;
+        let parsed = super::format_factory_error(raw_409);
+        assert_eq!(parsed.kind, super::FactoryErrorKind::VisionRequired);
+        assert!(parsed.message.contains("비전 문서"));
+        assert!(!parsed.message.contains("http error"));
+        assert!(!parsed.message.contains("409"));
+        assert!(!parsed.message.contains("vision_required"));
+        assert!(!parsed.message.contains('{'));
+
+        let conflict = super::format_factory_error(
+            r#"http error 409: {"error":{"code":"factory_revision_required","message":"stale"}}"#,
+        );
+        assert_eq!(conflict.kind, super::FactoryErrorKind::General);
+        assert!(!conflict.message.contains("http error"));
+        assert!(!conflict.message.contains("409"));
+
+        let server_err = super::format_factory_error("http error 500: internal server error");
+        assert_eq!(server_err.kind, super::FactoryErrorKind::General);
+        assert!(!server_err.message.contains("500"));
+
+        let net_err = super::format_factory_error("error sending request: connection refused");
+        assert_eq!(net_err.kind, super::FactoryErrorKind::General);
+        assert!(net_err.message.contains("로컬 서버"));
+
+        let plain_ko = super::format_factory_error("활성 프로젝트를 먼저 선택해 주세요.");
+        assert_eq!(plain_ko.kind, super::FactoryErrorKind::General);
+        assert_eq!(plain_ko.message, "활성 프로젝트를 먼저 선택해 주세요.");
+    }
+
+    #[test]
+    fn autonomy_mode_labels_and_descriptions_use_plain_korean() {
+        assert_eq!(
+            super::autonomy_mode_label_ko(super::FactoryAutonomyMode::Manual),
+            "직접 실행"
+        );
+        assert_eq!(
+            super::autonomy_mode_label_ko(super::FactoryAutonomyMode::Assisted),
+            "제안 후 승인"
+        );
+        assert_eq!(
+            super::autonomy_mode_label_ko(super::FactoryAutonomyMode::SoftwareFactory),
+            "자동 개발 · 사람 병합"
+        );
+        assert_eq!(
+            super::autonomy_mode_label_ko(super::FactoryAutonomyMode::DarkFactory),
+            "무인 자동 운영"
+        );
+        for mode in super::FactoryAutonomyMode::ALL {
+            let desc = super::autonomy_mode_description_ko(mode);
+            assert!(!desc.is_empty());
+            assert!(!desc.contains("software_factory"));
+            assert!(!desc.contains("dark_factory"));
+        }
+        for tab in super::FactoryIncidentsTab::ALL {
+            assert!(!tab.subtitle_ko().is_empty());
+        }
+    }
+
+    #[test]
     fn factory_stage_and_incident_badges_classify_statuses() {
-        assert_eq!(factory_stage_badge("merged"), ("머지됨", StatusTone::Merged));
-        assert_eq!(factory_stage_badge("held"), ("보류", StatusTone::Needs));
-        assert_eq!(factory_stage_badge("building").1, StatusTone::Running);
         assert_eq!(
-            factory_loop_state_badge(Some("draining")),
-            ("남은 작업 처리 중", StatusTone::Needs)
+            super::factory_stage_badge("merged"),
+            ("병합됨", super::StatusTone::Merged)
         );
         assert_eq!(
-            factory_loop_state_badge(Some("paused")),
-            ("일시정지", StatusTone::Failed)
+            super::factory_stage_badge("held"),
+            ("보류", super::StatusTone::Needs)
         );
         assert_eq!(
-            factory_loop_state_badge(Some("idle")),
-            ("준비됨", StatusTone::Done)
+            super::factory_stage_badge("building").1,
+            super::StatusTone::Running
         );
         assert_eq!(
-            factory_loop_state_badge(Some("stopped")),
-            ("중지됨", StatusTone::Failed)
+            super::factory_loop_state_badge(None),
+            ("대기 중", super::StatusTone::Idle)
         );
-        assert_eq!(incident_action_badge("approve").1, StatusTone::Done);
-        assert_eq!(incident_action_badge("report").1, StatusTone::Needs);
+        assert_eq!(
+            super::factory_loop_state_badge(Some("")),
+            ("대기 중", super::StatusTone::Idle)
+        );
+        assert_eq!(
+            super::factory_loop_state_badge(Some("idle")),
+            ("대기 중", super::StatusTone::Idle)
+        );
+        assert_eq!(
+            super::factory_loop_state_badge(Some("draining")),
+            ("남은 작업 처리 중", super::StatusTone::Needs)
+        );
+        assert_eq!(
+            super::factory_loop_state_badge(Some("paused")),
+            ("일시 정지", super::StatusTone::Needs)
+        );
+        assert_eq!(
+            super::factory_loop_state_badge(Some("stopped")),
+            ("멈춤", super::StatusTone::Failed)
+        );
+        assert_eq!(
+            super::factory_loop_state_badge(Some("mystery")),
+            ("확인 필요", super::StatusTone::Needs)
+        );
+        assert_eq!(
+            super::incident_action_badge("approve").1,
+            super::StatusTone::Done
+        );
+        assert_eq!(
+            super::incident_action_badge("report").1,
+            super::StatusTone::Needs
+        );
     }
 
     #[test]
     fn dark_and_light_palettes_provide_distinct_factory_status_tokens() {
-        for mode in [ThemeMode::Dark, ThemeMode::Light] {
-            let palette = ThemePalette::for_mode(mode);
+        for mode in [super::ThemeMode::Dark, super::ThemeMode::Light] {
+            let palette = super::ThemePalette::for_mode(mode);
             assert_ne!(palette.done, palette.failed);
             assert_ne!(palette.done, palette.idle);
             assert_ne!(palette.needs, palette.idle);
