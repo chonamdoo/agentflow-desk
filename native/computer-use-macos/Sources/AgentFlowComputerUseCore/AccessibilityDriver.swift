@@ -32,6 +32,16 @@ public struct WindowBoundsEntry: Sendable, Equatable {
     }
 }
 
+public struct AXWindowDescriptor: Sendable, Equatable {
+    public let frame: CGRect?
+    public let title: String
+
+    public init(frame: CGRect?, title: String) {
+        self.frame = frame
+        self.title = title
+    }
+}
+
 public final class AccessibilityDriver: @unchecked Sendable {
     private static let defaultMaxDepth = 6
     private static let maxDepthLimit = 12
@@ -57,6 +67,8 @@ public final class AccessibilityDriver: @unchecked Sendable {
     private let bundleIdForPidProvider: (@Sendable (pid_t) -> String?)?
     private let windowEntriesProvider: (@Sendable () -> [WindowBoundsEntry])?
     private let hitWindowIdProvider: (@Sendable (CGPoint) -> CGWindowID?)?
+    private let elementWindowIdProvider: (@Sendable (AXUIElement) -> CGWindowID?)?
+    private let setElementValueProvider: (@Sendable (AXUIElement, String) throws -> Void)?
     private let configuredActivationTimeout: TimeInterval
     private let configuredActivationPollInterval: TimeInterval
 
@@ -78,7 +90,9 @@ public final class AccessibilityDriver: @unchecked Sendable {
         frontmostWindowProvider: (@Sendable () -> CGWindowID?)? = nil,
         bundleIdForPidProvider: (@Sendable (pid_t) -> String?)? = nil,
         windowEntriesProvider: (@Sendable () -> [WindowBoundsEntry])? = nil,
-        hitWindowIdProvider: (@Sendable (CGPoint) -> CGWindowID?)? = nil
+        hitWindowIdProvider: (@Sendable (CGPoint) -> CGWindowID?)? = nil,
+        elementWindowIdProvider: (@Sendable (AXUIElement) -> CGWindowID?)? = nil,
+        setElementValueProvider: (@Sendable (AXUIElement, String) throws -> Void)? = nil
     ) {
         self.isTrustedProvider = isTrustedProvider
         self.isSessionLockedProvider = isSessionLockedProvider
@@ -94,6 +108,8 @@ public final class AccessibilityDriver: @unchecked Sendable {
         self.bundleIdForPidProvider = bundleIdForPidProvider
         self.windowEntriesProvider = windowEntriesProvider
         self.hitWindowIdProvider = hitWindowIdProvider
+        self.elementWindowIdProvider = elementWindowIdProvider
+        self.setElementValueProvider = setElementValueProvider
         self.configuredActivationTimeout = activationTimeout
         self.configuredActivationPollInterval = activationPollInterval
     }
@@ -491,7 +507,13 @@ public final class AccessibilityDriver: @unchecked Sendable {
                 targetPid: targetPid,
                 bundleId: bundleId
             )
-            rootWindow = matchingAXWindow(for: appElement, entry: matchingEntry)
+            guard let matchedWindow = matchingAXWindow(for: appElement, entry: matchingEntry) else {
+                throw HelperError(
+                    code: .outOfScope,
+                    message: "AX window for windowId \(requestedWindowId) could not be matched for '\(bundleId)'"
+                )
+            }
+            rootWindow = matchedWindow
             resolvedWindowId = matchingEntry.windowId
         } else {
             rootWindow = focusedOrPrimaryWindow(for: appElement)
@@ -612,7 +634,102 @@ public final class AccessibilityDriver: @unchecked Sendable {
         return AXUIElementPerformAction(element, kAXPressAction as CFString) == .success
     }
 
+    public func verifyElementWindowScope(
+        bundleId: String,
+        element: AXUIElement,
+        windowId: CGWindowID?
+    ) throws {
+        try SafetyGuards.ensureAppAllowed(bundleId: bundleId)
+        guard let pinnedWindowId = windowId else {
+            return
+        }
+        guard let targetApp = resolveAppHandle(bundleId: bundleId) else {
+            throw HelperError(
+                code: .notFound,
+                message: "running application not found for bundleId '\(bundleId)'"
+            )
+        }
+        let targetPid = targetApp.processIdentifier
+
+        if let elementWindowIdProvider {
+            guard let elementWindowId = elementWindowIdProvider(element),
+                  elementWindowId == pinnedWindowId else {
+                throw HelperError(
+                    code: .outOfScope,
+                    message: "AX element does not belong to pinned windowId \(pinnedWindowId) of '\(bundleId)'"
+                )
+            }
+            if let windowEntriesProvider {
+                let activePinned = windowEntriesProvider().contains { entry in
+                    entry.windowId == pinnedWindowId
+                        && entry.ownerPid == targetPid
+                        && entry.bounds.width > 1
+                        && entry.bounds.height > 1
+                }
+                guard activePinned else {
+                    throw HelperError(
+                        code: .outOfScope,
+                        message: "pinned windowId \(pinnedWindowId) is not active for '\(bundleId)'"
+                    )
+                }
+            }
+            return
+        }
+
+        if let windowEntriesProvider {
+            let validEntries = windowEntriesProvider().filter {
+                $0.bounds.width > 1 && $0.bounds.height > 1
+            }
+            guard let pinnedEntry = validEntries.first(where: {
+                $0.windowId == pinnedWindowId && $0.ownerPid == targetPid
+            }) else {
+                throw HelperError(
+                    code: .outOfScope,
+                    message: "pinned windowId \(pinnedWindowId) is not active for '\(bundleId)'"
+                )
+            }
+            guard let center = elementCenter(element),
+                  pinnedEntry.bounds.contains(center),
+                  let topmost = validEntries.first(where: { $0.bounds.contains(center) }),
+                  topmost.ownerPid == targetPid,
+                  topmost.windowId == pinnedWindowId else {
+                throw HelperError(
+                    code: .outOfScope,
+                    message: "AX element is outside pinned windowId \(pinnedWindowId) of '\(bundleId)'"
+                )
+            }
+            return
+        }
+
+        var elementPid: pid_t = 0
+        guard AXUIElementGetPid(element, &elementPid) == .success,
+              elementPid == targetPid else {
+            throw HelperError(
+                code: .outOfScope,
+                message: "AX element does not belong to '\(bundleId)'"
+            )
+        }
+
+        let enclosingWindow = enclosingAXWindow(for: element)
+        let enclosingTitle = enclosingWindow.flatMap { copyStringAttribute($0, kAXTitleAttribute) } ?? ""
+        guard let resolvedId = resolveWindowId(
+            for: enclosingWindow,
+            pid: targetPid,
+            windowTitle: enclosingTitle
+        ),
+        resolvedId == pinnedWindowId else {
+            throw HelperError(
+                code: .outOfScope,
+                message: "AX element does not belong to pinned windowId \(pinnedWindowId) of '\(bundleId)'"
+            )
+        }
+    }
+
     public func setElementValue(_ element: AXUIElement, value: String) throws {
+        if let setElementValueProvider {
+            try setElementValueProvider(element, value)
+            return
+        }
         _ = AXUIElementSetAttributeValue(element, kAXFocusedAttribute as CFString, kCFBooleanTrue)
         let status = AXUIElementSetAttributeValue(
             element,
@@ -896,26 +1013,101 @@ public final class AccessibilityDriver: @unchecked Sendable {
         return matched
     }
 
+    public static func selectMatchingAXWindowIndex(
+        for entry: WindowBoundsEntry,
+        among candidates: [AXWindowDescriptor]
+    ) -> Int? {
+        let frameMatches = candidates.enumerated().filter { _, candidate in
+            guard let frame = candidate.frame else {
+                return false
+            }
+            return framesApproximatelyMatch(frame, entry.bounds)
+        }
+        if frameMatches.count == 1 {
+            return frameMatches[0].offset
+        }
+        if frameMatches.count > 1, !entry.title.isEmpty {
+            let exactMatches = frameMatches.filter { $0.element.title == entry.title }
+            if exactMatches.count == 1 {
+                return exactMatches[0].offset
+            }
+            return nil
+        }
+        if frameMatches.count > 1 {
+            return nil
+        }
+        if !entry.title.isEmpty {
+            let titleMatches = candidates.enumerated().filter { $0.element.title == entry.title }
+            if titleMatches.count == 1 {
+                return titleMatches[0].offset
+            }
+        }
+        return nil
+    }
+
+    public static func selectMatchingWindowId(
+        for descriptor: AXWindowDescriptor,
+        among appWindows: [WindowBoundsEntry]
+    ) -> CGWindowID? {
+        guard !appWindows.isEmpty else {
+            return nil
+        }
+        if let frame = descriptor.frame {
+            let frameMatches = appWindows.filter { framesApproximatelyMatch(frame, $0.bounds) }
+            if frameMatches.count == 1 {
+                return frameMatches[0].windowId
+            }
+            if frameMatches.count > 1, !descriptor.title.isEmpty {
+                let exactMatches = frameMatches.filter { $0.title == descriptor.title }
+                if exactMatches.count == 1 {
+                    return exactMatches[0].windowId
+                }
+                return nil
+            }
+            if frameMatches.count > 1 {
+                return nil
+            }
+        }
+        if !descriptor.title.isEmpty {
+            let titleMatches = appWindows.filter { $0.title == descriptor.title }
+            if titleMatches.count == 1 {
+                return titleMatches[0].windowId
+            }
+        }
+        if descriptor.frame == nil && descriptor.title.isEmpty && appWindows.count == 1 {
+            return appWindows[0].windowId
+        }
+        return nil
+    }
+
+    private func enclosingAXWindow(for element: AXUIElement) -> AXUIElement? {
+        if let window = copyElementAttribute(element, kAXWindowAttribute) {
+            return window
+        }
+        if copyStringAttribute(element, kAXRoleAttribute) == kAXWindowRole {
+            return element
+        }
+        return nil
+    }
+
     private func matchingAXWindow(
         for appElement: AXUIElement,
         entry: WindowBoundsEntry
     ) -> AXUIElement? {
         let windows = copyElementArrayAttribute(appElement, kAXWindowsAttribute)
-        if let frameMatch = windows.first(where: { window in
-            guard let frame = elementFrame(window) else {
-                return false
-            }
-            return framesApproximatelyMatch(frame, entry.bounds)
-        }) {
-            return frameMatch
+        let descriptors = windows.map { window in
+            AXWindowDescriptor(
+                frame: elementFrame(window),
+                title: copyStringAttribute(window, kAXTitleAttribute) ?? ""
+            )
         }
-        if !entry.title.isEmpty,
-           let titleMatch = windows.first(where: {
-               copyStringAttribute($0, kAXTitleAttribute) == entry.title
-           }) {
-            return titleMatch
+        guard let matchedIndex = Self.selectMatchingAXWindowIndex(
+            for: entry,
+            among: descriptors
+        ) else {
+            return nil
         }
-        return focusedOrPrimaryWindow(for: appElement)
+        return windows[matchedIndex]
     }
 
     private func resolveWindowId(
@@ -923,28 +1115,18 @@ public final class AccessibilityDriver: @unchecked Sendable {
         pid: pid_t,
         windowTitle: String
     ) -> CGWindowID? {
-        let appWindows = onScreenLayerZeroWindows().filter { $0.ownerPid == pid }
-        guard !appWindows.isEmpty else {
+        guard let window else {
             return nil
         }
-        if let window, let frame = elementFrame(window) {
-            let frameMatches = appWindows.filter { framesApproximatelyMatch(frame, $0.bounds) }
-            if !windowTitle.isEmpty,
-               let exact = frameMatches.first(where: { $0.title == windowTitle }) {
-                return exact.windowId
-            }
-            if let firstFrameMatch = frameMatches.first {
-                return firstFrameMatch.windowId
-            }
-        }
-        if !windowTitle.isEmpty,
-           let titleMatch = appWindows.first(where: { $0.title == windowTitle }) {
-            return titleMatch.windowId
-        }
-        return appWindows.first?.windowId
+        let appWindows = onScreenLayerZeroWindows().filter { $0.ownerPid == pid }
+        let descriptor = AXWindowDescriptor(
+            frame: elementFrame(window),
+            title: windowTitle
+        )
+        return Self.selectMatchingWindowId(for: descriptor, among: appWindows)
     }
 
-    private func framesApproximatelyMatch(_ lhs: CGRect, _ rhs: CGRect) -> Bool {
+    private static func framesApproximatelyMatch(_ lhs: CGRect, _ rhs: CGRect) -> Bool {
         abs(lhs.origin.x - rhs.origin.x) <= 2
             && abs(lhs.origin.y - rhs.origin.y) <= 2
             && abs(lhs.size.width - rhs.size.width) <= 2

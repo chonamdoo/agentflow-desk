@@ -49,11 +49,11 @@ public enum WindowCapture {
         if let windowId {
             return eligible.first(where: { $0.windowId == windowId })
         }
-        if let expectedTitle = windowTitle, !expectedTitle.isEmpty,
-           let matched = eligible.first(where: { $0.title == expectedTitle }) {
-            return matched
+        if let expectedTitle = windowTitle, !expectedTitle.isEmpty {
+            let titleMatches = eligible.filter { $0.title == expectedTitle }
+            return titleMatches.count == 1 ? titleMatches[0] : nil
         }
-        return eligible[0]
+        return eligible.count == 1 ? eligible[0] : nil
     }
 
     public static func captureWindowPNGBase64(

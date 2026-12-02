@@ -137,6 +137,7 @@ public struct InputFocusGuard: Sendable {
     public let frontmostPidProvider: @Sendable () -> pid_t?
     public let frontmostWindowProvider: @Sendable () -> CGWindowID?
     public let bundleIdForPidProvider: @Sendable (pid_t) -> String?
+    public let coordinateScopeVerifier: (@Sendable (CGPoint) throws -> Void)?
 
     public init(
         targetBundleId: String,
@@ -144,7 +145,8 @@ public struct InputFocusGuard: Sendable {
         pinnedWindowId: CGWindowID? = nil,
         frontmostPidProvider: @escaping @Sendable () -> pid_t?,
         frontmostWindowProvider: @escaping @Sendable () -> CGWindowID? = { nil },
-        bundleIdForPidProvider: @escaping @Sendable (pid_t) -> String? = { _ in nil }
+        bundleIdForPidProvider: @escaping @Sendable (pid_t) -> String? = { _ in nil },
+        coordinateScopeVerifier: (@Sendable (CGPoint) throws -> Void)? = nil
     ) {
         self.targetBundleId = targetBundleId
         self.targetPid = targetPid
@@ -152,9 +154,10 @@ public struct InputFocusGuard: Sendable {
         self.frontmostPidProvider = frontmostPidProvider
         self.frontmostWindowProvider = frontmostWindowProvider
         self.bundleIdForPidProvider = bundleIdForPidProvider
+        self.coordinateScopeVerifier = coordinateScopeVerifier
     }
 
-    public func verify() throws {
+    public func verify(at point: CGPoint? = nil) throws {
         guard let activePid = frontmostPidProvider() else {
             throw HelperError(
                 code: .outOfScope,
@@ -182,6 +185,9 @@ public struct InputFocusGuard: Sendable {
                     message: "frontmost window drifted from pinned windowId \(pinnedWindowId)"
                 )
             }
+        }
+        if let point, let coordinateScopeVerifier {
+            try coordinateScopeVerifier(point)
         }
     }
 }
@@ -251,10 +257,11 @@ public enum InputDriver {
     ) throws {
         let clickCount = doubleClick ? 2 : 1
         for step in 1...clickCount {
-            try focusGuard?.verify()
             if step == 1 {
+                try focusGuard?.verify(at: point)
                 try eventPoster.postMouseMove(to: point, button: button)
             }
+            try focusGuard?.verify(at: point)
             try eventPoster.postMouseClick(
                 at: point,
                 button: button,
@@ -283,7 +290,12 @@ public enum InputDriver {
             }
             var offset = 0
             while offset < pendingUTF16.count {
-                let end = min(offset + unicodeChunkSize, pendingUTF16.count)
+                var end = min(offset + unicodeChunkSize, pendingUTF16.count)
+                if end > offset + 1,
+                   end < pendingUTF16.count,
+                   UTF16.isLeadSurrogate(pendingUTF16[end - 1]) {
+                    end -= 1
+                }
                 let chunk = Array(pendingUTF16[offset..<end])
                 try focusGuard?.verify()
                 try eventPoster.postUnicodeChunk(chunk)
@@ -329,7 +341,7 @@ public enum InputDriver {
         eventPoster: any HIDEventPosting = CGHIDEventPoster.shared,
         focusGuard: InputFocusGuard? = nil
     ) throws {
-        try focusGuard?.verify()
+        try focusGuard?.verify(at: point)
         try eventPoster.postScroll(at: point, deltaX: deltaX, deltaY: deltaY)
     }
 }

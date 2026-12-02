@@ -151,6 +151,11 @@ public final class RPCDispatcher: Sendable {
                 bundleId: bundleId,
                 refId: refId
             )
+            try driver.verifyElementWindowScope(
+                bundleId: bundleId,
+                element: element,
+                windowId: pinnedWindowId
+            )
             targetElement = element
             baseline = driver.captureVerificationSnapshot(
                 bundleId: bundleId,
@@ -169,7 +174,8 @@ public final class RPCDispatcher: Sendable {
                 _ = try driver.activateApp(bundleId: bundleId)
                 let focusGuard = try makeFocusGuard(
                     bundleId: bundleId,
-                    pinnedWindowId: pinnedWindowId
+                    pinnedWindowId: pinnedWindowId,
+                    verifyCoordinates: true
                 )
                 try driver.verifyCoordinateScope(
                     bundleId: bundleId,
@@ -205,7 +211,8 @@ public final class RPCDispatcher: Sendable {
             _ = try driver.activateApp(bundleId: bundleId)
             let focusGuard = try makeFocusGuard(
                 bundleId: bundleId,
-                pinnedWindowId: pinnedWindowId
+                pinnedWindowId: pinnedWindowId,
+                verifyCoordinates: true
             )
             try driver.verifyCoordinateScope(
                 bundleId: bundleId,
@@ -248,10 +255,15 @@ public final class RPCDispatcher: Sendable {
         guard let element = driver.resolveElement(bundleId: bundleId, refId: refId) else {
             throw HelperError(code: .notFound, message: "element '\(refId)' not found in '\(bundleId)'")
         }
-        _ = try resolvePinnedWindowId(
+        let pinnedWindowId = try resolvePinnedWindowId(
             explicitWindowId: explicitWindowId,
             bundleId: bundleId,
             refId: refId
+        )
+        try driver.verifyElementWindowScope(
+            bundleId: bundleId,
+            element: element,
+            windowId: pinnedWindowId
         )
 
         let isRedactedField = driver.elementIsRedacted(element)
@@ -423,6 +435,11 @@ public final class RPCDispatcher: Sendable {
                     message: "element '\(refId)' not found in '\(bundleId)'"
                 )
             }
+            try driver.verifyElementWindowScope(
+                bundleId: bundleId,
+                element: element,
+                windowId: pinnedWindowId
+            )
             guard let elementPoint = driver.elementCenter(element) else {
                 throw HelperError(
                     code: .notFound,
@@ -465,7 +482,8 @@ public final class RPCDispatcher: Sendable {
 
         let focusGuard = try makeFocusGuard(
             bundleId: bundleId,
-            pinnedWindowId: pinnedWindowId
+            pinnedWindowId: pinnedWindowId,
+            verifyCoordinates: true
         )
         let baseline = driver.captureVerificationSnapshot(
             bundleId: bundleId,
@@ -527,7 +545,8 @@ public final class RPCDispatcher: Sendable {
 
     private func makeFocusGuard(
         bundleId: String,
-        pinnedWindowId: CGWindowID?
+        pinnedWindowId: CGWindowID?,
+        verifyCoordinates: Bool = false
     ) throws -> InputFocusGuard {
         guard let targetApp = driver.resolveAppHandle(bundleId: bundleId) else {
             throw HelperError(
@@ -544,13 +563,26 @@ public final class RPCDispatcher: Sendable {
         let bundleProvider: @Sendable (pid_t) -> String? = frontmostBundleIdProvider ?? { [driver] pid in
             driver.resolveBundleId(for: pid)
         }
+        let coordinateVerifier: (@Sendable (CGPoint) throws -> Void)?
+        if verifyCoordinates {
+            coordinateVerifier = { [driver] point in
+                try driver.verifyCoordinateScope(
+                    bundleId: bundleId,
+                    point: point,
+                    windowId: pinnedWindowId
+                )
+            }
+        } else {
+            coordinateVerifier = nil
+        }
         return InputFocusGuard(
             targetBundleId: targetApp.bundleId,
             targetPid: targetApp.processIdentifier,
             pinnedWindowId: pinnedWindowId,
             frontmostPidProvider: pidProvider,
             frontmostWindowProvider: windowProvider,
-            bundleIdForPidProvider: bundleProvider
+            bundleIdForPidProvider: bundleProvider,
+            coordinateScopeVerifier: coordinateVerifier
         )
     }
 
