@@ -214,14 +214,18 @@ pub fn load_file_content(
     }
 }
 
-fn load_range_target_content(repo_root: &Path, range: &str, rel_path: &str) -> Option<String> {
-    let right_ref = if let Some((_, right)) = range.split_once("...") {
-        if right.is_empty() { "HEAD" } else { right }
+fn range_right_ref(range: &str) -> Option<&str> {
+    if let Some((_, right)) = range.split_once("...") {
+        Some(if right.is_empty() { "HEAD" } else { right })
     } else if let Some((_, right)) = range.split_once("..") {
-        if right.is_empty() { "HEAD" } else { right }
+        Some(if right.is_empty() { "HEAD" } else { right })
     } else {
-        return None;
-    };
+        None
+    }
+}
+
+fn load_range_target_content(repo_root: &Path, range: &str, rel_path: &str) -> Option<String> {
+    let right_ref = range_right_ref(range)?;
     run_git(
         repo_root,
         &[
@@ -232,6 +236,137 @@ fn load_range_target_content(repo_root: &Path, range: &str, rel_path: &str) -> O
         ],
     )
     .ok()
+}
+
+pub fn load_source_tree_rs_files(
+    repo_root: &Path,
+    source: &DiffSource,
+    dir_rel: &str,
+    require_test_hint: bool,
+) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    match source {
+        DiffSource::Staged => {
+            if let Ok(list) = run_git(
+                repo_root,
+                &["-c", "core.quotepath=false", "ls-files", "-z", "--", dir_rel],
+            ) {
+                for raw_path in list.split('\0').filter(|p| p.ends_with(".rs")) {
+                    if let Ok(content) = run_git(
+                        repo_root,
+                        &[
+                            "-c",
+                            "core.quotepath=false",
+                            "show",
+                            &format!(":{raw_path}"),
+                        ],
+                    ) {
+                        if require_test_hint && !content.contains("test") {
+                            continue;
+                        }
+                        out.insert(raw_path.replace('\\', "/"), content);
+                    }
+                }
+            }
+        }
+        DiffSource::Range(range) => {
+            if let Some(right_ref) = range_right_ref(range)
+                && let Ok(list) = run_git(
+                    repo_root,
+                    &[
+                        "-c",
+                        "core.quotepath=false",
+                        "ls-tree",
+                        "-r",
+                        "-z",
+                        "--name-only",
+                        right_ref,
+                        "--",
+                        dir_rel,
+                    ],
+                )
+            {
+                for raw_path in list.split('\0').filter(|p| p.ends_with(".rs")) {
+                    if let Ok(content) = run_git(
+                        repo_root,
+                        &[
+                            "-c",
+                            "core.quotepath=false",
+                            "show",
+                            &format!("{right_ref}:{raw_path}"),
+                        ],
+                    ) {
+                        if require_test_hint && !content.contains("test") {
+                            continue;
+                        }
+                        out.insert(raw_path.replace('\\', "/"), content);
+                    }
+                }
+            } else {
+                load_disk_rs_files(
+                    repo_root,
+                    &repo_root.join(dir_rel),
+                    dir_rel,
+                    require_test_hint,
+                    &mut out,
+                );
+            }
+        }
+        DiffSource::Base(_) | DiffSource::DiffFile(_) => {
+            load_disk_rs_files(
+                repo_root,
+                &repo_root.join(dir_rel),
+                dir_rel,
+                require_test_hint,
+                &mut out,
+            );
+        }
+    }
+    out
+}
+
+fn load_disk_rs_files(
+    repo_root: &Path,
+    dir: &Path,
+    dir_rel: &str,
+    require_test_hint: bool,
+    out: &mut BTreeMap<String, String>,
+) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut paths: Vec<_> = entries.flatten().map(|e| e.path()).collect();
+    paths.sort();
+    let expected_prefix = format!("{}/", dir_rel.trim_end_matches('/'));
+    for path in paths {
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_dir() {
+            load_disk_rs_files(repo_root, &path, dir_rel, require_test_hint, out);
+            continue;
+        }
+        if path.extension().and_then(|e| e.to_str()) != Some("rs") {
+            continue;
+        }
+        let Ok(rel) = path.strip_prefix(repo_root) else {
+            continue;
+        };
+        let rel_str = rel.to_string_lossy().replace('\\', "/");
+        if !rel_str.starts_with(&expected_prefix) {
+            continue;
+        }
+        let Ok(content) = fs::read_to_string(&path) else {
+            continue;
+        };
+        if require_test_hint && !content.contains("test") {
+            continue;
+        }
+        out.insert(rel_str, content);
+    }
 }
 
 fn content_matches_added_lines(content: &str, file_diff: &FileDiff) -> bool {

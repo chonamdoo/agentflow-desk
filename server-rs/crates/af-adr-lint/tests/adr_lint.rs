@@ -1798,3 +1798,147 @@ fn tsx_jsx_paren_text_and_type_annotation_generics_and_non_test_skip_objects() {
         "non-test skip/todo object properties should pass: {fixture_v:?}"
     );
 }
+
+#[test]
+fn rejection_code_negative_test_pairing_blocks_untested_4xx_and_allows_verified_tests() {
+    let untested_single = make_added_file_diff(
+        "server-rs/crates/af-desk-server/src/routes_batch3/sample.rs",
+        "pub fn handle(ctx: &Ctx) -> Resp { ctx.err(StatusCode::FORBIDDEN, \"sample_denied\", \"no\") }",
+    );
+    assert!(has_rule(
+        &lint_diff_text(&untested_single, false),
+        "ADR-0001-REJECTION-TEST-PAIRING"
+    ));
+
+    let untested_multiline = make_added_file_diff(
+        "server-rs/crates/af-desk-server/src/routes_batch3/sample.rs",
+        "pub fn handle(ctx: &Ctx) -> Resp {\n    ctx.err(\n        http::StatusCode::BAD_REQUEST,\n        \"multiline_bad_input\",\n        \"bad\",\n    )\n}",
+    );
+    assert!(has_rule(
+        &lint_diff_text(&untested_multiline, false),
+        "ADR-0001-REJECTION-TEST-PAIRING"
+    ));
+
+    let comment_only_gaming = format!(
+        "{}{}",
+        untested_single,
+        make_added_file_diff(
+            "server-rs/crates/af-desk-server/tests/sample_api.rs",
+            "#[test]\nfn t() {\n    assert_eq!(1, 1);\n    // \"sample_denied\"\n}"
+        )
+    );
+    assert!(has_rule(
+        &lint_diff_text(&comment_only_gaming, false),
+        "ADR-0001-REJECTION-TEST-PAIRING"
+    ));
+
+    let no_assert_test = format!(
+        "{}{}",
+        untested_single,
+        make_added_file_diff(
+            "server-rs/crates/af-desk-server/tests/sample_api.rs",
+            "const CODE: &str = \"sample_denied\";\n#[test]\nfn t() { let _ = CODE; }"
+        )
+    );
+    assert!(has_rule(
+        &lint_diff_text(&no_assert_test, false),
+        "ADR-0001-REJECTION-TEST-PAIRING"
+    ));
+
+    let paired_integration = format!(
+        "{}{}",
+        untested_single,
+        make_added_file_diff(
+            "server-rs/crates/af-desk-server/tests/sample_api.rs",
+            "#[test]\nfn rejects_sample_denied() {\n    let body = serde_json::json!({\"error\": {\"code\": \"sample_denied\"}});\n    assert_eq!(body[\"error\"][\"code\"], \"sample_denied\");\n}"
+        )
+    );
+    let paired_v = lint_diff_text(&paired_integration, false);
+    assert!(paired_v.is_empty(), "expected paired test to pass: {paired_v:?}");
+
+    let paired_table_driven = format!(
+        "{}{}",
+        untested_multiline,
+        make_added_file_diff(
+            "server-rs/crates/af-desk-server/tests/sample_api.rs",
+            "#[test]\nfn rejects_table() {\n    for code in [\"multiline_bad_input\"] {\n        assert_eq!(code, \"multiline_bad_input\");\n    }\n}"
+        )
+    );
+    let table_v = lint_diff_text(&paired_table_driven, false);
+    assert!(table_v.is_empty(), "expected table-driven test to pass: {table_v:?}");
+
+    let paired_cfg_test = make_added_file_diff(
+        "server-rs/crates/af-desk-server/src/routes_batch3/sample.rs",
+        "pub fn handle(ctx: &Ctx) -> Resp { ctx.err(StatusCode::CONFLICT, \"unit_tested_conflict\", \"dup\") }\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn rejects_conflict() {\n        assert_eq!(\"unit_tested_conflict\", \"unit_tested_conflict\");\n    }\n}",
+    );
+    let cfg_v = lint_diff_text(&paired_cfg_test, false);
+    assert!(cfg_v.is_empty(), "expected #[cfg(test)] pairing to pass: {cfg_v:?}");
+
+    let mut pre_existing_files = BTreeMap::new();
+    pre_existing_files.insert(
+        "server-rs/crates/af-desk-server/tests/existing.rs".to_string(),
+        "#[test]\nfn checks_existing() { assert_eq!(err_code(), \"sample_denied\"); }\n".to_string(),
+    );
+    let pre_existing_v = lint_diff_text_with_files(&untested_single, &pre_existing_files, false);
+    assert!(
+        pre_existing_v.is_empty(),
+        "expected existing test file to satisfy pairing: {pre_existing_v:?}"
+    );
+
+    let five_xx_and_dynamic = make_added_file_diff(
+        "server-rs/crates/af-desk-server/src/routes_batch3/sample.rs",
+        "pub fn handle(ctx: &Ctx, code: &str) -> Resp {\n    if code.is_empty() {\n        return ctx.err(StatusCode::BAD_GATEWAY, \"upstream_failed\", \"bad gw\");\n    }\n    ctx.err(StatusCode::CONFLICT, code, \"dynamic\")\n}",
+    );
+    assert!(lint_diff_text(&five_xx_and_dynamic, false).is_empty());
+
+    let err_only_inside_cfg_test = make_added_file_diff(
+        "server-rs/crates/af-desk-server/src/routes_batch3/sample.rs",
+        "pub fn ok() -> u8 { 1 }\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn helper_err() {\n        let _ = ctx.err(StatusCode::BAD_REQUEST, \"only_in_test_block\", \"x\");\n    }\n}",
+    );
+    assert!(lint_diff_text(&err_only_inside_cfg_test, false).is_empty());
+}
+
+#[test]
+fn real_git_repo_staged_rejection_pairing_rejects_unstaged_test_bypass() {
+    let repo = TempDir::new("git-rejection-pairing");
+    run_git_cmd(repo.path(), &["init", "-b", "main"]);
+    repo.write(
+        "server-rs/crates/af-desk-server/src/lib.rs",
+        "pub fn ok() -> u8 { 1 }\n",
+    );
+    run_git_cmd(repo.path(), &["add", "."]);
+    run_git_cmd(repo.path(), &["commit", "-m", "init"]);
+
+    repo.write(
+        "server-rs/crates/af-desk-server/src/routes.rs",
+        "pub fn route(ctx: &Ctx) -> Resp { ctx.err(StatusCode::BAD_REQUEST, \"strict_staged_code\", \"bad\") }\n",
+    );
+    repo.write(
+        "server-rs/crates/af-desk-server/tests/routes_api.rs",
+        "#[test]\nfn verifies_strict_staged_code() { assert_eq!(get_code(), \"strict_staged_code\"); }\n",
+    );
+    run_git_cmd(
+        repo.path(),
+        &["add", "server-rs/crates/af-desk-server/src/routes.rs"],
+    );
+
+    let root_str = repo.path().to_str().expect("utf8 path");
+    let unstaged_test_fail = run_cli(&["--staged", "--repo-root", root_str], &[]);
+    assert_eq!(unstaged_test_fail.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&unstaged_test_fail.stderr)
+            .contains("[ADR-0001-REJECTION-TEST-PAIRING]")
+    );
+
+    run_git_cmd(
+        repo.path(),
+        &["add", "server-rs/crates/af-desk-server/tests/routes_api.rs"],
+    );
+    let staged_paired_ok = run_cli(&["--staged", "--repo-root", root_str], &[]);
+    assert_eq!(
+        staged_paired_ok.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&staged_paired_ok.stderr)
+    );
+}
