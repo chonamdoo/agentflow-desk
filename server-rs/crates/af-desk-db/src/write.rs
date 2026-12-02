@@ -302,7 +302,7 @@ impl DeskDb {
                         default_model, default_effort, autonomy, autonomy_mode, vision_path,
                         factory_limits, kill_switch, timezone, agent_ci_env, execution_backend,
                         pinned, sort_order, github, remote_warning, created_at, updated_at, archived_at
-                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 'assisted', '.codeden/VISION.md', NULL, 0, NULL, 1, ?12, 0, ?13, ?14, NULL, ?15, ?15, NULL)",
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 'assisted', '.agent-flow/VISION.md', NULL, 0, NULL, 1, ?12, 0, ?13, ?14, NULL, ?15, ?15, NULL)",
                     params![
                         proj_id,
                         kind,
@@ -410,11 +410,15 @@ impl DeskDb {
                         params![normalized, now, pid],
                     )?;
                 }
-                if let Some(val) = patch_clone.get("autonomyMode").and_then(Value::as_str) {
-                    tx.execute(
-                        "UPDATE projects SET autonomy_mode = ?1, updated_at = ?2 WHERE id = ?3",
-                        params![val, now, pid],
-                    )?;
+                if patch_clone.get("autonomyMode").is_some()
+                    || patch_clone.get("autonomy_mode").is_some()
+                {
+                    return Err(DbError::InvalidInput {
+                        code: "use_autonomy_endpoint",
+                        message:
+                            "Use PUT /api/projects/:id/autonomy to change Dark Factory autonomy mode"
+                                .to_string(),
+                    });
                 }
                 if let Some(val) = patch_clone.get("factoryLimits") {
                     let s = if val.is_null() {

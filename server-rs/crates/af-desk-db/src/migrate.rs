@@ -150,6 +150,7 @@ fn init_connection(
     reconcile_pre_applied_af_delegation_approval_columns(conn, &dir)?;
     apply_drizzle_migrations(conn, &dir)?;
     ensure_qa_and_room_schema(conn)?;
+    crate::self_improvement::ensure_self_improvement_schema(conn)?;
 
     let mut fk_stmt = conn.prepare("PRAGMA foreign_key_check;")?;
     let mut fk_rows = fk_stmt.query([])?;
@@ -166,6 +167,7 @@ fn init_connection(
     crate::write_sessions::repair_duplicate_empty_role_sessions_on_conn(conn)?;
     crate::qa_nodes_leases::rearm_qa_leases_on_conn(conn)?;
     crate::write_bots::backfill_subscription_bot_channel_bindings_on_conn(conn, data_dir)?;
+    crate::factory::migrate_legacy_project_autonomy_mode_on_conn(conn)?;
     Ok(())
 }
 

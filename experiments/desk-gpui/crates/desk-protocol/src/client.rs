@@ -108,7 +108,7 @@ fn validate_orchestration_project_id(project_id: &str) -> Result<&str, DeskError
     Ok(clean_id)
 }
 
-/// Global self-improvement loop controls returned under `settings.factory`.
+/// Global Dark Factory pipeline controls returned under `settings.factory`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FactorySettings {
@@ -152,6 +152,197 @@ fn build_factory_settings_patch(
             lessons_auto_inject,
         },
     }
+}
+
+fn default_proposal_mode() -> String {
+    "draft_only".to_string()
+}
+
+fn default_max_allowed_stage() -> String {
+    "proposed".to_string()
+}
+
+fn default_g7_blocked() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SelfImprovementSettings {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub capture_review_lessons: bool,
+    #[serde(default = "default_proposal_mode")]
+    pub proposal_mode: String,
+}
+
+impl Default for SelfImprovementSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            capture_review_lessons: false,
+            proposal_mode: default_proposal_mode(),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SettingsSelfImprovementEnvelope {
+    #[serde(default)]
+    self_improvement: Option<SelfImprovementSettings>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SelfImprovementSettingsPatchFields {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    enabled: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    capture_review_lessons: Option<bool>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SelfImprovementSettingsPatchBody {
+    self_improvement: SelfImprovementSettingsPatchFields,
+}
+
+fn build_self_improvement_settings_patch(
+    enabled: Option<bool>,
+    capture_review_lessons: Option<bool>,
+) -> SelfImprovementSettingsPatchBody {
+    SelfImprovementSettingsPatchBody {
+        self_improvement: SelfImprovementSettingsPatchFields {
+            enabled,
+            capture_review_lessons,
+        },
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SelfImprovementProposal {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub project_id: String,
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub device_class: String,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default = "default_max_allowed_stage")]
+    pub max_allowed_stage: String,
+    #[serde(default)]
+    pub cue: String,
+    #[serde(default)]
+    pub lesson: String,
+    #[serde(default)]
+    pub evidence: Vec<String>,
+    #[serde(default)]
+    pub remove_when: String,
+    #[serde(default)]
+    pub model_observed: Option<String>,
+    #[serde(default)]
+    pub review_status: String,
+    #[serde(default)]
+    pub target_path: Option<String>,
+    #[serde(default)]
+    pub suggested_command: Option<String>,
+    #[serde(default)]
+    pub created_at: String,
+    #[serde(default)]
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SelfImprovementLesson {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub project_id: String,
+    #[serde(default)]
+    pub key: String,
+    #[serde(default)]
+    pub text: String,
+    #[serde(default)]
+    pub source_ref: Option<String>,
+    #[serde(default)]
+    pub created_at: String,
+    #[serde(default)]
+    pub last_seen_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SelfImprovementProjectState {
+    #[serde(default)]
+    pub project_id: String,
+    #[serde(default)]
+    pub settings: SelfImprovementSettings,
+    #[serde(default = "default_g7_blocked")]
+    pub g7_promotion_blocked: bool,
+    #[serde(default = "default_max_allowed_stage")]
+    pub max_allowed_stage: String,
+    #[serde(default)]
+    pub proposals: Vec<SelfImprovementProposal>,
+    #[serde(default)]
+    pub lessons: Vec<SelfImprovementLesson>,
+}
+
+impl Default for SelfImprovementProjectState {
+    fn default() -> Self {
+        Self {
+            project_id: String::new(),
+            settings: SelfImprovementSettings::default(),
+            g7_promotion_blocked: true,
+            max_allowed_stage: default_max_allowed_stage(),
+            proposals: Vec::new(),
+            lessons: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SelfImprovementProposalExport {
+    #[serde(default)]
+    pub proposal_id: String,
+    #[serde(default)]
+    pub target_path: String,
+    #[serde(default)]
+    pub markdown: String,
+    #[serde(default)]
+    pub suggested_human_command: Option<String>,
+    #[serde(default = "default_g7_blocked")]
+    pub g7_promotion_blocked: bool,
+}
+
+#[derive(Deserialize)]
+struct SelfImprovementProposalEnvelope {
+    proposal: SelfImprovementProposal,
+}
+
+#[derive(Deserialize)]
+struct SelfImprovementDeleteLessonEnvelope {
+    #[serde(default)]
+    forgotten: bool,
+}
+
+fn validate_safe_path_segment<'a>(raw: &'a str, label: &str) -> Result<&'a str, DeskError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.contains("..")
+    {
+        return Err(DeskError::InvalidConfig(format!("invalid {label}")));
+    }
+    Ok(trimmed)
 }
 
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -272,6 +463,160 @@ impl DeskClient {
             .map_err(|err| DeskError::Transport(err.to_string()))?;
         let envelope: SettingsFactoryEnvelope = decode_json_response(response).await?;
         Ok(envelope.factory.unwrap_or_default())
+    }
+
+    pub async fn get_self_improvement_settings(
+        &self,
+    ) -> Result<SelfImprovementSettings, DeskError> {
+        let envelope: SettingsSelfImprovementEnvelope = self.get_json("api/settings").await?;
+        Ok(envelope.self_improvement.unwrap_or_default())
+    }
+
+    pub async fn update_self_improvement_settings(
+        &self,
+        enabled: Option<bool>,
+        capture_review_lessons: Option<bool>,
+    ) -> Result<SelfImprovementSettings, DeskError> {
+        let url = self.config.http_url("api/settings")?;
+        let body = build_self_improvement_settings_patch(enabled, capture_review_lessons);
+        let response = self
+            .authorized_request(Method::PATCH, url)?
+            .json(&body)
+            .send()
+            .await
+            .map_err(|err| DeskError::Transport(err.to_string()))?;
+        let envelope: SettingsSelfImprovementEnvelope = decode_json_response(response).await?;
+        Ok(envelope.self_improvement.unwrap_or_default())
+    }
+
+    pub async fn get_self_improvement_state(
+        &self,
+        project_id: &str,
+    ) -> Result<SelfImprovementProjectState, DeskError> {
+        let pid = validate_safe_path_segment(project_id, "project_id")?;
+        let mut url = self.config.http_url("api/projects")?;
+        url.path_segments_mut()
+            .map_err(|()| DeskError::InvalidConfig("base_url cannot be a base".to_string()))?
+            .push(pid)
+            .push("self-improvement");
+        let response = self
+            .authorized_request(Method::GET, url)?
+            .send()
+            .await
+            .map_err(|err| DeskError::Transport(err.to_string()))?;
+        decode_json_response(response).await
+    }
+
+    pub async fn refresh_self_improvement(
+        &self,
+        project_id: &str,
+    ) -> Result<SelfImprovementProjectState, DeskError> {
+        let pid = validate_safe_path_segment(project_id, "project_id")?;
+        let mut url = self.config.http_url("api/projects")?;
+        url.path_segments_mut()
+            .map_err(|()| DeskError::InvalidConfig("base_url cannot be a base".to_string()))?
+            .push(pid)
+            .push("self-improvement")
+            .push("refresh");
+        let response = self
+            .authorized_request(Method::POST, url)?
+            .json(&serde_json::json!({}))
+            .send()
+            .await
+            .map_err(|err| DeskError::Transport(err.to_string()))?;
+        decode_json_response(response).await
+    }
+
+    pub async fn dismiss_self_improvement_proposal(
+        &self,
+        project_id: &str,
+        proposal_id: &str,
+    ) -> Result<SelfImprovementProposal, DeskError> {
+        let pid = validate_safe_path_segment(project_id, "project_id")?;
+        let prop_id = validate_safe_path_segment(proposal_id, "proposal_id")?;
+        let mut url = self.config.http_url("api/projects")?;
+        url.path_segments_mut()
+            .map_err(|()| DeskError::InvalidConfig("base_url cannot be a base".to_string()))?
+            .push(pid)
+            .push("self-improvement")
+            .push("proposals")
+            .push(prop_id);
+        let response = self
+            .authorized_request(Method::PATCH, url)?
+            .json(&serde_json::json!({ "status": "dismissed" }))
+            .send()
+            .await
+            .map_err(|err| DeskError::Transport(err.to_string()))?;
+        let envelope: SelfImprovementProposalEnvelope = decode_json_response(response).await?;
+        Ok(envelope.proposal)
+    }
+
+    pub async fn export_self_improvement_proposal(
+        &self,
+        project_id: &str,
+        proposal_id: &str,
+    ) -> Result<SelfImprovementProposalExport, DeskError> {
+        let pid = validate_safe_path_segment(project_id, "project_id")?;
+        let prop_id = validate_safe_path_segment(proposal_id, "proposal_id")?;
+        let mut url = self.config.http_url("api/projects")?;
+        url.path_segments_mut()
+            .map_err(|()| DeskError::InvalidConfig("base_url cannot be a base".to_string()))?
+            .push(pid)
+            .push("self-improvement")
+            .push("proposals")
+            .push(prop_id)
+            .push("export");
+        let response = self
+            .authorized_request(Method::GET, url)?
+            .send()
+            .await
+            .map_err(|err| DeskError::Transport(err.to_string()))?;
+        decode_json_response(response).await
+    }
+
+    pub async fn add_self_improvement_lesson(
+        &self,
+        project_id: &str,
+        text: &str,
+        source_ref: Option<&str>,
+    ) -> Result<serde_json::Value, DeskError> {
+        let pid = validate_safe_path_segment(project_id, "project_id")?;
+        let mut url = self.config.http_url("api/projects")?;
+        url.path_segments_mut()
+            .map_err(|()| DeskError::InvalidConfig("base_url cannot be a base".to_string()))?
+            .push(pid)
+            .push("self-improvement")
+            .push("lessons");
+        let response = self
+            .authorized_request(Method::POST, url)?
+            .json(&serde_json::json!({ "text": text, "sourceRef": source_ref }))
+            .send()
+            .await
+            .map_err(|err| DeskError::Transport(err.to_string()))?;
+        decode_json_response(response).await
+    }
+
+    pub async fn delete_self_improvement_lesson(
+        &self,
+        project_id: &str,
+        lesson_id: &str,
+    ) -> Result<bool, DeskError> {
+        let pid = validate_safe_path_segment(project_id, "project_id")?;
+        let lid = validate_safe_path_segment(lesson_id, "lesson_id")?;
+        let mut url = self.config.http_url("api/projects")?;
+        url.path_segments_mut()
+            .map_err(|()| DeskError::InvalidConfig("base_url cannot be a base".to_string()))?
+            .push(pid)
+            .push("self-improvement")
+            .push("lessons")
+            .push(lid);
+        let response = self
+            .authorized_request(Method::DELETE, url)?
+            .send()
+            .await
+            .map_err(|err| DeskError::Transport(err.to_string()))?;
+        let envelope: SelfImprovementDeleteLessonEnvelope = decode_json_response(response).await?;
+        Ok(envelope.forgotten)
     }
 
     /// Calls `PATCH /api/providers/:id` with `{ "enabled": enabled }`.
@@ -1209,6 +1554,57 @@ mod tests {
                     "lessonsAutoInject": true,
                 }
             })
+        );
+    }
+
+    #[test]
+    fn self_improvement_settings_deserializes_and_builds_camel_case_patch() {
+        let full: SelfImprovementSettings = serde_json::from_value(json!({
+            "enabled": true,
+            "captureReviewLessons": true,
+            "proposalMode": "draft_only"
+        }))
+        .expect("full self improvement settings");
+        assert_eq!(
+            full,
+            SelfImprovementSettings {
+                enabled: true,
+                capture_review_lessons: true,
+                proposal_mode: "draft_only".to_string(),
+            }
+        );
+
+        let missing_envelope: SettingsSelfImprovementEnvelope =
+            serde_json::from_value(json!({})).expect("older server envelope");
+        assert_eq!(
+            missing_envelope.self_improvement.unwrap_or_default(),
+            SelfImprovementSettings::default()
+        );
+
+        let patch_enabled = serde_json::to_value(build_self_improvement_settings_patch(
+            Some(true),
+            None,
+        ))
+        .expect("serialize enabled patch");
+        assert_eq!(
+            patch_enabled,
+            json!({ "selfImprovement": { "enabled": true } })
+        );
+
+        let patch_capture = serde_json::to_value(build_self_improvement_settings_patch(
+            None,
+            Some(true),
+        ))
+        .expect("serialize capture patch");
+        assert_eq!(
+            patch_capture,
+            json!({ "selfImprovement": { "captureReviewLessons": true } })
+        );
+
+        assert!(validate_safe_path_segment("../escape", "project_id").is_err());
+        assert_eq!(
+            validate_safe_path_segment("proj-1", "project_id").expect("valid id"),
+            "proj-1"
         );
     }
 

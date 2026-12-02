@@ -82,11 +82,11 @@ pub enum TurnPermissionPolicy {
     FullBypass,
 }
 
-/// Resolves the effective workspace autonomy level following `session explicit -> project.autonomy -> project.autonomy_mode -> settings.autonomy.default -> "auto"`, protecting unattended sessions from inheriting elevated autonomy.
+/// Resolves the effective workspace autonomy level following `session explicit -> project.autonomy -> settings.autonomy.default -> "auto"`, protecting unattended sessions from inheriting elevated autonomy and isolating Dark Factory `autonomy_mode`.
 pub fn resolve_effective_session_autonomy(
     session: &SessionRecord,
     project_autonomy: Option<&str>,
-    project_autonomy_mode: Option<&str>,
+    _project_autonomy_mode: Option<&str>,
     settings_autonomy_default: Option<&str>,
 ) -> String {
     if is_unattended_session(session) {
@@ -102,7 +102,6 @@ pub fn resolve_effective_session_autonomy(
         return session.autonomy.clone();
     }
     normalize_autonomy_level(project_autonomy)
-        .or_else(|| normalize_autonomy_level(project_autonomy_mode))
         .or_else(|| normalize_autonomy_level(settings_autonomy_default))
         .or_else(|| normalize_autonomy_level(Some(&session.autonomy)))
         .unwrap_or("auto")
@@ -6630,13 +6629,29 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
         );
         assert_eq!(pol3a, TurnPermissionPolicy::Supervised);
 
-        db.update_project(
-            &proj.id,
-            &json!({ "autonomy": null, "autonomyMode": "supervised" }),
-        )
-        .expect("project autonomyMode fallback");
+        let rejected_patch = db
+            .update_project(
+                &proj.id,
+                &json!({ "autonomy": null, "autonomyMode": "supervised" }),
+            )
+            .expect_err("autonomyMode must be rejected by update_project");
+        assert!(matches!(
+            rejected_patch,
+            af_desk_db::DbError::InvalidInput {
+                code: "use_autonomy_endpoint",
+                ..
+            }
+        ));
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE projects SET autonomy = NULL, autonomy_mode = 'supervised' WHERE id = ?1",
+                af_desk_db::rusqlite::params![proj.id],
+            )
+            .map_err(af_desk_db::DbError::from)
+        })
+        .expect("seed legacy autonomy_mode=supervised row");
         let eff3b = super::load_effective_session_autonomy(&db, &data_dir, &human_omitted).await;
-        assert_eq!(eff3b, "supervised");
+        assert_eq!(eff3b, "full");
 
         db.update_project(&proj.id, &json!({ "autonomy": "full" }))
             .expect("project autonomy full");

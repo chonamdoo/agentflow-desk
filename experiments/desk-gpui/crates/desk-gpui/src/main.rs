@@ -1646,6 +1646,10 @@ struct DeskApp {
     workflow_drawer: workflow_progress::WorkflowDrawer,
     factory_settings_busy: bool,
     factory_settings_error: Option<String>,
+    self_improvement_settings: Option<desk_protocol::SelfImprovementSettings>,
+    self_improvement_settings_busy: bool,
+    self_improvement_settings_error: Option<String>,
+    self_improvement_project_state: Option<desk_protocol::SelfImprovementProjectState>,
     show_sidebar: bool,
     right_panel: RightPanelSlotState,
     diff_manual_override: Option<bool>,
@@ -3201,6 +3205,10 @@ impl DeskApp {
             workflow_drawer: Default::default(),
             factory_settings_busy: false,
             factory_settings_error: None,
+            self_improvement_settings: None,
+            self_improvement_settings_busy: false,
+            self_improvement_settings_error: None,
+            self_improvement_project_state: None,
             show_sidebar: true,
             right_panel: RightPanelSlotState::new(initial_show_diff),
             diff_manual_override: None,
@@ -3234,6 +3242,7 @@ impl DeskApp {
             app.backend.refresh_bots_summary();
             app.backend.fetch_host_status();
             app.backend.refresh_factory_settings();
+            app.backend.refresh_self_improvement_settings();
             app.sync_status_bar_usage(true);
             let initial_generation = app.quota_connection_generation.load(Ordering::Acquire);
             app.setup_state.loading = true;
@@ -3419,6 +3428,7 @@ impl DeskApp {
         self.show_new_session_modal = false;
         self.new_task_draft_mode = true;
         self.active_project_id = target_pid.clone();
+        self.sync_self_improvement_project_scope();
         self.active_session_id = None;
         *self.session_slot.lock().expect("sid") = None;
         *self.draft_project_slot.lock().expect("draft_project") = target_pid.clone();
@@ -3758,6 +3768,7 @@ impl DeskApp {
     ) {
         let keep_diff_open = self.right_panel.diff_open;
         self.active_project_id = None;
+        self.sync_self_improvement_project_scope();
         self.new_task_draft_mode = false;
         *self.draft_project_slot.lock().expect("draft_project") = None;
         *self.draft_model_slot.lock().expect("draft_model") = None;
@@ -4383,6 +4394,10 @@ impl DeskApp {
             self.factory_settings = None;
             self.factory_settings_busy = false;
             self.factory_settings_error = None;
+            self.self_improvement_settings = None;
+            self.self_improvement_settings_busy = false;
+            self.self_improvement_settings_error = None;
+            self.self_improvement_project_state = None;
             let active_tab = self.settings_pane.read(cx).active_tab;
             self.sync_factory_stop(cx);
             self.settings_pane = Self::new_settings_pane(&self.backend, generation, &self.settings_document_connection, self.factory_stop.clone(), cx);
@@ -4438,6 +4453,10 @@ impl DeskApp {
                 self.factory_settings = None;
                 self.factory_settings_busy = false;
                 self.factory_settings_error = None;
+                self.self_improvement_settings = None;
+                self.self_improvement_settings_busy = false;
+                self.self_improvement_settings_error = None;
+                self.self_improvement_project_state = None;
                 self.server_error = None;
                 self.remote_attach_progress = None;
                 self.is_standalone_server = matches!(
@@ -4502,6 +4521,7 @@ impl DeskApp {
                     .refresh_mcp_preview(self.active_project_id.clone(), None);
                 self.backend.refresh_rooms(None);
                 self.backend.refresh_factory_settings();
+                self.backend.refresh_self_improvement_settings();
                 self.sync_status_bar_usage(true);
                 if self.center_mode == CenterMode::Connections
                     && self.connections_pane.read(cx).active_tab
@@ -5054,6 +5074,7 @@ impl DeskApp {
                     .and_then(|s| s.project_id.clone())
                 {
                     self.active_project_id = Some(proj_id.clone());
+                    self.sync_self_improvement_project_scope();
                     self.center_mode = CenterMode::Project;
                     self.last_workspace_mode = CenterMode::Project;
                     self.project_tab = ProjectTab::Chat;
@@ -5091,6 +5112,7 @@ impl DeskApp {
                     .expect("project_task")
                     .take();
                 self.active_project_id = Some(project_id.clone());
+                self.sync_self_improvement_project_scope();
                 self.center_mode = CenterMode::Project;
                 self.last_workspace_mode = CenterMode::Project;
                 self.project_tab = ProjectTab::Chat;
@@ -5178,6 +5200,7 @@ impl DeskApp {
                 self.backend.refresh_provider_accounts();
                 self.backend.refresh_usage_limits();
                 self.backend.refresh_factory_settings();
+                self.backend.refresh_self_improvement_settings();
                 self.factory_stop.update(cx, |control, cx| control.refresh(cx));
                 self.backend.refresh_settings_document();
                 self.settings_pane.read(cx).refresh_active_tab_data();
@@ -5444,9 +5467,14 @@ impl DeskApp {
                 self.factory_settings = None;
                 self.factory_settings_busy = false;
                 self.factory_settings_error = None;
+                self.self_improvement_settings = None;
+                self.self_improvement_settings_busy = false;
+                self.self_improvement_settings_error = None;
+                self.self_improvement_project_state = None;
                 self.workflow_drawer = Default::default();
                 self.workflow_records = Default::default();
                 self.backend.refresh_factory_settings();
+                self.backend.refresh_self_improvement_settings();
                 self.mobile_pairing_view.update(cx, |view, cx| {
                     view.on_connection_generation_changed(cx);
                 });
@@ -5935,6 +5963,7 @@ impl DeskApp {
                             && self.projects.iter().any(|p| p.id == pid)
                         {
                             self.active_project_id = Some(pid.to_string());
+                            self.sync_self_improvement_project_scope();
                         }
                         if !self.sessions_meta.contains_key(&session_id) {
                             let role = if sub.project_id.is_some() {
@@ -7432,6 +7461,95 @@ impl DeskApp {
                 }
                 cx.notify();
             }
+            BackendMsg::SelfImprovementSettingsLoaded {
+                connection,
+                request,
+                result: res,
+            } => {
+                if !self
+                    .backend
+                    .accepts_self_improvement_settings(connection, request)
+                {
+                    return;
+                }
+                self.self_improvement_settings_busy = false;
+                match res {
+                    Ok(settings) => {
+                        self.self_improvement_settings = Some(settings);
+                        self.self_improvement_settings_error = None;
+                        self.sync_self_improvement_project_scope();
+                    }
+                    Err(err) => {
+                        self.self_improvement_settings = None;
+                        self.self_improvement_project_state = None;
+                        self.self_improvement_settings_error = Some(err);
+                    }
+                }
+                cx.notify();
+            }
+            BackendMsg::SelfImprovementProjectLoaded {
+                connection,
+                request,
+                project_id,
+                result: res,
+            } => {
+                if !self
+                    .backend
+                    .accepts_self_improvement_project(connection, request)
+                {
+                    return;
+                }
+                if self.active_project_id.as_deref() != Some(project_id.as_str()) {
+                    return;
+                }
+                match res {
+                    Ok(state) if state.project_id == project_id => {
+                        self.self_improvement_project_state = Some(state);
+                        self.self_improvement_settings_error = None;
+                    }
+                    Ok(_) => {
+                        self.self_improvement_project_state = None;
+                    }
+                    Err(err) => {
+                        self.self_improvement_settings_error = Some(err);
+                    }
+                }
+                cx.notify();
+            }
+            BackendMsg::SelfImprovementDraftExported {
+                connection,
+                request,
+                project_id,
+                result: res,
+            } => {
+                if !self
+                    .backend
+                    .accepts_self_improvement_export(connection, request)
+                {
+                    return;
+                }
+                if self.active_project_id.as_deref() != Some(project_id.as_str()) {
+                    return;
+                }
+                match res {
+                    Ok(exported) => {
+                        let clip = if !exported.markdown.trim().is_empty() {
+                            exported.markdown
+                        } else {
+                            exported.suggested_human_command.unwrap_or_default()
+                        };
+                        if !clip.is_empty() {
+                            cx.write_to_clipboard(gpui::ClipboardItem::new_string(clip));
+                            self.action_notice =
+                                Some(("개선 초안을 클립보드에 복사했습니다.".to_string(), false));
+                        }
+                    }
+                    Err(err) => {
+                        self.self_improvement_settings_error = Some(err);
+                    }
+                }
+                cx.notify();
+            }
             BackendMsg::ProviderFailoverToast(_, event) => {
                 self.failover_toast = Some(FailoverToastState::from_event(event, now_epoch_ms()));
                 self.backend.refresh_provider_accounts();
@@ -7915,6 +8033,7 @@ impl DeskApp {
                         } else {
                             if matched_active_project {
                                 self.active_project_id = None;
+                                self.sync_self_improvement_project_scope();
                                 if self.last_workspace_mode == CenterMode::Project {
                                     self.last_workspace_mode = CenterMode::WorkspaceEmpty;
                                 }
@@ -7976,6 +8095,7 @@ impl DeskApp {
                 self.backend.refresh_provider_accounts();
                 self.backend.refresh_usage_limits();
                 self.backend.refresh_factory_settings();
+                self.backend.refresh_self_improvement_settings();
                 self.sync_sidebar_selection(cx);
                 cx.notify();
             }
@@ -8784,12 +8904,14 @@ impl DeskApp {
                 self.enter_workspace_empty(session_slot, cx);
             } else {
                 self.active_project_id = None;
+                self.sync_self_improvement_project_scope();
             }
         } else if self.active_project_id.is_none()
             && self.center_mode == CenterMode::Project
             && self.pending_removing_project_id.is_none()
         {
             self.active_project_id = self.projects.first().map(|p| p.id.clone());
+            self.sync_self_improvement_project_scope();
         }
 
         if let Some(active_sid) = self.active_session_id.clone()
@@ -9313,6 +9435,7 @@ impl DeskApp {
         cx: &mut Context<Self>,
     ) {
         self.active_project_id = Some(project_id);
+        self.sync_self_improvement_project_scope();
         self.center_mode = CenterMode::Project;
         self.last_workspace_mode = CenterMode::Project;
         self.project_tab = ProjectTab::TasksPr;
@@ -11227,11 +11350,10 @@ impl DeskApp {
         let settings = self.factory_settings.as_ref();
         let view_generation = self.quota_connection_generation.load(Ordering::Acquire);
         let enabled = settings.is_some_and(|s| s.enabled);
-        let lessons_auto_inject = settings.is_some_and(|s| s.lessons_auto_inject);
         let busy = self.factory_settings_busy || settings.is_none();
         let status_label = workflow_progress::factory_setting(settings);
-        let status_tone = StatusTone::Idle;
-        let status_badge = status_pill(palette, "●", status_label, status_tone);
+        let status_tone = workflow_progress::factory_setting_tone(settings);
+        let status_badge = status_pill(palette, "●", status_label, status_tone).flex_shrink_0();
 
         let (enable_bg, enable_fg) = primary_action_style(palette, !busy);
         let toggle_button = div()
@@ -11274,9 +11396,9 @@ impl DeskApp {
                 cx.notify();
             }))
             .child(if enabled {
-                "팩토리 끄기"
+                "다크 팩토리 끄기"
             } else {
-                "팩토리 켜기"
+                "다크 팩토리 켜기"
             });
 
         let mut card = div()
@@ -11310,14 +11432,17 @@ impl DeskApp {
                             .child(
                                 div()
                                     .flex()
+                                    .flex_wrap()
                                     .items_center()
                                     .gap(px(8.0))
                                     .child(
                                         div()
+                                            .flex_shrink_0()
+                                            .whitespace_nowrap()
                                             .text_size(px(13.0))
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(rgb(palette.text_primary))
-                                            .child("팩토리 및 리뷰 교훈"),
+                                            .child("다크 팩토리"),
                                     )
                                     .child(status_badge),
                             )
@@ -11325,86 +11450,11 @@ impl DeskApp {
                                 div()
                                     .text_size(px(11.5))
                                     .text_color(rgb(palette.text_tertiary))
-                                    .child("팩토리 사용 여부를 설정합니다. 이 설정은 자기 개선 작업의 실행 기록이 아닙니다."),
+                                    .child("프로젝트의 자율 작업(소프트웨어·다크 팩토리) 사용 여부를 설정합니다."),
                             ),
                     )
                     .child(toggle_button),
             );
-
-        if enabled {
-            let lessons_toggle = div()
-                .id("settings-toggle-lessons-inject")
-                .flex_shrink_0()
-                .px(px(11.0))
-                .py(px(4.5))
-                .rounded(px(radius::PILL))
-                .bg(if lessons_auto_inject {
-                    palette.tint_bg(palette.done)
-                } else {
-                    rgb(palette.surface_elevated)
-                })
-                .border_1()
-                .border_color(if lessons_auto_inject {
-                    palette.tint_border(palette.done)
-                } else {
-                    rgba(palette.border_strong)
-                })
-                .when(!busy, |d| {
-                    d.cursor_pointer()
-                        .hover(|s| s.shadow(palette.lift_2()))
-                        .active(|s| s.shadow(palette.lift_1()))
-                })
-                .when(busy, |d| d.opacity(0.6))
-                .text_size(px(11.0))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(if lessons_auto_inject {
-                    rgb(palette.done)
-                } else {
-                    rgb(palette.text_secondary)
-                })
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    if this.factory_settings_busy {
-                        return;
-                    }
-                    this.factory_settings_busy = this.backend.update_factory_settings(view_generation, None, Some(!lessons_auto_inject));
-                    this.factory_settings_error = None;
-                    cx.notify();
-                }))
-                .child(if lessons_auto_inject { "켜짐" } else { "꺼짐" });
-
-            card = card
-                .child(div().w_full().h(px(1.0)).bg(rgba(palette.line)))
-                .child(
-                    div()
-                        .w_full()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(12.0))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .flex()
-                                .flex_col()
-                                .gap(px(2.0))
-                                .child(
-                                    div()
-                                        .text_size(px(12.5))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(rgb(palette.text_primary))
-                                        .child("리뷰 교훈 자동 반영"),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(11.5))
-                                        .text_color(rgb(palette.text_tertiary))
-                                        .child("다음 작업에 리뷰 교훈을 반영할 수 있도록 허용합니다."),
-                                ),
-                        )
-                        .child(lessons_toggle),
-                );
-        }
 
         if let Some(err) = self.factory_settings_error.as_ref() {
             card = card.child(
@@ -11423,6 +11473,130 @@ impl DeskApp {
         }
 
         card
+    }
+
+    fn sync_self_improvement_project_scope(&mut self) {
+        let matches_active = match (
+            self.active_project_id.as_deref(),
+            self.self_improvement_project_state.as_ref(),
+        ) {
+            (Some(active), Some(state)) => state.project_id == active,
+            _ => false,
+        };
+        if !matches_active {
+            self.self_improvement_project_state = None;
+        }
+        if self
+            .self_improvement_settings
+            .as_ref()
+            .is_some_and(|s| s.enabled)
+            && let Some(pid) = self.active_project_id.clone()
+        {
+            self.backend.refresh_self_improvement_project(pid);
+        }
+    }
+
+    fn render_self_improvement_settings_card(
+        &self,
+        palette: &'static ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let settings = self.self_improvement_settings.as_ref();
+        let view_generation = self.quota_connection_generation.load(Ordering::Acquire);
+        let enabled = settings.is_some_and(|s| s.enabled);
+        let capture = settings.is_some_and(|s| s.capture_review_lessons);
+        let card = crate::ui_components::self_improvement::render_self_improvement_settings_card(
+            settings,
+            self.self_improvement_settings_busy,
+            self.self_improvement_settings_error.as_deref(),
+            palette,
+            cx.listener(move |this, _, _, cx| {
+                if this.self_improvement_settings_busy || this.self_improvement_settings.is_none() {
+                    return;
+                }
+                this.self_improvement_settings_busy = this.backend.update_self_improvement_settings(
+                    view_generation,
+                    Some(!enabled),
+                    None,
+                );
+                this.self_improvement_settings_error = None;
+                cx.notify();
+            }),
+            cx.listener(move |this, _, _, cx| {
+                if this.self_improvement_settings_busy {
+                    return;
+                }
+                this.self_improvement_settings_busy = this.backend.update_self_improvement_settings(
+                    view_generation,
+                    None,
+                    Some(!capture),
+                );
+                this.self_improvement_settings_error = None;
+                cx.notify();
+            }),
+        );
+
+        let mut wrapper = div()
+            .w_full()
+            .max_w(px(760.0))
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .gap(px(space::S3U))
+            .child(card);
+
+        if enabled
+            && let Some(active_pid) = self.active_project_id.as_deref()
+            && let Some(project_state) = self
+                .self_improvement_project_state
+                .as_ref()
+                .filter(|state| state.project_id == active_pid)
+        {
+            let backend_refresh = self.backend.clone();
+            let backend_dismiss = self.backend.clone();
+            let backend_copy = self.backend.clone();
+            let backend_forget = self.backend.clone();
+            let pid_refresh = project_state.project_id.clone();
+            let pid_dismiss = project_state.project_id.clone();
+            let pid_copy = project_state.project_id.clone();
+            let pid_forget = project_state.project_id.clone();
+            let actions = crate::ui_components::self_improvement::SelfImprovementSectionActions {
+                on_refresh: std::rc::Rc::new(move |_, _| {
+                    backend_refresh
+                        .refresh_self_improvement_proposals(view_generation, pid_refresh.clone());
+                }),
+                on_dismiss_proposal: std::rc::Rc::new(move |proposal_id, _, _| {
+                    backend_dismiss.dismiss_self_improvement_proposal(
+                        view_generation,
+                        pid_dismiss.clone(),
+                        proposal_id,
+                    );
+                }),
+                on_copy_draft: std::rc::Rc::new(move |proposal_id, _, _| {
+                    backend_copy.export_self_improvement_proposal(
+                        view_generation,
+                        pid_copy.clone(),
+                        proposal_id,
+                    );
+                }),
+                on_forget_lesson: std::rc::Rc::new(move |lesson_id, _, _| {
+                    backend_forget.forget_self_improvement_lesson(
+                        view_generation,
+                        pid_forget.clone(),
+                        lesson_id,
+                    );
+                }),
+            };
+            wrapper = wrapper.child(
+                crate::ui_components::self_improvement::render_self_improvement_project_section(
+                    project_state,
+                    palette,
+                    &actions,
+                ),
+            );
+        }
+
+        wrapper
     }
 
     fn render_settings_body(
@@ -12184,6 +12358,7 @@ impl DeskApp {
                     ),
             )
             .child(self.render_factory_settings_card(palette, cx))
+            .child(self.render_self_improvement_settings_card(palette, cx))
             .child(self.settings_pane.clone());
 
         settings_column = settings_column.child(self.mcp_marketplace_pane.clone());
@@ -12375,7 +12550,7 @@ impl DeskApp {
             }));
             center = div().flex_1().min_w_0().min_h_0().flex().flex_col().child(summary).child(center);
             if let Some(factory) = detail {
-                let panel = workflow_progress::detail(&progress, self.factory_settings.as_ref(), self.factory_stop.read(cx).state(), factory, palette, cx.listener(|this, _, _, cx| {
+                let panel = workflow_progress::detail(&progress, self.factory_settings.as_ref(), self.self_improvement_settings.as_ref(), self.factory_stop.read(cx).state(), factory, palette, cx.listener(|this, _, _, cx| {
                     this.workflow_drawer = WorkflowDrawer::Closed;
                     cx.notify();
                 }));

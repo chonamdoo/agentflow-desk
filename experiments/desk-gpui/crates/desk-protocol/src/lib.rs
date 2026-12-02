@@ -124,7 +124,10 @@ pub use bots::{
     PatchBotRoutineRequest, RoutineQuietHours, SplitAgentPreview, WalkthroughEdge,
     WalkthroughGraph, WalkthroughNode, WalkthroughResponse,
 };
-pub use client::{DeskClient, FactorySettings};
+pub use client::{
+    DeskClient, FactorySettings, SelfImprovementLesson, SelfImprovementProjectState,
+    SelfImprovementProposal, SelfImprovementProposalExport, SelfImprovementSettings,
+};
 pub use config::{AuthCredential, DeskConfig, SessionGate};
 pub use connectors::{
     BotChannelBinding, BotChannelBindingMode, ChannelAllowlistRule, ConnectorGateState,
@@ -190,8 +193,9 @@ pub use network::{
 };
 pub use ops_studios::{
     AutomationExportBundle, AutomationRecord, AutomationRunRecord, CreateAutomationRequest,
-    FactoryAdmitRequest, FactoryDigestRecord, FactoryItemRecord, FactoryLessonRecord,
-    FactoryLoopRecord, FactoryProjectState, FactoryScorecard, GitCommitRequest, GitCommitResponse,
+    FactoryAdmitRequest, FactoryAutonomyMode, FactoryDigestRecord, FactoryItemRecord,
+    FactoryLessonRecord, FactoryLoopRecord, FactoryProjectState, FactoryScorecard,
+    GitCommitRequest, GitCommitResponse,
     GitPushRequest, GitPushResponse, GithubConnectionStatus, GithubIssueRecord, GithubPrRecord,
     IncidentActionResponse, IncidentRecordEntry, IncidentsStoreResponse, ProjectAutomationSettings,
     ProjectVisionResponse, ScorecardParticipantRow, StartThinkSessionRequest,
