@@ -1600,6 +1600,7 @@ struct DeskApp {
     settings_providers: serde_json::Value,
     sessions_meta: HashMap<String, SessionModelMeta>,
     project_defaults: HashMap<String, ProjectDefaultModel>,
+    project_paths: HashMap<String, std::path::PathBuf>,
     af_workflow_defaults: HashMap<String, crate::af_workflow_codec::AfWorkflowModelDefault>,
     pending_new_task_project_slot: Arc<Mutex<Option<String>>>,
     pending_project_task_slot: PendingProjectTaskSlot,
@@ -2306,6 +2307,9 @@ impl DeskApp {
                     },
                 },
             );
+            let backend_for_room_send_opts = backend.clone();
+            let backend_for_room_halt_bot = backend.clone();
+            let backend_for_room_card_commit = backend.clone();
             pane.on_refresh_models = Some(Arc::new(move |pid| {
                 backend_for_bots_refresh_models.refresh_provider_models(pid);
             }));
@@ -2317,6 +2321,24 @@ impl DeskApp {
             }));
             pane.on_computer_stop = Some(Arc::new(move |bot_id| {
                 backend_for_bot_computer_stop.stop_bot_computer(bot_id);
+            }));
+            pane.on_send_room_message_options = Some(Arc::new(move |room_id, req| {
+                backend_for_room_send_opts.send_room_message_with_options(room_id, req);
+            }));
+            pane.on_halt_room_bot = Some(Arc::new(move |room_id, bot_id| {
+                backend_for_room_halt_bot.halt_room_bot(room_id, bot_id);
+            }));
+            pane.on_commit_room_card = Some(Arc::new(move |click| {
+                backend_for_room_card_commit.commit_room_card(
+                    click.room_id,
+                    click.card_id,
+                    desk_protocol::CommitRoomCardRequest {
+                        action_kind: click.action_kind.as_str().to_string(),
+                        option_id: click.option_id,
+                        params: click.params,
+                    },
+                    click.bot_id,
+                );
             }));
             pane
         });
@@ -3192,6 +3214,7 @@ impl DeskApp {
             provider_registry_slot,
             sessions_meta: HashMap::new(),
             project_defaults: HashMap::new(),
+            project_paths: HashMap::new(),
             af_workflow_defaults: HashMap::new(),
             pending_new_task_project_slot,
             pending_project_task_slot,
@@ -6288,6 +6311,105 @@ impl DeskApp {
                 }
                 cx.notify();
             }
+            BackendMsg::RoomCardCommitted {
+                card_id,
+                fallback_bot_id,
+                result,
+            } => {
+                self.bots_pane.update(cx, |pane, cx| {
+                    pane.mark_room_card_commit_finished(&card_id, cx);
+                });
+                match result {
+                    Ok(committed) => {
+                        let committed = *committed;
+                        if let Some(detail) = committed.detail {
+                            let item = room_summary_to_sidebar_item(&detail.room);
+                            self.task_pane.update(cx, |pane, cx| {
+                                if let Some(slot) =
+                                    pane.rooms.iter_mut().find(|r| r.room_id == item.room_id)
+                                {
+                                    *slot = item;
+                                } else {
+                                    pane.rooms.push(item);
+                                }
+                                cx.notify();
+                            });
+                            self.bots_pane.update(cx, |pane, cx| {
+                                pane.set_room_detail(detail, cx);
+                                pane.set_error(None, cx);
+                            });
+                        }
+                        match committed.committed_action.as_deref() {
+                            Some("start_coding_new_branch") => {
+                                let project_id = committed
+                                    .prefill
+                                    .as_ref()
+                                    .and_then(|v| v.get("projectId").and_then(|p| p.as_str()))
+                                    .map(str::to_string);
+                                self.begin_new_project_task(project_id, None, cx);
+                            }
+                            Some("create_new_project") => {
+                                let prefill_path = committed
+                                    .prefill
+                                    .as_ref()
+                                    .and_then(|v| {
+                                        v.get("localPath")
+                                            .or_else(|| v.get("path"))
+                                            .or_else(|| v.get("name"))
+                                            .or_else(|| v.get("slug"))
+                                            .and_then(|p| p.as_str())
+                                    })
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .map(str::to_string);
+                                self.show_add_project_modal = true;
+                                self.pending_add_project_focus = true;
+                                let mode = self.theme_mode;
+                                self.add_project_modal.update(cx, |m, cx| {
+                                    m.theme_mode = mode;
+                                    m.reset(cx);
+                                    if let Some(path) = prefill_path.as_deref() {
+                                        m.state.path_composer.replace_text_in_range(None, path);
+                                        cx.notify();
+                                    }
+                                });
+                            }
+                            Some("continue_with_bot") => {
+                                let target_bot = committed
+                                    .prefill
+                                    .as_ref()
+                                    .and_then(|v| v.get("botId").and_then(|b| b.as_str()))
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .map(str::to_string)
+                                    .or_else(|| {
+                                        committed
+                                            .committed_ref
+                                            .as_deref()
+                                            .map(str::trim)
+                                            .map(|s| s.strip_prefix("bot:").unwrap_or(s))
+                                            .filter(|s| !s.is_empty())
+                                            .map(str::to_string)
+                                    })
+                                    .or(fallback_bot_id);
+                                if let Some(bot_id) = target_bot {
+                                    let _ = self
+                                        .backend
+                                        .ui_tx
+                                        .try_send(BackendMsg::SelectBot(bot_id));
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    Err(err) => {
+                        self.bots_pane.update(cx, |pane, cx| {
+                            pane.set_error(Some(err), cx);
+                        });
+                    }
+                }
+                cx.notify();
+            }
             BackendMsg::RoomCreated(result) => {
                 match result {
                     Ok(room) => {
@@ -8594,6 +8716,7 @@ impl DeskApp {
         let mut session_roles = HashMap::new();
         let mut session_providers = HashMap::new();
         let mut project_defaults = HashMap::new();
+        let mut project_paths = HashMap::new();
 
         if let Some(snap) = &state.snapshot {
             let registry = snap.provider_registry();
@@ -8709,6 +8832,9 @@ impl DeskApp {
             active_projects.sort_by_key(|p| (!p.pinned, p.sort_order, p.name.clone()));
 
             for p in active_projects {
+                if !p.path.trim().is_empty() {
+                    project_paths.insert(p.id.clone(), std::path::PathBuf::from(p.path.trim()));
+                }
                 project_defaults.insert(
                     p.id.clone(),
                     ProjectDefaultModel {
@@ -9183,6 +9309,8 @@ impl DeskApp {
         }
         *self.session_providers_slot.lock().expect("session_providers") = session_providers;
         self.project_defaults = project_defaults;
+        self.project_paths = project_paths;
+        self.sync_pane_workspace_roots(cx);
         if let Some(active_sid) = self.active_session_id.clone() {
             let (repo_label, branch, worktree_path) =
                 self.resolve_workspace_context_for_session(&active_sid);
@@ -9446,7 +9574,36 @@ fn walkthrough_to_view(graph: WalkthroughGraph) -> BotWalkthroughView {
 }
 
 impl DeskApp {
+    fn sync_pane_workspace_roots(&self, cx: &mut Context<Self>) {
+        let project_workspace_root = self
+            .active_project_id
+            .as_deref()
+            .and_then(|pid| self.project_paths.get(pid))
+            .cloned();
+        let thread_workspace_root = self
+            .active_session_id
+            .as_deref()
+            .and_then(|sid| self.sessions_meta.get(sid))
+            .and_then(|meta| {
+                meta.worktree_path
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .or(Some(meta.cwd.as_str()))
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(std::path::PathBuf::from)
+            })
+            .or_else(|| project_workspace_root.clone());
+        self.thread_pane.update(cx, |pane, _| {
+            pane.workspace_root = thread_workspace_root;
+        });
+        self.bots_pane.update(cx, |pane, _| {
+            pane.workspace_root = project_workspace_root;
+        });
+    }
+
     fn sync_sidebar_selection(&self, cx: &mut Context<Self>) {
+        self.sync_pane_workspace_roots(cx);
         *self.workflow_target_project_slot.lock().expect("wf_proj") = self
             .active_project_id
             .clone()

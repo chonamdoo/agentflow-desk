@@ -14,9 +14,10 @@ use desk_protocol::{
     ComputerStatusDto, ExternalConnectorStatus, GenUiBlock, HostMode, McpPreviewServer,
     ProviderRegistry, QaJobState, QaPlatform, QaRequest, QaRequestState, QaVerdict,
     QuietRunAction, QuietRunWatcher, RecoveryDecision, RecoveryFailureKind, RecoveryPolicy,
-    RoomDetail, RoomMemberRef, RoomMessage, RoomMode, RoomProgressEvent, RoomSummary,
-    SessionLiveness, UntrustedWebSnippet, UpdateRoomRequest, WorkflowDefinitionRecord,
-    WorkflowDryRunResponse, WorkflowRunRecord, WorkflowRunStepsResponse, clean_bot_response,
+    RoomDetail, RoomMemberRef, RoomMessage, RoomMode, RoomProgressEvent, RoomSendMode, RoomSummary,
+    SendRoomMessageRequest, SessionLiveness, UntrustedWebSnippet, UpdateRoomRequest,
+    WorkflowDefinitionRecord, WorkflowDryRunResponse, WorkflowRunRecord, WorkflowRunStepsResponse,
+    clean_bot_response,
     extract_untrusted_web_snippets, is_broken_stream, project_bot_liveness, read_firing,
 };
 use gpui::{
@@ -41,7 +42,8 @@ use crate::composer::{
 use crate::connections_pane::connector_kind_label;
 use crate::genui_view::{
     GenUiCallbacks, GenUiChoiceHandler, GenUiRenderContext, GenUiToggleHandler,
-    parse_inline_a2ui_block, render_genui_block,
+    RoomActionProposalClick, RoomActionProposalClickHandler, RoomActionProposalRenderCtx,
+    parse_inline_a2ui_block, render_genui_block, render_room_action_proposal_card,
 };
 use crate::icons::{IconName, icon_svg};
 use crate::media_preview::{
@@ -59,17 +61,21 @@ use crate::qa_state::{
     latest_attempt_for_platform,
 };
 use crate::selectable_text::{
-    ChatTextSelection, ContextMenuTarget, SelectableText, SharedChatTextSelection,
-    context_menu_divider, context_menu_item, context_menu_section_label, excerpt_for_followup,
-    make_block_id, matches_chat_search, render_copy_chip, selection_highlight_color,
+    ChatTextSelection, ContextMenuTarget, SelectableLinkClickHandler, SelectableText,
+    SharedChatTextSelection, context_menu_divider, context_menu_item, context_menu_section_label,
+    excerpt_for_followup, make_block_id, matches_chat_search, render_copy_chip,
+    selection_highlight_color,
 };
 use crate::theme::{
     StatusBadgeSpec, StatusTone, ThemeMode, ThemePalette, amber_rimmed_card, danger_pill_colors,
     dashed_unfilled_pill, motion, primary_action_style, radius, spacing, status_badge, status_pill,
 };
 use crate::thread_pane::{
-    MessageBlock, StreamingMarkdownCache, THREAD_READING_MAX_WIDTH_PX, parse_message_blocks,
-    parse_streaming_message_blocks, render_composer_stop_button, render_inline_markdown,
+    MarkdownBlockStyle, MarkdownBlockTextCtx, MessageBlock, StreamingMarkdownCache,
+    THREAD_READING_MAX_WIDTH_PX, open_safe_markdown_link, parse_message_blocks,
+    parse_streaming_message_blocks, render_composer_stop_button,
+    render_inline_markdown_with_links, render_markdown_blockquote_block,
+    render_markdown_heading_block, render_markdown_list_block, render_markdown_table_block,
 };
 use crate::ui_components::{
     BotCallDisplayKind, BotCallToggleHandler, BotChatToolEventPayload, BotExecutionMode,
@@ -1247,11 +1253,18 @@ enum BotInlineA2UiAction {
         block_id: String,
         label: String,
     },
+    RoomSelectChoice {
+        room_id: String,
+        turn_seq: Option<i64>,
+        block_id: String,
+        label: String,
+    },
     Toggle {
         block_id: String,
         toggle_id: String,
         enabled: bool,
     },
+    CommitRoomActionCard(RoomActionProposalClick),
 }
 
 pub fn remove_bot_from_roster(
@@ -1270,6 +1283,9 @@ pub fn remove_bot_from_roster(
     }
     was_selected
 }
+
+pub type RoomSendOptionsHandler = Arc<dyn Fn(String, SendRoomMessageRequest) + Send + Sync>;
+pub type RoomHaltBotHandler = Arc<dyn Fn(String, Option<String>) + Send + Sync>;
 
 pub struct BotsPane {
     pub focus_handle: FocusHandle,
@@ -1309,6 +1325,8 @@ pub struct BotsPane {
     room_members_editor_open: bool,
     room_members_editor_room_id: Option<String>,
     room_members_draft_ids: Vec<String>,
+    room_send_mode: RoomSendMode,
+    committing_room_card_ids: HashSet<String>,
     selected_run_id: Option<String>,
     selected_node_id: Option<String>,
     dismissed_confirm_card_ids: Vec<String>,
@@ -1381,6 +1399,10 @@ pub struct BotsPane {
     pub on_computer_stop: Option<Arc<dyn Fn(String) + Send + Sync>>,
     computer_sessions_by_bot: HashMap<String, ActiveComputerSessionDto>,
     computer_action_in_flight: bool,
+    pub on_send_room_message_options: Option<RoomSendOptionsHandler>,
+    pub on_halt_room_bot: Option<RoomHaltBotHandler>,
+    pub on_commit_room_card: Option<RoomActionProposalClickHandler>,
+    pub workspace_root: Option<PathBuf>,
     streaming_md_cache: Arc<Mutex<StreamingMarkdownCache>>,
     pub layout_probe: Option<LayoutProbe>,
 }
@@ -1442,6 +1464,8 @@ impl BotsPane {
             room_members_editor_open: false,
             room_members_editor_room_id: None,
             room_members_draft_ids: Vec::new(),
+            room_send_mode: RoomSendMode::Steer,
+            committing_room_card_ids: HashSet::new(),
             selected_run_id: None,
             selected_node_id: None,
             dismissed_confirm_card_ids: Vec::new(),
@@ -1514,6 +1538,10 @@ impl BotsPane {
             on_computer_stop: None,
             computer_sessions_by_bot: HashMap::new(),
             computer_action_in_flight: false,
+            on_send_room_message_options: None,
+            on_halt_room_bot: None,
+            on_commit_room_card: None,
+            workspace_root: None,
             streaming_md_cache: Arc::new(Mutex::new(StreamingMarkdownCache::default())),
             layout_probe: None,
         }
@@ -2902,6 +2930,32 @@ impl BotsPane {
                 (self.callbacks.on_run_prompt)(bot_id, label);
                 cx.notify();
             }
+            BotInlineA2UiAction::RoomSelectChoice {
+                room_id,
+                turn_seq,
+                block_id,
+                label,
+            } => {
+                if self.is_input_disabled() || label.trim().is_empty() {
+                    return;
+                }
+                self.submitted_inline_a2ui_labels
+                    .insert(block_id.clone(), label.clone());
+                self.last_inline_a2ui_submit = Some(block_id);
+                self.pending_scroll_to_bottom = true;
+                self.scroll_chat_to_bottom();
+                self.dispatch_room_message(
+                    room_id,
+                    SendRoomMessageRequest {
+                        content: label,
+                        sender_bot_id: None,
+                        turn_seq,
+                        send_mode: None,
+                        resume: None,
+                    },
+                );
+                cx.notify();
+            }
             BotInlineA2UiAction::Toggle {
                 block_id,
                 toggle_id,
@@ -2913,7 +2967,66 @@ impl BotsPane {
                     .insert(toggle_id, enabled);
                 cx.notify();
             }
+            BotInlineA2UiAction::CommitRoomActionCard(click) => {
+                if !self.connected
+                    || self.host_mode != HostMode::Normal
+                    || self.estop_active
+                    || self.busy
+                    || self.committing_room_card_ids.contains(&click.card_id)
+                {
+                    return;
+                }
+                self.committing_room_card_ids.insert(click.card_id.clone());
+                if let Some(handler) = self.on_commit_room_card.clone() {
+                    handler(click);
+                } else {
+                    self.committing_room_card_ids.remove(&click.card_id);
+                }
+                cx.notify();
+            }
         }
+    }
+
+    pub fn mark_room_card_commit_finished(&mut self, card_id: &str, cx: &mut Context<Self>) {
+        if self.committing_room_card_ids.remove(card_id) {
+            cx.notify();
+        }
+    }
+
+    fn dispatch_room_message(&self, room_id: String, req: SendRoomMessageRequest) {
+        if let Some(handler) = self.on_send_room_message_options.as_ref() {
+            handler(room_id, req);
+        } else {
+            (self.callbacks.on_send_room_message)(room_id, req.content, req.turn_seq);
+        }
+    }
+
+    fn dispatch_halt_room(&self, room_id: String, bot_id: Option<String>) {
+        if let Some(handler) = self.on_halt_room_bot.as_ref() {
+            handler(room_id, bot_id);
+        } else {
+            (self.callbacks.on_halt_room)(room_id);
+        }
+    }
+
+    fn resume_halted_room(&mut self, room: &RoomSummary, cx: &mut Context<Self>) {
+        if !self.connected || self.host_mode != HostMode::Normal || self.estop_active || self.busy {
+            return;
+        }
+        self.error_message = None;
+        self.pending_scroll_to_bottom = true;
+        self.scroll_chat_to_bottom();
+        self.dispatch_room_message(
+            room.room_id.clone(),
+            SendRoomMessageRequest {
+                content: "다시 이어서 실행해 주세요.".to_string(),
+                sender_bot_id: None,
+                turn_seq: Some(room.turn_seq),
+                send_mode: None,
+                resume: Some(true),
+            },
+        );
+        cx.notify();
     }
 
     fn effective_bot_model_selection(&self, bot_id: &str) -> Option<ModelSelection> {
@@ -3776,8 +3889,14 @@ impl BotsPane {
             return;
         }
         if let Some((room, _)) = self.active_room_and_messages() {
+            let is_running = room_state_is_running(&room.state)
+                || self
+                    .room_progress_by_room
+                    .get(&room.room_id)
+                    .is_some_and(|m| m.values().any(|s| !s.finished));
             let room_id = room.room_id.clone();
-            let turn_seq = Some(room.turn_seq);
+            let send_mode = is_running.then_some(self.room_send_mode);
+            let turn_seq = if is_running { None } else { Some(room.turn_seq) };
             let raw = self.composer.take_for_send().unwrap_or_default();
             let attachments = std::mem::take(&mut self.pending_attachments);
             let Some(outgoing) = compose_prompt_with_attachments(&raw, &attachments) else {
@@ -3788,7 +3907,16 @@ impl BotsPane {
             self.error_message = None;
             self.pending_scroll_to_bottom = true;
             self.scroll_chat_to_bottom();
-            (self.callbacks.on_send_room_message)(room_id, outgoing, turn_seq);
+            self.dispatch_room_message(
+                room_id,
+                SendRoomMessageRequest {
+                    content: outgoing,
+                    sender_bot_id: None,
+                    turn_seq,
+                    send_mode,
+                    resume: None,
+                },
+            );
             cx.notify();
             return;
         }
@@ -5959,6 +6087,7 @@ impl BotsPane {
                     &self.inline_a2ui_tx,
                     &self.callbacks.on_open_image_preview,
                     &self.callbacks.on_open_loopback_url,
+                    self.workspace_root.as_deref(),
                     &self.streaming_md_cache,
                     self.layout_probe.as_ref(),
                     cx,
@@ -6982,6 +7111,22 @@ impl BotsPane {
                     )
                 };
 
+            let per_bot_stop = if visual_state.is_active_turn() {
+                let stop_room_id = room.room_id.clone();
+                let stop_bot_id = bot_id.clone();
+                let on_halt_bot = self.on_halt_room_bot.clone();
+                let on_halt_fallback = self.callbacks.on_halt_room.clone();
+                Some(Arc::new(move |_cx: &mut gpui::App| {
+                    if let Some(handler) = on_halt_bot.as_ref() {
+                        handler(stop_room_id.clone(), Some(stop_bot_id.clone()));
+                    } else {
+                        on_halt_fallback(stop_room_id.clone());
+                    }
+                }) as crate::working_card::WorkingActionHandler)
+            } else {
+                None
+            };
+
             entries.push(WorkingRoomEntry {
                 card: WorkingCardData {
                     id: format!("room-{}-{}", room.room_id, bot_id),
@@ -7001,13 +7146,17 @@ impl BotsPane {
                     details_expanded: false,
                     waiting_in_room,
                 },
-                callbacks: WorkingCardCallbacks::default(),
+                callbacks: WorkingCardCallbacks {
+                    on_stop: per_bot_stop,
+                    ..WorkingCardCallbacks::default()
+                },
             });
         }
 
         if entries.is_empty() {
             return None;
         }
+        let on_halt_bot = self.on_halt_room_bot.clone();
         let on_halt = self.callbacks.on_halt_room.clone();
         let halt_room_id = room.room_id.clone();
         Some(WorkingRoomData {
@@ -7015,7 +7164,11 @@ impl BotsPane {
             room_name: format!("그룹 대화 · {}", room.name),
             entries,
             on_stop_all: Some(Arc::new(move |_| {
-                on_halt(halt_room_id.clone());
+                if let Some(handler) = on_halt_bot.as_ref() {
+                    handler(halt_room_id.clone(), None);
+                } else {
+                    on_halt(halt_room_id.clone());
+                }
             })),
         })
     }
@@ -7062,9 +7215,16 @@ impl BotsPane {
             state_upper.as_str(),
             "HALTED_LOOP" | "HALTED" | "HALTED_BUDGET" | "STOPPED" | "PAUSED" | "ESTOPPED"
         );
+        let is_awaiting_owner = room.is_awaiting_owner()
+            || room
+                .owner_cards
+                .iter()
+                .any(|c| c.kind == "ask_owner" && c.is_pending());
         let is_archived = state_upper == "ARCHIVED";
         let room_status_tone = if is_room_stopped {
             StatusTone::Failed
+        } else if is_awaiting_owner {
+            StatusTone::Needs
         } else if is_archived {
             StatusTone::Idle
         } else {
@@ -7108,8 +7268,22 @@ impl BotsPane {
             header_badges = header_badges.child(status_pill(
                 palette,
                 "⊘",
-                "HALTED_LOOP · 반복 멈춤",
+                "반복 멈춤",
                 StatusTone::Failed,
+            ));
+        } else if room.is_halted_budget() {
+            header_badges = header_badges.child(status_pill(
+                palette,
+                "⊘",
+                "한도 멈춤",
+                StatusTone::Failed,
+            ));
+        } else if is_awaiting_owner {
+            header_badges = header_badges.child(status_pill(
+                palette,
+                "?",
+                "확인 대기",
+                StatusTone::Needs,
             ));
         } else if is_completed {
             header_badges = header_badges.child(status_pill(
@@ -7124,6 +7298,18 @@ impl BotsPane {
                 "▣",
                 room.state.clone(),
                 room_status_tone,
+            ));
+        }
+
+        if let Some((budget_label, budget_tone)) = format_room_token_budget_pill(
+            room.active_chain_tokens_used,
+            room.active_chain_token_budget,
+        ) {
+            header_badges = header_badges.child(status_pill(
+                palette,
+                "◎",
+                budget_label,
+                budget_tone,
             ));
         }
 
@@ -7337,6 +7523,8 @@ impl BotsPane {
             if is_turn_owner {
                 pill = pill.child(
                     div()
+                        .flex_shrink_0()
+                        .whitespace_nowrap()
                         .text_size(px(10.5))
                         .text_color(rgb(if is_speaking {
                             palette.running
@@ -7344,6 +7532,33 @@ impl BotsPane {
                             palette.ember
                         }))
                         .child(if is_speaking { "응답 중" } else { "차례" }),
+                );
+            }
+            if is_speaking && self.connected {
+                let stop_room_id = room.room_id.clone();
+                let stop_bot_id = bot_id.clone();
+                pill = pill.child(
+                    div()
+                        .id(("room-member-stop-btn", idx))
+                        .flex_shrink_0()
+                        .whitespace_nowrap()
+                        .px(px(6.0))
+                        .py(px(1.5))
+                        .rounded(px(radius::PILL))
+                        .bg(danger_bg)
+                        .border_1()
+                        .border_color(danger_border)
+                        .text_size(px(10.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(danger_fg)
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, _, _| {
+                            this.dispatch_halt_room(
+                                stop_room_id.clone(),
+                                Some(stop_bot_id.clone()),
+                            );
+                        }))
+                        .child("멈춤"),
                 );
             }
             member_pills = member_pills.child(pill);
@@ -7606,7 +7821,7 @@ impl BotsPane {
                 })
             });
 
-        if messages.is_empty() && room_qas.is_empty() {
+        if messages.is_empty() && room_qas.is_empty() && room.owner_cards.is_empty() {
             feed_inner = feed_inner.child(
                 div()
                     .w_full()
@@ -7624,6 +7839,16 @@ impl BotsPane {
         let scoped_mentions = scope_mention_candidates_for_room(&self.mention_candidates, Some(room));
         let scoped_mention_names: Vec<&str> =
             scoped_mentions.iter().map(|c| c.mention_name()).collect();
+        let link_open_loopback = Some(self.callbacks.on_open_loopback_url.clone());
+        let link_workspace_root = self.workspace_root.clone();
+        let room_link_handler: SelectableLinkClickHandler = Arc::new(move |target, _window, cx| {
+            open_safe_markdown_link(
+                target,
+                link_workspace_root.as_deref(),
+                link_open_loopback.as_ref(),
+                cx,
+            );
+        });
 
         for (ix, msg) in messages.iter().enumerate() {
             let is_user = msg.is_user_sender();
@@ -7675,7 +7900,7 @@ impl BotsPane {
                     } else {
                         rgb(palette.fg)
                     })
-                    .child(sender_label),
+                    .child(sender_label.clone()),
             );
             if !is_user {
                 let model_badge = format_bot_model_badge(
@@ -7692,26 +7917,34 @@ impl BotsPane {
                     meta_row = meta_row.child(render_bot_model_badge(&badge, palette));
                 }
             }
-            if let Some(hop) = msg.hop {
-                meta_row = meta_row.child(status_pill(
-                    palette,
-                    "#",
-                    format!("hop {hop}"),
-                    StatusTone::Idle,
-                ));
-            }
-            if let Some(handoff_id) = msg.handoff_to.as_deref() {
+            let handoff_chip = msg.handoff_to.as_deref().map(|handoff_id| {
                 let target_title = self
                     .bots
                     .iter()
                     .find(|b| b.bot_id == handoff_id)
                     .map(|b| display_bot_title(b).to_string())
                     .unwrap_or_else(|| handoff_id.to_string());
+                format_room_handoff_chip_label(
+                    &sender_label,
+                    &target_title,
+                    msg.handoff_summary.as_deref(),
+                    msg.hop,
+                    room.effective_max_hops(),
+                )
+            });
+            if let Some(chip_label) = handoff_chip.as_ref() {
                 meta_row = meta_row.child(status_pill(
                     palette,
-                    "→",
-                    format!("넘김: {target_title}"),
+                    "⇄",
+                    chip_label.clone(),
                     StatusTone::Running,
+                ));
+            } else if let Some(hop) = msg.hop {
+                meta_row = meta_row.child(status_pill(
+                    palette,
+                    "#",
+                    format!("단계 {hop}/{}", room.effective_max_hops()),
+                    StatusTone::Idle,
                 ));
             }
             if msg.status.as_deref() == Some("failed") {
@@ -7723,6 +7956,7 @@ impl BotsPane {
                 ));
             }
 
+            let has_later_user_message = messages[ix + 1..].iter().any(RoomMessage::is_user_sender);
             let has_mentions = is_user
                 && parse_mention_segments(&msg.content, &scoped_mention_names)
                     .iter()
@@ -7730,18 +7964,44 @@ impl BotsPane {
             let body_elem = if has_mentions {
                 render_user_message_with_mentions(&msg.content, &scoped_mentions, palette)
                     .into_any_element()
-            } else {
-                render_selectable_markdown_blocks(
-                    ix,
-                    5,
-                    &msg.content,
+            } else if is_user {
+                render_selectable_markdown_blocks(&SelectableMarkdownParams {
+                    card_ix: ix,
+                    section: 2,
+                    content: &msg.content,
                     palette,
-                    rgb(palette.fg),
-                    rgb(palette.s2),
-                    self.text_selection.clone(),
-                    self.focus_handle.clone(),
-                )
+                    base_color: rgb(palette.fg),
+                    code_bg: rgb(palette.s3),
+                    selection: self.text_selection.clone(),
+                    focus_handle: self.focus_handle.clone(),
+                    on_click_link: Some(room_link_handler.clone()),
+                })
                 .into_any_element()
+            } else {
+                let room_md_params = RoomAssistantMarkdownParams {
+                    card_ix: ix,
+                    section: 2,
+                    room_id: Some(room.room_id.as_str()),
+                    room_turn_seq: Some(room.turn_seq),
+                    bot_id: msg.sender_bot_id.as_deref().unwrap_or(&room.room_id),
+                    bot_title: &sender_label,
+                    message_id: &msg.message_id,
+                    is_streaming_msg: false,
+                    has_later_user_message,
+                    can_submit_a2ui: !disabled,
+                    content: &msg.content,
+                    palette,
+                    base_color: rgb(palette.fg),
+                    code_bg: rgb(palette.s2),
+                    selection: self.text_selection.clone(),
+                    focus_handle: self.focus_handle.clone(),
+                    submitted_a2ui_labels: &self.submitted_inline_a2ui_labels,
+                    toggle_overrides: &self.inline_a2ui_toggle_overrides,
+                    a2ui_tx: &self.inline_a2ui_tx,
+                    streaming_md_cache: &self.streaming_md_cache,
+                    on_click_link: Some(room_link_handler.clone()),
+                };
+                render_assistant_markdown_blocks_with_params(&room_md_params).into_any_element()
             };
 
             let room_media = extract_chat_media_references(&msg.content);
@@ -7771,11 +8031,12 @@ impl BotsPane {
                 .id(("room-msg", ix))
                 .child(meta_row);
 
-            if let Some(summary) = msg
-                .handoff_summary
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
+            if handoff_chip.is_none()
+                && let Some(summary) = msg
+                    .handoff_summary
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
             {
                 room_card = room_card.child(
                     div()
@@ -7873,6 +8134,251 @@ impl BotsPane {
             ));
         }
 
+        let now_epoch_ms = chrono::Utc::now().timestamp_millis();
+        let can_interact_cards = self.connected && !gate_blocked;
+        let has_halted_card = room
+            .owner_cards
+            .iter()
+            .any(|c| matches!(c.kind.as_str(), "halted_loop" | "halted_budget"));
+
+        for (card_ix, owner_card) in room.owner_cards.iter().enumerate() {
+            let bot_title = owner_card
+                .bot_id
+                .as_deref()
+                .and_then(|bid| self.bots.iter().find(|b| b.bot_id == bid))
+                .map(|b| display_bot_title(b).to_string())
+                .or_else(|| owner_card.bot_id.clone())
+                .unwrap_or_else(|| room.name.clone());
+
+            match owner_card.kind.as_str() {
+                "ask_owner" => {
+                    let question = owner_card
+                        .prompt
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| {
+                            let r = owner_card.reason.trim();
+                            (!r.is_empty()).then_some(r)
+                        })
+                        .unwrap_or("확인이 필요한 질문이 있습니다. 아래 입력창에 답변해 주세요.");
+                    let card_el = amber_rimmed_card(palette)
+                        .id(("room-owner-ask", card_ix))
+                        .w_full()
+                        .px(px(16.0))
+                        .py(px(12.0))
+                        .flex()
+                        .flex_col()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .w_full()
+                                .flex()
+                                .items_center()
+                                .flex_wrap()
+                                .gap(px(8.0))
+                                .child(status_pill(palette, "?", "확인 필요", StatusTone::Needs))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(120.0))
+                                        .text_size(px(12.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(palette.fg))
+                                        .child(format!("{bot_title}의 확인 요청")),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .min_w(px(120.0))
+                                .text_size(px(13.0))
+                                .line_height(px(19.0))
+                                .text_color(rgb(palette.fg))
+                                .child(render_selectable_markdown_blocks(
+                                    &SelectableMarkdownParams {
+                                        card_ix: messages.len() + card_ix,
+                                        section: 3,
+                                        content: question,
+                                        palette,
+                                        base_color: rgb(palette.fg),
+                                        code_bg: rgb(palette.s2),
+                                        selection: self.text_selection.clone(),
+                                        focus_handle: self.focus_handle.clone(),
+                                        on_click_link: Some(room_link_handler.clone()),
+                                    },
+                                )),
+                        );
+                    feed_inner = feed_inner.child(card_el);
+                }
+                "halted_loop" | "halted_budget" => {
+                    let is_budget = owner_card.kind == "halted_budget";
+                    let badge_label = if is_budget { "한도 멈춤" } else { "반복 멈춤" };
+                    let detail = owner_card
+                        .prompt
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| {
+                            let r = owner_card.reason.trim();
+                            (!r.is_empty()).then_some(r)
+                        })
+                        .unwrap_or(if is_budget {
+                            "토큰 한도에 도달해 일시 멈췄습니다."
+                        } else {
+                            "반복 흐름 보호를 위해 일시 멈췄습니다."
+                        });
+                    let (resume_bg, resume_fg) = primary_action_style(palette, can_interact_cards);
+                    let room_for_resume = room.clone();
+                    let halt_card = div()
+                        .id(("room-owner-halted", card_ix))
+                        .flex_shrink_0()
+                        .w_full()
+                        .px(px(16.0))
+                        .py(px(12.0))
+                        .rounded(px(radius::LG))
+                        .bg(rgb(palette.s1))
+                        .border_1()
+                        .border_color(danger_border)
+                        .flex()
+                        .flex_col()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .w_full()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .flex_wrap()
+                                .gap(px(8.0))
+                                .child(status_pill(palette, "⊘", badge_label, StatusTone::Failed))
+                                .child(
+                                    div()
+                                        .id(("room-owner-resume-btn", card_ix))
+                                        .flex_shrink_0()
+                                        .whitespace_nowrap()
+                                        .px(px(12.0))
+                                        .py(px(5.5))
+                                        .rounded(px(radius::MD))
+                                        .bg(resume_bg)
+                                        .text_size(px(12.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(resume_fg)
+                                        .when(can_interact_cards, |d| {
+                                            d.cursor_pointer().on_click(cx.listener(
+                                                move |this, _, _, cx| {
+                                                    this.resume_halted_room(&room_for_resume, cx);
+                                                },
+                                            ))
+                                        })
+                                        .child("다시 이어서 실행"),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .min_w(px(120.0))
+                                .text_size(px(12.5))
+                                .line_height(px(18.5))
+                                .text_color(rgb(palette.fg2))
+                                .child(detail.to_string()),
+                        );
+                    feed_inner = feed_inner.child(halt_card);
+                }
+                "action_proposal" => {
+                    let tx = self.inline_a2ui_tx.clone();
+                    let on_select: RoomActionProposalClickHandler = Arc::new(move |click| {
+                        let _ = tx.try_send(BotInlineA2UiAction::CommitRoomActionCard(click));
+                    });
+                    let proposal_ctx = RoomActionProposalRenderCtx {
+                        card_ix,
+                        bot_name: &bot_title,
+                        now_ms: now_epoch_ms,
+                        in_flight: self.committing_room_card_ids.contains(&owner_card.card_id),
+                        enabled: can_interact_cards,
+                        palette,
+                        on_select: Some(on_select),
+                    };
+                    feed_inner = feed_inner
+                        .child(render_room_action_proposal_card(owner_card, &proposal_ctx));
+                }
+                _ => {}
+            }
+        }
+
+        if room.is_halted_resumable() && !has_halted_card {
+            let badge_label = if room.is_halted_budget() {
+                "한도 멈춤"
+            } else {
+                "반복 멈춤"
+            };
+            let (resume_bg, resume_fg) = primary_action_style(palette, can_interact_cards);
+            let room_for_resume = room.clone();
+            feed_inner = feed_inner.child(
+                div()
+                    .id("room-halted-fallback-resume")
+                    .flex_shrink_0()
+                    .w_full()
+                    .px(px(16.0))
+                    .py(px(12.0))
+                    .rounded(px(radius::LG))
+                    .bg(rgb(palette.s1))
+                    .border_1()
+                    .border_color(danger_border)
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .flex_wrap()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(160.0))
+                            .flex()
+                            .items_center()
+                            .flex_wrap()
+                            .gap(px(8.0))
+                            .child(status_pill(palette, "⊘", badge_label, StatusTone::Failed))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(120.0))
+                                    .text_size(px(12.5))
+                                    .text_color(rgb(palette.fg2))
+                                    .child(
+                                        room.halt_reason
+                                            .as_deref()
+                                            .map(str::trim)
+                                            .filter(|s| !s.is_empty())
+                                            .unwrap_or("대화가 일시 멈췄습니다. 원하면 이어서 실행할 수 있습니다.")
+                                            .to_string(),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("room-halted-fallback-resume-btn")
+                            .flex_shrink_0()
+                            .whitespace_nowrap()
+                            .px(px(12.0))
+                            .py(px(5.5))
+                            .rounded(px(radius::MD))
+                            .bg(resume_bg)
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(resume_fg)
+                            .when(can_interact_cards, |d| {
+                                d.cursor_pointer().on_click(cx.listener(
+                                    move |this, _, _, cx| {
+                                        this.resume_halted_room(&room_for_resume, cx);
+                                    },
+                                ))
+                            })
+                            .child("다시 이어서 실행"),
+                    ),
+            );
+        }
+
         for (ix, req) in room_qas.iter().enumerate() {
             feed_inner = feed_inner.child(self.render_bot_qa_card(
                 ("room-inline-qa", ix),
@@ -7922,7 +8428,6 @@ impl BotsPane {
             .child(
                 div()
                     .w_full()
-                    .min_w_0()
                     .px(px(4.0))
                     .pt(px(4.0))
                     .child(BotsComposerInputHook {
@@ -7962,15 +8467,106 @@ impl BotsPane {
                             }
                         })
                     })
-                    .child(
-                        div()
+                    .child({
+                        let mut hint_col = div()
                             .flex_1()
                             .min_w(px(160.0))
                             .max_w_full()
-                            .text_size(px(11.0))
-                            .text_color(rgb(palette.fg3))
-                            .child("@봇이름 으로 1명만 지정 · 멘션 없이 보내면 순서대로 협업"),
-                    )
+                            .flex()
+                            .items_center()
+                            .flex_wrap()
+                            .gap(px(6.0));
+                        if is_running {
+                            let steer_active = self.room_send_mode == RoomSendMode::Steer;
+                            let stop_send_active = self.room_send_mode == RoomSendMode::StopAndSend;
+                            hint_col = hint_col
+                                .child(
+                                    div()
+                                        .id("room-send-mode-steer")
+                                        .flex_shrink_0()
+                                        .whitespace_nowrap()
+                                        .px(px(9.0))
+                                        .py(px(4.0))
+                                        .rounded(px(radius::PILL))
+                                        .bg(if steer_active {
+                                            palette.tint_bg(palette.running)
+                                        } else {
+                                            rgb(palette.s2)
+                                        })
+                                        .border_1()
+                                        .border_color(if steer_active {
+                                            palette.tint_border(palette.running)
+                                        } else {
+                                            rgba(palette.line2)
+                                        })
+                                        .text_size(px(11.0))
+                                        .font_weight(if steer_active {
+                                            FontWeight::SEMIBOLD
+                                        } else {
+                                            FontWeight::MEDIUM
+                                        })
+                                        .text_color(if steer_active {
+                                            rgb(palette.fg)
+                                        } else {
+                                            rgb(palette.fg3)
+                                        })
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.room_send_mode = RoomSendMode::Steer;
+                                            cx.notify();
+                                        }))
+                                        .child("현재 턴 뒤 반영"),
+                                )
+                                .child(
+                                    div()
+                                        .id("room-send-mode-stop-and-send")
+                                        .flex_shrink_0()
+                                        .whitespace_nowrap()
+                                        .px(px(9.0))
+                                        .py(px(4.0))
+                                        .rounded(px(radius::PILL))
+                                        .bg(if stop_send_active {
+                                            danger_bg
+                                        } else {
+                                            rgb(palette.s2)
+                                        })
+                                        .border_1()
+                                        .border_color(if stop_send_active {
+                                            danger_border
+                                        } else {
+                                            rgba(palette.line2)
+                                        })
+                                        .text_size(px(11.0))
+                                        .font_weight(if stop_send_active {
+                                            FontWeight::SEMIBOLD
+                                        } else {
+                                            FontWeight::MEDIUM
+                                        })
+                                        .text_color(if stop_send_active {
+                                            danger_fg
+                                        } else {
+                                            rgb(palette.fg3)
+                                        })
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.room_send_mode = RoomSendMode::StopAndSend;
+                                            cx.notify();
+                                        }))
+                                        .child("멈추고 새 지시"),
+                                );
+                        } else {
+                            hint_col = hint_col.child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(160.0))
+                                    .max_w_full()
+                                    .text_size(px(11.0))
+                                    .text_color(rgb(palette.fg3))
+                                    .child("@봇이름 으로 1명만 지정 · 멘션 없이 보내면 순서대로 협업"),
+                            );
+                        }
+                        hint_col
+                    })
                     .child(
                         div()
                             .id("room-submit-btn")
@@ -11582,18 +12178,45 @@ fn render_bot_avatar(
     render_resolved_bot_avatar(&resolved, palette, Some(pip_hex), size_px, ground_hex)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn render_selectable_markdown_blocks(
+struct RoomAssistantMarkdownParams<'a> {
     card_ix: usize,
     section: u8,
-    content: &str,
+    room_id: Option<&'a str>,
+    room_turn_seq: Option<i64>,
+    bot_id: &'a str,
+    bot_title: &'a str,
+    message_id: &'a str,
+    is_streaming_msg: bool,
+    has_later_user_message: bool,
+    can_submit_a2ui: bool,
+    content: &'a str,
     palette: &'static ThemePalette,
     base_color: gpui::Rgba,
     code_bg: gpui::Rgba,
     selection: SharedChatTextSelection,
     focus_handle: FocusHandle,
-) -> gpui::Div {
-    let blocks = parse_message_blocks(content);
+    submitted_a2ui_labels: &'a HashMap<String, String>,
+    toggle_overrides: &'a HashMap<String, HashMap<String, bool>>,
+    a2ui_tx: &'a async_channel::Sender<BotInlineA2UiAction>,
+    streaming_md_cache: &'a Arc<Mutex<StreamingMarkdownCache>>,
+    on_click_link: Option<SelectableLinkClickHandler>,
+}
+
+struct SelectableMarkdownParams<'a> {
+    card_ix: usize,
+    section: u8,
+    content: &'a str,
+    palette: &'static ThemePalette,
+    base_color: gpui::Rgba,
+    code_bg: gpui::Rgba,
+    selection: SharedChatTextSelection,
+    focus_handle: FocusHandle,
+    on_click_link: Option<SelectableLinkClickHandler>,
+}
+
+fn render_selectable_markdown_blocks(params: &SelectableMarkdownParams<'_>) -> gpui::Div {
+    let blocks = parse_message_blocks(params.content);
+    let palette = params.palette;
     let mut container = div()
         .w_full()
         .min_w_0()
@@ -11601,39 +12224,96 @@ fn render_selectable_markdown_blocks(
         .flex()
         .flex_col()
         .gap(px(8.0));
+    let md_style = MarkdownBlockStyle {
+        palette,
+        base_color: params.base_color,
+        code_bg: params.code_bg,
+        text_size_px: 13.0,
+        line_height_px: 20.0,
+    };
+    let md_ctx = MarkdownBlockTextCtx {
+        card_ix: params.card_ix,
+        section: params.section,
+        next_block_seq: MarkdownBlockTextCtx::new_counter(),
+        selection: params.selection.clone(),
+        focus_handle: params.focus_handle.clone(),
+        on_click_link: params.on_click_link.clone(),
+    };
 
     if blocks.is_empty() {
+        let (styled, links) = render_inline_markdown_with_links(
+            params.content,
+            palette,
+            params.base_color,
+            params.code_bg,
+        );
         return container.child(
-            div()
-                .w_full()
-                .min_w_0()
-                .max_w_full()
-                .child(SelectableText::new(
-                    make_block_id(card_ix, section, 0),
-                    render_inline_markdown(content, palette, base_color, code_bg),
-                    selection,
-                    focus_handle,
+            div().w_full().min_w_0().max_w_full().child(
+                SelectableText::new(
+                    md_ctx.next_block_id(),
+                    styled,
+                    params.selection.clone(),
+                    params.focus_handle.clone(),
                     palette.mode,
-                )),
+                )
+                .with_links(links, params.on_click_link.clone()),
+            ),
         );
     }
 
     for (b_ix, block) in blocks.into_iter().enumerate() {
         match block {
             MessageBlock::Prose(prose) => {
-                container = container.child(
-                    div()
-                        .w_full()
-                        .min_w_0()
-                        .max_w_full()
-                        .child(SelectableText::new(
-                            make_block_id(card_ix, section, b_ix),
-                            render_inline_markdown(&prose, palette, base_color, code_bg),
-                            selection.clone(),
-                            focus_handle.clone(),
-                            palette.mode,
-                        )),
+                let (styled, links) = render_inline_markdown_with_links(
+                    &prose,
+                    palette,
+                    params.base_color,
+                    params.code_bg,
                 );
+                container = container.child(
+                    div().w_full().min_w_0().max_w_full().child(
+                        SelectableText::new(
+                            md_ctx.next_block_id(),
+                            styled,
+                            params.selection.clone(),
+                            params.focus_handle.clone(),
+                            palette.mode,
+                        )
+                        .with_links(links, params.on_click_link.clone()),
+                    ),
+                );
+            }
+            MessageBlock::Heading { level, text } => {
+                container = container.child(render_markdown_heading_block(
+                    level,
+                    &text,
+                    md_style,
+                    Some(&md_ctx),
+                ));
+            }
+            MessageBlock::BulletList { ordered, items } => {
+                container = container.child(render_markdown_list_block(
+                    ordered,
+                    &items,
+                    md_style,
+                    Some(&md_ctx),
+                ));
+            }
+            MessageBlock::Blockquote(quote) => {
+                container = container.child(render_markdown_blockquote_block(
+                    &quote,
+                    md_style,
+                    Some(&md_ctx),
+                ));
+            }
+            MessageBlock::Table { headers, rows } => {
+                container = container.child(render_markdown_table_block(
+                    ("bots-md-table", params.card_ix * 1000 + b_ix),
+                    &headers,
+                    &rows,
+                    md_style,
+                    Some(&md_ctx),
+                ));
             }
             MessageBlock::Code {
                 lang,
@@ -11684,10 +12364,10 @@ fn render_selectable_markdown_blocks(
                         .line_height(px(18.5))
                         .text_color(rgb(palette.fg2))
                         .child(SelectableText::new(
-                            make_block_id(card_ix, section, b_ix),
+                            md_ctx.next_block_id(),
                             StyledText::new(display_code),
-                            selection.clone(),
-                            focus_handle.clone(),
+                            params.selection.clone(),
+                            params.focus_handle.clone(),
                             palette.mode,
                         )),
                 );
@@ -11699,35 +12379,17 @@ fn render_selectable_markdown_blocks(
     container
 }
 
-#[allow(clippy::too_many_arguments)]
-fn render_bot_assistant_markdown_blocks(
-    card_ix: usize,
-    section: u8,
-    bot_id: &str,
-    bot_title: &str,
-    message_id: &str,
-    is_streaming_msg: bool,
-    has_later_user_message: bool,
-    can_submit_a2ui: bool,
-    content: &str,
-    palette: &'static ThemePalette,
-    base_color: gpui::Rgba,
-    code_bg: gpui::Rgba,
-    selection: SharedChatTextSelection,
-    focus_handle: FocusHandle,
-    submitted_a2ui_labels: &HashMap<String, String>,
-    toggle_overrides: &HashMap<String, HashMap<String, bool>>,
-    a2ui_tx: &async_channel::Sender<BotInlineA2UiAction>,
-    streaming_md_cache: &Arc<Mutex<StreamingMarkdownCache>>,
-) -> gpui::Div {
-    let blocks = if is_streaming_msg {
-        streaming_md_cache
+fn render_assistant_markdown_blocks_with_params(params: &RoomAssistantMarkdownParams<'_>) -> gpui::Div {
+    let blocks = if params.is_streaming_msg {
+        params
+            .streaming_md_cache
             .lock()
-            .map(|mut cache| cache.parse_streaming_blocks(message_id, content))
-            .unwrap_or_else(|_| parse_streaming_message_blocks(content))
+            .map(|mut cache| cache.parse_streaming_blocks(params.message_id, params.content))
+            .unwrap_or_else(|_| parse_streaming_message_blocks(params.content))
     } else {
-        parse_message_blocks(content)
+        parse_message_blocks(params.content)
     };
+    let palette = params.palette;
     let mut container = div()
         .w_full()
         .min_w_0()
@@ -11735,39 +12397,96 @@ fn render_bot_assistant_markdown_blocks(
         .flex()
         .flex_col()
         .gap(px(8.0));
+    let md_style = MarkdownBlockStyle {
+        palette,
+        base_color: params.base_color,
+        code_bg: params.code_bg,
+        text_size_px: 13.0,
+        line_height_px: 20.0,
+    };
+    let md_ctx = MarkdownBlockTextCtx {
+        card_ix: params.card_ix,
+        section: params.section,
+        next_block_seq: MarkdownBlockTextCtx::new_counter(),
+        selection: params.selection.clone(),
+        focus_handle: params.focus_handle.clone(),
+        on_click_link: params.on_click_link.clone(),
+    };
 
     if blocks.is_empty() {
+        let (styled, links) = render_inline_markdown_with_links(
+            params.content,
+            palette,
+            params.base_color,
+            params.code_bg,
+        );
         return container.child(
-            div()
-                .w_full()
-                .min_w_0()
-                .max_w_full()
-                .child(SelectableText::new(
-                    make_block_id(card_ix, section, 0),
-                    render_inline_markdown(content, palette, base_color, code_bg),
-                    selection,
-                    focus_handle,
+            div().w_full().min_w_0().max_w_full().child(
+                SelectableText::new(
+                    md_ctx.next_block_id(),
+                    styled,
+                    params.selection.clone(),
+                    params.focus_handle.clone(),
                     palette.mode,
-                )),
+                )
+                .with_links(links, params.on_click_link.clone()),
+            ),
         );
     }
 
     for (b_ix, block) in blocks.into_iter().enumerate() {
         match block {
             MessageBlock::Prose(prose) => {
-                container = container.child(
-                    div()
-                        .w_full()
-                        .min_w_0()
-                        .max_w_full()
-                        .child(SelectableText::new(
-                            make_block_id(card_ix, section, b_ix),
-                            render_inline_markdown(&prose, palette, base_color, code_bg),
-                            selection.clone(),
-                            focus_handle.clone(),
-                            palette.mode,
-                        )),
+                let (styled, links) = render_inline_markdown_with_links(
+                    &prose,
+                    palette,
+                    params.base_color,
+                    params.code_bg,
                 );
+                container = container.child(
+                    div().w_full().min_w_0().max_w_full().child(
+                        SelectableText::new(
+                            md_ctx.next_block_id(),
+                            styled,
+                            params.selection.clone(),
+                            params.focus_handle.clone(),
+                            palette.mode,
+                        )
+                        .with_links(links, params.on_click_link.clone()),
+                    ),
+                );
+            }
+            MessageBlock::Heading { level, text } => {
+                container = container.child(render_markdown_heading_block(
+                    level,
+                    &text,
+                    md_style,
+                    Some(&md_ctx),
+                ));
+            }
+            MessageBlock::BulletList { ordered, items } => {
+                container = container.child(render_markdown_list_block(
+                    ordered,
+                    &items,
+                    md_style,
+                    Some(&md_ctx),
+                ));
+            }
+            MessageBlock::Blockquote(quote) => {
+                container = container.child(render_markdown_blockquote_block(
+                    &quote,
+                    md_style,
+                    Some(&md_ctx),
+                ));
+            }
+            MessageBlock::Table { headers, rows } => {
+                container = container.child(render_markdown_table_block(
+                    ("bots-assistant-md-table", params.card_ix * 1000 + b_ix),
+                    &headers,
+                    &rows,
+                    md_style,
+                    Some(&md_ctx),
+                ));
             }
             MessageBlock::Code {
                 lang,
@@ -11778,8 +12497,8 @@ fn render_bot_assistant_markdown_blocks(
                     .as_deref()
                     .is_some_and(|l| l.eq_ignore_ascii_case("a2ui") || l.eq_ignore_ascii_case("genui"))
                 {
-                    let block_id = format!("{message_id}:a2ui:{b_ix}");
-                    if is_streaming_msg && !closed {
+                    let block_id = format!("{}:a2ui:{b_ix}", params.message_id);
+                    if params.is_streaming_msg && !closed {
                         container = container.child(
                             div()
                                 .w_full()
@@ -11795,7 +12514,7 @@ fn render_bot_assistant_markdown_blocks(
                         );
                         continue;
                     }
-                    if let Some(label) = submitted_a2ui_labels.get(&block_id) {
+                    if let Some(label) = params.submitted_a2ui_labels.get(&block_id) {
                         container = container.child(
                             div()
                                 .w_full()
@@ -11823,7 +12542,7 @@ fn render_bot_assistant_markdown_blocks(
                         );
                         continue;
                     }
-                    if has_later_user_message {
+                    if params.has_later_user_message {
                         container = container.child(
                             div()
                                 .w_full()
@@ -11840,10 +12559,12 @@ fn render_bot_assistant_markdown_blocks(
                         continue;
                     }
                     if let Some(a2ui_block) = parse_inline_a2ui_block(&block_id, &code) {
-                        let callbacks = if can_submit_a2ui {
-                            let choice_tx = a2ui_tx.clone();
+                        let callbacks = if params.can_submit_a2ui {
+                            let choice_tx = params.a2ui_tx.clone();
                             let block_for_choice = a2ui_block.clone();
-                            let bot_id_owned = bot_id.to_string();
+                            let bot_id_owned = params.bot_id.to_string();
+                            let room_id_owned = params.room_id.map(str::to_string);
+                            let room_turn_seq = params.room_turn_seq;
                             let on_select_choice: GenUiChoiceHandler =
                                 Arc::new(move |bid: String, option_id: String| {
                                     let label = block_for_choice
@@ -11853,13 +12574,26 @@ fn render_bot_assistant_markdown_blocks(
                                         .map(|opt| opt.title.trim().to_string())
                                         .filter(|t| !t.is_empty())
                                         .unwrap_or(option_id);
-                                    let _ = choice_tx.try_send(BotInlineA2UiAction::SelectChoice {
-                                        bot_id: bot_id_owned.clone(),
-                                        block_id: bid,
-                                        label,
-                                    });
+                                    if let Some(rid) = room_id_owned.clone() {
+                                        let _ = choice_tx.try_send(
+                                            BotInlineA2UiAction::RoomSelectChoice {
+                                                room_id: rid,
+                                                turn_seq: room_turn_seq,
+                                                block_id: bid,
+                                                label,
+                                            },
+                                        );
+                                    } else {
+                                        let _ = choice_tx.try_send(
+                                            BotInlineA2UiAction::SelectChoice {
+                                                bot_id: bot_id_owned.clone(),
+                                                block_id: bid,
+                                                label,
+                                            },
+                                        );
+                                    }
                                 });
-                            let toggle_tx = a2ui_tx.clone();
+                            let toggle_tx = params.a2ui_tx.clone();
                             let on_toggle: GenUiToggleHandler =
                                 Arc::new(move |bid: String, toggle_id: String, enabled: bool| {
                                     let _ = toggle_tx.try_send(BotInlineA2UiAction::Toggle {
@@ -11876,15 +12610,16 @@ fn render_bot_assistant_markdown_blocks(
                         } else {
                             GenUiCallbacks::default()
                         };
-                        let mut ctx = GenUiRenderContext::new(bot_title, palette, &callbacks);
-                        ctx.scope_key = Some(bot_id);
+                        let mut ctx =
+                            GenUiRenderContext::new(params.bot_title, palette, &callbacks);
+                        ctx.scope_key = Some(params.room_id.unwrap_or(params.bot_id));
                         ctx.banner_override =
                             Some("봇이 제안한 선택 카드 · 누르면 대화 메시지로 전송됩니다");
-                        ctx.toggle_overrides = toggle_overrides.get(&block_id);
+                        ctx.toggle_overrides = params.toggle_overrides.get(&block_id);
                         container = container.child(render_genui_block(&a2ui_block, &ctx));
                         continue;
                     }
-                    if is_streaming_msg {
+                    if params.is_streaming_msg {
                         container = container.child(
                             div()
                                 .w_full()
@@ -11946,10 +12681,10 @@ fn render_bot_assistant_markdown_blocks(
                         .line_height(px(18.5))
                         .text_color(rgb(palette.fg2))
                         .child(SelectableText::new(
-                            make_block_id(card_ix, section, b_ix),
+                            md_ctx.next_block_id(),
                             StyledText::new(display_code),
-                            selection.clone(),
-                            focus_handle.clone(),
+                            params.selection.clone(),
+                            params.focus_handle.clone(),
                             palette.mode,
                         )),
                 );
@@ -11959,6 +12694,12 @@ fn render_bot_assistant_markdown_blocks(
     }
 
     container
+}
+
+fn render_bot_assistant_markdown_blocks(
+    params: &RoomAssistantMarkdownParams<'_>,
+) -> gpui::Div {
+    render_assistant_markdown_blocks_with_params(params)
 }
 
 fn is_auto_poolable_subagent_harness(registry: &ProviderRegistry, harness: &str) -> bool {
@@ -12619,10 +13360,83 @@ fn extract_path_tail(path: &str) -> Option<&str> {
     })
 }
 
+fn strip_shell_wrapper_prefix(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim();
+    for prefix in [
+        "/bin/zsh -lc ",
+        "/bin/zsh -c ",
+        "/bin/bash -lc ",
+        "/bin/bash -c ",
+        "/bin/sh -c ",
+        "zsh -lc ",
+        "zsh -c ",
+        "bash -lc ",
+        "bash -c ",
+        "sh -c ",
+    ] {
+        if let Some(rest) = trimmed.strip_prefix(prefix) {
+            let unquoted = rest.trim();
+            let inner = unquoted
+                .strip_prefix('\'')
+                .and_then(|s| s.strip_suffix('\''))
+                .or_else(|| unquoted.strip_prefix('"').and_then(|s| s.strip_suffix('"')))
+                .unwrap_or(unquoted)
+                .trim();
+            return Some(inner);
+        }
+    }
+    None
+}
+
+/// Converts a shell-wrapped command string (such as `/bin/zsh -lc '...'`) into a concise Korean label.
+pub fn humanize_shell_command_pill(raw: &str) -> Option<String> {
+    let inner = strip_shell_wrapper_prefix(raw)?;
+    if inner.is_empty() {
+        return Some("명령 실행".to_string());
+    }
+    let mut tokens = inner.split_whitespace();
+    let first = tokens.next().unwrap_or_default();
+    let second = tokens.next().unwrap_or_default();
+    let base_cmd = first.rsplit('/').next().unwrap_or(first);
+    let label = match (base_cmd, second) {
+        ("rg" | "grep" | "ag", _) => "코드 검색",
+        ("git", "status") => "Git 상태 확인",
+        ("git", "diff") => "Git 변경 확인",
+        ("git", "log" | "show") => "Git 기록 확인",
+        ("git", _) => "Git 조회",
+        ("cargo", "test") | ("pytest", _) | ("vitest", _) => "테스트 실행",
+        ("cargo", "check" | "build") | ("tsc", _) => "빌드 확인",
+        ("npm" | "pnpm" | "yarn", "test") => "테스트 실행",
+        ("npm" | "pnpm" | "yarn", "build" | "check") => "빌드 확인",
+        ("cat" | "head" | "tail" | "sed" | "nl", _) => "파일 읽기",
+        ("ls" | "find" | "tree" | "fd", _) => "파일 목록 확인",
+        ("sqlite3", _) => "DB 조회",
+        ("gh", _) => "GitHub 조회",
+        ("curl" | "wget", _) => "웹 조회",
+        _ => "명령 실행",
+    };
+    Some(label.to_string())
+}
+
+fn humanize_activity_tool_name(name: &str) -> Option<String> {
+    if let Some(shell_label) = humanize_shell_command_pill(name) {
+        return Some(shell_label);
+    }
+    match name.trim() {
+        "github_read_repo_activity" => Some("GitHub 활동 조회".to_string()),
+        "web_fetch_readonly" => Some("웹 문서 조회".to_string()),
+        "propose_next_actions" => Some("다음 단계 제안".to_string()),
+        _ => None,
+    }
+}
+
 pub fn format_activity_pill_detail(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;
+    }
+    if let Some(shell_label) = humanize_shell_command_pill(trimmed) {
+        return Some(shell_label);
     }
     if trimmed.contains("://") {
         return Some(truncate_utf8_chars(trimmed, 32).to_string());
@@ -12667,31 +13481,55 @@ pub fn format_activity_pill_detail(raw: &str) -> Option<String> {
     Some(truncate_utf8_chars(trimmed, 32).to_string())
 }
 
+/// Formats a tool, skill, or peer-bot activity pill with human-readable labels instead of raw shell commands.
+pub fn format_activity_pill_label(kind: &str, name: &str, detail: Option<&str>) -> Option<String> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let normalized = normalize_activity_pill_kind(kind);
+    let entry = SummarizedBotActivityPill {
+        kind: normalized,
+        name: trimmed,
+        detail,
+        count: 1,
+    };
+    Some(format_summarized_activity_pill_label(&entry))
+}
+
 pub fn format_summarized_activity_pill_label(entry: &SummarizedBotActivityPill<'_>) -> String {
     let trimmed = entry.name.trim();
+    let humanized_name = if entry.kind == "tool" {
+        humanize_activity_tool_name(trimmed)
+    } else {
+        None
+    };
+    let effective_name = humanized_name.as_deref().unwrap_or(trimmed);
     let base = match entry.kind {
-        "skill" => format!("스킬 · {trimmed}"),
+        "skill" => format!("스킬 · {effective_name}"),
         "bot" => {
-            if trimmed.starts_with('@') {
-                format!("협업 · {trimmed}")
+            if effective_name.starts_with('@') {
+                format!("협업 · {effective_name}")
             } else {
-                format!("협업 · @{trimmed}")
+                format!("협업 · @{effective_name}")
             }
         }
-        _ => format!("도구 · {trimmed}"),
+        _ => format!("도구 · {effective_name}"),
     };
     if entry.count > 1 {
         return format!("{base} ×{}", entry.count);
     }
     let comparable_name = if entry.kind == "bot" {
-        trimmed.trim_start_matches('@')
+        effective_name.trim_start_matches('@')
     } else {
-        trimmed
+        effective_name
     };
     let Some(raw_detail) = entry.detail.map(str::trim).filter(|d| !d.is_empty()) else {
         return base;
     };
-    if raw_detail.eq_ignore_ascii_case(trimmed) || raw_detail.eq_ignore_ascii_case(comparable_name) {
+    if raw_detail.eq_ignore_ascii_case(effective_name)
+        || raw_detail.eq_ignore_ascii_case(comparable_name)
+    {
         return base;
     }
     match format_activity_pill_detail(raw_detail) {
@@ -12758,6 +13596,7 @@ fn render_chat_message_bubble(
     inline_a2ui_tx: &async_channel::Sender<BotInlineA2UiAction>,
     on_open_image_preview: &OpenImagePreviewHandler,
     on_open_loopback_url: &OpenLoopbackUrlHandler,
+    workspace_root: Option<&Path>,
     streaming_md_cache: &Arc<Mutex<StreamingMarkdownCache>>,
     layout_probe: Option<&LayoutProbe>,
     cx: &mut Context<BotsPane>,
@@ -12814,19 +13653,30 @@ fn render_chat_message_bubble(
             );
         }
 
+        let user_link_open = Some(on_open_loopback_url.clone());
+        let user_workspace_root = workspace_root.map(Path::to_path_buf);
+        let user_link_handler: SelectableLinkClickHandler = Arc::new(move |target, _window, cx| {
+            open_safe_markdown_link(
+                target,
+                user_workspace_root.as_deref(),
+                user_link_open.as_ref(),
+                cx,
+            );
+        });
         let user_bubble_body = if has_mentions {
             render_user_message_with_mentions(user_content, mention_candidates, palette)
         } else {
-            render_selectable_markdown_blocks(
-                ix,
-                0,
-                user_content,
+            render_selectable_markdown_blocks(&SelectableMarkdownParams {
+                card_ix: ix,
+                section: 0,
+                content: user_content,
                 palette,
-                rgb(palette.fg),
-                rgb(palette.s1),
+                base_color: rgb(palette.fg),
+                code_bg: rgb(palette.s1),
                 selection,
                 focus_handle,
-            )
+                on_click_link: Some(user_link_handler),
+            })
             .into_any_element()
         };
 
@@ -12959,26 +13809,39 @@ fn render_chat_message_bubble(
                 }),
         )
         .when(!effective_prose.is_empty(), |d| {
-            let rendered_blocks = render_bot_assistant_markdown_blocks(
-                ix,
-                1,
-                &bot.bot_id,
+            let link_open = Some(on_open_loopback_url.clone());
+            let assistant_workspace_root = workspace_root.map(Path::to_path_buf);
+            let link_handler: SelectableLinkClickHandler = Arc::new(move |target, _window, cx| {
+                open_safe_markdown_link(
+                    target,
+                    assistant_workspace_root.as_deref(),
+                    link_open.as_ref(),
+                    cx,
+                );
+            });
+            let rendered_blocks = render_bot_assistant_markdown_blocks(&RoomAssistantMarkdownParams {
+                card_ix: ix,
+                section: 1,
+                room_id: None,
+                room_turn_seq: None,
+                bot_id: &bot.bot_id,
                 bot_title,
-                &msg.message_id,
+                message_id: &msg.message_id,
                 is_streaming_msg,
                 has_later_user_message,
                 can_submit_a2ui,
-                &effective_prose,
+                content: &effective_prose,
                 palette,
-                rgb(palette.fg),
-                rgb(palette.s2),
-                selection.clone(),
-                focus_handle.clone(),
-                submitted_inline_a2ui_labels,
-                inline_a2ui_toggle_overrides,
-                inline_a2ui_tx,
+                base_color: rgb(palette.fg),
+                code_bg: rgb(palette.s2),
+                selection: selection.clone(),
+                focus_handle: focus_handle.clone(),
+                submitted_a2ui_labels: submitted_inline_a2ui_labels,
+                toggle_overrides: inline_a2ui_toggle_overrides,
+                a2ui_tx: inline_a2ui_tx,
                 streaming_md_cache,
-            );
+                on_click_link: Some(link_handler),
+            });
             d.child(
                 div()
                     .w_full()
@@ -13283,14 +14146,17 @@ fn render_run_card(
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(rgb(palette.fg))
                         .child(render_selectable_markdown_blocks(
-                            ix,
-                            2,
-                            &clean_prompt,
-                            palette,
-                            rgb(palette.fg),
-                            rgb(palette.s2),
-                            selection.clone(),
-                            focus_handle.clone(),
+                            &SelectableMarkdownParams {
+                                card_ix: ix,
+                                section: 2,
+                                content: &clean_prompt,
+                                palette,
+                                base_color: rgb(palette.fg),
+                                code_bg: rgb(palette.s2),
+                                selection: selection.clone(),
+                                focus_handle: focus_handle.clone(),
+                                on_click_link: None,
+                            },
                         )),
                 ),
         );
@@ -13339,14 +14205,17 @@ fn render_run_card(
                                 .line_height(px(21.0))
                                 .text_color(rgb(palette.fg2))
                                 .child(render_selectable_markdown_blocks(
-                                    ix,
-                                    3,
-                                    &summary,
-                                    palette,
-                                    rgb(palette.fg2),
-                                    rgb(palette.s2),
-                                    selection,
-                                    focus_handle,
+                                    &SelectableMarkdownParams {
+                                        card_ix: ix,
+                                        section: 3,
+                                        content: &summary,
+                                        palette,
+                                        base_color: rgb(palette.fg2),
+                                        code_bg: rgb(palette.s2),
+                                        selection,
+                                        focus_handle,
+                                        on_click_link: None,
+                                    },
                                 )),
                         )
                         .when_some(
@@ -14493,6 +15362,76 @@ pub fn room_progress_label(room: &RoomSummary) -> String {
     }
 }
 
+/// Formats a compact single-line room handoff header chip (`From → To · 요약 · 단계 k/N`).
+pub fn format_room_handoff_chip_label(
+    from_title: &str,
+    to_title: &str,
+    summary: Option<&str>,
+    hop: Option<u32>,
+    max_hops: u32,
+) -> String {
+    let mut parts = vec![format!("{} → {}", from_title.trim(), to_title.trim())];
+    if let Some(clean_summary) = summary.map(str::trim).filter(|s| !s.is_empty()) {
+        let compact: String = clean_summary.split_whitespace().collect::<Vec<_>>().join(" ");
+        let truncated = truncate_utf8_chars(&compact, 28);
+        if truncated.len() < compact.len() {
+            parts.push(format!("{truncated}…"));
+        } else {
+            parts.push(compact);
+        }
+    }
+    if let Some(k) = hop {
+        let cap = if max_hops == 0 { 6 } else { max_hops };
+        parts.push(format!("단계 {k}/{cap}"));
+    }
+    parts.join(" · ")
+}
+
+fn format_compact_token_count(count: u64) -> String {
+    if count >= 1_000_000 {
+        format!("{:.1}M", count as f64 / 1_000_000.0)
+    } else if count >= 1_000 {
+        format!("{:.1}K", count as f64 / 1_000.0)
+    } else {
+        count.to_string()
+    }
+}
+
+/// Formats an active-chain token budget pill label and tone when budget telemetry is available.
+pub fn format_room_token_budget_pill(
+    used: Option<u64>,
+    budget: Option<u64>,
+) -> Option<(String, StatusTone)> {
+    match (used, budget) {
+        (Some(u), Some(b)) if b > 0 => {
+            let tone = if u >= b {
+                StatusTone::Failed
+            } else if u.saturating_mul(100) >= b.saturating_mul(80) {
+                StatusTone::Needs
+            } else {
+                StatusTone::Idle
+            };
+            Some((
+                format!(
+                    "토큰 {} / {}",
+                    format_compact_token_count(u),
+                    format_compact_token_count(b)
+                ),
+                tone,
+            ))
+        }
+        (Some(u), None) if u > 0 => Some((
+            format!("토큰 {}", format_compact_token_count(u)),
+            StatusTone::Idle,
+        )),
+        (None, Some(b)) if b > 0 => Some((
+            format!("토큰 한도 {}", format_compact_token_count(b)),
+            StatusTone::Idle,
+        )),
+        _ => None,
+    }
+}
+
 fn room_composer_placeholder(
     connected: bool,
     host_mode: HostMode,
@@ -14512,10 +15451,21 @@ fn room_composer_placeholder(
         return "전체 봇 멈춤이 켜져 있어 입력이 잠겨 있습니다.".to_string();
     }
     if room.is_halted_loop() {
-        return "반복 멈춤(HALTED_LOOP) 상태라 새 입력이 잠겨 있습니다.".to_string();
+        return "반복 멈춤 상태입니다. 위의 '다시 이어서 실행'으로 이어갈 수 있습니다.".to_string();
+    }
+    if room.is_halted_budget() {
+        return "한도 멈춤 상태입니다. 위의 '다시 이어서 실행'으로 이어갈 수 있습니다.".to_string();
     }
     if room_is_terminal(room) {
         return "중단되거나 보관된 그룹 대화입니다.".to_string();
+    }
+    if room.is_awaiting_owner()
+        || room
+            .owner_cards
+            .iter()
+            .any(|c| c.kind == "ask_owner" && c.is_pending())
+    {
+        return "확인이 필요한 질문에 답변하세요…".to_string();
     }
     if room.state.trim().eq_ignore_ascii_case("COMPLETED") {
         return format!("{}에 후속 메시지 보내기… (@봇이름 으로 1명 지정 가능)", room.name);
@@ -16651,5 +17601,84 @@ mod tests {
             updated_at: "2026-12-02T12:03:00Z".to_string(),
         };
         assert!(build_computer_control_banner(&estopped).is_none());
+    }
+
+    #[test]
+    fn room_handoff_chip_token_budget_placeholder_and_humanized_shell_pills() {
+        let chip = format_room_handoff_chip_label(
+            "기획 봇",
+            "코딩 봇",
+            Some("API 스키마 변경안과 테스트 계획을 검토해 주세요"),
+            Some(2),
+            6,
+        );
+        assert!(chip.starts_with("기획 봇 → 코딩 봇 · "));
+        assert!(chip.ends_with(" · 단계 2/6"));
+
+        assert_eq!(
+            format_room_token_budget_pill(Some(14_200), Some(40_000)),
+            Some(("토큰 14.2K / 40.0K".to_string(), StatusTone::Idle))
+        );
+        assert_eq!(
+            format_room_token_budget_pill(Some(34_000), Some(40_000)),
+            Some(("토큰 34.0K / 40.0K".to_string(), StatusTone::Needs))
+        );
+        assert_eq!(
+            format_room_token_budget_pill(Some(42_000), Some(40_000)),
+            Some(("토큰 42.0K / 40.0K".to_string(), StatusTone::Failed))
+        );
+        assert_eq!(format_room_token_budget_pill(None, None), None);
+
+        let awaiting_room = RoomSummary {
+            room_id: "room-ask".to_string(),
+            name: "시장 조사".to_string(),
+            mode: "pipeline".to_string(),
+            state: "AWAITING_OWNER".to_string(),
+            ..Default::default()
+        };
+        assert_eq!(
+            room_composer_placeholder(true, HostMode::Normal, false, &awaiting_room),
+            "확인이 필요한 질문에 답변하세요…"
+        );
+
+        let halted_budget = RoomSummary {
+            state: "HALTED_BUDGET".to_string(),
+            ..awaiting_room
+        };
+        assert!(
+            room_composer_placeholder(true, HostMode::Normal, false, &halted_budget)
+                .contains("다시 이어서 실행")
+        );
+
+        assert_eq!(
+            humanize_shell_command_pill("/bin/zsh -lc 'rg -n RoomOwnerCard crates/'").as_deref(),
+            Some("코드 검색")
+        );
+        assert_eq!(
+            humanize_shell_command_pill("/bin/bash -lc 'git status --short'").as_deref(),
+            Some("Git 상태 확인")
+        );
+        assert_eq!(
+            humanize_shell_command_pill("/bin/zsh -lc 'cargo test -p desk-protocol'").as_deref(),
+            Some("테스트 실행")
+        );
+        let shell_items = [
+            ("tool", "Bash", Some("/bin/zsh -lc 'rg -n RoomOwnerCard crates/'")),
+            ("tool", "Bash", Some("/bin/bash -lc 'git status --short'")),
+            ("tool", "/bin/zsh -lc 'cargo test -p desk-protocol'", None),
+            ("tool", "github_read_repo_activity", None),
+            ("tool", "web_fetch_readonly", Some("https://example.com/report")),
+        ];
+        let labels: Vec<String> = shell_items
+            .iter()
+            .filter_map(|(k, n, d)| format_activity_pill_label(k, n, *d))
+            .collect();
+        for label in &labels {
+            assert!(!label.contains("/bin/zsh"), "raw shell leaked: {label}");
+            assert!(!label.contains("/bin/bash"), "raw shell leaked: {label}");
+        }
+        assert!(labels.iter().any(|l| l.contains("GitHub 활동 조회")));
+        assert!(labels.iter().any(|l| l.contains("웹 문서 조회")));
+        assert!(labels.iter().any(|l| l.contains("테스트 실행")));
     }
 }

@@ -19,8 +19,8 @@ use desk_protocol::{
     BotChannelBindingMode, BotChatMessage, BotImportPreviewResponse, BotIntegrationRecord,
     BotLinkPreviewRequest, BotPatchRequest, BotProviderBinding, BotProviderPreference,
     BotRoutineSummary, BotRunSummary, BotSummary, BotTemplatePreviewRequest, BotTemplatesResponse,
-    ActiveComputerSessionDto, ComputerStatusDto, ConnectionState, CreateBotRequest,
-    CreateBotRoutineRequest,
+    ActiveComputerSessionDto, CommitRoomCardRequest, ComputerStatusDto, ConnectionState,
+    CreateBotRequest, CreateBotRoutineRequest,
     CreateBotWorkflowRequest,
     CreateProviderAccountRequest, CreateQaRequestBody, CreateRoomRequest, DeskClient, DeskConfig,
     DeskError, DeskState, DiffResult, DiffScope, DiscoveredDesk, ExternalConnectorKind,
@@ -35,8 +35,9 @@ use desk_protocol::{
     PatchBotWorkflowRequest, ProjectAddFailure, ProjectPatchResult, ProjectRemoveBlocker,
     ProjectSettingsPatch, ProviderAccountsListResponse, ProviderFailoverEvent, QaNodesResponse,
     QaPlatform, QaRequest, RateLimitsResponse, RealtimeClient, RealtimeHandle, RealtimeNotice,
-    RefreshProviderModelsResponse, ResumableSessionEntry, ResumeRecoveryResponse, RoomDetail,
-    RoomMemberRef, RoomMessage, RoomProgressEvent, RoomSummary, RuntimeResponse,
+    RefreshProviderModelsResponse, ResumableSessionEntry, ResumeRecoveryResponse,
+    RoomCardCommitResult, RoomDetail, RoomMemberRef, RoomMessage, RoomProgressEvent, RoomSummary,
+    RuntimeResponse,
     ScheduleCalendarResponse, SecretsListResponse, SelfImprovementProjectState,
     SelfImprovementProposalExport, SelfImprovementSettings, SendExecuteRequest,
     SendRoomMessageRequest,
@@ -324,6 +325,11 @@ pub enum BackendMsg {
     RoomDetailLoaded(Result<RoomDetail, String>),
     RoomCreated(Result<RoomSummary, String>),
     RoomActionResult(Result<RoomDetail, String>),
+    RoomCardCommitted {
+        card_id: String,
+        fallback_bot_id: Option<String>,
+        result: Result<Box<RoomCardCommitResult>, String>,
+    },
     RoomArchived(Result<String, String>),
     RoomMessageEvent {
         room_id: String,
@@ -5521,21 +5527,113 @@ impl BackendController {
     }
 
     pub fn send_room_message(&self, room_id: String, content: String, turn_seq: Option<i64>) {
+        self.send_room_message_with_options(
+            room_id,
+            SendRoomMessageRequest {
+                content,
+                sender_bot_id: None,
+                turn_seq,
+                send_mode: None,
+                resume: None,
+            },
+        );
+    }
+
+    pub fn send_room_message_with_options(&self, room_id: String, req: SendRoomMessageRequest) {
         let Some(client) = self.client_slot.lock().expect("client").clone() else {
             return;
         };
         let tx = self.ui_tx.clone();
         self.runtime.spawn(async move {
-            let req = SendRoomMessageRequest {
-                content,
-                sender_bot_id: None,
-                turn_seq,
-            };
             let res = client
                 .send_room_message(&room_id, &req)
                 .await
                 .map_err(|e| e.to_string());
             let _ = tx.send(BackendMsg::RoomActionResult(res)).await;
+        });
+    }
+
+    pub fn halt_room_bot(&self, room_id: String, bot_id: Option<String>) {
+        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let res = match client
+                .halt_room_target(&room_id, None, bot_id.as_deref())
+                .await
+            {
+                Ok(detail) => Ok(detail),
+                Err(DeskError::HttpStatus { status: 404, .. }) if bot_id.is_none() => client
+                    .stop_room(&room_id, None)
+                    .await
+                    .map_err(|e| e.to_string()),
+                Err(err) => Err(err.to_string()),
+            };
+            let _ = tx.send(BackendMsg::RoomActionResult(res)).await;
+            if let Ok(rooms) = client.list_rooms(None).await {
+                let _ = tx.send(BackendMsg::RoomsLoaded(Ok(rooms))).await;
+            }
+        });
+    }
+
+    pub fn commit_room_card(
+        &self,
+        room_id: String,
+        card_id: String,
+        req: CommitRoomCardRequest,
+        fallback_bot_id: Option<String>,
+    ) {
+        let tx = self.ui_tx.clone();
+        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+            let _ = tx.try_send(BackendMsg::RoomCardCommitted {
+                card_id,
+                fallback_bot_id,
+                result: Err("Desk 서버에 연결되지 않았습니다.".to_string()),
+            });
+            return;
+        };
+        self.runtime.spawn(async move {
+            match client.commit_room_card(&room_id, &card_id, &req).await {
+                Ok(mut committed) => {
+                    if committed.detail.is_none()
+                        && let Ok(detail) = client.get_room(&room_id).await
+                    {
+                        committed.detail = Some(detail);
+                    }
+                    let _ = tx
+                        .send(BackendMsg::RoomCardCommitted {
+                            card_id,
+                            fallback_bot_id,
+                            result: Ok(Box::new(committed)),
+                        })
+                        .await;
+                    if let Ok(rooms) = client.list_rooms(None).await {
+                        let _ = tx.send(BackendMsg::RoomsLoaded(Ok(rooms))).await;
+                    }
+                }
+                Err(err) => {
+                    let message = match &err {
+                        DeskError::HttpStatus { status: 409, .. } => {
+                            "이미 처리된 제안 카드입니다. 최신 상태를 불러왔습니다.".to_string()
+                        }
+                        DeskError::HttpStatus { status: 410, .. } => {
+                            "제안 카드의 유효 시간이 만료되었습니다.".to_string()
+                        }
+                        _ => err.to_string(),
+                    };
+                    if let Ok(detail) = client.get_room(&room_id).await {
+                        let _ = tx.send(BackendMsg::RoomDetailLoaded(Ok(detail))).await;
+                    }
+                    let _ = tx
+                        .send(BackendMsg::RoomCardCommitted {
+                            card_id,
+                            fallback_bot_id,
+                            result: Err(message),
+                        })
+                        .await;
+                }
+            }
         });
     }
 

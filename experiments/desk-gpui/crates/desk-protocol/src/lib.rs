@@ -236,8 +236,10 @@ pub use resilience::{
     parse_retry_after_at, splitmix64,
 };
 pub use rooms::{
-    AdvanceRoomRequest, CreateRoomRequest, RoomDetail, RoomMemberRef, RoomMessage, RoomMode,
-    RoomSummary, SendRoomMessageRequest, UpdateRoomRequest,
+    AdvanceRoomRequest, CommitRoomCardRequest, CreateRoomRequest, RoomActionKind,
+    RoomActionProposalOption, RoomCardCommitResult, RoomDetail, RoomMemberRef, RoomMessage,
+    RoomMode, RoomOwnerCard, RoomOwnerCardStatus, RoomSendMode, RoomSummary,
+    SendRoomMessageRequest, UpdateRoomRequest,
 };
 pub use routine_framing::{
     ALLOWED_IMAGE_MIMES, FIRING_FRAME, MOST_PARTS, OpenPart, SanitizedAttachmentPart,

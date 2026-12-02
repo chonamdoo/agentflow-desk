@@ -1,6 +1,7 @@
 use std::cell::RefCell;
 use std::ops::Range;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use gpui::{
     App, Bounds, CursorStyle, DispatchPhase, Div, Element, ElementId, FocusHandle, FontWeight,
@@ -34,6 +35,7 @@ pub struct ChatTextSelection {
     head: Option<TextCursorPos>,
     is_dragging: bool,
     drag_listeners_registered: bool,
+    pressed_link: Option<(u64, String)>,
 }
 
 impl ChatTextSelection {
@@ -96,6 +98,35 @@ impl ChatTextSelection {
         self.is_dragging = true;
     }
 
+    pub fn set_pressed_link(&mut self, block_id: u64, target: Option<String>) {
+        self.pressed_link = target.map(|t| (block_id, t));
+    }
+
+    pub fn resolve_link_click_on_release(
+        &mut self,
+        block_id: u64,
+        released_target: Option<&str>,
+    ) -> Option<String> {
+        let matched_block = self
+            .pressed_link
+            .as_ref()
+            .is_some_and(|(pressed_block, _)| *pressed_block == block_id);
+        if !matched_block {
+            return None;
+        }
+        let (_, expected) = self.pressed_link.take()?;
+        if !self.is_collapsed() {
+            return None;
+        }
+        let released = released_target?;
+        if released == expected {
+            self.finish_drag();
+            Some(expected)
+        } else {
+            None
+        }
+    }
+
     pub fn update_drag_to_pos(&mut self, pos: TextCursorPos) -> bool {
         if !self.is_dragging {
             return false;
@@ -108,6 +139,9 @@ impl ChatTextSelection {
             return false;
         }
         self.head = Some(clamped);
+        if !self.is_collapsed() {
+            self.pressed_link = None;
+        }
         true
     }
 
@@ -115,10 +149,13 @@ impl ChatTextSelection {
         self.is_dragging = false;
         if self.is_collapsed() {
             self.clear();
+        } else {
+            self.pressed_link = None;
         }
     }
 
     pub fn select_word_at(&mut self, block_id: u64, offset: usize) {
+        self.pressed_link = None;
         let Some(block) = self.blocks.iter().find(|b| b.block_id == block_id) else {
             return;
         };
@@ -135,6 +172,7 @@ impl ChatTextSelection {
     }
 
     pub fn select_block(&mut self, block_id: u64) {
+        self.pressed_link = None;
         let Some(block) = self.blocks.iter().find(|b| b.block_id == block_id) else {
             return;
         };
@@ -744,12 +782,16 @@ pub fn render_copy_chip(
         .child(if copied { "✓ 복사됨" } else { "복사" })
 }
 
+pub type SelectableLinkClickHandler = Arc<dyn Fn(&str, &mut Window, &mut App) + Send + Sync>;
+
 pub struct SelectableText {
     block_id: u64,
     styled: StyledText,
     selection: SharedChatTextSelection,
     focus_handle: FocusHandle,
     theme_mode: ThemeMode,
+    links: Vec<(Range<usize>, String)>,
+    on_click_link: Option<SelectableLinkClickHandler>,
 }
 
 impl SelectableText {
@@ -766,7 +808,19 @@ impl SelectableText {
             selection,
             focus_handle,
             theme_mode,
+            links: Vec::new(),
+            on_click_link: None,
         }
+    }
+
+    pub fn with_links(
+        mut self,
+        links: Vec<(Range<usize>, String)>,
+        on_click_link: Option<SelectableLinkClickHandler>,
+    ) -> Self {
+        self.links = links;
+        self.on_click_link = on_click_link;
+        self
     }
 }
 
@@ -851,6 +905,7 @@ impl Element for SelectableText {
         let focus_down = self.focus_handle.clone();
         let hitbox_down = hitbox.clone();
         let layout_down = layout.clone();
+        let links_down = self.links.clone();
 
         window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
             if phase != DispatchPhase::Bubble
@@ -863,7 +918,18 @@ impl Element for SelectableText {
             let raw_offset = match layout_down.index_for_position(event.position) {
                 Ok(ix) | Err(ix) => ix,
             };
+            let hit_target = if event.click_count == 1 {
+                layout_down.index_for_position(event.position).ok().and_then(|offset| {
+                    links_down
+                        .iter()
+                        .find(|(range, _)| offset >= range.start && offset < range.end)
+                        .map(|(_, target)| target.clone())
+                })
+            } else {
+                None
+            };
             let mut sel = selection_down.borrow_mut();
+            sel.set_pressed_link(block_id, hit_target);
             match event.click_count {
                 c if c >= 3 => sel.select_block(block_id),
                 2 => sel.select_word_at(block_id, raw_offset),
@@ -873,6 +939,40 @@ impl Element for SelectableText {
             cx.stop_propagation();
             cx.notify(current_view);
         });
+
+        if !self.links.is_empty()
+            && let Some(on_click_link) = self.on_click_link.clone()
+        {
+            let links = self.links.clone();
+            let hitbox_link = hitbox.clone();
+            let layout_link = layout.clone();
+            let selection_link = self.selection.clone();
+            window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx| {
+                if phase != DispatchPhase::Bubble || event.button != MouseButton::Left {
+                    return;
+                }
+                let released_target = if hitbox_link.is_hovered(window) {
+                    layout_link
+                        .index_for_position(event.position)
+                        .ok()
+                        .and_then(|offset| {
+                            links
+                                .iter()
+                                .find(|(range, _)| offset >= range.start && offset < range.end)
+                                .map(|(_, target)| target.as_str())
+                        })
+                } else {
+                    None
+                };
+                let clicked = selection_link
+                    .borrow_mut()
+                    .resolve_link_click_on_release(block_id, released_target);
+                if let Some(target) = clicked {
+                    on_click_link(&target, window, cx);
+                    cx.stop_propagation();
+                }
+            });
+        }
 
         let should_register_drag = {
             let mut sel = self.selection.borrow_mut();
@@ -1248,5 +1348,58 @@ mod tests {
         assert!(matches_chat_search("agent", "AgentFlow Desk"));
         assert!(!matches_chat_search("없는단어", "AgentFlow Desk"));
         assert!(matches_chat_search("   ", "anything"));
+    }
+
+    #[test]
+    fn pressed_link_survives_repaint_and_cancels_on_drag_or_mismatch() {
+        let mut sel = ChatTextSelection::default();
+        sel.register_test_block(10, "근거 보기", rect(0.0, 0.0, 120.0, 20.0));
+
+        sel.set_pressed_link(10, Some("https://docs.example.org/spec".to_string()));
+        sel.start_drag(10, 2);
+        sel.begin_frame();
+        sel.register_test_block(10, "근거 보기", rect(0.0, 0.0, 120.0, 20.0));
+        sel.finish_drag();
+        assert_eq!(
+            sel.resolve_link_click_on_release(10, Some("https://docs.example.org/spec")).as_deref(),
+            Some("https://docs.example.org/spec")
+        );
+        assert_eq!(
+            sel.resolve_link_click_on_release(10, Some("https://docs.example.org/spec")),
+            None
+        );
+
+        sel.set_pressed_link(10, Some("https://docs.example.org/spec".to_string()));
+        sel.start_drag(10, 2);
+        sel.begin_frame();
+        sel.register_test_block(10, "근거 보기", rect(0.0, 0.0, 120.0, 20.0));
+        assert_eq!(
+            sel.resolve_link_click_on_release(10, Some("https://docs.example.org/spec")).as_deref(),
+            Some("https://docs.example.org/spec")
+        );
+        assert!(!sel.is_dragging());
+
+        sel.set_pressed_link(10, Some("https://docs.example.org/spec".to_string()));
+        sel.start_drag(10, 0);
+        assert!(sel.update_drag_to_pos(TextCursorPos {
+            block_id: 10,
+            offset: 6,
+        }));
+        assert_eq!(
+            sel.resolve_link_click_on_release(10, Some("https://docs.example.org/spec")),
+            None
+        );
+
+        sel.clear();
+        sel.set_pressed_link(10, Some("https://docs.example.org/a".to_string()));
+        sel.start_drag(10, 0);
+        assert_eq!(
+            sel.resolve_link_click_on_release(10, Some("https://docs.example.org/b")),
+            None
+        );
+        assert_eq!(
+            sel.resolve_link_click_on_release(10, Some("https://docs.example.org/a")),
+            None
+        );
     }
 }

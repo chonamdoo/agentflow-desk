@@ -398,7 +398,7 @@ pub fn room_live_status_badge(room: &RoomSidebarItem) -> ProjectLiveBadge {
     if state_upper == "AWAITING_OWNER" {
         return ProjectLiveBadge {
             label: "확인 대기".to_string(),
-            tone: StatusTone::Done,
+            tone: StatusTone::Needs,
         };
     }
     if state_upper == "COMPLETED" {
@@ -3609,7 +3609,7 @@ mod tests {
         };
         assert_eq!(
             room_live_status_badge(&awaiting_room).tone,
-            StatusTone::Done
+            StatusTone::Needs
         );
     }
 

@@ -3837,6 +3837,58 @@ fn render_markdown_preview(
                     }
                 }
             }
+            MessageBlock::Heading { level, text } => {
+                let md_style = crate::thread_pane::MarkdownBlockStyle {
+                    palette,
+                    base_color: rgb(palette.fg2),
+                    code_bg,
+                    text_size_px: 13.0,
+                    line_height_px: 20.0,
+                };
+                body = body.child(crate::thread_pane::render_markdown_heading_block(
+                    level, &text, md_style, None,
+                ));
+            }
+            MessageBlock::BulletList { ordered, items } => {
+                let md_style = crate::thread_pane::MarkdownBlockStyle {
+                    palette,
+                    base_color: rgb(palette.fg2),
+                    code_bg,
+                    text_size_px: 13.0,
+                    line_height_px: 20.0,
+                };
+                body = body.child(crate::thread_pane::render_markdown_list_block(
+                    ordered, &items, md_style, None,
+                ));
+            }
+            MessageBlock::Blockquote(quote) => {
+                let md_style = crate::thread_pane::MarkdownBlockStyle {
+                    palette,
+                    base_color: rgb(palette.fg2),
+                    code_bg,
+                    text_size_px: 13.0,
+                    line_height_px: 20.0,
+                };
+                body = body.child(crate::thread_pane::render_markdown_blockquote_block(
+                    &quote, md_style, None,
+                ));
+            }
+            MessageBlock::Table { headers, rows } => {
+                let md_style = crate::thread_pane::MarkdownBlockStyle {
+                    palette,
+                    base_color: rgb(palette.fg2),
+                    code_bg,
+                    text_size_px: 13.0,
+                    line_height_px: 20.0,
+                };
+                body = body.child(crate::thread_pane::render_markdown_table_block(
+                    ("diff-md-table", b_ix),
+                    &headers,
+                    &rows,
+                    md_style,
+                    None,
+                ));
+            }
             MessageBlock::Code { lang, content, .. } => {
                 body = body.child(
                     div()
