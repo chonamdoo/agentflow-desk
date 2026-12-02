@@ -520,6 +520,42 @@
       ]
     },
     {
+      "id": "app-qa",
+      "tier": "desk",
+      "releases": [
+        {
+          "version": "1.0.0",
+          "source": {
+            "path": "skills/desk/app-qa/1.0.0",
+            "baseCommit": "b27b4529c5b435a4fcd652c6e1946fce12550ff1"
+          },
+          "files": [
+            {
+              "relPath": "SKILL.md",
+              "sha256": "d05e42e9e54e7aff350d22941c13851f12bc773688113091dd3958ffa4ffc9c9",
+              "bytes": 7183
+            }
+          ],
+          "tree": {
+            "algo": "desk-tree-v1",
+            "sha256": "fe4fdc11ac1db5a02edc2b66ce77579864a560e8f11712157b08d95a4e307df1"
+          },
+          "body": {
+            "algo": "desk-body-v1",
+            "sha256": "fed1505c492d536d64976eeb180018939b38d1b19690db2e5e3cbe1c7829655d",
+            "bytes": 6883
+          },
+          "toolPolicy": [],
+          "license": "MIT",
+          "provenance": {
+            "origin": "agentflow-desk",
+            "upstream": null
+          },
+          "revoked": false
+        }
+      ]
+    },
+    {
       "id": "app-shell-error-contract",
       "tier": "desk",
       "releases": [
