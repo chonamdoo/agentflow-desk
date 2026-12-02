@@ -393,11 +393,20 @@ impl ServerState {
         })
     }
 
-    pub async fn start_headless_ingresses(state: &Arc<Self>) -> Result<(), std::io::Error> {
-        let allow_headless_ingresses = state.config.headless_host
-            && matches!(state.config.host_mode, HostMode::Normal | HostMode::BootHold)
+    pub async fn start_ingresses(state: &Arc<Self>) -> Result<(), std::io::Error> {
+        Self::start_ssh_attach(state).await?;
+        Self::spawn_tailscale_desired_restore(state);
+        Ok(())
+    }
+
+    async fn start_ssh_attach(state: &Arc<Self>) -> Result<(), std::io::Error> {
+        let allow_ssh_attach = state.config.headless_host
+            && matches!(
+                state.config.host_mode,
+                HostMode::Normal | HostMode::BootHold
+            )
             && state.config.legacy_upstream.is_none();
-        if !allow_headless_ingresses {
+        if !allow_ssh_attach {
             return Ok(());
         }
         let attach_port = state.config.effective_attach_port();
@@ -413,30 +422,41 @@ impl ServerState {
             MAX_CONCURRENT_CONNECTIONS,
             stop_rx,
         ));
-        state.ssh_attach.set_listener_handle(bound_port, stop_tx, task);
-
-        if state.data_dir.is_some()
-            && state
-                .tailscale_serve
-                .read_desired_state()
-                .is_some_and(|desired| desired.desired)
-        {
-            let restore_state = Arc::clone(state);
-            let shutdown_rx = state.shutdown_tx.subscribe();
-            tokio::spawn(async move {
-                let paired_count = restore_state.batch2_state.mobile_session_count();
-                let _ = restore_state
-                    .tailscale_serve
-                    .restore_desired_serve(
-                        Arc::clone(&restore_state),
-                        paired_count,
-                        shutdown_rx,
-                        DEFAULT_RESTORE_RETRY_DELAYS,
-                    )
-                    .await;
-            });
-        }
+        state
+            .ssh_attach
+            .set_listener_handle(bound_port, stop_tx, task);
         Ok(())
+    }
+
+    fn spawn_tailscale_desired_restore(state: &Arc<Self>) {
+        let allow_tailscale_restore = matches!(
+            state.config.host_mode,
+            HostMode::Normal | HostMode::BootHold
+        ) && state.config.legacy_upstream.is_none();
+        if !allow_tailscale_restore || state.data_dir.is_none() {
+            return;
+        }
+        if !state
+            .tailscale_serve
+            .read_desired_state()
+            .is_some_and(|desired| desired.desired)
+        {
+            return;
+        }
+        let restore_state = Arc::clone(state);
+        let shutdown_rx = state.shutdown_tx.subscribe();
+        tokio::spawn(async move {
+            let paired_count = restore_state.batch2_state.mobile_session_count();
+            let _ = restore_state
+                .tailscale_serve
+                .restore_desired_serve(
+                    Arc::clone(&restore_state),
+                    paired_count,
+                    shutdown_rx,
+                    DEFAULT_RESTORE_RETRY_DELAYS,
+                )
+                .await;
+        });
     }
 
     pub fn release_lock(&self) {
@@ -768,7 +788,7 @@ async fn spawn_server_inner(
         )
         .await?,
     );
-    if let Err(err) = ServerState::start_headless_ingresses(&state).await {
+    if let Err(err) = ServerState::start_ingresses(&state).await {
         state.ssh_attach.shutdown().await;
         state.tailscale_serve.shutdown().await;
         state.release_lock();

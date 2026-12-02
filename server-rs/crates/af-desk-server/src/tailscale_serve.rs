@@ -18,6 +18,7 @@ use tokio::sync::{Mutex as AsyncMutex, watch};
 use url::Url;
 
 use crate::auth::IngressMode;
+use crate::config::HostMode;
 use crate::server::{MAX_CONCURRENT_CONNECTIONS, ServerState, serve_ingress_listener};
 
 pub const DEFAULT_TAILSCALE_SERVE_PORT: u16 = 443;
@@ -159,6 +160,17 @@ impl TailscaleServeError {
             "tailscale_funnel_enabled",
             format!(
                 "Tailscale Funnel is enabled for port {serve_port}; public inbound exposure is disallowed."
+            ),
+        )
+    }
+
+    pub fn host_mode_blocked(mode: HostMode) -> Self {
+        Self::new(
+            StatusCode::CONFLICT,
+            "tailscale_host_mode_blocked",
+            format!(
+                "Tailscale Serve cannot be enabled while host mode is {}.",
+                mode.as_str()
             ),
         )
     }
@@ -1162,6 +1174,10 @@ impl TailscaleServeManager {
         paired_device_count: u32,
     ) -> Result<TailscaleStatus, TailscaleServeError> {
         let _guard = self.transition_lock.lock().await;
+        let host_mode = server_state.host_state.current_mode();
+        if !matches!(host_mode, HostMode::Normal | HostMode::BootHold) {
+            return Err(TailscaleServeError::host_mode_blocked(host_mode));
+        }
         if serve_port == 0 {
             return Err(TailscaleServeError::new(
                 StatusCode::BAD_REQUEST,
@@ -1555,6 +1571,12 @@ impl TailscaleServeManager {
         let mut retry_idx = 0usize;
         loop {
             if *shutdown_rx.borrow() {
+                return false;
+            }
+            if !matches!(
+                server_state.host_state.current_mode(),
+                HostMode::Normal | HostMode::BootHold
+            ) {
                 return false;
             }
             let Some(current) = self.read_desired_state() else {
