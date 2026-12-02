@@ -369,13 +369,14 @@ public final class AppStores {
                         notifyIfUnauthorized(error)
                         dispatch(.loadFailed(Self.errorMessage(error)))
                     }
-                case .postMessage(let roomId, let content, let turnSeq, let targetBotId):
+                case .postMessage(let roomId, let content, let turnSeq, let targetBotId, let attachments):
                     do {
                         let room = try await botRepo.sendRoomMessage(
                             roomId: roomId,
                             content: content,
                             turnSeq: turnSeq,
-                            targetBotId: targetBotId
+                            targetBotId: targetBotId,
+                            attachments: attachments
                         )
                         dispatch(.messageSent(room))
                         await MainActor.run { botsStore.send(.roomUpserted(room)) }

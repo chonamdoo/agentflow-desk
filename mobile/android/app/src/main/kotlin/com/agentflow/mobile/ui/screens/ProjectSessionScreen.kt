@@ -19,10 +19,13 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import kotlinx.coroutines.delay
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -143,8 +146,22 @@ fun ProjectSessionScreen(
             items(state.messages.size, key = { state.messages[it].messageId }) { index ->
                 SessionMessageRow(state.messages[index])
             }
-            if (session?.isActiveTurn == true || !state.liveProgressLabel.isNullOrBlank()) {
+            val isTurnActive = session?.isActiveTurn == true || !state.liveProgressLabel.isNullOrBlank()
+            if (isTurnActive) {
                 item(key = "active-turn-indicator") {
+                    var elapsedSeconds by remember(state.sessionId, state.messages.size) { mutableLongStateOf(0L) }
+                    LaunchedEffect(state.sessionId, state.messages.size, isTurnActive) {
+                        while (true) {
+                            delay(1_000L)
+                            elapsedSeconds += 1L
+                        }
+                    }
+                    val baseLabel = state.liveProgressLabel?.takeIf { it.isNotBlank() } ?: "응답을 생성하고 있습니다…"
+                    val elapsedText = when {
+                        elapsedSeconds <= 0L -> ""
+                        elapsedSeconds < 60L -> " · ${elapsedSeconds}초"
+                        else -> " · ${elapsedSeconds / 60}분 ${elapsedSeconds % 60}초"
+                    }
                     DsCard {
                         Row(
                             horizontalArrangement = Arrangement.spacedBy(10.dp),
@@ -156,7 +173,7 @@ fun ProjectSessionScreen(
                                 color = tokens.running,
                             )
                             Text(
-                                state.liveProgressLabel?.takeIf { it.isNotBlank() } ?: "응답을 생성하고 있습니다…",
+                                text = "$baseLabel$elapsedText",
                                 style = MaterialTheme.typography.bodyMedium,
                                 color = tokens.fg2,
                             )

@@ -22,16 +22,9 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
-import androidx.compose.foundation.text.KeyboardActions
-import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.ArrowUpward
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.HorizontalDivider
-import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -50,7 +43,6 @@ import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
@@ -88,13 +80,12 @@ import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.core.model.BotCharacterState
 import com.agentflow.mobile.core.model.BotSummary
+import com.agentflow.mobile.core.model.ChatAttachmentDraft
 import com.agentflow.mobile.core.model.HostMode
 import com.agentflow.mobile.core.model.MobileScope
-import com.agentflow.mobile.ui.components.VoiceListeningStrip
-import com.agentflow.mobile.ui.components.VoiceMicButton
-import com.agentflow.mobile.ui.components.VoiceStatusBanner
-import com.agentflow.mobile.ui.components.isListening
-import com.agentflow.mobile.ui.components.rememberVoiceInputController
+import com.agentflow.mobile.ui.components.ChatAttachmentSheet
+import com.agentflow.mobile.ui.components.UnifiedChatComposer
+import com.agentflow.mobile.ui.components.rememberChatAttachmentPicker
 import com.agentflow.mobile.core.model.RoomMessage
 import com.agentflow.mobile.core.model.RoomProgressState
 import com.agentflow.mobile.core.model.RoomSummary
@@ -125,6 +116,9 @@ fun RoomThreadScreen(
     hostMode: HostMode,
     nowMs: Long,
     onEditInput: (String) -> Unit,
+    onAddAttachment: (ChatAttachmentDraft) -> Unit = {},
+    onRemoveAttachment: (String) -> Unit = {},
+    onAttachmentError: (String) -> Unit = {},
     onInsertMention: (String) -> Unit,
     onSendMessage: () -> Unit,
     onUpdateRoom: (name: String?, botIds: List<String>?, mode: String?) -> Unit,
@@ -317,12 +311,17 @@ fun RoomThreadScreen(
         }
         if (room != null && room.canSendMessage) {
             RoomComposerBar(
+                roomKey = room.roomId,
                 input = state.composerInput,
+                attachments = state.attachments,
                 isSending = state.isSending,
-                canSend = canMutate && state.composerInput.isNotBlank() && !state.isSending,
+                canSend = canMutate && (state.composerInput.isNotBlank() || state.attachments.isNotEmpty()) && !state.isSending,
                 isCompleted = room.isCompleted,
                 participants = memberBots,
                 onEdit = onEditInput,
+                onAddAttachment = onAddAttachment,
+                onRemoveAttachment = onRemoveAttachment,
+                onAttachmentError = onAttachmentError,
                 onInsertMention = onInsertMention,
                 onSend = onSendMessage,
             )
@@ -626,16 +625,25 @@ private fun RoomMessageRow(
 
 @Composable
 private fun RoomComposerBar(
+    roomKey: String,
     input: String,
+    attachments: ImmutableList<ChatAttachmentDraft>,
     isSending: Boolean,
     canSend: Boolean,
     isCompleted: Boolean,
     participants: List<RoomParticipantInfo>,
     onEdit: (String) -> Unit,
+    onAddAttachment: (ChatAttachmentDraft) -> Unit,
+    onRemoveAttachment: (String) -> Unit,
+    onAttachmentError: (String) -> Unit,
     onInsertMention: (String) -> Unit,
     onSend: () -> Unit,
 ) {
-    val tokens = AgentFlowTokens.colors
+    var showAttachmentSheet by remember(roomKey) { mutableStateOf(false) }
+    val picker = rememberChatAttachmentPicker(
+        onAttachmentReady = onAddAttachment,
+        onError = onAttachmentError,
+    )
     val mentionQuery = remember(input) { RoomThreadReducer.extractAtMentionQuery(input) }
     val mentionCandidates = remember(participants, mentionQuery) {
         if (mentionQuery == null) {
@@ -653,36 +661,13 @@ private fun RoomComposerBar(
             }
         }
     }
-    val inputShape = RoundedCornerShape(AgentFlowRadius.xl)
-    val buttonShape = RoundedCornerShape(AgentFlowRadius.pill)
-    val voiceController = rememberVoiceInputController(
-        currentText = input,
-        onEdit = onEdit,
-    )
-    val handleSend = {
-        voiceController.stopListening()
-        onSend()
-    }
-
-    Column(modifier = Modifier.fillMaxWidth().background(tokens.s1).navigationBarsPadding()) {
-        HorizontalDivider(thickness = 1.dp, color = tokens.line)
-        VoiceStatusBanner(
-            state = voiceController.state,
-            onOpenSettings = voiceController::openAppSettings,
-            onDismiss = voiceController::dismissBanner,
-            modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
-        )
-        VoiceListeningStrip(
-            visible = voiceController.state.isListening,
-            onStop = voiceController::stopListening,
-            modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
-        )
+    Column(modifier = Modifier.fillMaxWidth()) {
         if (mentionCandidates.isNotEmpty()) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
                     .horizontalScroll(rememberScrollState())
-                    .padding(horizontal = 16.dp, vertical = 8.dp),
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
@@ -695,88 +680,29 @@ private fun RoomComposerBar(
                 }
             }
         }
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(start = 16.dp, end = 12.dp, top = 6.dp, bottom = 14.dp),
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-            verticalAlignment = Alignment.Bottom,
-        ) {
-            Box(
-                modifier = Modifier
-                    .weight(1f)
-                    .heightIn(min = 48.dp)
-                    .clip(inputShape)
-                    .background(tokens.sunk, inputShape)
-                    .border(1.dp, tokens.line2, inputShape)
-                    .padding(horizontal = 14.dp, vertical = 12.dp),
-                contentAlignment = Alignment.CenterStart,
-            ) {
-                if (input.isEmpty()) {
-                    Text(
-                        text = if (isCompleted) {
-                            "후속 메시지를 보내 이어가기 (@봇 멘션)"
-                        } else {
-                            "그룹에 메시지 보내기 (@봇 멘션)"
-                        },
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = tokens.fg4,
-                    )
-                }
-                BasicTextField(
-                    value = input,
-                    onValueChange = { updated ->
-                        voiceController.cancelForManualEdit()
-                        onEdit(updated)
-                    },
-                    modifier = Modifier.fillMaxWidth(),
-                    textStyle = MaterialTheme.typography.bodyMedium.copy(color = tokens.fg),
-                    cursorBrush = SolidColor(tokens.fg),
-                    maxLines = 4,
-                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
-                    keyboardActions = KeyboardActions(onSend = { if (canSend) handleSend() }),
-                )
-            }
-            VoiceMicButton(
-                isListening = voiceController.state.isListening,
-                enabled = !isSending,
-                onClick = voiceController::toggleListening,
+        UnifiedChatComposer(
+            value = input,
+            placeholder = if (isCompleted) {
+                "후속 메시지를 보내 이어가기 (@봇 멘션)"
+            } else {
+                "그룹에 메시지 보내기 (@봇 멘션)"
+            },
+            canSend = canSend,
+            isSending = isSending,
+            onEdit = onEdit,
+            onSend = onSend,
+            onOpenPlus = { showAttachmentSheet = true },
+            showModelPicker = false,
+            attachments = attachments,
+            onRemoveAttachment = onRemoveAttachment,
+        )
+        if (showAttachmentSheet) {
+            ChatAttachmentSheet(
+                onDismiss = { showAttachmentSheet = false },
+                onTakePhoto = picker.launchCamera,
+                onPickPhoto = picker.launchPhotoPicker,
+                onPickFile = picker.launchFilePicker,
             )
-            val sendBg = if (canSend) tokens.action else tokens.s2
-            val sendFg = if (canSend) tokens.actionInk else tokens.fg4
-            Box(
-                modifier = Modifier
-                    .size(44.dp)
-                    .clip(buttonShape)
-                    .background(sendBg, buttonShape)
-                    .then(
-                        if (canSend) {
-                            Modifier.clickable(
-                                role = Role.Button,
-                                onClickLabel = "보내기",
-                                onClick = handleSend,
-                            )
-                        } else {
-                            Modifier.border(1.dp, tokens.line, buttonShape)
-                        },
-                    ),
-                contentAlignment = Alignment.Center,
-            ) {
-                if (isSending) {
-                    CircularProgressIndicator(
-                        modifier = Modifier.size(18.dp),
-                        strokeWidth = 2.dp,
-                        color = sendFg,
-                    )
-                } else {
-                    Icon(
-                        imageVector = Icons.Rounded.ArrowUpward,
-                        contentDescription = "보내기",
-                        tint = sendFg,
-                        modifier = Modifier.size(18.dp),
-                    )
-                }
-            }
         }
     }
 }

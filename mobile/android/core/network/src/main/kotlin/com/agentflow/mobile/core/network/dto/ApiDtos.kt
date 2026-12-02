@@ -583,6 +583,7 @@ data class PatchRoomRequestDto(
 data class SendRoomMessageRequestDto(
     val content: String,
     val turnSeq: Int? = null,
+    val attachments: List<ChatAttachmentUploadDto>? = null,
 )
 
 @Serializable

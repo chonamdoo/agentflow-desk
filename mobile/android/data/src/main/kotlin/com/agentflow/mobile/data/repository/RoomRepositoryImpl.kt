@@ -148,15 +148,32 @@ class RoomRepositoryImpl @Inject constructor(
         roomId: String,
         content: String,
         turnSeq: Int?,
+    ): Result<RoomSendResult> = sendMessage(roomId, content, turnSeq, emptyList())
+
+    override suspend fun sendMessage(
+        roomId: String,
+        content: String,
+        turnSeq: Int?,
+        attachments: List<com.agentflow.mobile.core.model.ChatAttachmentDraft>,
     ): Result<RoomSendResult> = runCatching {
         requireMutableScope()
         val cleanContent = content.trim()
-        require(cleanContent.isNotEmpty()) { "보낼 메시지를 입력하세요" }
+        require(cleanContent.isNotEmpty() || attachments.isNotEmpty()) { "보낼 메시지를 입력하세요" }
+        val uploadAttachments = attachments
+            .takeIf { it.isNotEmpty() }
+            ?.map {
+                com.agentflow.mobile.core.network.dto.ChatAttachmentUploadDto(
+                    name = it.name,
+                    mimeType = it.mimeType,
+                    dataBase64 = it.dataBase64,
+                )
+            }
         val response = api.sendRoomMessage(
             roomId = roomId,
             request = SendRoomMessageRequestDto(
                 content = cleanContent,
                 turnSeq = turnSeq,
+                attachments = uploadAttachments,
             ),
         )
         if (response.code() == 401) throw UnauthorizedSessionException()

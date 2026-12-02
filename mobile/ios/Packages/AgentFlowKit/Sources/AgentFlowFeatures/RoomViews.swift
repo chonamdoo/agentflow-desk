@@ -306,7 +306,6 @@ public struct EditRoomMembersSheetView: View {
 /// `@bot` mention composer, follow-up messaging after `COMPLETED`, member editing, and stop control.
 public struct RoomDetailView: View {
     @Environment(\.colorScheme) private var colorScheme
-    @Environment(\.scenePhase) private var scenePhase
     private let roomId: String
     private let initialRoomName: String
     private let store: RoomDetailStore
@@ -316,7 +315,6 @@ public struct RoomDetailView: View {
     private let estopActive: Bool
 
     @State private var editSheetPresented = false
-    @StateObject private var voiceController = ComposerVoiceController()
     @FocusState private var composerFocused: Bool
 
     public init(
@@ -670,23 +668,13 @@ public struct RoomDetailView: View {
         let suggestionList = activeQuery.map {
             RoomMentionParser.matchingCandidates(for: $0, candidates: candidates)
         } ?? candidates
-        let canSendNow = canMutate
-            && (room?.canSendMessage ?? true)
+        let canCompose = canMutate && (room?.canSendMessage ?? true)
+        let canSendNow = canCompose
             && !store.state.isSending
-            && !store.state.composerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && (!store.state.composerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !store.state.attachments.isEmpty)
 
-        VStack(spacing: AgentFlowSpace.u2) {
-            VoiceStatusBanner(
-                state: voiceController.state,
-                onOpenSettings: { voiceController.openSettings() },
-                onDismiss: { voiceController.dismissBanner() }
-            )
-
-            if voiceController.state.isListening {
-                VoiceListeningStrip(onStop: { voiceController.stopListening() })
-            }
-
-            if !suggestionList.isEmpty && canMutate {
+        VStack(spacing: 0) {
+            if !suggestionList.isEmpty && canCompose {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 6) {
                         ForEach(suggestionList) { candidate in
@@ -705,73 +693,34 @@ public struct RoomDetailView: View {
                             .accessibilityIdentifier("room-mention-chip-\(candidate.botId)")
                         }
                     }
+                    .padding(.horizontal, AgentFlowSpace.u4)
                 }
+                .padding(.top, AgentFlowSpace.u2)
             }
 
-            HStack(spacing: AgentFlowSpace.u1) {
-                TextField(
-                    (room?.isCompleted == true) ? "후속 메시지 입력 또는 @봇 호출" : "@봇 호출 또는 메시지 입력",
-                    text: Binding(
-                        get: { store.state.composerText },
-                        set: { updated in
-                            voiceController.handleManualEdit(updatedText: updated)
-                            store.send(.updateComposer(updated))
-                        }
-                    )
-                )
-                .focused($composerFocused)
-                .font(AgentFlowFont.ui)
-                .foregroundStyle(palette.fg)
-                .padding(.horizontal, 12)
-                .frame(minHeight: 44)
-                .background(RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous).fill(palette.sunk))
-                .overlay(RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous).strokeBorder(palette.line2, lineWidth: 1))
-                .disabled(!canMutate || !(room?.canSendMessage ?? true))
-                .accessibilityIdentifier("room-composer-field")
-
-                VoiceMicButton(
-                    isListening: voiceController.state.isActive,
-                    isDisabled: !canMutate || !(room?.canSendMessage ?? true) || store.state.isSending,
-                    identifier: "room-composer-voice-mic",
-                    onTap: {
-                        voiceController.toggleListening(currentText: store.state.composerText) { updated in
-                            store.send(.updateComposer(updated))
-                        }
-                    }
-                )
-
-                Button {
-                    voiceController.stopListening()
+            UnifiedChatComposer(
+                text: Binding(
+                    get: { store.state.composerText },
+                    set: { store.send(.updateComposer($0)) }
+                ),
+                placeholder: (room?.isCompleted == true) ? "후속 메시지 입력 또는 @봇 호출" : "@봇 호출 또는 메시지 입력",
+                isSending: store.state.isSending,
+                canSend: canSendNow,
+                isInputDisabled: !canCompose,
+                isFocused: $composerFocused,
+                attachments: Binding(
+                    get: { store.state.attachments },
+                    set: { store.send(.updateAttachments($0)) }
+                ),
+                onAttachmentError: { store.send(.reportAttachmentError($0)) },
+                textFieldIdentifier: "room-composer-field",
+                sendButtonIdentifier: "room-composer-send",
+                voiceButtonIdentifier: "room-composer-voice-mic",
+                onSubmit: {
                     store.send(.sendMessage(candidates: candidates, now: Date()))
                     composerFocused = false
-                } label: {
-                    Image(systemName: "arrow.up")
-                        .font(.system(size: 16, weight: .semibold))
-                        .foregroundStyle(palette.actionInk)
-                        .frame(width: 44, height: 44)
-                        .background(RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous).fill(palette.action))
                 }
-                .buttonStyle(.plain)
-                .opacity(canSendNow ? 1.0 : 0.36)
-                .disabled(!canSendNow)
-                .accessibilityLabel("보내기")
-                .accessibilityIdentifier("room-composer-send")
-            }
-        }
-        .padding(.horizontal, AgentFlowSpace.u4)
-        .padding(.top, AgentFlowSpace.u2)
-        .padding(.bottom, AgentFlowSpace.u3)
-        .background(palette.s2, ignoresSafeAreaEdges: .bottom)
-        .overlay(alignment: .top) {
-            Rectangle().fill(palette.line2).frame(height: 0.5)
-        }
-        .onChange(of: scenePhase) { _, newPhase in
-            if VoiceLifecyclePolicy.shouldStop(for: newPhase, state: voiceController.state) {
-                voiceController.stopListening()
-            }
-        }
-        .onDisappear {
-            voiceController.stopListening()
+            )
         }
     }
 

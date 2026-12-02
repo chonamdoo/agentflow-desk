@@ -4,6 +4,7 @@ public struct RoomDetailState: Sendable, Equatable {
     public var roomId: String?
     public var room: RoomSummary?
     public var composerText: String
+    public var attachments: [ChatAttachmentDraft]
     public var isLoading: Bool
     public var isSending: Bool
     public var isStopping: Bool
@@ -19,6 +20,7 @@ public struct RoomDetailState: Sendable, Equatable {
         roomId: String? = nil,
         room: RoomSummary? = nil,
         composerText: String = "",
+        attachments: [ChatAttachmentDraft] = [],
         isLoading: Bool = false,
         isSending: Bool = false,
         isStopping: Bool = false,
@@ -33,6 +35,7 @@ public struct RoomDetailState: Sendable, Equatable {
         self.roomId = roomId
         self.room = room
         self.composerText = composerText
+        self.attachments = attachments
         self.isLoading = isLoading
         self.isSending = isSending
         self.isStopping = isStopping
@@ -56,6 +59,8 @@ public enum RoomDetailIntent: Sendable, Equatable {
     case loaded(RoomSummary)
     case loadFailed(String)
     case updateComposer(String)
+    case updateAttachments([ChatAttachmentDraft])
+    case reportAttachmentError(String)
     case insertMention(token: String)
     case sendMessage(candidates: [RoomMentionParser.MentionCandidate], now: Date)
     case messageSent(RoomSummary)
@@ -72,7 +77,7 @@ public enum RoomDetailIntent: Sendable, Equatable {
 
 public enum RoomDetailEffect: Sendable, Equatable {
     case fetchRoom(roomId: String)
-    case postMessage(roomId: String, content: String, turnSeq: Int?, targetBotId: String?)
+    case postMessage(roomId: String, content: String, turnSeq: Int?, targetBotId: String?, attachments: [ChatAttachmentDraft] = [])
     case postStop(roomId: String)
     case patchRoom(roomId: String, name: String?, botIds: [String], mode: String?)
 }
@@ -92,6 +97,7 @@ public struct RoomDetailReducer: MviReducer {
             if switchingRoom {
                 next.room = nil
                 next.composerText = ""
+                next.attachments = []
                 next.liveProgress = nil
                 next.progressStartedAt = nil
                 next.lastProgressAt = nil
@@ -128,6 +134,15 @@ public struct RoomDetailReducer: MviReducer {
             next.composerText = text
             return ReduceResult(state: next)
 
+        case .updateAttachments(let items):
+            next.attachments = items
+            next.errorMessage = nil
+            return ReduceResult(state: next)
+
+        case .reportAttachmentError(let message):
+            next.errorMessage = message
+            return ReduceResult(state: next)
+
         case .insertMention(let token):
             next.composerText = RoomMentionParser.applyMention(token: token, to: next.composerText)
             return ReduceResult(state: next)
@@ -141,17 +156,19 @@ public struct RoomDetailReducer: MviReducer {
                 return ReduceResult(state: next)
             }
             let trimmed = next.composerText.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !trimmed.isEmpty else { return ReduceResult(state: next) }
+            let pendingAttachments = next.attachments
+            guard !trimmed.isEmpty || !pendingAttachments.isEmpty else { return ReduceResult(state: next) }
             let targetBotId = RoomMentionParser.firstMentionedBotId(in: trimmed, candidates: candidates)
             let turnSeq = next.room?.turnSeq
             next.composerText = ""
+            next.attachments = []
             next.isSending = true
             next.errorMessage = nil
             next.progressStartedAt = now
             next.lastProgressAt = now
             return ReduceResult(
                 state: next,
-                effects: [.postMessage(roomId: roomId, content: trimmed, turnSeq: turnSeq, targetBotId: targetBotId)]
+                effects: [.postMessage(roomId: roomId, content: trimmed, turnSeq: turnSeq, targetBotId: targetBotId, attachments: pendingAttachments)]
             )
 
         case .messageSent(let updatedRoom):

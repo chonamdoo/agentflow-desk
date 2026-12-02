@@ -439,11 +439,18 @@ public struct SendRoomMessageRequestDTO: Encodable, Sendable {
     public let content: String
     public let turnSeq: Int?
     public let toBotId: String?
+    public let attachments: [ChatAttachmentUploadDTO]?
 
-    public init(content: String, turnSeq: Int? = nil, toBotId: String? = nil) {
+    public init(
+        content: String,
+        turnSeq: Int? = nil,
+        toBotId: String? = nil,
+        attachments: [ChatAttachmentDraft] = []
+    ) {
         self.content = content
         self.turnSeq = turnSeq
         self.toBotId = toBotId
+        self.attachments = attachments.isEmpty ? nil : attachments.map(ChatAttachmentUploadDTO.init)
     }
 }
 

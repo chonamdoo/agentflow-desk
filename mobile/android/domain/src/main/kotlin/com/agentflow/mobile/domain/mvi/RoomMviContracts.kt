@@ -1,12 +1,16 @@
 package com.agentflow.mobile.domain.mvi
 
 import androidx.compose.runtime.Immutable
+import com.agentflow.mobile.core.model.ChatAttachmentDraft
 import com.agentflow.mobile.core.model.DeskRealtimeEvent
 import com.agentflow.mobile.core.model.RoomMessage
 import com.agentflow.mobile.core.model.RoomProgressState
 import com.agentflow.mobile.core.model.RoomSummary
+import kotlinx.collections.immutable.ImmutableList
 import kotlinx.collections.immutable.ImmutableSet
+import kotlinx.collections.immutable.persistentListOf
 import kotlinx.collections.immutable.persistentSetOf
+import kotlinx.collections.immutable.toImmutableList
 import kotlinx.collections.immutable.toImmutableSet
 
 @Immutable
@@ -19,6 +23,7 @@ data class RoomThreadUiState(
     val isStopping: Boolean = false,
     val isCreating: Boolean = false,
     val composerInput: String = "",
+    val attachments: ImmutableList<ChatAttachmentDraft> = persistentListOf(),
     val errorMessage: String? = null,
     val activeProgress: RoomProgressState? = null,
     val terminalChainIds: ImmutableSet<String> = persistentSetOf(),
@@ -64,6 +69,29 @@ object RoomThreadReducer {
     fun editInput(state: RoomThreadUiState, input: String): RoomThreadUiState =
         state.copy(composerInput = input, errorMessage = null)
 
+    fun addAttachment(state: RoomThreadUiState, attachment: ChatAttachmentDraft): RoomThreadUiState {
+        if (state.attachments.size >= ChatAttachmentDraft.MAX_ATTACHMENTS) {
+            return state.copy(errorMessage = "첨부 파일은 최대 ${ChatAttachmentDraft.MAX_ATTACHMENTS}개까지 보낼 수 있습니다.")
+        }
+        val nextTotal = state.attachments.sumOf { it.sizeBytes } + attachment.sizeBytes
+        if (nextTotal > ChatAttachmentDraft.MAX_TOTAL_BYTES) {
+            return state.copy(errorMessage = "전체 첨부 용량은 최대 12MB까지 보낼 수 있습니다.")
+        }
+        return state.copy(
+            attachments = (state.attachments + attachment).toImmutableList(),
+            errorMessage = null,
+        )
+    }
+
+    fun removeAttachment(state: RoomThreadUiState, attachmentId: String): RoomThreadUiState =
+        state.copy(
+            attachments = state.attachments.filterNot { it.id == attachmentId }.toImmutableList(),
+            errorMessage = null,
+        )
+
+    fun reportAttachmentError(state: RoomThreadUiState, message: String): RoomThreadUiState =
+        state.copy(errorMessage = message)
+
     fun sendStarted(state: RoomThreadUiState): RoomThreadUiState =
         state.copy(isSending = true, errorMessage = null)
 
@@ -71,6 +99,7 @@ object RoomThreadReducer {
         state: RoomThreadUiState,
         updatedRoom: RoomSummary?,
         sentMessage: RoomMessage?,
+        sentAttachmentIds: Set<String> = emptySet(),
     ): RoomThreadUiState {
         val baseRoom = updatedRoom ?: state.room
         val mergedRoom = when {
@@ -85,10 +114,16 @@ object RoomThreadReducer {
         } else {
             state.terminalChainIds
         }
+        val remainingAttachments = if (sentAttachmentIds.isEmpty()) {
+            persistentListOf()
+        } else {
+            state.attachments.filterNot { it.id in sentAttachmentIds }.toImmutableList()
+        }
         return state.copy(
             room = mergedRoom,
             isSending = false,
             composerInput = "",
+            attachments = remainingAttachments,
             errorMessage = null,
             terminalChainIds = nextTerminalChains,
         )

@@ -2,6 +2,7 @@ package com.agentflow.mobile.viewmodel
 
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.agentflow.mobile.core.model.ChatAttachmentDraft
 import com.agentflow.mobile.core.model.RoomSummary
 import com.agentflow.mobile.domain.mvi.RoomThreadReducer
 import com.agentflow.mobile.domain.mvi.RoomThreadUiState
@@ -73,6 +74,18 @@ class RoomThreadViewModel @Inject constructor(
         mutableState.value = RoomThreadReducer.editInput(mutableState.value, text)
     }
 
+    fun addAttachment(attachment: ChatAttachmentDraft) {
+        mutableState.value = RoomThreadReducer.addAttachment(mutableState.value, attachment)
+    }
+
+    fun removeAttachment(attachmentId: String) {
+        mutableState.value = RoomThreadReducer.removeAttachment(mutableState.value, attachmentId)
+    }
+
+    fun reportAttachmentError(message: String) {
+        mutableState.value = RoomThreadReducer.reportAttachmentError(mutableState.value, message)
+    }
+
     fun insertMention(handle: String) {
         val updated = RoomThreadReducer.applyAtMention(mutableState.value.composerInput, handle)
         mutableState.value = RoomThreadReducer.editInput(mutableState.value, updated)
@@ -123,7 +136,9 @@ class RoomThreadViewModel @Inject constructor(
         val current = mutableState.value
         val roomId = current.roomId ?: current.room?.roomId ?: return
         val content = current.composerInput.trim()
-        if (content.isEmpty() || current.isSending) return
+        val sentAttachments = current.attachments
+        if ((content.isEmpty() && sentAttachments.isEmpty()) || current.isSending) return
+        val sentIds = sentAttachments.mapTo(mutableSetOf()) { it.id }
         mutableState.value = RoomThreadReducer.sendStarted(current)
         viewModelScope.launch {
             val turnSeq = if (current.room?.isCompleted == true || current.room?.isHalted == true) {
@@ -131,12 +146,18 @@ class RoomThreadViewModel @Inject constructor(
             } else {
                 current.room?.turnSeq
             }
-            roomRepository.sendMessage(roomId = roomId, content = content, turnSeq = turnSeq)
+            roomRepository.sendMessage(
+                roomId = roomId,
+                content = content,
+                turnSeq = turnSeq,
+                attachments = sentAttachments,
+            )
                 .onSuccess { result ->
                     mutableState.value = RoomThreadReducer.sendSucceeded(
                         state = mutableState.value,
                         updatedRoom = result.room,
                         sentMessage = result.message,
+                        sentAttachmentIds = sentIds,
                     )
                     mutatedChannel.trySend(roomId)
                     if (result.room == null) {

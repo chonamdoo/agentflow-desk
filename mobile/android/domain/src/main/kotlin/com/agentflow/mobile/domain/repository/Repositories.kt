@@ -319,6 +319,12 @@ interface RoomRepository {
         content: String,
         turnSeq: Int? = null,
     ): Result<RoomSendResult>
+    suspend fun sendMessage(
+        roomId: String,
+        content: String,
+        turnSeq: Int? = null,
+        attachments: List<com.agentflow.mobile.core.model.ChatAttachmentDraft>,
+    ): Result<RoomSendResult> = sendMessage(roomId, content, turnSeq)
     suspend fun stopRoom(
         roomId: String,
         reason: String? = null,

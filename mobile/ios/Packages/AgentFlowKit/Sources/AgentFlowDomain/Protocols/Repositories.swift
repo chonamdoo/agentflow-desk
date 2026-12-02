@@ -113,7 +113,8 @@ public protocol BotRepository: Sendable {
         roomId: String,
         content: String,
         turnSeq: Int?,
-        targetBotId: String?
+        targetBotId: String?,
+        attachments: [ChatAttachmentDraft]
     ) async throws -> RoomSummary
     func stopRoom(roomId: String) async throws -> RoomSummary
 }
@@ -238,6 +239,22 @@ public extension BotRepository {
         content: String,
         turnSeq: Int?,
         targetBotId: String?
+    ) async throws -> RoomSummary {
+        try await sendRoomMessage(
+            roomId: roomId,
+            content: content,
+            turnSeq: turnSeq,
+            targetBotId: targetBotId,
+            attachments: []
+        )
+    }
+
+    func sendRoomMessage(
+        roomId: String,
+        content: String,
+        turnSeq: Int?,
+        targetBotId: String?,
+        attachments: [ChatAttachmentDraft]
     ) async throws -> RoomSummary {
         throw DomainError.serverRefused(code: "mobile_readonly", message: "보기 전용으로 연결된 기기에서는 그룹 대화에 메시지를 보낼 수 없습니다.")
     }

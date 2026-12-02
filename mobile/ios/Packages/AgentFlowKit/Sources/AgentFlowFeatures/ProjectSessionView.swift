@@ -102,15 +102,20 @@ public struct ProjectSessionView: View {
                 }
 
                 if session?.isActiveTurn == true {
-                    HStack(spacing: AgentFlowSpace.u2) {
-                        ProgressView()
-                        Text("응답을 생성하고 있습니다…")
-                            .font(AgentFlowFont.xxs)
-                            .foregroundStyle(palette.fg3)
+                    TimelineView(.periodic(from: .now, by: 1.0)) { context in
+                        let start = state.messages.last?.createdAt ?? Date()
+                        let secs = max(0, Int(context.date.timeIntervalSince(start)))
+                        let elapsed = secs < 60 ? "\(secs)초" : "\(secs / 60)분 \(secs % 60)초"
+                        HStack(spacing: AgentFlowSpace.u2) {
+                            ProgressView()
+                            Text(secs > 0 ? "응답을 생성하고 있습니다… · \(elapsed)" : "응답을 생성하고 있습니다…")
+                                .font(AgentFlowFont.xxs)
+                                .foregroundStyle(palette.fg3)
+                        }
+                        .padding(AgentFlowSpace.u3)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .agentFlowCard()
                     }
-                    .padding(AgentFlowSpace.u3)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .agentFlowCard()
                 }
             }
             .padding(.horizontal, AgentFlowSpace.u4)

@@ -583,6 +583,9 @@ fun AgentFlowAppShell(
                         hostMode = effectiveHostStatus?.mode ?: com.agentflow.mobile.core.model.HostMode.NORMAL,
                         nowMs = nowMs,
                         onEditInput = roomThreadViewModel::editInput,
+                        onAddAttachment = roomThreadViewModel::addAttachment,
+                        onRemoveAttachment = roomThreadViewModel::removeAttachment,
+                        onAttachmentError = roomThreadViewModel::reportAttachmentError,
                         onInsertMention = roomThreadViewModel::insertMention,
                         onSendMessage = roomThreadViewModel::sendMessage,
                         onUpdateRoom = { nextName, nextBotIds, nextMode ->

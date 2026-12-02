@@ -281,7 +281,8 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, BotReposito
         roomId: String,
         content: String,
         turnSeq: Int?,
-        targetBotId: String?
+        targetBotId: String?,
+        attachments: [ChatAttachmentDraft]
     ) async throws -> RoomSummary {
         let (profile, token) = try await activeContext()
         if profile.scope == .readonly {
@@ -291,7 +292,12 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, BotReposito
         let dto: RoomEnvelopeDTO = try await apiClient.post(
             baseURL: profile.baseURL,
             path: "/api/bots/rooms/\(encodedRoom)/messages",
-            body: SendRoomMessageRequestDTO(content: content, turnSeq: turnSeq, toBotId: targetBotId),
+            body: SendRoomMessageRequestDTO(
+                content: content,
+                turnSeq: turnSeq,
+                toBotId: targetBotId,
+                attachments: attachments
+            ),
             bearerToken: token
         )
         return SurfaceMapper.room(dto.room)

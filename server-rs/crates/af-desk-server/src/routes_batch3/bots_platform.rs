@@ -388,6 +388,43 @@ async fn handle_rooms_route(
     let room_id = rid.to_string();
     match action {
         "messages" => {
+            let raw_body = body;
+            let data_dir_for_att = ctx.data_dir.to_path_buf();
+            let rid_for_att = room_id.clone();
+            let ingest_res = tokio::task::spawn_blocking(move || {
+                ingest_chat_attachments(&data_dir_for_att, "rooms", &rid_for_att, &raw_body)
+            })
+            .await;
+            let (mut body, saved_attachments) = match ingest_res {
+                Ok(Ok(pair)) => pair,
+                Ok(Err(err)) => return Some(ctx.err(err.status, err.code, &err.message)),
+                Err(err) => {
+                    return Some(ctx.err(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "internal_error",
+                        &err.to_string(),
+                    ));
+                }
+            };
+            if let Some(summary) = format_attachments_summary(&saved_attachments)
+                && let Some(obj) = body.as_object_mut()
+            {
+                let existing = obj
+                    .get("content")
+                    .or_else(|| obj.get("bodyText"))
+                    .or_else(|| obj.get("message"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                let combined = if existing.is_empty() {
+                    summary
+                } else {
+                    format!("{existing}\n\n{summary}")
+                };
+                obj.insert("content".to_string(), Value::String(combined));
+            }
+            let attachment_context = format_attachments_prompt_block(&saved_attachments);
             let should_spawn = is_owner_room_message(&body);
             let explicit_target = body
                 .get("handoffToBotId")
@@ -403,10 +440,15 @@ async fn handle_rooms_route(
                 Ok(v) => {
                     sync_db_events_and_notify(ctx.db, ctx.realtime).await;
                     if should_spawn && v["members"].as_array().is_some_and(|m| !m.is_empty()) {
-                        let trigger_content = v["message"]["content"]
+                        let base_trigger = v["message"]["content"]
                             .as_str()
                             .unwrap_or_default()
                             .to_string();
+                        let trigger_content = match attachment_context.as_deref() {
+                            Some(block) if base_trigger.trim().is_empty() => block.to_string(),
+                            Some(block) => format!("{base_trigger}\n\n{block}"),
+                            None => base_trigger,
+                        };
                         let trigger_message_id = v["message"]["messageId"]
                             .as_str()
                             .map(ToString::to_string);
