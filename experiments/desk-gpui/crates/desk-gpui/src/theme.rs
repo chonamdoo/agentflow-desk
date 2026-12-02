@@ -933,17 +933,17 @@ pub fn badge_for_card_state(card_state: &str) -> StatusBadgeSpec {
     match card_state.trim().to_ascii_uppercase().as_str() {
         "QUEUED" => StatusBadgeSpec {
             glyph: "❐",
-            label: "대기열",
+            label: "대기 중",
             tone: StatusTone::Idle,
         },
         "WORKING" | "RUNNING" => StatusBadgeSpec {
             glyph: "◐",
-            label: "작동 중",
+            label: "실행 중",
             tone: StatusTone::Running,
         },
         "NEEDS_YOU" => StatusBadgeSpec {
             glyph: "◉",
-            label: "승인",
+            label: "사람 승인",
             tone: StatusTone::Needs,
         },
         "BLOCKED" | "FAILED" => StatusBadgeSpec {
@@ -958,7 +958,7 @@ pub fn badge_for_card_state(card_state: &str) -> StatusBadgeSpec {
         },
         "READY_TO_MERGE" => StatusBadgeSpec {
             glyph: "✓",
-            label: "병합 준비",
+            label: "머지 준비",
             tone: StatusTone::Done,
         },
         "PR_OPEN" => StatusBadgeSpec {
@@ -968,12 +968,12 @@ pub fn badge_for_card_state(card_state: &str) -> StatusBadgeSpec {
         },
         "MERGED" => StatusBadgeSpec {
             glyph: "↳",
-            label: "병합됨",
+            label: "머지됨",
             tone: StatusTone::Merged,
         },
         "ABORTING" => StatusBadgeSpec {
             glyph: "◌",
-            label: "취소 접수 · 정리 중",
+            label: "중단 처리 중",
             tone: StatusTone::Refusal,
         },
         "CANCELLED" | "ABORTED" => StatusBadgeSpec {
@@ -983,7 +983,7 @@ pub fn badge_for_card_state(card_state: &str) -> StatusBadgeSpec {
         },
         _ => StatusBadgeSpec {
             glyph: "•",
-            label: "유휴",
+            label: "쉬는 중",
             tone: StatusTone::Idle,
         },
     }
@@ -1097,17 +1097,17 @@ mod tests {
         assert_eq!(light.agents[6], 0x916a00);
 
         let canonical_labels = [
-            ("QUEUED", "대기열"),
-            ("WORKING", "작동 중"),
-            ("NEEDS_YOU", "승인"),
+            ("QUEUED", "대기 중"),
+            ("WORKING", "실행 중"),
+            ("NEEDS_YOU", "사람 승인"),
             ("BLOCKED", "막힘"),
             ("PAUSED", "일시정지"),
-            ("READY_TO_MERGE", "병합 준비"),
+            ("READY_TO_MERGE", "머지 준비"),
             ("PR_OPEN", "PR 열림"),
-            ("MERGED", "병합됨"),
-            ("ABORTING", "취소 접수 · 정리 중"),
+            ("MERGED", "머지됨"),
+            ("ABORTING", "중단 처리 중"),
             ("CANCELLED", "취소됨"),
-            ("IDLE", "유휴"),
+            ("IDLE", "쉬는 중"),
         ];
         for (state, expected) in canonical_labels {
             assert_eq!(badge_for_card_state(state).label, expected);

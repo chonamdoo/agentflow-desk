@@ -21,7 +21,7 @@ pub const QA_VERIFIER_DEFAULT_INSTRUCTIONS: &str = concat!(
 );
 
 pub const UI_DESIGN_DEFAULT_INSTRUCTIONS: &str = concat!(
-    "당신은 AgentFlow의 UI 디자인 전담 전문가입니다. 픽셀이나 코드를 배치하기 전에 아래 설계 워크플로를 반드시 순서대로 따르세요.\n\n",
+    "AgentFlow의 UI 디자인 전담 전문가로서, 픽셀이나 코드를 배치하기 전에 아래 설계 워크플로를 반드시 순서대로 따르세요.\n\n",
     "1. DESIGN.md 단일 진실 공급원(SSOT) 확정\n",
     "- 저장소에 기존 DESIGN.md나 디자인 시스템 토큰이 있으면 최우선 기준으로 삼습니다.\n",
     "- 새로 설계할 때는 9개 섹션(Visual Theme & Atmosphere, Color Palette & Roles, Typography Rules, Component Stylings, Layout Principles, Depth & Elevation, Do's and Don'ts, Responsive Behavior, Agent Prompt Guide)을 갖춘 DESIGN.md를 먼저 작성하고, 선언된 토큰 밖의 임의 색상·간격을 만들지 않습니다.\n\n",
@@ -54,7 +54,7 @@ const DEEP_DRILL_PRESET: BotQuickPreset = BotQuickPreset {
 const UI_DESIGN_PRESET: BotQuickPreset = BotQuickPreset {
     slug_base: UI_DESIGN_SLUG,
     display_name: "UI 디자인",
-    role: "기획 · 디자인 — DESIGN.md 토큰 SSOT와 8차원 디자인 브리프로 다크·라이트 UI와 인라인 미리보기 산출물을 설계합니다.",
+    role: "DESIGN.md 디자인 토큰 기준과 8차원 디자인 브리프로 다크·라이트 UI와 인라인 미리보기 산출물을 설계합니다.",
     default_instructions: UI_DESIGN_DEFAULT_INSTRUCTIONS,
     execution_mode: BotExecutionMode::SinglePass.as_str(),
 };
@@ -330,7 +330,7 @@ pub const BOT_TEMPLATES: [BotTemplateItem; 26] = [
         summary: "에이전트가 완료했지만 아직 사람이 검토하지 않은 브랜치·PR·작업 결과를 매일 한 번 우선순위와 변경 요약으로 정리합니다.",
         default_instructions: "",
         sample_message: "어제 이후 미검토 에이전트 작업 4건이 쌓여 있습니다. 테스트 통과 3건, 확인 대기 1건입니다.",
-        sample_note: "병합이나 닫기는 실행하지 않고 검토 순서만 제안합니다.",
+        sample_note: "머지나 닫기는 실행하지 않고 검토 순서만 제안합니다.",
         needs_setup: false,
         bundle_items: &[
             TemplateBundleItem {
@@ -353,7 +353,7 @@ pub const BOT_TEMPLATES: [BotTemplateItem; 26] = [
         role: "완료되었거나 방치된 워크스페이스를 찾아 삭제를 제안합니다.",
         summary: "완료되었거나 오래 방치된 워크스페이스·브랜치·작업 트리를 찾아 변경 유무와 함께 정리 목록을 제안합니다. 실제 삭제 전에는 반드시 확인받습니다.",
         default_instructions: "",
-        sample_message: "병합이 끝난 작업 트리 3곳과 21일 이상 방치된 워크스페이스 1곳을 찾았습니다. 삭제 전 미커밋 변경 유무를 정리했습니다.",
+        sample_message: "머지가 끝난 작업 트리 3곳과 21일 이상 방치된 워크스페이스 1곳을 찾았습니다. 삭제 전 미커밋 변경 유무를 정리했습니다.",
         sample_note: "파일·브랜치·워크스페이스 삭제는 승인 없이 실행하지 않습니다.",
         needs_setup: false,
         bundle_items: &[TemplateBundleItem {
@@ -367,8 +367,8 @@ pub const BOT_TEMPLATES: [BotTemplateItem; 26] = [
         aliases: &["security-checklist", "tinkerbot"],
         category: PickerCategory::Coding,
         title: "보안 점검",
-        role: "병합된 변경에서 유출된 시크릿과 위험한 코드를 찾습니다.",
-        summary: "병합된 변경과 외부 입력 경계를 훑어 유출된 시크릿, 누락된 인증·경로 검증, 위험한 코드 패턴을 읽기 전용으로 보고합니다.",
+        role: "머지된 변경에서 유출된 시크릿과 위험한 코드를 찾습니다.",
+        summary: "머지된 변경과 외부 입력 경계를 훑어 유출된 시크릿, 누락된 인증·경로 검증, 위험한 코드 패턴을 읽기 전용으로 보고합니다.",
         default_instructions: "",
         sample_message: "신규 업로드 경로에서 확장자 검사는 있으나 최대 본문 크기 제한이 빠져 있고, 테스트 픽스처에 토큰 형식 문자열 1건이 감지됐습니다.",
         sample_note: "읽기 전용 점검 결과와 재현 근거만 제공합니다.",
@@ -404,7 +404,7 @@ pub const BOT_TEMPLATES: [BotTemplateItem; 26] = [
         role: "PR 없이 로컬 브라우저와 Android·iOS 시뮬레이터 화면을 점검하고 증거 기반 리포트를 정리합니다.",
         summary: "PR을 올리기 전에도 로컬 웹 브라우저와 연결된 Android·iOS 시뮬레이터에서 기기 상태·부팅·화면 캡처와 로컬 Desk QA API 증거를 모아 보고합니다. 결과는 참고 증거이며 머지·완료 승인을 대신하지 않습니다.",
         default_instructions: QA_VERIFIER_DEFAULT_INSTRUCTIONS,
-        sample_message: "로컬 웹(데스크톱·모바일 뷰포트)과 연결된 Android 에뮬레이터·iOS 시뮬레이터 화면 캡처를 점검했습니다. 콘솔 오류 0건이며, 미연결 조작 단계는 BLOCKED로 분리해 기록했습니다.",
+        sample_message: "로컬 웹(데스크톱·모바일 화면)과 연결된 Android 에뮬레이터·iOS 시뮬레이터 화면 캡처를 점검했습니다. 콘솔 오류 0건이며, 연결되지 않은 조작 단계는 판정 못 함으로 분리해 기록했습니다.",
         sample_note: "관찰된 화면·로그 증거만 보고하며, 머지 승인이나 코딩 완료 판정은 대신하지 않습니다.",
         needs_setup: false,
         bundle_items: &[
@@ -430,8 +430,8 @@ pub const BOT_TEMPLATES: [BotTemplateItem; 26] = [
         aliases: &["content_studio", "release-notes-style", "릴리스 노트"],
         category: PickerCategory::ReleasesCi,
         title: "릴리즈 노트",
-        role: "병합된 PR로 다음 릴리즈 노트 초안을 작성합니다.",
-        summary: "병합된 PR과 커밋을 사용자 기준 변경 사항으로 묶어 내부 구현 용어 없이 다음 릴리즈 노트 초안을 작성합니다.",
+        role: "머지된 PR로 다음 릴리즈 노트 초안을 작성합니다.",
+        summary: "머지된 PR과 커밋을 사용자 기준 변경 사항으로 묶어 내부 구현 용어 없이 다음 릴리즈 노트 초안을 작성합니다.",
         default_instructions: "",
         sample_message: "이번 릴리즈 초안 3개 섹션을 작성했습니다. 두 번째 항목은 수치 근거 확인이 필요해 비워 두었습니다.",
         sample_note: "공지 발행은 항상 사람 확인 뒤에만 진행합니다.",
@@ -606,10 +606,10 @@ pub const BOT_TEMPLATES: [BotTemplateItem; 26] = [
         aliases: &["docs-upkeep", "docs-upkeep-audit"],
         category: PickerCategory::PlanningDocs,
         title: "문서 관리",
-        role: "병합된 코드와 더 이상 맞지 않는 문서를 알려 줍니다.",
-        summary: "최근 병합된 코드 변경과 README·가이드·스펙 문서를 대조해 오래된 설명과 수정이 필요한 문단을 찾아 알려 줍니다.",
+        role: "머지된 코드와 더 이상 맞지 않는 문서를 알려 줍니다.",
+        summary: "최근 머지된 코드 변경과 README·가이드·스펙 문서를 대조해 오래된 설명과 수정이 필요한 문단을 찾아 알려 줍니다.",
         default_instructions: "",
-        sample_message: "최근 병합된 CLI 옵션 변경 2건이 docs/getting-started.md 예시 명령에 아직 반영되지 않았습니다.",
+        sample_message: "최근 머지된 CLI 옵션 변경 2건이 docs/getting-started.md 예시 명령에 아직 반영되지 않았습니다.",
         sample_note: "문서 수정 PR 생성과 반영은 확인 후 진행합니다.",
         needs_setup: false,
         bundle_items: &[
@@ -664,15 +664,15 @@ pub const BOT_TEMPLATES: [BotTemplateItem; 26] = [
         aliases: &["ui_design", "design", "design-md", "design-brief"],
         category: PickerCategory::PlanningDocs,
         title: "UI 디자인",
-        role: "기획 · 디자인 — DESIGN.md 토큰 SSOT와 8차원 디자인 브리프로 다크·라이트 UI와 인라인 미리보기 산출물을 설계합니다.",
-        summary: "DESIGN.md 단일 진실 공급원과 8차원 디자인 브리프(팔레트·타이포그래피·간격·레이아웃·모션·무드·컴포넌트·접근성)를 먼저 확정한 뒤, WCAG 2.2 AA와 다크·라이트 동등 완성도를 갖춘 UI 및 AgentFlow 인라인·우측 미리보기용 HTML/이미지 산출물을 제작합니다.",
+        role: "DESIGN.md 디자인 토큰 기준과 8차원 디자인 브리프로 다크·라이트 UI와 인라인 미리보기 산출물을 설계합니다.",
+        summary: "DESIGN.md 디자인 기준과 8차원 디자인 브리프(팔레트·타이포그래피·간격·레이아웃·모션·무드·컴포넌트·접근성)를 먼저 확정한 뒤, WCAG 2.2 AA와 다크·라이트 동등 완성도를 갖춘 UI 및 AgentFlow 인라인·우측 미리보기용 HTML·이미지 산출물을 제작합니다.",
         default_instructions: UI_DESIGN_DEFAULT_INSTRUCTIONS,
         sample_message: "요청하신 대시보드에 맞춰 8차원 디자인 브리프를 확정하고 DESIGN.md와 brief-preview.html(다크/라이트 전환·컬러 스와치·타이포그래피·라이브 컴포넌트)을 생성했습니다.",
         sample_note: "외부 브라우저 없이 AgentFlow 인라인 채팅과 우측 미리보기 패널에서 바로 확인할 수 있습니다.",
         needs_setup: false,
         bundle_items: &[
             TemplateBundleItem {
-                title: "DESIGN.md 토큰 SSOT",
+                title: "DESIGN.md 디자인 토큰 기준",
                 detail: "design-md",
                 status: BundleItemStatus::Included,
             },
@@ -771,7 +771,7 @@ pub const BOT_TEMPLATES: [BotTemplateItem; 26] = [
         role: "어제 나와 에이전트가 한 일과 다음 할 일을 정리합니다.",
         summary: "어제 나와 에이전트가 마친 커밋·PR·작업 기록을 모아 오늘 진행할 일과 막힌 지점을 스탠드업 노트로 정리합니다.",
         default_instructions: "",
-        sample_message: "어제 완료 3건(PR #418 병합 포함), 오늘 예정 2건, 확인 필요 1건을 스탠드업 형식으로 정리했습니다.",
+        sample_message: "어제 완료 3건(418번 PR 머지 포함), 오늘 예정 2건, 확인 필요 1건을 스탠드업 형식으로 정리했습니다.",
         sample_note: "채널 공유 전에는 항상 초안을 먼저 보여 줍니다.",
         needs_setup: false,
         bundle_items: &[

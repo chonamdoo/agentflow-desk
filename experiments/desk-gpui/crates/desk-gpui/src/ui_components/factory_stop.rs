@@ -33,9 +33,9 @@ impl StopState {
         match self {
             Self::Unknown => "자동 실행 상태 확인 필요",
             Self::Reading => "자동 실행 상태 확인 중",
-            Self::Stopping => "전체 멈춤 요청 중",
-            Self::Resuming => "멈춤 해제 요청 중",
-            Self::On(_) => "전체 자동 실행 멈춤 상태",
+            Self::Stopping => "전체 정지 요청 중",
+            Self::Resuming => "전체 정지 해제 요청 중",
+            Self::On(_) => "전체 정지 상태",
             Self::Off => "자동 실행 켜짐",
         }
     }
@@ -43,7 +43,7 @@ impl StopState {
     fn allows(self, command: FactoryCommand) -> bool {
         match command {
             FactoryCommand::Read => matches!(self, Self::Unknown | Self::On(_) | Self::Off),
-            FactoryCommand::Stop => self != Self::Stopping,
+            FactoryCommand::Stop => !matches!(self, Self::Stopping | Self::On(_)),
             FactoryCommand::Resume(revision) => self == Self::On(revision),
         }
     }
@@ -160,10 +160,10 @@ impl FactoryStopControl {
         div().max_w_full().min_w_0().flex().flex_wrap().items_center().gap(px(space::S2U))
             .child(div().flex_shrink_0().whitespace_nowrap().text_size(px(type_scale::UI))
                 .text_color(rgb(palette.text_primary)).child(state.label()))
-            .child(button("factory-global-stop", "전체 멈춤", FactoryCommand::Stop))
+            .child(button("factory-global-stop", "전체 정지", FactoryCommand::Stop))
             .when(state == StopState::Unknown, |d| d.child(button("factory-global-read", "상태 확인", FactoryCommand::Read)))
             .when_some(match state { StopState::On(revision) => Some(revision), _ => None }, |d, revision| {
-                d.child(button("factory-global-resume", "멈춤 해제", FactoryCommand::Resume(revision)))
+                d.child(button("factory-global-resume", "전체 정지 해제", FactoryCommand::Resume(revision)))
             })
     }
 }
@@ -189,6 +189,8 @@ mod tests {
         assert!(session.begin(4, super::FactoryCommand::Read).is_none());
         assert!(!session.finish(initial_read, on(3)));
         assert!(session.finish(stop, on(4)));
+        assert_eq!(session.state, super::StopState::On(4));
+        assert!(session.begin(4, super::FactoryCommand::Stop).is_none());
         assert!(session.begin(4, super::FactoryCommand::Resume(3)).is_none());
         let resume = session.begin(4, super::FactoryCommand::Resume(4)).unwrap();
         let new_stop = session.begin(4, super::FactoryCommand::Stop).unwrap();
@@ -196,6 +198,17 @@ mod tests {
         assert!(session.finish(new_stop, None));
         assert_eq!(session.state, super::StopState::Unknown);
         assert!(session.begin(4, super::FactoryCommand::Resume(4)).is_none());
+    }
+
+    #[test]
+    fn factory_stop_uses_adr0003_stop_labels_and_rejects_duplicate_stop_when_already_on() {
+        assert_eq!(super::StopState::Stopping.label(), "전체 정지 요청 중");
+        assert_eq!(super::StopState::Resuming.label(), "전체 정지 해제 요청 중");
+        assert_eq!(super::StopState::On(1).label(), "전체 정지 상태");
+        assert!(!super::StopState::On(1).allows(super::FactoryCommand::Stop));
+        assert!(!super::StopState::Stopping.allows(super::FactoryCommand::Stop));
+        assert!(super::StopState::Resuming.allows(super::FactoryCommand::Stop));
+        assert!(super::StopState::Off.allows(super::FactoryCommand::Stop));
     }
 
     #[test]

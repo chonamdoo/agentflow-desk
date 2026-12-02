@@ -291,7 +291,7 @@ pub fn bot_live_status_badge(bot: &BotSidebarItem) -> Option<ProjectLiveBadge> {
     };
     if bot.estopped {
         return Some(ProjectLiveBadge {
-            label: with_perm("전체 봇 멈춤"),
+            label: with_perm("전체 정지"),
             tone: StatusTone::Failed,
         });
     }
@@ -379,7 +379,7 @@ pub fn room_live_status_badge(room: &RoomSidebarItem) -> ProjectLiveBadge {
     }
     if state_upper == "ESTOPPED" {
         return ProjectLiveBadge {
-            label: "긴급 멈춤".to_string(),
+            label: "전체 정지".to_string(),
             tone: StatusTone::Failed,
         };
     }
@@ -1573,7 +1573,7 @@ impl Render for TaskListPane {
             .child(render_primary_sidebar_row(
                 "sidebar-nav-schedule",
                 IconName::Calendar,
-                "스케줄",
+                "일정",
                 schedule_active,
                 None,
                 palette,
@@ -3399,7 +3399,7 @@ mod tests {
             .collect();
         assert_eq!(matched.len(), 1);
         assert_eq!(matched[0].id, "s-1");
-        assert_eq!(badge_for_card_state(&runs[0].card_state).label, "승인");
+        assert_eq!(badge_for_card_state(&runs[0].card_state).label, "사람 승인");
     }
 
     #[test]
@@ -3539,6 +3539,15 @@ mod tests {
             bot.clone(),
             second_bot.clone()
         ]));
+        let estopped_bot = BotSidebarItem {
+            working: false,
+            estopped: true,
+            ..second_bot.clone()
+        };
+        assert_eq!(
+            bot_live_status_badge(&estopped_bot).map(|b| (b.label, b.tone)),
+            Some(("전체 정지".to_string(), StatusTone::Failed))
+        );
         let paused_bot = BotSidebarItem {
             working: false,
             paused: true,
@@ -3602,6 +3611,17 @@ mod tests {
         assert_eq!(
             room_live_status_badge(&budget_room).tone,
             StatusTone::Failed
+        );
+        let estopped_room = RoomSidebarItem {
+            state: "ESTOPPED".into(),
+            ..pipe_room.clone()
+        };
+        assert_eq!(
+            (
+                room_live_status_badge(&estopped_room).label,
+                room_live_status_badge(&estopped_room).tone
+            ),
+            ("전체 정지".to_string(), StatusTone::Failed)
         );
         let awaiting_room = RoomSidebarItem {
             state: "AWAITING_OWNER".into(),

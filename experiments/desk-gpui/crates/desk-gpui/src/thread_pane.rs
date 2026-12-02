@@ -6802,14 +6802,14 @@ pub fn render_idle_compact_suggestion_card(
                         .text_size(px(12.0))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(rgb(palette.fg))
-                        .child("컨텍스트가 길어졌습니다 · 대화를 정리해 보세요"),
+                        .child("대화가 길어졌습니다"),
                 )
                 .child(
                     div()
                         .text_size(px(11.0))
                         .text_color(rgb(palette.fg3))
                         .child(format!(
-                            "현재 누적 {token_badge} · 응답 품질을 유지하려면 핵심만 남기고 새 작업으로 이어갈 수 있습니다."
+                            "현재 누적 {token_badge}입니다. 응답 품질을 유지하려면 새 작업을 열어 깔끔하게 시작할 수 있습니다."
                         )),
                 ),
         )
@@ -6833,7 +6833,7 @@ pub fn render_idle_compact_suggestion_card(
                         .text_color(rgb(palette.ember_ink))
                         .cursor_pointer()
                         .on_click(on_new_task)
-                        .child("새 작업으로 이어가기"),
+                        .child("새 작업 시작"),
                 )
                 .child(
                     div()

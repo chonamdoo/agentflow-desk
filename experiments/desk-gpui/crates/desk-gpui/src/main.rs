@@ -1666,6 +1666,7 @@ struct DeskApp {
     project_paths: HashMap<String, std::path::PathBuf>,
     af_workflow_defaults: HashMap<String, crate::af_workflow_codec::AfWorkflowModelDefault>,
     pending_new_task_project_slot: Arc<Mutex<Option<String>>>,
+    thread_active_project_slot: Arc<Mutex<Option<String>>>,
     pending_project_task_slot: PendingProjectTaskSlot,
     workflow_target_project_slot: Arc<Mutex<Option<String>>>,
     schedule_default_bot_slot: Arc<Mutex<Option<String>>>,
@@ -1763,6 +1764,7 @@ impl DeskApp {
         };
 
         let pending_new_task_project_slot: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let thread_active_project_slot: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
         let pending_project_task_slot: PendingProjectTaskSlot = Arc::new(Mutex::new(None));
         let workflow_target_project_slot: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
         let schedule_default_bot_slot: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
@@ -1934,6 +1936,7 @@ impl DeskApp {
         let backend_for_thread_decide = backend.clone();
         let thread_new_task_tx = backend.ui_tx.clone();
         let thread_new_task_project_slot = pending_new_task_project_slot.clone();
+        let thread_active_project_for_new_task = thread_active_project_slot.clone();
         let thread_diff_tx = backend.ui_tx.clone();
         let backend_for_recovery = backend.clone();
         let thread_pane = cx.new(|cx| {
@@ -2062,7 +2065,11 @@ impl DeskApp {
             }));
             pane.set_context_callbacks(
                 Arc::new(move || {
-                    *thread_new_task_project_slot.lock().expect("new_task_proj") = None;
+                    let current_pid = thread_active_project_for_new_task
+                        .lock()
+                        .expect("thread_active_proj")
+                        .clone();
+                    *thread_new_task_project_slot.lock().expect("new_task_proj") = current_pid;
                     let _ = thread_new_task_tx.try_send(BackendMsg::OpenNewSessionModal);
                 }),
                 Arc::new(move || {
@@ -3298,6 +3305,7 @@ impl DeskApp {
             project_paths: HashMap::new(),
             af_workflow_defaults: HashMap::new(),
             pending_new_task_project_slot,
+            thread_active_project_slot,
             pending_project_task_slot,
             workflow_target_project_slot,
             schedule_default_bot_slot,
@@ -4234,11 +4242,15 @@ impl DeskApp {
             self.hydration.pending_diff_session_id = Some(sid.to_string());
         }
         self.backend.request_thread(sid.to_string(), t_gen);
-        let pid = self
-            .sessions_meta
-            .get(sid)
-            .and_then(|m| m.project_id.clone())
-            .or_else(|| self.active_project_id.clone());
+        let pid = resolve_thread_new_task_project_id(
+            Some(sid),
+            &self.sessions_meta,
+            self.active_project_id.as_deref(),
+        );
+        *self
+            .thread_active_project_slot
+            .lock()
+            .expect("thread_active_proj") = pid.clone();
         self.backend.refresh_mcp_preview(pid, None);
         self.sync_thread_resumable_session(cx);
         self.sync_status_bar_usage(true);
@@ -9753,6 +9765,14 @@ impl DeskApp {
                     .map(std::path::PathBuf::from)
             })
             .or_else(|| project_workspace_root.clone());
+        *self
+            .thread_active_project_slot
+            .lock()
+            .expect("thread_active_proj") = resolve_thread_new_task_project_id(
+            self.active_session_id.as_deref(),
+            &self.sessions_meta,
+            self.active_project_id.as_deref(),
+        );
         self.thread_pane.update(cx, |pane, _| {
             pane.workspace_root = thread_workspace_root;
         });
@@ -10177,11 +10197,11 @@ impl DeskApp {
         let show_interrupt =
             (in_home || in_project) && thread_ready && can_interrupt_session(&thread_status);
         let (status_glyph, status_label, status_tone) = if self.bots_estop {
-            ("⊘", "전체 봇 멈춤", StatusTone::Failed)
+            ("⊘", "전체 정지", StatusTone::Failed)
         } else if self.server_error.is_some() {
             ("●", "다시 연결 중…", StatusTone::Needs)
         } else if show_interrupt || self.total_working_count() > 0 {
-            ("●", "작동 중", StatusTone::Running)
+            ("●", "실행 중", StatusTone::Running)
         } else {
             ("●", "준비됨", StatusTone::Done)
         };
@@ -10640,9 +10660,9 @@ impl DeskApp {
                         }
                     }))
                     .child(if estop_active {
-                        "⊘ 전체 봇 다시 켜기"
+                        "⊘ 전체 정지 해제"
                     } else {
-                        "■ 전체 봇 멈춤"
+                        "■ 전체 정지"
                     }),
             );
 
@@ -12845,7 +12865,7 @@ impl DeskApp {
                                             .text_size(px(13.0))
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(rgb(palette.text_primary))
-                                            .child("전체 봇 멈춤"),
+                                            .child("전체 정지"),
                                     )
                                     .child(estop_badge),
                             )
@@ -12888,9 +12908,9 @@ impl DeskApp {
                                 this.backend.toggle_bots_estop(!estop_active);
                             }))
                             .child(if estop_active {
-                                "전체 봇 다시 켜기"
+                                "전체 정지 해제"
                             } else {
-                                "전체 봇 멈춤 켜기"
+                                "전체 정지"
                             }),
                     ),
             )
@@ -13612,7 +13632,7 @@ fn resolve_context_label(
             .unwrap_or("봇")
             .to_string(),
         CenterMode::Connections => "연결 · 채널".to_string(),
-        CenterMode::Schedule => "스케줄".to_string(),
+        CenterMode::Schedule => "일정".to_string(),
         CenterMode::Reports => "사용량 · 리포트".to_string(),
         CenterMode::Automations => "자동화 관리".to_string(),
         CenterMode::FactoryIncidents => "팩토리 · 장애".to_string(),
@@ -13639,6 +13659,25 @@ fn status_bar_connection_copy(has_error: bool, _is_standalone: bool) -> &'static
     } else {
         "연결됨"
     }
+}
+
+fn resolve_thread_new_task_project_id(
+    active_session_id: Option<&str>,
+    sessions_meta: &HashMap<String, SessionModelMeta>,
+    active_project_id: Option<&str>,
+) -> Option<String> {
+    active_session_id
+        .and_then(|sid| sessions_meta.get(sid))
+        .and_then(|meta| meta.project_id.as_deref())
+        .map(str::trim)
+        .filter(|pid| !pid.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            active_project_id
+                .map(str::trim)
+                .filter(|pid| !pid.is_empty())
+                .map(str::to_string)
+        })
 }
 
 fn resolve_new_task_target_project(
@@ -14919,7 +14958,7 @@ mod tests {
         );
         assert_eq!(
             resolve_context_label(CenterMode::Schedule, None, None, None, None, 0),
-            "스케줄"
+            "일정"
         );
         assert_eq!(
             resolve_context_label(CenterMode::Settings, None, None, None, None, 0),
@@ -15074,6 +15113,56 @@ mod tests {
             Some("p-beta")
         );
         assert_eq!(resolve_new_task_target_project(None, None, &[]), None);
+
+        let mut sessions_meta = HashMap::new();
+        sessions_meta.insert(
+            "sess-beta".to_string(),
+            SessionModelMeta {
+                role: "coding".to_string(),
+                provider: "codex".to_string(),
+                model: None,
+                effort: None,
+                project_id: Some("p-beta".to_string()),
+                cwd: "/tmp/beta".to_string(),
+                branch: None,
+                worktree_path: None,
+                status: "idle".to_string(),
+            },
+        );
+        sessions_meta.insert(
+            "sess-home".to_string(),
+            SessionModelMeta {
+                role: "orchestrator".to_string(),
+                provider: "codex".to_string(),
+                model: None,
+                effort: None,
+                project_id: None,
+                cwd: "/tmp".to_string(),
+                branch: None,
+                worktree_path: None,
+                status: "idle".to_string(),
+            },
+        );
+        let preserved_from_thread = resolve_thread_new_task_project_id(
+            Some("sess-beta"),
+            &sessions_meta,
+            Some("p-alpha"),
+        );
+        assert_eq!(preserved_from_thread.as_deref(), Some("p-beta"));
+        assert_eq!(
+            resolve_new_task_target_project(preserved_from_thread, Some("p-alpha"), &projects)
+                .as_deref(),
+            Some("p-beta")
+        );
+        assert_eq!(
+            resolve_thread_new_task_project_id(Some("sess-home"), &sessions_meta, Some("p-alpha"))
+                .as_deref(),
+            Some("p-alpha")
+        );
+        assert_eq!(
+            resolve_thread_new_task_project_id(Some("sess-home"), &sessions_meta, None),
+            None
+        );
     }
 
     #[test]

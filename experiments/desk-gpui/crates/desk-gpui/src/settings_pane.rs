@@ -1504,7 +1504,7 @@ impl SettingsPane {
     pub(crate) fn factory_stop_row(palette: &'static ThemePalette, control: impl IntoElement) -> gpui::Div {
         Self::render_setting_row(
             palette,
-            "자동 작업 전체 긴급 정지",
+            "자동 작업 전체 정지",
             Some("실행 중인 작업은 각 작업의 진행 화면에서 확인하세요.".to_owned()),
             control,
         )
@@ -1967,7 +1967,7 @@ impl SettingsPane {
         let mut ops_card = Self::render_section_card(
             palette,
             "백그라운드 · 작업트리 · 업데이트",
-            Some("자동 실행 켜기/끄기, 전체 긴급 정지, 작업 폴더 정리, 앱 업데이트 방식을 설정합니다."),
+            Some("자동 실행 켜기/끄기, 전체 정지, 작업 폴더 정리, 앱 업데이트 방식을 설정합니다."),
         );
         ops_card = ops_card
             .child(Self::render_setting_row(
@@ -5058,7 +5058,7 @@ mod tests {
         for required in [
             "AgentFlow 데이터 폴더",
             "저장 폴더 경로",
-            "자동 작업 전체 긴급 정지",
+            "자동 작업 전체 정지",
             "허용된 외부 모델 주소(HTTPS)",
             "자동 · 워크스페이스 편집 (기본 권장)",
             "전체 허용 (위험 · 모든 확인 건너뛰기)",

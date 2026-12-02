@@ -352,7 +352,7 @@ impl QaPane {
                 div()
                     .text_size(px(12.0))
                     .text_color(rgb(palette.fg3))
-                    .child("PR이 올라오면 전용 Android AVD와 iOS Simulator에 후보 빌드를 올려 고정 테스트를 실행합니다. 통과해도 머지·완료는 승인되지 않습니다."),
+                    .child("PR이 올라오면 전용 Android 에뮬레이터와 iOS 시뮬레이터에 후보 빌드를 올려 고정 테스트를 실행합니다. 통과해도 머지·완료는 승인되지 않습니다."),
             )
             .child(
                 div()
@@ -584,7 +584,7 @@ impl QaPane {
                                 .text_size(px(11.0))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(rgb(palette.refusal))
-                                .child(format!("판정 못 함 사유: {} ({code})", info.label)),
+                                .child(format!("판정 못 함 사유: {}", info.label)),
                         )
                         .child(
                             div()
@@ -1033,7 +1033,7 @@ impl Render for QaPane {
                                 .text_size(px(10.5))
                                 .text_color(rgb(palette.fg3))
                                 .child(format!(
-                                    "run {} · payload {}",
+                                    "실행 {} · 검증 {}",
                                     req.af_run,
                                     short_sha(&req.payload_sha256)
                                 )),
@@ -1043,7 +1043,7 @@ impl Render for QaPane {
                     div()
                         .text_size(px(11.0))
                         .text_color(rgb(palette.fg3))
-                        .child("전체 판정은 필수 플랫폼 최신 시도의 계산값입니다. 통과해도 병합·완료는 승인되지 않습니다."),
+                        .child("전체 판정은 필수 플랫폼 최신 시도의 계산값입니다. 통과해도 머지·완료는 승인되지 않습니다."),
                 );
 
             if let Some(note) = req.bot_note.as_deref().filter(|s| !s.trim().is_empty()) {
@@ -1152,13 +1152,13 @@ impl Render for QaPane {
                                         .text_size(px(10.5))
                                         .font_weight(FontWeight::BOLD)
                                         .text_color(rgb(palette.fg2))
-                                        .child("승인 요약 · 소유자 확인"),
+                                        .child("승인 요약 · 사람 승인"),
                                 )
                                 .child(
                                     div()
                                         .text_size(px(11.0))
                                         .text_color(rgb(palette.fg3))
-                                        .child("승인하면 위 payload 해시가 고정됩니다. 통과해도 병합·완료는 승인되지 않습니다."),
+                                        .child("승인하면 현재 검증 정보가 고정됩니다. 통과해도 머지·완료는 자동 승인되지 않습니다."),
                                 ),
                         )
                         .child(btn_row),
@@ -1410,7 +1410,7 @@ fn render_binding_chain_row(links: &[BindingChainLink], palette: &'static ThemeP
                 .text_size(px(10.5))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(rgb(palette.fg3))
-                .child("결속 사슬 (1 승인 → 2 체크아웃 → 3 빌드 → 4 설치 → 5 실행 → 6 대조)"),
+                .child("검증 단계 (1 승인 → 2 체크아웃 → 3 빌드 → 4 설치 → 5 실행 → 6 대조)"),
         )
         .child(chain_row)
 }
@@ -1517,6 +1517,21 @@ mod tests {
             }
             assert!(!copy.contains("상태 뿌리"));
             assert!(!copy.contains("병합"));
+        }
+
+        let prod_src = include_str!("qa_pane.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .unwrap_or("");
+        for stale in [
+            "소유자 확인",
+            "payload 해시",
+            "병합",
+            "Android AVD",
+            "iOS Simulator",
+            "({code})",
+        ] {
+            assert!(!prod_src.contains(stale), "stale QA copy found: {stale}");
         }
     }
 
