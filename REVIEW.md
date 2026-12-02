@@ -35,9 +35,11 @@ Fix defects at the highest feasible enforcement tier instead of masking codebase
 
 `Codebase / Types > Static Analysis / Lint / CI > Rules (AGENTS.md / ADR) > Skills > Style Guide`
 
-- Encode invariants in compile-time types, runtime guards, and tests before relying on lint rules.
-- Encode mechanically checkable constraints in deterministic lint or CI checks before writing rules in `AGENTS.md` or ADRs.
-- Reserve skills and style guides for judgment calls that higher tiers cannot verify automatically.
+- **Tiers 1–3 (Enforceable Contracts)**:
+  - Tier 1 (`Codebase / Types`): encode invariants in compile-time types, runtime guards, and tests first.
+  - Tier 2 (`Static Analysis / Lint / CI`): encode mechanically checkable constraints in deterministic lint or CI checks before relying on prose rules.
+  - Tier 3 (`Rules (AGENTS.md / ADR)`): record mandatory repository contracts and architectural invariants that cannot yet be mechanically checked.
+- **Tiers 4–5 (Soft Guidance)**: reserve `Skills` and `Style Guide` for workflow guidance and judgment calls only when Tiers 1–3 do not apply.
 
 ## 6. Review-to-Rule Flywheel
 

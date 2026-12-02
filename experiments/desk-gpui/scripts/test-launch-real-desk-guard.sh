@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 SOURCE_LAUNCHER="$SCRIPT_DIR/launch-real-desk.sh"
 
 TMP_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/test-launch-real-desk-guard.XXXXXX")"
@@ -23,6 +23,8 @@ setup_fixture() {
 
   if [ "$git_kind" = "worktree" ]; then
     printf 'gitdir: %s/fake-main/.git/worktrees/wt-fixture\n' "$TMP_ROOT" > "$fixture_dir/.git"
+  elif [ "$git_kind" = "submodule" ]; then
+    printf 'gitdir: ../.git/modules/sub-fixture\n' > "$fixture_dir/.git"
   else
     mkdir -p "$fixture_dir/.git"
   fi
@@ -97,11 +99,14 @@ run_case() {
 
 WT_DIR="$TMP_ROOT/wt-fixture"
 NORMAL_DIR="$TMP_ROOT/normal-fixture"
+SUBMODULE_DIR="$TMP_ROOT/submodule-fixture"
 setup_fixture "$WT_DIR" "worktree"
 setup_fixture "$NORMAL_DIR" "normal"
+setup_fixture "$SUBMODULE_DIR" "submodule"
 
 WT_LAUNCHER="$WT_DIR/experiments/desk-gpui/scripts/launch-real-desk.sh"
 NORMAL_LAUNCHER="$NORMAL_DIR/experiments/desk-gpui/scripts/launch-real-desk.sh"
+SUBMODULE_LAUNCHER="$SUBMODULE_DIR/experiments/desk-gpui/scripts/launch-real-desk.sh"
 
 CASE_AFDESK_WORKTREE_ISOLATED=""
 
@@ -127,11 +132,15 @@ run_case "$WT_DIR" "$WT_LAUNCHER" --worktree custom-slot --dry-run
 assert_eq "$LAST_STATUS" "0" "linked worktree with named --worktree exits 0"
 assert_contains "$LAST_STDOUT" "data_dir=$FAKE_TMP/agentflow-desk-worktrees/custom-slot" "uses named worktree slug"
 
+run_case "$WT_DIR" "$WT_LAUNCHER" --worktree=eq-slot --dry-run
+assert_eq "$LAST_STATUS" "0" "linked worktree with --worktree=name exits 0"
+assert_contains "$LAST_STDOUT" "isolated=1" "marks equals-form worktree isolated"
+assert_contains "$LAST_STDOUT" "data_dir=$FAKE_TMP/agentflow-desk-worktrees/eq-slot" "uses equals-form worktree slug"
+assert_contains "$LAST_STDOUT" "port=0" "equals-form worktree defaults to port 0"
+
 run_case "$WT_DIR" "$WT_LAUNCHER" --worktree
 assert_eq "$LAST_STATUS" "0" "linked worktree exec with --worktree succeeds"
-assert_contains "$LAST_STDOUT" "EXECUTED AFDESK_HOME=$FAKE_TMP/agentflow-desk-worktrees/" "exports isolated AFDESK_HOME"
-assert_contains "$LAST_STDOUT" "AFDESK_WORKTREE_ISOLATED=1" "exports AFDESK_WORKTREE_ISOLATED=1"
-assert_contains "$LAST_STDOUT" "--worktree --home $FAKE_TMP/agentflow-desk-worktrees/" "forwards --worktree and --home"
+assert_contains "$LAST_STDOUT" "EXECUTED AFDESK_HOME= AFDESK_WORKTREE_ISOLATED= ARGS=--data-dir $FAKE_TMP/agentflow-desk-worktrees/" "passes explicit --data-dir without leaking env"
 assert_contains "$LAST_STDOUT" "--port 0" "forwards --port 0"
 
 EXPLICIT_DATA_DIR="$TMP_ROOT/explicit-data"
@@ -140,6 +149,16 @@ assert_eq "$LAST_STATUS" "0" "linked worktree with explicit isolated --data-dir 
 assert_contains "$LAST_STDOUT" "isolated=1" "marks explicit isolated launch"
 assert_contains "$LAST_STDOUT" "data_dir=$EXPLICIT_DATA_DIR" "preserves explicit isolated data dir"
 assert_contains "$LAST_STDOUT" "port=4517" "preserves explicit isolated port"
+
+run_case "$WT_DIR" "$WT_LAUNCHER" --data-dir="$EXPLICIT_DATA_DIR" --port=4518 --dry-run
+assert_eq "$LAST_STATUS" "0" "linked worktree with --data-dir=... and --port=... exits 0"
+assert_contains "$LAST_STDOUT" "isolated=1" "marks equals-form explicit launch isolated"
+assert_contains "$LAST_STDOUT" "data_dir=$EXPLICIT_DATA_DIR" "preserves equals-form data dir"
+assert_contains "$LAST_STDOUT" "port=4518" "preserves equals-form port"
+
+run_case "$WT_DIR" "$WT_LAUNCHER" --data-dir="$EXPLICIT_DATA_DIR" --port=4317 --dry-run
+assert_eq "$LAST_STATUS" "2" "linked worktree with --port=4317 exits 2"
+assert_contains "$LAST_STDERR" "refused:" "equals-form primary port refusal prefix"
 
 run_case "$WT_DIR" "$WT_LAUNCHER" --data-dir "$EXPLICIT_DATA_DIR" --dry-run
 assert_eq "$LAST_STATUS" "2" "linked worktree with --data-dir only (no --port) exits 2"
@@ -153,6 +172,22 @@ run_case "$WT_DIR" "$WT_LAUNCHER" --data-dir "$FAKE_HOME/.agentflow-desk" --port
 assert_eq "$LAST_STATUS" "2" "linked worktree targeting primary Desk home exits 2"
 assert_contains "$LAST_STDERR" "refused:" "primary home refusal prefix"
 
+PRIMARY_SYMLINK="$TMP_ROOT/alias_to_primary"
+ln -s "$FAKE_HOME/.agentflow-desk" "$PRIMARY_SYMLINK"
+
+run_case "$WT_DIR" "$WT_LAUNCHER" --data-dir "$PRIMARY_SYMLINK" --port 4517 --dry-run
+assert_eq "$LAST_STATUS" "2" "linked worktree targeting symlink to primary Desk home exits 2"
+assert_contains "$LAST_STDERR" "refused:" "symlink primary home refusal prefix"
+
+run_case "$WT_DIR" "$WT_LAUNCHER" --data-dir "$PRIMARY_SYMLINK/nested/sub" --port 4517 --dry-run
+assert_eq "$LAST_STATUS" "2" "linked worktree targeting nested subdir under symlink to primary home exits 2"
+assert_contains "$LAST_STDERR" "refused:" "nested symlink primary home refusal prefix"
+
+run_case "$WT_DIR" "$WT_LAUNCHER" --data-dir "$PRIMARY_SYMLINK" --port 4517
+assert_eq "$LAST_STATUS" "2" "linked worktree real launch with symlink to primary home exits 2 before exec"
+assert_contains "$LAST_STDERR" "refused:" "symlink real launch refusal prefix"
+assert_not_contains "$LAST_STDOUT" "EXECUTED" "symlink to primary home refused before running binary"
+
 run_case "$WT_DIR" "$WT_LAUNCHER" --worktree --port 4317 --dry-run
 assert_eq "$LAST_STATUS" "2" "linked worktree --worktree with primary port 4317 exits 2"
 assert_contains "$LAST_STDERR" "refused:" "worktree primary port refusal prefix"
@@ -163,10 +198,20 @@ assert_eq "$LAST_STATUS" "0" "AFDESK_WORKTREE_ISOLATED=1 derives isolated launch
 assert_contains "$LAST_STDOUT" "isolated=1" "env isolation activates isolated mode"
 assert_contains "$LAST_STDOUT" "data_dir=$FAKE_TMP/agentflow-desk-worktrees/" "env isolation derives isolated data dir"
 assert_contains "$LAST_STDOUT" "port=0" "env isolation sets port 0"
+
+run_case "$WT_DIR" "$WT_LAUNCHER"
+assert_eq "$LAST_STATUS" "0" "AFDESK_WORKTREE_ISOLATED=1 exec succeeds"
+assert_contains "$LAST_STDOUT" "EXECUTED AFDESK_HOME= AFDESK_WORKTREE_ISOLATED= ARGS=--data-dir $FAKE_TMP/agentflow-desk-worktrees/" "unsets AFDESK_WORKTREE_ISOLATED before exec"
+assert_contains "$LAST_STDOUT" "--port 0" "passes explicit --port 0 when env isolation triggers"
 CASE_AFDESK_WORKTREE_ISOLATED=""
 
 run_case "$WT_DIR" "$WT_LAUNCHER" --remote afdesk@10.6.4.21 --dry-run
 assert_eq "$LAST_STATUS" "0" "linked worktree with --remote exits 0"
+assert_contains "$LAST_STDOUT" "isolated=0" "remote mode does not mark local isolation"
+
+run_case "$SUBMODULE_DIR" "$SUBMODULE_LAUNCHER" --dry-run
+assert_eq "$LAST_STATUS" "0" "git submodule .git file is not treated as linked worktree"
+assert_contains "$LAST_STDOUT" "linked_worktree=0 isolated=0" "submodule keeps normal launch settings"
 
 run_case "$NORMAL_DIR" "$NORMAL_LAUNCHER" --dry-run
 assert_eq "$LAST_STATUS" "0" "normal .git directory fixture without --worktree exits 0"

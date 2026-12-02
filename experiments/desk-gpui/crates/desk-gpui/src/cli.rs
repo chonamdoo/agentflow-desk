@@ -3,7 +3,7 @@ use clap::{Parser, ValueEnum};
 use std::path::{Component, Path, PathBuf};
 
 pub const DEFAULT_REMOTE_ATTACH_PORT: u16 = 4327;
-pub const PRIMARY_LOCAL_SERVER_PORT: u16 = 4317;
+pub const DEFAULT_SERVER_PORT: u16 = 4317;
 pub const WORKTREE_REFUSED_EXIT_CODE: i32 = 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -16,8 +16,6 @@ pub enum CliDiffScope {
 pub struct WorktreeLaunchDecision {
     pub effective_home: Option<PathBuf>,
     pub effective_port: Option<u16>,
-    pub linked_worktree_root: Option<PathBuf>,
-    pub isolated: bool,
 }
 
 #[derive(Debug, Clone, Parser)]
@@ -157,7 +155,7 @@ pub fn find_linked_worktree_root(start: &Path) -> Option<PathBuf> {
             continue;
         };
         if meta.is_file() {
-            return Some(dir.to_path_buf());
+            return is_linked_worktree_git_file(&dot_git).then(|| dir.to_path_buf());
         }
         if meta.is_dir() {
             return None;
@@ -166,44 +164,88 @@ pub fn find_linked_worktree_root(start: &Path) -> Option<PathBuf> {
     None
 }
 
-pub fn check_current_process_worktree_guard(args: &Args) -> Result<WorktreeLaunchDecision> {
-    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    let current_exe = std::env::current_exe().ok();
-    let target_path = if find_linked_worktree_root(&cwd).is_some() {
-        cwd
-    } else if let Some(exe) = current_exe.filter(|exe| find_linked_worktree_root(exe).is_some()) {
-        exe
-    } else {
-        cwd
+fn is_linked_worktree_git_file(dot_git_file: &Path) -> bool {
+    let Ok(raw) = std::fs::read_to_string(dot_git_file) else {
+        return false;
     };
-    check_worktree_launch_guard(&target_path, args)
+    let Some(first_line) = raw.lines().next() else {
+        return false;
+    };
+    let Some(gitdir) = first_line.trim().strip_prefix("gitdir:") else {
+        return false;
+    };
+    is_worktree_gitdir(gitdir)
+}
+
+fn is_worktree_gitdir(gitdir: &str) -> bool {
+    let trimmed = gitdir.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let normalized = trimmed.replace('\\', "/");
+    let segments: Vec<&str> = normalized.split('/').filter(|s| !s.is_empty()).collect();
+    if segments.len() < 2 {
+        return false;
+    }
+    let parent = segments[segments.len() - 2];
+    let leaf = segments[segments.len() - 1];
+    if parent != "worktrees" || matches!(leaf, "." | "..") {
+        return false;
+    }
+    let after_last_git = match segments.iter().rposition(|&s| s == ".git") {
+        Some(idx) => &segments[idx + 1..],
+        None => &segments[..],
+    };
+    !after_last_git.contains(&"modules")
+}
+
+fn is_agentflow_desk_repo_root(root: &Path) -> bool {
+    root.join("experiments")
+        .join("desk-gpui")
+        .join("Cargo.toml")
+        .is_file()
+}
+
+fn detect_guarded_worktree_root(cwd: &Path, exe: Option<&Path>) -> Option<PathBuf> {
+    if let Some(exe_wt) = exe.and_then(find_linked_worktree_root) {
+        return Some(exe_wt);
+    }
+    find_linked_worktree_root(cwd).filter(|root| is_agentflow_desk_repo_root(root))
+}
+
+pub fn check_current_process_worktree_guard(args: &Args) -> Result<WorktreeLaunchDecision> {
+    let cwd = std::env::current_dir().context(
+        "refused: failed to determine current working directory for worktree launch guard",
+    )?;
+    let current_exe = std::env::current_exe().ok();
+    check_worktree_launch_guard(&cwd, current_exe.as_deref(), args)
 }
 
 pub fn check_worktree_launch_guard(
-    start_path: &Path,
+    cwd: &Path,
+    exe: Option<&Path>,
     args: &Args,
 ) -> Result<WorktreeLaunchDecision> {
     let user_home = std::env::var_os("HOME")
         .or_else(|| std::env::var_os("USERPROFILE"))
         .map(PathBuf::from);
     let temp_dir = std::env::temp_dir();
-    check_worktree_launch_guard_with(start_path, args, user_home.as_deref(), &temp_dir)
+    check_worktree_launch_guard_with(cwd, exe, args, user_home.as_deref(), &temp_dir)
 }
 
 pub fn check_worktree_launch_guard_with(
-    start_path: &Path,
+    cwd: &Path,
+    exe: Option<&Path>,
     args: &Args,
     user_home: Option<&Path>,
     temp_dir: &Path,
 ) -> Result<WorktreeLaunchDecision> {
-    let linked_worktree_root = find_linked_worktree_root(start_path);
+    let linked_worktree_root = detect_guarded_worktree_root(cwd, exe);
 
     if args.is_remote_mode() {
         return Ok(WorktreeLaunchDecision {
             effective_home: args.home.clone(),
             effective_port: args.port,
-            linked_worktree_root,
-            isolated: false,
         });
     }
 
@@ -215,7 +257,7 @@ pub fn check_worktree_launch_guard_with(
     if let Some(wt_name) = &args.worktree {
         let effective_home = match explicit_home {
             Some(path) => {
-                if is_primary_desk_home(path, start_path, user_home) {
+                if is_primary_desk_home(path, cwd, user_home) {
                     bail!(
                         "refused: --worktree cannot target primary Desk data directory ({}); omit --data-dir or pass an isolated directory",
                         path.display()
@@ -224,15 +266,15 @@ pub fn check_worktree_launch_guard_with(
                 path.to_path_buf()
             }
             None => {
-                let anchor = linked_worktree_root.as_deref().unwrap_or(start_path);
+                let anchor = linked_worktree_root.as_deref().unwrap_or(cwd);
                 derive_worktree_home(wt_name, anchor, temp_dir)
             }
         };
         let effective_port = match args.port {
-            Some(PRIMARY_LOCAL_SERVER_PORT) => {
+            Some(DEFAULT_SERVER_PORT) => {
                 bail!(
                     "refused: --worktree cannot bind primary Desk port {}; omit --port for an ephemeral port or pass a distinct --port",
-                    PRIMARY_LOCAL_SERVER_PORT
+                    DEFAULT_SERVER_PORT
                 );
             }
             Some(port) => port,
@@ -241,8 +283,6 @@ pub fn check_worktree_launch_guard_with(
         return Ok(WorktreeLaunchDecision {
             effective_home: Some(effective_home),
             effective_port: Some(effective_port),
-            linked_worktree_root,
-            isolated: true,
         });
     }
 
@@ -251,10 +291,10 @@ pub fn check_worktree_launch_guard_with(
             bail!(
                 "refused: unisolated local launch from linked git worktree ({}). Re-run with `--worktree`, pass explicit isolated `--data-dir <PATH> --port <PORT>` (not ~/.agentflow-desk or port {}), or attach with `--remote <SSH_TARGET>`",
                 wt_root.display(),
-                PRIMARY_LOCAL_SERVER_PORT
+                DEFAULT_SERVER_PORT
             );
         };
-        if is_primary_desk_home(home_path, start_path, user_home) {
+        if is_primary_desk_home(home_path, cwd, user_home) {
             bail!(
                 "refused: linked git worktree ({}) cannot target primary Desk data directory ({}). Re-run with `--worktree` or an isolated `--data-dir <PATH> --port <PORT>`",
                 wt_root.display(),
@@ -265,29 +305,25 @@ pub fn check_worktree_launch_guard_with(
             bail!(
                 "refused: linked git worktree ({}) requires an explicit isolated `--port <PORT>` (0 or != {}) alongside `--data-dir`, or re-run with `--worktree`",
                 wt_root.display(),
-                PRIMARY_LOCAL_SERVER_PORT
+                DEFAULT_SERVER_PORT
             );
         };
-        if port == PRIMARY_LOCAL_SERVER_PORT {
+        if port == DEFAULT_SERVER_PORT {
             bail!(
                 "refused: linked git worktree ({}) cannot bind primary Desk port {}. Use `--port 0`, a distinct `--port`, or `--worktree`",
                 wt_root.display(),
-                PRIMARY_LOCAL_SERVER_PORT
+                DEFAULT_SERVER_PORT
             );
         }
         return Ok(WorktreeLaunchDecision {
             effective_home: Some(home_path.to_path_buf()),
             effective_port: Some(port),
-            linked_worktree_root: Some(wt_root),
-            isolated: true,
         });
     }
 
     Ok(WorktreeLaunchDecision {
         effective_home: args.home.clone(),
         effective_port: args.port,
-        linked_worktree_root: None,
-        isolated: false,
     })
 }
 
@@ -328,33 +364,22 @@ fn canonicalize_existing_prefix(path: &Path) -> PathBuf {
     }
 }
 
-fn resolve_against(base: &Path, candidate: &Path, user_home: Option<&Path>) -> PathBuf {
-    let expanded = if let Some(home) = user_home {
-        if candidate == Path::new("~") {
-            home.to_path_buf()
-        } else if let Ok(rest) = candidate.strip_prefix("~") {
-            home.join(rest)
-        } else {
-            candidate.to_path_buf()
-        }
-    } else {
+fn resolve_against_cwd(cwd: &Path, candidate: &Path) -> PathBuf {
+    let abs = if candidate.is_absolute() {
         candidate.to_path_buf()
-    };
-    let abs = if expanded.is_absolute() {
-        expanded
     } else {
-        base.join(expanded)
+        cwd.join(candidate)
     };
     canonicalize_existing_prefix(&abs)
 }
 
-fn is_primary_desk_home(candidate: &Path, base: &Path, user_home: Option<&Path>) -> bool {
+fn is_primary_desk_home(candidate: &Path, cwd: &Path, user_home: Option<&Path>) -> bool {
     let Some(home) = user_home else {
         return false;
     };
-    let resolved_candidate = resolve_against(base, candidate, user_home);
+    let resolved_candidate = resolve_against_cwd(cwd, candidate);
     for name in [".agentflow-desk", ".codeden"] {
-        let primary = resolve_against(base, &home.join(name), user_home);
+        let primary = resolve_against_cwd(cwd, &home.join(name));
         if resolved_candidate == primary || resolved_candidate.starts_with(&primary) {
             return true;
         }
@@ -532,17 +557,24 @@ mod tests {
         }
     }
 
+    fn create_agentflow_linked_worktree(wt_root: &Path, name: &str) {
+        let cargo_dir = wt_root.join("experiments").join("desk-gpui");
+        std::fs::create_dir_all(&cargo_dir).expect("create experiments/desk-gpui");
+        std::fs::write(cargo_dir.join("Cargo.toml"), "[workspace]\n").expect("write Cargo.toml");
+        std::fs::write(
+            wt_root.join(".git"),
+            format!("gitdir: /tmp/fake-main/.git/worktrees/{name}\n"),
+        )
+        .expect("write .git file");
+    }
+
     #[test]
     fn linked_worktree_without_worktree_flag_is_refused() {
         let fixture = TempFixture::new("refused");
         let wt_root = fixture.root.join("wt-alpha");
+        create_agentflow_linked_worktree(&wt_root, "wt-alpha");
         let nested = wt_root.join("experiments").join("desk-gpui");
-        std::fs::create_dir_all(&nested).expect("create nested dir");
-        std::fs::write(
-            wt_root.join(".git"),
-            "gitdir: /tmp/fake-main/.git/worktrees/wt-alpha\n",
-        )
-        .expect("write .git file");
+        let exe_in_wt = nested.join("target").join("debug").join("desk-gpui");
 
         let user_home = fixture.root.join("user-home");
         let temp_base = fixture.root.join("tmp");
@@ -550,9 +582,14 @@ mod tests {
         std::fs::create_dir_all(&temp_base).expect("create temp base");
 
         let args = Args::try_parse_from(["desk-gpui"]).expect("parse args");
-        for start in [wt_root.as_path(), nested.as_path()] {
-            let err = check_worktree_launch_guard_with(start, &args, Some(&user_home), &temp_base)
-                .expect_err("linked worktree without --worktree must be refused");
+        for (cwd, exe) in [
+            (wt_root.as_path(), None),
+            (nested.as_path(), None),
+            (user_home.as_path(), Some(exe_in_wt.as_path())),
+        ] {
+            let err =
+                check_worktree_launch_guard_with(cwd, exe, &args, Some(&user_home), &temp_base)
+                    .expect_err("linked worktree without --worktree must be refused");
             let msg = err.to_string();
             assert!(msg.contains("refused:"), "missing refused prefix: {msg}");
             assert!(msg.contains("--worktree"), "missing --worktree hint: {msg}");
@@ -563,12 +600,7 @@ mod tests {
     fn linked_worktree_with_worktree_flag_derives_isolated_home_and_ephemeral_port() {
         let fixture = TempFixture::new("wt-flag");
         let wt_root = fixture.root.join("wt-beta");
-        std::fs::create_dir_all(&wt_root).expect("create wt root");
-        std::fs::write(
-            wt_root.join(".git"),
-            "gitdir: /tmp/fake-main/.git/worktrees/wt-beta\n",
-        )
-        .expect("write .git file");
+        create_agentflow_linked_worktree(&wt_root, "wt-beta");
 
         let user_home = fixture.root.join("user-home");
         let temp_base = fixture.root.join("tmp");
@@ -578,10 +610,14 @@ mod tests {
         let mut bare_args =
             Args::try_parse_from(["desk-gpui", "--worktree", "--no-autostart"]).expect("parse");
         assert!(bare_args.no_autostart);
-        let decision =
-            check_worktree_launch_guard_with(&wt_root, &bare_args, Some(&user_home), &temp_base)
-                .expect("linked worktree with --worktree must succeed");
-        assert!(decision.isolated);
+        let decision = check_worktree_launch_guard_with(
+            &wt_root,
+            None,
+            &bare_args,
+            Some(&user_home),
+            &temp_base,
+        )
+        .expect("linked worktree with --worktree must succeed");
         assert_eq!(decision.effective_port, Some(0));
         let isolated_home = decision.effective_home.clone().expect("isolated home");
         assert!(isolated_home.starts_with(temp_base.join("agentflow-desk-worktrees")));
@@ -591,10 +627,15 @@ mod tests {
         assert_eq!(bare_args.port, Some(0));
 
         let named_args =
-            Args::try_parse_from(["desk-gpui", "--worktree", "track-7"]).expect("parse named");
-        let named_decision =
-            check_worktree_launch_guard_with(&wt_root, &named_args, Some(&user_home), &temp_base)
-                .expect("named worktree must succeed");
+            Args::try_parse_from(["desk-gpui", "--worktree=track-7"]).expect("parse named");
+        let named_decision = check_worktree_launch_guard_with(
+            &wt_root,
+            None,
+            &named_args,
+            Some(&user_home),
+            &temp_base,
+        )
+        .expect("named worktree must succeed");
         assert_eq!(
             named_decision.effective_home,
             Some(temp_base.join("agentflow-desk-worktrees").join("track-7"))
@@ -606,12 +647,7 @@ mod tests {
     fn linked_worktree_with_remote_flag_is_allowed() {
         let fixture = TempFixture::new("remote");
         let wt_root = fixture.root.join("wt-remote");
-        std::fs::create_dir_all(&wt_root).expect("create wt root");
-        std::fs::write(
-            wt_root.join(".git"),
-            "gitdir: /tmp/fake-main/.git/worktrees/wt-remote\n",
-        )
-        .expect("write .git file");
+        create_agentflow_linked_worktree(&wt_root, "wt-remote");
 
         let user_home = fixture.root.join("user-home");
         let temp_base = fixture.root.join("tmp");
@@ -622,10 +658,14 @@ mod tests {
         ] {
             let args = Args::try_parse_from(argv).expect("parse remote args");
             assert!(args.is_remote_mode());
-            let decision =
-                check_worktree_launch_guard_with(&wt_root, &args, Some(&user_home), &temp_base)
-                    .expect("remote attach from linked worktree must be allowed");
-            assert!(!decision.isolated);
+            let decision = check_worktree_launch_guard_with(
+                &wt_root,
+                None,
+                &args,
+                Some(&user_home),
+                &temp_base,
+            )
+            .expect("remote attach from linked worktree must be allowed");
             assert_eq!(decision.effective_home, None);
             assert_eq!(decision.effective_port, None);
         }
@@ -638,16 +678,15 @@ mod tests {
         let nested = repo_root.join("experiments").join("desk-gpui");
         std::fs::create_dir_all(repo_root.join(".git")).expect("create .git dir");
         std::fs::create_dir_all(&nested).expect("create nested dir");
+        std::fs::write(nested.join("Cargo.toml"), "[workspace]\n").expect("write Cargo.toml");
 
         let user_home = fixture.root.join("user-home");
         let temp_base = fixture.root.join("tmp");
         let args = Args::try_parse_from(["desk-gpui"]).expect("parse defaults");
 
         let decision =
-            check_worktree_launch_guard_with(&nested, &args, Some(&user_home), &temp_base)
+            check_worktree_launch_guard_with(&nested, None, &args, Some(&user_home), &temp_base)
                 .expect("normal repo without --worktree must succeed");
-        assert!(!decision.isolated);
-        assert_eq!(decision.linked_worktree_root, None);
         assert_eq!(decision.effective_home, None);
         assert_eq!(decision.effective_port, None);
     }
@@ -656,12 +695,7 @@ mod tests {
     fn linked_worktree_accepts_explicit_isolated_data_dir_and_port_and_rejects_unsafe_overrides() {
         let fixture = TempFixture::new("explicit-overrides");
         let wt_root = fixture.root.join("wt-explicit");
-        std::fs::create_dir_all(&wt_root).expect("create wt root");
-        std::fs::write(
-            wt_root.join(".git"),
-            "gitdir: /tmp/fake-main/.git/worktrees/wt-explicit\n",
-        )
-        .expect("write .git file");
+        create_agentflow_linked_worktree(&wt_root, "wt-explicit");
 
         let user_home = fixture.root.join("user-home");
         let primary_home = user_home.join(".agentflow-desk");
@@ -679,10 +713,14 @@ mod tests {
             "4517",
         ])
         .expect("parse explicit isolated");
-        let ok_decision =
-            check_worktree_launch_guard_with(&wt_root, &ok_args, Some(&user_home), &temp_base)
-                .expect("explicit isolated data-dir + port must succeed");
-        assert!(ok_decision.isolated);
+        let ok_decision = check_worktree_launch_guard_with(
+            &wt_root,
+            None,
+            &ok_args,
+            Some(&user_home),
+            &temp_base,
+        )
+        .expect("explicit isolated data-dir + port must succeed");
         assert_eq!(ok_decision.effective_home, Some(isolated_dir.clone()));
         assert_eq!(ok_decision.effective_port, Some(4517));
 
@@ -696,6 +734,7 @@ mod tests {
         .expect("parse ephemeral port");
         let ephemeral_decision = check_worktree_launch_guard_with(
             &wt_root,
+            None,
             &ephemeral_args,
             Some(&user_home),
             &temp_base,
@@ -714,7 +753,7 @@ mod tests {
                 "--data-dir".to_string(),
                 isolated_dir.to_string_lossy().into_owned(),
                 "--port".to_string(),
-                PRIMARY_LOCAL_SERVER_PORT.to_string(),
+                DEFAULT_SERVER_PORT.to_string(),
             ],
             vec![
                 "desk-gpui".to_string(),
@@ -741,7 +780,7 @@ mod tests {
                 "desk-gpui".to_string(),
                 "--worktree".to_string(),
                 "--port".to_string(),
-                PRIMARY_LOCAL_SERVER_PORT.to_string(),
+                DEFAULT_SERVER_PORT.to_string(),
             ],
             vec![
                 "desk-gpui".to_string(),
@@ -752,9 +791,14 @@ mod tests {
         ];
         for argv in bad_cases {
             let parsed = Args::try_parse_from(&argv).expect("clap parse");
-            let err =
-                check_worktree_launch_guard_with(&wt_root, &parsed, Some(&user_home), &temp_base)
-                    .expect_err(&format!("expected refusal for {argv:?}"));
+            let err = check_worktree_launch_guard_with(
+                &wt_root,
+                None,
+                &parsed,
+                Some(&user_home),
+                &temp_base,
+            )
+            .expect_err(&format!("expected refusal for {argv:?}"));
             assert!(
                 err.to_string().contains("refused:"),
                 "missing refused prefix for {argv:?}: {err}"
@@ -763,25 +807,237 @@ mod tests {
     }
 
     #[test]
+    fn relative_data_dir_resolves_against_cwd_not_exe_and_does_not_expand_tilde() {
+        let fixture = TempFixture::new("cwd-vs-exe");
+        let wt_root = fixture.root.join("wt-dev");
+        create_agentflow_linked_worktree(&wt_root, "wt-dev");
+        let exe_in_wt = wt_root
+            .join("experiments")
+            .join("desk-gpui")
+            .join("target")
+            .join("debug")
+            .join("desk-gpui");
+
+        let user_home = fixture.root.join("user-home");
+        let primary_home = user_home.join(".agentflow-desk");
+        let temp_base = fixture.root.join("tmp");
+        std::fs::create_dir_all(&primary_home).expect("create primary home");
+        std::fs::create_dir_all(&temp_base).expect("create temp base");
+
+        for relative_primary in [".agentflow-desk", ".codeden"] {
+            let args = Args::try_parse_from([
+                "desk-gpui",
+                "--data-dir",
+                relative_primary,
+                "--port",
+                "4517",
+            ])
+            .expect("parse relative primary");
+            let err = check_worktree_launch_guard_with(
+                &user_home,
+                Some(&exe_in_wt),
+                &args,
+                Some(&user_home),
+                &temp_base,
+            )
+            .expect_err("relative --data-dir pointing to primary home from cwd must be refused");
+            assert!(
+                err.to_string().contains("refused:"),
+                "missing refused prefix for {relative_primary}: {err}"
+            );
+        }
+
+        let isolated_cwd = fixture.root.join("isolated-cwd");
+        std::fs::create_dir_all(&isolated_cwd).expect("create isolated cwd");
+        let literal_tilde_args = Args::try_parse_from([
+            "desk-gpui",
+            "--data-dir",
+            "~/.agentflow-desk",
+            "--port",
+            "4517",
+        ])
+        .expect("parse literal tilde");
+        let decision = check_worktree_launch_guard_with(
+            &isolated_cwd,
+            Some(&exe_in_wt),
+            &literal_tilde_args,
+            Some(&user_home),
+            &temp_base,
+        )
+        .expect("literal tilde is relative to cwd like resolve_desk_home");
+        assert_eq!(
+            decision.effective_home,
+            Some(PathBuf::from("~/.agentflow-desk"))
+        );
+        assert_eq!(decision.effective_port, Some(4517));
+    }
+
+    #[test]
+    fn git_submodule_and_unrelated_repo_worktree_with_external_exe_are_not_refused() {
+        let fixture = TempFixture::new("submodule-and-unrelated");
+        let user_home = fixture.root.join("user-home");
+        let temp_base = fixture.root.join("tmp");
+        std::fs::create_dir_all(&user_home).expect("create user home");
+        std::fs::create_dir_all(&temp_base).expect("create temp base");
+
+        let external_exe = fixture
+            .root
+            .join("Applications")
+            .join("AgentFlow.app")
+            .join("Contents")
+            .join("MacOS")
+            .join("desk-gpui");
+
+        let args = Args::try_parse_from(["desk-gpui"]).expect("parse defaults");
+
+        for (label, gitdir_line) in [
+            ("submodule-standard", "gitdir: ../.git/modules/sub\n"),
+            (
+                "submodule-under-worktrees",
+                "gitdir: /worktrees/main/.git/modules/sub\n",
+            ),
+            (
+                "submodule-inside-worktree",
+                "gitdir: /main/.git/worktrees/wt-1/modules/sub\n",
+            ),
+        ] {
+            let sub_root = fixture.root.join(label);
+            let cargo_dir = sub_root.join("experiments").join("desk-gpui");
+            std::fs::create_dir_all(&cargo_dir).expect("create submodule dirs");
+            std::fs::write(cargo_dir.join("Cargo.toml"), "[workspace]\n")
+                .expect("write Cargo.toml");
+            std::fs::write(sub_root.join(".git"), gitdir_line).expect("write submodule .git");
+            assert_eq!(find_linked_worktree_root(&sub_root), None);
+            let sub_exe = cargo_dir.join("target").join("debug").join("desk-gpui");
+            check_worktree_launch_guard_with(
+                &sub_root,
+                Some(&sub_exe),
+                &args,
+                Some(&user_home),
+                &temp_base,
+            )
+            .expect("git submodule must not be refused");
+        }
+
+        let unrelated_wt = fixture.root.join("unrelated-repo-wt");
+        std::fs::create_dir_all(&unrelated_wt).expect("create unrelated wt");
+        std::fs::write(
+            unrelated_wt.join(".git"),
+            "gitdir: /tmp/other-repo/.git/worktrees/feature-1\n",
+        )
+        .expect("write unrelated .git file");
+
+        check_worktree_launch_guard_with(
+            &unrelated_wt,
+            Some(&external_exe),
+            &args,
+            Some(&user_home),
+            &temp_base,
+        )
+        .expect("installed exe launched from unrelated repo worktree must not be refused");
+
+        let desk_wt = fixture.root.join("agentflow-desk-wt");
+        create_agentflow_linked_worktree(&desk_wt, "agentflow-desk-wt");
+        let err_from_desk_wt = check_worktree_launch_guard_with(
+            &desk_wt,
+            Some(&external_exe),
+            &args,
+            Some(&user_home),
+            &temp_base,
+        )
+        .expect_err("agentflow-desk linked worktree must be refused");
+        assert!(err_from_desk_wt.to_string().contains("refused:"));
+
+        let dev_exe_in_unrelated_wt = unrelated_wt.join("target").join("debug").join("desk-gpui");
+        let err_from_wt_exe = check_worktree_launch_guard_with(
+            &user_home,
+            Some(&dev_exe_in_unrelated_wt),
+            &args,
+            Some(&user_home),
+            &temp_base,
+        )
+        .expect_err("dev binary inside any linked worktree must be refused");
+        assert!(err_from_wt_exe.to_string().contains("refused:"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_to_primary_desk_home_is_refused() {
+        let fixture = TempFixture::new("symlink-primary");
+        let wt_root = fixture.root.join("wt-symlink");
+        create_agentflow_linked_worktree(&wt_root, "wt-symlink");
+
+        let user_home = fixture.root.join("user-home");
+        let primary_home = user_home.join(".agentflow-desk");
+        let temp_base = fixture.root.join("tmp");
+        std::fs::create_dir_all(&primary_home).expect("create primary home");
+        std::fs::create_dir_all(&temp_base).expect("create temp base");
+
+        let alias = fixture.root.join("alias_to_primary");
+        std::os::unix::fs::symlink(&primary_home, &alias).expect("create symlink to primary home");
+        let alias_nested = alias.join("nested").join("subdir");
+
+        for argv in [
+            vec![
+                "desk-gpui".to_string(),
+                "--data-dir".to_string(),
+                alias.to_string_lossy().into_owned(),
+                "--port".to_string(),
+                "4517".to_string(),
+            ],
+            vec![
+                "desk-gpui".to_string(),
+                "--data-dir".to_string(),
+                alias_nested.to_string_lossy().into_owned(),
+                "--port".to_string(),
+                "4517".to_string(),
+            ],
+            vec![
+                "desk-gpui".to_string(),
+                "--worktree".to_string(),
+                "--data-dir".to_string(),
+                alias.to_string_lossy().into_owned(),
+            ],
+        ] {
+            let args = Args::try_parse_from(&argv).expect("parse symlink args");
+            let err = check_worktree_launch_guard_with(
+                &wt_root,
+                None,
+                &args,
+                Some(&user_home),
+                &temp_base,
+            )
+            .expect_err(&format!(
+                "symlink to primary home must be refused: {argv:?}"
+            ));
+            assert!(
+                err.to_string().contains("refused:"),
+                "missing refused prefix: {err}"
+            );
+        }
+    }
+
+    #[test]
     fn nested_normal_repo_inside_linked_worktree_stops_at_nearest_git_dir() {
         let fixture = TempFixture::new("nested-normal");
         let wt_root = fixture.root.join("outer-wt");
+        create_agentflow_linked_worktree(&wt_root, "outer-wt");
         let inner_repo = wt_root.join("subrepo");
         std::fs::create_dir_all(inner_repo.join(".git")).expect("create inner .git dir");
-        std::fs::write(
-            wt_root.join(".git"),
-            "gitdir: /tmp/fake-main/.git/worktrees/outer-wt\n",
-        )
-        .expect("write outer .git file");
 
         let user_home = fixture.root.join("user-home");
         let temp_base = fixture.root.join("tmp");
         let args = Args::try_parse_from(["desk-gpui"]).expect("parse defaults");
 
-        let decision =
-            check_worktree_launch_guard_with(&inner_repo, &args, Some(&user_home), &temp_base)
-                .expect("nearest .git is a directory");
-        assert_eq!(decision.linked_worktree_root, None);
-        assert!(!decision.isolated);
+        let decision = check_worktree_launch_guard_with(
+            &inner_repo,
+            None,
+            &args,
+            Some(&user_home),
+            &temp_base,
+        )
+        .expect("nearest .git is a directory");
+        assert_eq!(decision.effective_home, None);
+        assert_eq!(decision.effective_port, None);
     }
 }

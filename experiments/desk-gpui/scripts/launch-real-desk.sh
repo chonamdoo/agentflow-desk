@@ -1,9 +1,9 @@
 #!/usr/bin/env sh
 set -eu
 
-SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
-ROOT_DIR="$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)"
-REPO_ROOT="$(CDPATH= cd -- "$ROOT_DIR/../.." && pwd)"
+SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)"
+ROOT_DIR="$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd -P)"
+REPO_ROOT="$(CDPATH= cd -- "$ROOT_DIR/../.." && pwd -P)"
 MANIFEST="$ROOT_DIR/Cargo.toml"
 SERVER_MANIFEST="$REPO_ROOT/server-rs/Cargo.toml"
 BIN="$ROOT_DIR/target/release/desk-gpui"
@@ -15,41 +15,82 @@ PRIMARY_LOCAL_PORT="4317"
 normalize_path() {
   raw_path="$1"
   case "$raw_path" in
-    "~"|"~/"*)
-      if [ -n "${HOME:-}" ]; then
-        raw_path="${HOME%/}${raw_path#\~}"
-      fi
-      ;;
-  esac
-  case "$raw_path" in
     /*) abs_path="$raw_path" ;;
     *) abs_path="$PWD/$raw_path" ;;
   esac
-  if [ -d "$abs_path" ]; then
-    abs_path="$(CDPATH= cd -- "$abs_path" 2>/dev/null && pwd || printf '%s' "$abs_path")"
-  else
-    parent_dir="$(dirname -- "$abs_path")"
-    base_name="$(basename -- "$abs_path")"
-    if [ -d "$parent_dir" ]; then
-      resolved_parent="$(CDPATH= cd -- "$parent_dir" 2>/dev/null && pwd || printf '%s' "$parent_dir")"
-      if [ "$base_name" = "." ]; then
-        abs_path="$resolved_parent"
-      elif [ "$resolved_parent" = "/" ]; then
-        abs_path="/$base_name"
-      else
-        abs_path="$resolved_parent/$base_name"
-      fi
-    elif [ "$base_name" = "." ]; then
-      abs_path="$parent_dir"
-    fi
-  fi
   while [ "$abs_path" != "/" ]; do
     case "$abs_path" in
       */) abs_path="${abs_path%/}" ;;
       *) break ;;
     esac
   done
+  cur="$abs_path"
+  tail=""
+  while [ ! -d "$cur" ] && [ "$cur" != "/" ]; do
+    seg="$(basename -- "$cur")"
+    parent="$(dirname -- "$cur")"
+    if [ "$parent" = "$cur" ]; then
+      break
+    fi
+    if [ "$seg" != "." ]; then
+      if [ -n "$tail" ]; then
+        tail="$seg/$tail"
+      else
+        tail="$seg"
+      fi
+    fi
+    cur="$parent"
+  done
+  if [ -d "$cur" ]; then
+    cur="$(CDPATH= cd -- "$cur" 2>/dev/null && pwd -P || printf '%s' "$cur")"
+  fi
+  if [ -n "$tail" ]; then
+    if [ "$cur" = "/" ]; then
+      abs_path="/$tail"
+    else
+      abs_path="$cur/$tail"
+    fi
+  else
+    abs_path="$cur"
+  fi
   printf '%s' "$abs_path"
+}
+
+is_linked_worktree_root() {
+  dot_git="$1/.git"
+  if [ ! -f "$dot_git" ]; then
+    return 1
+  fi
+  first_line="$(head -n 1 "$dot_git" 2>/dev/null || true)"
+  case "$first_line" in
+    gitdir:*) ;;
+    *) return 1 ;;
+  esac
+  gitdir_path="$(printf '%s' "${first_line#gitdir:}" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//' | tr '\\' '/')"
+  while [ "$gitdir_path" != "/" ]; do
+    case "$gitdir_path" in
+      */) gitdir_path="${gitdir_path%/}" ;;
+      *) break ;;
+    esac
+  done
+  after_git="$gitdir_path"
+  case "$gitdir_path" in
+    */.git/*) after_git="${gitdir_path##*/.git/}" ;;
+    .git/*) after_git="${gitdir_path#.git/}" ;;
+  esac
+  case "/$after_git/" in
+    */modules/*) return 1 ;;
+  esac
+  case "$gitdir_path" in
+    */worktrees/*)
+      wt_leaf="${gitdir_path##*/worktrees/}"
+      case "$wt_leaf" in
+        ''|.|..|*/*) return 1 ;;
+        *) return 0 ;;
+      esac
+      ;;
+  esac
+  return 1
 }
 
 is_primary_data_dir() {
@@ -218,7 +259,7 @@ while [ "$remaining" -gt 0 ]; do
 done
 
 IS_LINKED_WORKTREE=0
-if [ -f "$REPO_ROOT/.git" ]; then
+if is_linked_worktree_root "$REPO_ROOT"; then
   IS_LINKED_WORKTREE=1
 fi
 
@@ -239,7 +280,7 @@ if [ "$REMOTE_MODE" -eq 1 ]; then
     set -- --port "$EFFECTIVE_PORT" "$@"
   fi
   if [ -n "$EFFECTIVE_DATA_DIR" ]; then
-    set -- --home "$EFFECTIVE_DATA_DIR" "$@"
+    set -- --data-dir "$EFFECTIVE_DATA_DIR" "$@"
   fi
 elif [ "$WORKTREE_MODE" -eq 1 ]; then
   if [ -n "$EFFECTIVE_DATA_DIR" ]; then
@@ -257,11 +298,7 @@ elif [ "$WORKTREE_MODE" -eq 1 ]; then
     EFFECTIVE_PORT="0"
   fi
   ISOLATED=1
-  if [ -n "$WORKTREE_NAME" ]; then
-    set -- --worktree "$WORKTREE_NAME" --home "$EFFECTIVE_DATA_DIR" --port "$EFFECTIVE_PORT" "$@"
-  else
-    set -- --worktree --home "$EFFECTIVE_DATA_DIR" --port "$EFFECTIVE_PORT" "$@"
-  fi
+  set -- --data-dir "$EFFECTIVE_DATA_DIR" --port "$EFFECTIVE_PORT" "$@"
 elif [ "$IS_LINKED_WORKTREE" -eq 1 ]; then
   if [ -z "$EFFECTIVE_DATA_DIR" ] || [ -z "$EFFECTIVE_PORT" ]; then
     refuse_unisolated_worktree "unisolated local Desk launch from linked git worktree ($REPO_ROOT)"
@@ -273,13 +310,13 @@ elif [ "$IS_LINKED_WORKTREE" -eq 1 ]; then
     refuse_unisolated_worktree "linked git worktree launch requires an isolated --port (0 or != $PRIMARY_LOCAL_PORT), got '$EFFECTIVE_PORT'"
   fi
   ISOLATED=1
-  set -- --home "$EFFECTIVE_DATA_DIR" --port "$EFFECTIVE_PORT" "$@"
+  set -- --data-dir "$EFFECTIVE_DATA_DIR" --port "$EFFECTIVE_PORT" "$@"
 else
   if [ -n "$EFFECTIVE_PORT" ]; then
     set -- --port "$EFFECTIVE_PORT" "$@"
   fi
   if [ -n "$EFFECTIVE_DATA_DIR" ]; then
-    set -- --home "$EFFECTIVE_DATA_DIR" "$@"
+    set -- --data-dir "$EFFECTIVE_DATA_DIR" "$@"
   fi
 fi
 
@@ -287,11 +324,6 @@ if [ "$DRY_RUN" -eq 1 ]; then
   printf 'dry-run: repo=%s linked_worktree=%s isolated=%s data_dir=%s port=%s\n' \
     "$REPO_ROOT" "$IS_LINKED_WORKTREE" "$ISOLATED" "${EFFECTIVE_DATA_DIR:-default}" "${EFFECTIVE_PORT:-default}"
   exit 0
-fi
-
-if [ "$ISOLATED" -eq 1 ]; then
-  export AFDESK_HOME="$EFFECTIVE_DATA_DIR"
-  export AFDESK_WORKTREE_ISOLATED=1
 fi
 
 if [ ! -x "$BIN" ]; then
@@ -302,4 +334,5 @@ if [ -z "${AFDESK_SERVER_BIN:-}" ] && [ -z "${AFDESK_RUST_SERVER_BIN:-}" ] && [ 
   cargo build --release --manifest-path "$SERVER_MANIFEST" --offline --locked
 fi
 
+unset AFDESK_WORKTREE_ISOLATED
 exec "$BIN" "$@"

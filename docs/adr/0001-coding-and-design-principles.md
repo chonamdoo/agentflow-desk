@@ -79,9 +79,11 @@ Fable 5.2로 설계를 완료한 `agentflow-desk`(TypeScript/React 웹·CLI·서
 
 `Codebase / Types > Static Analysis / Lint / CI > Rules (AGENTS.md / ADR) > Skills > Style Guide`
 
-- 컴파일 타임 타입, 런타임 가드, 실패하는 테스트로 고정할 수 있는 불변식은 코드베이스에서 먼저 강제한다.
-- 코드 구조로 고정하기 어려운 규칙은 결정론적 린트·정적 분석·CI 검사로 승격한다.
-- `AGENTS.md`·ADR 규칙, 스킬, 스타일 가이드는 상위 계층에서 기계적으로 검증할 수 없는 판단 기준에만 사용한다.
+- **1~3단계 (강제 계약)**:
+  - 1단계(`Codebase / Types`): 컴파일 타임 타입, 런타임 가드, 실패하는 테스트로 불변식을 먼저 강제한다.
+  - 2단계(`Static Analysis / Lint / CI`): 기계적으로 검증할 수 있는 제약은 문서 규칙보다 결정론적 린트·정적 분석·CI 검사로 승격한다.
+  - 3단계(`Rules (AGENTS.md / ADR)`): 아직 기계 검증으로 옮기기 어려운 저장소 필수 계약과 설계 불변식을 명시한다.
+- **4~5단계 (보조 안내)**: `Skills`와 `Style Guide`는 1~3단계로 강제할 수 없는 작업 절차와 판단 기준에만 보조 안내로 사용한다.
 
 ## 리뷰에서 규칙으로 승격 (Review-to-Rule Flywheel)
 
