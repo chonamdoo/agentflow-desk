@@ -1,3 +1,4 @@
+import SwiftUI
 import XCTest
 @testable import AgentFlowFeatures
 
@@ -195,15 +196,28 @@ final class ComposerVoiceTests: XCTestCase {
         )
     }
 
+    func testVoiceLifecyclePolicyPreservesStartingOnInactivePermissionPromptAndStopsOnBackgroundOrListening() {
+        XCTAssertFalse(VoiceLifecyclePolicy.shouldStop(for: .inactive, state: .starting))
+        XCTAssertTrue(VoiceLifecyclePolicy.shouldStop(for: .inactive, state: .listening(partialText: "말하는 중")))
+        XCTAssertTrue(VoiceLifecyclePolicy.shouldStop(for: .background, state: .starting))
+        XCTAssertTrue(VoiceLifecyclePolicy.shouldStop(for: .background, state: .listening(partialText: "")))
+        XCTAssertFalse(VoiceLifecyclePolicy.shouldStop(for: .active, state: .listening(partialText: "테스트")))
+        XCTAssertFalse(VoiceLifecyclePolicy.shouldStop(for: .active, state: .starting))
+        XCTAssertFalse(VoiceLifecyclePolicy.shouldStop(for: .background, state: .idle()))
+        XCTAssertFalse(VoiceLifecyclePolicy.shouldStop(for: .inactive, state: .idle(notice: "안내")))
+    }
+
     @MainActor
     func testVoiceControllerDismissAndStopLifecycleTransitions() {
         let controller = ComposerVoiceController()
         XCTAssertEqual(controller.state, .idle())
 
+        #if !os(iOS)
         var editedValues: [String] = []
         controller.toggleListening(currentText: "안녕") { editedValues.append($0) }
         XCTAssertEqual(controller.state, .unavailable(message: "이 기기에서는 음성 인식을 사용할 수 없어요."))
         XCTAssertTrue(editedValues.isEmpty)
+        #endif
 
         controller.dismissBanner()
         XCTAssertEqual(controller.state, .idle())

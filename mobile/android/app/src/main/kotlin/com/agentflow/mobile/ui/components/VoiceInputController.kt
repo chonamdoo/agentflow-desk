@@ -245,7 +245,26 @@ internal class VoiceInputController(
             ActivityCompat.shouldShowRequestPermissionRationale(activity, Manifest.permission.RECORD_AUDIO)
         } ?: false
     },
-    private val startRecognitionOverride: (() -> Unit)? = null,
+    private val createIntent: (String) -> Intent = ::createSpeechRecognizerIntent,
+    private val resolveBackend: (Intent) -> AndroidSpeechBackend = { intent ->
+        if (context == null) {
+            AndroidSpeechBackend.UNAVAILABLE
+        } else {
+            val isRecognitionAvailable = SpeechRecognizer.isRecognitionAvailable(context)
+            val isOnDeviceAvailable = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                isOnDeviceSpeechAvailableApi33(context)
+            } else {
+                false
+            }
+            val hasRecognizeIntentActivity = intent.resolveActivity(context.packageManager) != null
+            resolveSpeechBackend(
+                sdkInt = Build.VERSION.SDK_INT,
+                isRecognitionAvailable = isRecognitionAvailable,
+                isOnDeviceAvailable = isOnDeviceAvailable,
+                hasRecognizeIntentActivity = hasRecognizeIntentActivity,
+            )
+        }
+    },
 ) {
     var state: VoiceInputState by mutableStateOf(VoiceInputState.Idle())
         private set
@@ -283,14 +302,6 @@ internal class VoiceInputController(
         )
     }
 
-    fun beginIntentFallbackForTesting(baseText: String): Long {
-        savedBaseText.value = baseText
-        intentTokenCounter += 1L
-        savedPendingIntentToken.longValue = intentTokenCounter
-        state = VoiceInputState.Listening()
-        return intentTokenCounter
-    }
-
     fun onSpeechIntentResult(resultCode: Int, data: Intent?) {
         val spoken = if (resultCode == Activity.RESULT_OK) {
             data?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)?.firstOrNull().orEmpty()
@@ -313,6 +324,13 @@ internal class VoiceInputController(
 
     fun stopListening() {
         savedPendingIntentToken.longValue = 0L
+        destroyRecognizer()
+        if (state.isListening) {
+            state = VoiceInputState.Idle()
+        }
+    }
+
+    fun onLifecycleStop() {
         destroyRecognizer()
         if (state.isListening) {
             state = VoiceInputState.Idle()
@@ -349,7 +367,6 @@ internal class VoiceInputController(
     }
 
     fun release() {
-        savedPendingIntentToken.longValue = 0L
         destroyRecognizer()
     }
 
@@ -358,39 +375,24 @@ internal class VoiceInputController(
         savedPendingIntentToken.longValue = 0L
         savedBaseText.value = readCurrentText()
 
-        val override = startRecognitionOverride
-        if (override != null) {
-            override()
-            return
-        }
-        val targetContext = context
-        if (targetContext == null) {
-            state = VoiceInputState.Unavailable("이 기기에서는 음성 인식을 사용할 수 없어요.")
-            return
-        }
-
         val languageTag = resolveVoiceLanguageTag()
-        val intent = createSpeechRecognizerIntent(languageTag)
-        val isRecognitionAvailable = SpeechRecognizer.isRecognitionAvailable(targetContext)
-        val isOnDeviceAvailable = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            isOnDeviceSpeechAvailableApi33(targetContext)
-        } else {
-            false
-        }
-        val hasRecognizeIntentActivity = intent.resolveActivity(targetContext.packageManager) != null
-        val backend = resolveSpeechBackend(
-            sdkInt = Build.VERSION.SDK_INT,
-            isRecognitionAvailable = isRecognitionAvailable,
-            isOnDeviceAvailable = isOnDeviceAvailable,
-            hasRecognizeIntentActivity = hasRecognizeIntentActivity,
-        )
+        val intent = createIntent(languageTag)
+        val backend = resolveBackend(intent)
         when (backend) {
-            AndroidSpeechBackend.NETWORK_SERVICE -> startRecognizer(
-                recognizer = SpeechRecognizer.createSpeechRecognizer(targetContext),
-                intent = intent,
-            )
+            AndroidSpeechBackend.NETWORK_SERVICE -> {
+                val targetContext = context
+                if (targetContext == null) {
+                    state = VoiceInputState.Unavailable("이 기기에서는 음성 인식을 사용할 수 없어요.")
+                    return
+                }
+                startRecognizer(
+                    recognizer = SpeechRecognizer.createSpeechRecognizer(targetContext),
+                    intent = intent,
+                )
+            }
             AndroidSpeechBackend.ON_DEVICE_SERVICE -> {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                val targetContext = context
+                if (targetContext != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                     startRecognizer(
                         recognizer = createOnDeviceRecognizerApi33(targetContext),
                         intent = intent,
@@ -427,29 +429,13 @@ internal class VoiceInputController(
                     state = VoiceInputState.Listening()
                 }
 
-                override fun onBeginningOfSpeech() {
-                    if (activeRecognizer !== recognizer) {
-                        return
-                    }
-                }
+                override fun onBeginningOfSpeech() = Unit
 
-                override fun onRmsChanged(rmsdB: Float) {
-                    if (activeRecognizer !== recognizer) {
-                        return
-                    }
-                }
+                override fun onRmsChanged(rmsdB: Float) = Unit
 
-                override fun onBufferReceived(buffer: ByteArray?) {
-                    if (activeRecognizer !== recognizer) {
-                        return
-                    }
-                }
+                override fun onBufferReceived(buffer: ByteArray?) = Unit
 
-                override fun onEndOfSpeech() {
-                    if (activeRecognizer !== recognizer) {
-                        return
-                    }
-                }
+                override fun onEndOfSpeech() = Unit
 
                 override fun onError(error: Int) {
                     if (activeRecognizer !== recognizer) {
@@ -488,11 +474,7 @@ internal class VoiceInputController(
                     }
                 }
 
-                override fun onEvent(eventType: Int, params: Bundle?) {
-                    if (activeRecognizer !== recognizer) {
-                        return
-                    }
-                }
+                override fun onEvent(eventType: Int, params: Bundle?) = Unit
             },
         )
         try {
@@ -579,7 +561,7 @@ internal fun rememberVoiceInputController(
     DisposableEffect(controller, lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_STOP) {
-                controller.stopListening()
+                controller.onLifecycleStop()
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)

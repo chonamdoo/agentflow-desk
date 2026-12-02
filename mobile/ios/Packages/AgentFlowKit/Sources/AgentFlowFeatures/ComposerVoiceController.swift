@@ -166,6 +166,21 @@ public struct VoiceSessionGate: Equatable, Sendable {
     }
 }
 
+public enum VoiceLifecyclePolicy {
+    public static func shouldStop(for phase: ScenePhase, state: ComposerVoiceState) -> Bool {
+        switch phase {
+        case .active:
+            return false
+        case .inactive:
+            return state.isListening
+        case .background:
+            return state.isActive
+        @unknown default:
+            return state.isActive
+        }
+    }
+}
+
 public enum ComposerVoiceState: Equatable, Sendable {
     case idle(notice: String? = nil)
     case starting

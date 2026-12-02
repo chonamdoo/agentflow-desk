@@ -213,7 +213,7 @@ struct UnifiedChatComposer: View {
         .padding(.top, AgentFlowSpace.u1)
         .padding(.bottom, AgentFlowSpace.u2)
         .onChange(of: scenePhase) { _, newPhase in
-            if newPhase != .active {
+            if VoiceLifecyclePolicy.shouldStop(for: newPhase, state: voiceController.state) {
                 voiceController.stopListening()
             }
         }

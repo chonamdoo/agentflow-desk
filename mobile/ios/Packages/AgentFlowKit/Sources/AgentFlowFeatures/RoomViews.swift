@@ -762,7 +762,7 @@ public struct RoomDetailView: View {
             Rectangle().fill(palette.line2).frame(height: 0.5)
         }
         .onChange(of: scenePhase) { _, newPhase in
-            if newPhase != .active {
+            if VoiceLifecyclePolicy.shouldStop(for: newPhase, state: voiceController.state) {
                 voiceController.stopListening()
             }
         }

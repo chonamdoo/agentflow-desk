@@ -1,6 +1,7 @@
 package com.agentflow.mobile
 
 import android.app.Activity
+import android.content.Intent
 import android.os.Build
 import android.speech.SpeechRecognizer
 import androidx.compose.runtime.mutableLongStateOf
@@ -169,11 +170,13 @@ class VoiceInputHelpersTest {
     }
 
     @Test
-    fun controllerTracksPriorDenialAndIgnoresLateIntentResultAfterStop() {
+    fun controllerTracksPriorDenialPreservesIntentAcrossLifecycleStopAndIgnoresLateResultAfterExplicitStop() {
         var currentText = "기존 입력"
         val emitted = mutableListOf<String>()
         var requestedPermission: String? = null
+        var grantedPermission = false
         var rationaleValue = false
+        var launchedIntentCount = 0
         val savedBaseText = mutableStateOf("")
         val savedPriorDenial = mutableStateOf(false)
         val savedPendingIntentToken = mutableLongStateOf(0L)
@@ -186,12 +189,14 @@ class VoiceInputHelpersTest {
                 emitted += it
             },
             launchPermissionRequest = { requestedPermission = it },
-            launchSpeechIntent = {},
+            launchSpeechIntent = { launchedIntentCount += 1 },
             savedBaseText = savedBaseText,
             savedPriorDenial = savedPriorDenial,
             savedPendingIntentToken = savedPendingIntentToken,
-            checkRecordPermission = { false },
+            checkRecordPermission = { grantedPermission },
             readShouldShowRationale = { rationaleValue },
+            createIntent = { Intent() },
+            resolveBackend = { AndroidSpeechBackend.INTENT_ACTIVITY },
         )
 
         controller.toggleListening()
@@ -212,34 +217,49 @@ class VoiceInputHelpersTest {
         controller.dismissBanner()
         assertEquals(VoiceInputState.Idle(), controller.state)
 
-        val token = controller.beginIntentFallbackForTesting("기존 입력")
-        assertTrue(token > 0L)
+        grantedPermission = true
+        controller.toggleListening()
+        assertEquals(1, launchedIntentCount)
+        assertTrue(controller.state.isListening)
+        assertTrue(savedPendingIntentToken.longValue > 0L)
+
+        controller.onLifecycleStop()
+        assertFalse(controller.state.isListening)
+        assertTrue(savedPendingIntentToken.longValue > 0L)
+
+        controller.onSpeechIntentSpoken(resultCode = Activity.RESULT_OK, spoken = "회전 후 음성")
+        assertEquals(listOf("기존 입력 회전 후 음성"), emitted)
+        assertEquals(VoiceInputState.Idle(), controller.state)
+        assertEquals(0L, savedPendingIntentToken.longValue)
+
+        currentText = "새 기준"
+        controller.toggleListening()
+        assertEquals(2, launchedIntentCount)
         assertTrue(controller.state.isListening)
 
         controller.stopListening()
         assertEquals(VoiceInputState.Idle(), controller.state)
         assertEquals(0L, savedPendingIntentToken.longValue)
 
-        controller.onSpeechIntentSpoken(resultCode = Activity.RESULT_OK, spoken = "늦게 도착한 음성")
-        assertTrue(emitted.isEmpty())
-        assertEquals("기존 입력", currentText)
-
-        controller.beginIntentFallbackForTesting("기존 입력")
-        controller.onSpeechIntentSpoken(resultCode = Activity.RESULT_OK, spoken = "정상 음성")
-        assertEquals(listOf("기존 입력 정상 음성"), emitted)
-        assertEquals(VoiceInputState.Idle(), controller.state)
+        controller.onSpeechIntentSpoken(resultCode = Activity.RESULT_OK, spoken = "중지 후 늦은 음성")
+        assertEquals(1, emitted.size)
+        assertEquals("새 기준", currentText)
     }
 
     @Test
-    fun controllerCancelsListeningOnManualEditWithoutLosingStateIntegrity() {
+    fun controllerCancelsListeningOnManualEditAndDiscardsLateIntentResult() {
+        val emitted = mutableListOf<String>()
         val controller = VoiceInputController(
             context = null,
             readCurrentText = { "초기" },
-            emitText = {},
+            emitText = { emitted += it },
             launchPermissionRequest = {},
             launchSpeechIntent = {},
+            checkRecordPermission = { true },
+            createIntent = { Intent() },
+            resolveBackend = { AndroidSpeechBackend.INTENT_ACTIVITY },
         )
-        controller.beginIntentFallbackForTesting("초기")
+        controller.toggleListening()
         assertTrue(controller.state.isListening)
 
         controller.dismissBanner()
@@ -248,5 +268,8 @@ class VoiceInputHelpersTest {
         controller.cancelForManualEdit()
         assertFalse(controller.state.isListening)
         assertNull(controller.state.bannerMessage)
+
+        controller.onSpeechIntentSpoken(resultCode = Activity.RESULT_OK, spoken = "편집 후 늦은 음성")
+        assertTrue(emitted.isEmpty())
     }
 }
