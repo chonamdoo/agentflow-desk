@@ -28,3 +28,24 @@ Skip mechanical/generated files unless explicitly relevant:
 - Lockfiles: `pnpm-lock.yaml`, `package-lock.json`, `yarn.lock`, `Cargo.lock`, `go.sum`
 - Build artifacts & dependencies: `dist/`, `build/`, `target/`, `node_modules/`, `.next/`, `out/`
 - Generated outputs: `*.min.js`, `*.map`, `*.gen.ts`, `**/__snapshots__/**`, `drizzle/meta/*snapshot.json`
+
+## 5. 5-Tier Enforcement Hierarchy
+
+Fix defects at the highest feasible enforcement tier instead of masking codebase or CI flaws with skill prose:
+
+`Codebase / Types > Static Analysis / Lint / CI > Rules (AGENTS.md / ADR) > Skills > Style Guide`
+
+- Encode invariants in compile-time types, runtime guards, and tests before relying on lint rules.
+- Encode mechanically checkable constraints in deterministic lint or CI checks before writing rules in `AGENTS.md` or ADRs.
+- Reserve skills and style guides for judgment calls that higher tiers cannot verify automatically.
+
+## 6. Review-to-Rule Flywheel
+
+- When the same defect class or a `BLOCKING` review finding recurs, do not stop at a one-off patch.
+- Promote the defect class into a deterministic lint/CI rule or type/runtime guard so future PRs fail automatically before review.
+- Pair every promoted rule with a disable-to-fail negative self-test that proves the guard catches the defect when enabled and fails the test when disabled.
+
+## 7. Atomic PR Splitting
+
+- Separate feature changes, dead-code removal, and newly introduced lint/CI rules into distinct atomic PRs.
+- Keep diffs focused on one concern so reviews converge within `MAX_REVIEW_ROUNDS = 3` and any change can be reverted cleanly without entangling unrelated behavior.

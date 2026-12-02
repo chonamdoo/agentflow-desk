@@ -839,6 +839,7 @@ pub enum ResolvedConnection {
 fn launch_options_from_args(args: &Args) -> ServerLaunchOptions {
     ServerLaunchOptions {
         home: args.home.clone(),
+        port: args.port,
         server_entry: args.server_entry.clone(),
         node_bin: args.node_bin.clone(),
         autostart: !args.no_autostart,

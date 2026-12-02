@@ -55,6 +55,7 @@ static BUNDLED_AF_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::Ato
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServerLaunchOptions {
     pub home: Option<PathBuf>,
+    pub port: Option<u16>,
     pub server_entry: Option<PathBuf>,
     pub node_bin: Option<PathBuf>,
     pub autostart: bool,
@@ -64,6 +65,7 @@ impl Default for ServerLaunchOptions {
     fn default() -> Self {
         Self {
             home: None,
+            port: None,
             server_entry: None,
             node_bin: None,
             autostart: true,
@@ -521,6 +523,14 @@ pub async fn ensure_local_desk_running(
 
     let explicit_entry = non_empty_path(opts.server_entry.as_deref());
     let env_entry = std::env::var_os("AFDESK_SERVER_ENTRY").map(PathBuf::from);
+    let single_port;
+    let port_candidates: &[u16] = match opts.port {
+        Some(port) => {
+            single_port = [port];
+            &single_port
+        }
+        None => &PORT_CANDIDATES,
+    };
     if should_use_legacy_node(explicit_entry, env_entry.as_deref()) {
         let node_bin = resolve_node_binary(opts.node_bin.as_deref())?;
         let server_entry = resolve_server_entry(explicit_entry)?;
@@ -530,7 +540,7 @@ pub async fn ensure_local_desk_running(
                 node_bin: &node_bin,
                 server_entry: &server_entry,
             },
-            &PORT_CANDIDATES,
+            port_candidates,
             STARTUP_TIMEOUT,
             STARTUP_POLL_INTERVAL,
         )
@@ -547,7 +557,7 @@ pub async fn ensure_local_desk_running(
             migrations_dir: migrations_dir.as_deref(),
             web_dir: web_dir.as_deref(),
         },
-        &PORT_CANDIDATES,
+        port_candidates,
         STARTUP_TIMEOUT,
         STARTUP_POLL_INTERVAL,
     )
@@ -2598,6 +2608,7 @@ mod tests {
         let home = temp_dir("no-autostart");
         let opts = ServerLaunchOptions {
             home: Some(home.clone()),
+            port: None,
             server_entry: None,
             node_bin: None,
             autostart: false,
