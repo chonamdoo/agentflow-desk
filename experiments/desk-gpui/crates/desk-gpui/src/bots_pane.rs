@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -14,18 +14,20 @@ use desk_protocol::{
     ComputerStatusDto, ExternalConnectorStatus, GenUiBlock, HostMode, McpPreviewServer,
     ProviderRegistry, QaJobState, QaPlatform, QaRequest, QaRequestState, QaVerdict,
     QuietRunAction, QuietRunWatcher, RecoveryDecision, RecoveryFailureKind, RecoveryPolicy,
-    RoomDetail, RoomMemberRef, RoomMessage, RoomMode, RoomProgressEvent, RoomSummary,
-    SessionLiveness, UntrustedWebSnippet, UpdateRoomRequest, WorkflowDefinitionRecord,
-    WorkflowDryRunResponse, WorkflowRunRecord, WorkflowRunStepsResponse, clean_bot_response,
-    extract_untrusted_web_snippets, is_broken_stream, project_bot_liveness, read_firing,
+    RoomDetail, RoomMemberRef, RoomMessage, RoomMessagesPage, RoomMode, RoomProgressEvent,
+    RoomSendMode, RoomSummary, SendRoomMessageRequest, SessionLiveness, ToolOutputBlobResponse,
+    UntrustedWebSnippet, UpdateRoomRequest, WorkflowDefinitionRecord, WorkflowDryRunResponse,
+    WorkflowRunRecord, WorkflowRunStepsResponse, clean_bot_response,
+    extract_untrusted_web_snippets, is_broken_stream, merge_room_messages_page,
+    project_bot_liveness, read_firing,
 };
 use gpui::{
     Animation, AnimationExt, AnyElement, App, Bounds, ClipboardItem, Context, ElementId,
     ElementInputHandler, Entity, EntityInputHandler, ExternalPaths, FocusHandle, Focusable,
-    FontWeight, Hsla, InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
-    ParentElement, Pixels, Point, ScrollHandle, ScrollWheelEvent, SharedString, Styled, StyledText,
-    TextAlign, UTF16Selection, Window, WrappedLine, actions, anchored, deferred, div, prelude::*,
-    px, rgb, rgba, size,
+    FontWeight, Hsla, InteractiveElement, IntoElement, KeyDownEvent, ListAlignment, ListOffset,
+    ListState, MouseButton, MouseDownEvent, ParentElement, Pixels, Point, ScrollHandle,
+    ScrollWheelEvent, SharedString, Styled, StyledText, TextAlign, UTF16Selection, Window,
+    WrappedLine, actions, anchored, deferred, div, list, prelude::*, px, rgb, rgba, size,
 };
 
 use crate::backend::BotChatSettings;
@@ -41,7 +43,8 @@ use crate::composer::{
 use crate::connections_pane::connector_kind_label;
 use crate::genui_view::{
     GenUiCallbacks, GenUiChoiceHandler, GenUiRenderContext, GenUiToggleHandler,
-    parse_inline_a2ui_block, render_genui_block,
+    RoomActionProposalClick, RoomActionProposalClickHandler, RoomActionProposalRenderCtx,
+    parse_inline_a2ui_block, render_genui_block, render_room_action_proposal_card,
 };
 use crate::icons::{IconName, icon_svg};
 use crate::media_preview::{
@@ -59,17 +62,21 @@ use crate::qa_state::{
     latest_attempt_for_platform,
 };
 use crate::selectable_text::{
-    ChatTextSelection, ContextMenuTarget, SelectableText, SharedChatTextSelection,
-    context_menu_divider, context_menu_item, context_menu_section_label, excerpt_for_followup,
-    make_block_id, matches_chat_search, render_copy_chip, selection_highlight_color,
+    ChatTextSelection, ContextMenuTarget, SelectableLinkClickHandler, SelectableText,
+    SharedChatTextSelection, context_menu_divider, context_menu_item, context_menu_section_label,
+    excerpt_for_followup, make_block_id, matches_chat_search, render_copy_chip,
+    selection_highlight_color,
 };
 use crate::theme::{
     StatusBadgeSpec, StatusTone, ThemeMode, ThemePalette, amber_rimmed_card, danger_pill_colors,
     dashed_unfilled_pill, motion, primary_action_style, radius, spacing, status_badge, status_pill,
 };
 use crate::thread_pane::{
-    MessageBlock, StreamingMarkdownCache, THREAD_READING_MAX_WIDTH_PX, parse_message_blocks,
-    parse_streaming_message_blocks, render_composer_stop_button, render_inline_markdown,
+    MarkdownBlockStyle, MarkdownBlockTextCtx, MessageBlock, StreamingMarkdownCache,
+    THREAD_READING_MAX_WIDTH_PX, open_safe_markdown_link, parse_message_blocks,
+    parse_streaming_message_blocks, render_composer_stop_button,
+    render_inline_markdown_with_links, render_markdown_blockquote_block,
+    render_markdown_heading_block, render_markdown_list_block, render_markdown_table_block,
 };
 use crate::ui_components::{
     BotCallDisplayKind, BotCallToggleHandler, BotChatToolEventPayload, BotExecutionMode,
@@ -238,7 +245,651 @@ impl BotApprovalMode {
     }
 }
 
+/// Default page size when fetching initial or older bot/room transcript pages.
+pub const DEFAULT_TRANSCRIPT_PAGE_LIMIT: usize = 40;
+/// Maximum number of inactive bot/room transcripts kept cached in memory.
+pub const MAX_INACTIVE_TRANSCRIPTS: usize = 5;
+/// Maximum number of messages kept per inactive bot/room transcript.
+pub const MAX_INACTIVE_MESSAGES_PER_TRANSCRIPT: usize = 200;
+/// Maximum cumulative byte budget for inactive cached transcripts (`32 MiB`).
+pub const MAX_INACTIVE_TRANSCRIPT_BYTES: usize = 32 * 1024 * 1024;
+/// Maximum inline preview size for truncated tool outputs (`16 KiB`).
+pub const TOOL_OUTPUT_PREVIEW_MAX_BYTES: usize = 16 * 1024;
+
+/// Callback invoked to load a cursor-paged 1:1 bot transcript page.
+pub type LoadBotMessagesPageHandler =
+    Arc<dyn Fn(String, Option<String>, Option<String>, usize) + Send + Sync>;
+/// Callback invoked to load a cursor-paged group room transcript page.
+pub type LoadRoomMessagesPageHandler = Arc<dyn Fn(String, Option<String>, usize) + Send + Sync>;
+/// Callback invoked to load a truncated tool output blob on demand.
+pub type LoadToolOutputBlobHandler = Arc<dyn Fn(String) + Send + Sync>;
+
+/// Cursor-paged 1:1 bot chat page update applied to [`BotsPane`].
+#[derive(Debug, Clone)]
+pub struct BotMessagesPageUpdate {
+    pub requested_at: Instant,
+    pub before_seq: Option<String>,
+    pub messages: Vec<BotChatMessageView>,
+    pub has_more: bool,
+    pub next_before_seq: Option<String>,
+}
+
+/// Pagination cursor state for a 1:1 bot or group room transcript.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TranscriptPagingState {
+    pub has_more: bool,
+    pub next_before_seq: Option<String>,
+    pub loading_older: bool,
+    pub in_flight_before_seq: Option<String>,
+    pub paging_epoch: u64,
+}
+
+fn parse_decimal_cursor_u128(raw: Option<&str>) -> Option<u128> {
+    raw.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|s| s.parse::<u128>().ok())
+}
+
+fn min_decimal_cursor(a: Option<String>, b: Option<String>) -> Option<String> {
+    match (a, b) {
+        (Some(left), Some(right)) => {
+            match (
+                parse_decimal_cursor_u128(Some(left.as_str())),
+                parse_decimal_cursor_u128(Some(right.as_str())),
+            ) {
+                (Some(lv), Some(rv)) => {
+                    if lv <= rv {
+                        Some(left)
+                    } else {
+                        Some(right)
+                    }
+                }
+                _ => Some(left),
+            }
+        }
+        (Some(left), None) => Some(left),
+        (None, Some(right)) => Some(right),
+        (None, None) => None,
+    }
+}
+
+/// Converts a raw tool-output fetch error into plain Korean copy without exposing raw HTTP status codes (`ADR-0003`).
+pub fn humanize_tool_blob_error(raw: &str) -> String {
+    let lower = raw.to_ascii_lowercase();
+    if lower.contains("404") || lower.contains("not_found") || lower.contains("not found") {
+        "저장된 전체 출력을 찾을 수 없습니다.".to_string()
+    } else if lower.contains("timeout")
+        || lower.contains("timed out")
+        || lower.contains("connect")
+        || lower.contains("connection")
+        || lower.contains("network")
+    {
+        "서버와 연결할 수 없어 전체 출력을 불러오지 못했습니다. 잠시 후 다시 시도해 주세요."
+            .to_string()
+    } else {
+        "전체 출력을 불러오지 못했습니다. 잠시 후 다시 시도해 주세요.".to_string()
+    }
+}
+
+/// Converts a raw transcript page-load error into plain Korean copy without exposing raw HTTP status codes (`ADR-0003`).
+pub fn humanize_history_page_error(raw: &str) -> String {
+    let lower = raw.to_ascii_lowercase();
+    if lower.contains("timeout")
+        || lower.contains("timed out")
+        || lower.contains("connect")
+        || lower.contains("connection")
+        || lower.contains("network")
+    {
+        "서버와 연결할 수 없어 이전 대화를 불러오지 못했습니다. 잠시 후 다시 시도해 주세요."
+            .to_string()
+    } else {
+        "이전 대화를 불러오지 못했습니다. 잠시 후 다시 시도해 주세요.".to_string()
+    }
+}
+
+/// Cache key distinguishing inactive 1:1 bot and group room transcripts for Dual LRU eviction.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum TranscriptCacheKey {
+    Bot(String),
+    Room(String),
+}
+
+/// On-demand loading state for a truncated tool output blob (`GET /api/bots/tool-output/:blobId`).
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ToolOutputBlobViewState {
+    Loading,
+    Loaded {
+        content: String,
+        byte_len: u64,
+        truncated: bool,
+        expanded: bool,
+    },
+    Error(String),
+}
+
+/// Mutable transcript and blob stores passed to [`TranscriptLruCache::enforce_caps`].
+pub struct TranscriptCacheStores<'a> {
+    pub messages_by_bot: &'a mut HashMap<String, Vec<BotChatMessageView>>,
+    pub room_details: &'a mut HashMap<String, RoomDetail>,
+    pub bot_paging: &'a mut HashMap<String, TranscriptPagingState>,
+    pub room_paging: &'a mut HashMap<String, TranscriptPagingState>,
+    pub tool_output_blobs: &'a mut HashMap<String, ToolOutputBlobViewState>,
+    pub tool_output_blobs_order: &'a mut VecDeque<String>,
+}
+
+/// Estimates heap and struct memory usage of cached tool output blobs for the 32 MiB LRU budget.
+pub fn estimate_tool_output_blobs_bytes(
+    blobs: &HashMap<String, ToolOutputBlobViewState>,
+) -> usize {
+    blobs
+        .iter()
+        .map(|(k, v)| {
+            let value_bytes = match v {
+                ToolOutputBlobViewState::Loading => 32,
+                ToolOutputBlobViewState::Loaded { content, .. } => content.len() + 64,
+                ToolOutputBlobViewState::Error(msg) => msg.len() + 48,
+            };
+            k.len() + value_bytes
+        })
+        .sum()
+}
+
+fn collect_referenced_blob_ids(
+    messages_by_bot: &HashMap<String, Vec<BotChatMessageView>>,
+    room_details: &HashMap<String, RoomDetail>,
+) -> HashSet<String> {
+    let mut referenced = HashSet::new();
+    for msgs in messages_by_bot.values() {
+        for msg in msgs {
+            if let Some(id) = msg
+                .tool_output_blob_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                referenced.insert(id.to_string());
+            }
+        }
+    }
+    for detail in room_details.values() {
+        for msg in &detail.messages {
+            if let Some(id) = msg
+                .tool_output_blob_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                referenced.insert(id.to_string());
+            }
+            for ev in &msg.tool_events {
+                if let Some(obj) = ev.as_object()
+                    && let Some(id) = obj
+                        .get("toolOutputBlobId")
+                        .or_else(|| obj.get("tool_output_blob_id"))
+                        .or_else(|| obj.get("blobRef"))
+                        .or_else(|| obj.get("blob_ref"))
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                {
+                    referenced.insert(id.to_string());
+                }
+            }
+        }
+    }
+    referenced
+}
+
+/// Dual-cap LRU tracker enforcing both `5 × 200` message caps and `32 MiB` inactive + blob byte budget.
+#[derive(Debug, Default)]
+pub struct TranscriptLruCache {
+    order: VecDeque<TranscriptCacheKey>,
+}
+
+impl TranscriptLruCache {
+    pub fn touch(&mut self, key: TranscriptCacheKey) {
+        self.order.retain(|existing| existing != &key);
+        self.order.push_back(key);
+    }
+
+    pub fn remove(&mut self, key: &TranscriptCacheKey) {
+        self.order.retain(|existing| existing != key);
+    }
+
+    /// Enforces `<= 200` messages per inactive entry, `<= 5` inactive transcripts, and `<= 32 MiB` total inactive + blob bytes.
+    pub fn enforce_caps(
+        &mut self,
+        active: Option<&TranscriptCacheKey>,
+        stores: &mut TranscriptCacheStores<'_>,
+    ) -> Vec<TranscriptCacheKey> {
+        for bot_id in stores.messages_by_bot.keys() {
+            let key = TranscriptCacheKey::Bot(bot_id.clone());
+            if !self.order.contains(&key) {
+                self.order.push_back(key);
+            }
+        }
+        for room_id in stores.room_details.keys() {
+            let key = TranscriptCacheKey::Room(room_id.clone());
+            if !self.order.contains(&key) {
+                self.order.push_back(key);
+            }
+        }
+        self.order.retain(|key| match key {
+            TranscriptCacheKey::Bot(id) => stores.messages_by_bot.contains_key(id),
+            TranscriptCacheKey::Room(id) => stores.room_details.contains_key(id),
+        });
+
+        for (bot_id, msgs) in stores.messages_by_bot.iter_mut() {
+            let key = TranscriptCacheKey::Bot(bot_id.clone());
+            if active == Some(&key) {
+                continue;
+            }
+            if msgs.len() > MAX_INACTIVE_MESSAGES_PER_TRANSCRIPT {
+                let excess = msgs.len() - MAX_INACTIVE_MESSAGES_PER_TRANSCRIPT;
+                msgs.drain(..excess);
+                let paging = stores.bot_paging.entry(bot_id.clone()).or_default();
+                paging.has_more = true;
+                paging.loading_older = false;
+                paging.in_flight_before_seq = None;
+                paging.paging_epoch = paging.paging_epoch.saturating_add(1);
+                if let Some(oldest_cursor) = msgs.first().and_then(|m| m.page_seq.clone()) {
+                    paging.next_before_seq = Some(oldest_cursor);
+                }
+            }
+        }
+        for (room_id, detail) in stores.room_details.iter_mut() {
+            let key = TranscriptCacheKey::Room(room_id.clone());
+            if active == Some(&key) {
+                continue;
+            }
+            if detail.messages.len() > MAX_INACTIVE_MESSAGES_PER_TRANSCRIPT {
+                let excess = detail.messages.len() - MAX_INACTIVE_MESSAGES_PER_TRANSCRIPT;
+                detail.messages.drain(..excess);
+                let paging = stores.room_paging.entry(room_id.clone()).or_default();
+                paging.has_more = true;
+                paging.loading_older = false;
+                paging.in_flight_before_seq = None;
+                paging.paging_epoch = paging.paging_epoch.saturating_add(1);
+                if let Some(oldest_seq) = detail.messages.first().and_then(|m| m.seq_order) {
+                    paging.next_before_seq = Some(oldest_seq.to_string());
+                }
+            }
+        }
+
+        let mut evicted = Vec::new();
+        loop {
+            let referenced_blobs =
+                collect_referenced_blob_ids(stores.messages_by_bot, stores.room_details);
+            stores
+                .tool_output_blobs
+                .retain(|blob_id, _| referenced_blobs.contains(blob_id));
+            stores
+                .tool_output_blobs_order
+                .retain(|blob_id| stores.tool_output_blobs.contains_key(blob_id));
+
+            let (inactive_count, inactive_bytes) = self.inactive_usage(
+                active,
+                stores.messages_by_bot,
+                stores.room_details,
+                stores.tool_output_blobs,
+            );
+            if inactive_count <= MAX_INACTIVE_TRANSCRIPTS
+                && inactive_bytes <= MAX_INACTIVE_TRANSCRIPT_BYTES
+            {
+                break;
+            }
+            let victim_pos = self
+                .order
+                .iter()
+                .position(|candidate| active != Some(candidate));
+            if let Some(pos) = victim_pos
+                && let Some(victim) = self.order.remove(pos)
+            {
+                match &victim {
+                    TranscriptCacheKey::Bot(bot_id) => {
+                        stores.messages_by_bot.remove(bot_id);
+                        stores.bot_paging.remove(bot_id);
+                    }
+                    TranscriptCacheKey::Room(room_id) => {
+                        stores.room_details.remove(room_id);
+                        stores.room_paging.remove(room_id);
+                    }
+                }
+                evicted.push(victim);
+                continue;
+            }
+            if inactive_bytes > MAX_INACTIVE_TRANSCRIPT_BYTES {
+                let oldest_blob = stores.tool_output_blobs_order.pop_front().or_else(|| {
+                    stores.tool_output_blobs.keys().next().cloned()
+                });
+                if let Some(blob_id) = oldest_blob {
+                    stores.tool_output_blobs.remove(&blob_id);
+                    continue;
+                }
+            }
+            break;
+        }
+        evicted
+    }
+
+    pub fn inactive_usage(
+        &self,
+        active: Option<&TranscriptCacheKey>,
+        messages_by_bot: &HashMap<String, Vec<BotChatMessageView>>,
+        room_details: &HashMap<String, RoomDetail>,
+        tool_output_blobs: &HashMap<String, ToolOutputBlobViewState>,
+    ) -> (usize, usize) {
+        let mut count = 0usize;
+        let mut bytes = estimate_tool_output_blobs_bytes(tool_output_blobs);
+        for key in &self.order {
+            if active == Some(key) {
+                continue;
+            }
+            match key {
+                TranscriptCacheKey::Bot(bot_id) => {
+                    if let Some(msgs) = messages_by_bot.get(bot_id) {
+                        count += 1;
+                        bytes = bytes.saturating_add(estimate_bot_transcript_bytes(msgs));
+                    }
+                }
+                TranscriptCacheKey::Room(room_id) => {
+                    if let Some(detail) = room_details.get(room_id) {
+                        count += 1;
+                        bytes = bytes.saturating_add(estimate_room_transcript_bytes(detail));
+                    }
+                }
+            }
+        }
+        (count, bytes)
+    }
+}
+
+/// Estimates heap and struct memory usage of cached 1:1 bot messages for the 32 MiB LRU budget.
+pub fn estimate_bot_transcript_bytes(messages: &[BotChatMessageView]) -> usize {
+    messages
+        .iter()
+        .map(|m| {
+            let tool_bytes: usize = m
+                .tool_events
+                .iter()
+                .map(|t| {
+                    t.tool.len()
+                        + t.name.as_deref().map_or(0, str::len)
+                        + t.detail.as_deref().map_or(0, str::len)
+                        + t.summary.as_deref().map_or(0, str::len)
+                        + 64
+                })
+                .sum();
+            std::mem::size_of::<BotChatMessageView>()
+                + m.message_id.len()
+                + m.role.len()
+                + m.content.len()
+                + m.created_label.as_deref().map_or(0, str::len)
+                + m.page_seq.as_deref().map_or(0, str::len)
+                + m.tool_output_blob_id.as_deref().map_or(0, str::len)
+                + m.work_titles.iter().map(String::len).sum::<usize>()
+                + tool_bytes
+        })
+        .sum()
+}
+
+/// Estimates heap and struct memory usage of a cached group room transcript for the 32 MiB LRU budget.
+pub fn estimate_room_transcript_bytes(detail: &RoomDetail) -> usize {
+    detail
+        .messages
+        .iter()
+        .map(|m| {
+            let tool_bytes: usize = m
+                .tool_events
+                .iter()
+                .map(|v| v.to_string().len())
+                .sum();
+            std::mem::size_of::<RoomMessage>()
+                + m.message_id.len()
+                + m.room_id.len()
+                + m.content.len()
+                + m.handoff_summary.as_deref().map_or(0, str::len)
+                + m.tool_output_blob_id.as_deref().map_or(0, str::len)
+                + tool_bytes
+        })
+        .sum()
+}
+
+/// Computes the post-prepend `ListOffset` that pins the previously visible row at the exact same pixel offset.
+pub fn compute_prepend_anchor_offset(
+    anchor: ListOffset,
+    preamble_before: usize,
+    preamble_after: usize,
+    prepended_count: usize,
+) -> ListOffset {
+    if anchor.item_ix >= preamble_before {
+        let shifted = anchor
+            .item_ix
+            .saturating_sub(preamble_before)
+            .saturating_add(preamble_after)
+            .saturating_add(prepended_count);
+        ListOffset {
+            item_ix: shifted,
+            offset_in_item: anchor.offset_in_item,
+        }
+    } else {
+        ListOffset {
+            item_ix: preamble_after.saturating_add(prepended_count),
+            offset_in_item: px(0.0),
+        }
+    }
+}
+
+/// Splices prepended older rows and preamble transitions at index `0` while preserving the visible scroll anchor (`|Δ| <= 1.5px`).
+/// Returns `(next_anchor, pending_visual_y_adjust)` where `pending_visual_y_adjust` preserves the pixel Y of the first real message after a header-anchored prepend.
+pub fn splice_prepend_preserving_anchor(
+    list_state: &ListState,
+    preamble_before: usize,
+    preamble_after: usize,
+    prepended_count: usize,
+) -> (ListOffset, Option<(usize, Pixels)>) {
+    let anchor = list_state.logical_scroll_top();
+    let was_above_messages = anchor.item_ix < preamble_before;
+    let viewport_top = list_state.viewport_bounds().origin.y;
+    let first_msg_screen_y = if was_above_messages {
+        list_state
+            .bounds_for_item(preamble_before)
+            .map(|b| b.origin.y - viewport_top)
+    } else {
+        None
+    };
+
+    if prepended_count > 0 || preamble_before != preamble_after {
+        let old_end = preamble_before.min(list_state.item_count());
+        let new_prefix_count = preamble_after.saturating_add(prepended_count);
+        list_state.splice(0..old_end, new_prefix_count);
+    }
+
+    let next_anchor =
+        compute_prepend_anchor_offset(anchor, preamble_before, preamble_after, prepended_count);
+    if prepended_count > 0 || preamble_before != preamble_after {
+        list_state.scroll_to(next_anchor);
+    }
+    let pending_adjust = if was_above_messages {
+        first_msg_screen_y
+            .filter(|y| *y > px(0.5))
+            .map(|desired_y| (preamble_after.saturating_add(prepended_count), desired_y))
+    } else {
+        None
+    };
+    (next_anchor, pending_adjust)
+}
+
+fn sync_virtual_list_structure(
+    list_state: &ListState,
+    preamble_slot: &std::cell::Cell<usize>,
+    new_preamble: usize,
+    target_total_rows: usize,
+) {
+    let old_preamble = preamble_slot.get();
+    let current = list_state.item_count();
+    if current > 0 && old_preamble != new_preamble {
+        let old_end = old_preamble.min(current);
+        list_state.splice(0..old_end, new_preamble);
+    }
+    preamble_slot.set(new_preamble);
+    let updated_current = list_state.item_count();
+    if updated_current == target_total_rows {
+        return;
+    }
+    if target_total_rows > updated_current {
+        list_state.splice(updated_current..updated_current, target_total_rows - updated_current);
+    } else {
+        list_state.splice(target_total_rows..updated_current, 0);
+    }
+}
+
+/// Truncates a tool output string to at most `max_bytes` along a UTF-8 character boundary.
+pub fn truncate_tool_output_preview(raw: &str, max_bytes: usize) -> (String, bool) {
+    if raw.len() <= max_bytes {
+        return (raw.to_string(), false);
+    }
+    let mut end = max_bytes;
+    while end > 0 && !raw.is_char_boundary(end) {
+        end -= 1;
+    }
+    (raw[..end].to_string(), true)
+}
+
+/// Returns `true` when `incoming` should replace `existing` without letting a stale GET overwrite a newer server revision.
+pub fn should_replace_bot_view_message(
+    existing: &BotChatMessageView,
+    incoming: &BotChatMessageView,
+) -> bool {
+    match (existing.content_revision, incoming.content_revision) {
+        (Some(old_rev), Some(new_rev)) => {
+            if new_rev < old_rev {
+                return false;
+            }
+            if new_rev > old_rev {
+                return true;
+            }
+            if incoming.content.trim().is_empty() && !existing.content.trim().is_empty() {
+                return false;
+            }
+            let existing_streaming =
+                existing.local_stream_active || existing.created_label.as_deref() == Some("응답 중");
+            let incoming_finalized =
+                !incoming.local_stream_active && incoming.created_label.as_deref() != Some("응답 중");
+            existing_streaming
+                || incoming_finalized
+                || incoming.content.len() >= existing.content.len()
+        }
+        (Some(old_rev), None) if old_rev > 0 => false,
+        (None, Some(_)) => {
+            !incoming.content.trim().is_empty() || existing.content.trim().is_empty()
+        }
+        _ => {
+            if incoming.content.is_empty() && !existing.content.is_empty() {
+                false
+            } else {
+                incoming.content.len() >= existing.content.len()
+                    || (existing.created_label.as_deref() == Some("응답 중")
+                        && incoming.created_label.as_deref() != Some("응답 중"))
+            }
+        }
+    }
+}
+
+fn merge_authoritative_bot_view_metadata(
+    target: &mut BotChatMessageView,
+    incoming: &BotChatMessageView,
+) {
+    if target.page_seq.is_none() && incoming.page_seq.is_some() {
+        target.page_seq = incoming.page_seq.clone();
+    }
+    if target.tool_output_blob_id.is_none() && incoming.tool_output_blob_id.is_some() {
+        target.tool_output_blob_id = incoming.tool_output_blob_id.clone();
+    }
+    target.truncated = target.truncated || incoming.truncated;
+    if target.created_label.is_none() && incoming.created_label.is_some() {
+        target.created_label = incoming.created_label.clone();
+    }
+    if target.work_titles.is_empty() && !incoming.work_titles.is_empty() {
+        target.work_titles = incoming.work_titles.clone();
+    }
+    if target.tool_events.is_empty() && !incoming.tool_events.is_empty() {
+        target.tool_events = incoming.tool_events.clone();
+    }
+}
+
+fn bot_view_order_key(msg: &BotChatMessageView) -> Option<u128> {
+    msg.page_seq
+        .as_deref()
+        .and_then(|s| s.trim().parse::<u128>().ok())
+}
+
+/// Merges a paged batch of `BotChatMessageView` items into existing messages while guarding server `content_revision`.
+pub fn merge_bot_view_messages_page(
+    existing: &[BotChatMessageView],
+    incoming: &[BotChatMessageView],
+    incoming_is_older_page: bool,
+) -> (Vec<BotChatMessageView>, usize) {
+    let first_existing_key = existing.iter().filter_map(bot_view_order_key).min();
+    let mut merged: Vec<BotChatMessageView> = Vec::with_capacity(existing.len() + incoming.len());
+    let mut index_by_id: HashMap<String, usize> =
+        HashMap::with_capacity(existing.len() + incoming.len());
+    for msg in existing {
+        let ix = merged.len();
+        index_by_id.insert(msg.message_id.clone(), ix);
+        merged.push(msg.clone());
+    }
+
+    let mut prepended_prefix: Vec<BotChatMessageView> = Vec::new();
+    let mut trailing_suffix: Vec<BotChatMessageView> = Vec::new();
+    let mut seen_new: HashSet<String> = HashSet::new();
+    let mut prepended_count = 0usize;
+
+    for msg in incoming {
+        if let Some(&ix) = index_by_id.get(&msg.message_id) {
+            if should_replace_bot_view_message(&merged[ix], msg) {
+                let prev = merged[ix].clone();
+                let mut next = msg.clone();
+                next.local_stream_active = false;
+                merge_authoritative_bot_view_metadata(&mut next, &prev);
+                merged[ix] = next;
+            } else {
+                merge_authoritative_bot_view_metadata(&mut merged[ix], msg);
+            }
+            continue;
+        }
+        if !seen_new.insert(msg.message_id.clone()) {
+            continue;
+        }
+        let is_before = match (bot_view_order_key(msg), first_existing_key) {
+            (Some(in_key), Some(first_key)) => in_key < first_key,
+            _ => incoming_is_older_page && !existing.is_empty(),
+        };
+        if is_before {
+            prepended_count += 1;
+            prepended_prefix.push(msg.clone());
+        } else {
+            trailing_suffix.push(msg.clone());
+        }
+    }
+
+    let mut combined =
+        Vec::with_capacity(prepended_prefix.len() + merged.len() + trailing_suffix.len());
+    combined.extend(prepended_prefix);
+    combined.extend(merged);
+    combined.extend(trailing_suffix);
+
+    if combined.iter().all(|m| bot_view_order_key(m).is_some()) {
+        combined.sort_by(|a, b| {
+            bot_view_order_key(a)
+                .cmp(&bot_view_order_key(b))
+                .then_with(|| a.message_id.cmp(&b.message_id))
+        });
+    }
+    (combined, prepended_count)
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct BotChatMessageView {
     pub message_id: String,
     pub role: String,
@@ -246,6 +897,11 @@ pub struct BotChatMessageView {
     pub created_label: Option<String>,
     pub work_titles: Vec<String>,
     pub tool_events: Vec<BotChatToolEventPayload>,
+    pub page_seq: Option<String>,
+    pub content_revision: Option<u64>,
+    pub tool_output_blob_id: Option<String>,
+    pub truncated: bool,
+    pub local_stream_active: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1247,11 +1903,18 @@ enum BotInlineA2UiAction {
         block_id: String,
         label: String,
     },
+    RoomSelectChoice {
+        room_id: String,
+        turn_seq: Option<i64>,
+        block_id: String,
+        label: String,
+    },
     Toggle {
         block_id: String,
         toggle_id: String,
         enabled: bool,
     },
+    CommitRoomActionCard(RoomActionProposalClick),
 }
 
 pub fn remove_bot_from_roster(
@@ -1270,6 +1933,9 @@ pub fn remove_bot_from_roster(
     }
     was_selected
 }
+
+pub type RoomSendOptionsHandler = Arc<dyn Fn(String, SendRoomMessageRequest) + Send + Sync>;
+pub type RoomHaltBotHandler = Arc<dyn Fn(String, Option<String>) + Send + Sync>;
 
 pub struct BotsPane {
     pub focus_handle: FocusHandle,
@@ -1309,6 +1975,8 @@ pub struct BotsPane {
     room_members_editor_open: bool,
     room_members_editor_room_id: Option<String>,
     room_members_draft_ids: Vec<String>,
+    room_send_mode: RoomSendMode,
+    committing_room_card_ids: HashSet<String>,
     selected_run_id: Option<String>,
     selected_node_id: Option<String>,
     dismissed_confirm_card_ids: Vec<String>,
@@ -1324,6 +1992,17 @@ pub struct BotsPane {
     cursor_blink: CursorBlink,
     auto_fill: StarterAutoFillState,
     runs_scroll: ScrollHandle,
+    pub bot_list_state: ListState,
+    pub room_list_state: ListState,
+    bot_list_preamble_count: std::cell::Cell<usize>,
+    room_list_preamble_count: std::cell::Cell<usize>,
+    bot_pending_anchor: std::cell::RefCell<Option<(usize, Pixels)>>,
+    room_pending_anchor: std::cell::RefCell<Option<(usize, Pixels)>>,
+    pub bot_paging_by_bot: HashMap<String, TranscriptPagingState>,
+    pub room_paging_by_room: HashMap<String, TranscriptPagingState>,
+    transcript_lru: TranscriptLruCache,
+    tool_output_blobs: HashMap<String, ToolOutputBlobViewState>,
+    tool_output_blobs_order: VecDeque<String>,
     pending_scroll_to_bottom: bool,
     follow_submitted_scroll_bot_id: Option<String>,
     inspector_scroll: ScrollHandle,
@@ -1381,6 +2060,13 @@ pub struct BotsPane {
     pub on_computer_stop: Option<Arc<dyn Fn(String) + Send + Sync>>,
     computer_sessions_by_bot: HashMap<String, ActiveComputerSessionDto>,
     computer_action_in_flight: bool,
+    pub on_send_room_message_options: Option<RoomSendOptionsHandler>,
+    pub on_halt_room_bot: Option<RoomHaltBotHandler>,
+    pub on_commit_room_card: Option<RoomActionProposalClickHandler>,
+    pub on_load_bot_messages_page: Option<LoadBotMessagesPageHandler>,
+    pub on_load_room_messages_page: Option<LoadRoomMessagesPageHandler>,
+    pub on_load_tool_output_blob: Option<LoadToolOutputBlobHandler>,
+    pub workspace_root: Option<PathBuf>,
     streaming_md_cache: Arc<Mutex<StreamingMarkdownCache>>,
     pub layout_probe: Option<LayoutProbe>,
 }
@@ -1442,6 +2128,8 @@ impl BotsPane {
             room_members_editor_open: false,
             room_members_editor_room_id: None,
             room_members_draft_ids: Vec::new(),
+            room_send_mode: RoomSendMode::Steer,
+            committing_room_card_ids: HashSet::new(),
             selected_run_id: None,
             selected_node_id: None,
             dismissed_confirm_card_ids: Vec::new(),
@@ -1457,6 +2145,17 @@ impl BotsPane {
             cursor_blink: CursorBlink::default(),
             auto_fill: StarterAutoFillState::default(),
             runs_scroll: ScrollHandle::new(),
+            bot_list_state: ListState::new(0, ListAlignment::Bottom, px(400.0)),
+            room_list_state: ListState::new(0, ListAlignment::Bottom, px(400.0)),
+            bot_list_preamble_count: std::cell::Cell::new(0),
+            room_list_preamble_count: std::cell::Cell::new(0),
+            bot_pending_anchor: std::cell::RefCell::new(None),
+            room_pending_anchor: std::cell::RefCell::new(None),
+            bot_paging_by_bot: HashMap::new(),
+            room_paging_by_room: HashMap::new(),
+            transcript_lru: TranscriptLruCache::default(),
+            tool_output_blobs: HashMap::new(),
+            tool_output_blobs_order: VecDeque::new(),
             pending_scroll_to_bottom: false,
             follow_submitted_scroll_bot_id: None,
             inspector_scroll: ScrollHandle::new(),
@@ -1514,6 +2213,13 @@ impl BotsPane {
             on_computer_stop: None,
             computer_sessions_by_bot: HashMap::new(),
             computer_action_in_flight: false,
+            on_send_room_message_options: None,
+            on_halt_room_bot: None,
+            on_commit_room_card: None,
+            on_load_bot_messages_page: None,
+            on_load_room_messages_page: None,
+            on_load_tool_output_blob: None,
+            workspace_root: None,
             streaming_md_cache: Arc::new(Mutex::new(StreamingMarkdownCache::default())),
             layout_probe: None,
         }
@@ -1686,6 +2392,7 @@ impl BotsPane {
             self.pending_scroll_to_bottom = false;
             self.follow_submitted_scroll_bot_id = None;
             self.text_selection.borrow_mut().clear();
+            self.reset_bot_list_state();
         }
         self.sync_liveness_watchers(cx);
         self.sync_auto_fill();
@@ -1723,6 +2430,9 @@ impl BotsPane {
         self.optimistic_bot_models.remove(bot_id);
         self.subagent_configs_by_bot.remove(bot_id);
         self.subagent_editor_open_by_bot.remove(bot_id);
+        self.bot_paging_by_bot.remove(bot_id);
+        self.transcript_lru
+            .remove(&TranscriptCacheKey::Bot(bot_id.to_string()));
         if was_selected {
             self.selected_run_id = None;
             self.selected_node_id = None;
@@ -1731,6 +2441,7 @@ impl BotsPane {
             self.follow_submitted_scroll_bot_id = None;
             self.inspector_open = false;
             self.text_selection.borrow_mut().clear();
+            self.reset_bot_list_state();
         }
         self.sync_liveness_watchers(cx);
         self.sync_auto_fill();
@@ -1738,9 +2449,56 @@ impl BotsPane {
         was_selected
     }
 
+    fn reset_bot_list_state(&mut self) {
+        self.bot_list_state.reset(0);
+        self.bot_list_preamble_count.set(0);
+        *self.bot_pending_anchor.borrow_mut() = None;
+    }
+
+    fn reset_room_list_state(&mut self) {
+        self.room_list_state.reset(0);
+        self.room_list_preamble_count.set(0);
+        *self.room_pending_anchor.borrow_mut() = None;
+    }
+
+    fn active_transcript_cache_key(&self) -> Option<TranscriptCacheKey> {
+        if let Some(room_id) = self.active_room_id.as_ref() {
+            Some(TranscriptCacheKey::Room(room_id.clone()))
+        } else {
+            self.selected_bot_id
+                .as_ref()
+                .map(|bot_id| TranscriptCacheKey::Bot(bot_id.clone()))
+        }
+    }
+
+    /// Enforces Dual LRU caps (`5 × 200` messages and `32 MiB` inactive + blob byte budget) on cached transcripts.
+    pub fn enforce_transcript_lru_caps(&mut self) -> Vec<TranscriptCacheKey> {
+        let active = self.active_transcript_cache_key();
+        let mut stores = TranscriptCacheStores {
+            messages_by_bot: &mut self.messages_by_bot,
+            room_details: &mut self.room_details,
+            bot_paging: &mut self.bot_paging_by_bot,
+            room_paging: &mut self.room_paging_by_room,
+            tool_output_blobs: &mut self.tool_output_blobs,
+            tool_output_blobs_order: &mut self.tool_output_blobs_order,
+        };
+        self.transcript_lru.enforce_caps(active.as_ref(), &mut stores)
+    }
+
     fn scroll_chat_to_bottom(&self) {
         let max_y = self.runs_scroll.max_offset().height;
         self.runs_scroll.set_offset(gpui::point(px(0.0), -max_y));
+        if self.active_room_id.is_some() {
+            let count = self.room_list_state.item_count();
+            if count > 0 {
+                self.room_list_state.scroll_to_reveal_item(count - 1);
+            }
+        } else {
+            let count = self.bot_list_state.item_count();
+            if count > 0 {
+                self.bot_list_state.scroll_to_reveal_item(count - 1);
+            }
+        }
     }
 
     fn request_scroll_to_bottom_if_following(&mut self, bot_id: &str) {
@@ -1808,9 +2566,13 @@ impl BotsPane {
                 let key = (bot_id.to_string(), message.message_id.clone());
                 self.stream_cleaners_by_msg.contains_key(&key)
                     || self.chat_done_at.contains_key(&key)
+                    || message.content_revision.is_some_and(|r| r > 0)
             }),
         );
         *previous = messages;
+        self.transcript_lru
+            .touch(TranscriptCacheKey::Bot(bot_id.to_string()));
+        self.enforce_transcript_lru_caps();
         let runs = self
             .runs_by_bot
             .get(bot_id)
@@ -1839,6 +2601,250 @@ impl BotsPane {
             self.request_scroll_to_bottom_if_following(bot_id);
         }
         cx.notify();
+    }
+
+    fn bot_feed_preamble_count(&self, bot_id: &str, paging: &TranscriptPagingState) -> usize {
+        let has_load_older = paging.has_more || paging.loading_older;
+        let has_genui = self
+            .genui_blocks_by_bot
+            .get(bot_id)
+            .is_some_and(|blocks| !visible_genui_blocks(blocks).is_empty());
+        let has_browser = self.browser_state_by_bot.get(bot_id).is_some_and(|s| {
+            !s.steps.is_empty() || s.latest_screenshot.is_some() || s.active_wall.is_some()
+        });
+        usize::from(has_load_older) + usize::from(has_genui || has_browser)
+    }
+
+    /// Applies a cursor-paged `GET /api/bots/:id/messages` response, guarding `contentRevision`, request cursor, and scroll anchor.
+    pub fn apply_bot_messages_page(
+        &mut self,
+        bot_id: &str,
+        update: BotMessagesPageUpdate,
+        cx: &mut Context<Self>,
+    ) {
+        let BotMessagesPageUpdate {
+            requested_at,
+            before_seq,
+            messages,
+            has_more,
+            next_before_seq,
+        } = update;
+        let is_older_page = before_seq.is_some();
+        let prev_paging = self
+            .bot_paging_by_bot
+            .get(bot_id)
+            .cloned()
+            .unwrap_or_default();
+
+        if is_older_page {
+            if !prev_paging.loading_older
+                || prev_paging.in_flight_before_seq.as_deref() != before_seq.as_deref()
+            {
+                return;
+            }
+        } else if self
+            .chat_resynced_at
+            .is_some_and(|last| last > requested_at)
+            || self
+                .message_snapshot_at
+                .get(bot_id)
+                .is_some_and(|last| *last > requested_at)
+        {
+            return;
+        }
+        if !is_older_page {
+            self.message_snapshot_at
+                .insert(bot_id.to_string(), requested_at);
+            self.chat_done_at
+                .retain(|(id, _), done_at| id != bot_id || *done_at >= requested_at);
+        }
+
+        let preamble_before = self.bot_feed_preamble_count(bot_id, &prev_paging);
+
+        let existing = self
+            .messages_by_bot
+            .get(bot_id)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let existing_oldest_cursor = prev_paging
+            .next_before_seq
+            .clone()
+            .or_else(|| existing.first().and_then(|m| m.page_seq.clone()));
+        let incoming_oldest_cursor = next_before_seq
+            .clone()
+            .or_else(|| messages.first().and_then(|m| m.page_seq.clone()));
+
+        let (merged, prepended_count) =
+            merge_bot_view_messages_page(existing, &messages, is_older_page);
+        let merged_oldest_cursor = merged.first().and_then(|m| m.page_seq.clone());
+
+        let updated_paging = if is_older_page {
+            TranscriptPagingState {
+                has_more,
+                next_before_seq: next_before_seq.or(merged_oldest_cursor),
+                loading_older: false,
+                in_flight_before_seq: None,
+                paging_epoch: prev_paging.paging_epoch,
+            }
+        } else {
+            let already_has_older_loaded = match (
+                parse_decimal_cursor_u128(existing_oldest_cursor.as_deref()),
+                parse_decimal_cursor_u128(incoming_oldest_cursor.as_deref()),
+            ) {
+                (Some(old_k), Some(in_k)) => old_k < in_k,
+                _ => false,
+            };
+            if already_has_older_loaded {
+                TranscriptPagingState {
+                    has_more: prev_paging.has_more,
+                    next_before_seq: min_decimal_cursor(
+                        existing_oldest_cursor,
+                        merged_oldest_cursor,
+                    ),
+                    loading_older: prev_paging.loading_older,
+                    in_flight_before_seq: prev_paging.in_flight_before_seq,
+                    paging_epoch: prev_paging.paging_epoch,
+                }
+            } else {
+                TranscriptPagingState {
+                    has_more,
+                    next_before_seq: min_decimal_cursor(
+                        incoming_oldest_cursor,
+                        merged_oldest_cursor,
+                    ),
+                    loading_older: prev_paging.loading_older,
+                    in_flight_before_seq: prev_paging.in_flight_before_seq,
+                    paging_epoch: prev_paging.paging_epoch,
+                }
+            }
+        };
+        let preamble_after = self.bot_feed_preamble_count(bot_id, &updated_paging);
+
+        self.messages_by_bot.insert(bot_id.to_string(), merged);
+        self.bot_paging_by_bot
+            .insert(bot_id.to_string(), updated_paging);
+        self.transcript_lru
+            .touch(TranscriptCacheKey::Bot(bot_id.to_string()));
+        self.enforce_transcript_lru_caps();
+
+        if self.selected_bot_id.as_deref() == Some(bot_id) && self.active_room_id.is_none() {
+            if (is_older_page && prepended_count > 0) || preamble_before != preamble_after {
+                let (_, pending_adjust) = splice_prepend_preserving_anchor(
+                    &self.bot_list_state,
+                    preamble_before,
+                    preamble_after,
+                    prepended_count,
+                );
+                self.bot_list_preamble_count.set(preamble_after);
+                if let Some(adj) = pending_adjust {
+                    *self.bot_pending_anchor.borrow_mut() = Some(adj);
+                }
+            }
+            self.sync_auto_fill();
+            if !is_older_page {
+                self.request_scroll_to_bottom_if_following(bot_id);
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn set_bot_messages_page_load_failed(
+        &mut self,
+        bot_id: &str,
+        before_seq: Option<&str>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(paging) = self.bot_paging_by_bot.get_mut(bot_id)
+            && (before_seq.is_none() || paging.in_flight_before_seq.as_deref() == before_seq)
+        {
+            paging.loading_older = false;
+            paging.in_flight_before_seq = None;
+            cx.notify();
+        }
+    }
+
+    pub fn request_load_older_bot_messages(&mut self, bot_id: &str, cx: &mut Context<Self>) {
+        let Some(handler) = self.on_load_bot_messages_page.clone() else {
+            return;
+        };
+        let paging = self.bot_paging_by_bot.entry(bot_id.to_string()).or_default();
+        if paging.loading_older || !paging.has_more {
+            return;
+        }
+        let cursor = paging.next_before_seq.clone().or_else(|| {
+            self.messages_by_bot
+                .get(bot_id)
+                .and_then(|msgs| msgs.first())
+                .and_then(|m| m.page_seq.clone())
+        });
+        let Some(before_seq) = cursor else {
+            return;
+        };
+        paging.loading_older = true;
+        paging.in_flight_before_seq = Some(before_seq.clone());
+        handler(
+            bot_id.to_string(),
+            None,
+            Some(before_seq),
+            DEFAULT_TRANSCRIPT_PAGE_LIMIT,
+        );
+        cx.notify();
+    }
+
+    /// Stores a fetched tool output blob response (`GET /api/bots/tool-output/:blobId`) and enforces the 32 MiB LRU cap.
+    pub fn set_tool_output_blob_result(
+        &mut self,
+        blob_id: String,
+        result: Result<ToolOutputBlobResponse, String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.tool_output_blobs_order
+            .retain(|existing| existing != &blob_id);
+        self.tool_output_blobs_order.push_back(blob_id.clone());
+        match result {
+            Ok(resp) => {
+                self.tool_output_blobs.insert(
+                    blob_id,
+                    ToolOutputBlobViewState::Loaded {
+                        content: resp.content,
+                        byte_len: resp.byte_len,
+                        truncated: resp.truncated,
+                        expanded: true,
+                    },
+                );
+            }
+            Err(err) => {
+                self.tool_output_blobs.insert(
+                    blob_id,
+                    ToolOutputBlobViewState::Error(humanize_tool_blob_error(&err)),
+                );
+            }
+        }
+        self.enforce_transcript_lru_caps();
+        cx.notify();
+    }
+
+    /// Toggles expansion for a loaded tool output blob or fetches it on demand when not yet loaded.
+    pub fn request_or_toggle_tool_output_blob(&mut self, blob_id: String, cx: &mut Context<Self>) {
+        if let Some(ToolOutputBlobViewState::Loaded { expanded, .. }) =
+            self.tool_output_blobs.get_mut(&blob_id)
+        {
+            *expanded = !*expanded;
+            cx.notify();
+            return;
+        }
+        if matches!(
+            self.tool_output_blobs.get(&blob_id),
+            Some(ToolOutputBlobViewState::Loading)
+        ) {
+            return;
+        }
+        if let Some(handler) = self.on_load_tool_output_blob.clone() {
+            self.tool_output_blobs
+                .insert(blob_id.clone(), ToolOutputBlobViewState::Loading);
+            handler(blob_id);
+            cx.notify();
+        }
     }
 
     pub fn set_bot_settings(
@@ -1994,6 +3000,7 @@ impl BotsPane {
         if let Some(existing) = entry.iter_mut().find(|m| m.message_id == message_id) {
             if !cleaned_delta.is_empty() {
                 existing.content.push_str(&cleaned_delta);
+                existing.local_stream_active = true;
             }
         } else {
             entry.push(BotChatMessageView {
@@ -2001,8 +3008,8 @@ impl BotsPane {
                 role: "assistant".to_string(),
                 content: cleaned_delta,
                 created_label: Some("응답 중".to_string()),
-                work_titles: Vec::new(),
-                tool_events: Vec::new(),
+                local_stream_active: true,
+                ..Default::default()
             });
         }
         self.request_scroll_to_bottom_if_following(bot_id);
@@ -2032,6 +3039,7 @@ impl BotsPane {
             } else if !flushed_tail.is_empty() {
                 existing.content.push_str(&flushed_tail);
             }
+            existing.local_stream_active = false;
             if existing.created_label.as_deref() == Some("응답 중") {
                 existing.created_label = None;
             }
@@ -2045,9 +3053,8 @@ impl BotsPane {
                 message_id: message_id.to_string(),
                 role: "assistant".to_string(),
                 content: final_content,
-                created_label: None,
-                work_titles: Vec::new(),
-                tool_events: Vec::new(),
+                local_stream_active: false,
+                ..Default::default()
             });
         }
         self.finished_chat_messages_by_bot
@@ -2096,8 +3103,10 @@ impl BotsPane {
     }
 
     pub fn select_bot_external(&mut self, bot_id: String, cx: &mut Context<Self>) {
+        let changed = self.active_room_id.is_some()
+            || self.selected_bot_id.as_deref() != Some(bot_id.as_str());
         self.active_room_id = None;
-        self.selected_bot_id = Some(bot_id);
+        self.selected_bot_id = Some(bot_id.clone());
         self.computer_action_in_flight = false;
         self.selected_run_id = None;
         self.selected_node_id = None;
@@ -2106,6 +3115,17 @@ impl BotsPane {
         self.pending_scroll_to_bottom = false;
         self.follow_submitted_scroll_bot_id = None;
         self.text_selection.borrow_mut().clear();
+        self.transcript_lru
+            .touch(TranscriptCacheKey::Bot(bot_id.clone()));
+        self.enforce_transcript_lru_caps();
+        if changed {
+            self.reset_bot_list_state();
+            if !self.messages_by_bot.contains_key(&bot_id)
+                && let Some(handler) = self.on_load_bot_messages_page.clone()
+            {
+                handler(bot_id, None, None, DEFAULT_TRANSCRIPT_PAGE_LIMIT);
+            }
+        }
         self.sync_auto_fill();
         cx.notify();
     }
@@ -2121,11 +3141,13 @@ impl BotsPane {
             && !self.rooms.iter().any(|r| &r.room_id == active)
         {
             self.active_room_id = None;
+            self.reset_room_list_state();
+            self.reset_bot_list_state();
         }
         cx.notify();
     }
 
-    pub fn set_room_detail(&mut self, detail: RoomDetail, cx: &mut Context<Self>) {
+    pub fn set_room_detail(&mut self, mut detail: RoomDetail, cx: &mut Context<Self>) {
         let rid = detail.room.room_id.clone();
         if let Some(slot) = self.rooms.iter_mut().find(|r| r.room_id == rid) {
             *slot = detail.room.clone();
@@ -2135,22 +3157,269 @@ impl BotsPane {
         if room_state_is_settled(&detail.room.state) {
             self.room_progress_by_room.remove(&rid);
         }
-        self.room_details.insert(rid, detail);
+        let prev_paging = self
+            .room_paging_by_room
+            .get(&rid)
+            .cloned()
+            .unwrap_or_default();
+        let preamble_before = usize::from(prev_paging.has_more || prev_paging.loading_older);
+        let mut prepended_from_detail = 0usize;
+        if let Some(existing_detail) = self.room_details.get(&rid)
+            && !existing_detail.messages.is_empty()
+        {
+            let (merged, prepended) =
+                merge_room_messages_page(&existing_detail.messages, &detail.messages);
+            detail.messages = merged;
+            prepended_from_detail = prepended;
+        }
+        if let Some(has_more_flag) = detail.room.has_more_before {
+            let paging = self.room_paging_by_room.entry(rid.clone()).or_default();
+            if !paging.has_more && has_more_flag {
+                paging.has_more = true;
+            }
+            if paging.next_before_seq.is_none()
+                && let Some(first_seq) = detail.messages.first().and_then(|m| m.seq_order)
+            {
+                paging.next_before_seq = Some(first_seq.to_string());
+            }
+        }
+        let preamble_after = self
+            .room_paging_by_room
+            .get(&rid)
+            .map(|p| usize::from(p.has_more || p.loading_older))
+            .unwrap_or(0);
+        self.room_details.insert(rid.clone(), detail);
+        self.transcript_lru.touch(TranscriptCacheKey::Room(rid.clone()));
+        self.enforce_transcript_lru_caps();
+        if self.active_room_id.as_deref() == Some(rid.as_str())
+            && (prepended_from_detail > 0 || preamble_before != preamble_after)
+        {
+            let (_, pending_adjust) = splice_prepend_preserving_anchor(
+                &self.room_list_state,
+                preamble_before,
+                preamble_after,
+                prepended_from_detail,
+            );
+            self.room_list_preamble_count.set(preamble_after);
+            if let Some(adj) = pending_adjust {
+                *self.room_pending_anchor.borrow_mut() = Some(adj);
+            }
+        }
         self.sync_liveness_poll_timer(cx);
         cx.notify();
     }
 
+    /// Applies a cursor-paged `GET /api/bots/rooms/:id/messages` response, validating in-flight cursor and preserving scroll anchor.
+    pub fn apply_room_messages_page(
+        &mut self,
+        room_id: &str,
+        before_seq: Option<&str>,
+        page: RoomMessagesPage,
+        cx: &mut Context<Self>,
+    ) {
+        let is_older_page = before_seq.is_some();
+        let prev_paging = self
+            .room_paging_by_room
+            .get(room_id)
+            .cloned()
+            .unwrap_or_default();
+        if is_older_page
+            && (!prev_paging.loading_older
+                || prev_paging.in_flight_before_seq.as_deref() != before_seq)
+        {
+            return;
+        }
+        let preamble_before = usize::from(prev_paging.has_more || prev_paging.loading_older);
+
+        let existing_messages = self
+            .room_details
+            .get(room_id)
+            .map(|d| d.messages.as_slice())
+            .or_else(|| {
+                self.rooms
+                    .iter()
+                    .find(|r| r.room_id == room_id)
+                    .map(|r| r.messages.as_slice())
+            })
+            .unwrap_or(&[]);
+        let existing_oldest_cursor = prev_paging.next_before_seq.clone().or_else(|| {
+            existing_messages
+                .first()
+                .and_then(|m| m.seq_order)
+                .map(|s| s.to_string())
+        });
+        let incoming_oldest_cursor = page.next_before_seq.clone().or_else(|| {
+            page.messages
+                .first()
+                .and_then(|m| m.seq_order)
+                .map(|s| s.to_string())
+        });
+
+        let (merged, prepended_count) = merge_room_messages_page(existing_messages, &page.messages);
+        let merged_oldest_cursor = merged
+            .first()
+            .and_then(|m| m.seq_order)
+            .map(|s| s.to_string());
+
+        let updated_paging = if is_older_page {
+            TranscriptPagingState {
+                has_more: page.has_more,
+                next_before_seq: page.next_before_seq.or(merged_oldest_cursor),
+                loading_older: false,
+                in_flight_before_seq: None,
+                paging_epoch: prev_paging.paging_epoch,
+            }
+        } else {
+            let already_has_older_loaded = match (
+                parse_decimal_cursor_u128(existing_oldest_cursor.as_deref()),
+                parse_decimal_cursor_u128(incoming_oldest_cursor.as_deref()),
+            ) {
+                (Some(old_k), Some(in_k)) => old_k < in_k,
+                _ => false,
+            };
+            if already_has_older_loaded {
+                TranscriptPagingState {
+                    has_more: prev_paging.has_more,
+                    next_before_seq: min_decimal_cursor(
+                        existing_oldest_cursor,
+                        merged_oldest_cursor,
+                    ),
+                    loading_older: prev_paging.loading_older,
+                    in_flight_before_seq: prev_paging.in_flight_before_seq,
+                    paging_epoch: prev_paging.paging_epoch,
+                }
+            } else {
+                TranscriptPagingState {
+                    has_more: page.has_more,
+                    next_before_seq: min_decimal_cursor(
+                        incoming_oldest_cursor,
+                        merged_oldest_cursor,
+                    ),
+                    loading_older: prev_paging.loading_older,
+                    in_flight_before_seq: prev_paging.in_flight_before_seq,
+                    paging_epoch: prev_paging.paging_epoch,
+                }
+            }
+        };
+        let preamble_after = usize::from(updated_paging.has_more || updated_paging.loading_older);
+
+        if let Some(detail) = self.room_details.get_mut(room_id) {
+            detail.messages = merged;
+        } else if let Some(summary) = self.rooms.iter().find(|r| r.room_id == room_id).cloned() {
+            self.room_details.insert(
+                room_id.to_string(),
+                RoomDetail {
+                    room: summary,
+                    messages: merged,
+                },
+            );
+        }
+        self.room_paging_by_room
+            .insert(room_id.to_string(), updated_paging);
+        self.transcript_lru
+            .touch(TranscriptCacheKey::Room(room_id.to_string()));
+        self.enforce_transcript_lru_caps();
+
+        if self.active_room_id.as_deref() == Some(room_id)
+            && ((is_older_page && prepended_count > 0) || preamble_before != preamble_after)
+        {
+            let (_, pending_adjust) = splice_prepend_preserving_anchor(
+                &self.room_list_state,
+                preamble_before,
+                preamble_after,
+                prepended_count,
+            );
+            self.room_list_preamble_count.set(preamble_after);
+            if let Some(adj) = pending_adjust {
+                *self.room_pending_anchor.borrow_mut() = Some(adj);
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn set_room_messages_page_load_failed(
+        &mut self,
+        room_id: &str,
+        before_seq: Option<&str>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(paging) = self.room_paging_by_room.get_mut(room_id)
+            && (before_seq.is_none() || paging.in_flight_before_seq.as_deref() == before_seq)
+        {
+            paging.loading_older = false;
+            paging.in_flight_before_seq = None;
+            cx.notify();
+        }
+    }
+
+    pub fn request_load_older_room_messages(&mut self, room_id: &str, cx: &mut Context<Self>) {
+        let Some(handler) = self.on_load_room_messages_page.clone() else {
+            return;
+        };
+        let paging = self
+            .room_paging_by_room
+            .entry(room_id.to_string())
+            .or_default();
+        if paging.loading_older || !paging.has_more {
+            return;
+        }
+        let cursor = paging.next_before_seq.clone().or_else(|| {
+            self.room_details
+                .get(room_id)
+                .and_then(|d| d.messages.first())
+                .and_then(|m| m.seq_order)
+                .map(|s| s.to_string())
+        });
+        let Some(before_seq) = cursor else {
+            return;
+        };
+        paging.loading_older = true;
+        paging.in_flight_before_seq = Some(before_seq.clone());
+        handler(
+            room_id.to_string(),
+            Some(before_seq),
+            DEFAULT_TRANSCRIPT_PAGE_LIMIT,
+        );
+        cx.notify();
+    }
+
     pub fn select_room(&mut self, room_id: Option<String>, cx: &mut Context<Self>) {
-        if self.active_room_id != room_id {
+        let changed = self.active_room_id != room_id;
+        if changed {
             self.room_members_editor_open = false;
             self.room_members_editor_room_id = None;
             self.room_members_draft_ids.clear();
+            self.reset_room_list_state();
+            if room_id.is_none() {
+                self.reset_bot_list_state();
+            }
         }
-        self.active_room_id = room_id;
+        self.active_room_id = room_id.clone();
         self.context_menu = None;
         self.model_picker_open = false;
         self.pending_scroll_to_bottom = false;
         self.text_selection.borrow_mut().clear();
+        if let Some(rid) = room_id {
+            self.transcript_lru
+                .touch(TranscriptCacheKey::Room(rid.clone()));
+            self.enforce_transcript_lru_caps();
+            if changed
+                && !self.room_details.contains_key(&rid)
+                && let Some(handler) = self.on_load_room_messages_page.clone()
+            {
+                handler(rid, None, DEFAULT_TRANSCRIPT_PAGE_LIMIT);
+            }
+        } else if let Some(bot_id) = self.selected_bot_id.clone() {
+            self.transcript_lru
+                .touch(TranscriptCacheKey::Bot(bot_id.clone()));
+            self.enforce_transcript_lru_caps();
+            if changed
+                && !self.messages_by_bot.contains_key(&bot_id)
+                && let Some(handler) = self.on_load_bot_messages_page.clone()
+            {
+                handler(bot_id, None, None, DEFAULT_TRANSCRIPT_PAGE_LIMIT);
+            }
+        }
         cx.notify();
     }
 
@@ -2393,9 +3662,14 @@ impl BotsPane {
         if is_archived {
             self.rooms.retain(|r| r.room_id != room_id);
             self.room_details.remove(&room_id);
+            self.room_paging_by_room.remove(&room_id);
+            self.transcript_lru
+                .remove(&TranscriptCacheKey::Room(room_id.clone()));
             self.room_progress_by_room.remove(&room_id);
             if self.active_room_id.as_deref() == Some(room_id.as_str()) {
                 self.active_room_id = None;
+                self.reset_room_list_state();
+                self.reset_bot_list_state();
             }
             self.sync_liveness_poll_timer(cx);
             cx.notify();
@@ -2466,13 +3740,17 @@ impl BotsPane {
     }
 
     fn active_room_and_messages(&self) -> Option<(RoomSummary, Vec<RoomMessage>)> {
+        let (room, msgs) = self.active_room_and_messages_ref()?;
+        Some((room.clone(), msgs.to_vec()))
+    }
+
+    fn active_room_and_messages_ref(&self) -> Option<(&RoomSummary, &[RoomMessage])> {
         let rid = self.active_room_id.as_deref()?;
         if let Some(detail) = self.room_details.get(rid) {
-            return Some((detail.room.clone(), detail.messages.clone()));
+            return Some((&detail.room, detail.messages.as_slice()));
         }
-        let room = self.rooms.iter().find(|r| r.room_id == rid)?.clone();
-        let msgs = room.messages.clone();
-        Some((room, msgs))
+        let room = self.rooms.iter().find(|r| r.room_id == rid)?;
+        Some((room, room.messages.as_slice()))
     }
 
     pub fn bots(&self) -> &[BotListItemView] {
@@ -2902,6 +4180,32 @@ impl BotsPane {
                 (self.callbacks.on_run_prompt)(bot_id, label);
                 cx.notify();
             }
+            BotInlineA2UiAction::RoomSelectChoice {
+                room_id,
+                turn_seq,
+                block_id,
+                label,
+            } => {
+                if self.is_input_disabled() || label.trim().is_empty() {
+                    return;
+                }
+                self.submitted_inline_a2ui_labels
+                    .insert(block_id.clone(), label.clone());
+                self.last_inline_a2ui_submit = Some(block_id);
+                self.pending_scroll_to_bottom = true;
+                self.scroll_chat_to_bottom();
+                self.dispatch_room_message(
+                    room_id,
+                    SendRoomMessageRequest {
+                        content: label,
+                        sender_bot_id: None,
+                        turn_seq,
+                        send_mode: None,
+                        resume: None,
+                    },
+                );
+                cx.notify();
+            }
             BotInlineA2UiAction::Toggle {
                 block_id,
                 toggle_id,
@@ -2913,7 +4217,66 @@ impl BotsPane {
                     .insert(toggle_id, enabled);
                 cx.notify();
             }
+            BotInlineA2UiAction::CommitRoomActionCard(click) => {
+                if !self.connected
+                    || self.host_mode != HostMode::Normal
+                    || self.estop_active
+                    || self.busy
+                    || self.committing_room_card_ids.contains(&click.card_id)
+                {
+                    return;
+                }
+                self.committing_room_card_ids.insert(click.card_id.clone());
+                if let Some(handler) = self.on_commit_room_card.clone() {
+                    handler(click);
+                } else {
+                    self.committing_room_card_ids.remove(&click.card_id);
+                }
+                cx.notify();
+            }
         }
+    }
+
+    pub fn mark_room_card_commit_finished(&mut self, card_id: &str, cx: &mut Context<Self>) {
+        if self.committing_room_card_ids.remove(card_id) {
+            cx.notify();
+        }
+    }
+
+    fn dispatch_room_message(&self, room_id: String, req: SendRoomMessageRequest) {
+        if let Some(handler) = self.on_send_room_message_options.as_ref() {
+            handler(room_id, req);
+        } else {
+            (self.callbacks.on_send_room_message)(room_id, req.content, req.turn_seq);
+        }
+    }
+
+    fn dispatch_halt_room(&self, room_id: String, bot_id: Option<String>) {
+        if let Some(handler) = self.on_halt_room_bot.as_ref() {
+            handler(room_id, bot_id);
+        } else {
+            (self.callbacks.on_halt_room)(room_id);
+        }
+    }
+
+    fn resume_halted_room(&mut self, room: &RoomSummary, cx: &mut Context<Self>) {
+        if !self.connected || self.host_mode != HostMode::Normal || self.estop_active || self.busy {
+            return;
+        }
+        self.error_message = None;
+        self.pending_scroll_to_bottom = true;
+        self.scroll_chat_to_bottom();
+        self.dispatch_room_message(
+            room.room_id.clone(),
+            SendRoomMessageRequest {
+                content: "다시 이어서 실행해 주세요.".to_string(),
+                sender_bot_id: None,
+                turn_seq: Some(room.turn_seq),
+                send_mode: None,
+                resume: Some(true),
+            },
+        );
+        cx.notify();
     }
 
     fn effective_bot_model_selection(&self, bot_id: &str) -> Option<ModelSelection> {
@@ -3584,14 +4947,28 @@ impl BotsPane {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let changed = self.active_room_id.is_some()
+            || self.selected_bot_id.as_deref() != Some(target_bot_id.as_str());
         self.context_menu = None;
         self.search_focused = false;
+        self.active_room_id = None;
         self.selected_bot_id = Some(target_bot_id.clone());
         self.selected_run_id = None;
         self.selected_node_id = None;
         self.pending_scroll_to_bottom = false;
         self.follow_submitted_scroll_bot_id = None;
         self.text_selection.borrow_mut().clear();
+        self.transcript_lru
+            .touch(TranscriptCacheKey::Bot(target_bot_id.clone()));
+        self.enforce_transcript_lru_caps();
+        if changed {
+            self.reset_bot_list_state();
+            if !self.messages_by_bot.contains_key(&target_bot_id)
+                && let Some(handler) = self.on_load_bot_messages_page.clone()
+            {
+                handler(target_bot_id.clone(), None, None, DEFAULT_TRANSCRIPT_PAGE_LIMIT);
+            }
+        }
         let excerpt = excerpt_for_followup(text, 220);
         let prefill = format!("[{source_bot_title} 전달]\n{excerpt}");
         self.auto_fill.mark_manual_edit(Some(&target_bot_id));
@@ -3776,8 +5153,14 @@ impl BotsPane {
             return;
         }
         if let Some((room, _)) = self.active_room_and_messages() {
+            let is_running = room_state_is_running(&room.state)
+                || self
+                    .room_progress_by_room
+                    .get(&room.room_id)
+                    .is_some_and(|m| m.values().any(|s| !s.finished));
             let room_id = room.room_id.clone();
-            let turn_seq = Some(room.turn_seq);
+            let send_mode = is_running.then_some(self.room_send_mode);
+            let turn_seq = if is_running { None } else { Some(room.turn_seq) };
             let raw = self.composer.take_for_send().unwrap_or_default();
             let attachments = std::mem::take(&mut self.pending_attachments);
             let Some(outgoing) = compose_prompt_with_attachments(&raw, &attachments) else {
@@ -3788,7 +5171,16 @@ impl BotsPane {
             self.error_message = None;
             self.pending_scroll_to_bottom = true;
             self.scroll_chat_to_bottom();
-            (self.callbacks.on_send_room_message)(room_id, outgoing, turn_seq);
+            self.dispatch_room_message(
+                room_id,
+                SendRoomMessageRequest {
+                    content: outgoing,
+                    sender_bot_id: None,
+                    turn_seq,
+                    send_mode,
+                    resume: None,
+                },
+            );
             cx.notify();
             return;
         }
@@ -3969,7 +5361,7 @@ impl BotsPane {
         &self,
         room_name: &str,
         palette: &'static ThemePalette,
-        cx: &mut Context<Self>,
+        pane_entity: Entity<Self>,
     ) -> Option<WorkingRoomData> {
         let mut entries = Vec::new();
         let mut active_bot_ids = Vec::new();
@@ -3991,8 +5383,8 @@ impl BotsPane {
                 if card.visual_state.is_active_turn() {
                     active_bot_ids.push(bot.bot_id.clone());
                 }
-                let pane_retry = cx.entity().clone();
-                let pane_toggle = cx.entity().clone();
+                let pane_retry = pane_entity.clone();
+                let pane_toggle = pane_entity.clone();
                 let bid_retry = bot.bot_id.clone();
                 let bid_toggle = bot.bot_id.clone();
                 entries.push(WorkingRoomEntry {
@@ -4021,7 +5413,7 @@ impl BotsPane {
         if active_bot_ids.len() < 2 {
             return None;
         }
-        let pane_stop_all = cx.entity().clone();
+        let pane_stop_all = pane_entity;
         Some(WorkingRoomData {
             id: "bots-concurrent-room".to_string(),
             room_name: room_name.to_string(),
@@ -4816,9 +6208,17 @@ impl Render for BotsPane {
         if self.pending_scroll_to_bottom {
             self.pending_scroll_to_bottom = false;
             let runs_scroll = self.runs_scroll.clone();
+            let bot_list = self.bot_list_state.clone();
+            let room_list = self.room_list_state.clone();
+            let in_room = self.active_room_id.is_some();
             window.on_next_frame(move |_, _| {
                 let max_y = runs_scroll.max_offset().height;
                 runs_scroll.set_offset(gpui::point(px(0.0), -max_y));
+                let target_list = if in_room { &room_list } else { &bot_list };
+                let count = target_list.item_count();
+                if count > 0 {
+                    target_list.scroll_to_reveal_item(count - 1);
+                }
             });
         }
         let composer_disabled = self.is_input_disabled();
@@ -4838,7 +6238,6 @@ impl Render for BotsPane {
         let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
         let active_bot = self.active_bot().cloned();
         let active_runs = self.active_runs().to_vec();
-        let active_messages = self.active_messages().to_vec();
         let active_walkthrough = self.active_walkthrough().cloned();
         let active_genui_blocks = self.active_genui_blocks().to_vec();
 
@@ -4895,9 +6294,6 @@ impl Render for BotsPane {
             );
         }
 
-        let active_room_pair = self
-            .active_room_and_messages()
-            .map(|(room, msgs)| (room.clone(), msgs.to_vec()));
         let mut body = div()
             .flex_1()
             .min_h_0()
@@ -4918,7 +6314,7 @@ impl Render for BotsPane {
                 })
             });
 
-        if let Some((ref room, ref room_msgs)) = active_room_pair {
+        if let Some((room, room_msgs)) = self.active_room_and_messages_ref() {
             body = body.child(self.render_room_workspace(
                 room,
                 room_msgs,
@@ -4928,9 +6324,10 @@ impl Render for BotsPane {
                 cx,
             ));
         } else {
+            let active_messages = self.active_messages();
             let center_data = BotCenterData {
                 runs: &active_runs,
-                messages: &active_messages,
+                messages: active_messages,
                 genui_blocks: &active_genui_blocks,
             };
             body = body.child(self.render_center_column(
@@ -5241,8 +6638,11 @@ fn merge_chat_snapshot(
             .iter_mut()
             .find(|message| message.message_id == live.message_id)
         {
-            if !live.content.trim().is_empty() {
+            if should_replace_bot_view_message(persisted, &live) && !live.content.trim().is_empty() {
                 persisted.content = live.content;
+                if live.content_revision > persisted.content_revision {
+                    persisted.content_revision = live.content_revision;
+                }
             }
             if persisted.tool_events.is_empty() && !live.tool_events.is_empty() {
                 persisted.tool_events = live.tool_events;
@@ -5252,6 +6652,13 @@ fn merge_chat_snapshot(
             }
             if persisted.created_label.is_none() && live.created_label.is_some() {
                 persisted.created_label = live.created_label;
+            }
+            if persisted.page_seq.is_none() && live.page_seq.is_some() {
+                persisted.page_seq = live.page_seq;
+            }
+            if persisted.tool_output_blob_id.is_none() && live.tool_output_blob_id.is_some() {
+                persisted.tool_output_blob_id = live.tool_output_blob_id;
+                persisted.truncated = live.truncated;
             }
         } else {
             messages.push(live);
@@ -5744,668 +7151,382 @@ impl BotsPane {
             String::new()
         };
         let is_filtering = self.search_open && !search_query.is_empty();
-        let filtered_messages: Vec<(usize, &BotChatMessageView)> = messages
-            .iter()
-            .enumerate()
-            .filter(|(_, m)| {
-                if !is_filtering {
-                    return true;
-                }
-                if m.role.trim().eq_ignore_ascii_case("user") {
-                    matches_chat_search(&search_query, &m.content)
-                } else {
-                    let cleaned = clean_bot_response(&m.content);
-                    matches_chat_search(&search_query, &cleaned)
-                }
-            })
-            .collect();
-        let filtered_runs: Vec<(usize, &BotRunItemView)> = runs
-            .iter()
-            .enumerate()
-            .filter(|(_, r)| {
-                if !is_filtering {
-                    return true;
-                }
-                let clean_summary = r
-                    .summary
-                    .as_deref()
-                    .map(humanize_bot_summary)
-                    .unwrap_or_default();
-                matches_chat_search(&search_query, &r.prompt)
-                    || matches_chat_search(&search_query, &clean_summary)
-            })
-            .collect();
+        let filtered_message_indices: Option<Vec<usize>> = if msg_count > 0 && is_filtering {
+            Some(
+                messages
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, m)| {
+                        if m.role.trim().eq_ignore_ascii_case("user") {
+                            matches_chat_search(&search_query, &m.content)
+                        } else {
+                            let cleaned = clean_bot_response(&m.content);
+                            matches_chat_search(&search_query, &cleaned)
+                        }
+                    })
+                    .map(|(ix, _)| ix)
+                    .collect(),
+            )
+        } else {
+            None
+        };
+        let filtered_runs: Vec<(usize, &BotRunItemView)> = if msg_count == 0 {
+            runs.iter()
+                .enumerate()
+                .filter(|(_, r)| {
+                    if !is_filtering {
+                        return true;
+                    }
+                    let clean_summary = r
+                        .summary
+                        .as_deref()
+                        .map(humanize_bot_summary)
+                        .unwrap_or_default();
+                    matches_chat_search(&search_query, &r.prompt)
+                        || matches_chat_search(&search_query, &clean_summary)
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         let match_count = if msg_count > 0 {
-            filtered_messages.len()
+            filtered_message_indices
+                .as_ref()
+                .map_or(msg_count, Vec::len)
         } else {
             filtered_runs.len()
         };
 
-        let mut feed_inner = div()
-            .w_full()
-            .max_w(px(THREAD_READING_MAX_WIDTH_PX))
-            .min_w_0()
-            .flex_shrink_0()
-            .flex()
-            .flex_col()
-            .gap(px(12.0))
-            .when_some(self.layout_probe.clone(), |el, probe| {
-                el.on_children_prepainted(move |children, _, _| {
-                    if let Ok(mut map) = probe.lock()
-                        && let Some(b) = children.last().copied()
-                    {
-                        map.insert("bots-stream-msg-card", b);
-                    }
-                })
-            });
-
-        if !visible_genui.is_empty() {
-            let accent_hex = palette.agents[bot_avatar_palette_index(bot, palette.agents.len())];
-            let submit_enabled = !self.estop_active && !self.busy && !is_bot_paused(bot);
-            let on_submit_form = if submit_enabled {
-                let on_submit_genui = self.callbacks.on_submit_genui.clone();
-                let bot_id_owned = bot.bot_id.clone();
-                Some(
-                    Arc::new(move |block_id: String, values: HashMap<String, String>| {
-                        on_submit_genui(
-                            bot_id_owned.clone(),
-                            block_id,
-                            genui_form_values_to_json(values),
-                        );
-                    }) as crate::genui_view::GenUiFormSubmitHandler,
-                )
-            } else {
-                None
-            };
-            let on_submit_typed = if submit_enabled {
-                let on_submit_genui = self.callbacks.on_submit_genui.clone();
-                let bot_id_owned = bot.bot_id.clone();
-                Some(Arc::new(move |block_id: String, values: serde_json::Value| {
-                    on_submit_genui(bot_id_owned.clone(), block_id, values);
-                }) as crate::genui_view::GenUiTypedSubmitHandler)
-            } else {
-                None
-            };
-            let genui_callbacks = GenUiCallbacks {
-                on_submit_form,
-                on_select_choice: None,
-                on_toggle: None,
-            };
-            let mut genui_ctx = GenUiRenderContext::new(bot_title, palette, &genui_callbacks);
-            genui_ctx.scope_key = Some(&bot.bot_id);
-            genui_ctx.on_submit_typed = on_submit_typed;
-            genui_ctx.accent_hex = accent_hex;
-
-            for block in &visible_genui {
-                let block_el = render_genui_block(block, &genui_ctx);
-                feed_inner = feed_inner.child(div().w_full().flex_shrink_0().child(block_el));
-            }
-        }
-
-        if let Some(browser_state) = self.browser_state_by_bot.get(&bot.bot_id) {
-            if !browser_state.steps.is_empty() || browser_state.latest_screenshot.is_some() {
-                feed_inner =
-                    feed_inner.child(render_browser_activity_card(browser_state, palette));
-            }
-            if let Some(wall) = &browser_state.active_wall {
-                feed_inner = feed_inner.child(self.render_browser_wall_card(
-                    &bot.bot_id,
-                    wall,
-                    palette,
-                    cx,
-                ));
-            }
-        }
-
-        let bot_approval_cards = self.approval_cards_for_bot(&bot.bot_id);
-        let inline_confirm_cards =
-            filter_inline_confirm_cards(bot_approval_cards, &self.dismissed_confirm_card_ids);
-
-        let bot_liveness = self.bot_liveness(bot);
-        let working_card =
-            self.build_working_card_for_bot(bot, runs, messages, bot_liveness, palette);
-        let streaming_msg_id = self
-            .working_turns_by_bot
-            .get(&bot.bot_id)
-            .and_then(|t| t.streaming_message_id.as_deref())
-            .filter(|_| {
-                working_card
-                    .as_ref()
-                    .is_some_and(|card| card.visual_state.is_active_turn())
-            });
-
-        if total_entries == 0 && visible_genui.is_empty() && working_card.is_none() {
-            let state_tone = roster_status_badge(bot, runs, bot_approval_cards).tone;
-            feed_inner = feed_inner.child(
-                div()
-                    .relative()
-                    .flex_shrink_0()
-                    .mt(px(12.0))
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .justify_center()
-                    .gap(px(10.0))
-                    .px(px(24.0))
-                    .py(px(28.0))
-                    .rounded(px(radius::XL))
-                    .bg(rgb(palette.s1))
-                    .border_1()
-                    .border_color(rgba(palette.line))
-                    .shadow(palette.lift_1())
-                    .text_center()
-                    .child(render_bot_avatar(bot, state_tone, 44.0, palette.s1, palette))
-                    .child(
-                        div()
-                            .text_size(px(13.5))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(palette.fg))
-                            .child(format!("{bot_title}과 바로 대화할 수 있습니다")),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(12.0))
-                            .text_color(rgb(palette.fg3))
-                            .child(
-                                "프로젝트 범위를 따로 고르지 않아도 필요한 저장소를 확인하고 바로 답합니다.",
-                            ),
-                    ),
-            );
-        } else if is_filtering && match_count == 0 {
-            feed_inner = feed_inner.child(
-                div()
-                    .flex_shrink_0()
-                    .w_full()
-                    .px(px(20.0))
-                    .py(px(24.0))
-                    .rounded(px(radius::LG))
-                    .bg(rgb(palette.s1))
-                    .border_1()
-                    .border_color(rgba(palette.line))
-                    .text_center()
-                    .text_size(px(12.5))
-                    .text_color(rgb(palette.fg3))
-                    .child("일치하는 대화가 없습니다. 다른 검색어를 입력하거나 Esc로 닫아 보세요."),
-            );
-        } else if msg_count > 0 {
-            let can_submit_a2ui = !self.is_input_disabled();
-            for (ix, msg) in filtered_messages {
-                if streaming_msg_id == Some(msg.message_id.as_str()) {
-                    continue;
-                }
-                let copied = self.copied_item_id.as_deref() == Some(msg.message_id.as_str());
-                let has_later_user_message = messages
-                    .get(ix + 1..)
-                    .is_some_and(|rest| {
-                        rest.iter()
-                            .any(|later| later.role.trim().eq_ignore_ascii_case("user"))
-                    });
-                feed_inner = feed_inner.child(render_chat_message_bubble(
-                    ix,
-                    bot,
-                    bot_title,
-                    msg,
-                    copied,
-                    has_later_user_message,
-                    can_submit_a2ui,
-                    palette,
-                    &self.registry,
-                    self.text_selection.clone(),
-                    self.focus_handle.clone(),
-                    &self.mention_candidates,
-                    &self.expanded_bot_calls,
-                    &self.submitted_inline_a2ui_labels,
-                    &self.inline_a2ui_toggle_overrides,
-                    &self.inline_a2ui_tx,
-                    &self.callbacks.on_open_image_preview,
-                    &self.callbacks.on_open_loopback_url,
-                    &self.streaming_md_cache,
-                    self.layout_probe.as_ref(),
-                    cx,
-                ));
-            }
-        } else {
-            for (ix, run) in filtered_runs {
-                let is_selected = selected_run_id == Some(run.run_id.as_str());
-                let copied = self.copied_item_id.as_deref() == Some(run.run_id.as_str());
-                feed_inner = feed_inner.child(render_run_card(
-                    ix,
-                    bot,
-                    bot_title,
-                    run,
-                    is_selected,
-                    copied,
-                    palette,
-                    self.text_selection.clone(),
-                    self.focus_handle.clone(),
-                    &self.callbacks.on_open_image_preview,
-                    &self.callbacks.on_open_loopback_url,
-                    cx,
-                ));
-            }
-        }
-
-        if let Some(room_data) = self.build_concurrent_working_room("동시 응답 중인 봇", palette, cx)
-        {
-            feed_inner = feed_inner.child(render_working_room(&room_data, palette));
-        } else if let Some(card_data) = working_card {
-            let pane_retry = cx.entity().clone();
-            let pane_toggle = cx.entity().clone();
-            let bot_id_retry = bot.bot_id.clone();
-            let bot_id_toggle = bot.bot_id.clone();
-            let callbacks = WorkingCardCallbacks {
-                on_stop: None,
-                on_retry: Some(Arc::new(move |cx| {
-                    let id = bot_id_retry.clone();
-                    pane_retry.update(cx, |this, cx| {
-                        this.retry_bot_working_turn(&id, cx);
-                    });
-                })),
-                on_toggle_details: Some(Arc::new(move |cx| {
-                    let id = bot_id_toggle.clone();
-                    pane_toggle.update(cx, |this, cx| {
-                        this.toggle_bot_working_details(&id, cx);
-                    });
-                })),
-                on_copy_command: Some(Arc::new(move |cmd, cx| {
-                    cx.write_to_clipboard(ClipboardItem::new_string(cmd));
-                })),
-            };
-            feed_inner = feed_inner.child(render_working_card(
-                &card_data,
-                &callbacks,
-                palette,
-                false,
-            ));
-        }
-
-        let gate_blocked =
-            self.estop_active || self.host_mode != HostMode::Normal || self.busy;
-        for (ix, req) in qa_requests_for_bot(&self.qa_requests, &bot.bot_id)
-            .into_iter()
-            .take(3)
-            .enumerate()
-        {
-            feed_inner = feed_inner.child(self.render_bot_qa_card(
-                ("bots-inline-qa", ix),
-                req,
-                gate_blocked,
-                None,
-                palette,
-            ));
-        }
-        for (ix, card) in inline_confirm_cards.iter().take(3).enumerate() {
-            let on_decide_approve = self.callbacks.on_decide_bot_approval.clone();
-            let on_decide_deny = self.callbacks.on_decide_bot_approval.clone();
-            let on_open_confirm = self.callbacks.on_open_confirm.clone();
-            let approve_card = card.clone();
-            let deny_card = card.clone();
-            let dismiss_card_id = card.card_id.clone();
-            let (action_bg, action_fg) = primary_action_style(palette, !gate_blocked);
-            let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
-            let question = format_bot_approval_prompt(card, runs);
-            feed_inner = feed_inner.child(
-                amber_rimmed_card(palette)
-                    .id(("bots-inline-confirm", ix))
-                    .flex_shrink_0()
-                    .w_full()
-                    .px(px(16.0))
-                    .pt(px(14.0))
-                    .pb(px(16.0))
-                    .flex()
-                    .flex_col()
-                    .gap(px(12.0))
-                    .child(
-                        div()
-                            .w_full()
-                            .min_w_0()
-                            .flex_shrink_0()
-                            .flex()
-                            .items_start()
-                            .gap(px(8.0))
-                            .child(
-                                div()
-                                    .text_size(px(13.0))
-                                    .text_color(rgb(palette.needs))
-                                    .flex_shrink_0()
-                                    .child("◉"),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .text_size(px(12.5))
-                                    .line_height(px(19.0))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(palette.fg))
-                                    .child(SelectableText::new(
-                                        make_block_id(ix, 4, 0),
-                                        StyledText::new(question),
-                                        self.text_selection.clone(),
-                                        self.focus_handle.clone(),
-                                        palette.mode,
-                                    )),
-                            ),
-                    )
-                    .child(render_approval_reason_callout(
-                        palette,
-                        explain_bot_approval_reason_ko(card),
-                    ))
-                    .child(
-                        div()
-                            .w_full()
-                            .flex_shrink_0()
-                            .flex()
-                            .flex_wrap()
-                            .items_center()
-                            .gap(px(8.0))
-                            .child(
-                                div()
-                                    .id(("bots-inline-confirm-approve", ix))
-                                    .h(px(32.0))
-                                    .flex_shrink_0()
-                                    .px(px(12.0))
-                                    .rounded(px(radius::MD))
-                                    .bg(action_bg)
-                                    .hover(|s| if gate_blocked { s } else { s.shadow(palette.lift_2()) })
-                                    .active(|s| if gate_blocked { s } else { s.shadow(palette.lift_1()) })
-                                    .shadow(palette.lift_1())
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .text_size(px(12.0))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(action_fg)
-                                    .whitespace_nowrap()
-                                    .cursor_pointer()
-                                    .on_click(move |_, _, _| {
-                                        if !gate_blocked {
-                                            on_decide_approve(approve_card.clone(), true);
-                                        }
-                                    })
-                                    .child("승인"),
-                            )
-                            .child(
-                                div()
-                                    .id(("bots-inline-confirm-deny", ix))
-                                    .h(px(32.0))
-                                    .flex_shrink_0()
-                                    .px(px(12.0))
-                                    .rounded(px(radius::MD))
-                                    .bg(danger_bg)
-                                    .hover(|s| if gate_blocked { s } else { s.shadow(palette.lift_2()) })
-                                    .border_1()
-                                    .border_color(danger_border)
-                                    .shadow(palette.lift_1())
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .text_size(px(12.0))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(danger_fg)
-                                    .whitespace_nowrap()
-                                    .cursor_pointer()
-                                    .on_click(move |_, _, _| {
-                                        if !gate_blocked {
-                                            on_decide_deny(deny_card.clone(), false);
-                                        }
-                                    })
-                                    .child("거절"),
-                            )
-                            .child(
-                                div()
-                                    .id(("bots-inline-confirm-open", ix))
-                                    .h(px(32.0))
-                                    .flex_shrink_0()
-                                    .px(px(12.0))
-                                    .rounded(px(radius::MD))
-                                    .bg(rgb(palette.s2))
-                                    .hover(|s| s.bg(rgb(palette.s3)).shadow(palette.lift_2()))
-                                    .active(|s| s.bg(rgb(palette.s2)).shadow(palette.lift_1()))
-                                    .border_1()
-                                    .border_color(rgba(palette.line2))
-                                    .shadow(palette.lift_1())
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .text_size(px(12.0))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(rgb(palette.fg2))
-                                    .whitespace_nowrap()
-                                    .cursor_pointer()
-                                    .on_click(move |_, _, _| on_open_confirm())
-                                    .child("확인에서 보기"),
-                            )
-                            .child(
-                                div()
-                                    .id(("bots-inline-confirm-defer", ix))
-                                    .h(px(32.0))
-                                    .flex_shrink_0()
-                                    .px(px(12.0))
-                                    .rounded(px(radius::MD))
-                                    .bg(rgb(palette.s2))
-                                    .hover(|s| s.bg(rgb(palette.s3)).shadow(palette.lift_2()))
-                                    .active(|s| s.bg(rgb(palette.s2)).shadow(palette.lift_1()))
-                                    .border_1()
-                                    .border_color(rgba(palette.line2))
-                                    .shadow(palette.lift_1())
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .text_size(px(12.0))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(rgb(palette.fg2))
-                                    .whitespace_nowrap()
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        if !this
-                                            .dismissed_confirm_card_ids
-                                            .iter()
-                                            .any(|id| id == &dismiss_card_id)
-                                        {
-                                            this.dismissed_confirm_card_ids
-                                                .push(dismiss_card_id.clone());
-                                        }
-                                        cx.notify();
-                                    }))
-                                    .child("나중에"),
-                            ),
-                    ),
-            );
-        }
-
-        let send_preview_cards: Vec<BotApprovalCard> = self
-            .approval_cards_by_bot
+        let pane_entity = cx.entity().clone();
+        let paging = self
+            .bot_paging_by_bot
             .get(&bot.bot_id)
             .cloned()
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|c| c.send_preview.is_some())
-            .collect();
-        let send_gate_blocked =
-            self.estop_active || self.host_mode != HostMode::Normal || self.busy;
-        for (ix, card) in send_preview_cards.into_iter().enumerate() {
-            if let Some(preview) = card.send_preview.clone() {
-                let on_approve = self.callbacks.on_approve_send_preview.clone();
-                let on_deny = self.callbacks.on_deny_bot_approval.clone();
-                let approve_card = card.clone();
-                let deny_card = card.clone();
-                let (action_bg, action_fg) = primary_action_style(palette, !send_gate_blocked);
-                let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
-                let sha_short =
-                    crate::ui_components::truncate_utf8_chars(&preview.payload_sha256, 12)
-                        .to_string();
-                let mut auth_card = div()
-                    .id(("bots-send-preview-card", ix))
-                    .relative()
-                    .flex_shrink_0()
-                    .w_full()
-                    .rounded(px(radius::XL))
-                    .bg(rgb(palette.s2))
-                    .border_1()
-                    .border_color(palette.authority_border())
-                    .shadow(palette.lift_2())
-                    .px(px(16.0))
-                    .py(px(14.0))
-                    .flex()
-                    .flex_col()
-                    .gap(px(10.0))
-                    .child(
-                        div()
-                            .w_full()
-                            .min_w_0()
-                            .flex()
-                            .flex_wrap()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(6.0))
-                            .child(
-                                div()
-                                    .min_w(px(140.0))
-                                    .max_w_full()
-                                    .flex_1()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(6.0))
-                                    .child(
-                                        div().flex_shrink_0().child(icon_svg(
-                                            IconName::Shield,
-                                            13.0,
-                                            Hsla::from(rgb(palette.fg2)),
-                                        )),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .truncate()
-                                            .text_size(px(11.0))
-                                            .font_weight(FontWeight::BOLD)
-                                            .text_color(rgb(palette.fg))
-                                            .child("외부 전송 미리보기 (내용 보고 승인하기)"),
-                                    ),
-                            )
-                            .child(div().flex_shrink_0().child(status_pill(
-                                palette,
-                                "#",
-                                SharedString::from(sha_short),
-                                StatusTone::Refusal,
-                            ))),
-                    )
-                    .child(render_approval_reason_callout(
-                        palette,
-                        explain_bot_approval_reason_ko(&card),
-                    ))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(4.0))
-                            .text_size(px(11.5))
-                            .child(
-                                div()
-                                    .text_color(rgb(palette.fg2))
-                                    .child(format!(
-                                        "전송 대상: [{}] {}",
-                                        connector_kind_label(preview.kind),
-                                        preview.recipients_or_target.join(", ")
-                                    )),
-                            )
-                            .child(
-                                div()
-                                    .text_color(rgb(palette.fg3))
-                                    .child(format!("계정: {} · 첨부 {}건", preview.account_label, preview.attachment_count)),
-                            )
-                            .when_some(preview.subject.clone(), |d, subj| {
-                                d.child(
-                                    div()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(rgb(palette.fg))
-                                        .child(format!("제목: {subj}")),
+            .unwrap_or_default();
+        let has_load_older = paging.has_more || paging.loading_older;
+        let has_browser_cards = self.browser_state_by_bot.get(&bot.bot_id).is_some_and(|s| {
+            !s.steps.is_empty() || s.latest_screenshot.is_some() || s.active_wall.is_some()
+        });
+        let has_preamble_cards = !visible_genui.is_empty() || has_browser_cards;
+
+        let feed: AnyElement = if msg_count > 0 {
+            let preamble_count = usize::from(has_load_older) + usize::from(has_preamble_cards);
+            let body_count = match_count;
+            let tail_row_ix = preamble_count + body_count;
+            let total_rows = tail_row_ix + 1;
+            sync_virtual_list_structure(
+                &self.bot_list_state,
+                &self.bot_list_preamble_count,
+                preamble_count,
+                total_rows,
+            );
+
+            let bot_id_for_list = bot.bot_id.clone();
+            let bot_id_for_wheel = bot.bot_id.clone();
+            let filtered_indices_arc = filtered_message_indices.map(Arc::new);
+            let pane_for_list = pane_entity.clone();
+            let pane_for_anchor = pane_entity.clone();
+            div()
+                .on_children_prepainted(move |_, _, cx| {
+                    let adjust = {
+                        let pane = pane_for_anchor.read(cx);
+                        let pending = pane.bot_pending_anchor.borrow_mut().take();
+                        pending.and_then(|(target_ix, desired_y)| {
+                            let bounds = pane.bot_list_state.bounds_for_item(target_ix)?;
+                            let viewport_top = pane.bot_list_state.viewport_bounds().origin.y;
+                            let actual_y = bounds.origin.y - viewport_top;
+                            let delta = actual_y - desired_y;
+                            if delta.abs() > px(0.5) {
+                                pane.bot_list_state.scroll_by(delta);
+                                Some(())
+                            } else {
+                                None
+                            }
+                        })
+                    };
+                    if adjust.is_some() {
+                        let pane_refresh = pane_for_anchor.clone();
+                        cx.defer(move |cx| {
+                            pane_refresh.update(cx, |_, cx| cx.notify());
+                        });
+                    }
+                })
+                .id("bots-runs-scroll")
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .flex()
+                .flex_col()
+                .on_scroll_wheel(cx.listener(move |this, event: &ScrollWheelEvent, _, cx| {
+                    let delta_y = event.delta.pixel_delta(px(24.0)).y;
+                    if delta_y > px(0.0) && this.bot_list_state.logical_scroll_top().item_ix <= 2 {
+                        this.request_load_older_bot_messages(&bot_id_for_wheel, cx);
+                    }
+                }))
+                .child(
+                    list(self.bot_list_state.clone(), move |row_ix, _window, cx| {
+                        let pane = pane_for_list.read(cx);
+                        let row_palette = ThemePalette::for_mode(pane.theme_mode);
+                        if has_load_older && row_ix == 0 {
+                            let loading = pane
+                                .bot_paging_by_bot
+                                .get(&bot_id_for_list)
+                                .is_some_and(|p| p.loading_older);
+                            let pane_click = pane_for_list.clone();
+                            let bid_click = bot_id_for_list.clone();
+                            return centered_bots_feed_row(
+                                render_load_older_messages_row(
+                                    "bots-load-older-btn",
+                                    loading,
+                                    row_palette,
+                                    move |cx| {
+                                        let bid = bid_click.clone();
+                                        pane_click.update(cx, |this, cx| {
+                                            this.request_load_older_bot_messages(&bid, cx);
+                                        });
+                                    },
                                 )
-                            }),
-                    )
-                    .child(
-                        div()
-                            .rounded(px(radius::MD))
-                            .bg(rgb(palette.sunk))
-                            .border_1()
-                            .border_color(rgba(palette.line))
-                            .px(px(12.0))
-                            .py(px(10.0))
-                            .text_size(px(12.0))
-                            .line_height(px(18.0))
-                            .text_color(rgb(palette.fg))
-                            .child(preview.body_preview.clone()),
-                    );
-
-                if send_gate_blocked {
-                    auth_card = auth_card.child(
-                        div()
-                            .text_size(px(11.0))
-                            .text_color(danger_fg)
-                            .child("재개 대기 또는 전체 봇 멈춤 상태에서는 외부 발송을 승인할 수 없습니다."),
-                    );
-                }
-
-                auth_card = auth_card.child(
+                                .into_any_element(),
+                            )
+                            .pt(px(12.0))
+                            .pb(px(6.0))
+                            .into_any_element();
+                        }
+                        if has_preamble_cards && row_ix == usize::from(has_load_older) {
+                            if let Some(active_bot) =
+                                pane.bots.iter().find(|b| b.bot_id == bot_id_for_list)
+                            {
+                                return centered_bots_feed_row(
+                                    pane.render_bot_preamble_section(
+                                        active_bot,
+                                        row_palette,
+                                        pane_for_list.clone(),
+                                    )
+                                    .into_any_element(),
+                                )
+                                .py(px(6.0))
+                                .into_any_element();
+                            }
+                            return div().into_any_element();
+                        }
+                        if row_ix >= preamble_count && row_ix < tail_row_ix {
+                            let slot = row_ix - preamble_count;
+                            let msg_ix = match filtered_indices_arc.as_ref() {
+                                Some(indices) => match indices.get(slot).copied() {
+                                    Some(ix) => ix,
+                                    None => return div().into_any_element(),
+                                },
+                                None => slot,
+                            };
+                            if let Some(active_bot) =
+                                pane.bots.iter().find(|b| b.bot_id == bot_id_for_list)
+                                && let Some(all_msgs) = pane.messages_by_bot.get(&bot_id_for_list)
+                                && let Some(msg) = all_msgs.get(msg_ix)
+                            {
+                                let active_runs = pane
+                                    .runs_by_bot
+                                    .get(&bot_id_for_list)
+                                    .map(Vec::as_slice)
+                                    .unwrap_or(&[]);
+                                let liveness = pane.bot_liveness(active_bot);
+                                let working_active = pane
+                                    .build_working_card_for_bot(
+                                        active_bot,
+                                        active_runs,
+                                        all_msgs,
+                                        liveness,
+                                        row_palette,
+                                    )
+                                    .is_some_and(|card| card.visual_state.is_active_turn());
+                                let streaming_msg_id = pane
+                                    .working_turns_by_bot
+                                    .get(&bot_id_for_list)
+                                    .and_then(|t| t.streaming_message_id.as_deref())
+                                    .filter(|_| working_active);
+                                if streaming_msg_id == Some(msg.message_id.as_str()) {
+                                    return div().into_any_element();
+                                }
+                                let copied = pane.copied_item_id.as_deref()
+                                    == Some(msg.message_id.as_str());
+                                let has_later_user_message =
+                                    all_msgs.get(msg_ix + 1..).is_some_and(|rest| {
+                                        rest.iter().any(|later| {
+                                            later.role.trim().eq_ignore_ascii_case("user")
+                                        })
+                                    });
+                                let can_submit_a2ui = !pane.is_input_disabled();
+                                let title = display_bot_title(active_bot);
+                                let is_last_body_slot = slot + 1 == body_count;
+                                let bubble = render_chat_message_bubble(
+                                    msg_ix,
+                                    active_bot,
+                                    title,
+                                    msg,
+                                    copied,
+                                    has_later_user_message,
+                                    can_submit_a2ui,
+                                    row_palette,
+                                    &pane.registry,
+                                    pane.text_selection.clone(),
+                                    pane.focus_handle.clone(),
+                                    &pane.mention_candidates,
+                                    &pane.expanded_bot_calls,
+                                    &pane.submitted_inline_a2ui_labels,
+                                    &pane.inline_a2ui_toggle_overrides,
+                                    &pane.inline_a2ui_tx,
+                                    &pane.callbacks.on_open_image_preview,
+                                    &pane.callbacks.on_open_loopback_url,
+                                    pane.workspace_root.as_deref(),
+                                    &pane.streaming_md_cache,
+                                    pane.layout_probe.as_ref(),
+                                    &pane.tool_output_blobs,
+                                    pane_for_list.clone(),
+                                );
+                                let row_content = div()
+                                    .w_full()
+                                    .when_some(
+                                        is_last_body_slot.then(|| pane.layout_probe.clone()).flatten(),
+                                        |el, probe| {
+                                            el.on_children_prepainted(move |children, _, _| {
+                                                if let Ok(mut map) = probe.lock()
+                                                    && let Some(b) = children.first().copied()
+                                                {
+                                                    map.insert("bots-stream-msg-card", b);
+                                                }
+                                            })
+                                        },
+                                    )
+                                    .child(bubble);
+                                return centered_bots_feed_row(row_content.into_any_element())
+                                    .py(px(6.0))
+                                    .into_any_element();
+                            }
+                            return div().into_any_element();
+                        }
+                        if let Some(active_bot) =
+                            pane.bots.iter().find(|b| b.bot_id == bot_id_for_list)
+                        {
+                            let all_msgs = pane
+                                .messages_by_bot
+                                .get(&bot_id_for_list)
+                                .map(Vec::as_slice)
+                                .unwrap_or(&[]);
+                            let active_runs = pane
+                                .runs_by_bot
+                                .get(&bot_id_for_list)
+                                .map(Vec::as_slice)
+                                .unwrap_or(&[]);
+                            return centered_bots_feed_row(
+                                pane.render_bot_tail_section(
+                                    active_bot,
+                                    active_runs,
+                                    all_msgs,
+                                    is_filtering && match_count == 0,
+                                    row_palette,
+                                    pane_for_list.clone(),
+                                )
+                                .into_any_element(),
+                            )
+                            .pt(px(6.0))
+                            .pb(px(spacing::CHAT_TAIL_BREATHING_PX))
+                            .into_any_element();
+                        }
+                        div().into_any_element()
+                    })
+                    .size_full(),
+                )
+                .into_any_element()
+        } else {
+            let mut feed_inner = div()
+                .w_full()
+                .max_w(px(THREAD_READING_MAX_WIDTH_PX))
+                .flex_shrink_0()
+                .flex()
+                .flex_col()
+                .gap(px(12.0));
+            if has_preamble_cards {
+                feed_inner = feed_inner.child(self.render_bot_preamble_section(
+                    bot,
+                    palette,
+                    pane_entity.clone(),
+                ));
+            }
+            if total_entries == 0 && visible_genui.is_empty() {
+                let bot_approval_cards = self.approval_cards_for_bot(&bot.bot_id);
+                let state_tone = roster_status_badge(bot, runs, bot_approval_cards).tone;
+                feed_inner = feed_inner.child(
                     div()
+                        .relative()
+                        .flex_shrink_0()
+                        .mt(px(12.0))
                         .flex()
+                        .flex_col()
                         .items_center()
-                        .gap(px(8.0))
+                        .justify_center()
+                        .gap(px(10.0))
+                        .px(px(24.0))
+                        .py(px(28.0))
+                        .rounded(px(radius::XL))
+                        .bg(rgb(palette.s1))
+                        .border_1()
+                        .border_color(rgba(palette.line))
+                        .shadow(palette.lift_1())
+                        .text_center()
+                        .child(render_bot_avatar(bot, state_tone, 44.0, palette.s1, palette))
                         .child(
                             div()
-                                .id(("bots-send-approve-btn", ix))
-                                .h(px(32.0))
-                                .px(px(12.0))
-                                .rounded(px(radius::MD))
-                                .bg(action_bg)
-                                .text_size(px(12.0))
+                                .text_size(px(13.5))
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(action_fg)
-                                .flex()
-                                .items_center()
-                                .when(!send_gate_blocked, |d| {
-                                    d.cursor_pointer()
-                                        .on_click(move |_, _, _| on_approve(approve_card.clone()))
-                                })
-                                .when(send_gate_blocked, |d| d.opacity(0.45))
-                                .child("승인 후 발송"),
+                                .text_color(rgb(palette.fg))
+                                .child(format!("{bot_title}과 바로 대화할 수 있습니다")),
                         )
                         .child(
                             div()
-                                .id(("bots-send-deny-btn", ix))
-                                .h(px(32.0))
-                                .px(px(12.0))
-                                .rounded(px(radius::MD))
-                                .bg(danger_bg)
-                                .border_1()
-                                .border_color(danger_border)
                                 .text_size(px(12.0))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(danger_fg)
-                                .flex()
-                                .items_center()
-                                .when(!send_gate_blocked, |d| {
-                                    d.cursor_pointer()
-                                        .on_click(move |_, _, _| on_deny(deny_card.clone()))
-                                })
-                                .when(send_gate_blocked, |d| d.opacity(0.45))
-                                .child("거절"),
+                                .text_color(rgb(palette.fg3))
+                                .child(
+                                    "프로젝트 범위를 따로 고르지 않아도 필요한 저장소를 확인하고 바로 답합니다.",
+                                ),
                         ),
                 );
-                feed_inner = feed_inner.child(auth_card);
+            } else if !is_filtering || match_count > 0 {
+                for (ix, run) in filtered_runs {
+                    let is_selected = selected_run_id == Some(run.run_id.as_str());
+                    let copied = self.copied_item_id.as_deref() == Some(run.run_id.as_str());
+                    feed_inner = feed_inner.child(render_run_card(
+                        ix,
+                        bot,
+                        bot_title,
+                        run,
+                        is_selected,
+                        copied,
+                        palette,
+                        self.text_selection.clone(),
+                        self.focus_handle.clone(),
+                        &self.callbacks.on_open_image_preview,
+                        &self.callbacks.on_open_loopback_url,
+                        pane_entity.clone(),
+                    ));
+                }
             }
-        }
-
-        let feed = crate::ui_components::render_centered_block_scroll_viewport(
-            "bots-runs-scroll",
-            &self.runs_scroll,
-            24.0,
-            spacing::CHAT_TAIL_BREATHING_PX,
-            spacing::CHAT_TAIL_BREATHING_PX,
-            feed_inner,
-        );
+            feed_inner = feed_inner.child(self.render_bot_tail_section(
+                bot,
+                runs,
+                messages,
+                is_filtering && match_count == 0,
+                palette,
+                pane_entity.clone(),
+            ));
+            crate::ui_components::render_centered_block_scroll_viewport(
+                "bots-runs-scroll",
+                &self.runs_scroll,
+                24.0,
+                spacing::CHAT_TAIL_BREATHING_PX,
+                spacing::CHAT_TAIL_BREATHING_PX,
+                feed_inner,
+            )
+            .into_any_element()
+        };
 
         let mut section = div()
             .flex_1()
@@ -6982,6 +8103,22 @@ impl BotsPane {
                     )
                 };
 
+            let per_bot_stop = if visual_state.is_active_turn() {
+                let stop_room_id = room.room_id.clone();
+                let stop_bot_id = bot_id.clone();
+                let on_halt_bot = self.on_halt_room_bot.clone();
+                let on_halt_fallback = self.callbacks.on_halt_room.clone();
+                Some(Arc::new(move |_cx: &mut gpui::App| {
+                    if let Some(handler) = on_halt_bot.as_ref() {
+                        handler(stop_room_id.clone(), Some(stop_bot_id.clone()));
+                    } else {
+                        on_halt_fallback(stop_room_id.clone());
+                    }
+                }) as crate::working_card::WorkingActionHandler)
+            } else {
+                None
+            };
+
             entries.push(WorkingRoomEntry {
                 card: WorkingCardData {
                     id: format!("room-{}-{}", room.room_id, bot_id),
@@ -7001,13 +8138,17 @@ impl BotsPane {
                     details_expanded: false,
                     waiting_in_room,
                 },
-                callbacks: WorkingCardCallbacks::default(),
+                callbacks: WorkingCardCallbacks {
+                    on_stop: per_bot_stop,
+                    ..WorkingCardCallbacks::default()
+                },
             });
         }
 
         if entries.is_empty() {
             return None;
         }
+        let on_halt_bot = self.on_halt_room_bot.clone();
         let on_halt = self.callbacks.on_halt_room.clone();
         let halt_room_id = room.room_id.clone();
         Some(WorkingRoomData {
@@ -7015,9 +8156,1162 @@ impl BotsPane {
             room_name: format!("그룹 대화 · {}", room.name),
             entries,
             on_stop_all: Some(Arc::new(move |_| {
-                on_halt(halt_room_id.clone());
+                if let Some(handler) = on_halt_bot.as_ref() {
+                    handler(halt_room_id.clone(), None);
+                } else {
+                    on_halt(halt_room_id.clone());
+                }
             })),
         })
+    }
+
+    fn render_bot_preamble_section(
+        &self,
+        bot: &BotListItemView,
+        palette: &'static ThemePalette,
+        pane_entity: Entity<Self>,
+    ) -> gpui::Div {
+        let mut col = div().w_full().flex().flex_col().gap(px(12.0));
+        let bot_title = display_bot_title(bot);
+        let visible_genui: Vec<&GenUiBlock> = self
+            .genui_blocks_by_bot
+            .get(&bot.bot_id)
+            .map(|blocks| visible_genui_blocks(blocks))
+            .unwrap_or_default();
+        if !visible_genui.is_empty() {
+            let accent_hex = palette.agents[bot_avatar_palette_index(bot, palette.agents.len())];
+            let submit_enabled = !self.estop_active && !self.busy && !is_bot_paused(bot);
+            let on_submit_form = if submit_enabled {
+                let on_submit_genui = self.callbacks.on_submit_genui.clone();
+                let bot_id_owned = bot.bot_id.clone();
+                Some(
+                    Arc::new(move |block_id: String, values: HashMap<String, String>| {
+                        on_submit_genui(
+                            bot_id_owned.clone(),
+                            block_id,
+                            genui_form_values_to_json(values),
+                        );
+                    }) as crate::genui_view::GenUiFormSubmitHandler,
+                )
+            } else {
+                None
+            };
+            let on_submit_typed = if submit_enabled {
+                let on_submit_genui = self.callbacks.on_submit_genui.clone();
+                let bot_id_owned = bot.bot_id.clone();
+                Some(Arc::new(move |block_id: String, values: serde_json::Value| {
+                    on_submit_genui(bot_id_owned.clone(), block_id, values);
+                }) as crate::genui_view::GenUiTypedSubmitHandler)
+            } else {
+                None
+            };
+            let genui_callbacks = GenUiCallbacks {
+                on_submit_form,
+                on_select_choice: None,
+                on_toggle: None,
+            };
+            let mut genui_ctx = GenUiRenderContext::new(bot_title, palette, &genui_callbacks);
+            genui_ctx.scope_key = Some(&bot.bot_id);
+            genui_ctx.on_submit_typed = on_submit_typed;
+            genui_ctx.accent_hex = accent_hex;
+
+            for block in &visible_genui {
+                let block_el = render_genui_block(block, &genui_ctx);
+                col = col.child(div().w_full().flex_shrink_0().child(block_el));
+            }
+        }
+        if let Some(browser_state) = self.browser_state_by_bot.get(&bot.bot_id) {
+            if !browser_state.steps.is_empty() || browser_state.latest_screenshot.is_some() {
+                col = col.child(render_browser_activity_card(browser_state, palette));
+            }
+            if let Some(wall) = &browser_state.active_wall {
+                col = col.child(self.render_browser_wall_card(
+                    &bot.bot_id,
+                    wall,
+                    palette,
+                    pane_entity,
+                ));
+            }
+        }
+        col
+    }
+
+    fn render_bot_tail_section(
+        &self,
+        bot: &BotListItemView,
+        runs: &[BotRunItemView],
+        messages: &[BotChatMessageView],
+        show_no_search_match: bool,
+        palette: &'static ThemePalette,
+        pane_entity: Entity<Self>,
+    ) -> gpui::Div {
+        let mut col = div().w_full().flex().flex_col().gap(px(12.0));
+        if show_no_search_match {
+            col = col.child(
+                div()
+                    .flex_shrink_0()
+                    .w_full()
+                    .px(px(20.0))
+                    .py(px(24.0))
+                    .rounded(px(radius::LG))
+                    .bg(rgb(palette.s1))
+                    .border_1()
+                    .border_color(rgba(palette.line))
+                    .text_center()
+                    .text_size(px(12.5))
+                    .text_color(rgb(palette.fg3))
+                    .child("일치하는 대화가 없습니다. 다른 검색어를 입력하거나 Esc로 닫아 보세요."),
+            );
+        }
+
+        let bot_approval_cards = self.approval_cards_for_bot(&bot.bot_id);
+        let inline_confirm_cards =
+            filter_inline_confirm_cards(bot_approval_cards, &self.dismissed_confirm_card_ids);
+        let bot_liveness = self.bot_liveness(bot);
+        let working_card =
+            self.build_working_card_for_bot(bot, runs, messages, bot_liveness, palette);
+
+        if let Some(room_data) =
+            self.build_concurrent_working_room("동시 응답 중인 봇", palette, pane_entity.clone())
+        {
+            col = col.child(render_working_room(&room_data, palette));
+        } else if let Some(card_data) = working_card {
+            let pane_retry = pane_entity.clone();
+            let pane_toggle = pane_entity.clone();
+            let bot_id_retry = bot.bot_id.clone();
+            let bot_id_toggle = bot.bot_id.clone();
+            let callbacks = WorkingCardCallbacks {
+                on_stop: None,
+                on_retry: Some(Arc::new(move |cx| {
+                    let id = bot_id_retry.clone();
+                    pane_retry.update(cx, |this, cx| {
+                        this.retry_bot_working_turn(&id, cx);
+                    });
+                })),
+                on_toggle_details: Some(Arc::new(move |cx| {
+                    let id = bot_id_toggle.clone();
+                    pane_toggle.update(cx, |this, cx| {
+                        this.toggle_bot_working_details(&id, cx);
+                    });
+                })),
+                on_copy_command: Some(Arc::new(move |cmd, cx| {
+                    cx.write_to_clipboard(ClipboardItem::new_string(cmd));
+                })),
+            };
+            col = col.child(render_working_card(&card_data, &callbacks, palette, false));
+        }
+
+        let gate_blocked =
+            self.estop_active || self.host_mode != HostMode::Normal || self.busy;
+        for (ix, req) in qa_requests_for_bot(&self.qa_requests, &bot.bot_id)
+            .into_iter()
+            .take(3)
+            .enumerate()
+        {
+            col = col.child(self.render_bot_qa_card(
+                ("bots-inline-qa", ix),
+                req,
+                gate_blocked,
+                None,
+                palette,
+            ));
+        }
+        for (ix, card) in inline_confirm_cards.iter().take(3).enumerate() {
+            let on_decide_approve = self.callbacks.on_decide_bot_approval.clone();
+            let on_decide_deny = self.callbacks.on_decide_bot_approval.clone();
+            let on_open_confirm = self.callbacks.on_open_confirm.clone();
+            let approve_card = card.clone();
+            let deny_card = card.clone();
+            let dismiss_card_id = card.card_id.clone();
+            let pane_defer = pane_entity.clone();
+            let (action_bg, action_fg) = primary_action_style(palette, !gate_blocked);
+            let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
+            let question = format_bot_approval_prompt(card, runs);
+            col = col.child(
+                amber_rimmed_card(palette)
+                    .id(("bots-inline-confirm", ix))
+                    .flex_shrink_0()
+                    .w_full()
+                    .px(px(16.0))
+                    .pt(px(14.0))
+                    .pb(px(16.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(12.0))
+                    .child(
+                        div()
+                            .w_full()
+                            .flex_shrink_0()
+                            .flex()
+                            .items_start()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .text_size(px(13.0))
+                                    .text_color(rgb(palette.needs))
+                                    .flex_shrink_0()
+                                    .child("◉"),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(120.0))
+                                    .text_size(px(12.5))
+                                    .line_height(px(19.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(palette.fg))
+                                    .child(SelectableText::new(
+                                        make_block_id(ix, 4, 0),
+                                        StyledText::new(question),
+                                        self.text_selection.clone(),
+                                        self.focus_handle.clone(),
+                                        palette.mode,
+                                    )),
+                            ),
+                    )
+                    .child(render_approval_reason_callout(
+                        palette,
+                        explain_bot_approval_reason_ko(card),
+                    ))
+                    .child(
+                        div()
+                            .w_full()
+                            .flex_shrink_0()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .id(("bots-inline-confirm-approve", ix))
+                                    .h(px(32.0))
+                                    .flex_shrink_0()
+                                    .px(px(12.0))
+                                    .rounded(px(radius::MD))
+                                    .bg(action_bg)
+                                    .hover(|s| if gate_blocked { s } else { s.shadow(palette.lift_2()) })
+                                    .active(|s| if gate_blocked { s } else { s.shadow(palette.lift_1()) })
+                                    .shadow(palette.lift_1())
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_size(px(12.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(action_fg)
+                                    .whitespace_nowrap()
+                                    .cursor_pointer()
+                                    .on_click(move |_, _, _| {
+                                        if !gate_blocked {
+                                            on_decide_approve(approve_card.clone(), true);
+                                        }
+                                    })
+                                    .child("승인"),
+                            )
+                            .child(
+                                div()
+                                    .id(("bots-inline-confirm-deny", ix))
+                                    .h(px(32.0))
+                                    .flex_shrink_0()
+                                    .px(px(12.0))
+                                    .rounded(px(radius::MD))
+                                    .bg(danger_bg)
+                                    .hover(|s| if gate_blocked { s } else { s.shadow(palette.lift_2()) })
+                                    .border_1()
+                                    .border_color(danger_border)
+                                    .shadow(palette.lift_1())
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_size(px(12.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(danger_fg)
+                                    .whitespace_nowrap()
+                                    .cursor_pointer()
+                                    .on_click(move |_, _, _| {
+                                        if !gate_blocked {
+                                            on_decide_deny(deny_card.clone(), false);
+                                        }
+                                    })
+                                    .child("거절"),
+                            )
+                            .child(
+                                div()
+                                    .id(("bots-inline-confirm-open", ix))
+                                    .h(px(32.0))
+                                    .flex_shrink_0()
+                                    .px(px(12.0))
+                                    .rounded(px(radius::MD))
+                                    .bg(rgb(palette.s2))
+                                    .hover(|s| s.bg(rgb(palette.s3)).shadow(palette.lift_2()))
+                                    .active(|s| s.bg(rgb(palette.s2)).shadow(palette.lift_1()))
+                                    .border_1()
+                                    .border_color(rgba(palette.line2))
+                                    .shadow(palette.lift_1())
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_size(px(12.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(palette.fg2))
+                                    .whitespace_nowrap()
+                                    .cursor_pointer()
+                                    .on_click(move |_, _, _| on_open_confirm())
+                                    .child("확인에서 보기"),
+                            )
+                            .child(
+                                div()
+                                    .id(("bots-inline-confirm-defer", ix))
+                                    .h(px(32.0))
+                                    .flex_shrink_0()
+                                    .px(px(12.0))
+                                    .rounded(px(radius::MD))
+                                    .bg(rgb(palette.s2))
+                                    .hover(|s| s.bg(rgb(palette.s3)).shadow(palette.lift_2()))
+                                    .active(|s| s.bg(rgb(palette.s2)).shadow(palette.lift_1()))
+                                    .border_1()
+                                    .border_color(rgba(palette.line2))
+                                    .shadow(palette.lift_1())
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_size(px(12.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(palette.fg2))
+                                    .whitespace_nowrap()
+                                    .cursor_pointer()
+                                    .on_click(move |_, _, cx| {
+                                        let id = dismiss_card_id.clone();
+                                        pane_defer.update(cx, |this, cx| {
+                                            if !this
+                                                .dismissed_confirm_card_ids
+                                                .iter()
+                                                .any(|existing| existing == &id)
+                                            {
+                                                this.dismissed_confirm_card_ids.push(id);
+                                            }
+                                            cx.notify();
+                                        });
+                                    })
+                                    .child("나중에"),
+                            ),
+                    ),
+            );
+        }
+
+        let send_preview_cards: Vec<BotApprovalCard> = self
+            .approval_cards_by_bot
+            .get(&bot.bot_id)
+            .cloned()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|c| c.send_preview.is_some())
+            .collect();
+        let send_gate_blocked =
+            self.estop_active || self.host_mode != HostMode::Normal || self.busy;
+        for (ix, card) in send_preview_cards.into_iter().enumerate() {
+            if let Some(preview) = card.send_preview.clone() {
+                let on_approve = self.callbacks.on_approve_send_preview.clone();
+                let on_deny = self.callbacks.on_deny_bot_approval.clone();
+                let approve_card = card.clone();
+                let deny_card = card.clone();
+                let (action_bg, action_fg) = primary_action_style(palette, !send_gate_blocked);
+                let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
+                let sha_short =
+                    crate::ui_components::truncate_utf8_chars(&preview.payload_sha256, 12)
+                        .to_string();
+                let mut auth_card = div()
+                    .id(("bots-send-preview-card", ix))
+                    .relative()
+                    .flex_shrink_0()
+                    .w_full()
+                    .rounded(px(radius::XL))
+                    .bg(rgb(palette.s2))
+                    .border_1()
+                    .border_color(palette.authority_border())
+                    .shadow(palette.lift_2())
+                    .px(px(16.0))
+                    .py(px(14.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.0))
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .min_w(px(140.0))
+                                    .max_w_full()
+                                    .flex_1()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(
+                                        div().flex_shrink_0().child(icon_svg(
+                                            IconName::Shield,
+                                            13.0,
+                                            Hsla::from(rgb(palette.fg2)),
+                                        )),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w(px(100.0))
+                                            .truncate()
+                                            .text_size(px(11.0))
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(rgb(palette.fg))
+                                            .child("외부 전송 미리보기 (내용 보고 승인하기)"),
+                                    ),
+                            )
+                            .child(div().flex_shrink_0().child(status_pill(
+                                palette,
+                                "#",
+                                SharedString::from(sha_short),
+                                StatusTone::Refusal,
+                            ))),
+                    )
+                    .child(render_approval_reason_callout(
+                        palette,
+                        explain_bot_approval_reason_ko(&card),
+                    ))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.0))
+                            .text_size(px(11.5))
+                            .child(
+                                div()
+                                    .text_color(rgb(palette.fg2))
+                                    .child(format!(
+                                        "전송 대상: [{}] {}",
+                                        connector_kind_label(preview.kind),
+                                        preview.recipients_or_target.join(", ")
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .text_color(rgb(palette.fg3))
+                                    .child(format!(
+                                        "계정: {} · 첨부 {}건",
+                                        preview.account_label, preview.attachment_count
+                                    )),
+                            )
+                            .when_some(preview.subject.clone(), |d, subj| {
+                                d.child(
+                                    div()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(palette.fg))
+                                        .child(format!("제목: {subj}")),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .rounded(px(radius::MD))
+                            .bg(rgb(palette.sunk))
+                            .border_1()
+                            .border_color(rgba(palette.line))
+                            .px(px(12.0))
+                            .py(px(10.0))
+                            .text_size(px(12.0))
+                            .line_height(px(18.0))
+                            .text_color(rgb(palette.fg))
+                            .child(preview.body_preview.clone()),
+                    );
+
+                if send_gate_blocked {
+                    auth_card = auth_card.child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(danger_fg)
+                            .child("재개 대기 또는 전체 봇 멈춤 상태에서는 외부 발송을 승인할 수 없습니다."),
+                    );
+                }
+
+                auth_card = auth_card.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .id(("bots-send-approve-btn", ix))
+                                .h(px(32.0))
+                                .px(px(12.0))
+                                .rounded(px(radius::MD))
+                                .bg(action_bg)
+                                .text_size(px(12.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(action_fg)
+                                .flex()
+                                .items_center()
+                                .when(!send_gate_blocked, |d| {
+                                    d.cursor_pointer()
+                                        .on_click(move |_, _, _| on_approve(approve_card.clone()))
+                                })
+                                .when(send_gate_blocked, |d| d.opacity(0.45))
+                                .child("승인 후 발송"),
+                        )
+                        .child(
+                            div()
+                                .id(("bots-send-deny-btn", ix))
+                                .h(px(32.0))
+                                .px(px(12.0))
+                                .rounded(px(radius::MD))
+                                .bg(danger_bg)
+                                .border_1()
+                                .border_color(danger_border)
+                                .text_size(px(12.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(danger_fg)
+                                .flex()
+                                .items_center()
+                                .when(!send_gate_blocked, |d| {
+                                    d.cursor_pointer()
+                                        .on_click(move |_, _, _| on_deny(deny_card.clone()))
+                                })
+                                .when(send_gate_blocked, |d| d.opacity(0.45))
+                                .child("거절"),
+                        ),
+                );
+                col = col.child(auth_card);
+            }
+        }
+        col
+    }
+
+    fn render_room_message_card_item(
+        &self,
+        room: &RoomSummary,
+        messages: &[RoomMessage],
+        ix: usize,
+        msg: &RoomMessage,
+        palette: &'static ThemePalette,
+        pane_entity: Entity<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let terminal = room_is_terminal(room);
+        let gate_blocked = self.estop_active || self.host_mode != HostMode::Normal || self.busy;
+        let disabled = !self.connected || gate_blocked || terminal;
+        let scoped_mentions = scope_mention_candidates_for_room(&self.mention_candidates, Some(room));
+        let scoped_mention_names: Vec<&str> =
+            scoped_mentions.iter().map(|c| c.mention_name()).collect();
+        let link_open_loopback = Some(self.callbacks.on_open_loopback_url.clone());
+        let link_workspace_root = self.workspace_root.clone();
+        let room_link_handler: SelectableLinkClickHandler = Arc::new(move |target, _window, cx| {
+            open_safe_markdown_link(
+                target,
+                link_workspace_root.as_deref(),
+                link_open_loopback.as_ref(),
+                cx,
+            );
+        });
+
+        let is_user = msg.is_user_sender();
+        let sender_bot = msg
+            .sender_bot_id
+            .as_deref()
+            .and_then(|bot_id| self.bots.iter().find(|b| b.bot_id == bot_id));
+        let sender_label = if is_user {
+            "나".to_string()
+        } else if let Some(bot_id) = msg.sender_bot_id.as_deref() {
+            sender_bot
+                .map(|b| display_bot_title(b).to_string())
+                .unwrap_or_else(|| bot_id.to_string())
+        } else {
+            "봇".to_string()
+        };
+
+        let card_bg = if is_user { palette.s2 } else { palette.s1 };
+        let mut meta_row = div()
+            .w_full()
+            .min_w(px(120.0))
+            .flex()
+            .items_center()
+            .flex_wrap()
+            .gap(px(6.0));
+        if !is_user {
+            let bot_key = msg.sender_bot_id.as_deref().unwrap_or("bot");
+            let avatar = resolve_bot_avatar(
+                sender_bot.and_then(|b| b.avatar_seed.as_deref()),
+                bot_key,
+                palette.agents.len(),
+            );
+            meta_row = meta_row.child(render_resolved_bot_avatar(
+                &avatar,
+                palette,
+                None,
+                18.0,
+                card_bg,
+            ));
+        }
+        meta_row = meta_row.child(
+            div()
+                .flex_shrink_0()
+                .whitespace_nowrap()
+                .text_size(px(12.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(if is_user {
+                    rgb(palette.ember)
+                } else {
+                    rgb(palette.fg)
+                })
+                .child(sender_label.clone()),
+        );
+        if !is_user {
+            let model_badge = format_bot_model_badge(
+                &self.registry,
+                msg.provider.as_deref(),
+                msg.model.as_deref(),
+            )
+            .or_else(|| {
+                msg.sender_bot_id
+                    .as_deref()
+                    .and_then(|id| self.bot_model_badge(id))
+            });
+            if let Some(badge) = model_badge {
+                meta_row = meta_row.child(render_bot_model_badge(&badge, palette));
+            }
+        }
+        let handoff_chip = msg.handoff_to.as_deref().map(|handoff_id| {
+            let target_title = self
+                .bots
+                .iter()
+                .find(|b| b.bot_id == handoff_id)
+                .map(|b| display_bot_title(b).to_string())
+                .unwrap_or_else(|| handoff_id.to_string());
+            format_room_handoff_chip_label(
+                &sender_label,
+                &target_title,
+                msg.handoff_summary.as_deref(),
+                msg.hop,
+                room.effective_max_hops(),
+            )
+        });
+        if let Some(chip_label) = handoff_chip.as_ref() {
+            meta_row = meta_row.child(status_pill(
+                palette,
+                "⇄",
+                chip_label.clone(),
+                StatusTone::Running,
+            ));
+        } else if let Some(hop) = msg.hop {
+            meta_row = meta_row.child(status_pill(
+                palette,
+                "#",
+                format!("단계 {hop}/{}", room.effective_max_hops()),
+                StatusTone::Idle,
+            ));
+        }
+        if msg.status.as_deref() == Some("failed") {
+            meta_row = meta_row.child(status_pill(
+                palette,
+                "!",
+                "실행 실패",
+                StatusTone::Failed,
+            ));
+        }
+
+        let has_later_user_message = messages
+            .get(ix + 1..)
+            .is_some_and(|rest| rest.iter().any(RoomMessage::is_user_sender));
+        let has_mentions = is_user
+            && parse_mention_segments(&msg.content, &scoped_mention_names)
+                .iter()
+                .any(|seg| matches!(seg, MentionSegment::Mention(_)));
+        let body_elem = if has_mentions {
+            render_user_message_with_mentions(&msg.content, &scoped_mentions, palette)
+                .into_any_element()
+        } else if is_user {
+            render_selectable_markdown_blocks(&SelectableMarkdownParams {
+                card_ix: ix,
+                section: 2,
+                content: &msg.content,
+                palette,
+                base_color: rgb(palette.fg),
+                code_bg: rgb(palette.s3),
+                selection: self.text_selection.clone(),
+                focus_handle: self.focus_handle.clone(),
+                on_click_link: Some(room_link_handler.clone()),
+            })
+            .into_any_element()
+        } else {
+            let room_md_params = RoomAssistantMarkdownParams {
+                card_ix: ix,
+                section: 2,
+                room_id: Some(room.room_id.as_str()),
+                room_turn_seq: Some(room.turn_seq),
+                bot_id: msg.sender_bot_id.as_deref().unwrap_or(&room.room_id),
+                bot_title: &sender_label,
+                message_id: &msg.message_id,
+                is_streaming_msg: false,
+                has_later_user_message,
+                can_submit_a2ui: !disabled,
+                content: &msg.content,
+                palette,
+                base_color: rgb(palette.fg),
+                code_bg: rgb(palette.s2),
+                selection: self.text_selection.clone(),
+                focus_handle: self.focus_handle.clone(),
+                submitted_a2ui_labels: &self.submitted_inline_a2ui_labels,
+                toggle_overrides: &self.inline_a2ui_toggle_overrides,
+                a2ui_tx: &self.inline_a2ui_tx,
+                streaming_md_cache: &self.streaming_md_cache,
+                on_click_link: Some(room_link_handler),
+            };
+            render_assistant_markdown_blocks_with_params(&room_md_params).into_any_element()
+        };
+
+        let room_media = extract_chat_media_references(&msg.content);
+        let mut room_card = div()
+            .flex_shrink_0()
+            .w_full()
+            .max_w_full()
+            .px(px(16.0))
+            .py(px(12.0))
+            .rounded(px(radius::LG))
+            .bg(rgb(card_bg))
+            .border_1()
+            .border_color(rgba(palette.line))
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            .when_some((!is_user).then(|| self.layout_probe.clone()).flatten(), |el, probe| {
+                el.on_children_prepainted(move |children, _, _| {
+                    if let Ok(mut map) = probe.lock()
+                        && let Some(b) = children.first().copied()
+                    {
+                        map.insert("bots-room-msg-meta", b);
+                    }
+                })
+            })
+            .id(("room-msg", ix))
+            .child(meta_row);
+
+        if handoff_chip.is_none()
+            && let Some(summary) = msg
+                .handoff_summary
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        {
+            room_card = room_card.child(
+                div()
+                    .w_full()
+                    .min_w(px(120.0))
+                    .px(px(9.0))
+                    .py(px(4.5))
+                    .rounded(px(radius::SM))
+                    .bg(rgb(palette.s2))
+                    .border_1()
+                    .border_color(rgba(palette.line))
+                    .text_size(px(11.5))
+                    .text_color(rgb(palette.fg2))
+                    .when_some((!is_user).then(|| self.layout_probe.clone()).flatten(), |el, probe| {
+                        el.on_children_prepainted(move |children, _, _| {
+                            if let Ok(mut map) = probe.lock()
+                                && let Some(b) = children.first().copied()
+                            {
+                                map.insert("bots-room-msg-summary", b);
+                            }
+                        })
+                    })
+                    .child(format!("요약 · {summary}")),
+            );
+        }
+
+        room_card = room_card.child(
+            div()
+                .w_full()
+                .min_w(px(120.0))
+                .max_w_full()
+                .flex()
+                .flex_col()
+                .text_size(px(13.0))
+                .line_height(px(19.0))
+                .text_color(rgb(palette.fg))
+                .when_some((!is_user).then(|| self.layout_probe.clone()).flatten(), |el, probe| {
+                    el.on_children_prepainted(move |children, _, _| {
+                        if let Ok(mut map) = probe.lock()
+                            && let Some(b) = children.first().copied()
+                        {
+                            map.insert("bots-room-msg-text", b);
+                        }
+                    })
+                })
+                .child(body_elem),
+        );
+        if !room_media.images.is_empty() {
+            room_card = room_card.child(render_chat_image_gallery(
+                "bots-room-img-card",
+                ix,
+                &room_media.images,
+                palette,
+                Some(self.callbacks.on_open_image_preview.clone()),
+            ));
+        }
+        if !room_media.loopback_urls.is_empty() {
+            room_card = room_card.child(render_chat_loopback_links(
+                "bots-room-loopback-link",
+                ix,
+                &room_media.loopback_urls,
+                palette,
+                Some(self.callbacks.on_open_loopback_url.clone()),
+            ));
+        }
+        let room_subagent_items: Vec<BotSubagentActivityItem> = msg
+            .tool_events
+            .iter()
+            .filter_map(|val| parse_subagent_tool_event_value(&self.registry, val))
+            .collect();
+        if let Some(sub_strip) =
+            render_bot_subagent_event_strip(&self.registry, &room_subagent_items, palette)
+        {
+            room_card = room_card.child(sub_strip);
+        }
+        let room_tool_payloads: Vec<BotChatToolEventPayload> = msg
+            .tool_events
+            .iter()
+            .filter(|val| parse_subagent_tool_event_value(&self.registry, val).is_none())
+            .filter_map(|val| serde_json::from_value::<BotChatToolEventPayload>(val.clone()).ok())
+            .collect();
+        let room_activity_items =
+            collect_bot_activity_pill_items(&self.registry, &room_tool_payloads);
+        if let Some(strip) = render_bot_activity_pill_strip(&room_activity_items, palette) {
+            room_card = room_card.child(strip);
+        }
+        if let Some((blob_id, preview_text)) = extract_tool_output_blob_ref(
+            msg.tool_output_blob_id.as_deref(),
+            msg.truncated,
+            &msg.tool_events,
+        ) {
+            let blob_id_owned = blob_id.clone();
+            let pane_for_blob = pane_entity;
+            room_card = room_card.child(render_tool_output_blob_card(
+                ("room-tool-blob", ix),
+                &preview_text,
+                self.tool_output_blobs.get(&blob_id),
+                palette,
+                move |cx| {
+                    let id = blob_id_owned.clone();
+                    pane_for_blob.update(cx, |this, cx| {
+                        this.request_or_toggle_tool_output_blob(id, cx);
+                    });
+                },
+            ));
+        }
+        room_card
+    }
+
+    fn render_room_tail_section(
+        &self,
+        room: &RoomSummary,
+        messages: &[RoomMessage],
+        palette: &'static ThemePalette,
+        pane_entity: Entity<Self>,
+    ) -> gpui::Div {
+        let gate_blocked = self.estop_active || self.host_mode != HostMode::Normal || self.busy;
+        let can_interact_cards = self.connected && !gate_blocked;
+        let (_, _, danger_border) = danger_pill_colors(palette);
+        let room_qas = qa_requests_for_room(&self.qa_requests, room);
+        let link_open_loopback = Some(self.callbacks.on_open_loopback_url.clone());
+        let link_workspace_root = self.workspace_root.clone();
+        let room_link_handler: SelectableLinkClickHandler = Arc::new(move |target, _window, cx| {
+            open_safe_markdown_link(
+                target,
+                link_workspace_root.as_deref(),
+                link_open_loopback.as_ref(),
+                cx,
+            );
+        });
+
+        let mut col = div().w_full().flex().flex_col().gap(px(12.0));
+        if messages.is_empty() && room_qas.is_empty() && room.owner_cards.is_empty() {
+            col = col.child(
+                div()
+                    .w_full()
+                    .p(px(20.0))
+                    .rounded(px(radius::LG))
+                    .bg(rgb(palette.s1))
+                    .border_1()
+                    .border_color(rgba(palette.line))
+                    .text_size(px(13.0))
+                    .text_color(rgb(palette.fg3))
+                    .child("그룹 대화가 시작되었습니다. 아래에 지시나 안건을 보내 첫 턴을 시작해 보세요."),
+            );
+        }
+
+        if let Some(working_room) = self.build_active_room_working_card(room, palette) {
+            col = col.child(crate::working_card::render_working_room_observed(
+                &working_room,
+                palette,
+                self.layout_probe.clone(),
+            ));
+        }
+
+        let now_epoch_ms = chrono::Utc::now().timestamp_millis();
+        let has_halted_card = room
+            .owner_cards
+            .iter()
+            .any(|c| matches!(c.kind.as_str(), "halted_loop" | "halted_budget"));
+
+        for (card_ix, owner_card) in room.owner_cards.iter().enumerate() {
+            let bot_title = owner_card
+                .bot_id
+                .as_deref()
+                .and_then(|bid| self.bots.iter().find(|b| b.bot_id == bid))
+                .map(|b| display_bot_title(b).to_string())
+                .or_else(|| owner_card.bot_id.clone())
+                .unwrap_or_else(|| room.name.clone());
+
+            match owner_card.kind.as_str() {
+                "ask_owner" => {
+                    let question = owner_card
+                        .prompt
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| {
+                            let r = owner_card.reason.trim();
+                            (!r.is_empty()).then_some(r)
+                        })
+                        .unwrap_or("확인이 필요한 질문이 있습니다. 아래 입력창에 답변해 주세요.");
+                    let card_el = amber_rimmed_card(palette)
+                        .id(("room-owner-ask", card_ix))
+                        .w_full()
+                        .px(px(16.0))
+                        .py(px(12.0))
+                        .flex()
+                        .flex_col()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .w_full()
+                                .flex()
+                                .items_center()
+                                .flex_wrap()
+                                .gap(px(8.0))
+                                .child(status_pill(palette, "?", "확인 필요", StatusTone::Needs))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(120.0))
+                                        .text_size(px(12.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(palette.fg))
+                                        .child(format!("{bot_title}의 확인 요청")),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .min_w(px(120.0))
+                                .text_size(px(13.0))
+                                .line_height(px(19.0))
+                                .text_color(rgb(palette.fg))
+                                .child(render_selectable_markdown_blocks(
+                                    &SelectableMarkdownParams {
+                                        card_ix: messages.len() + card_ix,
+                                        section: 3,
+                                        content: question,
+                                        palette,
+                                        base_color: rgb(palette.fg),
+                                        code_bg: rgb(palette.s2),
+                                        selection: self.text_selection.clone(),
+                                        focus_handle: self.focus_handle.clone(),
+                                        on_click_link: Some(room_link_handler.clone()),
+                                    },
+                                )),
+                        );
+                    col = col.child(card_el);
+                }
+                "halted_loop" | "halted_budget" => {
+                    let is_budget = owner_card.kind == "halted_budget";
+                    let badge_label = if is_budget { "한도 멈춤" } else { "반복 멈춤" };
+                    let detail = owner_card
+                        .prompt
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| {
+                            let r = owner_card.reason.trim();
+                            (!r.is_empty()).then_some(r)
+                        })
+                        .unwrap_or(if is_budget {
+                            "토큰 한도에 도달해 일시 멈췄습니다."
+                        } else {
+                            "반복 흐름 보호를 위해 일시 멈췄습니다."
+                        });
+                    let (resume_bg, resume_fg) = primary_action_style(palette, can_interact_cards);
+                    let room_for_resume = room.clone();
+                    let pane_resume = pane_entity.clone();
+                    let halt_card = div()
+                        .id(("room-owner-halted", card_ix))
+                        .flex_shrink_0()
+                        .w_full()
+                        .px(px(16.0))
+                        .py(px(12.0))
+                        .rounded(px(radius::LG))
+                        .bg(rgb(palette.s1))
+                        .border_1()
+                        .border_color(danger_border)
+                        .flex()
+                        .flex_col()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .w_full()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .flex_wrap()
+                                .gap(px(8.0))
+                                .child(status_pill(palette, "⊘", badge_label, StatusTone::Failed))
+                                .child(
+                                    div()
+                                        .id(("room-owner-resume-btn", card_ix))
+                                        .flex_shrink_0()
+                                        .whitespace_nowrap()
+                                        .px(px(12.0))
+                                        .py(px(5.5))
+                                        .rounded(px(radius::MD))
+                                        .bg(resume_bg)
+                                        .text_size(px(12.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(resume_fg)
+                                        .when(can_interact_cards, |d| {
+                                            d.cursor_pointer().on_click(move |_, _, cx| {
+                                                let target_room = room_for_resume.clone();
+                                                pane_resume.update(cx, |this, cx| {
+                                                    this.resume_halted_room(&target_room, cx);
+                                                });
+                                            })
+                                        })
+                                        .child("다시 이어서 실행"),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .min_w(px(120.0))
+                                .text_size(px(12.5))
+                                .line_height(px(18.5))
+                                .text_color(rgb(palette.fg2))
+                                .child(detail.to_string()),
+                        );
+                    col = col.child(halt_card);
+                }
+                "action_proposal" => {
+                    let tx = self.inline_a2ui_tx.clone();
+                    let on_select: RoomActionProposalClickHandler = Arc::new(move |click| {
+                        let _ = tx.try_send(BotInlineA2UiAction::CommitRoomActionCard(click));
+                    });
+                    let proposal_ctx = RoomActionProposalRenderCtx {
+                        card_ix,
+                        bot_name: &bot_title,
+                        now_ms: now_epoch_ms,
+                        in_flight: self.committing_room_card_ids.contains(&owner_card.card_id),
+                        enabled: can_interact_cards,
+                        palette,
+                        on_select: Some(on_select),
+                    };
+                    col = col.child(render_room_action_proposal_card(owner_card, &proposal_ctx));
+                }
+                _ => {}
+            }
+        }
+
+        if room.is_halted_resumable() && !has_halted_card {
+            let badge_label = if room.is_halted_budget() {
+                "한도 멈춤"
+            } else {
+                "반복 멈춤"
+            };
+            let (resume_bg, resume_fg) = primary_action_style(palette, can_interact_cards);
+            let room_for_resume = room.clone();
+            let pane_resume = pane_entity;
+            col = col.child(
+                div()
+                    .id("room-halted-fallback-resume")
+                    .flex_shrink_0()
+                    .w_full()
+                    .px(px(16.0))
+                    .py(px(12.0))
+                    .rounded(px(radius::LG))
+                    .bg(rgb(palette.s1))
+                    .border_1()
+                    .border_color(danger_border)
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .flex_wrap()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(160.0))
+                            .flex()
+                            .items_center()
+                            .flex_wrap()
+                            .gap(px(8.0))
+                            .child(status_pill(palette, "⊘", badge_label, StatusTone::Failed))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(120.0))
+                                    .text_size(px(12.5))
+                                    .text_color(rgb(palette.fg2))
+                                    .child(
+                                        room.halt_reason
+                                            .as_deref()
+                                            .map(str::trim)
+                                            .filter(|s| !s.is_empty())
+                                            .unwrap_or("대화가 일시 멈췄습니다. 원하면 이어서 실행할 수 있습니다.")
+                                            .to_string(),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("room-halted-fallback-resume-btn")
+                            .flex_shrink_0()
+                            .whitespace_nowrap()
+                            .px(px(12.0))
+                            .py(px(5.5))
+                            .rounded(px(radius::MD))
+                            .bg(resume_bg)
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(resume_fg)
+                            .when(can_interact_cards, |d| {
+                                d.cursor_pointer().on_click(move |_, _, cx| {
+                                    let target_room = room_for_resume.clone();
+                                    pane_resume.update(cx, |this, cx| {
+                                        this.resume_halted_room(&target_room, cx);
+                                    });
+                                })
+                            })
+                            .child("다시 이어서 실행"),
+                    ),
+            );
+        }
+
+        for (ix, req) in room_qas.iter().enumerate() {
+            col = col.child(self.render_bot_qa_card(
+                ("room-inline-qa", ix),
+                req,
+                gate_blocked,
+                Some((room.hop_count, room.effective_max_hops())),
+                palette,
+            ));
+        }
+
+        col
     }
 
     fn render_room_workspace(
@@ -7062,9 +9356,16 @@ impl BotsPane {
             state_upper.as_str(),
             "HALTED_LOOP" | "HALTED" | "HALTED_BUDGET" | "STOPPED" | "PAUSED" | "ESTOPPED"
         );
+        let is_awaiting_owner = room.is_awaiting_owner()
+            || room
+                .owner_cards
+                .iter()
+                .any(|c| c.kind == "ask_owner" && c.is_pending());
         let is_archived = state_upper == "ARCHIVED";
         let room_status_tone = if is_room_stopped {
             StatusTone::Failed
+        } else if is_awaiting_owner {
+            StatusTone::Needs
         } else if is_archived {
             StatusTone::Idle
         } else {
@@ -7108,8 +9409,22 @@ impl BotsPane {
             header_badges = header_badges.child(status_pill(
                 palette,
                 "⊘",
-                "HALTED_LOOP · 반복 멈춤",
+                "반복 멈춤",
                 StatusTone::Failed,
+            ));
+        } else if room.is_halted_budget() {
+            header_badges = header_badges.child(status_pill(
+                palette,
+                "⊘",
+                "한도 멈춤",
+                StatusTone::Failed,
+            ));
+        } else if is_awaiting_owner {
+            header_badges = header_badges.child(status_pill(
+                palette,
+                "?",
+                "확인 대기",
+                StatusTone::Needs,
             ));
         } else if is_completed {
             header_badges = header_badges.child(status_pill(
@@ -7124,6 +9439,18 @@ impl BotsPane {
                 "▣",
                 room.state.clone(),
                 room_status_tone,
+            ));
+        }
+
+        if let Some((budget_label, budget_tone)) = format_room_token_budget_pill(
+            room.active_chain_tokens_used,
+            room.active_chain_token_budget,
+        ) {
+            header_badges = header_badges.child(status_pill(
+                palette,
+                "◎",
+                budget_label,
+                budget_tone,
             ));
         }
 
@@ -7337,6 +9664,8 @@ impl BotsPane {
             if is_turn_owner {
                 pill = pill.child(
                     div()
+                        .flex_shrink_0()
+                        .whitespace_nowrap()
                         .text_size(px(10.5))
                         .text_color(rgb(if is_speaking {
                             palette.running
@@ -7344,6 +9673,33 @@ impl BotsPane {
                             palette.ember
                         }))
                         .child(if is_speaking { "응답 중" } else { "차례" }),
+                );
+            }
+            if is_speaking && self.connected {
+                let stop_room_id = room.room_id.clone();
+                let stop_bot_id = bot_id.clone();
+                pill = pill.child(
+                    div()
+                        .id(("room-member-stop-btn", idx))
+                        .flex_shrink_0()
+                        .whitespace_nowrap()
+                        .px(px(6.0))
+                        .py(px(1.5))
+                        .rounded(px(radius::PILL))
+                        .bg(danger_bg)
+                        .border_1()
+                        .border_color(danger_border)
+                        .text_size(px(10.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(danger_fg)
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, _, _| {
+                            this.dispatch_halt_room(
+                                stop_room_id.clone(),
+                                Some(stop_bot_id.clone()),
+                            );
+                        }))
+                        .child("멈춤"),
                 );
             }
             member_pills = member_pills.child(pill);
@@ -7585,312 +9941,159 @@ impl BotsPane {
             },
         );
 
-        let mut feed_inner = div()
+        let paging = self
+            .room_paging_by_room
+            .get(&room.room_id)
+            .cloned()
+            .unwrap_or_default();
+        let has_load_older = paging.has_more || paging.loading_older;
+        let preamble_count = usize::from(has_load_older);
+        let msg_count = messages.len();
+        let tail_row_ix = preamble_count + msg_count;
+        let total_rows = tail_row_ix + 1;
+        sync_virtual_list_structure(
+            &self.room_list_state,
+            &self.room_list_preamble_count,
+            preamble_count,
+            total_rows,
+        );
+
+        let room_id_for_list = room.room_id.clone();
+        let room_id_for_wheel = room.room_id.clone();
+        let pane_for_list = cx.entity().clone();
+        let pane_for_anchor = cx.entity().clone();
+        let feed = div()
+            .on_children_prepainted(move |_, _, cx| {
+                let adjust = {
+                    let pane = pane_for_anchor.read(cx);
+                    let pending = pane.room_pending_anchor.borrow_mut().take();
+                    pending.and_then(|(target_ix, desired_y)| {
+                        let bounds = pane.room_list_state.bounds_for_item(target_ix)?;
+                        let viewport_top = pane.room_list_state.viewport_bounds().origin.y;
+                        let actual_y = bounds.origin.y - viewport_top;
+                        let delta = actual_y - desired_y;
+                        if delta.abs() > px(0.5) {
+                            pane.room_list_state.scroll_by(delta);
+                            Some(())
+                        } else {
+                            None
+                        }
+                    })
+                };
+                if adjust.is_some() {
+                    let pane_refresh = pane_for_anchor.clone();
+                    cx.defer(move |cx| {
+                        pane_refresh.update(cx, |_, cx| cx.notify());
+                    });
+                }
+            })
+            .id("room-feed-scroll")
+            .flex_1()
+            .min_h_0()
             .w_full()
-            .max_w(px(THREAD_READING_MAX_WIDTH_PX))
-            .min_w_0()
-            .flex_shrink_0()
             .flex()
             .flex_col()
-            .gap(px(12.0))
-            .when_some(self.layout_probe.clone(), |el, probe| {
-                el.on_children_prepainted(move |children, _, _| {
-                    if let Ok(mut map) = probe.lock() {
-                        if let Some(b) = children.first().copied() {
-                            map.insert("bots-room-msg-first", b);
-                        }
-                        if let Some(b) = children.get(1).copied() {
-                            map.insert("bots-room-msg-card", b);
-                        }
-                    }
-                })
-            });
-
-        if messages.is_empty() && room_qas.is_empty() {
-            feed_inner = feed_inner.child(
-                div()
-                    .w_full()
-                    .p(px(20.0))
-                    .rounded(px(radius::LG))
-                    .bg(rgb(palette.s1))
-                    .border_1()
-                    .border_color(rgba(palette.line))
-                    .text_size(px(13.0))
-                    .text_color(rgb(palette.fg3))
-                    .child("그룹 대화가 시작되었습니다. 아래에 지시나 안건을 보내 첫 턴을 시작해 보세요."),
-            );
-        }
-
-        let scoped_mentions = scope_mention_candidates_for_room(&self.mention_candidates, Some(room));
-        let scoped_mention_names: Vec<&str> =
-            scoped_mentions.iter().map(|c| c.mention_name()).collect();
-
-        for (ix, msg) in messages.iter().enumerate() {
-            let is_user = msg.is_user_sender();
-            let sender_bot = msg
-                .sender_bot_id
-                .as_deref()
-                .and_then(|bot_id| self.bots.iter().find(|b| b.bot_id == bot_id));
-            let sender_label = if is_user {
-                "나".to_string()
-            } else if let Some(bot_id) = msg.sender_bot_id.as_deref() {
-                sender_bot
-                    .map(|b| display_bot_title(b).to_string())
-                    .unwrap_or_else(|| bot_id.to_string())
-            } else {
-                "봇".to_string()
-            };
-
-            let card_bg = if is_user { palette.s2 } else { palette.s1 };
-            let mut meta_row = div()
-                .w_full()
-                .min_w_0()
-                .flex()
-                .items_center()
-                .flex_wrap()
-                .gap(px(6.0));
-            if !is_user {
-                let bot_key = msg.sender_bot_id.as_deref().unwrap_or("bot");
-                let avatar = resolve_bot_avatar(
-                    sender_bot.and_then(|b| b.avatar_seed.as_deref()),
-                    bot_key,
-                    palette.agents.len(),
-                );
-                meta_row = meta_row.child(render_resolved_bot_avatar(
-                    &avatar,
-                    palette,
-                    None,
-                    18.0,
-                    card_bg,
-                ));
-            }
-            meta_row = meta_row.child(
-                div()
-                    .flex_shrink_0()
-                    .whitespace_nowrap()
-                    .text_size(px(12.0))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(if is_user {
-                        rgb(palette.ember)
-                    } else {
-                        rgb(palette.fg)
-                    })
-                    .child(sender_label),
-            );
-            if !is_user {
-                let model_badge = format_bot_model_badge(
-                    &self.registry,
-                    msg.provider.as_deref(),
-                    msg.model.as_deref(),
-                )
-                .or_else(|| {
-                    msg.sender_bot_id
-                        .as_deref()
-                        .and_then(|id| self.bot_model_badge(id))
-                });
-                if let Some(badge) = model_badge {
-                    meta_row = meta_row.child(render_bot_model_badge(&badge, palette));
+            .on_scroll_wheel(cx.listener(move |this, event: &ScrollWheelEvent, _, cx| {
+                let delta_y = event.delta.pixel_delta(px(24.0)).y;
+                if delta_y > px(0.0) && this.room_list_state.logical_scroll_top().item_ix <= 2 {
+                    this.request_load_older_room_messages(&room_id_for_wheel, cx);
                 }
-            }
-            if let Some(hop) = msg.hop {
-                meta_row = meta_row.child(status_pill(
-                    palette,
-                    "#",
-                    format!("hop {hop}"),
-                    StatusTone::Idle,
-                ));
-            }
-            if let Some(handoff_id) = msg.handoff_to.as_deref() {
-                let target_title = self
-                    .bots
-                    .iter()
-                    .find(|b| b.bot_id == handoff_id)
-                    .map(|b| display_bot_title(b).to_string())
-                    .unwrap_or_else(|| handoff_id.to_string());
-                meta_row = meta_row.child(status_pill(
-                    palette,
-                    "→",
-                    format!("넘김: {target_title}"),
-                    StatusTone::Running,
-                ));
-            }
-            if msg.status.as_deref() == Some("failed") {
-                meta_row = meta_row.child(status_pill(
-                    palette,
-                    "!",
-                    "실행 실패",
-                    StatusTone::Failed,
-                ));
-            }
-
-            let has_mentions = is_user
-                && parse_mention_segments(&msg.content, &scoped_mention_names)
-                    .iter()
-                    .any(|seg| matches!(seg, MentionSegment::Mention(_)));
-            let body_elem = if has_mentions {
-                render_user_message_with_mentions(&msg.content, &scoped_mentions, palette)
-                    .into_any_element()
-            } else {
-                render_selectable_markdown_blocks(
-                    ix,
-                    5,
-                    &msg.content,
-                    palette,
-                    rgb(palette.fg),
-                    rgb(palette.s2),
-                    self.text_selection.clone(),
-                    self.focus_handle.clone(),
-                )
-                .into_any_element()
-            };
-
-            let room_media = extract_chat_media_references(&msg.content);
-            let mut room_card = div()
-                .flex_shrink_0()
-                .w_full()
-                .min_w_0()
-                .max_w_full()
-                .px(px(16.0))
-                .py(px(12.0))
-                .rounded(px(radius::LG))
-                .bg(rgb(card_bg))
-                .border_1()
-                .border_color(rgba(palette.line))
-                .flex()
-                .flex_col()
-                .gap(px(6.0))
-                .when_some((!is_user).then(|| self.layout_probe.clone()).flatten(), |el, probe| {
-                    el.on_children_prepainted(move |children, _, _| {
-                        if let Ok(mut map) = probe.lock()
-                            && let Some(b) = children.first().copied()
+            }))
+            .child(
+                list(self.room_list_state.clone(), move |row_ix, _window, cx| {
+                    let pane = pane_for_list.read(cx);
+                    let row_palette = ThemePalette::for_mode(pane.theme_mode);
+                    if has_load_older && row_ix == 0 {
+                        let loading = pane
+                            .room_paging_by_room
+                            .get(&room_id_for_list)
+                            .is_some_and(|p| p.loading_older);
+                        let pane_click = pane_for_list.clone();
+                        let rid_click = room_id_for_list.clone();
+                        return centered_bots_feed_row(
+                            render_load_older_messages_row(
+                                "room-load-older-btn",
+                                loading,
+                                row_palette,
+                                move |cx| {
+                                    let rid = rid_click.clone();
+                                    pane_click.update(cx, |this, cx| {
+                                        this.request_load_older_room_messages(&rid, cx);
+                                    });
+                                },
+                            )
+                            .into_any_element(),
+                        )
+                        .pt(px(12.0))
+                        .pb(px(6.0))
+                        .into_any_element();
+                    }
+                    if row_ix >= preamble_count && row_ix < tail_row_ix {
+                        let msg_ix = row_ix - preamble_count;
+                        if let Some((active_room, active_msgs)) = pane.active_room_and_messages_ref()
+                            && active_room.room_id == room_id_for_list
+                            && let Some(msg) = active_msgs.get(msg_ix)
                         {
-                            map.insert("bots-room-msg-meta", b);
-                        }
-                    })
-                })
-                .id(("room-msg", ix))
-                .child(meta_row);
-
-            if let Some(summary) = msg
-                .handoff_summary
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                room_card = room_card.child(
-                    div()
-                        .w_full()
-                        .min_w_0()
-                        .px(px(9.0))
-                        .py(px(4.5))
-                        .rounded(px(radius::SM))
-                        .bg(rgb(palette.s2))
-                        .border_1()
-                        .border_color(rgba(palette.line))
-                        .text_size(px(11.5))
-                        .text_color(rgb(palette.fg2))
-                        .when_some((!is_user).then(|| self.layout_probe.clone()).flatten(), |el, probe| {
-                            el.on_children_prepainted(move |children, _, _| {
-                                if let Ok(mut map) = probe.lock()
-                                    && let Some(b) = children.first().copied()
-                                {
-                                    map.insert("bots-room-msg-summary", b);
-                                }
-                            })
-                        })
-                        .child(format!("요약 · {summary}")),
-                );
-            }
-
-            room_card = room_card.child(
-                div()
-                    .w_full()
-                    .min_w_0()
-                    .max_w_full()
-                    .flex()
-                    .flex_col()
-                    .text_size(px(13.0))
-                    .line_height(px(19.0))
-                    .text_color(rgb(palette.fg))
-                    .when_some((!is_user).then(|| self.layout_probe.clone()).flatten(), |el, probe| {
-                        el.on_children_prepainted(move |children, _, _| {
-                            if let Ok(mut map) = probe.lock()
-                                && let Some(b) = children.first().copied()
+                            let room_card = pane.render_room_message_card_item(
+                                active_room,
+                                active_msgs,
+                                msg_ix,
+                                msg,
+                                row_palette,
+                                pane_for_list.clone(),
+                            );
+                            let probe_key = if msg_ix == 0 {
+                                Some("bots-room-msg-first")
+                            } else if msg_ix == 1
+                                || (msg_ix + 1 == active_msgs.len() && !msg.is_user_sender())
                             {
-                                map.insert("bots-room-msg-text", b);
-                            }
-                        })
-                    })
-                    .child(body_elem),
+                                Some("bots-room-msg-card")
+                            } else {
+                                None
+                            };
+                            let row_content = div()
+                                .w_full()
+                                .when_some(
+                                    probe_key.and_then(|key| {
+                                        pane.layout_probe.clone().map(|probe| (key, probe))
+                                    }),
+                                    |el, (key, probe)| {
+                                        el.on_children_prepainted(move |children, _, _| {
+                                            if let Ok(mut map) = probe.lock()
+                                                && let Some(b) = children.first().copied()
+                                            {
+                                                map.insert(key, b);
+                                            }
+                                        })
+                                    },
+                                )
+                                .child(room_card);
+                            return centered_bots_feed_row(row_content.into_any_element())
+                                .py(px(6.0))
+                                .into_any_element();
+                        }
+                        return div().into_any_element();
+                    }
+                    if let Some((active_room, active_msgs)) = pane.active_room_and_messages_ref()
+                        && active_room.room_id == room_id_for_list
+                    {
+                        return centered_bots_feed_row(
+                            pane.render_room_tail_section(
+                                active_room,
+                                active_msgs,
+                                row_palette,
+                                pane_for_list.clone(),
+                            )
+                            .into_any_element(),
+                        )
+                        .pt(px(6.0))
+                        .pb(px(spacing::CHAT_TAIL_BREATHING_PX))
+                        .into_any_element();
+                    }
+                    div().into_any_element()
+                })
+                .size_full(),
             );
-            if !room_media.images.is_empty() {
-                room_card = room_card.child(render_chat_image_gallery(
-                    "bots-room-img-card",
-                    ix,
-                    &room_media.images,
-                    palette,
-                    Some(self.callbacks.on_open_image_preview.clone()),
-                ));
-            }
-            if !room_media.loopback_urls.is_empty() {
-                room_card = room_card.child(render_chat_loopback_links(
-                    "bots-room-loopback-link",
-                    ix,
-                    &room_media.loopback_urls,
-                    palette,
-                    Some(self.callbacks.on_open_loopback_url.clone()),
-                ));
-            }
-            let room_subagent_items: Vec<BotSubagentActivityItem> = msg
-                .tool_events
-                .iter()
-                .filter_map(|val| parse_subagent_tool_event_value(&self.registry, val))
-                .collect();
-            if let Some(sub_strip) =
-                render_bot_subagent_event_strip(&self.registry, &room_subagent_items, palette)
-            {
-                room_card = room_card.child(sub_strip);
-            }
-            let room_tool_payloads: Vec<BotChatToolEventPayload> = msg
-                .tool_events
-                .iter()
-                .filter(|val| parse_subagent_tool_event_value(&self.registry, val).is_none())
-                .filter_map(|val| serde_json::from_value::<BotChatToolEventPayload>(val.clone()).ok())
-                .collect();
-            let room_activity_items =
-                collect_bot_activity_pill_items(&self.registry, &room_tool_payloads);
-            if let Some(strip) = render_bot_activity_pill_strip(&room_activity_items, palette) {
-                room_card = room_card.child(strip);
-            }
-            feed_inner = feed_inner.child(room_card);
-        }
-
-        if let Some(working_room) = self.build_active_room_working_card(room, palette) {
-            feed_inner = feed_inner.child(crate::working_card::render_working_room_observed(
-                &working_room,
-                palette,
-                self.layout_probe.clone(),
-            ));
-        }
-
-        for (ix, req) in room_qas.iter().enumerate() {
-            feed_inner = feed_inner.child(self.render_bot_qa_card(
-                ("room-inline-qa", ix),
-                req,
-                gate_blocked,
-                Some((room.hop_count, room.effective_max_hops())),
-                palette,
-            ));
-        }
-
-        let feed = crate::ui_components::render_centered_block_scroll_viewport(
-            "room-feed-scroll",
-            &self.runs_scroll,
-            24.0,
-            18.0,
-            spacing::CHAT_TAIL_BREATHING_PX,
-            feed_inner,
-        );
 
         let current_text = self.composer.text().to_string();
         let can_submit = !disabled
@@ -7922,7 +10125,6 @@ impl BotsPane {
             .child(
                 div()
                     .w_full()
-                    .min_w_0()
                     .px(px(4.0))
                     .pt(px(4.0))
                     .child(BotsComposerInputHook {
@@ -7962,15 +10164,106 @@ impl BotsPane {
                             }
                         })
                     })
-                    .child(
-                        div()
+                    .child({
+                        let mut hint_col = div()
                             .flex_1()
                             .min_w(px(160.0))
                             .max_w_full()
-                            .text_size(px(11.0))
-                            .text_color(rgb(palette.fg3))
-                            .child("@봇이름 으로 1명만 지정 · 멘션 없이 보내면 순서대로 협업"),
-                    )
+                            .flex()
+                            .items_center()
+                            .flex_wrap()
+                            .gap(px(6.0));
+                        if is_running {
+                            let steer_active = self.room_send_mode == RoomSendMode::Steer;
+                            let stop_send_active = self.room_send_mode == RoomSendMode::StopAndSend;
+                            hint_col = hint_col
+                                .child(
+                                    div()
+                                        .id("room-send-mode-steer")
+                                        .flex_shrink_0()
+                                        .whitespace_nowrap()
+                                        .px(px(9.0))
+                                        .py(px(4.0))
+                                        .rounded(px(radius::PILL))
+                                        .bg(if steer_active {
+                                            palette.tint_bg(palette.running)
+                                        } else {
+                                            rgb(palette.s2)
+                                        })
+                                        .border_1()
+                                        .border_color(if steer_active {
+                                            palette.tint_border(palette.running)
+                                        } else {
+                                            rgba(palette.line2)
+                                        })
+                                        .text_size(px(11.0))
+                                        .font_weight(if steer_active {
+                                            FontWeight::SEMIBOLD
+                                        } else {
+                                            FontWeight::MEDIUM
+                                        })
+                                        .text_color(if steer_active {
+                                            rgb(palette.fg)
+                                        } else {
+                                            rgb(palette.fg3)
+                                        })
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.room_send_mode = RoomSendMode::Steer;
+                                            cx.notify();
+                                        }))
+                                        .child("현재 턴 뒤 반영"),
+                                )
+                                .child(
+                                    div()
+                                        .id("room-send-mode-stop-and-send")
+                                        .flex_shrink_0()
+                                        .whitespace_nowrap()
+                                        .px(px(9.0))
+                                        .py(px(4.0))
+                                        .rounded(px(radius::PILL))
+                                        .bg(if stop_send_active {
+                                            danger_bg
+                                        } else {
+                                            rgb(palette.s2)
+                                        })
+                                        .border_1()
+                                        .border_color(if stop_send_active {
+                                            danger_border
+                                        } else {
+                                            rgba(palette.line2)
+                                        })
+                                        .text_size(px(11.0))
+                                        .font_weight(if stop_send_active {
+                                            FontWeight::SEMIBOLD
+                                        } else {
+                                            FontWeight::MEDIUM
+                                        })
+                                        .text_color(if stop_send_active {
+                                            danger_fg
+                                        } else {
+                                            rgb(palette.fg3)
+                                        })
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.room_send_mode = RoomSendMode::StopAndSend;
+                                            cx.notify();
+                                        }))
+                                        .child("멈추고 새 지시"),
+                                );
+                        } else {
+                            hint_col = hint_col.child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(160.0))
+                                    .max_w_full()
+                                    .text_size(px(11.0))
+                                    .text_color(rgb(palette.fg3))
+                                    .child("@봇이름 으로 1명만 지정 · 멘션 없이 보내면 순서대로 협업"),
+                            );
+                        }
+                        hint_col
+                    })
                     .child(
                         div()
                             .id("room-submit-btn")
@@ -10005,7 +12298,7 @@ impl BotsPane {
         bot_id: &str,
         wall: &BotBrowserWallEvent,
         palette: &'static ThemePalette,
-        cx: &mut Context<Self>,
+        pane_entity: Entity<Self>,
     ) -> gpui::Stateful<gpui::Div> {
         let (action_bg, action_fg) = primary_action_style(palette, !self.busy);
         let wall_kind_ko = match wall.wall_kind.as_str() {
@@ -10092,17 +12385,23 @@ impl BotsPane {
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(action_fg)
                             .cursor_pointer()
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                if busy {
-                                    return;
+                            .on_click({
+                                let pane_finish = pane_entity.clone();
+                                move |_, _, cx| {
+                                    if busy {
+                                        return;
+                                    }
+                                    let bid = bot_finish.clone();
+                                    pane_finish.update(cx, |this, cx| {
+                                        this.clear_browser_wall(&bid, cx);
+                                    });
+                                    on_finish(
+                                        bot_finish.clone(),
+                                        "finish".to_string(),
+                                        run_finish.clone(),
+                                    );
                                 }
-                                this.clear_browser_wall(&bot_finish, cx);
-                                on_finish(
-                                    bot_finish.clone(),
-                                    "finish".to_string(),
-                                    run_finish.clone(),
-                                );
-                            }))
+                            })
                             .child("작업 끝내기"),
                     )
                     .child(
@@ -10122,17 +12421,23 @@ impl BotsPane {
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(rgb(palette.fg2))
                             .cursor_pointer()
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                if busy {
-                                    return;
+                            .on_click({
+                                let pane_abort = pane_entity;
+                                move |_, _, cx| {
+                                    if busy {
+                                        return;
+                                    }
+                                    let bid = bot_abort.clone();
+                                    pane_abort.update(cx, |this, cx| {
+                                        this.clear_browser_wall(&bid, cx);
+                                    });
+                                    on_abort(
+                                        bot_abort.clone(),
+                                        "abort".to_string(),
+                                        run_abort.clone(),
+                                    );
                                 }
-                                this.clear_browser_wall(&bot_abort, cx);
-                                on_abort(
-                                    bot_abort.clone(),
-                                    "abort".to_string(),
-                                    run_abort.clone(),
-                                );
-                            }))
+                            })
                             .child("나중에"),
                     ),
             )
@@ -11582,18 +13887,45 @@ fn render_bot_avatar(
     render_resolved_bot_avatar(&resolved, palette, Some(pip_hex), size_px, ground_hex)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn render_selectable_markdown_blocks(
+struct RoomAssistantMarkdownParams<'a> {
     card_ix: usize,
     section: u8,
-    content: &str,
+    room_id: Option<&'a str>,
+    room_turn_seq: Option<i64>,
+    bot_id: &'a str,
+    bot_title: &'a str,
+    message_id: &'a str,
+    is_streaming_msg: bool,
+    has_later_user_message: bool,
+    can_submit_a2ui: bool,
+    content: &'a str,
     palette: &'static ThemePalette,
     base_color: gpui::Rgba,
     code_bg: gpui::Rgba,
     selection: SharedChatTextSelection,
     focus_handle: FocusHandle,
-) -> gpui::Div {
-    let blocks = parse_message_blocks(content);
+    submitted_a2ui_labels: &'a HashMap<String, String>,
+    toggle_overrides: &'a HashMap<String, HashMap<String, bool>>,
+    a2ui_tx: &'a async_channel::Sender<BotInlineA2UiAction>,
+    streaming_md_cache: &'a Arc<Mutex<StreamingMarkdownCache>>,
+    on_click_link: Option<SelectableLinkClickHandler>,
+}
+
+struct SelectableMarkdownParams<'a> {
+    card_ix: usize,
+    section: u8,
+    content: &'a str,
+    palette: &'static ThemePalette,
+    base_color: gpui::Rgba,
+    code_bg: gpui::Rgba,
+    selection: SharedChatTextSelection,
+    focus_handle: FocusHandle,
+    on_click_link: Option<SelectableLinkClickHandler>,
+}
+
+fn render_selectable_markdown_blocks(params: &SelectableMarkdownParams<'_>) -> gpui::Div {
+    let blocks = parse_message_blocks(params.content);
+    let palette = params.palette;
     let mut container = div()
         .w_full()
         .min_w_0()
@@ -11601,39 +13933,96 @@ fn render_selectable_markdown_blocks(
         .flex()
         .flex_col()
         .gap(px(8.0));
+    let md_style = MarkdownBlockStyle {
+        palette,
+        base_color: params.base_color,
+        code_bg: params.code_bg,
+        text_size_px: 13.0,
+        line_height_px: 20.0,
+    };
+    let md_ctx = MarkdownBlockTextCtx {
+        card_ix: params.card_ix,
+        section: params.section,
+        next_block_seq: MarkdownBlockTextCtx::new_counter(),
+        selection: params.selection.clone(),
+        focus_handle: params.focus_handle.clone(),
+        on_click_link: params.on_click_link.clone(),
+    };
 
     if blocks.is_empty() {
+        let (styled, links) = render_inline_markdown_with_links(
+            params.content,
+            palette,
+            params.base_color,
+            params.code_bg,
+        );
         return container.child(
-            div()
-                .w_full()
-                .min_w_0()
-                .max_w_full()
-                .child(SelectableText::new(
-                    make_block_id(card_ix, section, 0),
-                    render_inline_markdown(content, palette, base_color, code_bg),
-                    selection,
-                    focus_handle,
+            div().w_full().min_w_0().max_w_full().child(
+                SelectableText::new(
+                    md_ctx.next_block_id(),
+                    styled,
+                    params.selection.clone(),
+                    params.focus_handle.clone(),
                     palette.mode,
-                )),
+                )
+                .with_links(links, params.on_click_link.clone()),
+            ),
         );
     }
 
     for (b_ix, block) in blocks.into_iter().enumerate() {
         match block {
             MessageBlock::Prose(prose) => {
-                container = container.child(
-                    div()
-                        .w_full()
-                        .min_w_0()
-                        .max_w_full()
-                        .child(SelectableText::new(
-                            make_block_id(card_ix, section, b_ix),
-                            render_inline_markdown(&prose, palette, base_color, code_bg),
-                            selection.clone(),
-                            focus_handle.clone(),
-                            palette.mode,
-                        )),
+                let (styled, links) = render_inline_markdown_with_links(
+                    &prose,
+                    palette,
+                    params.base_color,
+                    params.code_bg,
                 );
+                container = container.child(
+                    div().w_full().min_w_0().max_w_full().child(
+                        SelectableText::new(
+                            md_ctx.next_block_id(),
+                            styled,
+                            params.selection.clone(),
+                            params.focus_handle.clone(),
+                            palette.mode,
+                        )
+                        .with_links(links, params.on_click_link.clone()),
+                    ),
+                );
+            }
+            MessageBlock::Heading { level, text } => {
+                container = container.child(render_markdown_heading_block(
+                    level,
+                    &text,
+                    md_style,
+                    Some(&md_ctx),
+                ));
+            }
+            MessageBlock::BulletList { ordered, items } => {
+                container = container.child(render_markdown_list_block(
+                    ordered,
+                    &items,
+                    md_style,
+                    Some(&md_ctx),
+                ));
+            }
+            MessageBlock::Blockquote(quote) => {
+                container = container.child(render_markdown_blockquote_block(
+                    &quote,
+                    md_style,
+                    Some(&md_ctx),
+                ));
+            }
+            MessageBlock::Table { headers, rows } => {
+                container = container.child(render_markdown_table_block(
+                    ("bots-md-table", params.card_ix * 1000 + b_ix),
+                    &headers,
+                    &rows,
+                    md_style,
+                    Some(&md_ctx),
+                ));
             }
             MessageBlock::Code {
                 lang,
@@ -11684,10 +14073,10 @@ fn render_selectable_markdown_blocks(
                         .line_height(px(18.5))
                         .text_color(rgb(palette.fg2))
                         .child(SelectableText::new(
-                            make_block_id(card_ix, section, b_ix),
+                            md_ctx.next_block_id(),
                             StyledText::new(display_code),
-                            selection.clone(),
-                            focus_handle.clone(),
+                            params.selection.clone(),
+                            params.focus_handle.clone(),
                             palette.mode,
                         )),
                 );
@@ -11699,35 +14088,17 @@ fn render_selectable_markdown_blocks(
     container
 }
 
-#[allow(clippy::too_many_arguments)]
-fn render_bot_assistant_markdown_blocks(
-    card_ix: usize,
-    section: u8,
-    bot_id: &str,
-    bot_title: &str,
-    message_id: &str,
-    is_streaming_msg: bool,
-    has_later_user_message: bool,
-    can_submit_a2ui: bool,
-    content: &str,
-    palette: &'static ThemePalette,
-    base_color: gpui::Rgba,
-    code_bg: gpui::Rgba,
-    selection: SharedChatTextSelection,
-    focus_handle: FocusHandle,
-    submitted_a2ui_labels: &HashMap<String, String>,
-    toggle_overrides: &HashMap<String, HashMap<String, bool>>,
-    a2ui_tx: &async_channel::Sender<BotInlineA2UiAction>,
-    streaming_md_cache: &Arc<Mutex<StreamingMarkdownCache>>,
-) -> gpui::Div {
-    let blocks = if is_streaming_msg {
-        streaming_md_cache
+fn render_assistant_markdown_blocks_with_params(params: &RoomAssistantMarkdownParams<'_>) -> gpui::Div {
+    let blocks = if params.is_streaming_msg {
+        params
+            .streaming_md_cache
             .lock()
-            .map(|mut cache| cache.parse_streaming_blocks(message_id, content))
-            .unwrap_or_else(|_| parse_streaming_message_blocks(content))
+            .map(|mut cache| cache.parse_streaming_blocks(params.message_id, params.content))
+            .unwrap_or_else(|_| parse_streaming_message_blocks(params.content))
     } else {
-        parse_message_blocks(content)
+        parse_message_blocks(params.content)
     };
+    let palette = params.palette;
     let mut container = div()
         .w_full()
         .min_w_0()
@@ -11735,39 +14106,96 @@ fn render_bot_assistant_markdown_blocks(
         .flex()
         .flex_col()
         .gap(px(8.0));
+    let md_style = MarkdownBlockStyle {
+        palette,
+        base_color: params.base_color,
+        code_bg: params.code_bg,
+        text_size_px: 13.0,
+        line_height_px: 20.0,
+    };
+    let md_ctx = MarkdownBlockTextCtx {
+        card_ix: params.card_ix,
+        section: params.section,
+        next_block_seq: MarkdownBlockTextCtx::new_counter(),
+        selection: params.selection.clone(),
+        focus_handle: params.focus_handle.clone(),
+        on_click_link: params.on_click_link.clone(),
+    };
 
     if blocks.is_empty() {
+        let (styled, links) = render_inline_markdown_with_links(
+            params.content,
+            palette,
+            params.base_color,
+            params.code_bg,
+        );
         return container.child(
-            div()
-                .w_full()
-                .min_w_0()
-                .max_w_full()
-                .child(SelectableText::new(
-                    make_block_id(card_ix, section, 0),
-                    render_inline_markdown(content, palette, base_color, code_bg),
-                    selection,
-                    focus_handle,
+            div().w_full().min_w_0().max_w_full().child(
+                SelectableText::new(
+                    md_ctx.next_block_id(),
+                    styled,
+                    params.selection.clone(),
+                    params.focus_handle.clone(),
                     palette.mode,
-                )),
+                )
+                .with_links(links, params.on_click_link.clone()),
+            ),
         );
     }
 
     for (b_ix, block) in blocks.into_iter().enumerate() {
         match block {
             MessageBlock::Prose(prose) => {
-                container = container.child(
-                    div()
-                        .w_full()
-                        .min_w_0()
-                        .max_w_full()
-                        .child(SelectableText::new(
-                            make_block_id(card_ix, section, b_ix),
-                            render_inline_markdown(&prose, palette, base_color, code_bg),
-                            selection.clone(),
-                            focus_handle.clone(),
-                            palette.mode,
-                        )),
+                let (styled, links) = render_inline_markdown_with_links(
+                    &prose,
+                    palette,
+                    params.base_color,
+                    params.code_bg,
                 );
+                container = container.child(
+                    div().w_full().min_w_0().max_w_full().child(
+                        SelectableText::new(
+                            md_ctx.next_block_id(),
+                            styled,
+                            params.selection.clone(),
+                            params.focus_handle.clone(),
+                            palette.mode,
+                        )
+                        .with_links(links, params.on_click_link.clone()),
+                    ),
+                );
+            }
+            MessageBlock::Heading { level, text } => {
+                container = container.child(render_markdown_heading_block(
+                    level,
+                    &text,
+                    md_style,
+                    Some(&md_ctx),
+                ));
+            }
+            MessageBlock::BulletList { ordered, items } => {
+                container = container.child(render_markdown_list_block(
+                    ordered,
+                    &items,
+                    md_style,
+                    Some(&md_ctx),
+                ));
+            }
+            MessageBlock::Blockquote(quote) => {
+                container = container.child(render_markdown_blockquote_block(
+                    &quote,
+                    md_style,
+                    Some(&md_ctx),
+                ));
+            }
+            MessageBlock::Table { headers, rows } => {
+                container = container.child(render_markdown_table_block(
+                    ("bots-assistant-md-table", params.card_ix * 1000 + b_ix),
+                    &headers,
+                    &rows,
+                    md_style,
+                    Some(&md_ctx),
+                ));
             }
             MessageBlock::Code {
                 lang,
@@ -11778,8 +14206,8 @@ fn render_bot_assistant_markdown_blocks(
                     .as_deref()
                     .is_some_and(|l| l.eq_ignore_ascii_case("a2ui") || l.eq_ignore_ascii_case("genui"))
                 {
-                    let block_id = format!("{message_id}:a2ui:{b_ix}");
-                    if is_streaming_msg && !closed {
+                    let block_id = format!("{}:a2ui:{b_ix}", params.message_id);
+                    if params.is_streaming_msg && !closed {
                         container = container.child(
                             div()
                                 .w_full()
@@ -11795,7 +14223,7 @@ fn render_bot_assistant_markdown_blocks(
                         );
                         continue;
                     }
-                    if let Some(label) = submitted_a2ui_labels.get(&block_id) {
+                    if let Some(label) = params.submitted_a2ui_labels.get(&block_id) {
                         container = container.child(
                             div()
                                 .w_full()
@@ -11823,7 +14251,7 @@ fn render_bot_assistant_markdown_blocks(
                         );
                         continue;
                     }
-                    if has_later_user_message {
+                    if params.has_later_user_message {
                         container = container.child(
                             div()
                                 .w_full()
@@ -11840,10 +14268,12 @@ fn render_bot_assistant_markdown_blocks(
                         continue;
                     }
                     if let Some(a2ui_block) = parse_inline_a2ui_block(&block_id, &code) {
-                        let callbacks = if can_submit_a2ui {
-                            let choice_tx = a2ui_tx.clone();
+                        let callbacks = if params.can_submit_a2ui {
+                            let choice_tx = params.a2ui_tx.clone();
                             let block_for_choice = a2ui_block.clone();
-                            let bot_id_owned = bot_id.to_string();
+                            let bot_id_owned = params.bot_id.to_string();
+                            let room_id_owned = params.room_id.map(str::to_string);
+                            let room_turn_seq = params.room_turn_seq;
                             let on_select_choice: GenUiChoiceHandler =
                                 Arc::new(move |bid: String, option_id: String| {
                                     let label = block_for_choice
@@ -11853,13 +14283,26 @@ fn render_bot_assistant_markdown_blocks(
                                         .map(|opt| opt.title.trim().to_string())
                                         .filter(|t| !t.is_empty())
                                         .unwrap_or(option_id);
-                                    let _ = choice_tx.try_send(BotInlineA2UiAction::SelectChoice {
-                                        bot_id: bot_id_owned.clone(),
-                                        block_id: bid,
-                                        label,
-                                    });
+                                    if let Some(rid) = room_id_owned.clone() {
+                                        let _ = choice_tx.try_send(
+                                            BotInlineA2UiAction::RoomSelectChoice {
+                                                room_id: rid,
+                                                turn_seq: room_turn_seq,
+                                                block_id: bid,
+                                                label,
+                                            },
+                                        );
+                                    } else {
+                                        let _ = choice_tx.try_send(
+                                            BotInlineA2UiAction::SelectChoice {
+                                                bot_id: bot_id_owned.clone(),
+                                                block_id: bid,
+                                                label,
+                                            },
+                                        );
+                                    }
                                 });
-                            let toggle_tx = a2ui_tx.clone();
+                            let toggle_tx = params.a2ui_tx.clone();
                             let on_toggle: GenUiToggleHandler =
                                 Arc::new(move |bid: String, toggle_id: String, enabled: bool| {
                                     let _ = toggle_tx.try_send(BotInlineA2UiAction::Toggle {
@@ -11876,15 +14319,16 @@ fn render_bot_assistant_markdown_blocks(
                         } else {
                             GenUiCallbacks::default()
                         };
-                        let mut ctx = GenUiRenderContext::new(bot_title, palette, &callbacks);
-                        ctx.scope_key = Some(bot_id);
+                        let mut ctx =
+                            GenUiRenderContext::new(params.bot_title, palette, &callbacks);
+                        ctx.scope_key = Some(params.room_id.unwrap_or(params.bot_id));
                         ctx.banner_override =
                             Some("봇이 제안한 선택 카드 · 누르면 대화 메시지로 전송됩니다");
-                        ctx.toggle_overrides = toggle_overrides.get(&block_id);
+                        ctx.toggle_overrides = params.toggle_overrides.get(&block_id);
                         container = container.child(render_genui_block(&a2ui_block, &ctx));
                         continue;
                     }
-                    if is_streaming_msg {
+                    if params.is_streaming_msg {
                         container = container.child(
                             div()
                                 .w_full()
@@ -11946,10 +14390,10 @@ fn render_bot_assistant_markdown_blocks(
                         .line_height(px(18.5))
                         .text_color(rgb(palette.fg2))
                         .child(SelectableText::new(
-                            make_block_id(card_ix, section, b_ix),
+                            md_ctx.next_block_id(),
                             StyledText::new(display_code),
-                            selection.clone(),
-                            focus_handle.clone(),
+                            params.selection.clone(),
+                            params.focus_handle.clone(),
                             palette.mode,
                         )),
                 );
@@ -11959,6 +14403,12 @@ fn render_bot_assistant_markdown_blocks(
     }
 
     container
+}
+
+fn render_bot_assistant_markdown_blocks(
+    params: &RoomAssistantMarkdownParams<'_>,
+) -> gpui::Div {
+    render_assistant_markdown_blocks_with_params(params)
 }
 
 fn is_auto_poolable_subagent_harness(registry: &ProviderRegistry, harness: &str) -> bool {
@@ -12613,16 +15063,89 @@ fn is_absolute_or_home_path(text: &str) -> bool {
 
 fn extract_path_tail(path: &str) -> Option<&str> {
     path.split(['/', '\\']).rev().find(|seg| {
-        !seg.is_empty()
-            && !matches!(*seg, "~" | "." | "..")
-            && !(seg.len() == 2 && seg.ends_with(':') && seg.as_bytes()[0].is_ascii_alphabetic())
+        !(seg.is_empty()
+            || matches!(*seg, "~" | "." | "..")
+            || seg.len() == 2 && seg.ends_with(':') && seg.as_bytes()[0].is_ascii_alphabetic())
     })
+}
+
+fn strip_shell_wrapper_prefix(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim();
+    for prefix in [
+        "/bin/zsh -lc ",
+        "/bin/zsh -c ",
+        "/bin/bash -lc ",
+        "/bin/bash -c ",
+        "/bin/sh -c ",
+        "zsh -lc ",
+        "zsh -c ",
+        "bash -lc ",
+        "bash -c ",
+        "sh -c ",
+    ] {
+        if let Some(rest) = trimmed.strip_prefix(prefix) {
+            let unquoted = rest.trim();
+            let inner = unquoted
+                .strip_prefix('\'')
+                .and_then(|s| s.strip_suffix('\''))
+                .or_else(|| unquoted.strip_prefix('"').and_then(|s| s.strip_suffix('"')))
+                .unwrap_or(unquoted)
+                .trim();
+            return Some(inner);
+        }
+    }
+    None
+}
+
+/// Converts a shell-wrapped command string (such as `/bin/zsh -lc '...'`) into a concise Korean label.
+pub fn humanize_shell_command_pill(raw: &str) -> Option<String> {
+    let inner = strip_shell_wrapper_prefix(raw)?;
+    if inner.is_empty() {
+        return Some("명령 실행".to_string());
+    }
+    let mut tokens = inner.split_whitespace();
+    let first = tokens.next().unwrap_or_default();
+    let second = tokens.next().unwrap_or_default();
+    let base_cmd = first.rsplit('/').next().unwrap_or(first);
+    let label = match (base_cmd, second) {
+        ("rg" | "grep" | "ag", _) => "코드 검색",
+        ("git", "status") => "Git 상태 확인",
+        ("git", "diff") => "Git 변경 확인",
+        ("git", "log" | "show") => "Git 기록 확인",
+        ("git", _) => "Git 조회",
+        ("cargo", "test") | ("pytest", _) | ("vitest", _) => "테스트 실행",
+        ("cargo", "check" | "build") | ("tsc", _) => "빌드 확인",
+        ("npm" | "pnpm" | "yarn", "test") => "테스트 실행",
+        ("npm" | "pnpm" | "yarn", "build" | "check") => "빌드 확인",
+        ("cat" | "head" | "tail" | "sed" | "nl", _) => "파일 읽기",
+        ("ls" | "find" | "tree" | "fd", _) => "파일 목록 확인",
+        ("sqlite3", _) => "DB 조회",
+        ("gh", _) => "GitHub 조회",
+        ("curl" | "wget", _) => "웹 조회",
+        _ => "명령 실행",
+    };
+    Some(label.to_string())
+}
+
+fn humanize_activity_tool_name(name: &str) -> Option<String> {
+    if let Some(shell_label) = humanize_shell_command_pill(name) {
+        return Some(shell_label);
+    }
+    match name.trim() {
+        "github_read_repo_activity" => Some("GitHub 활동 조회".to_string()),
+        "web_fetch_readonly" => Some("웹 문서 조회".to_string()),
+        "propose_next_actions" => Some("다음 단계 제안".to_string()),
+        _ => None,
+    }
 }
 
 pub fn format_activity_pill_detail(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;
+    }
+    if let Some(shell_label) = humanize_shell_command_pill(trimmed) {
+        return Some(shell_label);
     }
     if trimmed.contains("://") {
         return Some(truncate_utf8_chars(trimmed, 32).to_string());
@@ -12667,31 +15190,56 @@ pub fn format_activity_pill_detail(raw: &str) -> Option<String> {
     Some(truncate_utf8_chars(trimmed, 32).to_string())
 }
 
+/// Formats a tool, skill, or peer-bot activity pill with human-readable labels instead of raw shell commands.
+#[cfg(test)]
+pub fn format_activity_pill_label(kind: &str, name: &str, detail: Option<&str>) -> Option<String> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let normalized = normalize_activity_pill_kind(kind);
+    let entry = SummarizedBotActivityPill {
+        kind: normalized,
+        name: trimmed,
+        detail,
+        count: 1,
+    };
+    Some(format_summarized_activity_pill_label(&entry))
+}
+
 pub fn format_summarized_activity_pill_label(entry: &SummarizedBotActivityPill<'_>) -> String {
     let trimmed = entry.name.trim();
+    let humanized_name = if entry.kind == "tool" {
+        humanize_activity_tool_name(trimmed)
+    } else {
+        None
+    };
+    let effective_name = humanized_name.as_deref().unwrap_or(trimmed);
     let base = match entry.kind {
-        "skill" => format!("스킬 · {trimmed}"),
+        "skill" => format!("스킬 · {effective_name}"),
         "bot" => {
-            if trimmed.starts_with('@') {
-                format!("협업 · {trimmed}")
+            if effective_name.starts_with('@') {
+                format!("협업 · {effective_name}")
             } else {
-                format!("협업 · @{trimmed}")
+                format!("협업 · @{effective_name}")
             }
         }
-        _ => format!("도구 · {trimmed}"),
+        _ => format!("도구 · {effective_name}"),
     };
     if entry.count > 1 {
         return format!("{base} ×{}", entry.count);
     }
     let comparable_name = if entry.kind == "bot" {
-        trimmed.trim_start_matches('@')
+        effective_name.trim_start_matches('@')
     } else {
-        trimmed
+        effective_name
     };
     let Some(raw_detail) = entry.detail.map(str::trim).filter(|d| !d.is_empty()) else {
         return base;
     };
-    if raw_detail.eq_ignore_ascii_case(trimmed) || raw_detail.eq_ignore_ascii_case(comparable_name) {
+    if raw_detail.eq_ignore_ascii_case(effective_name)
+        || raw_detail.eq_ignore_ascii_case(comparable_name)
+    {
         return base;
     }
     match format_activity_pill_detail(raw_detail) {
@@ -12712,7 +15260,6 @@ pub fn render_bot_activity_pill_strip(
     }
     let mut strip = div()
         .w_full()
-        .min_w_0()
         .flex()
         .flex_wrap()
         .items_center()
@@ -12732,10 +15279,242 @@ pub fn render_bot_activity_pill_strip(
                 .text_size(px(10.5))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(rgb(palette.fg2))
-                .child(div().w_full().min_w_0().truncate().child(label)),
+                .child(div().w_full().whitespace_nowrap().truncate().child(label)),
         );
     }
     Some(strip)
+}
+
+fn centered_bots_feed_row(child: AnyElement) -> gpui::Div {
+    div()
+        .w_full()
+        .px(px(24.0))
+        .flex()
+        .justify_center()
+        .child(
+            div()
+                .w_full()
+                .max_w(px(THREAD_READING_MAX_WIDTH_PX))
+                .child(child),
+        )
+}
+
+/// Renders the clickable top pagination row (`이전 대화 불러오기`) for virtualized bot and room feeds.
+pub fn render_load_older_messages_row<F>(
+    id: impl Into<ElementId>,
+    loading: bool,
+    palette: &'static ThemePalette,
+    on_click: F,
+) -> gpui::Div
+where
+    F: Fn(&mut App) + 'static,
+{
+    let label = if loading {
+        "이전 대화 불러오는 중…"
+    } else {
+        "이전 대화 불러오기"
+    };
+    div().w_full().flex().justify_center().child(
+        div()
+            .id(id)
+            .flex_shrink_0()
+            .whitespace_nowrap()
+            .px(px(14.0))
+            .py(px(6.0))
+            .rounded_full()
+            .bg(rgb(palette.s2))
+            .border_1()
+            .border_color(rgba(palette.line2))
+            .text_size(px(11.5))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(if loading {
+                rgb(palette.fg3)
+            } else {
+                rgb(palette.fg)
+            })
+            .when(!loading, |d| {
+                d.hover(|s| s.bg(rgb(palette.s3)))
+                    .cursor_pointer()
+                    .on_click(move |_, _, cx| on_click(cx))
+            })
+            .child(label),
+    )
+}
+
+fn extract_tool_output_blob_ref(
+    message_blob_id: Option<&str>,
+    message_truncated: bool,
+    tool_events: &[serde_json::Value],
+) -> Option<(String, String)> {
+    if message_truncated
+        && let Some(id) = message_blob_id.map(str::trim).filter(|s| !s.is_empty())
+    {
+        return Some((id.to_string(), String::new()));
+    }
+    for ev in tool_events {
+        let Some(obj) = ev.as_object() else {
+            continue;
+        };
+        let blob_id = obj
+            .get("toolOutputBlobId")
+            .or_else(|| obj.get("tool_output_blob_id"))
+            .or_else(|| obj.get("blobRef"))
+            .or_else(|| obj.get("blob_ref"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if let Some(id) = blob_id {
+            let preview = obj
+                .get("output")
+                .or_else(|| obj.get("preview"))
+                .or_else(|| obj.get("summary"))
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("");
+            return Some((id.to_string(), preview.to_string()));
+        }
+    }
+    None
+}
+
+/// Renders an inline `<= 16 KiB` tool output preview card with on-demand `"전체 출력 보기"` expansion.
+pub fn render_tool_output_blob_card<F>(
+    id: impl Into<ElementId>,
+    preview_raw: &str,
+    state: Option<&ToolOutputBlobViewState>,
+    palette: &'static ThemePalette,
+    on_toggle_or_load: F,
+) -> gpui::Stateful<gpui::Div>
+where
+    F: Fn(&mut App) + 'static,
+{
+    let (action_label, loading, display_text, size_note, error_note) = match state {
+        Some(ToolOutputBlobViewState::Loading) => {
+            let (preview, _) = truncate_tool_output_preview(preview_raw, TOOL_OUTPUT_PREVIEW_MAX_BYTES);
+            ("불러오는 중…", true, preview, None, None)
+        }
+        Some(ToolOutputBlobViewState::Loaded {
+            content,
+            byte_len,
+            truncated,
+            expanded,
+        }) => {
+            let size_label = if *truncated {
+                format!("{:.1} KiB (서버 상한)", (*byte_len as f64) / 1024.0)
+            } else {
+                format!("{:.1} KiB", (*byte_len as f64) / 1024.0)
+            };
+            if *expanded {
+                ("출력 접기", false, content.clone(), Some(size_label), None)
+            } else {
+                let (preview, _) =
+                    truncate_tool_output_preview(preview_raw, TOOL_OUTPUT_PREVIEW_MAX_BYTES);
+                ("전체 출력 보기", false, preview, Some(size_label), None)
+            }
+        }
+        Some(ToolOutputBlobViewState::Error(err)) => {
+            let (preview, _) = truncate_tool_output_preview(preview_raw, TOOL_OUTPUT_PREVIEW_MAX_BYTES);
+            ("다시 불러오기", false, preview, None, Some(err.clone()))
+        }
+        None => {
+            let (preview, _) = truncate_tool_output_preview(preview_raw, TOOL_OUTPUT_PREVIEW_MAX_BYTES);
+            ("전체 출력 보기", false, preview, None, None)
+        }
+    };
+
+    let mut header = div()
+        .w_full()
+        .flex()
+        .items_center()
+        .justify_between()
+        .flex_wrap()
+        .gap(px(8.0))
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(120.0))
+                .flex()
+                .items_center()
+                .flex_wrap()
+                .gap(px(6.0))
+                .child(status_pill(palette, "▤", "도구 출력", StatusTone::Idle))
+                .when_some(size_note, |d, note| {
+                    d.child(
+                        div()
+                            .font_family(crate::theme::MONO_FONT_FAMILY)
+                            .text_size(px(10.5))
+                            .text_color(rgb(palette.fg3))
+                            .whitespace_nowrap()
+                            .child(note),
+                    )
+                }),
+        );
+
+    let action_btn = div()
+        .flex_shrink_0()
+        .whitespace_nowrap()
+        .px(px(10.0))
+        .py(px(4.0))
+        .rounded(px(radius::SM))
+        .bg(rgb(palette.s2))
+        .border_1()
+        .border_color(rgba(palette.line2))
+        .text_size(px(11.0))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(if loading {
+            rgb(palette.fg3)
+        } else {
+            rgb(palette.fg)
+        })
+        .when(!loading, |d| {
+            d.hover(|s| s.bg(rgb(palette.s3)))
+                .cursor_pointer()
+                .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                    cx.stop_propagation();
+                    on_toggle_or_load(cx);
+                })
+        })
+        .child(action_label);
+    header = header.child(action_btn);
+
+    let mut card = div()
+        .id(id)
+        .w_full()
+        .px(px(12.0))
+        .py(px(10.0))
+        .rounded(px(radius::MD))
+        .bg(rgb(palette.sunk))
+        .border_1()
+        .border_color(rgba(palette.line))
+        .flex()
+        .flex_col()
+        .gap(px(8.0))
+        .child(header);
+
+    if let Some(err) = error_note {
+        card = card.child(
+            div()
+                .w_full()
+                .min_w(px(120.0))
+                .text_size(px(11.0))
+                .text_color(rgb(palette.failed))
+                .child(err),
+        );
+    }
+
+    if !display_text.trim().is_empty() {
+        card = card.child(
+            div()
+                .w_full()
+                .min_w(px(120.0))
+                .font_family(crate::theme::MONO_FONT_FAMILY)
+                .text_size(px(11.0))
+                .line_height(px(16.5))
+                .text_color(rgb(palette.fg2))
+                .child(display_text),
+        );
+    }
+
+    card
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -12758,12 +15537,13 @@ fn render_chat_message_bubble(
     inline_a2ui_tx: &async_channel::Sender<BotInlineA2UiAction>,
     on_open_image_preview: &OpenImagePreviewHandler,
     on_open_loopback_url: &OpenLoopbackUrlHandler,
+    workspace_root: Option<&Path>,
     streaming_md_cache: &Arc<Mutex<StreamingMarkdownCache>>,
     layout_probe: Option<&LayoutProbe>,
-    cx: &mut Context<BotsPane>,
+    tool_output_blobs: &HashMap<String, ToolOutputBlobViewState>,
+    pane_entity: Entity<BotsPane>,
 ) -> gpui::Stateful<gpui::Div> {
     let is_user = msg.role.trim().eq_ignore_ascii_case("user");
-    let pane_entity = cx.entity().clone();
 
     if is_user {
         let user_content = read_firing(&msg.content).unwrap_or(msg.content.as_str());
@@ -12814,19 +15594,30 @@ fn render_chat_message_bubble(
             );
         }
 
+        let user_link_open = Some(on_open_loopback_url.clone());
+        let user_workspace_root = workspace_root.map(Path::to_path_buf);
+        let user_link_handler: SelectableLinkClickHandler = Arc::new(move |target, _window, cx| {
+            open_safe_markdown_link(
+                target,
+                user_workspace_root.as_deref(),
+                user_link_open.as_ref(),
+                cx,
+            );
+        });
         let user_bubble_body = if has_mentions {
             render_user_message_with_mentions(user_content, mention_candidates, palette)
         } else {
-            render_selectable_markdown_blocks(
-                ix,
-                0,
-                user_content,
+            render_selectable_markdown_blocks(&SelectableMarkdownParams {
+                card_ix: ix,
+                section: 0,
+                content: user_content,
                 palette,
-                rgb(palette.fg),
-                rgb(palette.s1),
+                base_color: rgb(palette.fg),
+                code_bg: rgb(palette.s1),
                 selection,
                 focus_handle,
-            )
+                on_click_link: Some(user_link_handler),
+            })
             .into_any_element()
         };
 
@@ -12959,26 +15750,39 @@ fn render_chat_message_bubble(
                 }),
         )
         .when(!effective_prose.is_empty(), |d| {
-            let rendered_blocks = render_bot_assistant_markdown_blocks(
-                ix,
-                1,
-                &bot.bot_id,
+            let link_open = Some(on_open_loopback_url.clone());
+            let assistant_workspace_root = workspace_root.map(Path::to_path_buf);
+            let link_handler: SelectableLinkClickHandler = Arc::new(move |target, _window, cx| {
+                open_safe_markdown_link(
+                    target,
+                    assistant_workspace_root.as_deref(),
+                    link_open.as_ref(),
+                    cx,
+                );
+            });
+            let rendered_blocks = render_bot_assistant_markdown_blocks(&RoomAssistantMarkdownParams {
+                card_ix: ix,
+                section: 1,
+                room_id: None,
+                room_turn_seq: None,
+                bot_id: &bot.bot_id,
                 bot_title,
-                &msg.message_id,
+                message_id: &msg.message_id,
                 is_streaming_msg,
                 has_later_user_message,
                 can_submit_a2ui,
-                &effective_prose,
+                content: &effective_prose,
                 palette,
-                rgb(palette.fg),
-                rgb(palette.s2),
-                selection.clone(),
-                focus_handle.clone(),
-                submitted_inline_a2ui_labels,
-                inline_a2ui_toggle_overrides,
-                inline_a2ui_tx,
+                base_color: rgb(palette.fg),
+                code_bg: rgb(palette.s2),
+                selection: selection.clone(),
+                focus_handle: focus_handle.clone(),
+                submitted_a2ui_labels: submitted_inline_a2ui_labels,
+                toggle_overrides: inline_a2ui_toggle_overrides,
+                a2ui_tx: inline_a2ui_tx,
                 streaming_md_cache,
-            );
+                on_click_link: Some(link_handler),
+            });
             d.child(
                 div()
                     .w_full()
@@ -13083,6 +15887,29 @@ fn render_chat_message_bubble(
         );
     }
 
+    if msg.truncated
+        && let Some(blob_id) = msg
+            .tool_output_blob_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    {
+        let blob_id_owned = blob_id.to_string();
+        let pane_for_blob = pane_entity.clone();
+        body = body.child(render_tool_output_blob_card(
+            ("bots-tool-blob", ix),
+            "",
+            tool_output_blobs.get(blob_id),
+            palette,
+            move |cx| {
+                let id = blob_id_owned.clone();
+                pane_for_blob.update(cx, |this, cx| {
+                    this.request_or_toggle_tool_output_blob(id, cx);
+                });
+            },
+        ));
+    }
+
     let mut footer = div()
         .flex_shrink_0()
         .pt(px(2.0))
@@ -13160,7 +15987,7 @@ fn render_run_card(
     focus_handle: FocusHandle,
     on_open_image_preview: &OpenImagePreviewHandler,
     on_open_loopback_url: &OpenLoopbackUrlHandler,
-    cx: &mut Context<BotsPane>,
+    pane_entity: Entity<BotsPane>,
 ) -> gpui::Stateful<gpui::Div> {
     let spec = badge_for_run_state(&run.state);
     let run_id_for_click = run.run_id.clone();
@@ -13187,13 +16014,13 @@ fn render_run_card(
     } else {
         rgba(palette.line)
     };
-    let pane_entity = cx.entity().clone();
     let ctx_id = run.run_id.clone();
     let ctx_text = full_copy_text.clone();
     let pane_for_ctx = pane_entity.clone();
     let copy_id = run.run_id.clone();
     let copy_text = full_copy_text.clone();
     let pane_for_copy = pane_entity.clone();
+    let pane_for_select = pane_entity;
 
     let mut card = div()
         .id(("bots-run-card", ix))
@@ -13228,15 +16055,17 @@ fn render_run_card(
                 cx.notify();
             });
         })
-        .on_click(cx.listener(move |this, _, _, cx| {
-            this.selected_run_id =
-                if this.selected_run_id.as_deref() == Some(run_id_for_click.as_str()) {
+        .on_click(move |_, _, cx| {
+            let rid = run_id_for_click.clone();
+            pane_for_select.update(cx, |this, cx| {
+                this.selected_run_id = if this.selected_run_id.as_deref() == Some(rid.as_str()) {
                     None
                 } else {
-                    Some(run_id_for_click.clone())
+                    Some(rid)
                 };
-            cx.notify();
-        }))
+                cx.notify();
+            });
+        })
         .child(
             div()
                 .flex()
@@ -13283,14 +16112,17 @@ fn render_run_card(
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(rgb(palette.fg))
                         .child(render_selectable_markdown_blocks(
-                            ix,
-                            2,
-                            &clean_prompt,
-                            palette,
-                            rgb(palette.fg),
-                            rgb(palette.s2),
-                            selection.clone(),
-                            focus_handle.clone(),
+                            &SelectableMarkdownParams {
+                                card_ix: ix,
+                                section: 2,
+                                content: &clean_prompt,
+                                palette,
+                                base_color: rgb(palette.fg),
+                                code_bg: rgb(palette.s2),
+                                selection: selection.clone(),
+                                focus_handle: focus_handle.clone(),
+                                on_click_link: None,
+                            },
                         )),
                 ),
         );
@@ -13339,14 +16171,17 @@ fn render_run_card(
                                 .line_height(px(21.0))
                                 .text_color(rgb(palette.fg2))
                                 .child(render_selectable_markdown_blocks(
-                                    ix,
-                                    3,
-                                    &summary,
-                                    palette,
-                                    rgb(palette.fg2),
-                                    rgb(palette.s2),
-                                    selection,
-                                    focus_handle,
+                                    &SelectableMarkdownParams {
+                                        card_ix: ix,
+                                        section: 3,
+                                        content: &summary,
+                                        palette,
+                                        base_color: rgb(palette.fg2),
+                                        code_bg: rgb(palette.s2),
+                                        selection,
+                                        focus_handle,
+                                        on_click_link: None,
+                                    },
                                 )),
                         )
                         .when_some(
@@ -14493,6 +17328,76 @@ pub fn room_progress_label(room: &RoomSummary) -> String {
     }
 }
 
+/// Formats a compact single-line room handoff header chip (`From → To · 요약 · 단계 k/N`).
+pub fn format_room_handoff_chip_label(
+    from_title: &str,
+    to_title: &str,
+    summary: Option<&str>,
+    hop: Option<u32>,
+    max_hops: u32,
+) -> String {
+    let mut parts = vec![format!("{} → {}", from_title.trim(), to_title.trim())];
+    if let Some(clean_summary) = summary.map(str::trim).filter(|s| !s.is_empty()) {
+        let compact: String = clean_summary.split_whitespace().collect::<Vec<_>>().join(" ");
+        let truncated = truncate_utf8_chars(&compact, 28);
+        if truncated.len() < compact.len() {
+            parts.push(format!("{truncated}…"));
+        } else {
+            parts.push(compact);
+        }
+    }
+    if let Some(k) = hop {
+        let cap = if max_hops == 0 { 6 } else { max_hops };
+        parts.push(format!("단계 {k}/{cap}"));
+    }
+    parts.join(" · ")
+}
+
+fn format_compact_token_count(count: u64) -> String {
+    if count >= 1_000_000 {
+        format!("{:.1}M", count as f64 / 1_000_000.0)
+    } else if count >= 1_000 {
+        format!("{:.1}K", count as f64 / 1_000.0)
+    } else {
+        count.to_string()
+    }
+}
+
+/// Formats an active-chain token budget pill label and tone when budget telemetry is available.
+pub fn format_room_token_budget_pill(
+    used: Option<u64>,
+    budget: Option<u64>,
+) -> Option<(String, StatusTone)> {
+    match (used, budget) {
+        (Some(u), Some(b)) if b > 0 => {
+            let tone = if u >= b {
+                StatusTone::Failed
+            } else if u.saturating_mul(100) >= b.saturating_mul(80) {
+                StatusTone::Needs
+            } else {
+                StatusTone::Idle
+            };
+            Some((
+                format!(
+                    "토큰 {} / {}",
+                    format_compact_token_count(u),
+                    format_compact_token_count(b)
+                ),
+                tone,
+            ))
+        }
+        (Some(u), None) if u > 0 => Some((
+            format!("토큰 {}", format_compact_token_count(u)),
+            StatusTone::Idle,
+        )),
+        (None, Some(b)) if b > 0 => Some((
+            format!("토큰 한도 {}", format_compact_token_count(b)),
+            StatusTone::Idle,
+        )),
+        _ => None,
+    }
+}
+
 fn room_composer_placeholder(
     connected: bool,
     host_mode: HostMode,
@@ -14512,10 +17417,21 @@ fn room_composer_placeholder(
         return "전체 봇 멈춤이 켜져 있어 입력이 잠겨 있습니다.".to_string();
     }
     if room.is_halted_loop() {
-        return "반복 멈춤(HALTED_LOOP) 상태라 새 입력이 잠겨 있습니다.".to_string();
+        return "반복 멈춤 상태입니다. 위의 '다시 이어서 실행'으로 이어갈 수 있습니다.".to_string();
+    }
+    if room.is_halted_budget() {
+        return "한도 멈춤 상태입니다. 위의 '다시 이어서 실행'으로 이어갈 수 있습니다.".to_string();
     }
     if room_is_terminal(room) {
         return "중단되거나 보관된 그룹 대화입니다.".to_string();
+    }
+    if room.is_awaiting_owner()
+        || room
+            .owner_cards
+            .iter()
+            .any(|c| c.kind == "ask_owner" && c.is_pending())
+    {
+        return "확인이 필요한 질문에 답변하세요…".to_string();
     }
     if room.state.trim().eq_ignore_ascii_case("COMPLETED") {
         return format!("{}에 후속 메시지 보내기… (@봇이름 으로 1명 지정 가능)", room.name);
@@ -14565,6 +17481,7 @@ mod tests {
             created_label: None,
             work_titles: Vec::new(),
             tool_events: Vec::new(),
+            ..Default::default()
         };
         let mut snapshot = vec![reply("first", "1단계"), reply("second", "")];
         merge_chat_snapshot(
@@ -15425,6 +18342,7 @@ mod tests {
             created_label: Some("응답 중".to_string()),
             work_titles: Vec::new(),
             tool_events: Vec::new(),
+            ..Default::default()
         }];
         let active_turn = BotWorkingTurnState {
             started_at_ms: 1_000,
@@ -15543,6 +18461,7 @@ mod tests {
             created_label: Some("응답 중".to_string()),
             work_titles: Vec::new(),
             tool_events: Vec::new(),
+            ..Default::default()
         }];
         let active_turn = BotWorkingTurnState {
             started_at_ms: 1_000,
@@ -15818,6 +18737,7 @@ mod tests {
                 created_label: None,
                 work_titles: Vec::new(),
                 tool_events: Vec::new(),
+                ..Default::default()
             }];
             assert!(
                 !reconcile_bot_messages_progress_state(
@@ -15841,6 +18761,7 @@ mod tests {
             created_label: Some("14:32".to_string()),
             work_titles: Vec::new(),
             tool_events: Vec::new(),
+            ..Default::default()
         }];
         assert!(reconcile_bot_messages_progress_state(
             "bot-dd",
@@ -16078,6 +18999,7 @@ mod tests {
             created_label: Some("10:12".to_string()),
             work_titles: vec!["조사 완료".to_string()],
             tool_events: vec![tool_ev.clone()],
+            ..Default::default()
         }];
         let empty_live = vec![BotChatMessageView {
             message_id: "m-persisted".to_string(),
@@ -16086,6 +19008,7 @@ mod tests {
             created_label: None,
             work_titles: Vec::new(),
             tool_events: Vec::new(),
+            ..Default::default()
         }];
         merge_chat_snapshot(&mut persisted_snapshot, empty_live.into_iter());
         assert_eq!(persisted_snapshot[0].content, "저장된 최종 응답");
@@ -16102,6 +19025,7 @@ mod tests {
             created_label: None,
             work_titles: Vec::new(),
             tool_events: Vec::new(),
+            ..Default::default()
         }];
         let live_with_tools = vec![BotChatMessageView {
             message_id: "m-live".to_string(),
@@ -16110,6 +19034,7 @@ mod tests {
             created_label: Some("10:15".to_string()),
             work_titles: Vec::new(),
             tool_events: vec![tool_ev.clone()],
+            ..Default::default()
         }];
         merge_chat_snapshot(&mut without_tools, live_with_tools.into_iter());
         assert_eq!(without_tools[0].content, "갱신된 본문");
@@ -16651,5 +19576,455 @@ mod tests {
             updated_at: "2026-12-02T12:03:00Z".to_string(),
         };
         assert!(build_computer_control_banner(&estopped).is_none());
+    }
+
+    #[test]
+    fn room_handoff_chip_token_budget_placeholder_and_humanized_shell_pills() {
+        let chip = format_room_handoff_chip_label(
+            "기획 봇",
+            "코딩 봇",
+            Some("API 스키마 변경안과 테스트 계획을 검토해 주세요"),
+            Some(2),
+            6,
+        );
+        assert!(chip.starts_with("기획 봇 → 코딩 봇 · "));
+        assert!(chip.ends_with(" · 단계 2/6"));
+
+        assert_eq!(
+            format_room_token_budget_pill(Some(14_200), Some(40_000)),
+            Some(("토큰 14.2K / 40.0K".to_string(), StatusTone::Idle))
+        );
+        assert_eq!(
+            format_room_token_budget_pill(Some(34_000), Some(40_000)),
+            Some(("토큰 34.0K / 40.0K".to_string(), StatusTone::Needs))
+        );
+        assert_eq!(
+            format_room_token_budget_pill(Some(42_000), Some(40_000)),
+            Some(("토큰 42.0K / 40.0K".to_string(), StatusTone::Failed))
+        );
+        assert_eq!(format_room_token_budget_pill(None, None), None);
+
+        let awaiting_room = RoomSummary {
+            room_id: "room-ask".to_string(),
+            name: "시장 조사".to_string(),
+            mode: "pipeline".to_string(),
+            state: "AWAITING_OWNER".to_string(),
+            ..Default::default()
+        };
+        assert_eq!(
+            room_composer_placeholder(true, HostMode::Normal, false, &awaiting_room),
+            "확인이 필요한 질문에 답변하세요…"
+        );
+
+        let halted_budget = RoomSummary {
+            state: "HALTED_BUDGET".to_string(),
+            ..awaiting_room
+        };
+        assert!(
+            room_composer_placeholder(true, HostMode::Normal, false, &halted_budget)
+                .contains("다시 이어서 실행")
+        );
+
+        assert_eq!(
+            humanize_shell_command_pill("/bin/zsh -lc 'rg -n RoomOwnerCard crates/'").as_deref(),
+            Some("코드 검색")
+        );
+        assert_eq!(
+            humanize_shell_command_pill("/bin/bash -lc 'git status --short'").as_deref(),
+            Some("Git 상태 확인")
+        );
+        assert_eq!(
+            humanize_shell_command_pill("/bin/zsh -lc 'cargo test -p desk-protocol'").as_deref(),
+            Some("테스트 실행")
+        );
+        let shell_items = [
+            ("tool", "Bash", Some("/bin/zsh -lc 'rg -n RoomOwnerCard crates/'")),
+            ("tool", "Bash", Some("/bin/bash -lc 'git status --short'")),
+            ("tool", "/bin/zsh -lc 'cargo test -p desk-protocol'", None),
+            ("tool", "github_read_repo_activity", None),
+            ("tool", "web_fetch_readonly", Some("https://example.com/report")),
+        ];
+        let labels: Vec<String> = shell_items
+            .iter()
+            .filter_map(|(k, n, d)| format_activity_pill_label(k, n, *d))
+            .collect();
+        for label in &labels {
+            assert!(!label.contains("/bin/zsh"), "raw shell leaked: {label}");
+            assert!(!label.contains("/bin/bash"), "raw shell leaked: {label}");
+        }
+        assert!(labels.iter().any(|l| l.contains("GitHub 활동 조회")));
+        assert!(labels.iter().any(|l| l.contains("웹 문서 조회")));
+        assert!(labels.iter().any(|l| l.contains("테스트 실행")));
+    }
+
+    #[test]
+    fn dual_lru_enforces_five_by_200_count_cap_and_32_mib_byte_cap_preserving_active() {
+        let mut lru = TranscriptLruCache::default();
+        let mut bot_msgs: HashMap<String, Vec<BotChatMessageView>> = HashMap::new();
+        let mut room_details: HashMap<String, RoomDetail> = HashMap::new();
+        let mut bot_paging: HashMap<String, TranscriptPagingState> = HashMap::new();
+        let mut room_paging: HashMap<String, TranscriptPagingState> = HashMap::new();
+
+        for idx in 0..8 {
+            let bot_id = format!("bot-{idx}");
+            let mut rows = Vec::with_capacity(260);
+            for m in 0..260 {
+                rows.push(BotChatMessageView {
+                    message_id: format!("{bot_id}-m-{m}"),
+                    role: "assistant".to_string(),
+                    content: format!("메시지 본문 {m}"),
+                    page_seq: Some(m.to_string()),
+                    ..Default::default()
+                });
+            }
+            bot_msgs.insert(bot_id.clone(), rows);
+            lru.touch(TranscriptCacheKey::Bot(bot_id));
+        }
+
+        let mut blobs: HashMap<String, ToolOutputBlobViewState> = HashMap::new();
+        let mut blobs_order: VecDeque<String> = VecDeque::new();
+        let active = TranscriptCacheKey::Bot("bot-7".to_string());
+        let evicted = {
+            let mut stores = TranscriptCacheStores {
+                messages_by_bot: &mut bot_msgs,
+                room_details: &mut room_details,
+                bot_paging: &mut bot_paging,
+                room_paging: &mut room_paging,
+                tool_output_blobs: &mut blobs,
+                tool_output_blobs_order: &mut blobs_order,
+            };
+            lru.enforce_caps(Some(&active), &mut stores)
+        };
+        assert_eq!(
+            evicted,
+            vec![
+                TranscriptCacheKey::Bot("bot-0".to_string()),
+                TranscriptCacheKey::Bot("bot-1".to_string()),
+            ]
+        );
+        assert!(!bot_msgs.contains_key("bot-0"));
+        assert!(!bot_msgs.contains_key("bot-1"));
+        assert_eq!(bot_msgs["bot-7"].len(), 260);
+        for kept in 2..=6 {
+            let key = format!("bot-{kept}");
+            assert_eq!(
+                bot_msgs[&key].len(),
+                MAX_INACTIVE_MESSAGES_PER_TRANSCRIPT,
+                "inactive bot {key} must be trimmed to 200 messages"
+            );
+            assert_eq!(
+                bot_msgs[&key].first().map(|m| m.message_id.as_str()),
+                Some(format!("{key}-m-60").as_str())
+            );
+        }
+        let (inactive_count, inactive_bytes) =
+            lru.inactive_usage(Some(&active), &bot_msgs, &room_details, &blobs);
+        assert_eq!(inactive_count, MAX_INACTIVE_TRANSCRIPTS);
+        assert!(inactive_bytes <= MAX_INACTIVE_TRANSCRIPT_BYTES);
+
+        let mut byte_lru = TranscriptLruCache::default();
+        let mut byte_bots: HashMap<String, Vec<BotChatMessageView>> = HashMap::new();
+        let mut byte_rooms: HashMap<String, RoomDetail> = HashMap::new();
+        let mut byte_bot_paging: HashMap<String, TranscriptPagingState> = HashMap::new();
+        let mut byte_room_paging: HashMap<String, TranscriptPagingState> = HashMap::new();
+        let mut byte_blobs: HashMap<String, ToolOutputBlobViewState> = HashMap::new();
+        let mut byte_blobs_order: VecDeque<String> = VecDeque::new();
+        let eleven_mib_payload = "x".repeat(11 * 1024 * 1024);
+        for idx in 0..4 {
+            let room_id = format!("room-{idx}");
+            byte_rooms.insert(
+                room_id.clone(),
+                RoomDetail {
+                    room: RoomSummary {
+                        room_id: room_id.clone(),
+                        name: format!("방 {idx}"),
+                        mode: "pipeline".to_string(),
+                        state: "IDLE".to_string(),
+                        ..Default::default()
+                    },
+                    messages: vec![RoomMessage {
+                        message_id: format!("rm-{idx}"),
+                        room_id: room_id.clone(),
+                        sender_bot_id: Some("bot-a".to_string()),
+                        sender_role: "assistant".to_string(),
+                        content: eleven_mib_payload.clone(),
+                        turn_seq: Some(idx as i64 + 1),
+                        seq_order: Some(idx as i64 + 1),
+                        tool_output_blob_id: Some(format!("blob-room-{idx}")),
+                        truncated: true,
+                        created_at: None,
+                        ..Default::default()
+                    }],
+                },
+            );
+            byte_blobs.insert(
+                format!("blob-room-{idx}"),
+                ToolOutputBlobViewState::Loaded {
+                    content: "b".repeat(256 * 1024),
+                    byte_len: 262_144,
+                    truncated: false,
+                    expanded: false,
+                },
+            );
+            byte_blobs_order.push_back(format!("blob-room-{idx}"));
+            byte_lru.touch(TranscriptCacheKey::Room(room_id));
+        }
+        let active_room = TranscriptCacheKey::Room("room-3".to_string());
+        let byte_evicted = {
+            let mut stores = TranscriptCacheStores {
+                messages_by_bot: &mut byte_bots,
+                room_details: &mut byte_rooms,
+                bot_paging: &mut byte_bot_paging,
+                room_paging: &mut byte_room_paging,
+                tool_output_blobs: &mut byte_blobs,
+                tool_output_blobs_order: &mut byte_blobs_order,
+            };
+            byte_lru.enforce_caps(Some(&active_room), &mut stores)
+        };
+        assert_eq!(byte_evicted, vec![TranscriptCacheKey::Room("room-0".to_string())]);
+        assert!(!byte_rooms.contains_key("room-0"));
+        assert!(!byte_blobs.contains_key("blob-room-0"));
+        assert!(byte_rooms.contains_key("room-1"));
+        assert!(byte_rooms.contains_key("room-2"));
+        assert!(byte_rooms.contains_key("room-3"));
+        let (_, remaining_inactive_bytes) =
+            byte_lru.inactive_usage(Some(&active_room), &byte_bots, &byte_rooms, &byte_blobs);
+        assert!(
+            remaining_inactive_bytes <= MAX_INACTIVE_TRANSCRIPT_BYTES,
+            "inactive bytes {remaining_inactive_bytes} exceeded 32 MiB cap"
+        );
+
+        let mut blob_cap_lru = TranscriptLruCache::default();
+        let mut blob_cap_bots: HashMap<String, Vec<BotChatMessageView>> = HashMap::new();
+        let mut blob_cap_rooms: HashMap<String, RoomDetail> = HashMap::new();
+        let mut blob_cap_bot_paging: HashMap<String, TranscriptPagingState> = HashMap::new();
+        let mut blob_cap_room_paging: HashMap<String, TranscriptPagingState> = HashMap::new();
+        let mut blob_cap_store: HashMap<String, ToolOutputBlobViewState> = HashMap::new();
+        let mut blob_cap_order: VecDeque<String> = VecDeque::new();
+        let ten_mib = "z".repeat(10 * 1024 * 1024);
+        let active_bot_msgs: Vec<BotChatMessageView> = (0..4)
+            .map(|i| BotChatMessageView {
+                message_id: format!("bm-{i}"),
+                role: "assistant".to_string(),
+                content: "요약".to_string(),
+                tool_output_blob_id: Some(format!("big-blob-{i}")),
+                truncated: true,
+                ..Default::default()
+            })
+            .collect();
+        blob_cap_bots.insert("bot-active".to_string(), active_bot_msgs);
+        blob_cap_lru.touch(TranscriptCacheKey::Bot("bot-active".to_string()));
+        for i in 0..4 {
+            let id = format!("big-blob-{i}");
+            blob_cap_store.insert(
+                id.clone(),
+                ToolOutputBlobViewState::Loaded {
+                    content: ten_mib.clone(),
+                    byte_len: ten_mib.len() as u64,
+                    truncated: false,
+                    expanded: true,
+                },
+            );
+            blob_cap_order.push_back(id);
+        }
+        let active_bot_key = TranscriptCacheKey::Bot("bot-active".to_string());
+        {
+            let mut stores = TranscriptCacheStores {
+                messages_by_bot: &mut blob_cap_bots,
+                room_details: &mut blob_cap_rooms,
+                bot_paging: &mut blob_cap_bot_paging,
+                room_paging: &mut blob_cap_room_paging,
+                tool_output_blobs: &mut blob_cap_store,
+                tool_output_blobs_order: &mut blob_cap_order,
+            };
+            blob_cap_lru.enforce_caps(Some(&active_bot_key), &mut stores);
+        }
+        assert!(!blob_cap_store.contains_key("big-blob-0"));
+        let (_, total_blob_bytes) = blob_cap_lru.inactive_usage(
+            Some(&active_bot_key),
+            &blob_cap_bots,
+            &blob_cap_rooms,
+            &blob_cap_store,
+        );
+        assert!(total_blob_bytes <= MAX_INACTIVE_TRANSCRIPT_BYTES);
+    }
+
+    #[test]
+    fn merge_bot_view_messages_rejects_stale_content_revision_and_counts_prepends() {
+        let existing = vec![
+            BotChatMessageView {
+                message_id: "m-20".to_string(),
+                role: "assistant".to_string(),
+                content: "최신 스트리밍 본문".to_string(),
+                page_seq: Some("20".to_string()),
+                content_revision: Some(5),
+                ..Default::default()
+            },
+            BotChatMessageView {
+                message_id: "m-21".to_string(),
+                role: "user".to_string(),
+                content: "후속 질문".to_string(),
+                page_seq: Some("21".to_string()),
+                content_revision: Some(1),
+                ..Default::default()
+            },
+        ];
+
+        let incoming_older_page = vec![
+            BotChatMessageView {
+                message_id: "m-18".to_string(),
+                role: "user".to_string(),
+                content: "이전 질문".to_string(),
+                page_seq: Some("18".to_string()),
+                content_revision: Some(1),
+                ..Default::default()
+            },
+            BotChatMessageView {
+                message_id: "m-19".to_string(),
+                role: "assistant".to_string(),
+                content: "이전 답변".to_string(),
+                page_seq: Some("19".to_string()),
+                content_revision: Some(2),
+                ..Default::default()
+            },
+            BotChatMessageView {
+                message_id: "m-20".to_string(),
+                role: "assistant".to_string(),
+                content: "오래된 GET 본문".to_string(),
+                page_seq: Some("20".to_string()),
+                content_revision: Some(3),
+                ..Default::default()
+            },
+        ];
+
+        let (merged, prepended) =
+            merge_bot_view_messages_page(&existing, &incoming_older_page, true);
+        assert_eq!(prepended, 2);
+        let ids: Vec<&str> = merged.iter().map(|m| m.message_id.as_str()).collect();
+        assert_eq!(ids, vec!["m-18", "m-19", "m-20", "m-21"]);
+        assert_eq!(merged[2].content, "최신 스트리밍 본문");
+        assert_eq!(merged[2].content_revision, Some(5));
+
+        let streamed_draft = vec![BotChatMessageView {
+            message_id: "m-stream".to_string(),
+            role: "assistant".to_string(),
+            content: "델타1델타2델타3델타4델타5델타6델타7델타8델타9델타10".to_string(),
+            created_label: Some("응답 중".to_string()),
+            content_revision: None,
+            local_stream_active: true,
+            ..Default::default()
+        }];
+        let server_rev1 = vec![BotChatMessageView {
+            message_id: "m-stream".to_string(),
+            role: "assistant".to_string(),
+            content: "서버 확정 최종 응답".to_string(),
+            created_label: Some("14:30".to_string()),
+            page_seq: Some("99".to_string()),
+            content_revision: Some(1),
+            tool_output_blob_id: Some("blob-99".to_string()),
+            truncated: true,
+            local_stream_active: false,
+            ..Default::default()
+        }];
+        let (reconciled, _) = merge_bot_view_messages_page(&streamed_draft, &server_rev1, false);
+        assert_eq!(reconciled[0].content, "서버 확정 최종 응답");
+        assert_eq!(reconciled[0].content_revision, Some(1));
+        assert_eq!(reconciled[0].page_seq.as_deref(), Some("99"));
+        assert_eq!(
+            reconciled[0].tool_output_blob_id.as_deref(),
+            Some("blob-99")
+        );
+        assert!(reconciled[0].truncated);
+        assert!(!reconciled[0].local_stream_active);
+
+        let rev3_missing_meta = vec![BotChatMessageView {
+            message_id: "m-meta".to_string(),
+            role: "assistant".to_string(),
+            content: "서버 최신 리비전 3 본문".to_string(),
+            content_revision: Some(3),
+            ..Default::default()
+        }];
+        let stale_rev1_with_meta = vec![BotChatMessageView {
+            message_id: "m-meta".to_string(),
+            role: "assistant".to_string(),
+            content: "오래된 리비전 1 본문".to_string(),
+            page_seq: Some("105".to_string()),
+            content_revision: Some(1),
+            tool_output_blob_id: Some("blob-105".to_string()),
+            truncated: true,
+            ..Default::default()
+        }];
+        let (meta_merged, _) =
+            merge_bot_view_messages_page(&rev3_missing_meta, &stale_rev1_with_meta, false);
+        assert_eq!(meta_merged[0].content, "서버 최신 리비전 3 본문");
+        assert_eq!(meta_merged[0].page_seq.as_deref(), Some("105"));
+        assert_eq!(
+            meta_merged[0].tool_output_blob_id.as_deref(),
+            Some("blob-105")
+        );
+        assert!(meta_merged[0].truncated);
+    }
+
+    #[test]
+    fn humanized_transcript_errors_and_blob_card_gating_follow_adr0003() {
+        for raw in [
+            "http error 502: bad gateway",
+            "http error 404: blob_not_found",
+            "connection refused: tcp connect timeout",
+        ] {
+            let blob_msg = humanize_tool_blob_error(raw);
+            let page_msg = humanize_history_page_error(raw);
+            for msg in [&blob_msg, &page_msg] {
+                assert!(!msg.to_ascii_lowercase().contains("http error"), "leaked raw error: {msg}");
+                assert!(!msg.contains("502"), "leaked status code: {msg}");
+                assert!(!msg.contains("404"), "leaked status code: {msg}");
+                assert!(!msg.contains("blob_not_found"), "leaked code: {msg}");
+            }
+        }
+        assert_eq!(
+            extract_tool_output_blob_ref(Some("blob-1"), false, &[]),
+            None
+        );
+        assert_eq!(
+            extract_tool_output_blob_ref(Some("blob-1"), true, &[]),
+            Some(("blob-1".to_string(), String::new()))
+        );
+    }
+
+    #[test]
+    fn prepend_anchor_offset_preserves_pixel_offset_and_utf8_tool_output_truncation() {
+        let before = gpui::ListOffset {
+            item_ix: 12,
+            offset_in_item: px(18.5),
+        };
+        let shifted = compute_prepend_anchor_offset(before, 1, 1, 40);
+        assert_eq!(shifted.item_ix, 52);
+        assert!((f32::from(shifted.offset_in_item) - 18.5).abs() <= 0.001);
+
+        let last_page_shifted = compute_prepend_anchor_offset(before, 1, 0, 40);
+        assert_eq!(last_page_shifted.item_ix, 51);
+        assert!((f32::from(last_page_shifted.offset_in_item) - 18.5).abs() <= 0.001);
+
+        let on_load_older_row = gpui::ListOffset {
+            item_ix: 0,
+            offset_in_item: px(4.0),
+        };
+        let pinned_first_msg = compute_prepend_anchor_offset(on_load_older_row, 1, 1, 40);
+        assert_eq!(pinned_first_msg.item_ix, 41);
+        assert!(f32::from(pinned_first_msg.offset_in_item).abs() <= 0.001);
+
+        let korean = "가".repeat(6000);
+        assert!(korean.len() > TOOL_OUTPUT_PREVIEW_MAX_BYTES);
+        let (preview, was_truncated) =
+            truncate_tool_output_preview(&korean, TOOL_OUTPUT_PREVIEW_MAX_BYTES);
+        assert!(was_truncated);
+        assert!(preview.len() <= TOOL_OUTPUT_PREVIEW_MAX_BYTES);
+        assert!(preview.chars().all(|c| c == '가'));
+
+        let short = "정상 짧은 출력";
+        let (short_preview, short_truncated) =
+            truncate_tool_output_preview(short, TOOL_OUTPUT_PREVIEW_MAX_BYTES);
+        assert!(!short_truncated);
+        assert_eq!(short_preview, short);
     }
 }

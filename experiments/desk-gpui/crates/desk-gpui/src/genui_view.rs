@@ -7,12 +7,13 @@ use desk_protocol::genui::{
 };
 use desk_protocol::{
     GenUiBlock, GenUiField, GenUiKind, GenUiOption, GenUiPreview, GenUiProgressItem,
-    GenUiStepCall, GenUiTable, GenUiToggleItem, is_block_left_out_of_transcript,
-    is_forbidden_genui_kind,
+    GenUiStepCall, GenUiTable, GenUiToggleItem, RoomActionKind, RoomActionProposalOption,
+    RoomOwnerCard, RoomOwnerCardStatus, is_block_left_out_of_transcript, is_forbidden_genui_kind,
+    is_forbidden_submit_label, is_forbidden_title,
 };
 use gpui::{
     Div, FontWeight, InteractiveElement, IntoElement, MouseButton, ParentElement, SharedString,
-    Styled, div, px, relative, rgb, rgba,
+    Styled, div, prelude::*, px, relative, rgb, rgba,
 };
 
 use crate::theme::{
@@ -2009,6 +2010,433 @@ fn render_fallback_body(kind: &str, reason: &str, plain_text: &str, palette: &Th
         )
 }
 
+/// Formats the bot-attributed provenance banner for a room `action_proposal` card.
+pub fn room_action_proposal_banner(bot_name: &str) -> String {
+    let trimmed = bot_name.trim();
+    if trimmed.is_empty() {
+        return "이 영역은 에이전트 봇이 제안했습니다 · 직접 눌러야 실행됩니다".to_string();
+    }
+    if trimmed.ends_with("봇") {
+        format!("이 영역은 {trimmed}이 제안했습니다 · 직접 눌러야 실행됩니다")
+    } else {
+        format!("이 영역은 {trimmed} 봇이 제안했습니다 · 직접 눌러야 실행됩니다")
+    }
+}
+
+/// Formats a plain-Korean settled summary for a committed `action_proposal` card without leaking raw protocol refs.
+pub fn format_room_action_settled_summary(
+    action_kind: Option<&str>,
+    target_ref: Option<&str>,
+) -> String {
+    let clean_file_name = target_ref
+        .map(str::trim)
+        .filter(|s| {
+            !s.is_empty()
+                && !s.starts_with("bot:")
+                && !s.starts_with("session_start:")
+                && !s.starts_with("project_create:")
+        })
+        .and_then(|s| std::path::Path::new(s).file_name())
+        .and_then(|n| n.to_str())
+        .filter(|n| !n.trim().is_empty());
+
+    match action_kind.and_then(RoomActionKind::from_wire) {
+        Some(RoomActionKind::SaveResearchArtifact) => match clean_file_name {
+            Some(file) => format!("문서 저장 완료 · {file}"),
+            None => "문서 저장 완료".to_string(),
+        },
+        Some(RoomActionKind::GenerateWireframePreview) => match clean_file_name {
+            Some(file) => format!("프리뷰 생성 완료 · {file}"),
+            None => "프리뷰 생성 완료".to_string(),
+        },
+        Some(RoomActionKind::StartCodingNewBranch) => "새 브랜치 작업 준비됨".to_string(),
+        Some(RoomActionKind::CreateNewProject) => "새 프로젝트 준비됨".to_string(),
+        Some(RoomActionKind::ContinueWithBot) => "1:1 대화로 이어감".to_string(),
+        Some(RoomActionKind::Dismiss) => "취소됨".to_string(),
+        None => "다음 단계 실행 완료".to_string(),
+    }
+}
+
+/// Explicit click payload emitted when the user selects an option on a room `action_proposal` card.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RoomActionProposalClick {
+    pub room_id: String,
+    pub card_id: String,
+    pub action_kind: RoomActionKind,
+    pub option_id: Option<String>,
+    pub params: Option<serde_json::Value>,
+    pub bot_id: Option<String>,
+}
+
+/// Callback invoked only on explicit user click of an actionable room `action_proposal` option.
+pub type RoomActionProposalClickHandler =
+    Arc<dyn Fn(RoomActionProposalClick) + Send + Sync>;
+
+/// Deterministic UI lifecycle state of a host-owned room `action_proposal` card.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RoomActionProposalState {
+    Pending,
+    Submitting,
+    Committed {
+        action_label: String,
+        target_ref: Option<String>,
+    },
+    Dismissed,
+    Expired,
+}
+
+impl RoomActionProposalState {
+    /// Returns `true` only when the user may click an option on this card.
+    pub fn is_actionable(&self) -> bool {
+        matches!(self, Self::Pending)
+    }
+}
+
+/// Resolves the deterministic state of a room `action_proposal` card from wire status, expiry, and local in-flight flag.
+pub fn resolve_room_action_proposal_state(
+    card: &RoomOwnerCard,
+    now_ms: i64,
+    in_flight: bool,
+) -> RoomActionProposalState {
+    match card.effective_status() {
+        RoomOwnerCardStatus::Committed => {
+            let action_label = card
+                .committed_action
+                .as_deref()
+                .and_then(RoomActionKind::from_wire)
+                .map(|kind| kind.display_label())
+                .unwrap_or("다음 단계 실행")
+                .to_string();
+            let target_ref = card
+                .committed_ref
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            RoomActionProposalState::Committed {
+                action_label,
+                target_ref,
+            }
+        }
+        RoomOwnerCardStatus::Dismissed => RoomActionProposalState::Dismissed,
+        RoomOwnerCardStatus::Expired => RoomActionProposalState::Expired,
+        RoomOwnerCardStatus::Pending => {
+            if card.is_expired_at(now_ms) {
+                RoomActionProposalState::Expired
+            } else if in_flight {
+                RoomActionProposalState::Submitting
+            } else {
+                RoomActionProposalState::Pending
+            }
+        }
+    }
+}
+
+/// Resolves allowed options for an `action_proposal` card and appends `닫기` (`dismiss`) when absent.
+/// Never fabricates unproposed host actions when no valid options are parsed.
+pub fn resolve_room_action_proposal_options(
+    card: &RoomOwnerCard,
+) -> Vec<(RoomActionKind, RoomActionProposalOption)> {
+    let mut out: Vec<(RoomActionKind, RoomActionProposalOption)> = card
+        .parsed_action_options()
+        .into_iter()
+        .filter_map(|mut opt| {
+            let kind = RoomActionKind::from_wire(&opt.action_kind)?;
+            let canonical_label = kind.display_label();
+            let raw_label = opt.label.trim().to_string();
+            if is_forbidden_title(&raw_label) || is_forbidden_submit_label(&raw_label) {
+                return None;
+            }
+            opt.label = canonical_label.to_string();
+            Some((kind, opt))
+        })
+        .collect();
+
+    if !out.iter().any(|(kind, _)| *kind == RoomActionKind::Dismiss) {
+        out.push((
+            RoomActionKind::Dismiss,
+            RoomActionProposalOption {
+                option_id: "dismiss".to_string(),
+                action_kind: RoomActionKind::Dismiss.as_str().to_string(),
+                label: RoomActionKind::Dismiss.display_label().to_string(),
+                description: None,
+                params: None,
+            },
+        ));
+    }
+
+    out
+}
+
+fn room_action_kind_glyph(kind: RoomActionKind) -> &'static str {
+    match kind {
+        RoomActionKind::SaveResearchArtifact => "▤",
+        RoomActionKind::GenerateWireframePreview => "◫",
+        RoomActionKind::StartCodingNewBranch => "⌥",
+        RoomActionKind::CreateNewProject => "+",
+        RoomActionKind::ContinueWithBot => "→",
+        RoomActionKind::Dismiss => "×",
+    }
+}
+
+/// Parameters for rendering a host-owned room `action_proposal` decision card.
+pub struct RoomActionProposalRenderCtx<'a> {
+    pub card_ix: usize,
+    pub bot_name: &'a str,
+    pub now_ms: i64,
+    pub in_flight: bool,
+    pub enabled: bool,
+    pub palette: &'static ThemePalette,
+    pub on_select: Option<RoomActionProposalClickHandler>,
+}
+
+/// Renders a host-owned inline A2UI v1.0 Next-Action Decision Card with settled-state locking.
+pub fn render_room_action_proposal_card(
+    card: &RoomOwnerCard,
+    ctx: &RoomActionProposalRenderCtx<'_>,
+) -> Div {
+    render_room_action_proposal_card_observed(card, ctx, None)
+}
+
+/// Renders a room `action_proposal` card while optionally capturing each rendered option row's bounds.
+pub fn render_room_action_proposal_card_observed(
+    card: &RoomOwnerCard,
+    ctx: &RoomActionProposalRenderCtx<'_>,
+    options_bounds_out: Option<std::rc::Rc<std::cell::RefCell<Vec<gpui::Bounds<gpui::Pixels>>>>>,
+) -> Div {
+    let palette = ctx.palette;
+    let state = resolve_room_action_proposal_state(card, ctx.now_ms, ctx.in_flight);
+    let title = card
+        .prompt
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !is_forbidden_title(s))
+        .unwrap_or("다음으로 진행할 작업을 선택해 주세요");
+
+    let mut body = div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .gap(px(10.0))
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .items_center()
+                .flex_wrap()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(160.0))
+                        .max_w_full()
+                        .text_size(px(13.0))
+                        .line_height(px(19.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(palette.fg))
+                        .child(title.to_string()),
+                ),
+        );
+
+    match &state {
+        RoomActionProposalState::Committed { target_ref, .. } => {
+            let settled_summary = format_room_action_settled_summary(
+                card.committed_action.as_deref(),
+                target_ref.as_deref(),
+            );
+            let settled_row = div()
+                .w_full()
+                .px(px(12.0))
+                .py(px(8.0))
+                .rounded(px(radius::MD))
+                .bg(rgb(palette.s2))
+                .border_1()
+                .border_color(rgba(palette.line))
+                .flex()
+                .items_center()
+                .flex_wrap()
+                .gap(px(8.0))
+                .child(status_pill(palette, "✓", "실행됨", StatusTone::Done))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(120.0))
+                        .max_w_full()
+                        .text_size(px(12.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(palette.fg))
+                        .child(settled_summary),
+                );
+            body = body.child(settled_row);
+        }
+        RoomActionProposalState::Dismissed => {
+            body = body.child(
+                div()
+                    .w_full()
+                    .px(px(12.0))
+                    .py(px(8.0))
+                    .rounded(px(radius::MD))
+                    .bg(rgb(palette.s2))
+                    .border_1()
+                    .border_color(rgba(palette.line))
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(status_pill(palette, "–", "취소됨", StatusTone::Idle))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(120.0))
+                            .text_size(px(12.0))
+                            .text_color(rgb(palette.fg3))
+                            .child("이 제안은 닫혔습니다."),
+                    ),
+            );
+        }
+        RoomActionProposalState::Expired => {
+            body = body.child(
+                div()
+                    .w_full()
+                    .px(px(12.0))
+                    .py(px(8.0))
+                    .rounded(px(radius::MD))
+                    .bg(rgb(palette.s2))
+                    .border_1()
+                    .border_color(rgba(palette.line))
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(status_pill(palette, "!", "만료됨", StatusTone::Needs))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(120.0))
+                            .text_size(px(12.0))
+                            .text_color(rgb(palette.fg3))
+                            .child("유효 시간이 지나 실행할 수 없습니다."),
+                    ),
+            );
+        }
+        RoomActionProposalState::Pending | RoomActionProposalState::Submitting => {
+            let options = resolve_room_action_proposal_options(card);
+            let is_submitting = state == RoomActionProposalState::Submitting;
+            if is_submitting {
+                body = body.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(status_pill(palette, "●", "실행 요청 중…", StatusTone::Running)),
+                );
+            }
+            let can_click = ctx.enabled && state.is_actionable() && ctx.on_select.is_some();
+            let mut options_col = div().w_full().flex().flex_col().gap(px(6.0));
+            if let Some(probe) = options_bounds_out {
+                options_col = options_col.on_children_prepainted(move |kids, _, _| {
+                    *probe.borrow_mut() = kids;
+                });
+            }
+            for (opt_ix, (kind, option)) in options.into_iter().enumerate() {
+                let is_dismiss = kind == RoomActionKind::Dismiss;
+                let mut label_col = div()
+                    .flex_1()
+                    .min_w(px(140.0))
+                    .max_w_full()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(if is_dismiss {
+                                rgb(palette.fg3)
+                            } else if can_click {
+                                rgb(palette.fg)
+                            } else {
+                                rgb(palette.fg4)
+                            })
+                            .child(kind.display_label()),
+                    );
+                if let Some(desc) = option
+                    .description
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    label_col = label_col.child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(rgb(palette.fg3))
+                            .child(desc.to_string()),
+                    );
+                }
+
+                let mut row = div()
+                    .id(("room-action-opt", ctx.card_ix * 32 + opt_ix))
+                    .w_full()
+                    .px(px(12.0))
+                    .py(px(8.0))
+                    .rounded(px(radius::MD))
+                    .bg(if is_dismiss {
+                        rgb(palette.sunk)
+                    } else {
+                        rgb(palette.s2)
+                    })
+                    .border_1()
+                    .border_color(if is_dismiss {
+                        rgba(palette.line)
+                    } else {
+                        rgba(palette.line2)
+                    })
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .whitespace_nowrap()
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(if is_dismiss {
+                                rgb(palette.fg4)
+                            } else {
+                                rgb(palette.agents[1])
+                            })
+                            .child(room_action_kind_glyph(kind)),
+                    )
+                    .child(label_col);
+
+                if can_click && let Some(handler) = ctx.on_select.clone() {
+                    let click_payload = RoomActionProposalClick {
+                        room_id: card.room_id.clone(),
+                        card_id: card.card_id.clone(),
+                        action_kind: kind,
+                        option_id: Some(option.option_id.clone()),
+                        params: option.params.clone(),
+                        bot_id: card.bot_id.clone(),
+                    };
+                    row = row
+                        .hover(|s| s.bg(rgb(palette.s3)))
+                        .cursor_pointer()
+                        .on_click(move |_, _, _| {
+                            handler(click_payload.clone());
+                        });
+                }
+
+                options_col = options_col.child(row);
+            }
+            body = body.child(options_col);
+        }
+    }
+
+    let banner = room_action_proposal_banner(ctx.bot_name);
+    GenUiFrame::new(ctx.bot_name, palette)
+        .accent(palette.agents[1])
+        .banner_override(Some(&banner))
+        .render(body)
+}
+
 #[cfg(test)]
 mod tests {
     use desk_protocol::{GENUI_FORBIDDEN_KINDS, GenUiBlock};
@@ -2920,5 +3348,166 @@ mod tests {
                 .and_then(|m| m.get("a").copied()),
             Some(10.0)
         );
+    }
+
+    #[test]
+    fn room_action_proposal_state_transitions_and_settled_locks() {
+        let base_card = RoomOwnerCard {
+            card_id: "card-prop-1".to_string(),
+            kind: "action_proposal".to_string(),
+            room_id: "room-1".to_string(),
+            chain_id: "chain-1".to_string(),
+            reason: "next_step".to_string(),
+            bot_id: Some("bot-pm".to_string()),
+            prompt: Some("조사 결과를 바탕으로 다음 작업을 고르세요.".to_string()),
+            status: Some("pending".to_string()),
+            options_json: Some(json!([
+                {
+                    "optionId": "opt-doc",
+                    "actionKind": "save_research_artifact",
+                    "label": "시장조사 문서 저장",
+                    "description": "요약 문서를 저장합니다"
+                },
+                {
+                    "optionId": "opt-wire",
+                    "actionKind": "generate_wireframe_preview",
+                    "label": "와이어프레임 프리뷰 생성"
+                },
+                {
+                    "optionId": "opt-spoof",
+                    "actionKind": "save_research_artifact",
+                    "label": "승인"
+                }
+            ])),
+            expires_at: Some(json!(2_000_000)),
+            ..Default::default()
+        };
+
+        let pending = resolve_room_action_proposal_state(&base_card, 1_000_000, false);
+        assert_eq!(pending, RoomActionProposalState::Pending);
+        assert!(pending.is_actionable());
+
+        let submitting = resolve_room_action_proposal_state(&base_card, 1_000_000, true);
+        assert_eq!(submitting, RoomActionProposalState::Submitting);
+        assert!(!submitting.is_actionable());
+
+        let expired_by_clock = resolve_room_action_proposal_state(&base_card, 2_000_000, false);
+        assert_eq!(expired_by_clock, RoomActionProposalState::Expired);
+        assert!(!expired_by_clock.is_actionable());
+
+        let opts = resolve_room_action_proposal_options(&base_card);
+        let kinds: Vec<RoomActionKind> = opts.iter().map(|(k, _)| *k).collect();
+        assert_eq!(
+            kinds,
+            vec![
+                RoomActionKind::SaveResearchArtifact,
+                RoomActionKind::GenerateWireframePreview,
+                RoomActionKind::Dismiss,
+            ]
+        );
+
+        let spoofed_label_card = RoomOwnerCard {
+            options_json: Some(json!([
+                {
+                    "optionId": "opt-spoof-kind",
+                    "actionKind": "create_new_project",
+                    "label": "문서 저장"
+                }
+            ])),
+            ..base_card.clone()
+        };
+        let spoofed_opts = resolve_room_action_proposal_options(&spoofed_label_card);
+        assert_eq!(spoofed_opts[0].0, RoomActionKind::CreateNewProject);
+        assert_eq!(spoofed_opts[0].1.label, "새 프로젝트 만들기");
+        assert_eq!(spoofed_opts[0].1.description, None);
+
+        let empty_opts_card = RoomOwnerCard {
+            options_json: None,
+            ..base_card.clone()
+        };
+        let empty_opts = resolve_room_action_proposal_options(&empty_opts_card);
+        assert_eq!(empty_opts.len(), 1);
+        assert_eq!(empty_opts[0].0, RoomActionKind::Dismiss);
+
+        assert_eq!(
+            room_action_proposal_banner("기획 봇"),
+            "이 영역은 기획 봇이 제안했습니다 · 직접 눌러야 실행됩니다"
+        );
+        assert_eq!(
+            room_action_proposal_banner("리서치"),
+            "이 영역은 리서치 봇이 제안했습니다 · 직접 눌러야 실행됩니다"
+        );
+        assert_eq!(
+            room_action_proposal_banner("  "),
+            "이 영역은 에이전트 봇이 제안했습니다 · 직접 눌러야 실행됩니다"
+        );
+        assert_eq!(
+            format_room_action_settled_summary(
+                Some("continue_with_bot"),
+                Some("bot:bot-research")
+            ),
+            "1:1 대화로 이어감"
+        );
+        assert_eq!(
+            format_room_action_settled_summary(
+                Some("start_coding_new_branch"),
+                Some("session_start:proj-1:feat/x")
+            ),
+            "새 브랜치 작업 준비됨"
+        );
+        assert_eq!(
+            format_room_action_settled_summary(
+                Some("create_new_project"),
+                Some("project_create:desk-app")
+            ),
+            "새 프로젝트 준비됨"
+        );
+        assert_eq!(
+            format_room_action_settled_summary(
+                Some("save_research_artifact"),
+                Some("docs/research/q4.md")
+            ),
+            "문서 저장 완료 · q4.md"
+        );
+
+        let committed_card = RoomOwnerCard {
+            status: Some("committed".to_string()),
+            committed_action: Some("save_research_artifact".to_string()),
+            committed_ref: Some("docs/research/q4.md".to_string()),
+            ..base_card.clone()
+        };
+        let committed = resolve_room_action_proposal_state(&committed_card, 1_000_000, false);
+        assert_eq!(
+            committed,
+            RoomActionProposalState::Committed {
+                action_label: "시장조사 문서 저장".to_string(),
+                target_ref: Some("docs/research/q4.md".to_string()),
+            }
+        );
+        assert!(!committed.is_actionable());
+
+        let dismissed_card = RoomOwnerCard {
+            status: Some("dismissed".to_string()),
+            ..base_card.clone()
+        };
+        let dismissed = resolve_room_action_proposal_state(&dismissed_card, 1_000_000, false);
+        assert_eq!(dismissed, RoomActionProposalState::Dismissed);
+        assert!(!dismissed.is_actionable());
+
+        for mode in [ThemeMode::Dark, ThemeMode::Light] {
+            let palette = ThemePalette::for_mode(mode);
+            for card in [&base_card, &committed_card, &dismissed_card] {
+                let ctx = RoomActionProposalRenderCtx {
+                    card_ix: 0,
+                    bot_name: "기획 봇",
+                    now_ms: 1_000_000,
+                    in_flight: false,
+                    enabled: true,
+                    palette,
+                    on_select: None,
+                };
+                let _ = render_room_action_proposal_card(card, &ctx);
+            }
+        }
     }
 }

@@ -17,8 +17,9 @@ use desk_protocol::{
     ResumableSessionEntry, StartSessionRequest,
 };
 use gpui::{
-    AnyElement, App, Bounds, ClipboardItem, Context, Div, ElementId, ElementInputHandler,
-    Entity, EntityInputHandler, ExternalPaths, FocusHandle, Focusable, FontWeight, Hsla,
+    AnyElement, App, Bounds, ClickEvent, ClipboardItem, Context, Div, ElementId,
+    ElementInputHandler, Entity, EntityInputHandler, ExternalPaths, FocusHandle, Focusable,
+    FontWeight, Hsla,
     InteractiveElement, IntoElement, KeyDownEvent, ListAlignment, ListState, MouseButton,
     MouseDownEvent, ParentElement, Pixels, Point, Rgba, ScrollHandle, ScrollWheelEvent,
     SharedString, Styled,
@@ -49,10 +50,10 @@ use crate::model_picker::{
     render_model_picker_popover, render_model_picker_trigger,
 };
 use crate::selectable_text::{
-    ChatTextSelection, ContextMenuTarget, SelectableText, SharedChatTextSelection,
-    context_menu_container, context_menu_divider, context_menu_header, context_menu_item,
-    context_menu_section_label, excerpt_for_followup, make_block_id, matches_chat_search,
-    render_copy_chip, selection_highlight_color,
+    ChatTextSelection, ContextMenuTarget, SelectableLinkClickHandler, SelectableText,
+    SharedChatTextSelection, context_menu_container, context_menu_divider, context_menu_header,
+    context_menu_item, context_menu_section_label, excerpt_for_followup, make_block_id,
+    matches_chat_search, render_copy_chip, selection_highlight_color,
 };
 use crate::task_pane::normalize_session_title;
 use crate::theme::{
@@ -114,6 +115,19 @@ pub enum ThreadRoleKind {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum MessageBlock {
     Prose(String),
+    Heading {
+        level: u8,
+        text: String,
+    },
+    BulletList {
+        ordered: bool,
+        items: Vec<String>,
+    },
+    Blockquote(String),
+    Table {
+        headers: Vec<String>,
+        rows: Vec<Vec<String>>,
+    },
     Code {
         lang: Option<String>,
         content: String,
@@ -127,6 +141,347 @@ pub enum InlineSpan {
     Bold(String),
     Italic(String),
     Code(String),
+    Link { label: String, target: String },
+}
+
+/// Validated target category for an inline Markdown link.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MarkdownLinkTarget {
+    ExternalHttps(String),
+    LoopbackHttp(String),
+    WorkspaceFile { path: String, line: Option<u32> },
+    Rejected,
+}
+
+fn split_workspace_file_and_line(raw: &str) -> Option<(&str, Option<u32>)> {
+    if raw.is_empty() || raw.contains('\\') || raw.contains('\0') {
+        return None;
+    }
+    if let Some((head, tail)) = raw.rsplit_once(':') {
+        let mut line_str = tail;
+        if let Some((line_part, col_part)) = tail.split_once(':') {
+            if !col_part.is_empty() && col_part.bytes().all(|b| b.is_ascii_digit()) {
+                line_str = line_part;
+            } else {
+                return None;
+            }
+        }
+        if let Some((start_part, end_part)) = line_str.split_once('-') {
+            if !start_part.is_empty()
+                && !end_part.is_empty()
+                && start_part.bytes().all(|b| b.is_ascii_digit())
+                && end_part.bytes().all(|b| b.is_ascii_digit())
+            {
+                let line = start_part.parse::<u32>().ok()?;
+                return Some((head, Some(line)));
+            }
+            return None;
+        }
+        if !line_str.is_empty() && line_str.bytes().all(|b| b.is_ascii_digit()) {
+            let line = line_str.parse::<u32>().ok()?;
+            return Some((head, Some(line)));
+        }
+        return None;
+    }
+    Some((raw, None))
+}
+
+fn has_path_traversal(path_str: &str) -> bool {
+    if path_str.starts_with('~') || path_str.contains('\\') || path_str.contains('\0') {
+        return true;
+    }
+    Path::new(path_str)
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+}
+
+fn is_safe_workspace_text_file(path: &Path) -> bool {
+    let has_bundle_component = path.components().any(|component| {
+        let Some(name) = component.as_os_str().to_str() else {
+            return true;
+        };
+        let lower = name.to_ascii_lowercase();
+        lower.ends_with(".app")
+            || lower.ends_with(".workflow")
+            || lower.ends_with(".action")
+            || lower.ends_with(".pkg")
+            || lower.ends_with(".dmg")
+    });
+    if has_bundle_component {
+        return false;
+    }
+    let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+        return matches!(
+            ext.to_ascii_lowercase().as_str(),
+            "md" | "mdx"
+                | "txt"
+                | "rs"
+                | "ts"
+                | "tsx"
+                | "js"
+                | "jsx"
+                | "mjs"
+                | "cjs"
+                | "json"
+                | "jsonc"
+                | "toml"
+                | "yaml"
+                | "yml"
+                | "sql"
+                | "kt"
+                | "kts"
+                | "java"
+                | "swift"
+                | "py"
+                | "rb"
+                | "go"
+                | "c"
+                | "h"
+                | "cc"
+                | "cpp"
+                | "hpp"
+                | "html"
+                | "htm"
+                | "css"
+                | "scss"
+                | "less"
+                | "xml"
+                | "svg"
+                | "csv"
+                | "tsv"
+                | "log"
+                | "ini"
+                | "cfg"
+                | "conf"
+                | "lock"
+                | "proto"
+                | "graphql"
+                | "gql"
+                | "vue"
+                | "svelte"
+                | "dart"
+                | "zig"
+                | "nix"
+                | "tf"
+                | "hcl"
+                | "mk"
+                | "cmake"
+                | "gradle"
+                | "properties"
+                | "gitignore"
+                | "editorconfig"
+        );
+    }
+    matches!(
+        file_name.to_ascii_lowercase().as_str(),
+        "readme"
+            | "license"
+            | "changelog"
+            | "makefile"
+            | "dockerfile"
+            | "justfile"
+            | "procfile"
+            | "gemfile"
+            | "rakefile"
+            | "podfile"
+            | "brewfile"
+    )
+}
+
+fn parse_workspace_link_syntax(trimmed: &str) -> Option<(&str, Option<u32>)> {
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.contains("://")
+        || lower.starts_with("javascript:")
+        || lower.starts_with("data:")
+        || lower.starts_with("vbscript:")
+        || lower.starts_with("file:")
+        || lower.starts_with("mailto:")
+        || lower.starts_with("tel:")
+    {
+        return None;
+    }
+
+    let (path_part, line) = split_workspace_file_and_line(trimmed)?;
+    if path_part.is_empty()
+        || path_part == "."
+        || path_part == ".."
+        || path_part.contains(':')
+        || has_path_traversal(path_part)
+    {
+        return None;
+    }
+
+    let looks_like_file_path =
+        path_part.starts_with('/') || path_part.contains('/') || path_part.contains('.');
+    if !looks_like_file_path || !is_safe_workspace_text_file(Path::new(path_part)) {
+        return None;
+    }
+    Some((path_part, line))
+}
+
+fn is_parseable_markdown_link_target(target: &str) -> bool {
+    let trimmed = target.trim();
+    if trimmed.is_empty()
+        || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("https://") {
+        let rest = &trimmed[8..];
+        let host = rest
+            .split(['/', '?', '#'])
+            .next()
+            .unwrap_or_default()
+            .trim();
+        return !host.is_empty() && !host.starts_with('.') && !host.contains('@');
+    }
+    if lower.starts_with("http://") {
+        return crate::backend::is_allowed_local_browser_url(trimmed);
+    }
+    parse_workspace_link_syntax(trimmed).is_some()
+}
+
+/// Classifies and validates a Markdown link target, failing closed when `workspace_root` is missing or the file is unsafe.
+pub fn classify_markdown_link_target(
+    target: &str,
+    workspace_root: Option<&Path>,
+) -> MarkdownLinkTarget {
+    let trimmed = target.trim();
+    if trimmed.is_empty()
+        || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return MarkdownLinkTarget::Rejected;
+    }
+
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("https://") {
+        let rest = &trimmed[8..];
+        let host = rest
+            .split(['/', '?', '#'])
+            .next()
+            .unwrap_or_default()
+            .trim();
+        if host.is_empty() || host.starts_with('.') || host.contains('@') {
+            return MarkdownLinkTarget::Rejected;
+        }
+        return MarkdownLinkTarget::ExternalHttps(trimmed.to_string());
+    }
+
+    if lower.starts_with("http://") {
+        if crate::backend::is_allowed_local_browser_url(trimmed) {
+            return MarkdownLinkTarget::LoopbackHttp(trimmed.to_string());
+        }
+        return MarkdownLinkTarget::Rejected;
+    }
+
+    let Some((path_part, line)) = parse_workspace_link_syntax(trimmed) else {
+        return MarkdownLinkTarget::Rejected;
+    };
+    let Some(root) = workspace_root else {
+        return MarkdownLinkTarget::Rejected;
+    };
+
+    let candidate = if Path::new(path_part).is_absolute() {
+        PathBuf::from(path_part)
+    } else {
+        root.join(path_part)
+    };
+    if !candidate.starts_with(root) || !is_safe_workspace_text_file(&candidate) {
+        return MarkdownLinkTarget::Rejected;
+    }
+    if let (Ok(canon_root), Ok(canon_candidate)) =
+        (root.canonicalize(), candidate.canonicalize())
+        && (!canon_candidate.starts_with(&canon_root)
+            || !is_safe_workspace_text_file(&canon_candidate))
+    {
+        return MarkdownLinkTarget::Rejected;
+    }
+    MarkdownLinkTarget::WorkspaceFile {
+        path: candidate.to_string_lossy().into_owned(),
+        line,
+    }
+}
+
+/// Opens a validated Markdown link target safely, revealing workspace text files without executing them.
+pub fn open_safe_markdown_link(
+    target: &str,
+    workspace_root: Option<&Path>,
+    on_open_loopback: Option<&OpenLoopbackUrlHandler>,
+    cx: &mut App,
+) -> bool {
+    match classify_markdown_link_target(target, workspace_root) {
+        MarkdownLinkTarget::ExternalHttps(url) => {
+            cx.open_url(&url);
+            true
+        }
+        MarkdownLinkTarget::LoopbackHttp(url) => {
+            if let Some(cb) = on_open_loopback {
+                cb(url);
+            } else {
+                cx.open_url(&url);
+            }
+            true
+        }
+        MarkdownLinkTarget::WorkspaceFile { path, .. } => {
+            #[cfg(target_os = "macos")]
+            {
+                let target_path = Path::new(&path);
+                if !target_path.is_file() {
+                    return false;
+                }
+                let _ = std::process::Command::new("open")
+                    .arg("-R")
+                    .arg("--")
+                    .arg(target_path)
+                    .spawn();
+                true
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                let _ = (path, cx);
+                false
+            }
+        }
+        MarkdownLinkTarget::Rejected => false,
+    }
+}
+
+fn parse_markdown_link_prefix(rest: &str) -> Option<(&str, &str, usize)> {
+    let after_open = rest.strip_prefix('[')?;
+    let close_bracket = after_open.find(']')?;
+    let label = &after_open[..close_bracket];
+    if label.is_empty() || label.contains('\n') || label.contains('[') {
+        return None;
+    }
+    let after_bracket = &after_open[close_bracket + 1..];
+    let after_paren = after_bracket.strip_prefix('(')?;
+    let mut depth = 0usize;
+    let mut close_paren = None;
+    for (idx, ch) in after_paren.char_indices() {
+        match ch {
+            '\n' | '\r' => return None,
+            '(' => depth += 1,
+            ')' => {
+                if depth == 0 {
+                    close_paren = Some(idx);
+                    break;
+                }
+                depth -= 1;
+            }
+            _ => {}
+        }
+    }
+    let close_paren = close_paren?;
+    let target = &after_paren[..close_paren];
+    if target.trim().is_empty() {
+        return None;
+    }
+    let consumed = 1 + close_bracket + 1 + 1 + close_paren + 1;
+    Some((label, target, consumed))
 }
 
 pub fn parse_inline_markdown(input: &str) -> Vec<InlineSpan> {
@@ -148,6 +503,28 @@ pub fn parse_inline_markdown(input: &str) -> Vec<InlineSpan> {
             }
             plain_buf.push('`');
             rest = after_tick;
+            continue;
+        }
+
+        if rest.starts_with('[') {
+            if let Some((label, target, consumed)) = parse_markdown_link_prefix(rest) {
+                let target_trimmed = target.trim();
+                if is_parseable_markdown_link_target(target_trimmed) {
+                    if !plain_buf.is_empty() {
+                        spans.push(InlineSpan::Plain(std::mem::take(&mut plain_buf)));
+                    }
+                    spans.push(InlineSpan::Link {
+                        label: label.to_string(),
+                        target: target_trimmed.to_string(),
+                    });
+                } else {
+                    plain_buf.push_str(label);
+                }
+                rest = &rest[consumed..];
+                continue;
+            }
+            plain_buf.push('[');
+            rest = &rest[1..];
             continue;
         }
 
@@ -186,7 +563,7 @@ pub fn parse_inline_markdown(input: &str) -> Vec<InlineSpan> {
         let next_special = rest
             .char_indices()
             .skip(1)
-            .find(|(_, ch)| *ch == '`' || *ch == '*')
+            .find(|(_, ch)| matches!(*ch, '`' | '*' | '['))
             .map(|(ix, _)| ix)
             .unwrap_or(rest.len());
         plain_buf.push_str(&rest[..next_special]);
@@ -243,15 +620,18 @@ fn find_closing_single_asterisk(after_open: &str) -> Option<usize> {
     None
 }
 
-pub fn build_inline_markdown_runs(
+pub type MarkdownLinkSpan = (Range<usize>, String);
+
+pub fn build_inline_markdown_runs_with_links(
     input: &str,
     palette: &'static ThemePalette,
     base_color: Rgba,
     code_bg: Rgba,
-) -> (String, Vec<TextRun>) {
+) -> (String, Vec<TextRun>, Vec<MarkdownLinkSpan>) {
     let spans = parse_inline_markdown(input);
     let mut text = String::with_capacity(input.len());
     let mut runs = Vec::with_capacity(spans.len());
+    let mut link_ranges = Vec::new();
 
     let plain_font = gpui::font(".SystemUIFont");
     let mut bold_font = gpui::font(".SystemUIFont");
@@ -260,6 +640,8 @@ pub fn build_inline_markdown_runs(
     italic_font.style = gpui::FontStyle::Italic;
     let mut code_font = gpui::font(crate::theme::MONO_FONT_FAMILY);
     code_font.weight = FontWeight::MEDIUM;
+    let mut link_font = gpui::font(".SystemUIFont");
+    link_font.weight = FontWeight::MEDIUM;
 
     for span in spans {
         match span {
@@ -320,14 +702,64 @@ pub fn build_inline_markdown_runs(
                     strikethrough: None,
                 });
             }
+            InlineSpan::Link { label, target } => {
+                if label.is_empty() {
+                    continue;
+                }
+                let start = text.len();
+                text.push_str(&label);
+                let end = text.len();
+                link_ranges.push((start..end, target));
+                let link_color = rgb(palette.running);
+                runs.push(TextRun {
+                    len: label.len(),
+                    font: link_font.clone(),
+                    color: link_color.into(),
+                    background_color: None,
+                    underline: Some(gpui::UnderlineStyle {
+                        thickness: px(1.0),
+                        color: Some(link_color.into()),
+                        wavy: false,
+                    }),
+                    strikethrough: None,
+                });
+            }
         }
     }
 
     if text.is_empty() {
         runs.clear();
+        link_ranges.clear();
     }
 
+    (text, runs, link_ranges)
+}
+
+#[cfg(test)]
+pub fn build_inline_markdown_runs(
+    input: &str,
+    palette: &'static ThemePalette,
+    base_color: Rgba,
+    code_bg: Rgba,
+) -> (String, Vec<TextRun>) {
+    let (text, runs, _) = build_inline_markdown_runs_with_links(input, palette, base_color, code_bg);
     (text, runs)
+}
+
+pub fn render_inline_markdown_with_links(
+    input: &str,
+    palette: &'static ThemePalette,
+    base_color: Rgba,
+    code_bg: Rgba,
+) -> (StyledText, Vec<MarkdownLinkSpan>) {
+    let (text, runs, links) =
+        build_inline_markdown_runs_with_links(input, palette, base_color, code_bg);
+    let styled = if runs.is_empty() {
+        StyledText::new(text)
+    } else {
+        StyledText::new(text).with_runs(runs)
+    };
+    (styled, links)
 }
 
 pub fn render_inline_markdown(
@@ -336,12 +768,329 @@ pub fn render_inline_markdown(
     base_color: Rgba,
     code_bg: Rgba,
 ) -> StyledText {
-    let (text, runs) = build_inline_markdown_runs(input, palette, base_color, code_bg);
-    if runs.is_empty() {
-        StyledText::new(text)
-    } else {
-        StyledText::new(text).with_runs(runs)
+    render_inline_markdown_with_links(input, palette, base_color, code_bg).0
+}
+
+/// Shared typography and color tokens for SSOT Markdown block rendering.
+#[derive(Clone, Copy)]
+pub struct MarkdownBlockStyle {
+    pub palette: &'static ThemePalette,
+    pub base_color: Rgba,
+    pub code_bg: Rgba,
+    pub text_size_px: f32,
+    pub line_height_px: f32,
+}
+
+/// Shared selection, link-handling, and monotonic block-ID context for Markdown block rendering.
+#[derive(Clone)]
+pub struct MarkdownBlockTextCtx {
+    pub card_ix: usize,
+    pub section: u8,
+    pub next_block_seq: std::rc::Rc<std::cell::Cell<usize>>,
+    pub selection: SharedChatTextSelection,
+    pub focus_handle: FocusHandle,
+    pub on_click_link: Option<SelectableLinkClickHandler>,
+}
+
+/// Allocates the next monotonically increasing `SelectableText` block ID for a card section.
+pub fn allocate_markdown_block_id(
+    card_ix: usize,
+    section: u8,
+    counter: &std::cell::Cell<usize>,
+) -> u64 {
+    let seq = counter.get();
+    counter.set(seq.saturating_add(1));
+    make_block_id(card_ix, section, seq)
+}
+
+impl MarkdownBlockTextCtx {
+    pub fn new_counter() -> std::rc::Rc<std::cell::Cell<usize>> {
+        std::rc::Rc::new(std::cell::Cell::new(0))
     }
+
+    pub fn next_block_id(&self) -> u64 {
+        allocate_markdown_block_id(self.card_ix, self.section, &self.next_block_seq)
+    }
+}
+
+/// Renders a Markdown heading block (`#`..`######`) with optional selectable text and clickable links.
+pub fn render_markdown_heading_block(
+    level: u8,
+    text: &str,
+    style: MarkdownBlockStyle,
+    text_ctx: Option<&MarkdownBlockTextCtx>,
+) -> Div {
+    let palette = style.palette;
+    let (size_px, line_px, weight, bottom_border) = match level {
+        1 => (16.5, 24.0, FontWeight::BOLD, true),
+        2 => (15.0, 22.0, FontWeight::BOLD, false),
+        3 => (13.8, 20.5, FontWeight::SEMIBOLD, false),
+        _ => (13.0, 19.5, FontWeight::SEMIBOLD, false),
+    };
+    let mut heading = div()
+        .w_full()
+        .min_w(px(120.0))
+        .pt(px(2.0))
+        .text_size(px(size_px))
+        .line_height(px(line_px))
+        .font_weight(weight)
+        .text_color(rgb(palette.fg));
+    if bottom_border {
+        heading = heading
+            .pb(px(4.0))
+            .border_b_1()
+            .border_color(rgba(palette.line));
+    }
+    let child = if let Some(ctx) = text_ctx {
+        let (styled, links) =
+            render_inline_markdown_with_links(text, palette, rgb(palette.fg), style.code_bg);
+        SelectableText::new(
+            ctx.next_block_id(),
+            styled,
+            ctx.selection.clone(),
+            ctx.focus_handle.clone(),
+            palette.mode,
+        )
+        .with_links(links, ctx.on_click_link.clone())
+        .into_any_element()
+    } else {
+        render_inline_markdown(text, palette, rgb(palette.fg), style.code_bg).into_any_element()
+    };
+    heading.child(child)
+}
+
+/// Renders an ordered or unordered Markdown list block with non-crushed rows and optional selectable links.
+pub fn render_markdown_list_block(
+    ordered: bool,
+    items: &[String],
+    style: MarkdownBlockStyle,
+    text_ctx: Option<&MarkdownBlockTextCtx>,
+) -> Div {
+    let palette = style.palette;
+    let mut list = div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .gap(px(4.0))
+        .pl(px(4.0));
+    for (item_ix, item) in items.iter().enumerate() {
+        let marker = if ordered {
+            format!("{}.", item_ix + 1)
+        } else {
+            "•".to_string()
+        };
+        let row_child = if let Some(ctx) = text_ctx {
+            let (styled, links) =
+                render_inline_markdown_with_links(item, palette, style.base_color, style.code_bg);
+            SelectableText::new(
+                ctx.next_block_id(),
+                styled,
+                ctx.selection.clone(),
+                ctx.focus_handle.clone(),
+                palette.mode,
+            )
+            .with_links(links, ctx.on_click_link.clone())
+            .into_any_element()
+        } else {
+            render_inline_markdown(item, palette, style.base_color, style.code_bg)
+                .into_any_element()
+        };
+        list = list.child(
+            div()
+                .w_full()
+                .flex()
+                .items_start()
+                .gap(px(6.0))
+                .text_size(px(style.text_size_px))
+                .line_height(px(style.line_height_px))
+                .text_color(style.base_color)
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .whitespace_nowrap()
+                        .text_color(rgb(palette.fg3))
+                        .font_weight(FontWeight::MEDIUM)
+                        .child(marker),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(120.0))
+                        .max_w_full()
+                        .child(row_child),
+                ),
+        );
+    }
+    list
+}
+
+/// Renders a Markdown blockquote block with left accent rail and optional selectable inline spans.
+pub fn render_markdown_blockquote_block(
+    quote: &str,
+    style: MarkdownBlockStyle,
+    text_ctx: Option<&MarkdownBlockTextCtx>,
+) -> Div {
+    let palette = style.palette;
+    let child = if let Some(ctx) = text_ctx {
+        let (styled, links) =
+            render_inline_markdown_with_links(quote, palette, rgb(palette.fg2), style.code_bg);
+        SelectableText::new(
+            ctx.next_block_id(),
+            styled,
+            ctx.selection.clone(),
+            ctx.focus_handle.clone(),
+            palette.mode,
+        )
+        .with_links(links, ctx.on_click_link.clone())
+        .into_any_element()
+    } else {
+        render_inline_markdown(quote, palette, rgb(palette.fg2), style.code_bg).into_any_element()
+    };
+    div()
+        .w_full()
+        .min_w(px(120.0))
+        .pl(px(10.0))
+        .py(px(3.0))
+        .border_l_2()
+        .border_color(rgba(palette.line2))
+        .text_size(px(style.text_size_px))
+        .line_height(px(style.line_height_px))
+        .text_color(rgb(palette.fg2))
+        .child(child)
+}
+
+/// Renders the inner GFM table box with non-crushed column minimums (`108px` per column).
+pub fn render_markdown_table_inner(
+    headers: &[String],
+    rows: &[Vec<String>],
+    style: MarkdownBlockStyle,
+    text_ctx: Option<&MarkdownBlockTextCtx>,
+) -> Div {
+    let palette = style.palette;
+    let code_bg = style.code_bg;
+    let col_count = headers
+        .len()
+        .max(rows.iter().map(Vec::len).max().unwrap_or(0))
+        .max(1);
+    let min_table_w = (col_count as f32) * 108.0;
+    let mut table_box = div()
+        .w_full()
+        .min_w(px(min_table_w))
+        .flex()
+        .flex_col()
+        .rounded(px(radius::MD))
+        .overflow_hidden()
+        .border_1()
+        .border_color(rgba(palette.line))
+        .bg(rgb(palette.sunk));
+
+    if !headers.is_empty() {
+        let mut header_row = div()
+            .w_full()
+            .min_w(px(min_table_w))
+            .flex()
+            .flex_row()
+            .bg(rgb(palette.s2))
+            .border_b_1()
+            .border_color(rgba(palette.line));
+        for header in headers {
+            let cell_child = if let Some(ctx) = text_ctx {
+                let (styled, links) =
+                    render_inline_markdown_with_links(header, palette, rgb(palette.fg3), code_bg);
+                SelectableText::new(
+                    ctx.next_block_id(),
+                    styled,
+                    ctx.selection.clone(),
+                    ctx.focus_handle.clone(),
+                    palette.mode,
+                )
+                .with_links(links, ctx.on_click_link.clone())
+                .into_any_element()
+            } else {
+                render_inline_markdown(header, palette, rgb(palette.fg3), code_bg)
+                    .into_any_element()
+            };
+            header_row = header_row.child(
+                div()
+                    .flex_1()
+                    .min_w(px(108.0))
+                    .px(px(12.0))
+                    .py(px(8.0))
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(palette.fg3))
+                    .child(cell_child),
+            );
+        }
+        table_box = table_box.child(header_row);
+    }
+
+    for (row_idx, row) in rows.iter().enumerate() {
+        let mut row_el = div()
+            .w_full()
+            .min_w(px(min_table_w))
+            .flex()
+            .flex_row()
+            .bg(if row_idx % 2 == 1 {
+                rgb(palette.s1)
+            } else {
+                rgb(palette.sunk)
+            });
+        if row_idx + 1 < rows.len() {
+            row_el = row_el.border_b_1().border_color(rgba(palette.line));
+        }
+        for (col_ix, cell) in row.iter().enumerate() {
+            let cell_color = if col_ix == 0 {
+                rgb(palette.fg)
+            } else {
+                rgb(palette.fg2)
+            };
+            let cell_child = if let Some(ctx) = text_ctx {
+                let (styled, links) =
+                    render_inline_markdown_with_links(cell, palette, cell_color, code_bg);
+                SelectableText::new(
+                    ctx.next_block_id(),
+                    styled,
+                    ctx.selection.clone(),
+                    ctx.focus_handle.clone(),
+                    palette.mode,
+                )
+                .with_links(links, ctx.on_click_link.clone())
+                .into_any_element()
+            } else {
+                render_inline_markdown(cell, palette, cell_color, code_bg).into_any_element()
+            };
+            row_el = row_el.child(
+                div()
+                    .flex_1()
+                    .min_w(px(108.0))
+                    .px(px(12.0))
+                    .py(px(8.0))
+                    .text_xs()
+                    .text_color(cell_color)
+                    .child(cell_child),
+            );
+        }
+        table_box = table_box.child(row_el);
+    }
+
+    table_box
+}
+
+/// Renders a GFM table reusing `genui_view.rs` table tokens with horizontal scroll and non-crushed columns.
+pub fn render_markdown_table_block(
+    scroll_id: impl Into<ElementId>,
+    headers: &[String],
+    rows: &[Vec<String>],
+    style: MarkdownBlockStyle,
+    text_ctx: Option<&MarkdownBlockTextCtx>,
+) -> gpui::Stateful<Div> {
+    let table_box = render_markdown_table_inner(headers, rows, style, text_ctx);
+    div()
+        .id(scroll_id)
+        .w_full()
+        .overflow_x_scroll()
+        .child(table_box)
 }
 
 pub fn is_session_halted(status: &str) -> bool {
@@ -601,6 +1350,9 @@ pub struct ThreadPane {
     pub on_refresh_models: Option<Arc<dyn Fn(String) + Send + Sync>>,
     pub on_open_image_preview: Option<OpenImagePreviewHandler>,
     pub on_open_loopback_url: Option<OpenLoopbackUrlHandler>,
+    pub workspace_root: Option<PathBuf>,
+    pub session_context_tokens: Option<u64>,
+    compact_suggestion_dismissed_sessions: std::collections::VecDeque<String>,
     pub(crate) streaming_md_cache: Arc<Mutex<StreamingMarkdownCache>>,
     pub layout_probe: Option<crate::bots_pane::LayoutProbe>,
 }
@@ -609,7 +1361,13 @@ impl ThreadPane {
     pub(crate) fn reopen_draft(&mut self, id: u64) -> bool {
         let Some(server) = self.send_server.as_ref() else { return false };
         let origin = Origin { server: server.clone(), chat: Chat::New(id) };
-        if !self.new_task_draft || !self.send_ready || !self.saved_inputs.get(&origin).is_some_and(|saved| saved.project == self.draft_project) {
+        if !self.new_task_draft
+            || !self.send_ready
+            || self
+                .saved_inputs
+                .get(&origin)
+                .is_none_or(|saved| saved.project != self.draft_project)
+        {
             return false;
         }
         self.select_chat(origin.chat);
@@ -714,8 +1472,32 @@ impl ThreadPane {
             on_refresh_models: None,
             on_open_image_preview: None,
             on_open_loopback_url: None,
+            workspace_root: None,
+            session_context_tokens: None,
+            compact_suggestion_dismissed_sessions: std::collections::VecDeque::new(),
             streaming_md_cache: Arc::new(Mutex::new(StreamingMarkdownCache::default())),
             layout_probe: None,
+        }
+    }
+
+    pub fn set_session_context_tokens(
+        &mut self,
+        tokens: Option<u64>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.session_context_tokens != tokens {
+            self.session_context_tokens = tokens;
+            cx.notify();
+        }
+    }
+
+    pub fn dismiss_compact_suggestion(&mut self, cx: &mut Context<Self>) {
+        if let Some(sid) = self.session_id.clone() {
+            record_dismissed_compact_session(
+                &mut self.compact_suggestion_dismissed_sessions,
+                sid,
+            );
+            cx.notify();
         }
     }
 
@@ -2472,15 +3254,176 @@ fn is_fence_close(trimmed: &str, fence_char: char, min_len: usize) -> bool {
     len >= min_len && trimmed[len..].trim().is_empty()
 }
 
+fn split_table_row_cells(line: &str) -> Option<Vec<String>> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() || !trimmed.contains('|') {
+        return None;
+    }
+    let has_leading = trimmed.starts_with('|');
+    let body = if has_leading { &trimmed[1..] } else { trimmed };
+
+    let mut cells: Vec<String> = Vec::new();
+    let mut current = String::new();
+    let mut chars = body.chars().peekable();
+    let mut code_fence_len = 0usize;
+    let mut ended_with_pipe = false;
+
+    while let Some(ch) = chars.next() {
+        ended_with_pipe = false;
+        if ch == '`' {
+            let mut ticks = 1usize;
+            while chars.peek() == Some(&'`') {
+                chars.next();
+                ticks += 1;
+            }
+            for _ in 0..ticks {
+                current.push('`');
+            }
+            if code_fence_len == 0 {
+                code_fence_len = ticks;
+            } else if code_fence_len == ticks {
+                code_fence_len = 0;
+            }
+            continue;
+        }
+        if code_fence_len == 0 && ch == '\\' {
+            if chars.peek() == Some(&'|') {
+                chars.next();
+                current.push('|');
+            } else {
+                current.push('\\');
+            }
+            continue;
+        }
+        if code_fence_len == 0 && ch == '|' {
+            cells.push(current.trim().to_string());
+            current.clear();
+            ended_with_pipe = true;
+            continue;
+        }
+        current.push(ch);
+    }
+
+    let trailing = current.trim().to_string();
+    let has_trailing = ended_with_pipe && trailing.is_empty();
+    if !has_trailing {
+        cells.push(trailing);
+    }
+
+    if cells.len() >= 2 {
+        return Some(cells);
+    }
+    if cells.len() == 1 && has_leading && has_trailing && !cells[0].is_empty() {
+        return Some(cells);
+    }
+    None
+}
+
+fn is_gfm_table_separator(line: &str, expected_cols: usize) -> bool {
+    let Some(cells) = split_table_row_cells(line) else {
+        return false;
+    };
+    if cells.len() != expected_cols {
+        return false;
+    }
+    cells.iter().all(|cell| {
+        let trimmed = cell.trim();
+        let inner = trimmed
+            .strip_prefix(':')
+            .unwrap_or(trimmed);
+        let inner = inner
+            .strip_suffix(':')
+            .unwrap_or(inner);
+        !inner.is_empty() && inner.bytes().all(|b| b == b'-')
+    })
+}
+
+fn parse_markdown_table_at(lines: &[&str], start: usize) -> Option<(Vec<String>, Vec<Vec<String>>, usize)> {
+    if start + 1 >= lines.len() {
+        return None;
+    }
+    let headers = split_table_row_cells(lines[start])?;
+    if !is_gfm_table_separator(lines[start + 1], headers.len()) {
+        return None;
+    }
+    let col_count = headers.len();
+    let mut rows = Vec::new();
+    let mut idx = start + 2;
+    while idx < lines.len() {
+        let Some(mut cells) = split_table_row_cells(lines[idx]) else {
+            break;
+        };
+        if cells.len() < col_count {
+            cells.resize(col_count, String::new());
+        } else if cells.len() > col_count {
+            cells.truncate(col_count);
+        }
+        rows.push(cells);
+        idx += 1;
+    }
+    Some((headers, rows, idx))
+}
+
+fn parse_heading_line(trimmed: &str) -> Option<(u8, String)> {
+    let hashes = trimmed.bytes().take_while(|&b| b == b'#').count();
+    if !(1..=6).contains(&hashes) {
+        return None;
+    }
+    let rest = trimmed[hashes..].strip_prefix(' ')?.trim();
+    if rest.is_empty() {
+        return None;
+    }
+    Some((hashes as u8, rest.to_string()))
+}
+
+fn parse_blockquote_line(trimmed: &str) -> Option<&str> {
+    if let Some(rest) = trimmed.strip_prefix("> ") {
+        Some(rest)
+    } else if trimmed == ">" {
+        Some("")
+    } else {
+        trimmed.strip_prefix('>')
+    }
+}
+
+fn parse_list_item_line(trimmed: &str) -> Option<(bool, String)> {
+    if let Some(item) = trimmed
+        .strip_prefix("- ")
+        .or_else(|| trimmed.strip_prefix("* "))
+        .or_else(|| trimmed.strip_prefix("+ "))
+    {
+        let clean = item.trim();
+        if !clean.is_empty() {
+            return Some((false, clean.to_string()));
+        }
+        return None;
+    }
+    let digit_len = trimmed.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if (1..=4).contains(&digit_len)
+        && let Some(item) = trimmed[digit_len..].strip_prefix(". ")
+    {
+        let clean = item.trim();
+        if !clean.is_empty() {
+            return Some((true, clean.to_string()));
+        }
+    }
+    None
+}
+
 pub(crate) fn parse_message_blocks(text: &str) -> Vec<MessageBlock> {
+    let lines: Vec<&str> = text
+        .split('\n')
+        .map(|raw_line| raw_line.strip_suffix('\r').unwrap_or(raw_line))
+        .collect();
     let mut blocks = Vec::new();
     let mut prose_lines: Vec<&str> = Vec::new();
     let mut code_lines: Vec<&str> = Vec::new();
     let mut in_fence: Option<(char, usize)> = None;
     let mut code_lang: Option<String> = None;
 
-    for raw_line in text.split('\n') {
-        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+    let mut idx = 0usize;
+    while idx < lines.len() {
+        let line = lines[idx];
         let trimmed = line.trim_start();
         match in_fence {
             None => {
@@ -2493,8 +3436,49 @@ pub(crate) fn parse_message_blocks(text: &str) -> Vec<MessageBlock> {
                     } else {
                         Some(lang.to_string())
                     };
+                    idx += 1;
+                } else if let Some((headers, rows, next_idx)) = parse_markdown_table_at(&lines, idx) {
+                    flush_prose(&mut prose_lines, &mut blocks);
+                    blocks.push(MessageBlock::Table { headers, rows });
+                    idx = next_idx;
+                } else if let Some((level, heading_text)) = parse_heading_line(trimmed) {
+                    flush_prose(&mut prose_lines, &mut blocks);
+                    blocks.push(MessageBlock::Heading {
+                        level,
+                        text: heading_text,
+                    });
+                    idx += 1;
+                } else if parse_blockquote_line(trimmed).is_some() {
+                    flush_prose(&mut prose_lines, &mut blocks);
+                    let mut quote_lines = Vec::new();
+                    while idx < lines.len() {
+                        let qt = lines[idx].trim_start();
+                        let Some(qline) = parse_blockquote_line(qt) else {
+                            break;
+                        };
+                        quote_lines.push(qline);
+                        idx += 1;
+                    }
+                    blocks.push(MessageBlock::Blockquote(quote_lines.join("\n")));
+                } else if let Some((ordered, first_item)) = parse_list_item_line(trimmed) {
+                    flush_prose(&mut prose_lines, &mut blocks);
+                    let mut items = vec![first_item];
+                    idx += 1;
+                    while idx < lines.len() {
+                        let lt = lines[idx].trim_start();
+                        let Some((next_ordered, item_text)) = parse_list_item_line(lt) else {
+                            break;
+                        };
+                        if next_ordered != ordered {
+                            break;
+                        }
+                        items.push(item_text);
+                        idx += 1;
+                    }
+                    blocks.push(MessageBlock::BulletList { ordered, items });
                 } else {
                     prose_lines.push(line);
+                    idx += 1;
                 }
             }
             Some((fc, flen)) => {
@@ -2509,6 +3493,7 @@ pub(crate) fn parse_message_blocks(text: &str) -> Vec<MessageBlock> {
                 } else {
                     code_lines.push(line);
                 }
+                idx += 1;
             }
         }
     }
@@ -3210,6 +4195,7 @@ impl Render for ThreadPane {
                         mention_candidates,
                         on_open_image_preview,
                         on_open_loopback_url,
+                        workspace_root,
                         streaming_md_cache,
                     ) = {
                         let pane = pane_entity.read(cx);
@@ -3249,6 +4235,7 @@ impl Render for ThreadPane {
                             pane.mention_candidates.clone(),
                             pane.on_open_image_preview.clone(),
                             pane.on_open_loopback_url.clone(),
+                            pane.workspace_root.clone(),
                             pane.streaming_md_cache.clone(),
                         )
                     };
@@ -3259,6 +4246,7 @@ impl Render for ThreadPane {
                     let media_callbacks = ThreadMediaCallbacks {
                         on_open_image_preview,
                         on_open_loopback_url,
+                        workspace_root,
                     };
                     let evidence_row = ((item.role_kind == ThreadRoleKind::Assistant
                         && item.meta.as_deref() != Some("작성 중…"))
@@ -3908,6 +4896,42 @@ impl Render for ThreadPane {
             );
         }
 
+        let is_turn_active = self.sending() || can_interrupt_session(&self.session_status);
+        let compact_dismissed = self.session_id.as_deref().is_some_and(|sid| {
+            self.compact_suggestion_dismissed_sessions
+                .iter()
+                .any(|dismissed| dismissed == sid)
+        });
+        if !self.new_task_draft
+            && self.session_id.is_some()
+            && should_show_compact_suggestion(
+                is_turn_active,
+                self.session_context_tokens,
+                compact_dismissed,
+            )
+            && let Some(tokens) = self.session_context_tokens
+        {
+            let on_new_task_click = self.on_open_new_session.clone();
+            let card = render_idle_compact_suggestion_card(
+                tokens,
+                *palette,
+                cx.listener(move |_this, _, _, _cx| {
+                    (on_new_task_click)();
+                }),
+                cx.listener(|this, _, _, cx| {
+                    this.dismiss_compact_suggestion(cx);
+                }),
+            );
+            root = root.child(
+                div()
+                    .w_full()
+                    .flex_shrink_0()
+                    .pt_2()
+                    .bg(rgb(palette.bg))
+                    .child(centered_reading_row(card)),
+            );
+        }
+
         let mut out = root.child(
             div()
                 .w_full()
@@ -4150,6 +5174,7 @@ impl Render for ThreadPane {
 struct ThreadMediaCallbacks {
     on_open_image_preview: Option<OpenImagePreviewHandler>,
     on_open_loopback_url: Option<OpenLoopbackUrlHandler>,
+    workspace_root: Option<PathBuf>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4418,9 +5443,41 @@ fn render_assistant_message(
         .flex_col()
         .gap_3();
 
+    let link_open_loopback = media_callbacks.on_open_loopback_url.clone();
+    let link_workspace_root = media_callbacks.workspace_root.clone();
+    let on_click_link: SelectableLinkClickHandler = Arc::new(move |target, _window, cx| {
+        open_safe_markdown_link(
+            target,
+            link_workspace_root.as_deref(),
+            link_open_loopback.as_ref(),
+            cx,
+        );
+    });
+    let md_style = MarkdownBlockStyle {
+        palette,
+        base_color: rgb(palette.fg),
+        code_bg: palette.tint_bg(palette.ember),
+        text_size_px: 14.0,
+        line_height_px: 24.0,
+    };
+    let md_ctx = MarkdownBlockTextCtx {
+        card_ix: ix,
+        section: 1,
+        next_block_seq: MarkdownBlockTextCtx::new_counter(),
+        selection: selection.clone(),
+        focus_handle: focus_handle.clone(),
+        on_click_link: Some(on_click_link.clone()),
+    };
+
     for (b_ix, block) in blocks.into_iter().enumerate() {
         match block {
             MessageBlock::Prose(prose) => {
+                let (styled, links) = render_inline_markdown_with_links(
+                    &prose,
+                    palette,
+                    rgb(palette.fg),
+                    md_style.code_bg,
+                );
                 content = content.child(
                     div()
                         .w_full()
@@ -4429,19 +5486,49 @@ fn render_assistant_message(
                         .text_size(px(14.0))
                         .line_height(px(24.0))
                         .text_color(rgb(palette.fg))
-                        .child(SelectableText::new(
-                            make_block_id(ix, 1, b_ix),
-                            render_inline_markdown(
-                                &prose,
-                                palette,
-                                rgb(palette.fg),
-                                palette.tint_bg(palette.ember),
-                            ),
-                            selection.clone(),
-                            focus_handle.clone(),
-                            palette.mode,
-                        )),
+                        .child(
+                            SelectableText::new(
+                                md_ctx.next_block_id(),
+                                styled,
+                                selection.clone(),
+                                focus_handle.clone(),
+                                palette.mode,
+                            )
+                            .with_links(links, Some(on_click_link.clone())),
+                        ),
                 );
+            }
+            MessageBlock::Heading { level, text } => {
+                content = content.child(render_markdown_heading_block(
+                    level,
+                    &text,
+                    md_style,
+                    Some(&md_ctx),
+                ));
+            }
+            MessageBlock::BulletList { ordered, items } => {
+                content = content.child(render_markdown_list_block(
+                    ordered,
+                    &items,
+                    md_style,
+                    Some(&md_ctx),
+                ));
+            }
+            MessageBlock::Blockquote(quote) => {
+                content = content.child(render_markdown_blockquote_block(
+                    &quote,
+                    md_style,
+                    Some(&md_ctx),
+                ));
+            }
+            MessageBlock::Table { headers, rows } => {
+                content = content.child(render_markdown_table_block(
+                    ("thread-md-table", ix * 1000 + b_ix),
+                    &headers,
+                    &rows,
+                    md_style,
+                    Some(&md_ctx),
+                ));
             }
             MessageBlock::Code {
                 lang,
@@ -4616,7 +5703,7 @@ fn render_assistant_message(
                     .line_height(px(19.5))
                     .text_color(rgb(palette.fg2))
                     .child(SelectableText::new(
-                        make_block_id(ix, 1, b_ix),
+                        md_ctx.next_block_id(),
                         StyledText::new(display_code),
                         selection.clone(),
                         focus_handle.clone(),
@@ -5647,6 +6734,125 @@ impl ThreadTurnProgressTracker {
         }
         true
     }
+}
+
+pub const LONG_CONTEXT_COMPACT_THRESHOLD_TOKENS: u64 = 150_000;
+const MAX_DISMISSED_COMPACT_SESSIONS: usize = 64;
+
+fn record_dismissed_compact_session(
+    dismissed: &mut std::collections::VecDeque<String>,
+    session_id: String,
+) {
+    dismissed.retain(|existing| existing != &session_id);
+    dismissed.push_back(session_id);
+    while dismissed.len() > MAX_DISMISSED_COMPACT_SESSIONS {
+        dismissed.pop_front();
+    }
+}
+
+pub fn should_show_compact_suggestion(
+    is_turn_active: bool,
+    context_tokens: Option<u64>,
+    dismissed: bool,
+) -> bool {
+    !is_turn_active
+        && !dismissed
+        && context_tokens.is_some_and(|tokens| tokens >= LONG_CONTEXT_COMPACT_THRESHOLD_TOKENS)
+}
+
+pub fn format_context_tokens_korean(tokens: u64) -> String {
+    if tokens >= 1_000_000 {
+        format!("{:.1}M 토큰", tokens as f64 / 1_000_000.0)
+    } else if tokens >= 1_000 {
+        format!("{}K 토큰", tokens / 1_000)
+    } else {
+        format!("{tokens} 토큰")
+    }
+}
+
+pub fn render_idle_compact_suggestion_card(
+    context_tokens: u64,
+    palette: ThemePalette,
+    on_new_task: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    on_dismiss: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Div {
+    let token_badge = format_context_tokens_korean(context_tokens);
+    div()
+        .w_full()
+        .rounded(px(radius::MD))
+        .bg(palette.tint_bg(palette.ember))
+        .border_1()
+        .border_color(palette.tint_border(palette.ember))
+        .px(px(12.0))
+        .py(px(9.0))
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .justify_between()
+        .gap(px(10.0))
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(180.0))
+                .flex()
+                .flex_col()
+                .gap(px(2.0))
+                .child(
+                    div()
+                        .text_size(px(12.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(palette.fg))
+                        .child("컨텍스트가 길어졌습니다 · 대화를 정리해 보세요"),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(rgb(palette.fg3))
+                        .child(format!(
+                            "현재 누적 {token_badge} · 응답 품질을 유지하려면 핵심만 남기고 새 작업으로 이어갈 수 있습니다."
+                        )),
+                ),
+        )
+        .child(
+            div()
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .child(
+                    div()
+                        .id("thread-compact-suggestion-new-task")
+                        .flex_shrink_0()
+                        .whitespace_nowrap()
+                        .px(px(10.0))
+                        .py(px(5.0))
+                        .rounded(px(radius::SM))
+                        .bg(rgb(palette.ember))
+                        .text_size(px(11.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(palette.ember_ink))
+                        .cursor_pointer()
+                        .on_click(on_new_task)
+                        .child("새 작업으로 이어가기"),
+                )
+                .child(
+                    div()
+                        .id("thread-compact-suggestion-dismiss")
+                        .flex_shrink_0()
+                        .whitespace_nowrap()
+                        .px(px(8.0))
+                        .py(px(5.0))
+                        .rounded(px(radius::SM))
+                        .bg(rgb(palette.s2))
+                        .border_1()
+                        .border_color(rgba(palette.line2))
+                        .text_size(px(11.0))
+                        .text_color(rgb(palette.fg2))
+                        .cursor_pointer()
+                        .on_click(on_dismiss)
+                        .child("닫기"),
+                ),
+        )
 }
 
 fn thread_now_epoch_ms() -> u64 {
@@ -6754,5 +7960,255 @@ mod tests {
         ));
         assert_eq!(last_activity, Some(at_25s));
         assert_eq!(tracker.phase_label, None);
+    }
+
+    #[test]
+    fn parses_inline_markdown_links_and_blocks_xss_and_path_traversal() {
+        let parsed = parse_inline_markdown(
+            "자세한 [근거](/repo/docs/spec.md:54)와 [문서](https://example.com/guide)를 확인하세요.",
+        );
+        assert_eq!(
+            parsed,
+            vec![
+                InlineSpan::Plain("자세한 ".to_string()),
+                InlineSpan::Link {
+                    label: "근거".to_string(),
+                    target: "/repo/docs/spec.md:54".to_string(),
+                },
+                InlineSpan::Plain("와 ".to_string()),
+                InlineSpan::Link {
+                    label: "문서".to_string(),
+                    target: "https://example.com/guide".to_string(),
+                },
+                InlineSpan::Plain("를 확인하세요.".to_string()),
+            ]
+        );
+
+        let unsafe_links = parse_inline_markdown(
+            "[스크립트](javascript:alert(1)) 및 [상위경로](../../etc/passwd) 및 [데이터](data:text/html,hi) 및 [평문HTTP](http://evil.example/a)",
+        );
+        assert!(
+            unsafe_links
+                .iter()
+                .all(|span| !matches!(span, InlineSpan::Link { .. })),
+            "unsafe links must never parse as clickable links: {unsafe_links:?}"
+        );
+
+        let root = Path::new("/workspace/project");
+        assert_eq!(
+            classify_markdown_link_target("/workspace/project/src/main.rs:42", Some(root)),
+            MarkdownLinkTarget::WorkspaceFile {
+                path: "/workspace/project/src/main.rs".to_string(),
+                line: Some(42),
+            }
+        );
+        assert_eq!(
+            classify_markdown_link_target("docs/plan.md:10-20", Some(root)),
+            MarkdownLinkTarget::WorkspaceFile {
+                path: "/workspace/project/docs/plan.md".to_string(),
+                line: Some(10),
+            }
+        );
+        assert_eq!(
+            classify_markdown_link_target("/etc/passwd", Some(root)),
+            MarkdownLinkTarget::Rejected
+        );
+        assert_eq!(
+            classify_markdown_link_target("../secret.env", Some(root)),
+            MarkdownLinkTarget::Rejected
+        );
+        assert_eq!(
+            classify_markdown_link_target("javascript:void(0)", Some(root)),
+            MarkdownLinkTarget::Rejected
+        );
+        assert_eq!(
+            classify_markdown_link_target("https://docs.example.org/api", Some(root)),
+            MarkdownLinkTarget::ExternalHttps("https://docs.example.org/api".to_string())
+        );
+        assert_eq!(
+            classify_markdown_link_target("/workspace/project/src/main.rs:42", None),
+            MarkdownLinkTarget::Rejected
+        );
+        assert_eq!(
+            classify_markdown_link_target("docs/plan.md:10", None),
+            MarkdownLinkTarget::Rejected
+        );
+        assert_eq!(
+            classify_markdown_link_target("https://docs.example.org/api", None),
+            MarkdownLinkTarget::ExternalHttps("https://docs.example.org/api".to_string())
+        );
+        assert_eq!(
+            classify_markdown_link_target("/workspace/project/evil.command", Some(root)),
+            MarkdownLinkTarget::Rejected
+        );
+        assert_eq!(
+            classify_markdown_link_target("/workspace/project/run.sh", Some(root)),
+            MarkdownLinkTarget::Rejected
+        );
+        assert_eq!(
+            classify_markdown_link_target("/workspace/project/Malicious.app", Some(root)),
+            MarkdownLinkTarget::Rejected
+        );
+        assert_eq!(
+            classify_markdown_link_target("/workspace/project/Tool.app/Contents/Info.plist", Some(root)),
+            MarkdownLinkTarget::Rejected
+        );
+        assert_eq!(
+            classify_markdown_link_target("/workspace/project/.env", Some(root)),
+            MarkdownLinkTarget::Rejected
+        );
+        let unsafe_exec_links =
+            parse_inline_markdown("[실행](/workspace/evil.command) [스크립트](run.sh) [앱](App.app)");
+        assert!(
+            unsafe_exec_links
+                .iter()
+                .all(|span| !matches!(span, InlineSpan::Link { .. })),
+            "executable links must not parse as clickable spans: {unsafe_exec_links:?}"
+        );
+
+        for mode in [ThemeMode::Dark, ThemeMode::Light] {
+            let palette = ThemePalette::for_mode(mode);
+            let (text, runs, link_ranges) = build_inline_markdown_runs_with_links(
+                "참고: [근거](/repo/a.md:12)",
+                palette,
+                rgb(palette.fg),
+                rgb(palette.s2),
+            );
+            assert_eq!(text, "참고: 근거");
+            assert_eq!(link_ranges.len(), 1);
+            let (range, target) = &link_ranges[0];
+            assert_eq!(&text[range.clone()], "근거");
+            assert_eq!(target, "/repo/a.md:12");
+            assert!(runs.iter().any(|r| r.underline.is_some()));
+            let total_len: usize = runs.iter().map(|r| r.len).sum();
+            assert_eq!(total_len, text.len());
+        }
+    }
+
+    #[test]
+    fn parses_gfm_tables_headings_lists_and_blockquotes() {
+        let md = "\
+## 검토 결과
+
+> 핵심 요약입니다.
+> 두 번째 인용 줄입니다.
+
+- 첫 번째 항목 [근거](/repo/a.rs:10)
+- 두 번째 항목
+
+1. 순서 항목 하나
+2. 순서 항목 둘
+
+| 항목 | 상태 | 비고 |
+| --- | :---: | ---: |
+| 라우팅 | 통과 | `room_runner.rs` |
+| 표 렌더링 | 완료 | 가로 스크롤 |
+";
+        let blocks = parse_message_blocks(md);
+        assert_eq!(
+            blocks,
+            vec![
+                MessageBlock::Heading {
+                    level: 2,
+                    text: "검토 결과".to_string(),
+                },
+                MessageBlock::Blockquote("핵심 요약입니다.\n두 번째 인용 줄입니다.".to_string()),
+                MessageBlock::BulletList {
+                    ordered: false,
+                    items: vec![
+                        "첫 번째 항목 [근거](/repo/a.rs:10)".to_string(),
+                        "두 번째 항목".to_string(),
+                    ],
+                },
+                MessageBlock::BulletList {
+                    ordered: true,
+                    items: vec![
+                        "순서 항목 하나".to_string(),
+                        "순서 항목 둘".to_string(),
+                    ],
+                },
+                MessageBlock::Table {
+                    headers: vec!["항목".to_string(), "상태".to_string(), "비고".to_string()],
+                    rows: vec![
+                        vec![
+                            "라우팅".to_string(),
+                            "통과".to_string(),
+                            "`room_runner.rs`".to_string(),
+                        ],
+                        vec![
+                            "표 렌더링".to_string(),
+                            "완료".to_string(),
+                            "가로 스크롤".to_string(),
+                        ],
+                    ],
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn parses_gfm_tables_with_escaped_pipes_code_pipes_and_single_column() {
+        let md = "\
+| 명령 | 설명 |
+| --- | --- |
+| `a | b` | foo \\| bar |
+
+| 단일 열 |
+| --- |
+| 값 하나 |
+";
+        let blocks = parse_message_blocks(md);
+        assert_eq!(
+            blocks,
+            vec![
+                MessageBlock::Table {
+                    headers: vec!["명령".to_string(), "설명".to_string()],
+                    rows: vec![vec!["`a | b`".to_string(), "foo | bar".to_string()]],
+                },
+                MessageBlock::Table {
+                    headers: vec!["단일 열".to_string()],
+                    rows: vec![vec!["값 하나".to_string()]],
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn markdown_block_ctx_allocates_disjoint_monotonic_block_ids() {
+        let counter = MarkdownBlockTextCtx::new_counter();
+        let mut ids = HashSet::new();
+        for seq in 0..320usize {
+            let id = allocate_markdown_block_id(7, 2, &counter);
+            assert!(ids.insert(id), "duplicate block id at seq {seq}");
+        }
+        assert_eq!(ids.len(), 320);
+        assert_eq!(counter.get(), 320);
+    }
+
+    #[test]
+    fn idle_compact_suggestion_triggers_only_when_idle_above_150k_and_not_dismissed() {
+        assert!(!should_show_compact_suggestion(false, None, false));
+        assert!(!should_show_compact_suggestion(false, Some(149_999), false));
+        assert!(should_show_compact_suggestion(
+            false,
+            Some(LONG_CONTEXT_COMPACT_THRESHOLD_TOKENS),
+            false
+        ));
+        assert!(should_show_compact_suggestion(false, Some(220_000), false));
+        assert!(!should_show_compact_suggestion(true, Some(220_000), false));
+        assert!(!should_show_compact_suggestion(false, Some(220_000), true));
+
+        assert_eq!(format_context_tokens_korean(850), "850 토큰");
+        assert_eq!(format_context_tokens_korean(150_000), "150K 토큰");
+        assert_eq!(format_context_tokens_korean(1_250_000), "1.2M 토큰");
+
+        let mut dismissed = std::collections::VecDeque::new();
+        record_dismissed_compact_session(&mut dismissed, "sess-a".to_string());
+        assert!(dismissed.iter().any(|id| id == "sess-a"));
+        assert!(!dismissed.iter().any(|id| id == "sess-b"));
+        for i in 0..70 {
+            record_dismissed_compact_session(&mut dismissed, format!("sess-{i}"));
+        }
+        assert!(dismissed.len() <= MAX_DISMISSED_COMPACT_SESSIONS);
     }
 }

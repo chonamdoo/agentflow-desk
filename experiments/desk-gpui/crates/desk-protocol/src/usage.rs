@@ -429,6 +429,8 @@ pub struct UsageSessionSummary {
     pub totals: TokenCountsSummary,
     #[serde(default, deserialize_with = "null_to_default")]
     pub turns: i64,
+    #[serde(default, alias = "currentContextTokens")]
+    pub latest_turn_context_tokens: Option<u64>,
 }
 
 /// Response payload from `GET /api/usage/projects/{id}`.

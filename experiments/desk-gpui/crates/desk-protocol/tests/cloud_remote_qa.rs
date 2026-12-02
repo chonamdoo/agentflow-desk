@@ -305,6 +305,7 @@ async fn qa_discard_and_bounded_room_routes_roundtrip() {
                 content: "진행".to_string(),
                 sender_bot_id: None,
                 turn_seq: Some(1),
+                ..Default::default()
             },
         )
         .await

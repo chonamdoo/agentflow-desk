@@ -1085,11 +1085,13 @@ fn measure_bots_pane(
             room_id: "room-1".to_string(),
             name: "다중 봇 협업 아키텍처 리뷰 및 UI 실측 점검 룸".to_string(),
             mode: "coordinator".to_string(),
-            state: "ACTIVE".to_string(),
+            state: "TURN_ACTIVE".to_string(),
             turn_owner: Some("bot-deep-drill".to_string()),
             turn_seq: 2,
             hop_count: 1,
             max_hops: 6,
+            active_chain_tokens_used: Some(14_200),
+            active_chain_token_budget: Some(40_000),
             members: vec![
                 RoomMemberRef::Id("bot-deep-drill".to_string()),
                 RoomMemberRef::Id("bot-qa-auditor".to_string()),
@@ -1112,7 +1114,7 @@ fn measure_bots_pane(
                     room_id: "room-1".to_string(),
                     sender_role: "bot".to_string(),
                     sender_bot_id: Some("bot-deep-drill".to_string()),
-                    content: "**버그 조사 결과**입니다. `bots_pane.rs` 그룹 대화 카드에서 텍스트가 좌측 한 글자 폭으로 세로로 그려지지 않고 카드 내부 전체 폭을 사용해 정상적으로 여러 줄 렌더링되어야 합니다.\n\n- 첫 번째 확인 항목: 한국어 다중 줄바꿈\n- 두 번째 확인 항목: 코드 블록 렌더링\n\n```rust\nlet room_full_width = true;\n```".to_string(),
+                    content: "**버그 조사 결과**입니다. `bots_pane.rs` 그룹 대화 카드에서 텍스트가 좌측 한 글자 폭으로 세로로 그려지지 않고 카드 내부 전체 폭을 사용해 정상적으로 여러 줄 렌더링되어야 합니다.\n\n| 항목 | 결과 | 근거 |\n| --- | --- | --- |\n| 레이아웃 | 통과 | [명세](/workspace/spec.md:54) |\n\n- 첫 번째 확인 항목: 한국어 다중 줄바꿈\n- 두 번째 확인 항목: 코드 블록 렌더링\n\n```rust\nlet room_full_width = true;\n```".to_string(),
                     handoff_summary: Some("그룹 대화 카드의 메타 행·요약·본문 폭을 전체 카드 내부 너비로 고정했습니다.".to_string()),
                     hop: Some(1),
                     provider: Some("claude".to_string()),
@@ -1218,6 +1220,121 @@ fn measure_bots_pane(
             "bots_pane room {win_w}x{win_h}: controls right {:.1} > pane right {:.1}",
             right_of(r_ctrls),
             right_of(room_outer)
+        ));
+    }
+    if right_of(r_badges) > right_of(room_outer) + EPS {
+        failures.push(format!(
+            "bots_pane room {win_w}x{win_h}: badges right {:.1} > pane right {:.1}",
+            right_of(r_badges),
+            right_of(room_outer)
+        ));
+    }
+    for (label, b) in [
+        ("bots-room-badges", r_badges),
+        ("bots-room-controls", r_ctrls),
+        ("bots-room-hint", r_hint),
+        ("bots-room-submit", r_sub),
+    ] {
+        if px_f(b.size.width) < 28.0 && px_f(b.size.height) > 44.0 {
+            failures.push(format!(
+                "bots_pane room {win_w}x{win_h}: vertical crush on {label} ({:.1}x{:.1})",
+                px_f(b.size.width),
+                px_f(b.size.height)
+            ));
+        }
+    }
+
+    probe.lock().expect("clear").clear();
+    bots_pane.update(cx, |pane, cx| {
+        let owner_room = RoomSummary {
+            room_id: "room-owner-cards".to_string(),
+            name: "의사결정 카드 및 핸드오프 실측 룸".to_string(),
+            mode: "coordinator".to_string(),
+            state: "AWAITING_OWNER".to_string(),
+            turn_owner: Some("bot-deep-drill".to_string()),
+            turn_seq: 3,
+            hop_count: 2,
+            max_hops: 6,
+            active_chain_tokens_used: Some(14_200),
+            active_chain_token_budget: Some(40_000),
+            members: vec![
+                RoomMemberRef::Id("bot-deep-drill".to_string()),
+                RoomMemberRef::Id("bot-qa-auditor".to_string()),
+            ],
+            owner_cards: vec![
+                desk_protocol::RoomOwnerCard {
+                    card_id: "card-ask-layout".to_string(),
+                    kind: "ask_owner".to_string(),
+                    room_id: "room-owner-cards".to_string(),
+                    chain_id: "chain-1".to_string(),
+                    reason: "owner_clarification".to_string(),
+                    bot_id: Some("bot-deep-drill".to_string()),
+                    prompt: Some("대상 플랫폼 우선순위를 알려주세요.".to_string()),
+                    status: Some("pending".to_string()),
+                    seq_order: 1,
+                    ..Default::default()
+                },
+                desk_protocol::RoomOwnerCard {
+                    card_id: "card-prop-layout".to_string(),
+                    kind: "action_proposal".to_string(),
+                    room_id: "room-owner-cards".to_string(),
+                    chain_id: "chain-1".to_string(),
+                    reason: "next_step".to_string(),
+                    bot_id: Some("bot-qa-auditor".to_string()),
+                    prompt: Some("검토가 끝났습니다. 다음 단계를 선택해 주세요.".to_string()),
+                    status: Some("pending".to_string()),
+                    options_json: Some(serde_json::json!([
+                        {
+                            "optionId": "opt-1",
+                            "actionKind": "save_research_artifact",
+                            "label": "시장조사 문서 저장"
+                        },
+                        {
+                            "optionId": "opt-2",
+                            "actionKind": "start_coding_new_branch",
+                            "label": "기존 프로젝트 새 브랜치로 코딩 시작"
+                        }
+                    ])),
+                    seq_order: 2,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let owner_detail = RoomDetail {
+            room: owner_room.clone(),
+            messages: vec![RoomMessage {
+                message_id: "rm-layout-1".to_string(),
+                room_id: "room-owner-cards".to_string(),
+                sender_bot_id: Some("bot-deep-drill".to_string()),
+                sender_role: "assistant".to_string(),
+                content: "## 검토 표\n\n| 항목 | 결과 | 근거 |\n| --- | --- | --- |\n| 레이아웃 | 통과 | [명세](/workspace/spec.md:54) |".to_string(),
+                hop: Some(1),
+                handoff_to: Some("bot-qa-auditor".to_string()),
+                handoff_summary: Some("표와 링크 렌더링 점검 요청".to_string()),
+                in_room_handoff: true,
+                ..Default::default()
+            }],
+        };
+        pane.set_rooms(vec![owner_room], cx);
+        pane.set_room_detail(owner_detail, cx);
+        pane.select_room(Some("room-owner-cards".to_string()), cx);
+    });
+    let owner_outer = prepaint_entity_in_window(bots_pane.clone(), pane_w, pane_h, window, cx);
+    let omap = probe.lock().expect("probe").clone();
+    let o_badges = omap.get("bots-room-badges").copied().unwrap_or_default();
+    let o_ctrls = omap.get("bots-room-controls").copied().unwrap_or_default();
+    let o_sub = omap.get("bots-room-submit").copied().unwrap_or_default();
+    if right_of(o_sub) > right_of(owner_outer) + EPS
+        || right_of(o_ctrls) > right_of(owner_outer) + EPS
+        || right_of(o_badges) > right_of(owner_outer) + EPS
+    {
+        failures.push(format!(
+            "bots_pane owner_cards room {win_w}x{win_h}: header/composer overflow badges={:.1} ctrls={:.1} sub={:.1} pane={:.1}",
+            right_of(o_badges),
+            right_of(o_ctrls),
+            right_of(o_sub),
+            right_of(owner_outer),
         ));
     }
 }

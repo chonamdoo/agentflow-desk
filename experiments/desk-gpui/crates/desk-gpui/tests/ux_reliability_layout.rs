@@ -575,6 +575,21 @@ fn render_streaming_markdown_preview(
         .flex()
         .flex_col()
         .gap(px(10.0));
+    let md_style = crate::thread_pane::MarkdownBlockStyle {
+        palette,
+        base_color: rgb(palette.fg),
+        code_bg: palette.tint_bg(palette.ember),
+        text_size_px: 14.0,
+        line_height_px: 24.0,
+    };
+    let md_ctx = crate::thread_pane::MarkdownBlockTextCtx {
+        card_ix: 0,
+        section: 1,
+        next_block_seq: crate::thread_pane::MarkdownBlockTextCtx::new_counter(),
+        selection: Rc::clone(&selection),
+        focus_handle: focus_handle.clone(),
+        on_click_link: None,
+    };
     for (b_ix, block) in blocks.into_iter().enumerate() {
         match block {
             MessageBlock::Prose(prose) => {
@@ -586,18 +601,50 @@ fn render_streaming_markdown_preview(
                         .line_height(px(24.0))
                         .text_color(rgb(palette.fg))
                         .child(SelectableText::new(
-                            make_block_id(0, 1, b_ix),
+                            md_ctx.next_block_id(),
                             render_inline_markdown(
                                 &prose,
                                 palette,
                                 rgb(palette.fg),
-                                palette.tint_bg(palette.ember),
+                                md_style.code_bg,
                             ),
                             Rc::clone(&selection),
                             focus_handle.clone(),
                             palette.mode,
                         )),
                 );
+            }
+            MessageBlock::Heading { level, text } => {
+                content = content.child(crate::thread_pane::render_markdown_heading_block(
+                    level,
+                    &text,
+                    md_style,
+                    Some(&md_ctx),
+                ));
+            }
+            MessageBlock::BulletList { ordered, items } => {
+                content = content.child(crate::thread_pane::render_markdown_list_block(
+                    ordered,
+                    &items,
+                    md_style,
+                    Some(&md_ctx),
+                ));
+            }
+            MessageBlock::Blockquote(quote) => {
+                content = content.child(crate::thread_pane::render_markdown_blockquote_block(
+                    &quote,
+                    md_style,
+                    Some(&md_ctx),
+                ));
+            }
+            MessageBlock::Table { headers, rows } => {
+                content = content.child(crate::thread_pane::render_markdown_table_block(
+                    ("ux-md-table", b_ix),
+                    &headers,
+                    &rows,
+                    md_style,
+                    Some(&md_ctx),
+                ));
             }
             MessageBlock::Code {
                 lang,
@@ -642,7 +689,7 @@ fn render_streaming_markdown_preview(
                         .line_height(px(19.5))
                         .text_color(rgb(palette.fg2))
                         .child(SelectableText::new(
-                            make_block_id(0, 2, b_ix),
+                            md_ctx.next_block_id(),
                             gpui::StyledText::new(display_code),
                             Rc::clone(&selection),
                             focus_handle.clone(),
@@ -1348,6 +1395,901 @@ fn measure_provider_accounts_registry_variants(
     }
 }
 
+fn measure_group_room_markdown_and_proposal_cards(
+    window: &mut Window,
+    cx: &mut App,
+    failures: &mut Vec<String>,
+) {
+    let md_fixture = "\
+## 그룹 룸 검토 요약
+
+> 핵심 근거를 [명세 문서](/workspace/docs/spec.md:54)에서 확인했습니다.
+
+- 첫 번째 항목: `render_markdown_table_block` 가로 스크롤 점검
+- 두 번째 항목: 링크 클릭 및 선택 영역 유지 확인
+
+| 항목 | 상태 | 근거 | 비고 |
+| --- | :---: | --- | --- |
+| GFM 표 | 통과 | [rooms.rs](/workspace/rooms.rs:12) | 4열 가로 스크롤 |
+| 제안 카드 | 통과 | `genui_view.rs` | 버튼 폭 유지 |
+";
+    let pending_proposal = desk_protocol::RoomOwnerCard {
+        card_id: "card-proposal-layout".to_string(),
+        kind: "action_proposal".to_string(),
+        room_id: "room-layout".to_string(),
+        chain_id: "chain-layout".to_string(),
+        reason: "next_step".to_string(),
+        bot_id: Some("bot-planner".to_string()),
+        prompt: Some("시장 조사를 마쳤습니다. 아래 다음 단계를 선택해 주세요.".to_string()),
+        status: Some("pending".to_string()),
+        options_json: Some(serde_json::json!([
+            {
+                "optionId": "opt-doc",
+                "actionKind": "save_research_artifact",
+                "label": "시장조사 문서 저장",
+                "description": "요약 결과를 문서로 저장합니다."
+            },
+            {
+                "optionId": "opt-wire",
+                "actionKind": "generate_wireframe_preview",
+                "label": "와이어프레임 프리뷰 생성",
+                "description": "화면 시안을 생성합니다."
+            },
+            {
+                "optionId": "opt-branch",
+                "actionKind": "start_coding_new_branch",
+                "label": "기존 프로젝트 새 브랜치로 코딩 시작"
+            },
+            {
+                "optionId": "opt-proj",
+                "actionKind": "create_new_project",
+                "label": "새 프로젝트 만들기"
+            },
+            {
+                "optionId": "opt-bot",
+                "actionKind": "continue_with_bot",
+                "label": "담당 봇 1:1로 이어가기"
+            }
+        ])),
+        seq_order: 1,
+        ..Default::default()
+    };
+
+    for mode in [ThemeMode::Dark, ThemeMode::Light] {
+        let palette = ThemePalette::for_mode(mode);
+        for width in [380.0_f32, 680.0_f32] {
+            let selection = ChatTextSelection::shared();
+            let focus_handle = cx.focus_handle();
+            let id_probe_ctx = crate::thread_pane::MarkdownBlockTextCtx {
+                card_ix: 3,
+                section: 2,
+                next_block_seq: crate::thread_pane::MarkdownBlockTextCtx::new_counter(),
+                selection: Rc::clone(&selection),
+                focus_handle: focus_handle.clone(),
+                on_click_link: None,
+            };
+            let mut allocated_ids = std::collections::HashSet::new();
+            for seq in 0..32usize {
+                let id = id_probe_ctx.next_block_id();
+                if !allocated_ids.insert(id) {
+                    failures.push(format!("duplicate MarkdownBlockTextCtx::next_block_id at {seq}"));
+                }
+            }
+            let outer_slot: Rc<RefCell<Option<Bounds<Pixels>>>> = Rc::new(RefCell::new(None));
+            let block_kids_slot: Rc<RefCell<Vec<Bounds<Pixels>>>> =
+                Rc::new(RefCell::new(Vec::new()));
+            let block_kids_cap = Rc::clone(&block_kids_slot);
+            let md_el = render_streaming_markdown_preview(
+                md_fixture,
+                palette,
+                Rc::clone(&selection),
+                focus_handle.clone(),
+            )
+            .on_children_prepainted(move |kids, _, _| {
+                *block_kids_cap.borrow_mut() = kids;
+            })
+            .into_any_element();
+            let md_outer = prepaint_measured(md_el, outer_slot, width, 1200.0, window, cx);
+            let block_kids = block_kids_slot.borrow().clone();
+            let md_tag = format!("room_md_table/{mode:?}@{width:.0}");
+            if block_kids.len() < 4 {
+                failures.push(format!("{md_tag}: expected >= 4 blocks, got {}", block_kids.len()));
+            }
+            for (ix, child) in block_kids.iter().enumerate() {
+                check_vertical_crush(&format!("{md_tag}:block-{ix}"), *child, failures);
+                if px_f(child.right()) > px_f(md_outer.right()) + EPS {
+                    failures.push(format!(
+                        "{md_tag}: block-{ix} right {:.1} > outer right {:.1}",
+                        px_f(child.right()),
+                        px_f(md_outer.right())
+                    ));
+                }
+            }
+
+            let tbl_headers = vec![
+                "항목".to_string(),
+                "상태".to_string(),
+                "근거".to_string(),
+                "비고".to_string(),
+            ];
+            let tbl_rows = vec![vec![
+                "GFM 표".to_string(),
+                "통과".to_string(),
+                "[rooms.rs](/workspace/rooms.rs:12)".to_string(),
+                "4열 가로 스크롤".to_string(),
+            ]];
+            let tbl_outer_slot: Rc<RefCell<Option<Bounds<Pixels>>>> = Rc::new(RefCell::new(None));
+            let tbl_row_kids_slot: Rc<RefCell<Vec<Bounds<Pixels>>>> =
+                Rc::new(RefCell::new(Vec::new()));
+            let tbl_row_kids_cap = Rc::clone(&tbl_row_kids_slot);
+            let md_style = crate::thread_pane::MarkdownBlockStyle {
+                palette,
+                base_color: rgb(palette.fg),
+                code_bg: palette.tint_bg(palette.ember),
+                text_size_px: 13.0,
+                line_height_px: 20.0,
+            };
+            let tbl_el = gpui::StatefulInteractiveElement::overflow_x_scroll(
+                gpui::InteractiveElement::id(div(), "ux-room-gfm-table-check").w_full(),
+            )
+                .child(
+                    crate::thread_pane::render_markdown_table_inner(
+                        &tbl_headers,
+                        &tbl_rows,
+                        md_style,
+                        None,
+                    )
+                    .on_children_prepainted(move |kids, _, _| {
+                        *tbl_row_kids_cap.borrow_mut() = kids;
+                    }),
+                )
+                .into_any_element();
+            let tbl_outer = prepaint_measured(tbl_el, tbl_outer_slot, width, 400.0, window, cx);
+            let tbl_row_kids = tbl_row_kids_slot.borrow().clone();
+            let tbl_box = tbl_row_kids.first().copied().unwrap_or_default();
+            if tbl_row_kids.len() < 2 {
+                failures.push(format!(
+                    "{md_tag}: expected >= 2 GFM table rows, got {}",
+                    tbl_row_kids.len()
+                ));
+            }
+            for (r_ix, row_b) in tbl_row_kids.iter().enumerate() {
+                check_vertical_crush(&format!("{md_tag}:tbl-row-{r_ix}"), *row_b, failures);
+                if px_f(row_b.size.width) < 430.0 {
+                    failures.push(format!(
+                        "{md_tag}: GFM 4-col table row-{r_ix} crushed to width {:.1} (< 430px min)",
+                        px_f(row_b.size.width)
+                    ));
+                }
+            }
+            if px_f(tbl_outer.size.width) > width + EPS {
+                failures.push(format!(
+                    "{md_tag}: GFM scroll wrapper {:.1} > viewport {:.1}",
+                    px_f(tbl_outer.size.width),
+                    width
+                ));
+            }
+
+            let prop_outer_slot: Rc<RefCell<Option<Bounds<Pixels>>>> = Rc::new(RefCell::new(None));
+            let prop_frame_kids_slot: Rc<RefCell<Vec<Bounds<Pixels>>>> =
+                Rc::new(RefCell::new(Vec::new()));
+            let prop_frame_kids_cap = Rc::clone(&prop_frame_kids_slot);
+            let prop_opt_rows_slot: Rc<RefCell<Vec<Bounds<Pixels>>>> =
+                Rc::new(RefCell::new(Vec::new()));
+            let prop_ctx = crate::genui_view::RoomActionProposalRenderCtx {
+                card_ix: 0,
+                bot_name: "기획 봇",
+                now_ms: 1_700_000_000_000,
+                in_flight: false,
+                enabled: true,
+                palette,
+                on_select: None,
+            };
+            let prop_el = crate::genui_view::render_room_action_proposal_card_observed(
+                &pending_proposal,
+                &prop_ctx,
+                Some(Rc::clone(&prop_opt_rows_slot)),
+            )
+            .on_children_prepainted(move |kids, _, _| {
+                *prop_frame_kids_cap.borrow_mut() = kids;
+            })
+            .into_any_element();
+            let prop_outer = prepaint_measured(prop_el, prop_outer_slot, width, 1200.0, window, cx);
+            let prop_frame_kids = prop_frame_kids_slot.borrow().clone();
+            let prop_opt_rows = prop_opt_rows_slot.borrow().clone();
+            let prop_tag = format!("room_action_proposal/{mode:?}@{width:.0}");
+            if prop_frame_kids.len() != 2 {
+                failures.push(format!(
+                    "{prop_tag}: expected 2 GenUiFrame children (rail + content), got {}",
+                    prop_frame_kids.len()
+                ));
+            } else {
+                let content_col = prop_frame_kids[1];
+                check_vertical_crush(&format!("{prop_tag}:content"), content_col, failures);
+                if px_f(content_col.size.width) < width - 16.0 {
+                    failures.push(format!(
+                        "{prop_tag}: content width {:.1} < {:.1}",
+                        px_f(content_col.size.width),
+                        width - 16.0
+                    ));
+                }
+            }
+            if prop_opt_rows.len() != 6 {
+                failures.push(format!(
+                    "{prop_tag}: expected 6 option rows (5 actions + dismiss), got {}",
+                    prop_opt_rows.len()
+                ));
+            }
+            for (ix, row_b) in prop_opt_rows.iter().enumerate() {
+                check_vertical_crush(&format!("{prop_tag}:opt-{ix}"), *row_b, failures);
+                if px_f(row_b.size.width) < 240.0 {
+                    failures.push(format!(
+                        "{prop_tag}: opt-{ix} width {:.1} < 240px",
+                        px_f(row_b.size.width)
+                    ));
+                }
+                if px_f(row_b.right()) > px_f(prop_outer.right()) + EPS {
+                    failures.push(format!(
+                        "{prop_tag}: opt-{ix} right {:.1} > card right {:.1}",
+                        px_f(row_b.right()),
+                        px_f(prop_outer.right())
+                    ));
+                }
+            }
+
+            let pill_outer_slot: Rc<RefCell<Option<Bounds<Pixels>>>> = Rc::new(RefCell::new(None));
+            let pill_kids_slot: Rc<RefCell<Vec<Bounds<Pixels>>>> =
+                Rc::new(RefCell::new(Vec::new()));
+            let pill_kids_cap = Rc::clone(&pill_kids_slot);
+            let handoff_label = crate::bots_pane::format_room_handoff_chip_label(
+                "기획 봇",
+                "코딩 봇",
+                Some("표와 링크 렌더링 점검 요청"),
+                Some(2),
+                6,
+            );
+            let (budget_label, budget_tone) =
+                crate::bots_pane::format_room_token_budget_pill(Some(34_000), Some(40_000))
+                    .expect("budget pill");
+            let pills_el = div()
+                .w_full()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(6.0))
+                .on_children_prepainted(move |kids, _, _| {
+                    *pill_kids_cap.borrow_mut() = kids;
+                })
+                .child(crate::theme::status_pill(
+                    palette,
+                    "⇄",
+                    handoff_label,
+                    crate::theme::StatusTone::Running,
+                ))
+                .child(crate::theme::status_pill(
+                    palette,
+                    "◈",
+                    budget_label,
+                    budget_tone,
+                ))
+                .into_any_element();
+            let pills_outer =
+                prepaint_measured(pills_el, pill_outer_slot, width, 240.0, window, cx);
+            let pill_kids = pill_kids_slot.borrow().clone();
+            let pill_tag = format!("room_pills/{mode:?}@{width:.0}");
+            assert_eq!(pill_kids.len(), 2, "{pill_tag}: expected 2 pills");
+            for (name, b) in [("handoff-chip", pill_kids[0]), ("token-budget-pill", pill_kids[1])] {
+                check_vertical_crush(&format!("{pill_tag}:{name}"), b, failures);
+                if px_f(b.size.width) < 40.0 {
+                    failures.push(format!("{pill_tag}:{name} width {:.1} < 40px", px_f(b.size.width)));
+                }
+                if px_f(b.size.height) > 44.0 {
+                    failures.push(format!("{pill_tag}:{name} wrapped too tall {:.1}px", px_f(b.size.height)));
+                }
+                if px_f(b.right()) > px_f(pills_outer.right()) + EPS {
+                    failures.push(format!(
+                        "{pill_tag}:{name} right {:.1} > row right {:.1}",
+                        px_f(b.right()),
+                        px_f(pills_outer.right())
+                    ));
+                }
+            }
+            println!(
+                "MEASURED|room_ux|{mode:?}|{width:.0}|md={:.1}x{:.1}|tbl_box={:.1}x{:.1}|proposal={:.1}x{:.1}|handoff={:.1}x{:.1}|budget={:.1}x{:.1}",
+                px_f(md_outer.size.width),
+                px_f(md_outer.size.height),
+                px_f(tbl_box.size.width),
+                px_f(tbl_box.size.height),
+                px_f(prop_outer.size.width),
+                px_f(prop_outer.size.height),
+                px_f(pill_kids[0].size.width),
+                px_f(pill_kids[0].size.height),
+                px_f(pill_kids[1].size.width),
+                px_f(pill_kids[1].size.height),
+            );
+        }
+    }
+}
+
+fn measure_wave2_virtualized_transcript_prepend_anchor_and_compact_card(
+    window: &mut Window,
+    cx: &mut App,
+    failures: &mut Vec<String>,
+) {
+    for mode in [ThemeMode::Dark, ThemeMode::Light] {
+        let palette = ThemePalette::for_mode(mode);
+        for width in [380.0_f32, 680.0_f32] {
+            let load_slot: Rc<RefCell<Option<Bounds<Pixels>>>> = Rc::new(RefCell::new(None));
+            let load_el = crate::bots_pane::render_load_older_messages_row(
+                SharedString::from(format!("w2-load-older-{mode:?}-{width:.0}")),
+                false,
+                palette,
+                |_| {},
+            )
+            .into_any_element();
+            let load_b = prepaint_measured(load_el, load_slot, width, 120.0, window, cx);
+            let tag = format!("wave2_cards/{mode:?}@{width:.0}");
+            check_vertical_crush(&format!("{tag}:load_older"), load_b, failures);
+            if px_f(load_b.size.height) < 20.0 || px_f(load_b.size.height) > 64.0 {
+                failures.push(format!(
+                    "{tag}: load_older height {:.1} out of [20, 64]",
+                    px_f(load_b.size.height)
+                ));
+            }
+
+            let blob_slot: Rc<RefCell<Option<Bounds<Pixels>>>> = Rc::new(RefCell::new(None));
+            let long_preview = "도구 실행 로그 줄 출력 예시입니다.\n".repeat(30);
+            let blob_el = crate::bots_pane::render_tool_output_blob_card(
+                SharedString::from(format!("w2-tool-blob-{mode:?}-{width:.0}")),
+                &long_preview,
+                None,
+                palette,
+                |_| {},
+            )
+            .into_any_element();
+            let blob_b = prepaint_measured(blob_el, blob_slot, width, 360.0, window, cx);
+            check_vertical_crush(&format!("{tag}:tool_blob"), blob_b, failures);
+            if px_f(blob_b.size.width) > width + EPS {
+                failures.push(format!(
+                    "{tag}: tool_blob width {:.1} > {width:.1}",
+                    px_f(blob_b.size.width)
+                ));
+            }
+
+            let compact_slot: Rc<RefCell<Option<Bounds<Pixels>>>> = Rc::new(RefCell::new(None));
+            let compact_kids_slot: Rc<RefCell<Vec<Bounds<Pixels>>>> =
+                Rc::new(RefCell::new(Vec::new()));
+            let compact_kids_cap = Rc::clone(&compact_kids_slot);
+            let compact_el = crate::thread_pane::render_idle_compact_suggestion_card(
+                185_000,
+                *palette,
+                |_, _, _| {},
+                |_, _, _| {},
+            )
+            .on_children_prepainted(move |kids, _, _| {
+                *compact_kids_cap.borrow_mut() = kids;
+            })
+            .into_any_element();
+            let compact_b = prepaint_measured(compact_el, compact_slot, width, 240.0, window, cx);
+            check_vertical_crush(&format!("{tag}:compact_card"), compact_b, failures);
+            let compact_kids = compact_kids_slot.borrow().clone();
+            for (ix, child_b) in compact_kids.iter().enumerate() {
+                check_vertical_crush(&format!("{tag}:compact_child_{ix}"), *child_b, failures);
+                if px_f(child_b.right()) > px_f(compact_b.right()) + EPS {
+                    failures.push(format!(
+                        "{tag}: compact_child_{ix} right {:.1} > card right {:.1}",
+                        px_f(child_b.right()),
+                        px_f(compact_b.right())
+                    ));
+                }
+            }
+            println!(
+                "MEASURED|wave2_cards|{mode:?}|{width:.0}|load_older={:.1}x{:.1}|tool_blob={:.1}x{:.1}|compact={:.1}x{:.1}",
+                px_f(load_b.size.width),
+                px_f(load_b.size.height),
+                px_f(blob_b.size.width),
+                px_f(blob_b.size.height),
+                px_f(compact_b.size.width),
+                px_f(compact_b.size.height),
+            );
+        }
+    }
+
+    let bots_pane = cx.new(|cx| {
+        let mut p = BotsPane::new(
+            cx,
+            BotsPaneCallbacks {
+                on_run_prompt: Arc::new(|_, _| {}),
+                on_toggle_state: Arc::new(|_, _| {}),
+                on_set_approval_mode: Arc::new(|_, _, _| {}),
+                on_toggle_estop: Arc::new(|_| {}),
+                on_refresh: Arc::new(|| {}),
+                on_resync_bot: Arc::new(|_| {}),
+                on_open_web_bots: Arc::new(|| {}),
+                on_open_confirm: Arc::new(|| {}),
+                on_open_new_session: Arc::new(|| {}),
+                on_submit_genui: Arc::new(|_, _, _| {}),
+                on_set_browser_capabilities: Arc::new(|_, _, _| {}),
+                on_resolve_browser_wall: Arc::new(|_, _, _| {}),
+                on_open_mcp_settings: Arc::new(|| {}),
+                on_open_routine_modal: Arc::new(|_, _| {}),
+                on_toggle_routine_paused: Arc::new(|_, _, _| {}),
+                on_delete_routine: Arc::new(|_, _| {}),
+                on_dry_run_routine: Arc::new(|_, _| {}),
+                on_open_workflow_modal: Arc::new(|_, _| {}),
+                on_dry_run_workflow: Arc::new(|_, _| {}),
+                on_run_workflow: Arc::new(|_, _| {}),
+                on_delete_workflow: Arc::new(|_, _| {}),
+                on_inspect_workflow_run: Arc::new(|_| {}),
+                on_cancel_workflow_run: Arc::new(|_, _| {}),
+                on_complete_workflow_handoff: Arc::new(|_, _, _, _| {}),
+                on_upsert_binding: Arc::new(|_, _, _, _| {}),
+                on_delete_binding: Arc::new(|_, _| {}),
+                on_approve_send_preview: Arc::new(|_| {}),
+                on_decide_bot_approval: Arc::new(|_, _| {}),
+                on_deny_bot_approval: Arc::new(|_| {}),
+                on_update_execution_mode: Arc::new(|_, _| {}),
+                on_edit_bot_instructions: Arc::new(|_, _| {}),
+                on_update_bot_avatar: Arc::new(|_, _| {}),
+                on_update_bot_model: Arc::new(|_, _, _| {}),
+                on_delete_bot: Arc::new(|_| {}),
+                on_open_connections: Arc::new(|| {}),
+                on_approve_qa_request: Arc::new(|_, _| {}),
+                on_discard_qa_request: Arc::new(|_| {}),
+                on_rerun_qa_job: Arc::new(|_, _| {}),
+                on_open_task_qa: Arc::new(|_| {}),
+                on_send_room_message: Arc::new(|_, _, _| {}),
+                on_advance_room: Arc::new(|_, _| {}),
+                on_halt_room: Arc::new(|_| {}),
+                on_update_room: Arc::new(|_, _| {}),
+                on_archive_room: Arc::new(|_| {}),
+                on_open_image_preview: Arc::new(|_, _| {}),
+                on_open_loopback_url: Arc::new(|_| {}),
+            },
+        );
+        let bot = BotListItemView {
+            bot_id: "bot-10k".to_string(),
+            slug: "coding".to_string(),
+            execution_mode: None,
+            name: "대용량 코딩 봇".to_string(),
+            role: "개발".to_string(),
+            origin_template_id: None,
+            avatar_seed: None,
+            state: "idle".to_string(),
+            autonomy_level: 1,
+            approval_mode: None,
+            exec_tier: 1,
+            policy_epoch: 1,
+            soul_sha256: None,
+            is_primary: true,
+        };
+        p.set_bots(vec![bot], Some("bot-10k".to_string()), cx);
+        p.select_bot_external("bot-10k".to_string(), cx);
+        p.on_load_bot_messages_page = Some(Arc::new(|_, _, _, _| {}));
+        p.on_load_room_messages_page = Some(Arc::new(|_, _, _| {}));
+        let bot_messages: Vec<crate::bots_pane::BotChatMessageView> = (41..=10_040)
+            .map(|i| crate::bots_pane::BotChatMessageView {
+                message_id: format!("bm-{i}"),
+                role: if i % 2 == 0 { "assistant" } else { "user" }.to_string(),
+                content: format!("대용량 가상화 1:1 메시지 #{i} 검증 본문"),
+                page_seq: Some(i.to_string()),
+                content_revision: Some(1),
+                ..Default::default()
+            })
+            .collect();
+        p.apply_bot_messages_page(
+            "bot-10k",
+            crate::bots_pane::BotMessagesPageUpdate {
+                requested_at: std::time::Instant::now(),
+                before_seq: None,
+                messages: bot_messages,
+                has_more: true,
+                next_before_seq: Some("41".to_string()),
+            },
+            cx,
+        );
+        p
+    });
+
+    for mode in [ThemeMode::Dark, ThemeMode::Light] {
+        bots_pane.update(cx, |p, cx| {
+            p.set_theme(mode, cx);
+        });
+        for width in [380.0_f32, 680.0_f32] {
+            let slot: Rc<RefCell<Option<Bounds<Pixels>>>> = Rc::new(RefCell::new(None));
+            let b = prepaint_measured(
+                div()
+                    .w(px(width))
+                    .h(px(640.0))
+                    .child(bots_pane.clone())
+                    .into_any_element(),
+                slot,
+                width,
+                640.0,
+                window,
+                cx,
+            );
+            check_vertical_crush(&format!("wave2_10k_bot/{mode:?}@{width:.0}"), b, failures);
+        }
+    }
+    let bot_item_count = bots_pane.read(cx).bot_list_state.item_count();
+    if bot_item_count < 10_000 {
+        failures.push(format!(
+            "wave2_10k_bot: expected >= 10000 virtualized rows, got {bot_item_count}"
+        ));
+    }
+
+    let bot_mid_target = gpui::ListOffset {
+        item_ix: 10,
+        offset_in_item: px(11.0),
+    };
+    bots_pane.read(cx).bot_list_state.scroll_to(bot_mid_target);
+    let _ = prepaint_measured(
+        div()
+            .w(px(680.0))
+            .h(px(640.0))
+            .child(bots_pane.clone())
+            .into_any_element(),
+        Rc::new(RefCell::new(None)),
+        680.0,
+        640.0,
+        window,
+        cx,
+    );
+    let bot_vp_top_before = bots_pane.read(cx).bot_list_state.viewport_bounds().origin.y;
+    let bot_row_y_before = bots_pane
+        .read(cx)
+        .bot_list_state
+        .bounds_for_item(10)
+        .map(|b| f32::from(b.origin.y - bot_vp_top_before));
+
+    let bot_older_40: Vec<crate::bots_pane::BotChatMessageView> = (1..=40)
+        .map(|i| crate::bots_pane::BotChatMessageView {
+            message_id: format!("bm-{i}"),
+            role: if i % 2 == 0 { "assistant" } else { "user" }.to_string(),
+            content: format!("이전 페이지 1:1 메시지 #{i} 검증 본문"),
+            page_seq: Some(i.to_string()),
+            content_revision: Some(1),
+            ..Default::default()
+        })
+        .collect();
+    bots_pane.update(cx, |p, cx| {
+        p.request_load_older_bot_messages("bot-10k", cx);
+        p.apply_bot_messages_page(
+            "bot-10k",
+            crate::bots_pane::BotMessagesPageUpdate {
+                requested_at: std::time::Instant::now(),
+                before_seq: Some("41".to_string()),
+                messages: bot_older_40,
+                has_more: false,
+                next_before_seq: Some("1".to_string()),
+            },
+            cx,
+        );
+    });
+    let _ = prepaint_measured(
+        div()
+            .w(px(680.0))
+            .h(px(640.0))
+            .child(bots_pane.clone())
+            .into_any_element(),
+        Rc::new(RefCell::new(None)),
+        680.0,
+        640.0,
+        window,
+        cx,
+    );
+    let bot_vp_top_after = bots_pane.read(cx).bot_list_state.viewport_bounds().origin.y;
+    let bot_row_y_after = bots_pane
+        .read(cx)
+        .bot_list_state
+        .bounds_for_item(49)
+        .map(|b| f32::from(b.origin.y - bot_vp_top_after));
+    let bot_has_more_delta_px = match (bot_row_y_before, bot_row_y_after) {
+        (Some(before_y), Some(after_y)) => (after_y - before_y).abs(),
+        other => {
+            failures.push(format!(
+                "wave2_bot_has_more_flip: missing measured row bounds {other:?}"
+            ));
+            999.0
+        }
+    };
+    if bot_has_more_delta_px > 1.5 {
+        failures.push(format!(
+            "wave2_bot_has_more_flip: measured |delta| = {bot_has_more_delta_px:.2}px > 1.5px"
+        ));
+    }
+
+    bots_pane.update(cx, |p, cx| {
+        for step in 1..=10u64 {
+            p.apply_chat_delta(
+                "bot-10k",
+                "m-live-stream",
+                step,
+                &format!("조각{step} "),
+                cx,
+            );
+        }
+        p.apply_bot_messages_page(
+            "bot-10k",
+            crate::bots_pane::BotMessagesPageUpdate {
+                requested_at: std::time::Instant::now(),
+                before_seq: None,
+                messages: vec![crate::bots_pane::BotChatMessageView {
+                    message_id: "m-live-stream".to_string(),
+                    role: "assistant".to_string(),
+                    content: "서버 확정 응답 본문".to_string(),
+                    page_seq: Some("10041".to_string()),
+                    content_revision: Some(1),
+                    tool_output_blob_id: Some("blob-live-1".to_string()),
+                    truncated: true,
+                    ..Default::default()
+                }],
+                has_more: true,
+                next_before_seq: Some("10001".to_string()),
+            },
+            cx,
+        );
+    });
+    let preserved_bot_paging = bots_pane
+        .read(cx)
+        .bot_paging_by_bot
+        .get("bot-10k")
+        .cloned()
+        .unwrap_or_default();
+    if preserved_bot_paging.next_before_seq.as_deref() != Some("1") || preserved_bot_paging.has_more
+    {
+        failures.push(format!(
+            "wave2_m1_refresh_preserve: expected next_before_seq=Some(\"1\") & has_more=false, got {preserved_bot_paging:?}"
+        ));
+    }
+
+    let room_summary = desk_protocol::RoomSummary {
+        room_id: "room-10k".to_string(),
+        name: "대용량 그룹 대화".to_string(),
+        mode: "pipeline".to_string(),
+        state: "IDLE".to_string(),
+        ..Default::default()
+    };
+    let room_messages: Vec<desk_protocol::RoomMessage> = (81..=10_080)
+        .map(|seq| desk_protocol::RoomMessage {
+            message_id: format!("rm-{seq}"),
+            room_id: "room-10k".to_string(),
+            sender_bot_id: Some("bot-10k".to_string()),
+            sender_role: "assistant".to_string(),
+            content: format!("그룹 대화 가상화 메시지 #{seq}"),
+            turn_seq: Some(seq),
+            seq_order: Some(seq),
+            ..Default::default()
+        })
+        .collect();
+    bots_pane.update(cx, |p, cx| {
+        p.set_rooms(vec![room_summary.clone()], cx);
+        p.select_room(Some("room-10k".to_string()), cx);
+        p.set_room_detail(
+            desk_protocol::RoomDetail {
+                room: room_summary.clone(),
+                messages: room_messages,
+            },
+            cx,
+        );
+        p.apply_room_messages_page(
+            "room-10k",
+            None,
+            desk_protocol::RoomMessagesPage {
+                messages: Vec::new(),
+                has_more: true,
+                next_before_seq: Some("81".to_string()),
+                total_count: Some(10_080),
+            },
+            cx,
+        );
+    });
+
+    for width in [380.0_f32, 680.0_f32] {
+        let _ = prepaint_measured(
+            div()
+                .w(px(width))
+                .h(px(640.0))
+                .child(bots_pane.clone())
+                .into_any_element(),
+            Rc::new(RefCell::new(None)),
+            width,
+            640.0,
+            window,
+            cx,
+        );
+    }
+    let room_item_count_before = bots_pane.read(cx).room_list_state.item_count();
+    if room_item_count_before < 10_000 {
+        failures.push(format!(
+            "wave2_10k_room: expected >= 10000 virtualized rows, got {room_item_count_before}"
+        ));
+    }
+
+    let target_anchor = gpui::ListOffset {
+        item_ix: 12,
+        offset_in_item: px(14.0),
+    };
+    bots_pane.read(cx).room_list_state.scroll_to(target_anchor);
+    let _ = prepaint_measured(
+        div()
+            .w(px(680.0))
+            .h(px(640.0))
+            .child(bots_pane.clone())
+            .into_any_element(),
+        Rc::new(RefCell::new(None)),
+        680.0,
+        640.0,
+        window,
+        cx,
+    );
+    let room_vp_before = bots_pane.read(cx).room_list_state.viewport_bounds().origin.y;
+    let room_row_y_before = bots_pane
+        .read(cx)
+        .room_list_state
+        .bounds_for_item(12)
+        .map(|b| f32::from(b.origin.y - room_vp_before));
+
+    let older_page_1: Vec<desk_protocol::RoomMessage> = (41..=80)
+        .map(|seq| desk_protocol::RoomMessage {
+            message_id: format!("rm-{seq}"),
+            room_id: "room-10k".to_string(),
+            sender_bot_id: Some("bot-10k".to_string()),
+            sender_role: "assistant".to_string(),
+            content: format!("이전 페이지 그룹 메시지 #{seq}"),
+            turn_seq: Some(seq),
+            seq_order: Some(seq),
+            ..Default::default()
+        })
+        .collect();
+    bots_pane.update(cx, |p, cx| {
+        p.request_load_older_room_messages("room-10k", cx);
+        p.apply_room_messages_page(
+            "room-10k",
+            Some("999"),
+            desk_protocol::RoomMessagesPage {
+                messages: older_page_1.clone(),
+                has_more: true,
+                next_before_seq: Some("41".to_string()),
+                total_count: Some(10_080),
+            },
+            cx,
+        );
+        p.apply_room_messages_page(
+            "room-10k",
+            Some("81"),
+            desk_protocol::RoomMessagesPage {
+                messages: older_page_1,
+                has_more: true,
+                next_before_seq: Some("41".to_string()),
+                total_count: Some(10_080),
+            },
+            cx,
+        );
+    });
+    let _ = prepaint_measured(
+        div()
+            .w(px(680.0))
+            .h(px(640.0))
+            .child(bots_pane.clone())
+            .into_any_element(),
+        Rc::new(RefCell::new(None)),
+        680.0,
+        640.0,
+        window,
+        cx,
+    );
+    let room_vp_after = bots_pane.read(cx).room_list_state.viewport_bounds().origin.y;
+    let room_row_y_after = bots_pane
+        .read(cx)
+        .room_list_state
+        .bounds_for_item(52)
+        .map(|b| f32::from(b.origin.y - room_vp_after));
+    let room_mid_delta_px = match (room_row_y_before, room_row_y_after) {
+        (Some(before_y), Some(after_y)) => (after_y - before_y).abs(),
+        other => {
+            failures.push(format!(
+                "wave2_room_mid_prepend: missing measured row bounds {other:?}"
+            ));
+            999.0
+        }
+    };
+    if room_mid_delta_px > 1.5 {
+        failures.push(format!(
+            "wave2_room_mid_prepend: measured |delta| = {room_mid_delta_px:.2}px > 1.5px"
+        ));
+    }
+
+    bots_pane.read(cx).room_list_state.scroll_to(gpui::ListOffset {
+        item_ix: 0,
+        offset_in_item: px(0.0),
+    });
+    let _ = prepaint_measured(
+        div()
+            .w(px(380.0))
+            .h(px(640.0))
+            .child(bots_pane.clone())
+            .into_any_element(),
+        Rc::new(RefCell::new(None)),
+        380.0,
+        640.0,
+        window,
+        cx,
+    );
+    let header_vp_before = bots_pane.read(cx).room_list_state.viewport_bounds().origin.y;
+    let first_msg_y_before = bots_pane
+        .read(cx)
+        .room_list_state
+        .bounds_for_item(1)
+        .map(|b| f32::from(b.origin.y - header_vp_before));
+
+    let older_page_2: Vec<desk_protocol::RoomMessage> = (1..=40)
+        .map(|seq| desk_protocol::RoomMessage {
+            message_id: format!("rm-{seq}"),
+            room_id: "room-10k".to_string(),
+            sender_bot_id: Some("bot-10k".to_string()),
+            sender_role: "assistant".to_string(),
+            content: format!("최상단 클릭 이전 메시지 #{seq}"),
+            turn_seq: Some(seq),
+            seq_order: Some(seq),
+            ..Default::default()
+        })
+        .collect();
+    bots_pane.update(cx, |p, cx| {
+        p.request_load_older_room_messages("room-10k", cx);
+        p.apply_room_messages_page(
+            "room-10k",
+            Some("41"),
+            desk_protocol::RoomMessagesPage {
+                messages: older_page_2,
+                has_more: true,
+                next_before_seq: Some("1".to_string()),
+                total_count: Some(10_080),
+            },
+            cx,
+        );
+    });
+    for _ in 0..2 {
+        let _ = prepaint_measured(
+            div()
+                .w(px(380.0))
+                .h(px(640.0))
+                .child(bots_pane.clone())
+                .into_any_element(),
+            Rc::new(RefCell::new(None)),
+            380.0,
+            640.0,
+            window,
+            cx,
+        );
+    }
+    let header_vp_after = bots_pane.read(cx).room_list_state.viewport_bounds().origin.y;
+    let first_msg_y_after = bots_pane
+        .read(cx)
+        .room_list_state
+        .bounds_for_item(41)
+        .map(|b| f32::from(b.origin.y - header_vp_after));
+    let header_click_delta_px = match (first_msg_y_before, first_msg_y_after) {
+        (Some(before_y), Some(after_y)) => (after_y - before_y).abs(),
+        other => {
+            failures.push(format!(
+                "wave2_header_click_prepend: missing measured row bounds {other:?}"
+            ));
+            999.0
+        }
+    };
+    if header_click_delta_px > 1.5 {
+        failures.push(format!(
+            "wave2_header_click_prepend: measured |delta| = {header_click_delta_px:.2}px > 1.5px (before={first_msg_y_before:?}, after={first_msg_y_after:?})"
+        ));
+    }
+
+    println!(
+        "MEASURED|wave2_virtualized|10k_bot_items={bot_item_count}|10k_room_items={room_item_count_before}|bot_has_more_flip_delta_px={bot_has_more_delta_px:.3}|room_mid_delta_px={room_mid_delta_px:.3}|header_click_380_delta_px={header_click_delta_px:.3}"
+    );
+}
+
 struct AuditRoot;
 
 impl Render for AuditRoot {
@@ -1363,6 +2305,12 @@ impl Render for AuditRoot {
                     measure_streaming_markdown(window, cx, &mut failures);
                     measure_manual_refresh_account_card(window, cx, &mut failures);
                     measure_provider_accounts_registry_variants(window, cx, &mut failures);
+                    measure_group_room_markdown_and_proposal_cards(window, cx, &mut failures);
+                    measure_wave2_virtualized_transcript_prepend_anchor_and_compact_card(
+                        window,
+                        cx,
+                        &mut failures,
+                    );
                 }));
                 if outcome.is_err() {
                     eprintln!("FAIL: panic during ux_reliability_layout measurement");
