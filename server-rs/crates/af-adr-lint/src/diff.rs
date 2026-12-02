@@ -1,7 +1,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::thread;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DiffSource {
@@ -214,14 +216,32 @@ pub fn load_file_content(
     }
 }
 
+fn range_right_ref(repo_root: &Path, range: &str) -> Option<String> {
+    if let Some((_, right)) = range.split_once("...") {
+        return Some(if right.is_empty() { "HEAD" } else { right }.to_string());
+    }
+    if let Some((_, right)) = range.split_once("..") {
+        return Some(if right.is_empty() { "HEAD" } else { right }.to_string());
+    }
+    let candidate = range.strip_suffix("^!").unwrap_or(range);
+    run_git(
+        repo_root,
+        &[
+            "-c",
+            "core.quotepath=false",
+            "rev-parse",
+            "--verify",
+            "--end-of-options",
+            &format!("{candidate}^{{commit}}"),
+        ],
+    )
+    .ok()
+    .map(|s| s.trim().to_string())
+    .filter(|s| !s.is_empty())
+}
+
 fn load_range_target_content(repo_root: &Path, range: &str, rel_path: &str) -> Option<String> {
-    let right_ref = if let Some((_, right)) = range.split_once("...") {
-        if right.is_empty() { "HEAD" } else { right }
-    } else if let Some((_, right)) = range.split_once("..") {
-        if right.is_empty() { "HEAD" } else { right }
-    } else {
-        return None;
-    };
+    let right_ref = range_right_ref(repo_root, range)?;
     run_git(
         repo_root,
         &[
@@ -232,6 +252,218 @@ fn load_range_target_content(repo_root: &Path, range: &str, rel_path: &str) -> O
         ],
     )
     .ok()
+}
+
+pub fn load_source_tree_rs_files(
+    repo_root: &Path,
+    source: &DiffSource,
+    dir_rel: &str,
+    require_test_hint: bool,
+) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    match source {
+        DiffSource::Staged => {
+            if let Ok(list) = run_git(
+                repo_root,
+                &["-c", "core.quotepath=false", "ls-files", "-z", "--", dir_rel],
+            ) {
+                let paths: Vec<String> = list
+                    .split('\0')
+                    .filter(|p| p.ends_with(".rs"))
+                    .map(ToString::to_string)
+                    .collect();
+                load_git_batch_blobs(repo_root, "", &paths, require_test_hint, &mut out);
+            }
+        }
+        DiffSource::Base(_) => {
+            if let Ok(list) = run_git(
+                repo_root,
+                &["-c", "core.quotepath=false", "ls-files", "-z", "--", dir_rel],
+            ) {
+                for raw_path in list.split('\0').filter(|p| p.ends_with(".rs")) {
+                    let full = repo_root.join(raw_path);
+                    let Ok(meta) = fs::symlink_metadata(&full) else {
+                        continue;
+                    };
+                    if meta.file_type().is_symlink() || !meta.is_file() {
+                        continue;
+                    }
+                    let Ok(content) = fs::read_to_string(&full) else {
+                        continue;
+                    };
+                    if require_test_hint && !content.contains("test") {
+                        continue;
+                    }
+                    out.insert(raw_path.replace('\\', "/"), content);
+                }
+            }
+        }
+        DiffSource::Range(range) => {
+            let right_ref = range_right_ref(repo_root, range)
+                .unwrap_or_else(|| "HEAD".to_string());
+            if let Ok(list) = run_git(
+                repo_root,
+                &[
+                    "-c",
+                    "core.quotepath=false",
+                    "ls-tree",
+                    "-r",
+                    "-z",
+                    "--name-only",
+                    &right_ref,
+                    "--",
+                    dir_rel,
+                ],
+            ) {
+                let paths: Vec<String> = list
+                    .split('\0')
+                    .filter(|p| p.ends_with(".rs"))
+                    .map(ToString::to_string)
+                    .collect();
+                load_git_batch_blobs(repo_root, &right_ref, &paths, require_test_hint, &mut out);
+            }
+        }
+        DiffSource::DiffFile(_) => {
+            load_disk_rs_files(
+                repo_root,
+                &repo_root.join(dir_rel),
+                dir_rel,
+                require_test_hint,
+                &mut out,
+            );
+        }
+    }
+    out
+}
+
+fn load_git_batch_blobs(
+    repo_root: &Path,
+    rev_prefix: &str,
+    paths: &[String],
+    require_test_hint: bool,
+    out: &mut BTreeMap<String, String>,
+) {
+    if paths.is_empty() {
+        return;
+    }
+    let mut child = match Command::new("git")
+        .current_dir(repo_root)
+        .args(["-c", "core.quotepath=false", "cat-file", "--batch"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(_) => return,
+    };
+    let specs: Vec<String> = paths
+        .iter()
+        .map(|p| format!("{rev_prefix}:{p}\n"))
+        .collect();
+    let writer = child.stdin.take().map(|mut stdin| {
+        thread::spawn(move || {
+            for spec in specs {
+                if stdin.write_all(spec.as_bytes()).is_err() {
+                    break;
+                }
+            }
+        })
+    });
+    let Ok(output) = child.wait_with_output() else {
+        if let Some(handle) = writer {
+            let _ = handle.join();
+        }
+        return;
+    };
+    if let Some(handle) = writer {
+        let _ = handle.join();
+    }
+    if !output.status.success() {
+        return;
+    }
+
+    let buf = &output.stdout;
+    let mut cursor = 0usize;
+    for path in paths {
+        let Some(nl_rel) = buf[cursor..].iter().position(|&b| b == b'\n') else {
+            break;
+        };
+        let header = std::str::from_utf8(&buf[cursor..cursor + nl_rel]).unwrap_or("");
+        cursor += nl_rel + 1;
+        if header.ends_with(" missing") {
+            continue;
+        }
+        let parts: Vec<&str> = header.split_whitespace().collect();
+        if parts.len() < 3 {
+            break;
+        }
+        let Ok(size) = parts[2].parse::<usize>() else {
+            break;
+        };
+        if cursor + size > buf.len() {
+            break;
+        }
+        let blob_bytes = &buf[cursor..cursor + size];
+        cursor += size;
+        if buf.get(cursor) == Some(&b'\n') {
+            cursor += 1;
+        }
+        if parts[1] != "blob" {
+            continue;
+        }
+        let Ok(content) = std::str::from_utf8(blob_bytes) else {
+            continue;
+        };
+        if require_test_hint && !content.contains("test") {
+            continue;
+        }
+        out.insert(path.replace('\\', "/"), content.to_string());
+    }
+}
+
+fn load_disk_rs_files(
+    repo_root: &Path,
+    dir: &Path,
+    dir_rel: &str,
+    require_test_hint: bool,
+    out: &mut BTreeMap<String, String>,
+) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut paths: Vec<_> = entries.flatten().map(|e| e.path()).collect();
+    paths.sort();
+    let expected_prefix = format!("{}/", dir_rel.trim_end_matches('/'));
+    for path in paths {
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_dir() {
+            load_disk_rs_files(repo_root, &path, dir_rel, require_test_hint, out);
+            continue;
+        }
+        if path.extension().and_then(|e| e.to_str()) != Some("rs") {
+            continue;
+        }
+        let Ok(rel) = path.strip_prefix(repo_root) else {
+            continue;
+        };
+        let rel_str = rel.to_string_lossy().replace('\\', "/");
+        if !rel_str.starts_with(&expected_prefix) {
+            continue;
+        }
+        let Ok(content) = fs::read_to_string(&path) else {
+            continue;
+        };
+        if require_test_hint && !content.contains("test") {
+            continue;
+        }
+        out.insert(rel_str, content);
+    }
 }
 
 fn content_matches_added_lines(content: &str, file_diff: &FileDiff) -> bool {

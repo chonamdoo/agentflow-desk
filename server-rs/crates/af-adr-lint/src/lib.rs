@@ -4,6 +4,7 @@ pub mod comments;
 pub mod diff;
 pub mod lexer;
 pub mod manifests;
+pub mod rejection_pairing;
 pub mod rules;
 pub mod text;
 
@@ -13,6 +14,7 @@ use std::path::{Path, PathBuf};
 
 use crate::diff::{DiffSource, load_diff_text, load_file_content, parse_unified_diff};
 use crate::manifests::check_all_manifests;
+use crate::rejection_pairing::check_rejection_test_pairing;
 use crate::rules::{RuleContext, check_file_diff};
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -54,10 +56,23 @@ pub fn run_lint(config: &LintConfig) -> Result<Vec<Violation>, String> {
     if let Some(source) = &config.diff_source {
         let diff_text = load_diff_text(&config.repo_root, source)?;
         let file_diffs = parse_unified_diff(&diff_text);
+        let mut contents = Vec::with_capacity(file_diffs.len());
         for file_diff in &file_diffs {
             let content = load_file_content(&config.repo_root, source, file_diff);
             check_file_diff(file_diff, content.as_deref(), &rule_ctx, &mut violations);
+            contents.push(content);
         }
+        let loaded_files: Vec<(&crate::diff::FileDiff, Option<&str>)> = file_diffs
+            .iter()
+            .zip(contents.iter())
+            .map(|(diff, content)| (diff, content.as_deref()))
+            .collect();
+        check_rejection_test_pairing(
+            Some((&config.repo_root, source)),
+            &loaded_files,
+            None,
+            &mut violations,
+        );
     }
 
     if config.check_manifests {
@@ -79,7 +94,9 @@ pub fn lint_diff_text_with_files(
 ) -> Vec<Violation> {
     let mut violations = Vec::new();
     let rule_ctx = RuleContext { allow_legacy_ts };
-    for file_diff in parse_unified_diff(diff_text) {
+    let file_diffs = parse_unified_diff(diff_text);
+    let mut contents = Vec::with_capacity(file_diffs.len());
+    for file_diff in &file_diffs {
         let content = file_diff
             .new_path
             .as_deref()
@@ -88,8 +105,15 @@ pub fn lint_diff_text_with_files(
                 let synth = file_diff.synthesize_content();
                 if synth.is_empty() { None } else { Some(synth) }
             });
-        check_file_diff(&file_diff, content.as_deref(), &rule_ctx, &mut violations);
+        check_file_diff(file_diff, content.as_deref(), &rule_ctx, &mut violations);
+        contents.push(content);
     }
+    let loaded_files: Vec<(&crate::diff::FileDiff, Option<&str>)> = file_diffs
+        .iter()
+        .zip(contents.iter())
+        .map(|(diff, content)| (diff, content.as_deref()))
+        .collect();
+    check_rejection_test_pairing(None, &loaded_files, Some(files), &mut violations);
     finalize_violations(&mut violations);
     violations
 }
