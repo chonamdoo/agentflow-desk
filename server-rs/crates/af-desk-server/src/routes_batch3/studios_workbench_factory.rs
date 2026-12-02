@@ -1495,15 +1495,22 @@ fn read_strict_qa_artifact_bytes(
         }
     })?;
     af_skill_bundle::fs_no_follow::read_opened_regular_no_follow(&target, max_bytes).map_err(
-        |err| {
-            let msg = err.to_string();
-            match err.code() {
-                "symlink_rejected" | "symlink_not_allowed" => {
-                    (StatusCode::BAD_REQUEST, "invalid_path", msg)
-                }
-                "file_too_large" => (oversize_status, "artifact_unverified", msg),
-                _ => (not_found_status, not_found_code, msg),
-            }
+        |err| match err.code() {
+            "symlink_rejected" | "symlink_not_allowed" => (
+                StatusCode::BAD_REQUEST,
+                "invalid_path",
+                "Artifact path must not be a symlink".to_string(),
+            ),
+            "file_too_large" => (
+                oversize_status,
+                "artifact_unverified",
+                "Artifact exceeds maximum allowed size".to_string(),
+            ),
+            _ => (
+                not_found_status,
+                not_found_code,
+                "Failed to read artifact file on disk".to_string(),
+            ),
         },
     )
 }
@@ -1946,6 +1953,19 @@ mod qa_evidence_security_tests {
             });
             let err = verify_and_normalize_qa_submission_artifacts(&root, &mut dir_sym, 64)
                 .expect_err("intermediate dir symlink rejected");
+            assert_eq!(err.0, StatusCode::BAD_REQUEST);
+            assert_eq!(err.1, "invalid_path");
+
+            std::os::unix::fs::symlink(&shots, root.join("in-root-alias"))
+                .expect("in-root symlink dir");
+            let mut in_root_sym = json!({
+                "artifacts": [{
+                    "relativePath": "in-root-alias/ok.png",
+                    "sha256": lower_sha
+                }]
+            });
+            let err = verify_and_normalize_qa_submission_artifacts(&root, &mut in_root_sym, 64)
+                .expect_err("in-root intermediate dir symlink rejected");
             assert_eq!(err.0, StatusCode::BAD_REQUEST);
             assert_eq!(err.1, "invalid_path");
         }
