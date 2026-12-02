@@ -17,14 +17,16 @@ use gpui::{
 };
 
 use crate::theme::{
-    MONO_FONT_FAMILY, StatusTone, ThemePalette, primary_action_style, radius, status_pill,
+    MONO_FONT_FAMILY, StatusTone, ThemePalette, primary_action_style, radius, space, status_pill,
     type_scale,
 };
+use crate::ui_components::render_secondary_button;
 
-const FALLBACK_HEADING: &str = "지원하지 않거나 제한된 GenUI 블록";
+const FALLBACK_HEADING: &str = "지원하지 않거나 제한된 화면 요소";
 const SUPPRESSED_EARLY_NOTICE: &str = "도구 실행 완료 후 표시됩니다";
 const REVIEW_GATE_HINT: &str = "보내면 승인 카드로 올라갑니다";
 const SUBMITTED_NOTICE: &str = "제출됨 · 승인 카드에서 확인해 주세요";
+pub const GENUI_TABLE_CELL_MIN_WIDTH_PX: f32 = 108.0;
 
 /// Callback invoked when the user submits a GenUI form block `(block_id, values)`.
 pub type GenUiFormSubmitHandler = Arc<dyn Fn(String, HashMap<String, String>) + Send + Sync>;
@@ -320,6 +322,59 @@ impl BreakdownStateStore {
         self.drafts.remove_block(scope_key, block_id);
         self.submitted_snapshots.remove_block(scope_key, block_id);
     }
+}
+
+const MAX_GENUI_UI_FLAGS: usize = 64;
+
+#[derive(Default)]
+struct BoundedKeySet {
+    keys: VecDeque<String>,
+    capacity: usize,
+}
+
+impl BoundedKeySet {
+    fn new(capacity: usize) -> Self {
+        Self {
+            keys: VecDeque::new(),
+            capacity: capacity.max(1),
+        }
+    }
+
+    fn contains(&self, key: &str) -> bool {
+        self.keys.iter().any(|existing| existing == key)
+    }
+
+    fn toggle(&mut self, key: String) {
+        if let Some(pos) = self.keys.iter().position(|existing| existing == &key) {
+            self.keys.remove(pos);
+            return;
+        }
+        while self.keys.len() >= self.capacity {
+            self.keys.pop_front();
+        }
+        self.keys.push_back(key);
+    }
+
+    fn insert(&mut self, key: String) {
+        if let Some(pos) = self.keys.iter().position(|existing| existing == &key) {
+            self.keys.remove(pos);
+        } else {
+            while self.keys.len() >= self.capacity {
+                self.keys.pop_front();
+            }
+        }
+        self.keys.push_back(key);
+    }
+}
+
+fn fallback_diag_store() -> &'static Mutex<BoundedKeySet> {
+    static STORE: OnceLock<Mutex<BoundedKeySet>> = OnceLock::new();
+    STORE.get_or_init(|| Mutex::new(BoundedKeySet::new(MAX_GENUI_UI_FLAGS)))
+}
+
+fn expired_rerequest_store() -> &'static Mutex<BoundedKeySet> {
+    static STORE: OnceLock<Mutex<BoundedKeySet>> = OnceLock::new();
+    STORE.get_or_init(|| Mutex::new(BoundedKeySet::new(MAX_GENUI_UI_FLAGS)))
 }
 
 fn breakdown_state_store() -> &'static Mutex<BreakdownStateStore> {
@@ -802,7 +857,7 @@ fn render_resolved_genui_view(
             title,
             subtitle,
             table,
-        } => render_table_body(&title, subtitle.as_deref(), &table, ctx.palette),
+        } => render_table_body(block_id, &title, subtitle.as_deref(), &table, ctx.palette),
         GenUiResolvedView::PreviewCard { preview } => {
             render_preview_card_body(&preview, ctx.palette, ctx.accent_hex)
         }
@@ -833,7 +888,7 @@ fn render_resolved_genui_view(
             kind,
             reason,
             plain_text,
-        } => render_fallback_body(&kind, reason, &plain_text, ctx.palette),
+        } => render_fallback_body(block_id, &kind, reason, &plain_text, ctx.palette),
         GenUiResolvedView::Suppressed { .. } => return div(),
     };
 
@@ -1264,36 +1319,58 @@ fn render_progress_group_body(
     container
 }
 
-fn render_table_body(
-    title: &str,
-    subtitle: Option<&str>,
+pub fn render_genui_table_inner_observed(
     table: &GenUiTable,
     palette: &ThemePalette,
+    row_bounds_out: Option<std::rc::Rc<std::cell::RefCell<Vec<gpui::Bounds<gpui::Pixels>>>>>,
+    cell_bounds_out: Option<std::rc::Rc<std::cell::RefCell<Vec<gpui::Bounds<gpui::Pixels>>>>>,
 ) -> Div {
+    let col_count = table
+        .columns
+        .len()
+        .max(table.rows.iter().map(Vec::len).max().unwrap_or(0))
+        .max(1);
+    let min_table_w = (col_count as f32) * GENUI_TABLE_CELL_MIN_WIDTH_PX;
     let mut table_box = div()
+        .w_full()
+        .min_w(px(min_table_w))
         .flex()
         .flex_col()
-        .rounded_md()
+        .rounded(px(radius::MD))
         .overflow_hidden()
         .border_1()
         .border_color(rgba(palette.line))
         .bg(rgb(palette.sunk));
 
+    if let Some(probe) = row_bounds_out {
+        table_box = table_box.on_children_prepainted(move |kids, _, _| {
+            *probe.borrow_mut() = kids;
+        });
+    }
+
     if !table.columns.is_empty() {
         let mut header_row = div()
+            .w_full()
+            .min_w(px(min_table_w))
             .flex()
             .flex_row()
             .bg(rgb(palette.s2))
             .border_b_1()
             .border_color(rgba(palette.line));
+        if let Some(cell_probe) = cell_bounds_out.clone() {
+            header_row = header_row.on_children_prepainted(move |kids, _, _| {
+                cell_probe.borrow_mut().extend(kids);
+            });
+        }
         for col in &table.columns {
             header_row = header_row.child(
                 div()
                     .flex_1()
-                    .min_w_0()
-                    .px_3()
-                    .py_2()
-                    .text_xs()
+                    .min_w(px(GENUI_TABLE_CELL_MIN_WIDTH_PX))
+                    .px(px(space::S3U))
+                    .py(px(space::S2U))
+                    .text_size(px(type_scale::XS2))
+                    .line_height(px(type_scale::LH_XS2))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(rgb(palette.fg3))
                     .child(col.clone()),
@@ -1303,38 +1380,82 @@ fn render_table_body(
     }
 
     for (row_idx, row) in table.rows.iter().enumerate() {
-        let mut row_el = div().flex().flex_row().bg(if row_idx % 2 == 1 {
-            rgb(palette.s1)
-        } else {
-            rgb(palette.sunk)
-        });
+        let mut row_el = div()
+            .w_full()
+            .min_w(px(min_table_w))
+            .flex()
+            .flex_row()
+            .bg(if row_idx % 2 == 1 {
+                rgb(palette.s1)
+            } else {
+                rgb(palette.sunk)
+            });
         if row_idx + 1 < table.rows.len() {
             row_el = row_el.border_b_1().border_color(rgba(palette.line));
         }
-        for (cell_idx, cell) in row.iter().enumerate() {
+        if let Some(cell_probe) = cell_bounds_out.clone() {
+            row_el = row_el.on_children_prepainted(move |kids, _, _| {
+                cell_probe.borrow_mut().extend(kids);
+            });
+        }
+        for cell_idx in 0..col_count {
+            let cell = row.get(cell_idx).cloned().unwrap_or_default();
             row_el = row_el.child(
                 div()
                     .flex_1()
-                    .min_w_0()
-                    .px_3()
-                    .py_2()
-                    .text_xs()
+                    .min_w(px(GENUI_TABLE_CELL_MIN_WIDTH_PX))
+                    .px(px(space::S3U))
+                    .py(px(space::S2U))
+                    .text_size(px(type_scale::XS2))
+                    .line_height(px(type_scale::LH_XS2))
                     .text_color(if cell_idx == 0 {
                         rgb(palette.fg)
                     } else {
                         rgb(palette.fg2)
                     })
-                    .child(cell.clone()),
+                    .child(cell),
             );
         }
         table_box = table_box.child(row_el);
     }
 
+    table_box
+}
+
+pub fn render_genui_table_observed(
+    block_id: &str,
+    title: &str,
+    subtitle: Option<&str>,
+    table: &GenUiTable,
+    palette: &ThemePalette,
+    row_bounds_out: Option<std::rc::Rc<std::cell::RefCell<Vec<gpui::Bounds<gpui::Pixels>>>>>,
+    cell_bounds_out: Option<std::rc::Rc<std::cell::RefCell<Vec<gpui::Bounds<gpui::Pixels>>>>>,
+) -> Div {
+    let table_box =
+        render_genui_table_inner_observed(table, palette, row_bounds_out, cell_bounds_out);
+    let scroll_id = SharedString::from(format!("genui-table-scroll-{block_id}"));
+    let scroll_wrapper = div()
+        .id(scroll_id)
+        .w_full()
+        .overflow_x_scroll()
+        .child(table_box);
+
     div()
+        .w_full()
         .flex()
         .flex_col()
         .child(render_block_heading(title, subtitle, palette))
-        .child(table_box)
+        .child(scroll_wrapper)
+}
+
+fn render_table_body(
+    block_id: &str,
+    title: &str,
+    subtitle: Option<&str>,
+    table: &GenUiTable,
+    palette: &ThemePalette,
+) -> Div {
+    render_genui_table_observed(block_id, title, subtitle, table, palette, None, None)
 }
 
 fn render_markdown_preview_lines(markdown: &str, palette: &ThemePalette) -> Div {
@@ -1663,58 +1784,50 @@ fn render_breakdown_body(
             let key_dec = item_key.clone();
             let mut dec_state = state.clone();
             let dec_next = dec_state.adjust(idx, -step).unwrap_or(0.0);
-            let dec_btn = div()
-                .flex_shrink_0()
-                .px_2()
-                .py_0p5()
-                .rounded(px(radius::XS))
-                .bg(rgb(palette.s2))
-                .border_1()
-                .border_color(rgba(palette.line))
-                .text_xs()
-                .text_color(rgb(palette.fg2))
-                .cursor_pointer()
-                .on_mouse_down(MouseButton::Left, move |_event, window, _cx| {
-                    if let Ok(mut guard) = breakdown_state_store().lock() {
-                        guard.set_draft_item(
-                            scope_dec.clone(),
-                            block_dec.clone(),
-                            key_dec.clone(),
-                            dec_next,
-                        );
-                    }
-                    window.refresh();
-                })
-                .child("-");
+            let dec_btn = render_secondary_button(
+                SharedString::from(format!("genui-bd-dec-{block_id}-{idx}")),
+                "-",
+                palette,
+            )
+            .px_2()
+            .py_0p5()
+            .rounded(px(radius::XS))
+            .on_mouse_down(MouseButton::Left, move |_event, window, _cx| {
+                if let Ok(mut guard) = breakdown_state_store().lock() {
+                    guard.set_draft_item(
+                        scope_dec.clone(),
+                        block_dec.clone(),
+                        key_dec.clone(),
+                        dec_next,
+                    );
+                }
+                window.refresh();
+            });
 
             let scope_inc = scope_key.to_string();
             let block_inc = block_id.to_string();
             let key_inc = item_key;
             let mut inc_state = state.clone();
             let inc_next = inc_state.adjust(idx, step).unwrap_or(amount + step);
-            let inc_btn = div()
-                .flex_shrink_0()
-                .px_2()
-                .py_0p5()
-                .rounded(px(radius::XS))
-                .bg(rgb(palette.s2))
-                .border_1()
-                .border_color(rgba(palette.line))
-                .text_xs()
-                .text_color(rgb(palette.fg2))
-                .cursor_pointer()
-                .on_mouse_down(MouseButton::Left, move |_event, window, _cx| {
-                    if let Ok(mut guard) = breakdown_state_store().lock() {
-                        guard.set_draft_item(
-                            scope_inc.clone(),
-                            block_inc.clone(),
-                            key_inc.clone(),
-                            inc_next,
-                        );
-                    }
-                    window.refresh();
-                })
-                .child("+");
+            let inc_btn = render_secondary_button(
+                SharedString::from(format!("genui-bd-inc-{block_id}-{idx}")),
+                "+",
+                palette,
+            )
+            .px_2()
+            .py_0p5()
+            .rounded(px(radius::XS))
+            .on_mouse_down(MouseButton::Left, move |_event, window, _cx| {
+                if let Ok(mut guard) = breakdown_state_store().lock() {
+                    guard.set_draft_item(
+                        scope_inc.clone(),
+                        block_inc.clone(),
+                        key_inc.clone(),
+                        inc_next,
+                    );
+                }
+                window.refresh();
+            });
 
             row = row.child(dec_btn).child(inc_btn);
         }
@@ -1979,35 +2092,118 @@ fn render_toggle_group_body(
     container
 }
 
-fn render_fallback_body(kind: &str, reason: &str, plain_text: &str, palette: &ThemePalette) -> Div {
-    let kind_suffix = if kind.trim().is_empty() {
-        reason.to_string()
-    } else {
-        format!("{reason} ({kind})")
+pub fn format_fallback_heading_ko(reason: &str, kind: &str) -> String {
+    let category = match kind.trim().to_ascii_lowercase().as_str() {
+        "" => None,
+        "approval" | "approval_card" | "permission" | "confirm" | "confirmation" => {
+            Some("승인 요청 영역")
+        }
+        "settings" | "config" | "secret" | "secrets" | "credential" => Some("설정·보안 영역"),
+        "map" | "location" | "camera" | "microphone" | "audio" | "video" => {
+            Some("외부 장치·위치 영역")
+        }
+        "modal" | "dialog" | "popup" | "overlay" => Some("팝업 화면"),
+        "form" => Some("입력 양식"),
+        _ => None,
     };
+    match category {
+        Some(label) => format!("{reason} · {label}"),
+        None => reason.to_string(),
+    }
+}
 
-    div()
+fn render_fallback_body(
+    block_id: &str,
+    kind: &str,
+    reason: &str,
+    plain_text: &str,
+    palette: &ThemePalette,
+) -> Div {
+    let heading = format_fallback_heading_ko(reason, kind);
+    let raw_kind = kind.trim();
+    let diag_key = format!("{block_id}:{raw_kind}");
+    let diag_open = !raw_kind.is_empty()
+        && fallback_diag_store()
+            .lock()
+            .ok()
+            .is_some_and(|guard| guard.contains(&diag_key));
+
+    let mut header = div()
+        .w_full()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .justify_between()
+        .gap(px(space::S2U))
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(120.0))
+                .text_size(px(type_scale::XS2))
+                .line_height(px(type_scale::LH_XS2))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(palette.fg3))
+                .child(heading),
+        );
+
+    if !raw_kind.is_empty() {
+        let key_for_toggle = diag_key;
+        let toggle_label = if diag_open { "진단 접기" } else { "진단" };
+        header = header.child(
+            render_secondary_button(
+                SharedString::from(format!("genui-fallback-diag-{block_id}")),
+                toggle_label,
+                palette,
+            )
+            .px(px(space::S2U))
+            .py(px(2.0))
+            .rounded(px(radius::SM))
+            .on_click(move |_, window, _| {
+                if let Ok(mut guard) = fallback_diag_store().lock() {
+                    guard.toggle(key_for_toggle.clone());
+                }
+                window.refresh();
+            }),
+        );
+    }
+
+    let mut card = div()
         .flex()
         .flex_col()
-        .gap_2()
-        .p_3()
-        .rounded_md()
+        .gap(px(space::S2U))
+        .p(px(space::S3U))
+        .rounded(px(radius::MD))
         .bg(rgb(palette.sunk))
         .border_1()
         .border_color(rgba(palette.line))
+        .child(header)
         .child(
             div()
-                .text_xs()
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(rgb(palette.fg3))
-                .child(kind_suffix),
-        )
-        .child(
-            div()
-                .text_xs()
+                .text_size(px(type_scale::XS2))
+                .line_height(px(type_scale::LH_XS2))
                 .text_color(rgb(palette.fg2))
                 .child(plain_text.to_string()),
-        )
+        );
+
+    if diag_open {
+        card = card.child(
+            div()
+                .w_full()
+                .px(px(space::S2U))
+                .py(px(6.0))
+                .rounded(px(radius::SM))
+                .bg(rgb(palette.s2))
+                .border_1()
+                .border_color(rgba(palette.line))
+                .font_family(MONO_FONT_FAMILY)
+                .text_size(px(type_scale::XS3))
+                .line_height(px(type_scale::LH_XS3))
+                .text_color(rgb(palette.fg3))
+                .child(format!("kind: {raw_kind}")),
+        );
+    }
+
+    card
 }
 
 /// Formats the bot-attributed provenance banner for a room `action_proposal` card.
@@ -2190,18 +2386,50 @@ pub struct RoomActionProposalRenderCtx<'a> {
     pub on_select: Option<RoomActionProposalClickHandler>,
 }
 
-/// Renders a host-owned inline A2UI v1.0 Next-Action Decision Card with settled-state locking.
+pub type RoomActionProposalRerequestHandler = Arc<dyn Fn(String, String) + Send + Sync>;
+
+pub fn format_expired_proposal_rerequest_prompt(bot_name: &str, title: &str) -> String {
+    let trimmed_bot = bot_name.trim();
+    let trimmed_title = title.trim();
+    let base = if trimmed_title.is_empty() {
+        "이전 제안의 유효 시간이 지났습니다. 같은 작업을 다시 제안해 주세요.".to_string()
+    } else {
+        format!("이전 제안({trimmed_title})의 유효 시간이 지났습니다. 같은 작업을 다시 제안해 주세요.")
+    };
+    if trimmed_bot.is_empty() {
+        base
+    } else {
+        format!("@{trimmed_bot} {base}")
+    }
+}
+
 pub fn render_room_action_proposal_card(
     card: &RoomOwnerCard,
     ctx: &RoomActionProposalRenderCtx<'_>,
 ) -> Div {
-    render_room_action_proposal_card_observed(card, ctx, None)
+    render_room_action_proposal_card_with_rerequest(card, ctx, None)
 }
 
-/// Renders a room `action_proposal` card while optionally capturing each rendered option row's bounds.
+pub fn render_room_action_proposal_card_with_rerequest(
+    card: &RoomOwnerCard,
+    ctx: &RoomActionProposalRenderCtx<'_>,
+    on_rerequest: Option<RoomActionProposalRerequestHandler>,
+) -> Div {
+    render_room_action_proposal_card_inner(card, ctx, on_rerequest, None)
+}
+
 pub fn render_room_action_proposal_card_observed(
     card: &RoomOwnerCard,
     ctx: &RoomActionProposalRenderCtx<'_>,
+    options_bounds_out: Option<std::rc::Rc<std::cell::RefCell<Vec<gpui::Bounds<gpui::Pixels>>>>>,
+) -> Div {
+    render_room_action_proposal_card_inner(card, ctx, None, options_bounds_out)
+}
+
+fn render_room_action_proposal_card_inner(
+    card: &RoomOwnerCard,
+    ctx: &RoomActionProposalRenderCtx<'_>,
+    on_rerequest: Option<RoomActionProposalRerequestHandler>,
     options_bounds_out: Option<std::rc::Rc<std::cell::RefCell<Vec<gpui::Bounds<gpui::Pixels>>>>>,
 ) -> Div {
     let palette = ctx.palette;
@@ -2224,14 +2452,14 @@ pub fn render_room_action_proposal_card_observed(
                 .flex()
                 .items_center()
                 .flex_wrap()
-                .gap(px(8.0))
+                .gap(px(space::S2U))
                 .child(
                     div()
                         .flex_1()
                         .min_w(px(160.0))
                         .max_w_full()
-                        .text_size(px(13.0))
-                        .line_height(px(19.0))
+                        .text_size(px(type_scale::UI))
+                        .line_height(px(type_scale::LH_UI))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(rgb(palette.fg))
                         .child(title.to_string()),
@@ -2246,8 +2474,8 @@ pub fn render_room_action_proposal_card_observed(
             );
             let settled_row = div()
                 .w_full()
-                .px(px(12.0))
-                .py(px(8.0))
+                .px(px(space::S3U))
+                .py(px(space::S2U))
                 .rounded(px(radius::MD))
                 .bg(rgb(palette.s2))
                 .border_1()
@@ -2255,14 +2483,15 @@ pub fn render_room_action_proposal_card_observed(
                 .flex()
                 .items_center()
                 .flex_wrap()
-                .gap(px(8.0))
+                .gap(px(space::S2U))
                 .child(status_pill(palette, "✓", "실행됨", StatusTone::Done))
                 .child(
                     div()
                         .flex_1()
                         .min_w(px(120.0))
                         .max_w_full()
-                        .text_size(px(12.0))
+                        .text_size(px(type_scale::UI))
+                        .line_height(px(type_scale::LH_UI))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(rgb(palette.fg))
                         .child(settled_summary),
@@ -2273,48 +2502,107 @@ pub fn render_room_action_proposal_card_observed(
             body = body.child(
                 div()
                     .w_full()
-                    .px(px(12.0))
-                    .py(px(8.0))
+                    .px(px(space::S3U))
+                    .py(px(space::S2U))
                     .rounded(px(radius::MD))
                     .bg(rgb(palette.s2))
                     .border_1()
                     .border_color(rgba(palette.line))
                     .flex()
                     .items_center()
-                    .gap(px(8.0))
+                    .flex_wrap()
+                    .gap(px(space::S2U))
                     .child(status_pill(palette, "–", "취소됨", StatusTone::Idle))
                     .child(
                         div()
                             .flex_1()
                             .min_w(px(120.0))
-                            .text_size(px(12.0))
+                            .text_size(px(type_scale::UI))
+                            .line_height(px(type_scale::LH_UI))
                             .text_color(rgb(palette.fg3))
                             .child("이 제안은 닫혔습니다."),
                     ),
             );
         }
         RoomActionProposalState::Expired => {
+            let rerequest_prompt = format_expired_proposal_rerequest_prompt(ctx.bot_name, title);
+            let card_key = format!("{}:{}", card.room_id, card.card_id);
+            let requested = expired_rerequest_store()
+                .lock()
+                .ok()
+                .is_some_and(|guard| guard.contains(&card_key));
+            let has_direct_handler = on_rerequest.is_some();
+            let cta_label = if requested {
+                if has_direct_handler {
+                    "다시 요청함"
+                } else {
+                    "재요청 문구 복사됨"
+                }
+            } else if has_direct_handler {
+                "다시 요청하기"
+            } else {
+                "재요청 문구 복사"
+            };
+            let guidance = if requested && !has_direct_handler {
+                "문구를 복사했습니다. 대화 입력란에 붙여넣어 보내면 새 제안 카드를 받을 수 있습니다."
+            } else {
+                "유효 시간이 지나 실행할 수 없습니다. 다시 요청하면 최신 상태로 새 제안 카드가 열립니다."
+            };
+            let room_id_for_cb = card.room_id.clone();
+            let prompt_for_cb = rerequest_prompt;
+            let key_for_cb = card_key;
+            let cta_btn = render_secondary_button(
+                ("room-action-rerequest", ctx.card_ix),
+                cta_label,
+                palette,
+            )
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(rgb(palette.fg))
+            .on_click(move |_, window, cx| {
+                if let Some(handler) = on_rerequest.as_ref() {
+                    handler(room_id_for_cb.clone(), prompt_for_cb.clone());
+                } else {
+                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(prompt_for_cb.clone()));
+                }
+                if let Ok(mut guard) = expired_rerequest_store().lock() {
+                    guard.insert(key_for_cb.clone());
+                }
+                window.refresh();
+            });
             body = body.child(
                 div()
                     .w_full()
-                    .px(px(12.0))
-                    .py(px(8.0))
+                    .px(px(space::S3U))
+                    .py(px(space::S2U))
                     .rounded(px(radius::MD))
                     .bg(rgb(palette.s2))
                     .border_1()
                     .border_color(rgba(palette.line))
                     .flex()
+                    .flex_wrap()
                     .items_center()
-                    .gap(px(8.0))
-                    .child(status_pill(palette, "!", "만료됨", StatusTone::Needs))
+                    .justify_between()
+                    .gap(px(space::S2U))
                     .child(
                         div()
                             .flex_1()
-                            .min_w(px(120.0))
-                            .text_size(px(12.0))
-                            .text_color(rgb(palette.fg3))
-                            .child("유효 시간이 지나 실행할 수 없습니다."),
-                    ),
+                            .min_w(px(140.0))
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(px(space::S2U))
+                            .child(status_pill(palette, "!", "만료됨", StatusTone::Needs))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(140.0))
+                                    .text_size(px(type_scale::XS2))
+                                    .line_height(px(type_scale::LH_XS2))
+                                    .text_color(rgb(palette.fg2))
+                                    .child(guidance),
+                            ),
+                    )
+                    .child(cta_btn),
             );
         }
         RoomActionProposalState::Pending | RoomActionProposalState::Submitting => {
@@ -2325,7 +2613,7 @@ pub fn render_room_action_proposal_card_observed(
                     div()
                         .flex()
                         .items_center()
-                        .gap(px(8.0))
+                        .gap(px(space::S2U))
                         .child(status_pill(palette, "●", "실행 요청 중…", StatusTone::Running)),
                 );
             }
@@ -2347,7 +2635,8 @@ pub fn render_room_action_proposal_card_observed(
                     .gap(px(2.0))
                     .child(
                         div()
-                            .text_size(px(12.0))
+                            .text_size(px(type_scale::UI))
+                            .line_height(px(type_scale::LH_UI))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(if is_dismiss {
                                 rgb(palette.fg3)
@@ -2366,7 +2655,8 @@ pub fn render_room_action_proposal_card_observed(
                 {
                     label_col = label_col.child(
                         div()
-                            .text_size(px(11.0))
+                            .text_size(px(type_scale::XS2))
+                            .line_height(px(type_scale::LH_XS2))
                             .text_color(rgb(palette.fg3))
                             .child(desc.to_string()),
                     );
@@ -2375,8 +2665,8 @@ pub fn render_room_action_proposal_card_observed(
                 let mut row = div()
                     .id(("room-action-opt", ctx.card_ix * 32 + opt_ix))
                     .w_full()
-                    .px(px(12.0))
-                    .py(px(8.0))
+                    .px(px(space::S3U))
+                    .py(px(space::S2U))
                     .rounded(px(radius::MD))
                     .bg(if is_dismiss {
                         rgb(palette.sunk)
@@ -2391,12 +2681,12 @@ pub fn render_room_action_proposal_card_observed(
                     })
                     .flex()
                     .items_center()
-                    .gap(px(8.0))
+                    .gap(px(space::S2U))
                     .child(
                         div()
                             .flex_shrink_0()
                             .whitespace_nowrap()
-                            .text_size(px(12.0))
+                            .text_size(px(type_scale::UI))
                             .font_weight(FontWeight::BOLD)
                             .text_color(if is_dismiss {
                                 rgb(palette.fg4)
@@ -3508,6 +3798,103 @@ mod tests {
                 };
                 let _ = render_room_action_proposal_card(card, &ctx);
             }
+        }
+    }
+
+    #[test]
+    fn fallback_heading_hides_raw_block_kind_and_genui_jargon() {
+        assert!(!FALLBACK_HEADING.contains("GenUI"));
+        for raw_kind in [
+            "approval_card",
+            "js_widget",
+            "Modal",
+            "Map",
+            "custom_unknown_block",
+            "",
+        ] {
+            let heading = format_fallback_heading_ko(FALLBACK_HEADING, raw_kind);
+            assert!(!heading.contains("GenUI"));
+            if !raw_kind.is_empty() {
+                assert!(
+                    !heading.contains(raw_kind),
+                    "default fallback heading leaked raw kind {raw_kind:?}: {heading}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn expired_proposal_formats_rerequest_prompt_and_renders_cta_in_both_themes() {
+        let prompt = format_expired_proposal_rerequest_prompt("기획 봇", "시장조사 문서 저장");
+        assert!(prompt.contains("@기획 봇"));
+        assert!(prompt.contains("시장조사 문서 저장"));
+        assert!(prompt.contains("다시 제안"));
+
+        let fallback_prompt = format_expired_proposal_rerequest_prompt("  ", "");
+        assert!(!fallback_prompt.starts_with('@'));
+        assert!(fallback_prompt.contains("다시 제안"));
+
+        let expired_card = RoomOwnerCard {
+            card_id: "card-exp-1".to_string(),
+            kind: "action_proposal".to_string(),
+            room_id: "room-exp".to_string(),
+            chain_id: "chain-exp".to_string(),
+            reason: "next_step".to_string(),
+            bot_id: Some("bot-pm".to_string()),
+            prompt: Some("조사 결과를 정리해 저장할까요?".to_string()),
+            status: Some("expired".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_room_action_proposal_state(&expired_card, 1_000_000, false),
+            RoomActionProposalState::Expired
+        );
+        for mode in [ThemeMode::Dark, ThemeMode::Light] {
+            let palette = ThemePalette::for_mode(mode);
+            let ctx = RoomActionProposalRenderCtx {
+                card_ix: 1,
+                bot_name: "기획 봇",
+                now_ms: 1_000_000,
+                in_flight: false,
+                enabled: true,
+                palette,
+                on_select: None,
+            };
+            let _ = render_room_action_proposal_card(&expired_card, &ctx);
+            let _ = render_room_action_proposal_card_with_rerequest(
+                &expired_card,
+                &ctx,
+                Some(Arc::new(|_, _| {})),
+            );
+        }
+    }
+
+    #[test]
+    fn genui_table_enforces_cell_min_width_for_narrow_panes() {
+        let table = GenUiTable {
+            columns: vec![
+                "항목".to_string(),
+                "상태".to_string(),
+                "담당".to_string(),
+                "예상 기간".to_string(),
+                "비고".to_string(),
+            ],
+            rows: vec![vec![
+                "API 정리".to_string(),
+                "진행 중".to_string(),
+                "코딩 봇".to_string(),
+                "2시간".to_string(),
+                "테스트 검증 포함".to_string(),
+            ]],
+        };
+        for mode in [ThemeMode::Dark, ThemeMode::Light] {
+            let palette = ThemePalette::for_mode(mode);
+            let mut inner = render_genui_table_inner_observed(&table, palette, None, None);
+            let expected_min = (table.columns.len() as f32) * GENUI_TABLE_CELL_MIN_WIDTH_PX;
+            assert_eq!(
+                inner.style().min_size.width,
+                Some(px(expected_min).into())
+            );
         }
     }
 }

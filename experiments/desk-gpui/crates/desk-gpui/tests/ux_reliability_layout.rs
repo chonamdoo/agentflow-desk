@@ -2290,6 +2290,146 @@ fn measure_wave2_virtualized_transcript_prepend_anchor_and_compact_card(
     );
 }
 
+fn measure_genui_narrow_table_and_expired_proposal(
+    window: &mut Window,
+    cx: &mut App,
+    failures: &mut Vec<String>,
+) {
+    let table = desk_protocol::GenUiTable {
+        columns: vec![
+            "항목".to_string(),
+            "상태".to_string(),
+            "담당 봇".to_string(),
+            "예상 소요".to_string(),
+            "검증 결과".to_string(),
+        ],
+        rows: vec![
+            vec![
+                "API 스키마 정리".to_string(),
+                "진행 중".to_string(),
+                "코딩 봇".to_string(),
+                "25분".to_string(),
+                "단위 테스트 통과".to_string(),
+            ],
+            vec![
+                "모바일 화면 검수".to_string(),
+                "대기 중".to_string(),
+                "QA 봇".to_string(),
+                "40분".to_string(),
+                "좁은 폭 레이아웃 확인".to_string(),
+            ],
+        ],
+    };
+    let expired_card = desk_protocol::RoomOwnerCard {
+        card_id: "card-exp-layout-1".to_string(),
+        kind: "action_proposal".to_string(),
+        room_id: "room-ux-layout".to_string(),
+        chain_id: "chain-ux-layout".to_string(),
+        reason: "next_step".to_string(),
+        bot_id: Some("bot-pm".to_string()),
+        prompt: Some("조사 결과를 요약 문서로 저장할까요?".to_string()),
+        status: Some("expired".to_string()),
+        ..Default::default()
+    };
+    let expected_min_row_w =
+        (table.columns.len() as f32) * crate::genui_view::GENUI_TABLE_CELL_MIN_WIDTH_PX;
+
+    for mode in [ThemeMode::Dark, ThemeMode::Light] {
+        let palette = ThemePalette::for_mode(mode);
+        for width in [320.0_f32, 360.0_f32, 380.0_f32, 760.0_f32] {
+            let outer_slot: Rc<RefCell<Option<Bounds<Pixels>>>> = Rc::new(RefCell::new(None));
+            let rows_slot: Rc<RefCell<Vec<Bounds<Pixels>>>> = Rc::new(RefCell::new(Vec::new()));
+            let cells_slot: Rc<RefCell<Vec<Bounds<Pixels>>>> = Rc::new(RefCell::new(Vec::new()));
+            let tbl_el = crate::genui_view::render_genui_table_observed(
+                "narrow-check",
+                "진행 현황 비교표",
+                Some("좁은 창에서도 가로 스크롤로 열 너비를 유지합니다."),
+                &table,
+                palette,
+                Some(Rc::clone(&rows_slot)),
+                Some(Rc::clone(&cells_slot)),
+            )
+            .into_any_element();
+            let outer = prepaint_measured(tbl_el, outer_slot, width, 480.0, window, cx);
+            let rows = rows_slot.borrow().clone();
+            let cells = cells_slot.borrow().clone();
+            let tag = format!("genui_table/{mode:?}@{width:.0}");
+            if px_f(outer.size.width) > width + EPS {
+                failures.push(format!(
+                    "{tag}: outer wrapper {:.1} > viewport {:.1}",
+                    px_f(outer.size.width),
+                    width
+                ));
+            }
+            if rows.len() != 3 {
+                failures.push(format!("{tag}: expected 3 rows (header + 2), got {}", rows.len()));
+            }
+            for (r_ix, row_b) in rows.iter().enumerate() {
+                check_vertical_crush(&format!("{tag}:row-{r_ix}"), *row_b, failures);
+                if px_f(row_b.size.width) < expected_min_row_w - 1.0 {
+                    failures.push(format!(
+                        "{tag}: row-{r_ix} width {:.1} < expected min {:.1}",
+                        px_f(row_b.size.width),
+                        expected_min_row_w
+                    ));
+                }
+            }
+            if cells.len() != 15 {
+                failures.push(format!("{tag}: expected 15 cells, got {}", cells.len()));
+            }
+            let mut min_cell_w = f32::INFINITY;
+            let mut max_cell_h = 0.0_f32;
+            for (c_ix, cell_b) in cells.iter().enumerate() {
+                let cw = px_f(cell_b.size.width);
+                let ch = px_f(cell_b.size.height);
+                min_cell_w = min_cell_w.min(cw);
+                max_cell_h = max_cell_h.max(ch);
+                check_vertical_crush(&format!("{tag}:cell-{c_ix}"), *cell_b, failures);
+                if cw < crate::genui_view::GENUI_TABLE_CELL_MIN_WIDTH_PX - 1.0 {
+                    failures.push(format!(
+                        "{tag}: cell-{c_ix} width {:.1} < min {:.1}",
+                        cw,
+                        crate::genui_view::GENUI_TABLE_CELL_MIN_WIDTH_PX
+                    ));
+                }
+            }
+
+            let exp_outer_slot: Rc<RefCell<Option<Bounds<Pixels>>>> = Rc::new(RefCell::new(None));
+            let exp_ctx = crate::genui_view::RoomActionProposalRenderCtx {
+                card_ix: 9,
+                bot_name: "기획 봇",
+                now_ms: 1_700_000_000_000,
+                in_flight: false,
+                enabled: true,
+                palette,
+                on_select: None,
+            };
+            let exp_el = crate::genui_view::render_room_action_proposal_card(&expired_card, &exp_ctx)
+                .into_any_element();
+            let exp_outer = prepaint_measured(exp_el, exp_outer_slot, width, 400.0, window, cx);
+            let exp_tag = format!("expired_proposal/{mode:?}@{width:.0}");
+            check_vertical_crush(&exp_tag, exp_outer, failures);
+            if px_f(exp_outer.size.width) > width + EPS {
+                failures.push(format!(
+                    "{exp_tag}: outer width {:.1} > viewport {:.1}",
+                    px_f(exp_outer.size.width),
+                    width
+                ));
+            }
+            println!(
+                "MEASURED|genui_table|{mode:?}|{width:.0}|outer={:.1}x{:.1}|row0_w={:.1}|min_cell_w={:.1}|max_cell_h={:.1}|expired={:.1}x{:.1}",
+                px_f(outer.size.width),
+                px_f(outer.size.height),
+                rows.first().map(|r| px_f(r.size.width)).unwrap_or(0.0),
+                min_cell_w,
+                max_cell_h,
+                px_f(exp_outer.size.width),
+                px_f(exp_outer.size.height),
+            );
+        }
+    }
+}
+
 struct AuditRoot;
 
 impl Render for AuditRoot {
@@ -2306,6 +2446,7 @@ impl Render for AuditRoot {
                     measure_manual_refresh_account_card(window, cx, &mut failures);
                     measure_provider_accounts_registry_variants(window, cx, &mut failures);
                     measure_group_room_markdown_and_proposal_cards(window, cx, &mut failures);
+                    measure_genui_narrow_table_and_expired_proposal(window, cx, &mut failures);
                     measure_wave2_virtualized_transcript_prepend_anchor_and_compact_card(
                         window,
                         cx,

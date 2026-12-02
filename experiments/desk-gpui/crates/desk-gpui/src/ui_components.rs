@@ -12,8 +12,8 @@ use desk_protocol::{
 };
 use gpui::{
     AnyElement, App, Bounds, Corner, Div, FontWeight, Hsla, InteractiveElement, IntoElement,
-    MouseButton, ParentElement, Pixels, ScrollHandle, Stateful, Styled, Window, anchored, deferred,
-    div, prelude::*, px, rgb, rgba,
+    MouseButton, ParentElement, Pixels, ScrollHandle, SharedString, Stateful, Styled, Window,
+    anchored, deferred, div, prelude::*, px, rgb, rgba,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -22,7 +22,7 @@ use crate::bot_avatars::{render_resolved_bot_avatar, resolve_bot_avatar};
 use crate::composer::floor_char_boundary;
 use crate::icons::{IconName, icon_svg};
 use crate::theme::{
-    StatusTone, ThemePalette, danger_pill_colors, radius, status_pill, type_scale,
+    StatusTone, ThemePalette, danger_pill_colors, radius, space, status_pill, type_scale,
 };
 
 pub const DEEP_DRILL_SLUG: &str = "deep-drill";
@@ -1051,17 +1051,155 @@ pub fn render_modal_scrim(palette: &'static ThemePalette, child: impl IntoElemen
 
 pub fn render_composer_hint_chip(palette: &'static ThemePalette, label: &'static str) -> Div {
     div()
-        .px(px(8.0))
+        .px(px(space::S2U))
         .py(px(3.0))
         .rounded(px(radius::SM))
         .bg(rgb(palette.s2))
         .border_1()
         .border_color(rgba(palette.line))
-        .text_size(px(11.0))
+        .text_size(px(type_scale::XS2))
+        .line_height(px(type_scale::LH_XS2))
         .font_weight(FontWeight::MEDIUM)
         .text_color(rgb(palette.fg3))
         .whitespace_nowrap()
         .child(label)
+}
+
+pub fn render_secondary_button_frame(
+    id: impl Into<gpui::ElementId>,
+    palette: &ThemePalette,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .flex_shrink_0()
+        .whitespace_nowrap()
+        .px(px(10.0))
+        .py(px(5.0))
+        .rounded(px(radius::MD))
+        .bg(rgb(palette.s2))
+        .hover(|s| s.bg(rgb(palette.s3)))
+        .border_1()
+        .border_color(rgba(palette.line2))
+        .flex()
+        .items_center()
+        .justify_center()
+        .gap(px(space::S1U))
+        .text_size(px(type_scale::XS2))
+        .line_height(px(type_scale::LH_XS2))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(rgb(palette.fg2))
+        .cursor_pointer()
+}
+
+pub fn render_secondary_button(
+    id: impl Into<gpui::ElementId>,
+    label: impl Into<SharedString>,
+    palette: &ThemePalette,
+) -> Stateful<Div> {
+    render_secondary_button_frame(id, palette).child(label.into())
+}
+
+pub fn render_segmented_toggle_group(palette: &ThemePalette) -> Div {
+    div()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .gap(px(space::S1U))
+        .p(px(3.0))
+        .rounded(px(radius::MD))
+        .bg(rgb(palette.s2))
+        .border_1()
+        .border_color(rgba(palette.line))
+}
+
+pub fn render_segmented_toggle_item(
+    id: impl Into<gpui::ElementId>,
+    label: impl Into<SharedString>,
+    active: bool,
+    palette: &ThemePalette,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .flex_shrink_0()
+        .whitespace_nowrap()
+        .px(px(11.0))
+        .py(px(4.5))
+        .rounded(px(radius::SM))
+        .bg(if active {
+            rgb(palette.surface_card)
+        } else {
+            rgb(palette.s2)
+        })
+        .hover(|s| {
+            s.bg(if active {
+                rgb(palette.surface_card)
+            } else {
+                rgb(palette.s3)
+            })
+        })
+        .border_1()
+        .border_color(if active {
+            palette.active_border()
+        } else {
+            rgba(palette.line)
+        })
+        .text_size(px(type_scale::XS2))
+        .line_height(px(type_scale::LH_XS2))
+        .font_weight(if active {
+            FontWeight::SEMIBOLD
+        } else {
+            FontWeight::MEDIUM
+        })
+        .text_color(rgb(if active { palette.fg } else { palette.fg3 }))
+        .cursor_pointer()
+        .child(label.into())
+}
+
+pub fn render_pill_toggle_button(
+    id: impl Into<gpui::ElementId>,
+    label: impl Into<SharedString>,
+    active: bool,
+    palette: &ThemePalette,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .flex_shrink_0()
+        .whitespace_nowrap()
+        .px(px(11.0))
+        .py(px(5.5))
+        .rounded(px(radius::PILL))
+        .bg(if active {
+            rgb(palette.action_bg)
+        } else {
+            rgb(palette.s2)
+        })
+        .hover(|s| {
+            s.bg(if active {
+                rgb(palette.action_bg)
+            } else {
+                rgb(palette.s3)
+            })
+        })
+        .border_1()
+        .border_color(if active {
+            palette.active_border()
+        } else {
+            rgba(palette.line2)
+        })
+        .text_size(px(type_scale::XS2))
+        .line_height(px(type_scale::LH_XS2))
+        .font_weight(if active {
+            FontWeight::SEMIBOLD
+        } else {
+            FontWeight::MEDIUM
+        })
+        .text_color(rgb(if active {
+            palette.action_fg
+        } else {
+            palette.fg2
+        }))
+        .cursor_pointer()
+        .child(label.into())
 }
 
 pub fn render_block_scroll_viewport(
@@ -1277,24 +1415,15 @@ pub fn render_restart_recovery_card(
                 .items_center()
                 .gap(px(6.0))
                 .child(
-                    div()
-                        .id((id, 1usize))
-                        .flex_shrink_0()
+                    render_secondary_button((id, 1usize), resume_label, palette)
                         .px(px(9.0))
                         .py(px(3.5))
                         .rounded(px(radius::SM))
-                        .bg(rgb(palette.s2))
-                        .hover(|s| s.bg(rgb(palette.s3)))
-                        .border_1()
-                        .border_color(rgba(palette.line2))
-                        .text_size(px(11.0))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(rgb(palette.fg))
-                        .whitespace_nowrap()
                         .when(!submitting, |d| {
-                            d.cursor_pointer().on_click(move |_, _, cx| on_resume(cx))
-                        })
-                        .child(resume_label),
+                            d.on_click(move |_, _, cx| on_resume(cx))
+                        }),
                 )
                 .child(
                     div()
@@ -1304,7 +1433,7 @@ pub fn render_restart_recovery_card(
                         .py(px(3.0))
                         .rounded(px(radius::SM))
                         .hover(|s| s.bg(rgb(palette.s2)))
-                        .text_size(px(11.0))
+                        .text_size(px(type_scale::XS2))
                         .text_color(rgb(palette.fg3))
                         .whitespace_nowrap()
                         .cursor_pointer()
@@ -1387,7 +1516,7 @@ pub fn render_delete_blocker_banner(
                         .py(px(2.0))
                         .rounded(px(radius::SM))
                         .hover(|s| s.bg(rgb(palette.s2)))
-                        .text_size(px(11.0))
+                        .text_size(px(type_scale::XS2))
                         .text_color(danger_fg)
                         .whitespace_nowrap()
                         .cursor_pointer()
@@ -1422,44 +1551,28 @@ pub fn render_delete_blocker_banner(
                         .items_center()
                         .gap(px(6.0))
                         .child(
-                            div()
-                                .id("delete-blocker-view")
-                                .flex_shrink_0()
-                                .px(px(8.0))
+                            render_secondary_button("delete-blocker-view", "보기", palette)
+                                .px(px(space::S2U))
                                 .py(px(3.0))
                                 .rounded(px(radius::SM))
-                                .bg(rgb(palette.s2))
-                                .hover(|s| s.bg(rgb(palette.s3)))
-                                .border_1()
-                                .border_color(rgba(palette.line2))
-                                .text_size(px(11.0))
-                                .font_weight(FontWeight::MEDIUM)
                                 .text_color(rgb(palette.fg))
-                                .whitespace_nowrap()
-                                .cursor_pointer()
-                                .on_click(move |_, _, cx| on_view(cx))
-                                .child("보기"),
+                                .on_click(move |_, _, cx| on_view(cx)),
                         )
                         .child(
-                            div()
-                                .id("delete-blocker-force-cleanup")
-                                .flex_shrink_0()
-                                .px(px(9.0))
-                                .py(px(3.0))
-                                .rounded(px(radius::SM))
-                                .bg(rgb(palette.s2))
-                                .hover(|s| s.bg(rgb(palette.s3)))
-                                .border_1()
-                                .border_color(danger_border)
-                                .text_size(px(11.0))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(danger_fg)
-                                .whitespace_nowrap()
-                                .when(!retrying, |d| {
-                                    d.cursor_pointer()
-                                        .on_click(move |_, _, cx| on_force_cleanup(cx))
-                                })
-                                .child(force_label),
+                            render_secondary_button(
+                                "delete-blocker-force-cleanup",
+                                force_label,
+                                palette,
+                            )
+                            .px(px(9.0))
+                            .py(px(3.0))
+                            .rounded(px(radius::SM))
+                            .border_color(danger_border)
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(danger_fg)
+                            .when(!retrying, |d| {
+                                d.on_click(move |_, _, cx| on_force_cleanup(cx))
+                            }),
                         ),
                 ),
         )
@@ -2162,6 +2275,57 @@ mod tests {
             let palette = ThemePalette::for_mode(mode);
             let _ = render_provider_label(&registry, "agy", palette);
             let _ = render_provider_chip("chip-test", &registry, "claude", true, palette);
+        }
+    }
+
+    #[test]
+    fn shared_secondary_button_and_toggle_primitives_enforce_ssot_tokens() {
+        for mode in [crate::theme::ThemeMode::Dark, crate::theme::ThemeMode::Light] {
+            let palette = ThemePalette::for_mode(mode);
+
+            let mut sec_btn = render_secondary_button("sec-btn-test", "다시 시도", palette);
+            let sec_style = sec_btn.style();
+            assert_eq!(sec_style.padding.top, sec_style.padding.bottom);
+            assert_eq!(
+                sec_style.corner_radii.top_left,
+                Some(gpui::AbsoluteLength::Pixels(px(radius::MD)))
+            );
+            assert!(sec_style.background.is_some());
+            assert!(sec_style.border_color.is_some());
+
+            let mut seg_group = render_segmented_toggle_group(palette);
+            let group_style = seg_group.style();
+            assert!(group_style.background.is_some());
+            assert_eq!(
+                group_style.corner_radii.top_left,
+                Some(gpui::AbsoluteLength::Pixels(px(radius::MD)))
+            );
+
+            let mut seg_active = render_segmented_toggle_item("seg-a", "팩토리", true, palette);
+            let mut seg_idle = render_segmented_toggle_item("seg-b", "비전", false, palette);
+            let seg_active_style = seg_active.style();
+            let seg_idle_style = seg_idle.style();
+            assert_ne!(seg_active_style.background, seg_idle_style.background);
+            assert_ne!(seg_active_style.border_color, seg_idle_style.border_color);
+            assert_eq!(seg_active_style.padding.top, seg_active_style.padding.bottom);
+            assert_eq!(
+                seg_active_style.corner_radii.top_left,
+                Some(gpui::AbsoluteLength::Pixels(px(radius::SM)))
+            );
+
+            let mut pill_active = render_pill_toggle_button("pill-a", "직접 실행", true, palette);
+            let mut pill_idle = render_pill_toggle_button("pill-b", "제안 후 승인", false, palette);
+            let pill_active_style = pill_active.style();
+            let pill_idle_style = pill_idle.style();
+            assert_ne!(pill_active_style.background, pill_idle_style.background);
+            assert_eq!(
+                pill_active_style.padding.top,
+                pill_active_style.padding.bottom
+            );
+            assert_eq!(
+                pill_active_style.corner_radii.top_left,
+                Some(gpui::AbsoluteLength::Pixels(px(radius::PILL)))
+            );
         }
     }
 }

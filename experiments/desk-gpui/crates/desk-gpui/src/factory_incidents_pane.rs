@@ -22,10 +22,13 @@ use crate::composer::{
 use crate::icons::{IconName, icon_svg};
 use crate::theme::{
     MONO_FONT_FAMILY, StatusTone, ThemeMode, ThemePalette, danger_pill_colors, panel_border,
-    primary_action_style, radius, status_pill, type_scale,
+    primary_action_style, radius, space, status_pill, type_scale,
 };
 use crate::ui_components::factory_stop::FactoryStopControl;
-use crate::ui_components::render_centered_block_scroll_viewport;
+use crate::ui_components::{
+    render_centered_block_scroll_viewport, render_pill_toggle_button, render_secondary_button,
+    render_secondary_button_frame, render_segmented_toggle_group, render_segmented_toggle_item,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum FactoryIncidentsTab {
@@ -55,44 +58,41 @@ impl FactoryIncidentsTab {
     }
 }
 
-/// Starter markdown template containing all 5 required Vision sections and protected paths.
 pub const VISION_STARTER_TEMPLATE: &str = "\
-# Goals
+# 목표
 - 이 프로젝트가 해결하려는 핵심 문제와 목표를 적습니다.
 
-# Target users
+# 대상 사용자
 - 이 기능을 실제로 사용하는 대상과 주요 사용 상황을 적습니다.
 
-# Principles
+# 원칙
 - 구현할 때 반드시 지켜야 할 설계·운영 원칙을 적습니다.
 
-# Out of scope
+# 제외 범위
 - 이번 단계에서 자동으로 건드리지 않을 범위를 적습니다.
 
-# Quality bar
+# 품질 기준
 - 완료 전 반드시 통과해야 할 테스트와 검증 기준을 적습니다.
 
-# Protected areas
+# 수정 금지 경로
 - `auth/**`
 - `billing/**`
 ";
 
-/// Plain Korean label for a [`FactoryAutonomyMode`] shown in the workbench.
 pub const fn autonomy_mode_label_ko(mode: FactoryAutonomyMode) -> &'static str {
     match mode {
         FactoryAutonomyMode::Manual => "직접 실행",
         FactoryAutonomyMode::Assisted => "제안 후 승인",
-        FactoryAutonomyMode::SoftwareFactory => "자동 개발 · 사람 병합",
+        FactoryAutonomyMode::SoftwareFactory => "자동 개발 · 사람 머지",
         FactoryAutonomyMode::DarkFactory => "무인 자동 운영",
     }
 }
 
-/// Plain Korean 1-line explanation of what a [`FactoryAutonomyMode`] does.
 pub const fn autonomy_mode_description_ko(mode: FactoryAutonomyMode) -> &'static str {
     match mode {
         FactoryAutonomyMode::Manual => "사용자가 작업을 직접 추가하고 실행할 때만 동작합니다.",
         FactoryAutonomyMode::Assisted => "할 일을 찾아 제안하면, 사용자가 승인한 뒤 실행합니다.",
-        FactoryAutonomyMode::SoftwareFactory => "비전 문서를 기준으로 구현·검증·PR까지 자동 진행하고, 병합만 사람이 승인합니다.",
+        FactoryAutonomyMode::SoftwareFactory => "비전 문서를 기준으로 구현·검증·PR까지 자동 진행하고, 머지만 사람이 승인합니다.",
         FactoryAutonomyMode::DarkFactory => "비전 문서와 안전 기준을 통과하면 탐색부터 완료까지 자동으로 반복 실행합니다.",
     }
 }
@@ -252,19 +252,19 @@ pub fn merge_vision_starter_template(existing: &str) -> (String, usize) {
     let summary = analyze_vision_markdown(existing);
     let mut missing = Vec::new();
     if !summary.has_goals {
-        missing.push("# Goals\n- 이 프로젝트가 해결하려는 핵심 문제와 목표를 적습니다.");
+        missing.push("# 목표\n- 이 프로젝트가 해결하려는 핵심 문제와 목표를 적습니다.");
     }
     if !summary.has_users {
-        missing.push("# Target users\n- 이 기능을 실제로 사용하는 대상과 주요 사용 상황을 적습니다.");
+        missing.push("# 대상 사용자\n- 이 기능을 실제로 사용하는 대상과 주요 사용 상황을 적습니다.");
     }
     if !summary.has_principles {
-        missing.push("# Principles\n- 구현할 때 반드시 지켜야 할 설계·운영 원칙을 적습니다.");
+        missing.push("# 원칙\n- 구현할 때 반드시 지켜야 할 설계·운영 원칙을 적습니다.");
     }
     if !summary.has_out_of_scope {
-        missing.push("# Out of scope\n- 이번 단계에서 자동으로 건드리지 않을 범위를 적습니다.");
+        missing.push("# 제외 범위\n- 이번 단계에서 자동으로 건드리지 않을 범위를 적습니다.");
     }
     if !summary.has_quality_bar {
-        missing.push("# Quality bar\n- 완료 전 반드시 통과해야 할 테스트와 검증 기준을 적습니다.");
+        missing.push("# 품질 기준\n- 완료 전 반드시 통과해야 할 테스트와 검증 기준을 적습니다.");
     }
     if missing.is_empty() {
         return (existing.to_string(), 0);
@@ -313,12 +313,454 @@ pub fn move_cursor_vertical(text: &str, cursor_utf8: usize, delta_lines: isize) 
     floor_char_boundary(text, dst_start + dst_rel)
 }
 
+pub fn line_start_utf8(text: &str, cursor_utf8: usize) -> usize {
+    let clamped = floor_char_boundary(text, cursor_utf8);
+    text[..clamped]
+        .rfind('\n')
+        .map(|idx| idx + 1)
+        .unwrap_or(0)
+}
+
+pub fn line_end_utf8(text: &str, cursor_utf8: usize) -> usize {
+    let clamped = floor_char_boundary(text, cursor_utf8);
+    text[clamped..]
+        .find('\n')
+        .map(|rel| clamped + rel)
+        .unwrap_or(text.len())
+}
+
+fn prev_char_boundary_utf8(text: &str, cursor_utf8: usize) -> usize {
+    let clamped = floor_char_boundary(text, cursor_utf8);
+    if clamped == 0 {
+        return 0;
+    }
+    text[..clamped]
+        .char_indices()
+        .next_back()
+        .map(|(idx, _)| idx)
+        .unwrap_or(0)
+}
+
+fn next_char_boundary_utf8(text: &str, cursor_utf8: usize) -> usize {
+    let clamped = floor_char_boundary(text, cursor_utf8);
+    if clamped >= text.len() {
+        return text.len();
+    }
+    clamped + text[clamped..].chars().next().map(char::len_utf8).unwrap_or(0)
+}
+
+const MAX_VISION_UNDO_STEPS: usize = 64;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct VisionEditSnapshot {
+    text: String,
+    anchor: usize,
+    head: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum VisionKeyOutcome {
+    Ignored,
+    Handled,
+    SaveRequested,
+}
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct VisionEditorState {
+    buffer: ComposerBuffer,
+    selection_anchor: Option<usize>,
+    undo_stack: Vec<VisionEditSnapshot>,
+    ime_undo_baseline: Option<VisionEditSnapshot>,
+}
+
+impl VisionEditorState {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn reset(&mut self, value: &str) {
+        set_composer(&mut self.buffer, value);
+        self.selection_anchor = None;
+        self.undo_stack.clear();
+        self.ime_undo_baseline = None;
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.buffer.clear();
+        self.selection_anchor = None;
+        self.undo_stack.clear();
+        self.ime_undo_baseline = None;
+    }
+
+    pub(crate) fn text(&self) -> &str {
+        self.buffer.text()
+    }
+
+    pub(crate) fn is_composing(&self) -> bool {
+        self.buffer.is_composing()
+    }
+
+    pub(crate) fn marked_range(&self) -> Option<Range<usize>> {
+        self.buffer.marked_range()
+    }
+
+    pub(crate) fn caret_utf8(&self) -> usize {
+        floor_char_boundary(self.buffer.text(), self.buffer.selected_range().end)
+    }
+
+    pub(crate) fn selected_range(&self) -> Range<usize> {
+        if let Some(raw_anchor) = self.selection_anchor {
+            let text = self.buffer.text();
+            let anchor = floor_char_boundary(text, raw_anchor);
+            let head = self.caret_utf8();
+            return anchor.min(head)..anchor.max(head);
+        }
+        self.buffer.selected_range()
+    }
+
+    pub(crate) fn is_selection_reversed(&self) -> bool {
+        self.selection_anchor
+            .map(|anchor| floor_char_boundary(self.buffer.text(), anchor))
+            .is_some_and(|anchor| anchor > self.caret_utf8())
+    }
+
+    pub(crate) fn selected_text(&self) -> Option<String> {
+        let range = self.selected_range();
+        let text = self.buffer.text();
+        let start = floor_char_boundary(text, range.start);
+        let end = floor_char_boundary(text, range.end);
+        (start < end).then(|| text[start..end].to_string())
+    }
+
+    pub(crate) fn selected_text_range_utf16(&self) -> Range<usize> {
+        self.buffer.range_to_utf16(&self.selected_range())
+    }
+
+    pub(crate) fn marked_text_range_utf16(&self) -> Option<Range<usize>> {
+        self.buffer.marked_text_range_utf16()
+    }
+
+    pub(crate) fn text_for_range(
+        &self,
+        range_utf16: Range<usize>,
+        adjusted_range: &mut Option<Range<usize>>,
+    ) -> Option<String> {
+        self.buffer.text_for_range(range_utf16, adjusted_range)
+    }
+
+    pub(crate) fn range_to_utf16(&self, range: &Range<usize>) -> Range<usize> {
+        self.buffer.range_to_utf16(range)
+    }
+
+    pub(crate) fn set_cursor_utf8(&mut self, byte_offset: usize) {
+        self.selection_anchor = None;
+        self.buffer.set_cursor_utf8(byte_offset);
+    }
+
+    pub(crate) fn select_all(&mut self) {
+        self.buffer.select_all();
+        let len = self.buffer.text().len();
+        self.selection_anchor = (len > 0).then_some(0);
+    }
+
+    fn snapshot(&self) -> VisionEditSnapshot {
+        let head = self.caret_utf8();
+        let anchor = self
+            .selection_anchor
+            .map(|a| floor_char_boundary(self.buffer.text(), a))
+            .unwrap_or(head);
+        VisionEditSnapshot {
+            text: self.buffer.text().to_string(),
+            anchor,
+            head,
+        }
+    }
+
+    fn push_undo_if_changed(&mut self, before: VisionEditSnapshot) {
+        if self.buffer.text() == before.text {
+            return;
+        }
+        if self.undo_stack.len() >= MAX_VISION_UNDO_STEPS {
+            self.undo_stack.remove(0);
+        }
+        self.undo_stack.push(before);
+    }
+
+    fn active_selection_utf16(&self) -> Option<Range<usize>> {
+        let range = self.selected_range();
+        (range.start < range.end).then(|| self.buffer.range_to_utf16(&range))
+    }
+
+    pub(crate) fn apply_full_text_edit(&mut self, next_text: &str) {
+        if self.buffer.text() == next_text {
+            return;
+        }
+        let before = self.ime_undo_baseline.take().unwrap_or_else(|| self.snapshot());
+        set_composer(&mut self.buffer, next_text);
+        self.selection_anchor = None;
+        self.push_undo_if_changed(before);
+    }
+
+    pub(crate) fn replace_text_in_range(
+        &mut self,
+        range_utf16: Option<Range<usize>>,
+        new_text: &str,
+    ) {
+        let before = self.ime_undo_baseline.take().unwrap_or_else(|| self.snapshot());
+        let effective_range = range_utf16.or_else(|| {
+            if self.buffer.is_composing() {
+                None
+            } else {
+                self.active_selection_utf16()
+            }
+        });
+        self.buffer.replace_text_in_range(effective_range, new_text);
+        self.selection_anchor = None;
+        self.push_undo_if_changed(before);
+    }
+
+    pub(crate) fn replace_and_mark_text_in_range(
+        &mut self,
+        range_utf16: Option<Range<usize>>,
+        new_text: &str,
+        new_selected_range: Option<Range<usize>>,
+    ) {
+        if !self.buffer.is_composing() {
+            self.ime_undo_baseline = Some(self.snapshot());
+        }
+        let effective_range = range_utf16.or_else(|| {
+            if self.buffer.is_composing() {
+                None
+            } else {
+                self.active_selection_utf16()
+            }
+        });
+        self.buffer.replace_and_mark_text_in_range(
+            effective_range,
+            new_text,
+            new_selected_range,
+        );
+        self.selection_anchor = None;
+    }
+
+    pub(crate) fn unmark_text(&mut self) {
+        self.buffer.unmark_text();
+        if let Some(before) = self.ime_undo_baseline.take() {
+            self.push_undo_if_changed(before);
+        }
+    }
+
+    pub(crate) fn backspace(&mut self) -> bool {
+        if self.buffer.is_composing() {
+            return false;
+        }
+        let before = self.snapshot();
+        if let Some(sel_utf16) = self.active_selection_utf16() {
+            self.buffer.replace_text_in_range(Some(sel_utf16), "");
+            self.selection_anchor = None;
+            self.push_undo_if_changed(before);
+            return true;
+        }
+        let changed = self.buffer.backspace();
+        if changed {
+            self.selection_anchor = None;
+            self.push_undo_if_changed(before);
+        }
+        changed
+    }
+
+    pub(crate) fn delete(&mut self) -> bool {
+        if self.buffer.is_composing() {
+            return false;
+        }
+        let before = self.snapshot();
+        if let Some(sel_utf16) = self.active_selection_utf16() {
+            self.buffer.replace_text_in_range(Some(sel_utf16), "");
+            self.selection_anchor = None;
+            self.push_undo_if_changed(before);
+            return true;
+        }
+        let changed = self.buffer.delete();
+        if changed {
+            self.selection_anchor = None;
+            self.push_undo_if_changed(before);
+        }
+        changed
+    }
+
+    pub(crate) fn insert_newline(&mut self) {
+        if self.buffer.is_composing() {
+            return;
+        }
+        let before = self.snapshot();
+        if let Some(sel_utf16) = self.active_selection_utf16() {
+            self.buffer.replace_text_in_range(Some(sel_utf16), "\n");
+        } else {
+            self.buffer.insert_newline();
+        }
+        self.selection_anchor = None;
+        self.push_undo_if_changed(before);
+    }
+
+    pub(crate) fn cut_selected(&mut self) -> Option<String> {
+        if self.buffer.is_composing() {
+            return None;
+        }
+        let selected = self.selected_text()?;
+        self.backspace();
+        Some(selected)
+    }
+
+    pub(crate) fn undo(&mut self) -> bool {
+        if self.buffer.is_composing() {
+            return false;
+        }
+        let Some(snap) = self.undo_stack.pop() else {
+            return false;
+        };
+        set_composer(&mut self.buffer, &snap.text);
+        let head = floor_char_boundary(self.buffer.text(), snap.head);
+        let anchor = floor_char_boundary(self.buffer.text(), snap.anchor);
+        self.buffer.set_cursor_utf8(head);
+        self.selection_anchor = (anchor != head).then_some(anchor);
+        self.ime_undo_baseline = None;
+        true
+    }
+
+    fn extend_selection_to(&mut self, target_utf8: usize) {
+        let text = self.buffer.text();
+        let anchor = self
+            .selection_anchor
+            .map(|a| floor_char_boundary(text, a))
+            .unwrap_or_else(|| self.caret_utf8());
+        let head = floor_char_boundary(text, target_utf8);
+        self.buffer.set_cursor_utf8(head);
+        self.selection_anchor = (anchor != head).then_some(anchor);
+    }
+
+    pub(crate) fn handle_keystroke(
+        &mut self,
+        key: &str,
+        primary_mod: bool,
+        shift: bool,
+    ) -> VisionKeyOutcome {
+        if self.buffer.is_composing() {
+            return VisionKeyOutcome::Ignored;
+        }
+
+        if primary_mod {
+            return match key {
+                "z" if !shift => {
+                    self.undo();
+                    VisionKeyOutcome::Handled
+                }
+                "s" if !shift => VisionKeyOutcome::SaveRequested,
+                "a" => {
+                    self.select_all();
+                    VisionKeyOutcome::Handled
+                }
+                "left" => {
+                    let target = line_start_utf8(self.buffer.text(), self.caret_utf8());
+                    if shift {
+                        self.extend_selection_to(target);
+                    } else {
+                        self.set_cursor_utf8(target);
+                    }
+                    VisionKeyOutcome::Handled
+                }
+                "right" => {
+                    let target = line_end_utf8(self.buffer.text(), self.caret_utf8());
+                    if shift {
+                        self.extend_selection_to(target);
+                    } else {
+                        self.set_cursor_utf8(target);
+                    }
+                    VisionKeyOutcome::Handled
+                }
+                _ => VisionKeyOutcome::Ignored,
+            };
+        }
+
+        if shift {
+            let head = self.caret_utf8();
+            let target = match key {
+                "left" => Some(prev_char_boundary_utf8(self.buffer.text(), head)),
+                "right" => Some(next_char_boundary_utf8(self.buffer.text(), head)),
+                "up" => Some(move_cursor_vertical(self.buffer.text(), head, -1)),
+                "down" => Some(move_cursor_vertical(self.buffer.text(), head, 1)),
+                "home" => Some(0),
+                "end" => Some(self.buffer.text().len()),
+                _ => None,
+            };
+            if let Some(dst) = target {
+                self.extend_selection_to(dst);
+                return VisionKeyOutcome::Handled;
+            }
+        }
+
+        match key {
+            "backspace" => {
+                self.backspace();
+                VisionKeyOutcome::Handled
+            }
+            "delete" => {
+                self.delete();
+                VisionKeyOutcome::Handled
+            }
+            "left" => {
+                let range = self.selected_range();
+                if range.start < range.end {
+                    self.set_cursor_utf8(range.start);
+                } else {
+                    let next = prev_char_boundary_utf8(self.buffer.text(), range.start);
+                    self.set_cursor_utf8(next);
+                }
+                VisionKeyOutcome::Handled
+            }
+            "right" => {
+                let range = self.selected_range();
+                if range.start < range.end {
+                    self.set_cursor_utf8(range.end);
+                } else {
+                    let next = next_char_boundary_utf8(self.buffer.text(), range.end);
+                    self.set_cursor_utf8(next);
+                }
+                VisionKeyOutcome::Handled
+            }
+            "up" => {
+                let next = move_cursor_vertical(self.buffer.text(), self.caret_utf8(), -1);
+                self.set_cursor_utf8(next);
+                VisionKeyOutcome::Handled
+            }
+            "down" => {
+                let next = move_cursor_vertical(self.buffer.text(), self.caret_utf8(), 1);
+                self.set_cursor_utf8(next);
+                VisionKeyOutcome::Handled
+            }
+            "home" => {
+                self.set_cursor_utf8(0);
+                VisionKeyOutcome::Handled
+            }
+            "end" => {
+                let end = self.buffer.text().len();
+                self.set_cursor_utf8(end);
+                VisionKeyOutcome::Handled
+            }
+            "enter" => {
+                self.insert_newline();
+                VisionKeyOutcome::Handled
+            }
+            _ => VisionKeyOutcome::Ignored,
+        }
+    }
+}
+
 fn factory_control_success_ko(action: &str) -> String {
     match action {
         "factory/tick" => "다음 단계를 실행했습니다.".to_string(),
         "factory/scout" => "할 일 찾기를 실행했습니다.".to_string(),
         "factory/resume" => "자동 실행을 다시 시작했습니다.".to_string(),
-        "kill-switch" => "이 프로젝트의 자동 실행을 멈췄습니다.".to_string(),
+        "kill-switch" => "이 프로젝트의 자동 실행을 정지했습니다.".to_string(),
         _ => "요청을 완료했습니다.".to_string(),
     }
 }
@@ -439,20 +881,18 @@ pub fn analyze_vision_markdown(markdown: &str) -> VisionSectionSummary {
     summary
 }
 
-/// Maps a Factory item stage to a Korean label and [`StatusTone`].
 pub fn factory_stage_badge(stage: &str) -> (&'static str, StatusTone) {
     match stage.trim().to_ascii_lowercase().as_str() {
         "queued" => ("대기 중", StatusTone::Idle),
         "scouting" | "building" | "verifying" => ("진행 중", StatusTone::Running),
         "reviewing" => ("검토 중", StatusTone::Needs),
         "held" => ("보류", StatusTone::Needs),
-        "merged" | "shipped" => ("병합됨", StatusTone::Merged),
+        "merged" | "shipped" => ("머지됨", StatusTone::Merged),
         "rejected" | "failed" | "reverted" => ("실패·반려", StatusTone::Failed),
         _ => ("대기 중", StatusTone::Idle),
     }
 }
 
-/// Maps a Factory loop state to a plain Korean label and [`StatusTone`].
 pub fn factory_loop_state_badge(state: Option<&str>) -> (&'static str, StatusTone) {
     match state.map(str::trim) {
         Some("running") => ("실행 중", StatusTone::Running),
@@ -460,8 +900,8 @@ pub fn factory_loop_state_badge(state: Option<&str>) -> (&'static str, StatusTon
         Some("building") => ("구현 중", StatusTone::Running),
         Some("verifying") => ("검증 중", StatusTone::Running),
         Some("draining") => ("남은 작업 처리 중", StatusTone::Needs),
-        Some("stopped") => ("멈춤", StatusTone::Failed),
-        Some("paused") => ("일시 정지", StatusTone::Needs),
+        Some("stopped") => ("정지됨", StatusTone::Failed),
+        Some("paused") => ("일시정지", StatusTone::Needs),
         Some("idle") | Some("") | None => ("대기 중", StatusTone::Idle),
         Some(_) => ("확인 필요", StatusTone::Needs),
     }
@@ -510,7 +950,7 @@ pub struct FactoryIncidentsPane {
     status_message: Option<String>,
     admit_work_key: ComposerBuffer,
     admit_title: ComposerBuffer,
-    vision_composer: ComposerBuffer,
+    vision_editor: VisionEditorState,
     incident_summary: ComposerBuffer,
     incident_target: ComposerBuffer,
     active_field: Option<FiField>,
@@ -548,7 +988,7 @@ impl FactoryIncidentsPane {
             status_message: None,
             admit_work_key: ComposerBuffer::new(),
             admit_title: ComposerBuffer::new(),
-            vision_composer: ComposerBuffer::new(),
+            vision_editor: VisionEditorState::new(),
             incident_summary: ComposerBuffer::new(),
             incident_target: ComposerBuffer::new(),
             active_field: None,
@@ -617,7 +1057,7 @@ impl FactoryIncidentsPane {
     }
 
     pub fn vision_text(&self) -> &str {
-        self.vision_composer.text()
+        self.vision_editor.text()
     }
 
     pub fn apply_vision_template(&mut self, cx: &mut Context<Self>) {
@@ -630,7 +1070,7 @@ impl FactoryIncidentsPane {
             cx.notify();
             return;
         }
-        set_composer(&mut self.vision_composer, &merged);
+        self.vision_editor.apply_full_text_edit(&merged);
         self.error_message = None;
         self.status_message = Some(if was_empty {
             "기본 템플릿을 채웠습니다. 내용을 수정한 뒤 '비전 저장'을 눌러 주세요.".to_string()
@@ -659,7 +1099,7 @@ impl FactoryIncidentsPane {
     ) {
         if self.active_project_id != project_id {
             self.vision_raw.clear();
-            self.vision_composer.clear();
+            self.vision_editor.clear();
             self.active_field = None;
             self.error_message = None;
             self.status_message = None;
@@ -685,7 +1125,7 @@ impl FactoryIncidentsPane {
         self.factory_state = factory_state;
         self.scorecard = scorecard;
         self.vision_raw = vision.to_string();
-        set_composer(&mut self.vision_composer, vision);
+        self.vision_editor.reset(vision);
         self.selected_incident_id = incidents
             .as_ref()
             .and_then(|s| s.drafts.keys().next().cloned());
@@ -749,7 +1189,7 @@ impl FactoryIncidentsPane {
                         if let Ok(vis) = vision_res {
                             let text = ProjectVisionResponse::vision_text(&vis);
                             pane.vision_raw = text.clone();
-                            set_composer(&mut pane.vision_composer, &text);
+                            pane.vision_editor.reset(&text);
                         }
                     }
                     cx.notify();
@@ -774,7 +1214,7 @@ impl FactoryIncidentsPane {
         match field {
             FiField::AdmitWorkKey => &self.admit_work_key,
             FiField::AdmitTitle => &self.admit_title,
-            FiField::VisionText => &self.vision_composer,
+            FiField::VisionText => &self.vision_editor.buffer,
             FiField::IncidentSummary => &self.incident_summary,
             FiField::IncidentTarget => &self.incident_target,
         }
@@ -784,9 +1224,33 @@ impl FactoryIncidentsPane {
         match field {
             FiField::AdmitWorkKey => &mut self.admit_work_key,
             FiField::AdmitTitle => &mut self.admit_title,
-            FiField::VisionText => &mut self.vision_composer,
+            FiField::VisionText => &mut self.vision_editor.buffer,
             FiField::IncidentSummary => &mut self.incident_summary,
             FiField::IncidentTarget => &mut self.incident_target,
+        }
+    }
+
+    fn selected_range_for(&self, field: FiField) -> Range<usize> {
+        if field == FiField::VisionText {
+            self.vision_editor.selected_range()
+        } else {
+            self.composer_for(field).selected_range()
+        }
+    }
+
+    fn caret_utf8_for(&self, field: FiField) -> usize {
+        if field == FiField::VisionText {
+            self.vision_editor.caret_utf8()
+        } else {
+            self.composer_for(field).selected_range().end
+        }
+    }
+
+    fn set_cursor_utf8_for(&mut self, field: FiField, byte_offset: usize) {
+        if field == FiField::VisionText {
+            self.vision_editor.set_cursor_utf8(byte_offset);
+        } else {
+            self.composer_for_mut(field).set_cursor_utf8(byte_offset);
         }
     }
 
@@ -1268,11 +1732,74 @@ impl FactoryIncidentsPane {
     }
 
     fn on_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        let ks = &event.keystroke;
+        let primary_mod = ks.modifiers.platform || ks.modifiers.control;
+        if self.active_tab == FactoryIncidentsTab::Vision
+            && primary_mod
+            && !ks.modifiers.shift
+            && ks.key.as_str() == "s"
+            && !self.vision_editor.is_composing()
+        {
+            self.save_vision(cx);
+            cx.stop_propagation();
+            return;
+        }
         let Some(field) = self.active_field_for_current_tab() else {
             return;
         };
-        let ks = &event.keystroke;
-        if ks.modifiers.platform || ks.modifiers.control {
+        if field == FiField::VisionText {
+            if self.vision_editor.is_composing() {
+                return;
+            }
+            if primary_mod {
+                match ks.key.as_str() {
+                    "v" => {
+                        if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+                            let normalized = normalize_input_text(field, &text);
+                            self.vision_editor.replace_text_in_range(None, &normalized);
+                            CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
+                            cx.notify();
+                            cx.stop_propagation();
+                        }
+                        return;
+                    }
+                    "c" => {
+                        if let Some(sel) = self.vision_editor.selected_text() {
+                            cx.write_to_clipboard(gpui::ClipboardItem::new_string(sel));
+                            cx.stop_propagation();
+                        }
+                        return;
+                    }
+                    "x" => {
+                        if let Some(sel) = self.vision_editor.cut_selected() {
+                            cx.write_to_clipboard(gpui::ClipboardItem::new_string(sel));
+                            CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
+                            cx.notify();
+                            cx.stop_propagation();
+                        }
+                        return;
+                    }
+                    _ => {}
+                }
+            }
+            match self
+                .vision_editor
+                .handle_keystroke(ks.key.as_str(), primary_mod, ks.modifiers.shift)
+            {
+                VisionKeyOutcome::SaveRequested => {
+                    self.save_vision(cx);
+                    cx.stop_propagation();
+                }
+                VisionKeyOutcome::Handled => {
+                    CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
+                    cx.notify();
+                    cx.stop_propagation();
+                }
+                VisionKeyOutcome::Ignored => {}
+            }
+            return;
+        }
+        if primary_mod {
             match ks.key.as_str() {
                 "v" => {
                     if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
@@ -1333,18 +1860,6 @@ impl FactoryIncidentsPane {
                 cx.stop_propagation();
                 cx.notify();
             }
-            "up" if field == FiField::VisionText => {
-                let next = move_cursor_vertical(buf.text(), buf.selected_range().end, -1);
-                buf.set_cursor_utf8(next);
-                cx.stop_propagation();
-                cx.notify();
-            }
-            "down" if field == FiField::VisionText => {
-                let next = move_cursor_vertical(buf.text(), buf.selected_range().end, 1);
-                buf.set_cursor_utf8(next);
-                cx.stop_propagation();
-                cx.notify();
-            }
             "home" => {
                 buf.move_home();
                 cx.stop_propagation();
@@ -1352,11 +1867,6 @@ impl FactoryIncidentsPane {
             }
             "end" => {
                 buf.move_end();
-                cx.stop_propagation();
-                cx.notify();
-            }
-            "enter" if field == FiField::VisionText => {
-                buf.insert_newline();
                 cx.stop_propagation();
                 cx.notify();
             }
@@ -1394,7 +1904,7 @@ impl FactoryIncidentsPane {
                 cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
                     cx.stop_propagation();
                     let next_cursor = this.utf8_index_for_point(field, event.position);
-                    this.composer_for_mut(field).set_cursor_utf8(next_cursor);
+                    this.set_cursor_utf8_for(field, next_cursor);
                     this.focus_field(field, window, cx);
                 }),
             );
@@ -1409,8 +1919,13 @@ impl FactoryIncidentsPane {
             palette,
             placeholder,
             text: buf.text().to_string(),
-            selected: buf.selected_range(),
-            marked: buf.marked_range(),
+            selected: self.selected_range_for(field),
+            caret_utf8: self.caret_utf8_for(field),
+            marked: if field == FiField::VisionText {
+                self.vision_editor.marked_range()
+            } else {
+                buf.marked_range()
+            },
             focused,
             caret_visible: focused,
         })
@@ -1430,50 +1945,15 @@ impl FactoryIncidentsPane {
         palette: &'static ThemePalette,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
-        let mut tabs = div()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap(px(4.0))
-            .p(px(3.0))
-            .rounded(px(radius::MD))
-            .bg(rgb(palette.s2))
-            .border_1()
-            .border_color(rgba(palette.line));
+        let mut tabs = render_segmented_toggle_group(palette);
 
         for (ix, tab) in FactoryIncidentsTab::ALL.into_iter().enumerate() {
             let active = self.active_tab == tab;
             tabs = tabs.child(
-                div()
-                    .id(("fi-tab", ix))
-                    .px(px(11.0))
-                    .py(px(4.5))
-                    .rounded(px(radius::SM))
-                    .bg(if active {
-                        rgb(palette.surface_card)
-                    } else {
-                        rgb(palette.s2)
-                    })
-                    .border_1()
-                    .border_color(if active {
-                        palette.active_border()
-                    } else {
-                        rgba(palette.line)
-                    })
-                    .text_size(px(type_scale::XS2))
-                    .font_weight(if active {
-                        FontWeight::SEMIBOLD
-                    } else {
-                        FontWeight::MEDIUM
-                    })
-                    .text_color(rgb(if active { palette.fg } else { palette.fg3 }))
-                    .whitespace_nowrap()
-                    .flex_shrink_0()
-                    .cursor_pointer()
+                render_segmented_toggle_item(("fi-tab", ix), tab.label_ko(), active, palette)
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.set_tab(tab, cx);
-                    }))
-                    .child(tab.label_ko()),
+                    })),
             );
         }
 
@@ -1527,23 +2007,7 @@ impl FactoryIncidentsPane {
                     .flex_shrink_0()
                     .child(self.factory_stop.clone())
                     .child(
-                        div()
-                            .id("fi-refresh-btn")
-                            .px(px(10.0))
-                            .py(px(5.0))
-                            .rounded(px(radius::MD))
-                            .bg(rgb(palette.s2))
-                            .hover(|s| s.bg(rgb(palette.s3)))
-                            .border_1()
-                            .border_color(rgba(palette.line))
-                            .flex()
-                            .items_center()
-                            .gap(px(4.0))
-                            .text_size(px(type_scale::XS2))
-                            .text_color(rgb(palette.fg2))
-                            .whitespace_nowrap()
-                            .flex_shrink_0()
-                            .cursor_pointer()
+                        render_secondary_button_frame("fi-refresh-btn", palette)
                             .on_click(cx.listener(|this, _, _, cx| this.reload(cx)))
                             .child(icon_svg(
                                 IconName::Refresh,
@@ -1573,47 +2037,15 @@ impl FactoryIncidentsPane {
         for (ix, mode) in FactoryAutonomyMode::ALL.into_iter().enumerate() {
             let active = current_mode == Some(mode);
             autonomy_chips = autonomy_chips.child(
-                div()
-                    .id(("fi-autonomy", ix))
-                    .px(px(11.0))
-                    .py(px(5.5))
-                    .rounded(px(radius::PILL))
-                    .bg(if active {
-                        rgb(palette.action_bg)
-                    } else {
-                        rgb(palette.s2)
-                    })
-                    .hover(|s| {
-                        s.bg(if active {
-                            rgb(palette.action_bg)
-                        } else {
-                            rgb(palette.s3)
-                        })
-                    })
-                    .border_1()
-                    .border_color(if active {
-                        palette.active_border()
-                    } else {
-                        rgba(palette.line)
-                    })
-                    .text_size(px(type_scale::XS2))
-                    .font_weight(if active {
-                        FontWeight::SEMIBOLD
-                    } else {
-                        FontWeight::MEDIUM
-                    })
-                    .text_color(rgb(if active {
-                        palette.action_fg
-                    } else {
-                        palette.fg2
-                    }))
-                    .whitespace_nowrap()
-                    .flex_shrink_0()
-                    .cursor_pointer()
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.update_autonomy(mode, cx);
-                    }))
-                    .child(autonomy_mode_label_ko(mode)),
+                render_pill_toggle_button(
+                    ("fi-autonomy", ix),
+                    autonomy_mode_label_ko(mode),
+                    active,
+                    palette,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.update_autonomy(mode, cx);
+                })),
             );
         }
         autonomy_chips
@@ -1628,7 +2060,7 @@ impl FactoryIncidentsPane {
                     .unwrap_or_else(|| "0".to_string()),
             ),
             (
-                "병합됨",
+                "머지됨",
                 sc.map(|s| s.merged.to_string())
                     .unwrap_or_else(|| "0".to_string()),
             ),
@@ -1728,11 +2160,11 @@ impl FactoryIncidentsPane {
     pub(crate) fn render_vision_checklist(&self, palette: &'static ThemePalette) -> gpui::Div {
         let summary = analyze_vision_markdown(self.vision_text());
         let checks = [
-            ("목표", "# Goals", summary.has_goals),
-            ("대상 사용자", "# Target users", summary.has_users),
-            ("원칙", "# Principles", summary.has_principles),
-            ("제외 범위", "# Out of scope", summary.has_out_of_scope),
-            ("품질 기준", "# Quality bar", summary.has_quality_bar),
+            ("목표", "# 목표", summary.has_goals),
+            ("대상 사용자", "# 대상 사용자", summary.has_users),
+            ("원칙", "# 원칙", summary.has_principles),
+            ("제외 범위", "# 제외 범위", summary.has_out_of_scope),
+            ("품질 기준", "# 품질 기준", summary.has_quality_bar),
         ];
 
         let mut checklist_grid = div().w_full().flex().flex_wrap().gap(px(8.0));
@@ -1824,64 +2256,31 @@ impl FactoryIncidentsPane {
                     .child("다음 단계 진행"),
             )
             .child(
-                div()
-                    .id("fi-ctrl-scout")
-                    .flex_shrink_0()
-                    .whitespace_nowrap()
+                render_secondary_button("fi-ctrl-scout", "할 일 찾기", palette)
                     .px(px(11.0))
                     .py(px(6.0))
-                    .rounded(px(radius::MD))
-                    .bg(rgb(palette.s2))
-                    .hover(|s| s.bg(rgb(palette.s3)))
-                    .border_1()
-                    .border_color(rgba(palette.line))
-                    .text_size(px(type_scale::XS2))
                     .text_color(rgb(palette.fg))
-                    .cursor_pointer()
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.run_factory_control("factory/scout", cx);
-                    }))
-                    .child("할 일 찾기"),
+                    })),
             )
             .child(
-                div()
-                    .id("fi-ctrl-resume")
-                    .flex_shrink_0()
-                    .whitespace_nowrap()
+                render_secondary_button("fi-ctrl-resume", "다시 시작", palette)
                     .px(px(11.0))
                     .py(px(6.0))
-                    .rounded(px(radius::MD))
-                    .bg(rgb(palette.s2))
-                    .hover(|s| s.bg(rgb(palette.s3)))
-                    .border_1()
-                    .border_color(rgba(palette.line))
-                    .text_size(px(type_scale::XS2))
                     .text_color(rgb(palette.fg))
-                    .cursor_pointer()
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.run_factory_control("factory/resume", cx);
-                    }))
-                    .child("다시 시작"),
+                    })),
             )
             .child(
-                div()
-                    .id("fi-ctrl-digest")
-                    .flex_shrink_0()
-                    .whitespace_nowrap()
+                render_secondary_button("fi-ctrl-digest", "진행 요약 만들기", palette)
                     .px(px(11.0))
                     .py(px(6.0))
-                    .rounded(px(radius::MD))
-                    .bg(rgb(palette.s2))
-                    .hover(|s| s.bg(rgb(palette.s3)))
-                    .border_1()
-                    .border_color(rgba(palette.line))
-                    .text_size(px(type_scale::XS2))
                     .text_color(rgb(palette.fg))
-                    .cursor_pointer()
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.generate_digest(cx);
-                    }))
-                    .child("진행 요약 만들기"),
+                    })),
             )
     }
 
@@ -2067,7 +2466,7 @@ impl FactoryIncidentsPane {
                                     .text_size(px(type_scale::XS2))
                                     .line_height(px(type_scale::LH_UI))
                                     .text_color(rgb(palette.fg2))
-                                    .child("비전 문서가 비어 있습니다. '자동 개발 · 사람 병합'이나 '무인 자동 운영'을 쓰려면 먼저 비전 문서를 작성해 주세요."),
+                                    .child("비전 문서가 비어 있습니다. '자동 개발 · 사람 머지'나 '무인 자동 운영'을 쓰려면 먼저 비전 문서를 작성해 주세요."),
                             )
                             .child(
                                 div()
@@ -2128,7 +2527,7 @@ impl FactoryIncidentsPane {
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.run_factory_control("kill-switch", cx);
                                         }))
-                                        .child("이 프로젝트 멈춤"),
+                                        .child("이 프로젝트 정지"),
                                 ),
                         )
                         .child(
@@ -2344,112 +2743,85 @@ impl FactoryIncidentsPane {
                                             .child("계획 승인"),
                                     )
                                     .child(
-                                        div()
-                                            .id(("fi-spec-changes", ix))
-                                            .flex_shrink_0()
-                                            .whitespace_nowrap()
-                                            .px(px(8.0))
-                                            .py(px(4.5))
-                                            .rounded(px(radius::SM))
-                                            .bg(rgb(palette.s2))
-                                            .border_1()
-                                            .border_color(rgba(palette.line))
-                                            .text_size(px(type_scale::XS2))
-                                            .text_color(rgb(palette.fg2))
-                                            .cursor_pointer()
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.item_spec(
-                                                    id_spec_req.clone(),
-                                                    "changes_requested",
-                                                    cx,
-                                                );
-                                            }))
-                                            .child("수정 요청"),
+                                        render_secondary_button(
+                                            ("fi-spec-changes", ix),
+                                            "수정 요청",
+                                            palette,
+                                        )
+                                        .px(px(space::S2U))
+                                        .py(px(4.5))
+                                        .rounded(px(radius::SM))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.item_spec(
+                                                id_spec_req.clone(),
+                                                "changes_requested",
+                                                cx,
+                                            );
+                                        })),
                                     )
                                 })
                                 .child(
-                                    div()
-                                        .id(("fi-retry-review", ix))
-                                        .flex_shrink_0()
-                                        .whitespace_nowrap()
-                                        .px(px(8.0))
-                                        .py(px(4.5))
-                                        .rounded(px(radius::SM))
-                                        .bg(rgb(palette.s2))
-                                        .border_1()
-                                        .border_color(rgba(palette.line))
-                                        .text_size(px(type_scale::XS2))
-                                        .text_color(rgb(palette.fg))
-                                        .cursor_pointer()
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.item_retry(id_retry.clone(), "rereview", cx);
-                                        }))
-                                        .child("다시 검토"),
+                                    render_secondary_button(
+                                        ("fi-retry-review", ix),
+                                        "다시 검토",
+                                        palette,
+                                    )
+                                    .px(px(space::S2U))
+                                    .py(px(4.5))
+                                    .rounded(px(radius::SM))
+                                    .text_color(rgb(palette.fg))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.item_retry(id_retry.clone(), "rereview", cx);
+                                    })),
                                 )
                                 .child(
-                                    div()
-                                        .id(("fi-retry-rebuild", ix))
-                                        .flex_shrink_0()
-                                        .whitespace_nowrap()
-                                        .px(px(8.0))
-                                        .py(px(4.5))
-                                        .rounded(px(radius::SM))
-                                        .bg(rgb(palette.s2))
-                                        .border_1()
-                                        .border_color(rgba(palette.line))
-                                        .text_size(px(type_scale::XS2))
-                                        .text_color(rgb(palette.fg2))
-                                        .cursor_pointer()
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.item_retry(id_rebuild.clone(), "rebuild", cx);
-                                        }))
-                                        .child("다시 구현"),
+                                    render_secondary_button(
+                                        ("fi-retry-rebuild", ix),
+                                        "다시 구현",
+                                        palette,
+                                    )
+                                    .px(px(space::S2U))
+                                    .py(px(4.5))
+                                    .rounded(px(radius::SM))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.item_retry(id_rebuild.clone(), "rebuild", cx);
+                                    })),
                                 )
                                 .child(
-                                    div()
-                                        .id(("fi-spot-ok", ix))
-                                        .flex_shrink_0()
-                                        .whitespace_nowrap()
-                                        .px(px(8.0))
-                                        .py(px(4.5))
-                                        .rounded(px(radius::SM))
-                                        .bg(rgb(palette.s2))
-                                        .border_1()
-                                        .border_color(rgba(palette.line))
-                                        .text_size(px(type_scale::XS2))
-                                        .text_color(rgb(palette.done))
-                                        .cursor_pointer()
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.item_spot_check(
-                                                id_spot_ok.clone(),
-                                                "looks_good",
-                                                cx,
-                                            );
-                                        }))
-                                        .child("문제 없음"),
+                                    render_secondary_button(
+                                        ("fi-spot-ok", ix),
+                                        "문제 없음",
+                                        palette,
+                                    )
+                                    .px(px(space::S2U))
+                                    .py(px(4.5))
+                                    .rounded(px(radius::SM))
+                                    .text_color(rgb(palette.done))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.item_spot_check(
+                                            id_spot_ok.clone(),
+                                            "looks_good",
+                                            cx,
+                                        );
+                                    })),
                                 )
                                 .child(
-                                    div()
-                                        .id(("fi-spot-problem", ix))
-                                        .flex_shrink_0()
-                                        .whitespace_nowrap()
-                                        .px(px(8.0))
-                                        .py(px(4.5))
-                                        .rounded(px(radius::SM))
-                                        .bg(rgb(palette.s2))
-                                        .border_1()
-                                        .border_color(rgba(palette.line))
-                                        .text_size(px(type_scale::XS2))
-                                        .text_color(rgb(palette.needs))
-                                        .cursor_pointer()
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.item_spot_check(
-                                                id_spot_prob.clone(),
-                                                "problem",
-                                                cx,
-                                            );
-                                        }))
-                                        .child("문제 표시"),
+                                    render_secondary_button(
+                                        ("fi-spot-problem", ix),
+                                        "문제 표시",
+                                        palette,
+                                    )
+                                    .px(px(space::S2U))
+                                    .py(px(4.5))
+                                    .rounded(px(radius::SM))
+                                    .text_color(rgb(palette.needs))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.item_spot_check(
+                                            id_spot_prob.clone(),
+                                            "problem",
+                                            cx,
+                                        );
+                                    })),
                                 )
                                 .child(
                                     div()
@@ -2552,25 +2924,18 @@ impl FactoryIncidentsPane {
                                     .gap(px(6.0))
                                     .flex_shrink_0()
                                     .child(
-                                        div()
-                                            .id("fi-vision-fill-template")
-                                            .flex_shrink_0()
-                                            .whitespace_nowrap()
-                                            .px(px(11.0))
-                                            .py(px(6.0))
-                                            .rounded(px(radius::MD))
-                                            .bg(rgb(palette.s2))
-                                            .hover(|s| s.bg(rgb(palette.s3)))
-                                            .border_1()
-                                            .border_color(rgba(palette.line))
-                                            .text_size(px(type_scale::XS2))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(rgb(palette.fg))
-                                            .cursor_pointer()
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.apply_vision_template(cx);
-                                            }))
-                                            .child("기본 템플릿 채우기"),
+                                        render_secondary_button(
+                                            "fi-vision-fill-template",
+                                            "기본 템플릿 채우기",
+                                            palette,
+                                        )
+                                        .px(px(11.0))
+                                        .py(px(6.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(palette.fg))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.apply_vision_template(cx);
+                                        })),
                                     )
                                     .child(
                                         div()
@@ -2905,24 +3270,12 @@ impl FactoryIncidentsPane {
             for (ix, (act, label)) in INCIDENT_TRIAGE_ACTIONS.into_iter().enumerate() {
                 let target_id = sel_id.clone();
                 action_row = action_row.child(
-                    div()
-                        .id(("fi-inc-act", ix))
-                        .flex_shrink_0()
-                        .whitespace_nowrap()
-                        .px(px(10.0))
-                        .py(px(5.0))
+                    render_secondary_button(("fi-inc-act", ix), label, palette)
                         .rounded(px(radius::SM))
-                        .bg(rgb(palette.s2))
-                        .hover(|s| s.bg(rgb(palette.s3)))
-                        .border_1()
-                        .border_color(rgba(palette.line))
-                        .text_size(px(type_scale::XS2))
                         .text_color(rgb(palette.fg))
-                        .cursor_pointer()
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.submit_incident_action(act, Some(target_id.clone()), cx);
-                        }))
-                        .child(label),
+                        })),
                 );
             }
 
@@ -3067,6 +3420,11 @@ impl EntityInputHandler for FactoryIncidentsPane {
         _cx: &mut Context<Self>,
     ) -> Option<String> {
         let field = self.active_field_for_current_tab()?;
+        if field == FiField::VisionText {
+            return self
+                .vision_editor
+                .text_for_range(range_utf16, adjusted_range);
+        }
         self.composer_for_mut(field)
             .text_for_range(range_utf16, adjusted_range)
     }
@@ -3078,6 +3436,12 @@ impl EntityInputHandler for FactoryIncidentsPane {
         _cx: &mut Context<Self>,
     ) -> Option<UTF16Selection> {
         let field = self.active_field_for_current_tab()?;
+        if field == FiField::VisionText {
+            return Some(UTF16Selection {
+                range: self.vision_editor.selected_text_range_utf16(),
+                reversed: self.vision_editor.is_selection_reversed(),
+            });
+        }
         Some(UTF16Selection {
             range: self.composer_for(field).selected_text_range_utf16(),
             reversed: false,
@@ -3090,12 +3454,19 @@ impl EntityInputHandler for FactoryIncidentsPane {
         _cx: &mut Context<Self>,
     ) -> Option<Range<usize>> {
         let field = self.active_field_for_current_tab()?;
+        if field == FiField::VisionText {
+            return self.vision_editor.marked_text_range_utf16();
+        }
         self.composer_for(field).marked_text_range_utf16()
     }
 
     fn unmark_text(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         if let Some(field) = self.active_field_for_current_tab() {
-            self.composer_for_mut(field).unmark_text();
+            if field == FiField::VisionText {
+                self.vision_editor.unmark_text();
+            } else {
+                self.composer_for_mut(field).unmark_text();
+            }
             cx.notify();
         }
     }
@@ -3111,8 +3482,13 @@ impl EntityInputHandler for FactoryIncidentsPane {
             return;
         };
         let normalized = normalize_input_text(field, text);
-        self.composer_for_mut(field)
-            .replace_text_in_range(range_utf16, &normalized);
+        if field == FiField::VisionText {
+            self.vision_editor
+                .replace_text_in_range(range_utf16, &normalized);
+        } else {
+            self.composer_for_mut(field)
+                .replace_text_in_range(range_utf16, &normalized);
+        }
         cx.notify();
     }
 
@@ -3128,11 +3504,19 @@ impl EntityInputHandler for FactoryIncidentsPane {
             return;
         };
         let normalized = normalize_input_text(field, new_text);
-        self.composer_for_mut(field).replace_and_mark_text_in_range(
-            range_utf16,
-            &normalized,
-            new_selected_range,
-        );
+        if field == FiField::VisionText {
+            self.vision_editor.replace_and_mark_text_in_range(
+                range_utf16,
+                &normalized,
+                new_selected_range,
+            );
+        } else {
+            self.composer_for_mut(field).replace_and_mark_text_in_range(
+                range_utf16,
+                &normalized,
+                new_selected_range,
+            );
+        }
         cx.notify();
     }
 
@@ -3159,6 +3543,9 @@ impl EntityInputHandler for FactoryIncidentsPane {
     ) -> Option<usize> {
         let field = self.active_field_for_current_tab()?;
         let utf8_idx = self.utf8_index_for_point(field, point);
+        if field == FiField::VisionText {
+            return Some(self.vision_editor.range_to_utf16(&(utf8_idx..utf8_idx)).start);
+        }
         Some(
             self.composer_for(field)
                 .range_to_utf16(&(utf8_idx..utf8_idx))
@@ -3280,6 +3667,7 @@ struct FiFieldHook {
     placeholder: &'static str,
     text: String,
     selected: Range<usize>,
+    caret_utf8: usize,
     marked: Option<Range<usize>>,
     focused: bool,
     caret_visible: bool,
@@ -3504,7 +3892,7 @@ impl gpui::Element for FiFieldHook {
             } else {
                 compute_wrapped_caret(
                     &self.text,
-                    self.selected.end,
+                    self.caret_utf8,
                     &lines,
                     origin,
                     px(line_height_px),
@@ -3847,7 +4235,7 @@ mod tests {
         );
         assert_eq!(
             super::autonomy_mode_label_ko(super::FactoryAutonomyMode::SoftwareFactory),
-            "자동 개발 · 사람 병합"
+            "자동 개발 · 사람 머지"
         );
         assert_eq!(
             super::autonomy_mode_label_ko(super::FactoryAutonomyMode::DarkFactory),
@@ -3858,6 +4246,7 @@ mod tests {
             assert!(!desc.is_empty());
             assert!(!desc.contains("software_factory"));
             assert!(!desc.contains("dark_factory"));
+            assert!(!desc.contains("병합"));
         }
         for tab in super::FactoryIncidentsTab::ALL {
             assert!(!tab.subtitle_ko().is_empty());
@@ -3868,7 +4257,7 @@ mod tests {
     fn factory_stage_and_incident_badges_classify_statuses() {
         assert_eq!(
             super::factory_stage_badge("merged"),
-            ("병합됨", super::StatusTone::Merged)
+            ("머지됨", super::StatusTone::Merged)
         );
         assert_eq!(
             super::factory_stage_badge("held"),
@@ -3896,11 +4285,11 @@ mod tests {
         );
         assert_eq!(
             super::factory_loop_state_badge(Some("paused")),
-            ("일시 정지", super::StatusTone::Needs)
+            ("일시정지", super::StatusTone::Needs)
         );
         assert_eq!(
             super::factory_loop_state_badge(Some("stopped")),
-            ("멈춤", super::StatusTone::Failed)
+            ("정지됨", super::StatusTone::Failed)
         );
         assert_eq!(
             super::factory_loop_state_badge(Some("mystery")),
@@ -3914,6 +4303,165 @@ mod tests {
             super::incident_action_badge("report").1,
             super::StatusTone::Needs
         );
+    }
+
+    #[test]
+    fn vision_editor_cmd_z_restores_text_and_selection_and_bounds_history() {
+        let mut editor = super::VisionEditorState::new();
+        editor.reset("# 목표\n초안");
+        editor.replace_text_in_range(None, " 수정");
+        assert_eq!(editor.text(), "# 목표\n초안 수정");
+
+        editor.apply_full_text_edit("# 목표\n전체 교체");
+        assert_eq!(editor.text(), "# 목표\n전체 교체");
+
+        assert_eq!(
+            editor.handle_keystroke("z", true, false),
+            super::VisionKeyOutcome::Handled
+        );
+        assert_eq!(editor.text(), "# 목표\n초안 수정");
+
+        assert_eq!(
+            editor.handle_keystroke("z", true, false),
+            super::VisionKeyOutcome::Handled
+        );
+        assert_eq!(editor.text(), "# 목표\n초안");
+
+        assert!(!editor.undo());
+
+        for ix in 0..(super::MAX_VISION_UNDO_STEPS + 10) {
+            editor.replace_text_in_range(None, &format!("{ix}"));
+        }
+        let mut undone = 0usize;
+        while editor.undo() {
+            undone += 1;
+        }
+        assert_eq!(undone, super::MAX_VISION_UNDO_STEPS);
+    }
+
+    #[test]
+    fn vision_editor_cmd_s_requests_save_only_when_not_composing() {
+        let mut editor = super::VisionEditorState::new();
+        editor.reset("# 목표\n- 빠른 저장");
+        assert_eq!(
+            editor.handle_keystroke("s", true, false),
+            super::VisionKeyOutcome::SaveRequested
+        );
+        assert_eq!(
+            editor.handle_keystroke("s", true, true),
+            super::VisionKeyOutcome::Ignored
+        );
+    }
+
+    #[test]
+    fn vision_editor_cmd_left_right_and_shift_selection_handle_multiline_korean_utf8() {
+        let doc = "# 목표\n첫째 줄입니다\n둘째 줄";
+        let mut editor = super::VisionEditorState::new();
+        editor.reset(doc);
+
+        let line2_start = doc.find("첫째").unwrap();
+        let line2_mid = line2_start + "첫째 ".len();
+        let line2_end = line2_start + "첫째 줄입니다".len();
+        editor.set_cursor_utf8(line2_mid);
+
+        assert_eq!(super::line_start_utf8(doc, line2_mid), line2_start);
+        assert_eq!(super::line_end_utf8(doc, line2_mid), line2_end);
+
+        assert_eq!(
+            editor.handle_keystroke("left", true, false),
+            super::VisionKeyOutcome::Handled
+        );
+        assert_eq!(editor.caret_utf8(), line2_start);
+        assert_eq!(editor.selected_range(), line2_start..line2_start);
+
+        assert_eq!(
+            editor.handle_keystroke("right", true, false),
+            super::VisionKeyOutcome::Handled
+        );
+        assert_eq!(editor.caret_utf8(), line2_end);
+
+        assert_eq!(
+            editor.handle_keystroke("left", true, true),
+            super::VisionKeyOutcome::Handled
+        );
+        assert_eq!(editor.selected_text().as_deref(), Some("첫째 줄입니다"));
+        assert!(editor.is_selection_reversed());
+
+        editor.set_cursor_utf8(line2_start);
+        assert_eq!(
+            editor.handle_keystroke("right", false, true),
+            super::VisionKeyOutcome::Handled
+        );
+        assert_eq!(
+            editor.handle_keystroke("right", false, true),
+            super::VisionKeyOutcome::Handled
+        );
+        assert_eq!(editor.selected_text().as_deref(), Some("첫째"));
+        assert!(!editor.is_selection_reversed());
+
+        assert_eq!(
+            editor.handle_keystroke("left", false, true),
+            super::VisionKeyOutcome::Handled
+        );
+        assert_eq!(editor.selected_text().as_deref(), Some("첫"));
+
+        assert_eq!(
+            editor.handle_keystroke("down", false, true),
+            super::VisionKeyOutcome::Handled
+        );
+        let down_sel = editor.selected_text().unwrap_or_default();
+        assert!(down_sel.starts_with("첫째 줄입니다\n둘"));
+
+        assert_eq!(
+            editor.handle_keystroke("up", false, true),
+            super::VisionKeyOutcome::Handled
+        );
+        assert_eq!(editor.selected_text().as_deref(), Some("첫"));
+
+        editor.backspace();
+        assert_eq!(editor.text(), "# 목표\n째 줄입니다\n둘째 줄");
+        assert!(editor.undo());
+        assert_eq!(editor.text(), doc);
+        assert_eq!(editor.selected_text().as_deref(), Some("첫"));
+    }
+
+    #[test]
+    fn vision_editor_ime_composition_guard_blocks_shortcuts_and_preserves_undo_baseline() {
+        let mut editor = super::VisionEditorState::new();
+        editor.reset("안녕");
+        editor.replace_and_mark_text_in_range(None, "ㅎ", None);
+        editor.replace_and_mark_text_in_range(None, "하", None);
+        assert!(editor.is_composing());
+        assert_eq!(editor.text(), "안녕하");
+
+        for (key, primary, shift) in [
+            ("z", true, false),
+            ("s", true, false),
+            ("left", true, false),
+            ("right", true, false),
+            ("left", false, true),
+            ("right", false, true),
+            ("up", false, true),
+            ("down", false, true),
+            ("backspace", false, false),
+            ("delete", false, false),
+            ("enter", false, false),
+        ] {
+            assert_eq!(
+                editor.handle_keystroke(key, primary, shift),
+                super::VisionKeyOutcome::Ignored
+            );
+        }
+        assert!(editor.is_composing());
+        assert_eq!(editor.text(), "안녕하");
+        assert!(editor.marked_range().is_some());
+
+        editor.replace_text_in_range(None, "한");
+        assert!(!editor.is_composing());
+        assert_eq!(editor.text(), "안녕한");
+
+        assert!(editor.undo());
+        assert_eq!(editor.text(), "안녕");
     }
 
     #[test]
