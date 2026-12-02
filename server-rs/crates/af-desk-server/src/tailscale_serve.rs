@@ -1,5 +1,5 @@
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{ErrorKind, Write};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -350,6 +350,25 @@ impl TailscaleServeManager {
         Some(parsed)
     }
 
+    pub fn ensure_desired_if_absent(&self, serve_port: u16) -> bool {
+        let Some(path) = self.desired_file_path() else {
+            return false;
+        };
+        if !matches!(fs::symlink_metadata(&path), Err(err) if err.kind() == ErrorKind::NotFound) {
+            return false;
+        }
+        let port = if serve_port == 0 {
+            DEFAULT_TAILSCALE_SERVE_PORT
+        } else {
+            serve_port
+        };
+        self.write_desired_state(TailscaleServeDesiredState {
+            desired: true,
+            serve_port: port,
+        })
+        .is_ok()
+    }
+
     fn write_desired_state(
         &self,
         state: TailscaleServeDesiredState,
@@ -484,6 +503,10 @@ impl TailscaleServeManager {
     }
 
     pub async fn reconcile_stale_route(&self) {
+        self.reconcile_stale_route_with_migration(false).await;
+    }
+
+    pub async fn reconcile_stale_route_with_migration(&self, migrate_missing_desired: bool) {
         let _guard = self.transition_lock.lock().await;
         let Some(owner) = self.read_owner_file() else {
             return;
@@ -494,13 +517,16 @@ impl TailscaleServeManager {
         let Some(bin) = self.resolve_bin() else {
             return;
         };
-        let _ = self.reconcile_stale_owner(&bin, &owner).await;
+        let _ = self
+            .reconcile_stale_owner(&bin, &owner, migrate_missing_desired)
+            .await;
     }
 
     async fn reconcile_stale_owner(
         &self,
         bin: &Path,
         owner: &TailscaleServeOwner,
+        migrate_missing_desired: bool,
     ) -> Result<(), TailscaleServeError> {
         let holder = check_serve_root_holder_raw(
             bin,
@@ -522,6 +548,9 @@ impl TailscaleServeManager {
                 "Failed to verify Tailscale Serve route ownership before teardown.",
             )),
             ServeRootHolder::Ours => {
+                if migrate_missing_desired {
+                    let _ = self.ensure_desired_if_absent(owner.serve_port);
+                }
                 remove_serve_route_at_path(bin, owner.serve_port, &owner.path).await?;
                 let after = check_serve_root_holder_raw(
                     bin,
@@ -555,7 +584,7 @@ impl TailscaleServeManager {
         if let Some(owner) = self.read_owner_file()
             && !self.is_owner_active(&owner)
         {
-            self.reconcile_stale_owner(bin, &owner).await?;
+            self.reconcile_stale_owner(bin, &owner, false).await?;
         }
         Ok(check_serve_root_holder_raw(
             bin,
@@ -1062,7 +1091,7 @@ impl TailscaleServeManager {
                 && !self.is_owner_active(&owner)
                 && let Some(bin) = self.resolve_bin()
             {
-                match self.reconcile_stale_owner(&bin, &owner).await {
+                match self.reconcile_stale_owner(&bin, &owner, false).await {
                     Ok(()) => true,
                     Err(err) => {
                         if err.code == "tailscale_funnel_enabled"
@@ -1619,6 +1648,9 @@ impl TailscaleServeManager {
 
     pub async fn shutdown(&self) {
         let _guard = self.transition_lock.lock().await;
+        if let Some(snap) = self.snapshot_active() {
+            let _ = self.ensure_desired_if_absent(snap.serve_port);
+        }
         let _ = self.teardown_active().await;
     }
 
@@ -3087,7 +3119,7 @@ mod tests {
         manager.set_test_binary(Some(stub.clone()));
 
         let reconcile_err = manager
-            .reconcile_stale_owner(&stub, &stale_owner)
+            .reconcile_stale_owner(&stub, &stale_owner, false)
             .await
             .expect_err("reconcile_stale_owner must fail when Funnel is enabled");
         assert_eq!(reconcile_err.status, StatusCode::CONFLICT);

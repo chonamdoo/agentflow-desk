@@ -1026,3 +1026,201 @@ async fn restore_backoff_cancels_immediately_on_shutdown() {
     srv.shutdown().await;
     let _ = fs::remove_dir_all(&root);
 }
+
+#[tokio::test]
+async fn legacy_upgrade_migrates_missing_desired_file_only_on_live_route_ownership_proof() {
+    let root = temp_dir("legacy-upgrade");
+    let data_dir = root.join("data");
+    let lock_dir = root.join("lock");
+    let state_file = root.join("ts-state.txt");
+    let args_log = root.join("ts-args.log");
+    let stub_bin = write_stateful_stub_tailscale(&root, MAGIC_DNS, &state_file, &args_log);
+
+    let srv1 = spawn_server_with_tailscale_bin(
+        make_config(&data_dir, &lock_dir, false, HostMode::Normal, "inst-up-1"),
+        None,
+        Some(stub_bin.clone()),
+    )
+    .await
+    .expect("spawn srv1");
+    let (_ts_port1, mobile_token) = enable_and_pair_mobile(&srv1).await;
+    let desired_path = data_dir.join(TAILSCALE_DESIRED_FILE);
+    fs::remove_file(&desired_path).expect("simulate missing desired file before shutdown");
+
+    srv1.shutdown().await;
+    assert!(
+        desired_path.exists(),
+        "shutdown with active serve must persist missing desired file"
+    );
+    let after_shutdown: Value =
+        serde_json::from_str(&fs::read_to_string(&desired_path).expect("read desired"))
+            .expect("parse desired");
+    assert_eq!(after_shutdown["desired"].as_bool(), Some(true));
+
+    fs::remove_file(&desired_path).expect("remove desired file");
+    assert!(
+        !state_file.exists(),
+        "no live serve route exists after clean shutdown"
+    );
+
+    let srv_no_route = spawn_server_with_tailscale_bin(
+        make_config(&data_dir, &lock_dir, false, HostMode::Normal, "inst-no-rt"),
+        None,
+        Some(stub_bin.clone()),
+    )
+    .await
+    .expect("spawn srv without live route");
+    assert!(
+        !desired_path.exists(),
+        "paired session alone without live route ownership must not write desired: true"
+    );
+    assert!(!srv_no_route.tailscale_enabled());
+    srv_no_route.shutdown().await;
+
+    fs::write(&state_file, "443|http://127.0.0.1:49991\n").expect("seed live stale serve route");
+    fs::write(
+        data_dir.join("tailscale-serve-owner.json"),
+        json!({
+            "host": MAGIC_DNS,
+            "serve_port": 443,
+            "path": "/",
+            "ingress_port": 49991,
+            "pid": 999999
+        })
+        .to_string(),
+    )
+    .expect("seed stale owner file");
+
+    let srv_quarantine = spawn_server_with_tailscale_bin(
+        make_config(&data_dir, &lock_dir, false, HostMode::Quarantine, "inst-q"),
+        None,
+        Some(stub_bin.clone()),
+    )
+    .await
+    .expect("spawn quarantine server");
+    assert!(
+        !desired_path.exists(),
+        "quarantine stale cleanup must never migrate desired: true"
+    );
+    assert!(!srv_quarantine.tailscale_enabled());
+    assert!(
+        !state_file.exists(),
+        "quarantine must still clean up stale route"
+    );
+    srv_quarantine.shutdown().await;
+
+    fs::write(&state_file, "443|http://127.0.0.1:49992\n").expect("seed live stale serve route");
+    fs::write(
+        data_dir.join("tailscale-serve-owner.json"),
+        json!({
+            "host": MAGIC_DNS,
+            "serve_port": 443,
+            "path": "/",
+            "ingress_port": 49992,
+            "pid": 999999
+        })
+        .to_string(),
+    )
+    .expect("seed stale owner file");
+
+    let srv_migrated = spawn_server_with_tailscale_bin(
+        make_config(&data_dir, &lock_dir, false, HostMode::Normal, "inst-mig"),
+        None,
+        Some(stub_bin.clone()),
+    )
+    .await
+    .expect("spawn normal server with stale owned route");
+    let ts_port_mig = wait_for_tailscale_enabled(&srv_migrated, Duration::from_secs(5)).await;
+    let migrated_json: Value =
+        serde_json::from_str(&fs::read_to_string(&desired_path).expect("read migrated desired"))
+            .expect("parse migrated desired");
+    assert_eq!(migrated_json["desired"].as_bool(), Some(true));
+    assert_eq!(migrated_json["servePort"].as_u64(), Some(443));
+    let (st, _) = send_http(
+        ts_port_mig,
+        "GET",
+        "/api/snapshot",
+        Some(MAGIC_DNS),
+        Some(MAGIC_ORIGIN),
+        Some(&mobile_token),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st_dis, _) = send_http(
+        srv_migrated.port(),
+        "POST",
+        "/api/network/tailscale/disable",
+        None,
+        None,
+        Some(TEST_TOKEN),
+        Some(&json!({})),
+    )
+    .await;
+    assert_eq!(st_dis, StatusCode::OK);
+    srv_migrated.shutdown().await;
+
+    fs::write(&state_file, "443|http://127.0.0.1:49993\n").expect("seed stale route after disable");
+    fs::write(
+        data_dir.join("tailscale-serve-owner.json"),
+        json!({
+            "host": MAGIC_DNS,
+            "serve_port": 443,
+            "path": "/",
+            "ingress_port": 49993,
+            "pid": 999999
+        })
+        .to_string(),
+    )
+    .expect("seed stale owner after disable");
+    let srv_disabled = spawn_server_with_tailscale_bin(
+        make_config(&data_dir, &lock_dir, false, HostMode::Normal, "inst-dis"),
+        None,
+        Some(stub_bin),
+    )
+    .await
+    .expect("spawn disabled server");
+    let after_dis: Value =
+        serde_json::from_str(&fs::read_to_string(&desired_path).expect("read desired after disable"))
+            .expect("parse desired after disable");
+    assert_eq!(
+        after_dis["desired"].as_bool(),
+        Some(false),
+        "explicit desired: false must never be overwritten by stale route migration"
+    );
+    assert!(!srv_disabled.tailscale_enabled());
+    srv_disabled.shutdown().await;
+
+    let sym_root = temp_dir("desired-symlink-guard");
+    let outside_target = sym_root.join("outside.json");
+    let manager = af_desk_server::tailscale_serve::TailscaleServeManager::with_data_dir(Some(
+        sym_root.join("data"),
+    ));
+    fs::create_dir_all(sym_root.join("data")).expect("mkdir sym data");
+    std::os::unix::fs::symlink(
+        &outside_target,
+        sym_root.join("data").join(TAILSCALE_DESIRED_FILE),
+    )
+    .expect("create dangling symlink");
+    assert!(
+        !manager.ensure_desired_if_absent(443),
+        "dangling symlink at desired path must be rejected"
+    );
+    assert!(!outside_target.exists());
+
+    let dir_root = temp_dir("desired-dir-guard");
+    let dir_data = dir_root.join("data");
+    fs::create_dir_all(dir_data.join(TAILSCALE_DESIRED_FILE)).expect("create blocking dir");
+    let dir_manager = af_desk_server::tailscale_serve::TailscaleServeManager::with_data_dir(Some(
+        dir_data,
+    ));
+    assert!(
+        !dir_manager.ensure_desired_if_absent(443),
+        "blocking directory at desired path must be rejected"
+    );
+
+    let _ = fs::remove_dir_all(&root);
+    let _ = fs::remove_dir_all(&sym_root);
+    let _ = fs::remove_dir_all(&dir_root);
+}
