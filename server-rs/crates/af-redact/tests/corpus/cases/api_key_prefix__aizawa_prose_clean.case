@@ -1,0 +1,6 @@
+kind = api_key_prefix
+expect = clean
+--- input
+aizawa-sensei-was-here
+--- output
+aizawa-sensei-was-here

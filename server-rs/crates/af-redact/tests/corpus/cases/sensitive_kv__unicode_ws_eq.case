@@ -1,0 +1,6 @@
+kind = sensitive_kv
+expect = masked
+--- input
+password = hunter2
+--- output
+password = [REDACTED]

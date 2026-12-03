@@ -1,0 +1,6 @@
+kind = netrc
+expect = clean
+--- input
+Use the machine learning login flow
+--- output
+Use the machine learning login flow

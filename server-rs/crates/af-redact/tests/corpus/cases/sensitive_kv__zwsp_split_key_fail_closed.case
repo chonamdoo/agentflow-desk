@@ -1,0 +1,6 @@
+kind = sensitive_kv
+expect = whole
+--- input
+pass​word=hunter2
+--- output
+[REDACTED]

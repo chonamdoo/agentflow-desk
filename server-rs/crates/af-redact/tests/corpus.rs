@@ -3,7 +3,8 @@ use std::path::{Path, PathBuf};
 
 use af_redact::{
     MarkerStyle, RedactedText, SecretVerdict, inspect_chat_markdown_for_persistence,
-    inspect_text_clean, redact_spans, scan_secret_spans,
+    inspect_json_for_persistence, inspect_text_clean, inspect_text_for_persistence,
+    redact_sensitive_text, redact_sensitive_text_untruncated, redact_spans, scan_secret_spans,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -267,6 +268,7 @@ fn g8a_bearer_span_masking_falls_back_to_whole_marker_when_hidden_bearer_survive
 #[test]
 fn unified_sensitive_key_table_covers_mcp_and_self_improvement_keys_without_id_false_positives() {
     for sensitive in [
+        "key",
         "password",
         "passwd",
         "pwd",
@@ -290,6 +292,10 @@ fn unified_sensitive_key_table_covers_mcp_and_self_improvement_keys_without_id_f
         assert!(
             af_redact::is_sensitive_key(sensitive),
             "expected sensitive key '{sensitive}'"
+        );
+        assert!(
+            af_redact::is_sensitive_json_key(sensitive),
+            "expected sensitive json key '{sensitive}'"
         );
     }
 
@@ -325,4 +331,88 @@ fn unified_sensitive_key_table_covers_mcp_and_self_improvement_keys_without_id_f
     assert!(af_redact::is_sensitive_key_value("PWD", "not_a_path"));
     assert!(af_redact::is_sensitive_key_value("pwd", "/Users/dev/work"));
     assert!(af_redact::is_sensitive_key_value("oldpwd", "/tmp/prev"));
+
+    let key_json = r#"{"key":"k_live_value_1"}"#;
+    assert!(matches!(
+        inspect_text_for_persistence(key_json),
+        SecretVerdict::Sensitive { .. }
+    ));
+    assert!(matches!(
+        inspect_json_for_persistence(key_json),
+        SecretVerdict::Sensitive { .. }
+    ));
+    let key_scan = scan_secret_spans(key_json);
+    assert!(!key_scan.spans.is_empty());
+    let key_rt = RedactedText::redact(key_json);
+    let key_preview = redact_sensitive_text(key_json);
+    let key_untrunc = redact_sensitive_text_untruncated(key_json);
+    for out in [key_rt.as_str(), key_preview.as_str(), key_untrunc.as_str()] {
+        assert!(!out.contains("k_live_value_1"), "leaked in {out}");
+        assert!(out.contains("[REDACTED sha256:"), "missing marker in {out}");
+        assert!(inspect_text_clean(out).is_ok(), "dirty output {out}");
+    }
+
+    let pwd_path_json = r#"{"PWD":"/Users/dev/work"}"#;
+    assert_eq!(
+        inspect_text_for_persistence(pwd_path_json),
+        SecretVerdict::Clean
+    );
+    assert_eq!(
+        inspect_json_for_persistence(pwd_path_json),
+        SecretVerdict::Clean
+    );
+    assert_eq!(redact_sensitive_text(pwd_path_json), pwd_path_json);
+    assert_eq!(RedactedText::redact(pwd_path_json).as_str(), pwd_path_json);
+}
+
+#[test]
+fn p1_parity_holds_for_unicode_whitespace_zwsp_splitting_and_benign_prose() {
+    for dirty in [
+        "password\u{00a0}=\u{00a0}hunter2",
+        "sk-\u{200b}abcdefghijklmnop1234",
+        "pass\u{200b}word=hunter2",
+        r#"{"key":"k_live_value_1"}"#,
+    ] {
+        let scan = scan_secret_spans(dirty);
+        let verdict = inspect_text_for_persistence(dirty);
+        assert!(
+            !scan.spans.is_empty() || scan.fail_closed,
+            "scan_secret_spans missed '{dirty}'"
+        );
+        assert_ne!(
+            verdict,
+            SecretVerdict::Clean,
+            "inspect_text_for_persistence missed '{dirty}'"
+        );
+        let redacted = RedactedText::redact(dirty);
+        assert!(inspect_text_clean(redacted.as_str()).is_ok());
+        assert!(!redacted.as_str().contains("hunter2"));
+        assert!(!redacted.as_str().contains("abcdefghijklmnop1234"));
+        assert!(!redacted.as_str().contains("k_live_value_1"));
+        let preview = redact_sensitive_text_untruncated(dirty);
+        assert!(!preview.contains("hunter2"));
+        assert!(!preview.contains("abcdefghijklmnop1234"));
+        assert!(!preview.contains("k_live_value_1"));
+    }
+
+    for benign in [
+        "the default login password is shown",
+        "Use the machine learning login flow",
+        "npm_config_registry=foo",
+        "aizawa-sensei-was-here",
+        "pypi-uploader-tooling",
+    ] {
+        let scan = scan_secret_spans(benign);
+        assert!(
+            scan.spans.is_empty() && !scan.fail_closed,
+            "false positive in scan_secret_spans on '{benign}': {scan:?}"
+        );
+        assert_eq!(
+            inspect_text_for_persistence(benign),
+            SecretVerdict::Clean,
+            "false positive in inspect_text_for_persistence on '{benign}'"
+        );
+        assert_eq!(RedactedText::redact(benign).as_str(), benign);
+        assert_eq!(redact_sensitive_text_untruncated(benign), benign);
+    }
 }

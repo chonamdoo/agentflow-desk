@@ -121,23 +121,16 @@ pub fn truncate_preview(text: &str, max_chars: usize) -> String {
 }
 
 pub fn is_sensitive_json_key(key: &str) -> bool {
+    if is_sensitive_key(key) {
+        return true;
+    }
     let lower = key.trim().to_ascii_lowercase();
-    lower == "key"
-        || lower == "value"
+    lower == "value"
         || lower == "code"
         || lower == "id"
         || lower.ends_with("_key")
         || lower.ends_with("_code")
         || lower.ends_with("key")
-        || lower.contains("token")
-        || lower.contains("secret")
-        || lower.contains("password")
-        || lower.contains("passwd")
-        || lower.contains("private_key")
-        || lower.contains("authorization")
-        || lower.contains("cookie")
-        || lower.contains("credential")
-        || lower.contains("ticket")
 }
 
 pub fn is_sensitive_header_name(name: &str) -> bool {
@@ -1844,16 +1837,30 @@ fn redact_plain_text_quoted_secrets(text: &str, style: MarkerStyle) -> String {
                 }
                 let val_end = scan_plain_value_end(text, val_start, is_escaped_quote);
                 if val_end > val_start {
-                    out.push_str(&text[i..val_start]);
                     let val_slice = &text[val_start..val_end];
-                    let marker = style.format(val_slice);
-                    if is_escaped_quote {
-                        let _ = write!(out, "\\\"{marker}\\\"");
-                    } else {
-                        let _ = write!(out, "\"{marker}\"");
+                    let unquoted = val_slice
+                        .strip_prefix("\\\"")
+                        .and_then(|s| s.strip_suffix("\\\""))
+                        .or_else(|| {
+                            val_slice
+                                .strip_prefix('"')
+                                .and_then(|s| s.strip_suffix('"'))
+                        })
+                        .unwrap_or(val_slice)
+                        .trim();
+                    let exempt_pwd = matches!(key_decoded.trim(), "PWD" | "OLDPWD")
+                        && !is_sensitive_key_value(&key_decoded, unquoted);
+                    if !exempt_pwd {
+                        out.push_str(&text[i..val_start]);
+                        let marker = style.format(val_slice);
+                        if is_escaped_quote {
+                            let _ = write!(out, "\\\"{marker}\\\"");
+                        } else {
+                            let _ = write!(out, "\"{marker}\"");
+                        }
+                        i = val_end;
+                        continue;
                     }
-                    i = val_end;
-                    continue;
                 }
             }
         }
@@ -1947,7 +1954,13 @@ fn redact_json_value_with_style(val: Value, style: MarkerStyle, depth: usize) ->
                         }
                     }
                 }
-                if is_sensitive_json_key(&k) {
+                let key_sensitive = match &v {
+                    Value::String(s) if matches!(k.trim(), "PWD" | "OLDPWD") => {
+                        is_sensitive_key_value(&k, s.trim())
+                    }
+                    _ => is_sensitive_json_key(&k),
+                };
+                if key_sensitive {
                     if let Value::String(ref s) = v
                         && (s == "[REDACTED]" || is_exact_redacted_marker(s))
                     {
@@ -2049,6 +2062,13 @@ fn redact_plain_segments_with_style(
     if folded != masked
         && (!spans::scan_plain_text_spans(&folded).is_empty()
             || spans::has_encoded_bearer_or_cookie(&folded))
+    {
+        return style.format(text);
+    }
+    let stripped = spans::strip_zero_width_chars(&masked);
+    if stripped.as_ref() != masked
+        && (!spans::scan_plain_text_spans(&stripped).is_empty()
+            || spans::has_encoded_bearer_or_cookie(&stripped))
     {
         return style.format(text);
     }

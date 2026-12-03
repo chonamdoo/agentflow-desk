@@ -1,0 +1,6 @@
+kind = api_key_prefix
+expect = whole
+--- input
+sk-​abcdefghijklmnop1234
+--- output
+[REDACTED]

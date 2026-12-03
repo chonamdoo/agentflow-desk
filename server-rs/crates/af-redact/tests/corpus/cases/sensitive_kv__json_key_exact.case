@@ -1,0 +1,6 @@
+kind = sensitive_kv
+expect = masked
+--- input
+{"key":"k_live_value_1"}
+--- output
+{"key":"[REDACTED]"}

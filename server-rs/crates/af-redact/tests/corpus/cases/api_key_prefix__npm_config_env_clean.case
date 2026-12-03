@@ -1,0 +1,6 @@
+kind = api_key_prefix
+expect = clean
+--- input
+npm_config_registry=foo
+--- output
+npm_config_registry=foo

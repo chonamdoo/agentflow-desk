@@ -98,6 +98,13 @@ fn is_horizontal_secret_ws(ch: char) -> bool {
     is_secret_whitespace(ch) && !is_line_break_char(ch)
 }
 
+pub(crate) fn strip_zero_width_chars(text: &str) -> Cow<'_, str> {
+    if !text.chars().any(is_zero_width_char) {
+        return Cow::Borrowed(text);
+    }
+    Cow::Owned(text.chars().filter(|&c| !is_zero_width_char(c)).collect())
+}
+
 pub(crate) fn fold_whitespace(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut prev_space = false;
@@ -213,7 +220,8 @@ pub fn is_sensitive_key(key: &str) -> bool {
     let norm = lower.replace('-', "_");
     if matches!(
         norm.as_str(),
-        "apikey"
+        "key"
+            | "apikey"
             | "api_key"
             | "accesskey"
             | "access_key"
@@ -410,6 +418,7 @@ fn scan_netrc_spans(text: &str, spans: &mut Vec<SecretSpan>) {
             }
             continue;
         }
+        let was_at_line_start = at_line_start;
         at_line_start = false;
 
         let (tok_start, tok_end, is_marker) = if let Some(mlen) = marker_len_at(text, i) {
@@ -432,11 +441,15 @@ fn scan_netrc_spans(text: &str, spans: &mut Vec<SecretSpan>) {
         let tok = &text[tok_start..tok_end];
 
         match state {
-            NetrcState::Idle => match tok {
-                "machine" => state = NetrcState::ExpectMachineHost,
-                "default" => state = NetrcState::InEntry,
-                _ => {}
-            },
+            NetrcState::Idle => {
+                if was_at_line_start {
+                    match tok {
+                        "machine" => state = NetrcState::ExpectMachineHost,
+                        "default" => state = NetrcState::InEntry,
+                        _ => {}
+                    }
+                }
+            }
             NetrcState::ExpectMachineHost => {
                 state = NetrcState::InEntry;
             }
@@ -643,7 +656,7 @@ fn scan_prefix_and_jwt_spans(text: &str, spans: &mut Vec<SecretSpan>) {
                     continue;
                 }
             }
-            b'A' | b'a' => {
+            b'A' => {
                 if (rest.starts_with(b"AKIA") || rest.starts_with(b"ASIA"))
                     && rest.len() >= 20
                     && rest[4..20]
@@ -659,7 +672,7 @@ fn scan_prefix_and_jwt_spans(text: &str, spans: &mut Vec<SecretSpan>) {
                     i += 20;
                     continue;
                 }
-                if rest.len() >= 4 && rest[..4].eq_ignore_ascii_case(b"aiza") {
+                if rest.starts_with(b"AIza") {
                     let run = prefix_run_len(bytes, i);
                     if run >= 12 {
                         spans.push(SecretSpan {
@@ -672,10 +685,16 @@ fn scan_prefix_and_jwt_spans(text: &str, spans: &mut Vec<SecretSpan>) {
                     }
                 }
             }
-            b'n' | b'N' => {
-                if rest.len() >= 4 && rest[..4].eq_ignore_ascii_case(b"npm_") {
+            b'n' => {
+                if rest.starts_with(b"npm_") {
                     let run = prefix_run_len(bytes, i);
-                    if run >= 12 {
+                    let tail = &bytes[i + 4..i + run];
+                    if run >= 12
+                        && tail.iter().all(u8::is_ascii_alphanumeric)
+                        && tail
+                            .iter()
+                            .any(|c| c.is_ascii_digit() || c.is_ascii_uppercase())
+                    {
                         spans.push(SecretSpan {
                             start: i,
                             end: i + run,
@@ -686,10 +705,15 @@ fn scan_prefix_and_jwt_spans(text: &str, spans: &mut Vec<SecretSpan>) {
                     }
                 }
             }
-            b'p' | b'P' => {
-                if rest.len() >= 5 && rest[..5].eq_ignore_ascii_case(b"pypi-") {
+            b'p' => {
+                if rest.starts_with(b"pypi-") {
                     let run = prefix_run_len(bytes, i);
-                    if run >= 12 {
+                    let tail = &bytes[i + 5..i + run];
+                    if run >= 12
+                        && tail
+                            .iter()
+                            .any(|c| c.is_ascii_digit() || c.is_ascii_uppercase())
+                    {
                         spans.push(SecretSpan {
                             start: i,
                             end: i + run,
@@ -988,8 +1012,12 @@ fn scan_unquoted_eq_kv_spans(text: &str, spans: &mut Vec<SecretSpan>) {
         }
         if bytes[i] == b'=' {
             let mut k_end = i;
-            while k_end > 0 && matches!(bytes[k_end - 1], b' ' | b'\t') {
-                k_end -= 1;
+            while let Some(ch) = text[..k_end].chars().next_back() {
+                if is_horizontal_secret_ws(ch) {
+                    k_end -= ch.len_utf8();
+                } else {
+                    break;
+                }
             }
             let mut k_start = k_end;
             while k_start > 0 {
@@ -1005,8 +1033,12 @@ fn scan_unquoted_eq_kv_spans(text: &str, spans: &mut Vec<SecretSpan>) {
                 let clean_key = raw_key.trim_start_matches('-');
                 if is_sensitive_key(clean_key) {
                     let mut v_start = i + 1;
-                    while v_start < bytes.len() && matches!(bytes[v_start], b' ' | b'\t') {
-                        v_start += 1;
+                    while let Some(ch) = text[v_start..].chars().next() {
+                        if is_horizontal_secret_ws(ch) {
+                            v_start += ch.len_utf8();
+                        } else {
+                            break;
+                        }
                     }
                     if v_start < bytes.len() {
                         let first = bytes[v_start];
@@ -1034,7 +1066,7 @@ fn scan_unquoted_eq_kv_spans(text: &str, spans: &mut Vec<SecretSpan>) {
                                 let Some(ch) = text[end..].chars().next() else {
                                     break;
                                 };
-                                if ch.is_whitespace()
+                                if is_secret_whitespace(ch)
                                     || ch.is_control()
                                     || matches!(
                                         ch,
@@ -1081,8 +1113,12 @@ fn scan_unquoted_colon_kv_spans(text: &str, spans: &mut Vec<SecretSpan>) {
         }
         if bytes[i] == b':' {
             let mut k_end = i;
-            while k_end > 0 && matches!(bytes[k_end - 1], b' ' | b'\t') {
-                k_end -= 1;
+            while let Some(ch) = text[..k_end].chars().next_back() {
+                if is_horizontal_secret_ws(ch) {
+                    k_end -= ch.len_utf8();
+                } else {
+                    break;
+                }
             }
             let mut k_start = k_end;
             while k_start > 0 {
@@ -1094,8 +1130,9 @@ fn scan_unquoted_colon_kv_spans(text: &str, spans: &mut Vec<SecretSpan>) {
                 }
             }
             let valid_before = k_start == 0
-                || bytes[k_start - 1].is_ascii_whitespace()
-                || matches!(bytes[k_start - 1], b',' | b';' | b'{' | b'[' | b'(');
+                || text[..k_start].chars().next_back().is_some_and(|c| {
+                    is_secret_whitespace(c) || matches!(c, ',' | ';' | '{' | '[' | '(')
+                });
             if k_start < k_end && valid_before {
                 let key = &text[k_start..k_end];
                 let mut v_start = i + 1;
@@ -1126,7 +1163,7 @@ fn scan_unquoted_colon_kv_spans(text: &str, spans: &mut Vec<SecretSpan>) {
                             end: span_end,
                             kind: SecretKind::SensitiveKeyValue,
                         });
-                    } else if is_sensitive_key(key) {
+                    } else if !key.eq_ignore_ascii_case("key") && is_sensitive_key(key) {
                         let kind = if is_debug_endpoint_key(key) {
                             SecretKind::DebugEndpoint
                         } else {
@@ -1841,6 +1878,24 @@ fn scan_secret_spans_inner(text: &str, depth: usize) -> SpanScan {
             fail_closed: true,
         };
     }
+    let folded = fold_whitespace(text);
+    if folded != text
+        && (!scan_plain_text_spans(&folded).is_empty() || has_encoded_bearer_or_cookie(&folded))
+    {
+        return SpanScan {
+            spans: Vec::new(),
+            fail_closed: true,
+        };
+    }
+    let stripped = strip_zero_width_chars(text);
+    if stripped.as_ref() != text
+        && (!scan_plain_text_spans(&stripped).is_empty() || has_encoded_bearer_or_cookie(&stripped))
+    {
+        return SpanScan {
+            spans: Vec::new(),
+            fail_closed: true,
+        };
+    }
     SpanScan {
         spans: Vec::new(),
         fail_closed: false,
@@ -1857,13 +1912,6 @@ pub fn redact_spans(text: &str, style: MarkerStyle) -> RedactedText {
         return RedactedText::whole_with_style(text, style);
     }
     if first.spans.is_empty() {
-        let view = fold_whitespace(text);
-        if view != text {
-            let folded_scan = scan_secret_spans(&view);
-            if folded_scan.fail_closed || !folded_scan.spans.is_empty() {
-                return RedactedText::whole_with_style(text, style);
-            }
-        }
         return RedactedText::from_masked(text.to_string());
     }
     let masked = apply_markers(text, &first.spans, style);
@@ -1875,6 +1923,13 @@ pub fn redact_spans(text: &str, style: MarkerStyle) -> RedactedText {
     if view != masked {
         let recheck_folded = scan_secret_spans(&view);
         if recheck_folded.fail_closed || !recheck_folded.spans.is_empty() {
+            return RedactedText::whole_with_style(text, style);
+        }
+    }
+    let stripped = strip_zero_width_chars(&masked);
+    if stripped.as_ref() != masked {
+        let recheck_stripped = scan_secret_spans(&stripped);
+        if recheck_stripped.fail_closed || !recheck_stripped.spans.is_empty() {
             return RedactedText::whole_with_style(text, style);
         }
     }
@@ -1902,6 +1957,15 @@ pub(crate) fn verdict_from_plain_text_scan(text: &str) -> SecretVerdict {
     if folded != text {
         let folded_spans = scan_plain_text_spans(&folded);
         if let Some(first) = folded_spans.first() {
+            return SecretVerdict::Sensitive {
+                reason: first.kind.reason(),
+            };
+        }
+    }
+    let stripped = strip_zero_width_chars(text);
+    if stripped.as_ref() != text {
+        let stripped_spans = scan_plain_text_spans(&stripped);
+        if let Some(first) = stripped_spans.first() {
             return SecretVerdict::Sensitive {
                 reason: first.kind.reason(),
             };
