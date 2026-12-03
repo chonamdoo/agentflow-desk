@@ -68,7 +68,7 @@ impl Drop for TempDir {
 fn mcp_search_skills_ranks_by_stacks_and_records_server_side_receipts() {
     let dir = TempDir::new("mcp-receipts");
     let log_path = dir.root.join("receipts.jsonl");
-    let wire = SkillsWireState::from_embedded_with_mode(None, ProtocolMode::Unified)
+    let wire = SkillsWireState::from_embedded(None)
         .expect("wire")
         .with_receipt_log(log_path.clone());
 
@@ -149,7 +149,7 @@ fn mcp_search_skills_ranks_by_stacks_and_records_server_side_receipts() {
 
 #[test]
 fn mcp_search_skills_rejects_invalid_arguments_fail_closed() {
-    let wire = SkillsWireState::from_embedded_with_mode(None, ProtocolMode::Unified).expect("wire");
+    let wire = SkillsWireState::from_embedded(None).expect("wire");
     let bad_calls = [
         json!({"unknown": 1}),
         json!({"query": 123}),
@@ -320,7 +320,7 @@ fn discovery_receipts_do_not_satisfy_verify_while_mcp_load_receipts_match_host_t
     ws.write("app/src/test/MainTest.kt", "@Test\nfun ok() {}\n");
 
     let log_path = ws.root.join("mcp-receipts.jsonl");
-    let wire = SkillsWireState::from_embedded_with_mode(None, ProtocolMode::Unified)
+    let wire = SkillsWireState::from_embedded(None)
         .expect("wire")
         .with_receipt_log(log_path.clone());
 
@@ -405,7 +405,7 @@ fn receipt_log_refuses_symlinked_target_and_symlinked_ancestor() {
 
     let linked_file = ws.root.join("linked.jsonl");
     symlink(&outside, &linked_file).expect("symlink file");
-    let wire_file = SkillsWireState::from_embedded_with_mode(None, ProtocolMode::Unified)
+    let wire_file = SkillsWireState::from_embedded(None)
         .expect("wire")
         .with_receipt_log(linked_file.clone());
     let _ = wire_file.dispatch_request(&json!({
@@ -421,7 +421,7 @@ fn receipt_log_refuses_symlinked_target_and_symlinked_ancestor() {
     fs::create_dir_all(&real_dir).expect("real_dir");
     let linked_dir = ws.root.join("linked_dir");
     symlink(&real_dir, &linked_dir).expect("symlink dir");
-    let wire_dir = SkillsWireState::from_embedded_with_mode(None, ProtocolMode::Unified)
+    let wire_dir = SkillsWireState::from_embedded(None)
         .expect("wire")
         .with_receipt_log(linked_dir.join("sub/receipts.jsonl"));
     let _ = wire_dir.dispatch_request(&json!({
@@ -590,8 +590,13 @@ fn legacy_search_skills_receipts_skip_cleanly_and_store_mode_emits_canonical_tre
     let entry = catalog.entries()[0];
     assert_eq!(entry.tree_digest, expected_tree_digest);
 
-    let wire = SkillsWireState::from_store(&store_dir, "stable", None, ProtocolMode::Unified)
-        .expect("store wire");
+    let wire = SkillsWireState::from_store(
+        &store_dir,
+        "stable",
+        None,
+        ProtocolMode::compile_default(),
+    )
+    .expect("store wire");
     let _ = wire
         .dispatch_request(&json!({
             "jsonrpc": "2.0",
