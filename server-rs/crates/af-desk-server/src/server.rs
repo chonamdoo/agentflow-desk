@@ -220,6 +220,14 @@ impl ServerState {
                 let opened = DeskDb::open(&db_path, migrations_dir.as_deref())?;
                 if config.legacy_upstream.is_none() {
                     let _ = opened.reconcile_orphaned_bot_messages_on_boot()?;
+                    if config.host_mode == HostMode::Normal
+                        && let Err(err) = crate::routes_batch3::bots_platform::backfill_default_bot_skills_on_boot(
+                            &opened,
+                            dir,
+                        )
+                    {
+                        eprintln!("Default bot skill backfill warning: {err}");
+                    }
                 }
                 (Some(Arc::new(opened)), Some(dir.clone()))
             }

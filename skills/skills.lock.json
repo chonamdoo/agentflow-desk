@@ -931,6 +931,42 @@
       ]
     },
     {
+      "id": "deep-research",
+      "tier": "desk",
+      "releases": [
+        {
+          "version": "1.0.0",
+          "source": {
+            "path": "skills/desk/deep-research/1.0.0",
+            "baseCommit": "0e676e9a84ef72bde743d662d7fd472c4956472c"
+          },
+          "files": [
+            {
+              "relPath": "SKILL.md",
+              "sha256": "fb09e8786692e2da6848af0f3e90035d2467386d3287bc20cd6ac7f232dc92c1",
+              "bytes": 2175
+            }
+          ],
+          "tree": {
+            "algo": "desk-tree-v1",
+            "sha256": "42dd3912642f35f628993a1ee813ce0a738d0354b8f0a04554e0e7abaaf567a5"
+          },
+          "body": {
+            "algo": "desk-body-v1",
+            "sha256": "c00c1ccfe7059e6fd6b77d86c06485f15d37c01753d25426b9e47d99825a2cbf",
+            "bytes": 1793
+          },
+          "toolPolicy": [],
+          "license": "Apache-2.0",
+          "provenance": {
+            "origin": "google-gemini-demolab",
+            "upstream": "https://github.com/google-gemini/demolab/blob/main/skills/deep-research/SKILL.md"
+          },
+          "revoked": false
+        }
+      ]
+    },
+    {
       "id": "diagnosing-bugs",
       "tier": "desk",
       "releases": [

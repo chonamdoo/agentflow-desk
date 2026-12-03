@@ -263,11 +263,11 @@ const PRESET_DEEP_DRILL_HELPER: [RoomPresetBotTemplate; 1] = [RoomPresetBotTempl
 
 const PRESET_NEW_BIZ_MEMBERS: [RoomPresetBotTemplate; 3] = [
     RoomPresetBotTemplate {
-        slug_base: "market-research",
+        slug_base: MARKET_RESEARCH_SLUG,
         display_name: "시장조사 봇",
         harness_profile: RoomPresetHarnessProfile::ReasoningOrPrimary,
         role: "시장·경쟁 분석",
-        instructions: "경쟁 제품 3~5개, 가격·불만 리뷰, 출처 URL을 정리합니다. 심층 검증이 필요하면 @딥드릴에게 위임하세요.",
+        instructions: MARKET_RESEARCH_DEFAULT_INSTRUCTIONS,
         execution_mode: BotExecutionMode::SinglePass.as_str(),
     },
     RoomPresetBotTemplate {
@@ -3512,6 +3512,12 @@ impl AddBotModal {
                     .child(self.render_quick_preset(
                         UI_DESIGN_PRESET_INDEX,
                         &BOT_QUICK_PRESETS[UI_DESIGN_PRESET_INDEX],
+                        palette,
+                        cx,
+                    ))
+                    .child(self.render_quick_preset(
+                        MARKET_RESEARCH_PRESET_INDEX,
+                        &BOT_QUICK_PRESETS[MARKET_RESEARCH_PRESET_INDEX],
                         palette,
                         cx,
                     ))
@@ -7617,7 +7623,7 @@ mod tests {
 
     #[test]
     fn quick_presets_populate_korean_fields_and_valid_slugs() {
-        assert_eq!(BOT_QUICK_PRESETS.len(), 10);
+        assert_eq!(BOT_QUICK_PRESETS.len(), 11);
         for (idx, preset) in BOT_QUICK_PRESETS.iter().enumerate() {
             let mut state = AddBotModalState::default();
             state.apply_preset(idx);
@@ -8206,9 +8212,9 @@ mod tests {
         use std::collections::HashSet;
 
         assert_eq!(PickerCategory::TEMPLATE_GROUPS.len(), 6);
-        assert_eq!(BOT_TEMPLATES.len(), 26);
+        assert_eq!(BOT_TEMPLATES.len(), 27);
 
-        let expected_curated: [(&str, PickerCategory, Option<bool>); 26] = [
+        let expected_curated: [(&str, PickerCategory, Option<bool>); 27] = [
             ("PR 리뷰", PickerCategory::Coding, None),
             ("버그 조사", PickerCategory::Coding, None),
             ("의존성 업데이트", PickerCategory::Coding, None),
@@ -8229,6 +8235,7 @@ mod tests {
             ("스펙 초안 작성", PickerCategory::PlanningDocs, None),
             ("백로그 정리", PickerCategory::PlanningDocs, None),
             ("UI 디자인", PickerCategory::PlanningDocs, Some(false)),
+            ("시장조사", PickerCategory::PlanningDocs, Some(false)),
             ("장애 기록", PickerCategory::Ops, None),
             ("온콜 인수인계", PickerCategory::Ops, Some(true)),
             ("답장할 항목", PickerCategory::Personal, None),
@@ -8293,6 +8300,11 @@ mod tests {
             BOT_QUICK_PRESETS
                 .iter()
                 .any(|p| p.slug_base == QA_VERIFIER_SLUG && p.display_name == "QA 검증")
+        );
+        assert!(
+            BOT_QUICK_PRESETS
+                .iter()
+                .any(|p| p.slug_base == MARKET_RESEARCH_SLUG && p.display_name == "시장조사")
         );
         let mut preset_slugs = HashSet::new();
         for preset in BOT_QUICK_PRESETS {
@@ -8620,5 +8632,90 @@ mod tests {
         edit_state.remove_subagent_slot(1);
         edit_state.remove_subagent_slot(0);
         assert!(edit_state.build_patch_request().is_err());
+    }
+
+    #[test]
+    fn market_research_preset_and_template_populate_deep_research_fields_and_unique_aliases() {
+        use std::collections::HashSet;
+
+        let mut state = AddBotModalState::default();
+        state.apply_preset(MARKET_RESEARCH_PRESET_INDEX);
+        let preset_req = state.build_request().expect("market research preset");
+        assert_eq!(preset_req.display_name, "시장조사");
+        assert_eq!(preset_req.slug, MARKET_RESEARCH_SLUG);
+        assert_eq!(
+            preset_req.origin_template_id.as_deref(),
+            Some(MARKET_RESEARCH_SLUG)
+        );
+        assert_eq!(preset_req.execution_mode.as_deref(), Some("single_pass"));
+        assert!(is_valid_server_slug(&preset_req.slug));
+
+        let instructions = preset_req
+            .instructions_md
+            .as_deref()
+            .expect("market research default instructions");
+        for required_phrase in [
+            "desk/deep-research",
+            "병렬",
+            "1차 출처",
+            "출처 URL",
+            "경쟁 제품",
+            "2문장",
+            "Unresolved",
+            "@딥드릴",
+        ] {
+            assert!(
+                instructions.contains(required_phrase),
+                "Market research instructions missing '{required_phrase}'"
+            );
+        }
+
+        let mkt_tpl = BOT_TEMPLATES
+            .iter()
+            .find(|t| t.id == MARKET_RESEARCH_SLUG)
+            .expect("market-research template");
+        assert_eq!(mkt_tpl.category, PickerCategory::PlanningDocs);
+        assert_eq!(mkt_tpl.default_instructions, MARKET_RESEARCH_DEFAULT_INSTRUCTIONS);
+        assert!(mkt_tpl.bundle_items.iter().any(|item| {
+            item.detail == "deep-research" && item.status == BundleItemStatus::Included
+        }));
+
+        let mut alias_set = HashSet::new();
+        for tpl in BOT_TEMPLATES {
+            for alias in tpl.aliases {
+                assert!(
+                    alias_set.insert(*alias),
+                    "duplicate template alias '{alias}' on {}",
+                    tpl.id
+                );
+            }
+        }
+
+        state.set_existing_bots(vec![picker_bot(
+            "b-mkt-1",
+            MARKET_RESEARCH_SLUG,
+            "시장조사",
+            "active",
+        )]);
+        assert_eq!(
+            state.matching_existing_bot(mkt_tpl).map(|b| b.bot_id.as_str()),
+            Some("b-mkt-1")
+        );
+        state.apply_template(mkt_tpl);
+        let second_req = state.build_request().expect("second market research bot");
+        assert_eq!(second_req.display_name, "시장조사 2");
+        assert_eq!(second_req.slug, "market-research-2");
+        assert_eq!(
+            second_req.instructions_md.as_deref(),
+            Some(MARKET_RESEARCH_DEFAULT_INSTRUCTIONS)
+        );
+        assert_eq!(
+            PRESET_NEW_BIZ_MEMBERS[0].slug_base,
+            MARKET_RESEARCH_SLUG
+        );
+        assert_eq!(
+            PRESET_NEW_BIZ_MEMBERS[0].instructions,
+            MARKET_RESEARCH_DEFAULT_INSTRUCTIONS
+        );
     }
 }

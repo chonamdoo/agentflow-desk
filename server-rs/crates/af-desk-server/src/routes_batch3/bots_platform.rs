@@ -45,6 +45,95 @@ use crate::routes_batch4::sync_db_events_and_notify;
 use crate::routes_wave0::{json_error_opts, json_response_opts};
 
 const FORBIDDEN_SKILL_PATH_SEGMENTS: &[&str] = &[".git", ".agent-flow", "agent-flow"];
+const DEEP_RESEARCH_SKILL_ID: &str = "deep-research";
+const DEEP_RESEARCH_SKILL_VERSION: &str = "1.0.0";
+
+pub fn is_market_research_bot(slug: &str, origin_template_id: Option<&str>) -> bool {
+    let template_match = origin_template_id
+        .map(str::trim)
+        .is_some_and(|tpl| tpl == "market-research" || tpl == "market_research");
+    let normalized_slug = slug.trim();
+    template_match
+        || normalized_slug == "market-research"
+        || normalized_slug.starts_with("market-research-")
+}
+
+pub fn ensure_default_skills_for_bot(
+    db: &af_desk_db::DeskDb,
+    bots_root: &Path,
+    bot_id: &str,
+    slug: &str,
+    origin_template_id: Option<&str>,
+) -> Result<bool, String> {
+    if !is_market_research_bot(slug, origin_template_id) {
+        return Ok(false);
+    }
+    let releases = af_skill_bundle::registry::reviewed_releases().map_err(|e| e.to_string())?;
+    let Some(release) = releases
+        .iter()
+        .find(|r| r.id == DEEP_RESEARCH_SKILL_ID && r.release.version == DEEP_RESEARCH_SKILL_VERSION)
+    else {
+        return Ok(false);
+    };
+    if release.release.revoked {
+        return Ok(false);
+    }
+    let existing = db.list_bot_skills(bot_id).map_err(|e| e.to_string())?;
+    let already_installed = existing.iter().any(|skill| {
+        skill
+            .get("skillId")
+            .and_then(Value::as_str)
+            .is_some_and(|id| id == DEEP_RESEARCH_SKILL_ID)
+    });
+    if already_installed {
+        return Ok(false);
+    }
+    db.install_bot_skill_release(
+        bot_id,
+        bots_root,
+        DEEP_RESEARCH_SKILL_ID,
+        DEEP_RESEARCH_SKILL_VERSION,
+        &release.release.tree.sha256,
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(true)
+}
+
+pub fn backfill_default_bot_skills_on_boot(
+    db: &af_desk_db::DeskDb,
+    data_dir: &Path,
+) -> Result<usize, String> {
+    let (estop_active, _) = db.get_estop().map_err(|e| e.to_string())?;
+    if estop_active {
+        return Ok(0);
+    }
+    let bots = db.list_bots().map_err(|e| e.to_string())?;
+    let canon_root = fs::canonicalize(data_dir).unwrap_or_else(|_| data_dir.to_path_buf());
+    let bots_root = canon_root.join("bots");
+    let mut equipped = 0usize;
+    for bot in &bots {
+        let state = bot
+            .get("state")
+            .and_then(Value::as_str)
+            .unwrap_or("active");
+        if state.eq_ignore_ascii_case("archived") {
+            continue;
+        }
+        let Some(bot_id) = bot.get("botId").and_then(Value::as_str) else {
+            continue;
+        };
+        let slug = bot.get("slug").and_then(Value::as_str).unwrap_or("");
+        let origin_template_id = bot.get("originTemplateId").and_then(Value::as_str);
+        match ensure_default_skills_for_bot(db, &bots_root, bot_id, slug, origin_template_id) {
+            Ok(true) => equipped += 1,
+            Ok(false) => {}
+            Err(err) => {
+                eprintln!("Default bot skill backfill warning for bot {bot_id}: {err}");
+            }
+        }
+    }
+    Ok(equipped)
+}
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -1610,7 +1699,27 @@ pub async fn handle(
                 Ok(v) => v,
                 Err(r) => return Some(*r),
             };
-            let res = run_db(ctx.db, move |db| db.create_bot(&body)).await;
+            let bots_root = desk_storage_root(ctx)
+                .map(|(_, canon)| canon.join("bots"))
+                .unwrap_or_else(|_| ctx.db.data_dir().unwrap_or(ctx.data_dir).join("bots"));
+            let res = run_db(ctx.db, move |db| {
+                let bot = db.create_bot(&body)?;
+                if let Some(bot_id) = bot.get("botId").and_then(Value::as_str) {
+                    let slug = bot.get("slug").and_then(Value::as_str).unwrap_or("");
+                    let origin_template_id = bot.get("originTemplateId").and_then(Value::as_str);
+                    if let Err(err) = ensure_default_skills_for_bot(
+                        db,
+                        &bots_root,
+                        bot_id,
+                        slug,
+                        origin_template_id,
+                    ) {
+                        eprintln!("Default skill auto-equip warning for bot {bot_id}: {err}");
+                    }
+                }
+                Ok(bot)
+            })
+            .await;
             return Some(match res {
                 Ok(bot) => json_response_opts(
                     StatusCode::CREATED,

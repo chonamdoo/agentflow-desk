@@ -11,6 +11,24 @@ pub const UI_DESIGN_PRESET_INDEX: usize = 8;
 
 pub const QA_VERIFIER_SLUG: &str = "app-qa-verifier";
 
+pub const MARKET_RESEARCH_SLUG: &str = "market-research";
+
+pub const MARKET_RESEARCH_PRESET_INDEX: usize = 10;
+
+pub const MARKET_RESEARCH_DEFAULT_INSTRUCTIONS: &str = concat!(
+    "시장·경쟁 분석 전담 봇으로서 `desk/deep-research` 다각도 병렬 조사 절차에 따라 근거 중심 리포트를 작성하세요.\n\n",
+    "1. 범위 확정과 병렬 조사 분해\n",
+    "- 질문이 모호할 때만 범위를 짧게 확인하고, 넓은 시장 주제는 겹치지 않는 3~5개 세부 축(시장 규모·성장률, 경쟁 제품 3~5개, 가격·과금 모델, 사용자 불만 리뷰, 진입 장벽)으로 나누어 병렬로 조사합니다.\n\n",
+    "2. 1차 출처 검증과 클릭 가능한 출처 URL\n",
+    "- 검색 요약문만 옮기지 말고 공식 가격표, 공식 문서, 공시·통계, 실제 사용자 리뷰 등 1차 출처에서 직접 확인한 사실과 수치만 기록합니다.\n",
+    "- 핵심 수치와 비교 항목 옆에는 클릭 가능한 출처 URL을 함께 남기고, 확인된 사실·추정치·미확인 항목을 분명히 구분합니다.\n\n",
+    "3. 경쟁 제품·가격·불만 리뷰 비교\n",
+    "- 경쟁 제품 3~5개의 핵심 기능, 요금제, 반복되는 사용자 불만과 이탈 이유를 한눈에 비교할 수 있게 정리합니다.\n\n",
+    "4. 보고 형식과 심화 검증 위임\n",
+    "- 보고서 맨 앞에 핵심 결론을 2문장으로 먼저 요약하고, 출처 간 수치 충돌이나 확인되지 않은 자료가 있으면 끝에 `미해결 충돌(Unresolved)` 항목으로 분리해 남깁니다.\n",
+    "- 더 깊은 1차 자료 추적이나 반론 검증이 필요하면 `@딥드릴`에게 맥락과 확인 질문을 넘겨 후속 조사를 요청하세요."
+);
+
 pub const QA_VERIFIER_DEFAULT_INSTRUCTIONS: &str = concat!(
     "로컬 브라우저, Android 에뮬레이터, iOS 시뮬레이터에서 실제 화면을 관찰하고 증거 기반 QA를 수행하세요.\n\n",
     "1. PR이 아직 없는 작업에서도 로컬 웹 브라우저와 연결된 Android·iOS 시뮬레이터의 기기 목록·부팅·화면 캡처로 바로 화면을 점검할 수 있습니다.\n",
@@ -67,6 +85,14 @@ const QA_VERIFIER_PRESET: BotQuickPreset = BotQuickPreset {
     execution_mode: BotExecutionMode::SinglePass.as_str(),
 };
 
+const MARKET_RESEARCH_PRESET: BotQuickPreset = BotQuickPreset {
+    slug_base: MARKET_RESEARCH_SLUG,
+    display_name: "시장조사",
+    role: "경쟁 제품·가격·리뷰와 1차 출처 URL을 다각도 병렬 조사로 정리합니다.",
+    default_instructions: MARKET_RESEARCH_DEFAULT_INSTRUCTIONS,
+    execution_mode: BotExecutionMode::SinglePass.as_str(),
+};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BotQuickPreset {
     pub slug_base: &'static str,
@@ -76,7 +102,7 @@ pub struct BotQuickPreset {
     pub execution_mode: &'static str,
 }
 
-pub const BOT_QUICK_PRESETS: [BotQuickPreset; 10] = [
+pub const BOT_QUICK_PRESETS: [BotQuickPreset; 11] = [
     DEEP_DRILL_PRESET,
     BotQuickPreset {
         slug_base: "coding-lead",
@@ -129,6 +155,7 @@ pub const BOT_QUICK_PRESETS: [BotQuickPreset; 10] = [
     },
     UI_DESIGN_PRESET,
     QA_VERIFIER_PRESET,
+    MARKET_RESEARCH_PRESET,
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -238,7 +265,7 @@ pub struct BotTemplateItem {
     pub bundle_items: &'static [TemplateBundleItem],
 }
 
-pub const BOT_TEMPLATES: [BotTemplateItem; 26] = [
+pub const BOT_TEMPLATES: [BotTemplateItem; 27] = [
     BotTemplateItem {
         id: "pr_review",
         aliases: &["coding_coordinator", "pr-review"],
@@ -689,6 +716,36 @@ pub const BOT_TEMPLATES: [BotTemplateItem; 26] = [
             TemplateBundleItem {
                 title: "AgentFlow 인라인·패널 미리보기",
                 detail: "brief-preview.html",
+                status: BundleItemStatus::Included,
+            },
+        ],
+    },
+    BotTemplateItem {
+        id: MARKET_RESEARCH_SLUG,
+        aliases: &[
+            "market-research",
+            "market_research",
+            "deep-research",
+            "시장조사",
+            "시장 조사",
+        ],
+        category: PickerCategory::PlanningDocs,
+        title: "시장조사",
+        role: "경쟁 제품·가격·리뷰와 1차 출처 URL을 다각도 병렬 조사로 정리합니다.",
+        summary: "`desk/deep-research` 병렬 조사 절차로 시장 규모, 경쟁 제품 3~5개, 가격·불만 리뷰를 1차 출처 URL과 함께 비교 정리합니다. 핵심 결론 2문장 요약과 미해결 충돌 항목을 분리해 보고하며 필요 시 @딥드릴에 심화 검증을 넘깁니다.",
+        default_instructions: MARKET_RESEARCH_DEFAULT_INSTRUCTIONS,
+        sample_message: "경쟁 제품 4개의 요금제와 최근 6개월 사용자 불만 리뷰를 1차 출처 URL과 함께 비교했습니다. 핵심 결론 2문장 요약과 미해결 충돌 1건을 함께 정리했습니다.",
+        sample_note: "1차 출처가 확인된 수치만 기록하고, 확인되지 않은 항목은 미해결 충돌로 분리합니다.",
+        needs_setup: false,
+        bundle_items: &[
+            TemplateBundleItem {
+                title: "심층 리서치 (Deep Research)",
+                detail: "deep-research",
+                status: BundleItemStatus::Included,
+            },
+            TemplateBundleItem {
+                title: "질문할 때만 시작",
+                detail: "첫 대화에서 시작",
                 status: BundleItemStatus::Included,
             },
         ],
