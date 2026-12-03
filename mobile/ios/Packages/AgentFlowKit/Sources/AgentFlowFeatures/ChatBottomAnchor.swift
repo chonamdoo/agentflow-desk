@@ -7,6 +7,10 @@ struct ChatScrollFollow {
         followsLatest = distanceFromBottom <= 2
     }
 
+    mutating func snapToLatest() {
+        followsLatest = true
+    }
+
     func shouldFollow(isInteracting: Bool) -> Bool {
         followsLatest && !isInteracting
     }
@@ -14,13 +18,31 @@ struct ChatScrollFollow {
 
 #if os(iOS)
 struct ChatBottomAnchor: UIViewRepresentable {
-    func makeUIView(context: Context) -> AnchorView { AnchorView() }
-    func updateUIView(_ uiView: AnchorView, context: Context) {}
+    var snapToBottomToken: Int = 0
+
+    func makeUIView(context: Context) -> AnchorView {
+        let view = AnchorView()
+        view.lastSnapToken = snapToBottomToken
+        return view
+    }
+
+    func updateUIView(_ uiView: AnchorView, context: Context) {
+        if uiView.lastSnapToken != snapToBottomToken {
+            uiView.lastSnapToken = snapToBottomToken
+            uiView.snapToBottom()
+        }
+    }
 
     final class AnchorView: UIView {
         private weak var scroll: UIScrollView?
         private var observations: [NSKeyValueObservation] = []
         private var follow = ChatScrollFollow()
+        var lastSnapToken = 0
+
+        func snapToBottom() {
+            follow.snapToLatest()
+            adjustAfterLayout()
+        }
 
         override func didMoveToWindow() {
             super.didMoveToWindow()

@@ -104,6 +104,8 @@ public struct ProjectSessionView: View {
                     messageCard(message, palette: palette)
                 }
 
+                let isTurnInFlight = state.isTurnInFlight
+                    || (state.session == nil && cachedSession?.isActiveTurn == true)
                 if state.isSending {
                     let uploadLabel = state.sendingAttachmentCount > 0
                         ? "파일 전송 중… (\(state.sendingAttachmentCount)개)"
@@ -117,9 +119,12 @@ public struct ProjectSessionView: View {
                     .padding(AgentFlowSpace.u3)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .agentFlowCard()
-                } else if session?.isActiveTurn == true || (state.liveProgressLabel?.isEmpty == false) {
+                } else if isTurnInFlight {
                     TimelineView(.periodic(from: .now, by: 1.0)) { context in
-                        let start = state.messages.last?.createdAt ?? Date()
+                        let fallbackStart = state.messages.last?.role == .user
+                            ? state.messages.last?.createdAt
+                            : nil
+                        let start = state.turnStartedAt ?? fallbackStart ?? context.date
                         let secs = max(0, Int(context.date.timeIntervalSince(start)))
                         let elapsed = secs < 60 ? "\(secs)초" : "\(secs / 60)분 \(secs % 60)초"
                         let baseLabel = state.liveProgressLabel?.isEmpty == false
@@ -141,11 +146,11 @@ public struct ProjectSessionView: View {
             .padding(.top, AgentFlowSpace.u3)
             .padding(.bottom, AgentFlowSpace.u4)
             #if os(iOS)
-            .background(ChatBottomAnchor())
+            .background(ChatBottomAnchor(snapToBottomToken: state.nextSendToken))
             #endif
         }
         .refreshable {
-            store.send(.refresh)
+            store.send(.forceRefresh)
         }
         .scrollDismissesKeyboard(.immediately)
         .screenBackground(palette)
@@ -159,7 +164,10 @@ public struct ProjectSessionView: View {
         .onAppear {
             store.send(.open(sessionId: sessionId, projectName: projectName, cachedSession: cachedSession))
         }
-        .task(id: "\(sessionId)-\(scenePhase == .active)") {
+        .onChange(of: scenePhase) { oldPhase, newPhase in
+            Self.handleScenePhaseChange(from: oldPhase, to: newPhase, store: store)
+        }
+        .task(id: "\(sessionId)-\(scenePhase == .active)-\(state.isTurnInFlight || (state.session == nil && cachedSession?.isActiveTurn == true))") {
             guard scenePhase == .active else { return }
             await Self.runSyncLoop(
                 sessionId: sessionId,
@@ -171,13 +179,33 @@ public struct ProjectSessionView: View {
             guard scenePhase == .active, let realtimeClient else { return }
             for await event in realtimeClient.streamSessionEvents(sessionId: sessionId) {
                 if Task.isCancelled { break }
-                switch event {
-                case .progress(_, let label):
-                    store.send(.realtimeProgress(label: label))
-                case .terminal:
-                    store.send(.realtimeTerminal)
-                }
+                Self.handleRealtimeEvent(event, store: store)
             }
+        }
+    }
+
+    @MainActor
+    public static func handleScenePhaseChange(
+        from oldPhase: ScenePhase,
+        to newPhase: ScenePhase,
+        store: ProjectSessionStore
+    ) {
+        guard newPhase == .active, oldPhase != .active else { return }
+        store.send(.forceRefresh)
+    }
+
+    @MainActor
+    public static func handleRealtimeEvent(
+        _ event: DeskSessionEvent,
+        store: ProjectSessionStore
+    ) {
+        switch event {
+        case .progress(_, let turnId, let label):
+            store.send(.realtimeProgress(turnId: turnId, label: label))
+        case .terminal(_, let turnId):
+            store.send(.realtimeTerminal(turnId: turnId))
+        case .resync:
+            store.send(.realtimeResync)
         }
     }
 
@@ -193,8 +221,10 @@ public struct ProjectSessionView: View {
     ) async {
         var activePolls = 0
         while !Task.isCancelled {
-            let currentSession = store.state.sessionId == sessionId ? (store.state.session ?? cachedSession) : cachedSession
-            let isActiveTurn = currentSession?.isActiveTurn == true
+            let matchesSession = store.state.sessionId == sessionId
+            let currentSession = matchesSession ? (store.state.session ?? cachedSession) : cachedSession
+            let isActiveTurn = (currentSession?.isActiveTurn == true)
+                || (matchesSession && store.state.isTurnInFlight)
             let step = policy.nextStep(isActiveTurn: isActiveTurn, activePolls: activePolls)
             activePolls = step.nextActivePolls
             do {
@@ -203,6 +233,7 @@ public struct ProjectSessionView: View {
                 break
             }
             if Task.isCancelled { break }
+            if store.state.sessionId.isEmpty { continue }
             guard store.state.sessionId == sessionId else { break }
             if !store.state.isLoading && !store.state.isFetching {
                 store.send(.refresh)

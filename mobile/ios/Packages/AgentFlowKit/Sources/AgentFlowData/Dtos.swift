@@ -1606,7 +1606,17 @@ extension DtoMapper {
         )
         let session = mapProjectSession(sessionDto)
         let messages = (dto.items ?? [])
-            .sorted { ($0.position ?? 0) < ($1.position ?? 0) }
+            .sorted { lhs, rhs in
+                let lp = lhs.position ?? 0
+                let rp = rhs.position ?? 0
+                if lp != rp { return lp < rp }
+                let ld = lhs.createdAt?.date ?? lhs.updatedAt?.date ?? .distantPast
+                let rd = rhs.createdAt?.date ?? rhs.updatedAt?.date ?? .distantPast
+                if ld != rd { return ld < rd }
+                let lid = lhs.item?.objectValue?["id"]?.stringValue ?? "\(lhs.turnId ?? "")-\(lp)"
+                let rid = rhs.item?.objectValue?["id"]?.stringValue ?? "\(rhs.turnId ?? "")-\(rp)"
+                return lid < rid
+            }
             .compactMap(mapSessionItem)
         return ProjectSessionDetail(session: session, messages: messages)
     }
@@ -1682,7 +1692,8 @@ extension DtoMapper {
         case "assistant_message", "agent_message":
             let text = [
                 obj["text"]?.stringValue,
-                obj["content"]?.stringValue
+                obj["content"]?.stringValue,
+                obj["output"]?.objectValue?["text"]?.stringValue
             ]
                 .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
                 .first { !$0.isEmpty }

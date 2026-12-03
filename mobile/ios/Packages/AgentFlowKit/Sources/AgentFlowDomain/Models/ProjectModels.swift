@@ -36,9 +36,31 @@ public struct ProjectSessionSummary: Identifiable, Codable, Sendable, Equatable,
         self.linkedCardState = linkedCardState
     }
 
-    public var isActiveTurn: Bool {
-        let normalized = status.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    public static func isActiveTurnStatus(_ rawStatus: String?) -> Bool {
+        guard let normalized = rawStatus?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() else {
+            return false
+        }
         return normalized == "running" || normalized == "starting" || normalized == "queued"
+    }
+
+    public static func isTerminalTurnStatus(_ rawStatus: String?) -> Bool {
+        guard let normalized = rawStatus?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() else {
+            return false
+        }
+        switch normalized {
+        case "completed", "done", "failed", "error", "stopped", "interrupted":
+            return true
+        default:
+            return false
+        }
+    }
+
+    public var isActiveTurn: Bool {
+        Self.isActiveTurnStatus(status)
+    }
+
+    public var isTerminalStatus: Bool {
+        Self.isTerminalTurnStatus(status)
     }
 
     public var statusLabelKo: String {

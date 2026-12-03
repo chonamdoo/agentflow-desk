@@ -546,27 +546,10 @@ public final class AppStores {
             }
         }
 
-        self.projectSession = ProjectSessionStore(initialState: ProjectSessionState(), reducer: ProjectSessionReducer()) { effect, dispatch in
-            Task {
-                switch effect {
-                case .fetchSession(let sessionId, let generation):
-                    do {
-                        dispatch(.loaded(try await projectRepo.fetchSessionDetail(sessionId: sessionId), generation: generation))
-                    } catch {
-                        notifyIfUnauthorized(error)
-                        dispatch(.loadFailed(Self.errorMessage(error), generation: generation))
-                    }
-                case .postMessage(let sessionId, let text, let sendToken, let model, let attachments):
-                    do {
-                        _ = try await projectRepo.sendSessionMessage(sessionId: sessionId, text: text, model: model, attachments: attachments)
-                        dispatch(.messageSent(sessionId: sessionId, sentText: text, sendToken: sendToken))
-                    } catch {
-                        notifyIfUnauthorized(error)
-                        dispatch(.sendFailed(sessionId: sessionId, message: Self.errorMessage(error), sendToken: sendToken))
-                    }
-                }
-            }
-        }
+        self.projectSession = Self.makeProjectSessionStore(
+            projectRepo: projectRepo,
+            notifyIfUnauthorized: notifyIfUnauthorized
+        )
 
         self.halt = HaltStore(initialState: GlobalHaltState(), reducer: GlobalHaltReducer()) { effect, dispatch in
             Task {
@@ -1007,6 +990,50 @@ public final class AppStores {
             return false
         }
         return directory.devices.first(where: \.isCurrent)?.biometricKeyRegistered == false
+    }
+
+    public static func makeProjectSessionStore(
+        projectRepo: any ProjectRepository,
+        notifyIfUnauthorized: @escaping @MainActor (Error) -> Void = { _ in }
+    ) -> ProjectSessionStore {
+        @MainActor final class FetchTaskBox {
+            var activeFetch: Task<Void, Never>?
+        }
+        let fetchBox = FetchTaskBox()
+        return ProjectSessionStore(initialState: ProjectSessionState(), reducer: ProjectSessionReducer()) { effect, dispatch in
+            switch effect {
+            case .fetchSession(let sessionId, let generation):
+                fetchBox.activeFetch?.cancel()
+                fetchBox.activeFetch = Task {
+                    do {
+                        let detail = try await projectRepo.fetchSessionDetail(sessionId: sessionId)
+                        guard !Task.isCancelled else { return }
+                        dispatch(.loaded(detail, generation: generation))
+                    } catch is CancellationError {
+                        return
+                    } catch {
+                        guard !Task.isCancelled else { return }
+                        notifyIfUnauthorized(error)
+                        dispatch(.loadFailed(Self.errorMessage(error), generation: generation))
+                    }
+                }
+            case .postMessage(let sessionId, let text, let sendToken, let model, let attachments):
+                Task {
+                    do {
+                        _ = try await projectRepo.sendSessionMessage(
+                            sessionId: sessionId,
+                            text: text,
+                            model: model,
+                            attachments: attachments
+                        )
+                        dispatch(.messageSent(sessionId: sessionId, sentText: text, sendToken: sendToken))
+                    } catch {
+                        notifyIfUnauthorized(error)
+                        dispatch(.sendFailed(sessionId: sessionId, message: Self.errorMessage(error), sendToken: sendToken))
+                    }
+                }
+            }
+        }
     }
 
     public static func makeConnectionStore(
