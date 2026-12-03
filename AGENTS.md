@@ -10,7 +10,7 @@
 
 - 인증·결제 설정을 변경하거나 자격 증명을 문서·로그·Git에 넣지 않는다.
 - main 병합·비용 지출은 사용자 승인 뒤. 구현은 GPT-6.1 Sol, 기본 검토는 Opus 5.5로 수행하며 Fable 5.1·Astra는 사용자가 명시적으로 요청한 경우에만 호출한다.
-- 2026-12-02 전 GitHub CI·원격 발행 중지(로컬 검증 `sh tools/local-ci.sh`, Mac 시험은 사용자 마지막).
+- 로컬 검증은 `sh tools/local-ci.sh`, Mac 시험은 사용자 마지막.
 - 환경은 `sh tools/dev-setup.sh`.
 - 과거에 수행한 독립 리뷰 이력은 보존한다. terminal-mac은 사용하지 않는다.
 - Claude Code 호환용 `CLAUDE.md`는 `@AGENTS.md` 포인터만 둔다(이 파일이 단일 지침 원본이다).
