@@ -2414,12 +2414,13 @@ impl DeskApp {
                 );
             }));
             pane.on_load_bot_messages_page =
-                Some(Arc::new(move |bot_id, conversation_id, before_seq, limit| {
+                Some(Arc::new(move |req| {
                     backend_for_bot_page.load_bot_messages_page(
-                        bot_id,
-                        conversation_id,
-                        before_seq,
-                        limit,
+                        req.bot_id,
+                        req.conversation_id,
+                        req.before_seq,
+                        req.limit,
+                        req.request_generation,
                     );
                 }));
             pane.on_load_room_messages_page = Some(Arc::new(move |room_id, before_seq, limit| {
@@ -7528,45 +7529,91 @@ impl DeskApp {
             }
             BackendMsg::BotChatDelta {
                 bot_id,
+                conversation_id,
                 message_id,
                 seq,
                 delta,
             } => {
                 self.bots_pane.update(cx, |pane, cx| {
-                    pane.apply_chat_delta(&bot_id, &message_id, seq, &delta, cx);
+                    pane.apply_chat_delta(
+                        &bot_id,
+                        conversation_id.as_deref(),
+                        &message_id,
+                        seq,
+                        &delta,
+                        cx,
+                    );
                 });
                 cx.notify();
             }
             BackendMsg::BotChatDone {
                 bot_id,
+                conversation_id,
                 message_id,
                 content,
             } => {
-                self.bots_pane.update(cx, |pane, cx| {
-                    pane.apply_chat_done(&bot_id, &message_id, &content, cx);
+                let matched = self.bots_pane.update(cx, |pane, cx| {
+                    pane.apply_chat_done(
+                        &bot_id,
+                        conversation_id.as_deref(),
+                        &message_id,
+                        &content,
+                        cx,
+                    )
                 });
-                self.backend.refresh_bot_scope(bot_id);
+                if matched {
+                    self.backend.refresh_bot_scope(bot_id);
+                }
                 cx.notify();
             }
-            BackendMsg::BotChatProgress { bot_id, progress } => {
+            BackendMsg::BotChatProgress {
+                bot_id,
+                conversation_id,
+                progress,
+            } => {
                 self.bots_pane.update(cx, |pane, cx| {
-                    pane.apply_chat_progress(&bot_id, progress, cx);
+                    pane.apply_chat_progress(&bot_id, conversation_id.as_deref(), progress, cx);
                 });
             }
-            BackendMsg::BotChatChanged { bot_id, progress } => {
-                if let Some(progress) = progress {
+            BackendMsg::BotChatChanged {
+                bot_id,
+                conversation_id,
+                progress,
+            } => {
+                let (active_conv, request_gen, should_refresh) =
                     self.bots_pane.update(cx, |pane, cx| {
-                        pane.apply_chat_progress(&bot_id, progress, cx);
+                        if let Some(progress) = progress {
+                            pane.apply_chat_progress(
+                                &bot_id,
+                                conversation_id.as_deref(),
+                                progress,
+                                cx,
+                            );
+                        }
+                        let active_conv = pane.active_conversation_id(&bot_id).map(str::to_string);
+                        let request_gen = pane.current_request_generation(&bot_id);
+                        let event_conv = conversation_id
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty());
+                        let should_refresh = match (active_conv.as_deref(), event_conv) {
+                            (Some(active), Some(ev)) => active == ev,
+                            (None, Some(_)) => true,
+                            (_, None) => false,
+                        };
+                        (active_conv, request_gen, should_refresh)
                     });
-                }
-                if SecondaryHydrationTracker::should_fetch_bot_scope_in_background(
-                    self.center_mode,
-                    self.active_bot_id.as_deref(),
-                    &bot_id,
-                ) {
-                    self.backend.refresh_bot_messages(bot_id);
-                } else {
-                    self.hydration.bots_dirty = true;
+                if should_refresh {
+                    if SecondaryHydrationTracker::should_fetch_bot_scope_in_background(
+                        self.center_mode,
+                        self.active_bot_id.as_deref(),
+                        &bot_id,
+                    ) {
+                        self.backend
+                            .refresh_bot_messages(bot_id, active_conv, Some(request_gen));
+                    } else {
+                        self.hydration.bots_dirty = true;
+                    }
                 }
             }
             BackendMsg::BotGenUiBlockChanged(bot_id) | BackendMsg::BotScopeChanged(bot_id) => {
@@ -7582,21 +7629,37 @@ impl DeskApp {
             }
             BackendMsg::BotMessagesLoaded {
                 bot_id,
+                requested_conversation_id,
+                request_generation,
                 messages,
                 requested_at,
             } => {
                 let messages = messages.into_iter().map(bot_chat_msg_to_view).collect();
-                self.bots_pane.update(cx, |pane, cx| {
-                    pane.set_messages(&bot_id, requested_at, messages, cx)
+                let bound_conv = self.bots_pane.update(cx, |pane, cx| {
+                    pane.set_messages(
+                        &bot_id,
+                        requested_at,
+                        requested_conversation_id,
+                        request_generation,
+                        messages,
+                        cx,
+                    );
+                    pane.active_conversation_id(&bot_id).map(str::to_string)
                 });
+                if bound_conv.is_some() {
+                    self.backend.set_bot_conversation_id(&bot_id, bound_conv);
+                }
             }
             BackendMsg::BotMessagesPageLoaded {
                 bot_id,
+                requested_conversation_id,
+                request_generation,
                 before_seq,
                 requested_at,
                 result,
             } => match result {
                 Ok(page) => {
+                    let response_conversation_id = page.conversation_id;
                     let has_more = page.has_more;
                     let next_before_seq = page.next_before_seq;
                     let messages: Vec<BotChatMessageView> = page
@@ -7604,11 +7667,14 @@ impl DeskApp {
                         .into_iter()
                         .map(bot_chat_msg_to_view)
                         .collect();
-                    self.bots_pane.update(cx, |pane, cx| {
+                    let bound_conv = self.bots_pane.update(cx, |pane, cx| {
                         pane.apply_bot_messages_page(
                             &bot_id,
                             crate::bots_pane::BotMessagesPageUpdate {
                                 requested_at,
+                                request_generation,
+                                requested_conversation_id,
+                                response_conversation_id,
                                 before_seq,
                                 messages,
                                 has_more,
@@ -7616,7 +7682,11 @@ impl DeskApp {
                             },
                             cx,
                         );
+                        pane.active_conversation_id(&bot_id).map(str::to_string)
                     });
+                    if bound_conv.is_some() {
+                        self.backend.set_bot_conversation_id(&bot_id, bound_conv);
+                    }
                 }
                 Err(err) => {
                     let friendly = crate::bots_pane::humanize_history_page_error(&err);
@@ -9593,6 +9663,7 @@ fn bot_summary_to_view(bot: BotSummary) -> BotListItemView {
         name,
         role: bot.role,
         origin_template_id: bot.origin_template_id,
+        conversation_id: bot.conversation_id,
         avatar_seed: bot.avatar_seed,
         state: bot.state,
         autonomy_level: bot.autonomy_level,
@@ -9693,6 +9764,12 @@ fn bot_chat_msg_to_view(msg: BotChatMessage) -> BotChatMessageView {
         .collect();
     BotChatMessageView {
         message_id: msg.message_id,
+        conversation_id: msg
+            .conversation_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
         role: msg.role,
         content: msg.content,
         created_label,
@@ -9700,6 +9777,8 @@ fn bot_chat_msg_to_view(msg: BotChatMessage) -> BotChatMessageView {
         tool_events,
         page_seq: msg.page_seq,
         content_revision: msg.content_revision,
+        phase: msg.phase,
+        is_final: msg.is_final,
         tool_output_blob_id: msg.tool_output_blob_id,
         truncated: msg.truncated,
         local_stream_active: false,
@@ -16887,6 +16966,7 @@ mod tests {
                 name: name.to_string(),
                 role: "worker".to_string(),
                 origin_template_id: None,
+                conversation_id: None,
                 avatar_seed: None,
                 state: "idle".to_string(),
                 autonomy_level,
@@ -16988,6 +17068,7 @@ mod tests {
                 name: name.to_string(),
                 role: "worker".to_string(),
                 origin_template_id: None,
+                conversation_id: None,
                 avatar_seed: None,
                 state: "idle".to_string(),
                 autonomy_level,

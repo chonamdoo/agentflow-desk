@@ -378,7 +378,7 @@ fn ws_events_map_to_live_gpui_refresh_backend_messages() {
     ] {
         assert!(matches!(
             mapped.get(index),
-            Some(BackendMsg::BotChatChanged { bot_id, progress: Some(progress) })
+            Some(BackendMsg::BotChatChanged { bot_id, progress: Some(progress), .. })
                 if bot_id == "deep-bot" && progress.message_id == "msg-1" && progress.phase == phase
         ));
     }
@@ -388,7 +388,7 @@ fn ws_events_map_to_live_gpui_refresh_backend_messages() {
     ));
     assert!(matches!(
         mapped.get(11),
-        Some(BackendMsg::BotChatChanged { bot_id, progress: None }) if bot_id == "deep-bot"
+        Some(BackendMsg::BotChatChanged { bot_id, progress: None, .. }) if bot_id == "deep-bot"
     ));
 }
 
@@ -519,10 +519,73 @@ fn maps_session_turn_progress_and_bot_chat_progress_to_backend_msgs() {
         .collect();
     assert!(matches!(
         bot_msgs.as_slice(),
-        [BackendMsg::BotChatProgress { bot_id, progress }]
+        [BackendMsg::BotChatProgress { bot_id, conversation_id, progress }]
             if bot_id == "bot-dd"
+                && conversation_id.as_deref() == Some("conv-1")
                 && progress.message_id == "msg-5"
                 && progress.phase == BotChatPhase::Pass2
                 && progress.label.as_deref() == Some("2단계 심화 실행 중…")
+    ));
+
+    let unknown_phase_env = RawEventEnvelope {
+        seq: 3,
+        session_id: None,
+        event_type: "bot.chat.message".to_string(),
+        payload: json!({
+            "botId": "bot-dd",
+            "conversationId": "conv-1",
+            "messageId": "msg-6",
+            "phase": "unknown_future_phase",
+            "isFinal": true
+        }),
+        ts: String::new(),
+    };
+    let unknown_msgs: Vec<BackendMsg> = classify_realtime_event_notices(&unknown_phase_env)
+        .into_iter()
+        .filter_map(|notice| map_realtime_notice_to_backend_msg(notice, 1))
+        .collect();
+    assert!(matches!(
+        unknown_msgs.as_slice(),
+        [BackendMsg::BotChatChanged {
+            bot_id,
+            conversation_id,
+            progress: Some(progress),
+        }] if bot_id == "bot-dd"
+            && conversation_id.as_deref() == Some("conv-1")
+            && progress.message_id == "msg-6"
+            && progress.phase == BotChatPhase::Unknown
+            && progress.is_final == Some(true)
+            && !progress.phase.is_final()
+    ));
+
+    let pending_env = RawEventEnvelope {
+        seq: 4,
+        session_id: None,
+        event_type: "bot.chat.message".to_string(),
+        payload: json!({
+            "botId": "bot-dd",
+            "conversationId": "conv-1",
+            "messageId": "msg-7",
+            "phase": "pending",
+            "isFinal": false
+        }),
+        ts: String::new(),
+    };
+    let pending_msgs: Vec<BackendMsg> = classify_realtime_event_notices(&pending_env)
+        .into_iter()
+        .filter_map(|notice| map_realtime_notice_to_backend_msg(notice, 1))
+        .collect();
+    assert!(matches!(
+        pending_msgs.as_slice(),
+        [BackendMsg::BotChatChanged {
+            bot_id,
+            conversation_id,
+            progress: Some(progress),
+        }] if bot_id == "bot-dd"
+            && conversation_id.as_deref() == Some("conv-1")
+            && progress.message_id == "msg-7"
+            && progress.phase == BotChatPhase::Pending
+            && progress.is_final == Some(false)
+            && !progress.phase.is_final()
     ));
 }

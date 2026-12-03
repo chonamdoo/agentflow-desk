@@ -112,14 +112,16 @@ pub use bots::{
     BotCapability, BotCapabilityInput, BotChatMessage, BotChatSendRequest, BotChatSendResponse,
     BotChatWorkRef, BotDeliverableSummary, BotDetail, BotEphemeralSession, BotGuard,
     BotImportPreviewMeta, BotImportPreviewResponse, BotIntegrationAuthKind, BotIntegrationRecord,
-    BotIntegrationsResponse, BotLinkPreviewRequest, BotMemoryNote, BotMessagesPage,
+    BotIntegrationsResponse, BotLinkPreviewRequest, BotMemoryNote, BotMessagePhase,
+    BotMessagesPage,
     BotPatchRequest, BotProviderBinding, BotProviderPreference, BotRoutineSummary, BotRunRequest,
     BotRunSummary, BotSummary, BotTemplateBundledSkill, BotTemplateCategory,
     BotTemplateIntegration, BotTemplateListing, BotTemplatePreviewRequest,
     BotTemplatePreviewResponse, BotTemplateTrigger, BotTemplatesResponse, BotUsageSummary,
     BotVaultCredentialRef, BotsStatus, CommitPackInstallRequest, CommitPackInstallResponse,
     CreateBotRequest, CreateBotRoutineRequest, CreateInstallApprovalRequest,
-    ToolOutputBlobResponse, merge_bot_chat_messages_preserving_revision, should_replace_bot_message,
+    ToolOutputBlobResponse, is_final_phase, merge_bot_chat_messages_preserving_revision,
+    should_replace_bot_message,
     ForcedInstallDefaults, ImportBundleFile, InstallApprovalApproveResponse,
     InstallApprovalCreateResponse, InstallApprovalRecord, InstallIntentPreview,
     InstallLossReport, InstallPackPreviewPayload, InstallPreviewFinding, McpSlotMapping,
@@ -228,8 +230,8 @@ pub use qa::{
     QaTestOutcome, QaVerdict,
 };
 pub use realtime::{
-    RealtimeClient, RealtimeHandle, RealtimeNotice, RealtimeOptions, RoomProgressEvent,
-    classify_realtime_event_notices,
+    BotChatPhase, BotChatProgress, RealtimeClient, RealtimeHandle, RealtimeNotice, RealtimeOptions,
+    RoomProgressEvent, classify_realtime_event_notices, parse_bot_chat_phase,
 };
 pub use resilience::{
     CacheClassification, CacheObservation, CacheSection, CacheUsage, PromptCacheMonitor,

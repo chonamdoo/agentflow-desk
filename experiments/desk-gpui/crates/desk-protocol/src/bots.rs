@@ -905,6 +905,74 @@ pub struct BotChatWorkRef {
     pub read_source: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BotMessagePhase {
+    Pending,
+    Pass1,
+    Pass2,
+    Done,
+    Failed,
+    #[default]
+    Unknown,
+}
+
+impl BotMessagePhase {
+    pub fn parse(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "pending" => Self::Pending,
+            "pass1" => Self::Pass1,
+            "pass2" => Self::Pass2,
+            "done" => Self::Done,
+            "failed" => Self::Failed,
+            _ => Self::Unknown,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Pass1 => "pass1",
+            Self::Pass2 => "pass2",
+            Self::Done => "done",
+            Self::Failed => "failed",
+            Self::Unknown => "unknown",
+        }
+    }
+
+    pub const fn is_final(self) -> bool {
+        matches!(self, Self::Done | Self::Failed)
+    }
+
+    pub const fn rank(self) -> u8 {
+        match self {
+            Self::Unknown => 0,
+            Self::Pending => 1,
+            Self::Pass1 => 2,
+            Self::Pass2 => 3,
+            Self::Done | Self::Failed => 4,
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for BotMessagePhase {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let raw = Option::<Value>::deserialize(deserializer)?;
+        Ok(raw
+            .as_ref()
+            .and_then(Value::as_str)
+            .map(Self::parse)
+            .unwrap_or(Self::Unknown))
+    }
+}
+
+pub fn is_final_phase(phase: BotMessagePhase, _is_final: Option<bool>) -> bool {
+    phase.is_final()
+}
+
 /// Persistent multi-turn bot chat message from Stage 1 `GET/POST /api/bots/:id/messages`.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -948,6 +1016,10 @@ pub struct BotChatMessage {
     pub page_seq: Option<String>,
     #[serde(default)]
     pub content_revision: Option<u64>,
+    #[serde(default)]
+    pub phase: BotMessagePhase,
+    #[serde(default, rename = "isFinal")]
+    pub is_final: Option<bool>,
     #[serde(default, alias = "blobRef")]
     pub tool_output_blob_id: Option<String>,
     #[serde(default, deserialize_with = "null_as_default")]
@@ -957,6 +1029,8 @@ pub struct BotChatMessage {
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct BotMessagesPageWire {
+    #[serde(default)]
+    conversation_id: Option<String>,
     #[serde(default)]
     messages: Option<Vec<BotChatMessage>>,
     #[serde(default)]
@@ -975,6 +1049,8 @@ struct BotMessagesPageWire {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", from = "BotMessagesPageWire")]
 pub struct BotMessagesPage {
+    #[serde(default)]
+    pub conversation_id: Option<String>,
     pub messages: Vec<BotChatMessage>,
     pub has_more: bool,
     pub next_before_seq: Option<String>,
@@ -982,6 +1058,12 @@ pub struct BotMessagesPage {
 
 impl From<BotMessagesPageWire> for BotMessagesPage {
     fn from(wire: BotMessagesPageWire) -> Self {
+        let conversation_id = wire
+            .conversation_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
         let messages = match (wire.messages, wire.items) {
             (Some(msgs), Some(items)) => {
                 if !msgs.is_empty() || items.is_empty() {
@@ -995,6 +1077,7 @@ impl From<BotMessagesPageWire> for BotMessagesPage {
             (None, None) => Vec::new(),
         };
         Self {
+            conversation_id,
             messages,
             has_more: wire.has_more.or(wire.has_more_before).unwrap_or(false),
             next_before_seq: wire.next_before_seq.or(wire.oldest_seq),
@@ -1030,42 +1113,20 @@ fn bot_message_order_key(msg: &BotChatMessage) -> Option<(u128, u64)> {
 /// Returns `true` when `incoming` is at least as fresh as `existing` according to `contentRevision`.
 /// Prevents stale older GET responses from overwriting newer streamed revisions.
 pub fn should_replace_bot_message(existing: &BotChatMessage, incoming: &BotChatMessage) -> bool {
-    match (existing.content_revision, incoming.content_revision) {
-        (Some(old_rev), Some(new_rev)) => {
-            if new_rev < old_rev {
-                return false;
-            }
-            if new_rev > old_rev {
-                return true;
-            }
-            if incoming.content.trim().is_empty() && !existing.content.trim().is_empty() {
-                return false;
-            }
-            let existing_streaming = existing
-                .status
-                .as_deref()
-                .is_some_and(|s| s.eq_ignore_ascii_case("streaming") || s.eq_ignore_ascii_case("running"));
-            let incoming_terminal = incoming
-                .status
-                .as_deref()
-                .is_some_and(|s| !s.eq_ignore_ascii_case("streaming") && !s.eq_ignore_ascii_case("running"));
-            existing_streaming
-                || (incoming_terminal && incoming.status.as_deref() != existing.status.as_deref())
-                || incoming.content.len() >= existing.content.len()
-        }
-        (Some(old_rev), None) if old_rev > 0 => false,
-        (None, Some(_)) => {
-            !incoming.content.trim().is_empty() || existing.content.trim().is_empty()
-        }
-        _ => {
-            if incoming.content.is_empty() && !existing.content.is_empty() {
-                false
-            } else {
-                incoming.content.len() >= existing.content.len()
-                    || incoming.status.as_deref() != existing.status.as_deref()
-            }
-        }
+    let old_rev = existing.content_revision.unwrap_or(0);
+    let new_rev = incoming.content_revision.unwrap_or(0);
+    if new_rev != old_rev {
+        return new_rev > old_rev;
     }
+    let existing_final = is_final_phase(existing.phase, existing.is_final);
+    let incoming_final = is_final_phase(incoming.phase, incoming.is_final);
+    if existing_final && !incoming_final {
+        return false;
+    }
+    if incoming_final && !existing_final {
+        return true;
+    }
+    incoming.phase.rank() >= existing.phase.rank()
 }
 
 /// Merges a 1:1 bot chat page into existing messages while guarding against stale `contentRevision` overwrites.
@@ -3022,5 +3083,125 @@ mod tests {
             &newer_streamed[0],
             &unversioned_stale
         ));
+    }
+
+    #[test]
+    fn bot_message_phase_deserialization_and_total_order_pick_contract() {
+        let page: BotMessagesPage = serde_json::from_value(serde_json::json!({
+            "conversationId": "conv-active",
+            "messages": [
+                {
+                    "messageId": "m-pending",
+                    "conversationId": "conv-active",
+                    "role": "assistant",
+                    "content": "초안",
+                    "contentRevision": 1,
+                    "phase": "pending",
+                    "isFinal": false,
+                    "futureServerField": "ignored"
+                },
+                {
+                    "messageId": "m-pass1",
+                    "conversationId": "conv-active",
+                    "role": "assistant",
+                    "content": "중간 응답 완료 문장",
+                    "contentRevision": 2,
+                    "phase": "pass1",
+                    "isFinal": true
+                },
+                {
+                    "messageId": "m-done-running-suffix",
+                    "conversationId": "conv-active",
+                    "role": "assistant",
+                    "content": "실제 상태 보고: 현재 서버가 실행 중…",
+                    "contentRevision": 4,
+                    "phase": "done",
+                    "isFinal": true
+                },
+                {
+                    "messageId": "m-failed",
+                    "conversationId": "conv-active",
+                    "role": "assistant",
+                    "content": "실패",
+                    "contentRevision": 3,
+                    "phase": "failed",
+                    "isFinal": true
+                },
+                {
+                    "messageId": "m-missing-phase",
+                    "conversationId": "conv-active",
+                    "role": "assistant",
+                    "content": "구 서버 응답",
+                    "contentRevision": 5
+                },
+                {
+                    "messageId": "m-unknown-phase",
+                    "conversationId": "conv-active",
+                    "role": "assistant",
+                    "content": "알 수 없는 phase",
+                    "phase": "future_v9",
+                    "isFinal": true
+                }
+            ],
+            "hasMore": false,
+            "unknownPageField": 42
+        }))
+        .expect("decode page with phases and unknown fields");
+
+        assert_eq!(page.conversation_id.as_deref(), Some("conv-active"));
+        assert_eq!(page.messages[0].phase, BotMessagePhase::Pending);
+        assert!(!is_final_phase(page.messages[0].phase, page.messages[0].is_final));
+        assert_eq!(page.messages[1].phase, BotMessagePhase::Pass1);
+        assert!(!is_final_phase(page.messages[1].phase, page.messages[1].is_final));
+        assert_eq!(page.messages[2].phase, BotMessagePhase::Done);
+        assert!(is_final_phase(page.messages[2].phase, page.messages[2].is_final));
+        assert_eq!(page.messages[3].phase, BotMessagePhase::Failed);
+        assert!(is_final_phase(page.messages[3].phase, page.messages[3].is_final));
+        assert_eq!(page.messages[4].phase, BotMessagePhase::Unknown);
+        assert!(!is_final_phase(page.messages[4].phase, page.messages[4].is_final));
+        assert_eq!(page.messages[5].phase, BotMessagePhase::Unknown);
+        assert!(!is_final_phase(page.messages[5].phase, page.messages[5].is_final));
+
+        let long_rev1 = BotChatMessage {
+            message_id: "m-pick".to_string(),
+            role: "assistant".to_string(),
+            content: "아주 긴 1단계 초안 내용입니다. 이 내용은 2단계보다 훨씬 깁니다.".to_string(),
+            content_revision: Some(1),
+            phase: BotMessagePhase::Pass1,
+            is_final: Some(false),
+            ..Default::default()
+        };
+        let short_rev2 = BotChatMessage {
+            message_id: "m-pick".to_string(),
+            role: "assistant".to_string(),
+            content: "짧은 완료".to_string(),
+            content_revision: Some(2),
+            phase: BotMessagePhase::Done,
+            is_final: Some(true),
+            ..Default::default()
+        };
+        assert!(should_replace_bot_message(&long_rev1, &short_rev2));
+        assert!(!should_replace_bot_message(&short_rev2, &long_rev1));
+
+        let same_rev_done = BotChatMessage {
+            message_id: "m-tie".to_string(),
+            role: "assistant".to_string(),
+            content: "완료".to_string(),
+            content_revision: Some(2),
+            phase: BotMessagePhase::Done,
+            is_final: Some(true),
+            ..Default::default()
+        };
+        let same_rev_pass2 = BotChatMessage {
+            message_id: "m-tie".to_string(),
+            role: "assistant".to_string(),
+            content: "훨씬 더 긴 2단계 초안이지만 이미 완료된 메시지와 동률 리비전".to_string(),
+            content_revision: Some(2),
+            phase: BotMessagePhase::Pass2,
+            is_final: Some(false),
+            ..Default::default()
+        };
+        assert!(!should_replace_bot_message(&same_rev_done, &same_rev_pass2));
+        assert!(should_replace_bot_message(&same_rev_pass2, &same_rev_done));
     }
 }

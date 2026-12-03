@@ -423,31 +423,39 @@ pub enum BackendMsg {
     BotGenUiBlockChanged(String),
     BotChatDelta {
         bot_id: String,
+        conversation_id: Option<String>,
         message_id: String,
         seq: u64,
         delta: String,
     },
     BotChatDone {
         bot_id: String,
+        conversation_id: Option<String>,
         message_id: String,
         content: String,
     },
     BotChatProgress {
         bot_id: String,
+        conversation_id: Option<String>,
         progress: BotChatProgress,
     },
     BotChatChanged {
         bot_id: String,
+        conversation_id: Option<String>,
         progress: Option<BotChatProgress>,
     },
     BotScopeChanged(String),
     BotMessagesLoaded {
         bot_id: String,
+        requested_conversation_id: Option<String>,
+        request_generation: Option<u64>,
         messages: Vec<BotChatMessage>,
         requested_at: Instant,
     },
     BotMessagesPageLoaded {
         bot_id: String,
+        requested_conversation_id: Option<String>,
+        request_generation: Option<u64>,
         before_seq: Option<String>,
         requested_at: Instant,
         result: Result<Box<BotMessagesPage>, String>,
@@ -806,6 +814,7 @@ pub struct BackendController {
     managed_server_slot: Arc<Mutex<Option<ManagedDeskServer>>>,
     remote_tunnel_slot: Arc<Mutex<Option<ManagedSshTunnel>>>,
     active_bot_slot: Arc<Mutex<Option<String>>>,
+    active_bot_conversations: Arc<Mutex<HashMap<String, String>>>,
     active_qa_scope: Arc<Mutex<Option<QaScope>>>,
     bot_patch_queues: Arc<Mutex<HashMap<String, BotPatchQueueEntry>>>,
     active_bot_patches: Arc<Mutex<HashMap<String, usize>>>,
@@ -1016,6 +1025,7 @@ impl BackendController {
         let managed_server_slot = Arc::new(Mutex::new(None));
         let remote_tunnel_slot = Arc::new(Mutex::new(None));
         let active_bot_slot = Arc::new(Mutex::new(None));
+        let active_bot_conversations = Arc::new(Mutex::new(HashMap::new()));
         let active_qa_scope = Arc::new(Mutex::new(None));
         let bot_patch_queues = Arc::new(Mutex::new(HashMap::new()));
         let active_bot_patches = Arc::new(Mutex::new(HashMap::new()));
@@ -1042,6 +1052,7 @@ impl BackendController {
             managed_server_slot,
             remote_tunnel_slot,
             active_bot_slot,
+            active_bot_conversations,
             active_qa_scope,
             bot_patch_queues,
             active_bot_patches,
@@ -3052,14 +3063,38 @@ impl BackendController {
         });
     }
 
+    pub fn set_bot_conversation_id(&self, bot_id: &str, conversation_id: Option<String>) {
+        if let Ok(mut map) = self.active_bot_conversations.lock() {
+            match conversation_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(cid) => {
+                    map.insert(bot_id.to_string(), cid.to_string());
+                }
+                None => {
+                    map.remove(bot_id);
+                }
+            }
+        }
+    }
+
+    fn active_bot_conversation(&self, bot_id: &str) -> Option<String> {
+        lookup_bot_conversation(&self.active_bot_conversations, bot_id)
+    }
+
     pub fn refresh_bots(&self) {
         let Some(client) = self.client_slot.lock().expect("client").clone() else {
             return;
         };
         let tx = self.ui_tx.clone();
         let active_bot_slot = self.active_bot_slot.clone();
+        let active_bot_conversations = self.active_bot_conversations.clone();
         self.runtime.spawn(async move {
-            if let Err(err) = fetch_and_emit_bots(&client, &active_bot_slot, &tx).await {
+            if let Err(err) =
+                fetch_and_emit_bots(&client, &active_bot_slot, &active_bot_conversations, &tx).await
+            {
                 let _ = tx.send(BackendMsg::BotsError(Some(err))).await;
             }
         });
@@ -3098,6 +3133,7 @@ impl BackendController {
         };
         let tx = self.ui_tx.clone();
         let active_bot_slot = self.active_bot_slot.clone();
+        let active_bot_conversations = self.active_bot_conversations.clone();
         self.runtime.spawn(async move {
             match client.create_bot(&req).await {
                 Ok(created) => {
@@ -3105,14 +3141,26 @@ impl BackendController {
                     *active_bot_slot.lock().expect("active bot slot") =
                         Some(created.bot_id.clone());
                     let bot_id = created.bot_id.clone();
+                    let created_conv = created.conversation_id.clone();
                     let _ = tx
                         .send(BackendMsg::BotCreated(Ok((Box::new(created), created_at))))
                         .await;
-                    if fetch_and_emit_bots(&client, &active_bot_slot, &tx)
-                        .await
-                        .is_err()
+                    if fetch_and_emit_bots(
+                        &client,
+                        &active_bot_slot,
+                        &active_bot_conversations,
+                        &tx,
+                    )
+                    .await
+                    .is_err()
                     {
-                        let _ = fetch_and_emit_bot_scope(&client, &bot_id, &tx).await;
+                        let _ = fetch_and_emit_bot_scope(
+                            &client,
+                            &bot_id,
+                            created_conv.as_deref(),
+                            &tx,
+                        )
+                        .await;
                     }
                 }
                 Err(err) => {
@@ -3242,6 +3290,7 @@ impl BackendController {
         };
         let tx = self.ui_tx.clone();
         let active_bot_slot = self.active_bot_slot.clone();
+        let active_bot_conversations = self.active_bot_conversations.clone();
         self.runtime.spawn(async move {
             match client
                 .approve_and_commit_install(&preview, files, policy_epoch)
@@ -3252,7 +3301,13 @@ impl BackendController {
                         .bot_id
                         .unwrap_or_else(|| preview.intent_id.clone());
                     *active_bot_slot.lock().expect("active bot slot") = Some(bot_id.clone());
-                    let _ = fetch_and_emit_bots(&client, &active_bot_slot, &tx).await;
+                    let _ = fetch_and_emit_bots(
+                        &client,
+                        &active_bot_slot,
+                        &active_bot_conversations,
+                        &tx,
+                    )
+                    .await;
                     let _ = tx.send(BackendMsg::BotImportCommitted(Ok(bot_id))).await;
                 }
                 Err(err) => {
@@ -3274,20 +3329,29 @@ impl BackendController {
             return;
         };
         let tx = self.ui_tx.clone();
+        let conv = self.active_bot_conversation(&bot_id);
         self.runtime.spawn(async move {
-            if let Err(err) = fetch_and_emit_bot_scope(&client, &bot_id, &tx).await {
+            if let Err(err) =
+                fetch_and_emit_bot_scope(&client, &bot_id, conv.as_deref(), &tx).await
+            {
                 let _ = tx.send(BackendMsg::BotsError(Some(err))).await;
             }
         });
     }
 
-    pub fn refresh_bot_messages(&self, bot_id: String) {
+    pub fn refresh_bot_messages(
+        &self,
+        bot_id: String,
+        conversation_id: Option<String>,
+        request_generation: Option<u64>,
+    ) {
         let Some(client) = self.client_slot.lock().expect("client").clone() else {
             return;
         };
         let tx = self.ui_tx.clone();
         self.runtime.spawn(async move {
-            fetch_and_emit_bot_messages(&client, &bot_id, &tx).await;
+            fetch_and_emit_bot_messages(&client, &bot_id, conversation_id, request_generation, &tx)
+                .await;
         });
     }
 
@@ -3507,11 +3571,13 @@ impl BackendController {
         };
         let tx = self.ui_tx.clone();
         let rt_slot = self.realtime_slot.clone();
+        let conv = self.active_bot_conversation(&bot_id);
         self.runtime.spawn(async move {
             let _ = tx.send(BackendMsg::BotsBusy(true)).await;
             let result = match client.submit_bot_genui(&bot_id, &block_id, values).await {
                 Ok(_) => {
-                    let scope_res = fetch_and_emit_bot_scope(&client, &bot_id, &tx).await;
+                    let scope_res =
+                        fetch_and_emit_bot_scope(&client, &bot_id, conv.as_deref(), &tx).await;
                     refresh_snapshot_and_emit(&client, &rt_slot, &tx).await;
                     scope_res
                 }
@@ -3530,6 +3596,7 @@ impl BackendController {
         };
         *self.active_bot_slot.lock().expect("active bot slot") = Some(bot_id.clone());
         let tx = self.ui_tx.clone();
+        let conv = self.active_bot_conversation(&bot_id);
         self.runtime.spawn(async move {
             let _ = tx.send(BackendMsg::BotsBusy(true)).await;
             let client_msg_id = format!(
@@ -3543,10 +3610,12 @@ impl BackendController {
                 .send_bot_message(&bot_id, &prompt, Some(&client_msg_id))
                 .await
             {
-                Ok(_) => fetch_and_emit_bot_scope(&client, &bot_id, &tx).await,
+                Ok(_) => fetch_and_emit_bot_scope(&client, &bot_id, conv.as_deref(), &tx).await,
                 Err(DeskError::HttpStatus { status: 404 | 405, .. }) => {
                     match client.create_bot_run(&bot_id, &prompt, None).await {
-                        Ok(_) => fetch_and_emit_bot_scope(&client, &bot_id, &tx).await,
+                        Ok(_) => {
+                            fetch_and_emit_bot_scope(&client, &bot_id, conv.as_deref(), &tx).await
+                        }
                         Err(err) => Err(err.to_string()),
                     }
                 }
@@ -3571,6 +3640,7 @@ impl BackendController {
         increment_bot_patch_counter(&self.active_bot_patches, &bot_id);
         let tx = self.ui_tx.clone();
         let active_bot_slot = self.active_bot_slot.clone();
+        let active_bot_conversations = self.active_bot_conversations.clone();
         let active_ref = self.active_bot_patches.clone();
         let completed_ref = self.last_bot_patch_completed_at.clone();
         self.runtime.spawn(async move {
@@ -3595,7 +3665,13 @@ impl BackendController {
             let result = match patch_outcome {
                 Ok(()) => {
                     record_bot_patch_completed(&completed_ref, &bot_id);
-                    fetch_and_emit_bots(&client, &active_bot_slot, &tx).await
+                    fetch_and_emit_bots(
+                        &client,
+                        &active_bot_slot,
+                        &active_bot_conversations,
+                        &tx,
+                    )
+                    .await
                 }
                 Err(err) => Err(err.to_string()),
             };
@@ -3620,6 +3696,7 @@ impl BackendController {
         let tx = self.ui_tx.clone();
         let active_ref = self.active_bot_model_patches.clone();
         let completed_ref = self.last_bot_model_patch_completed_at.clone();
+        let conv = self.active_bot_conversation(&bot_id);
         self.runtime.spawn(async move {
             let patch = BotPatchRequest {
                 agent_harness: Some(harness),
@@ -3631,7 +3708,8 @@ impl BackendController {
             match patch_outcome {
                 Ok(_) => {
                     record_bot_patch_completed(&completed_ref, &bot_id);
-                    let result = fetch_and_emit_bot_scope(&client, &bot_id, &tx).await;
+                    let result =
+                        fetch_and_emit_bot_scope(&client, &bot_id, conv.as_deref(), &tx).await;
                     let _ = tx.send(BackendMsg::BotsActionResult(result)).await;
                 }
                 Err(err) => {
@@ -3658,6 +3736,7 @@ impl BackendController {
         increment_bot_patch_counter(&self.active_bot_patches, &bot_id);
         let tx = self.ui_tx.clone();
         let active_bot_slot = self.active_bot_slot.clone();
+        let active_bot_conversations = self.active_bot_conversations.clone();
         let active_ref = self.active_bot_patches.clone();
         let completed_ref = self.last_bot_patch_completed_at.clone();
         self.runtime.spawn(async move {
@@ -3671,7 +3750,13 @@ impl BackendController {
             let result = match patch_outcome {
                 Ok(_) => {
                     record_bot_patch_completed(&completed_ref, &bot_id);
-                    fetch_and_emit_bots(&client, &active_bot_slot, &tx).await
+                    fetch_and_emit_bots(
+                        &client,
+                        &active_bot_slot,
+                        &active_bot_conversations,
+                        &tx,
+                    )
+                    .await
                 }
                 Err(err) => Err(err.to_string()),
             };
@@ -3689,6 +3774,7 @@ impl BackendController {
         increment_bot_patch_counter(&self.active_bot_patches, &bot_id);
         let tx = self.ui_tx.clone();
         let active_bot_slot = self.active_bot_slot.clone();
+        let active_bot_conversations = self.active_bot_conversations.clone();
         let active_ref = self.active_bot_patches.clone();
         let completed_ref = self.last_bot_patch_completed_at.clone();
         self.runtime.spawn(async move {
@@ -3702,7 +3788,13 @@ impl BackendController {
             let result = match patch_outcome {
                 Ok(_) => {
                     record_bot_patch_completed(&completed_ref, &bot_id);
-                    fetch_and_emit_bots(&client, &active_bot_slot, &tx).await
+                    fetch_and_emit_bots(
+                        &client,
+                        &active_bot_slot,
+                        &active_bot_conversations,
+                        &tx,
+                    )
+                    .await
                 }
                 Err(err) => Err(err.to_string()),
             };
@@ -3720,6 +3812,7 @@ impl BackendController {
         };
         let tx = self.ui_tx.clone();
         let active_bot_slot = self.active_bot_slot.clone();
+        let active_bot_conversations = self.active_bot_conversations.clone();
         self.runtime.spawn(async move {
             let _ = tx.send(BackendMsg::BotsBusy(true)).await;
             let result = match client.delete_bot(&bot_id).await {
@@ -3729,6 +3822,9 @@ impl BackendController {
                         if slot.as_deref() == Some(bot_id.as_str()) {
                             *slot = None;
                         }
+                    }
+                    if let Ok(mut map) = active_bot_conversations.lock() {
+                        map.remove(&bot_id);
                     }
                     Ok(())
                 }
@@ -3743,7 +3839,13 @@ impl BackendController {
                 })
                 .await;
             if succeeded {
-                let _ = fetch_and_emit_bots(&client, &active_bot_slot, &tx).await;
+                let _ = fetch_and_emit_bots(
+                    &client,
+                    &active_bot_slot,
+                    &active_bot_conversations,
+                    &tx,
+                )
+                .await;
             }
             let _ = tx.send(BackendMsg::BotsBusy(false)).await;
         });
@@ -3758,12 +3860,19 @@ impl BackendController {
         };
         let tx = self.ui_tx.clone();
         let active_bot_slot = self.active_bot_slot.clone();
+        let active_bot_conversations = self.active_bot_conversations.clone();
         self.runtime.spawn(async move {
             let _ = tx.send(BackendMsg::BotsBusy(true)).await;
             let result = match client.set_bots_estop(active).await {
                 Ok(_) => {
                     let _ = fetch_and_emit_connectors(&client, &tx).await;
-                    fetch_and_emit_bots(&client, &active_bot_slot, &tx).await
+                    fetch_and_emit_bots(
+                        &client,
+                        &active_bot_slot,
+                        &active_bot_conversations,
+                        &tx,
+                    )
+                    .await
                 }
                 Err(err) => Err(err.to_string()),
             };
@@ -3787,6 +3896,7 @@ impl BackendController {
         let tx = self.ui_tx.clone();
         let active_ref = self.active_bot_patches.clone();
         let completed_ref = self.last_bot_patch_completed_at.clone();
+        let conv = self.active_bot_conversation(&bot_id);
         self.runtime.spawn(async move {
             let _ = tx.send(BackendMsg::BotsBusy(true)).await;
             let existing = client
@@ -3829,7 +3939,7 @@ impl BackendController {
             let result = match patch_outcome {
                 Ok(_) => {
                     record_bot_patch_completed(&completed_ref, &bot_id);
-                    fetch_and_emit_bot_scope(&client, &bot_id, &tx).await
+                    fetch_and_emit_bot_scope(&client, &bot_id, conv.as_deref(), &tx).await
                 }
                 Err(err) => Err(err.to_string()),
             };
@@ -3851,13 +3961,22 @@ impl BackendController {
         };
         let tx = self.ui_tx.clone();
         let active_bot_slot = self.active_bot_slot.clone();
+        let active_bot_conversations = self.active_bot_conversations.clone();
         self.runtime.spawn(async move {
             let _ = tx.send(BackendMsg::BotsBusy(true)).await;
             let result = match client
                 .resolve_bot_browser_wall(&bot_id, &action, run_id.as_deref())
                 .await
             {
-                Ok(_) => fetch_and_emit_bots(&client, &active_bot_slot, &tx).await,
+                Ok(_) => {
+                    fetch_and_emit_bots(
+                        &client,
+                        &active_bot_slot,
+                        &active_bot_conversations,
+                        &tx,
+                    )
+                    .await
+                }
                 Err(err) => Err(err.to_string()),
             };
             let _ = tx.send(BackendMsg::BotsActionResult(result)).await;
@@ -4055,7 +4174,9 @@ impl BackendController {
         };
         let tx = self.ui_tx.clone();
         let active_bot_slot = self.active_bot_slot.clone();
+        let active_bot_conversations = self.active_bot_conversations.clone();
         let rt_slot = self.realtime_slot.clone();
+        let conv = self.active_bot_conversation(&card.bot_id);
         self.runtime.spawn(async move {
             let _ = tx.send(BackendMsg::BotsBusy(true)).await;
             let is_needs_you =
@@ -4124,12 +4245,24 @@ impl BackendController {
                     .map_err(|e| e.to_string())
             };
             refresh_snapshot_and_emit(&client, &rt_slot, &tx).await;
-            let _ = fetch_and_emit_bots(&client, &active_bot_slot, &tx).await;
+            let _ = fetch_and_emit_bots(
+                &client,
+                &active_bot_slot,
+                &active_bot_conversations,
+                &tx,
+            )
+            .await;
             if let Ok(cards) = client.list_bot_approvals().await {
                 let _ = tx.send(BackendMsg::BotApprovalCardsLoaded(cards)).await;
             }
             if !card.bot_id.is_empty() {
-                let _ = fetch_and_emit_bot_scope(&client, &card.bot_id, &tx).await;
+                let _ = fetch_and_emit_bot_scope(
+                    &client,
+                    &card.bot_id,
+                    conv.as_deref(),
+                    &tx,
+                )
+                .await;
             }
             let _ = tx.send(BackendMsg::BotsActionResult(result)).await;
         });
@@ -4143,10 +4276,12 @@ impl BackendController {
             return;
         };
         let tx = self.ui_tx.clone();
+        let conv = self.active_bot_conversation(&bot_id);
         self.runtime.spawn(async move {
             let res = match client.create_bot_routine(&bot_id, &req).await {
                 Ok(saved) => {
-                    let _ = fetch_and_emit_bot_scope(&client, &bot_id, &tx).await;
+                    let _ =
+                        fetch_and_emit_bot_scope(&client, &bot_id, conv.as_deref(), &tx).await;
                     Ok(saved.routine_id)
                 }
                 Err(err) => Err(format_automation_api_error_ko(&err)),
@@ -4172,10 +4307,12 @@ impl BackendController {
             return;
         };
         let tx = self.ui_tx.clone();
+        let conv = self.active_bot_conversation(&bot_id);
         self.runtime.spawn(async move {
             let res = match client.patch_bot_routine(&bot_id, &routine_id, &patch).await {
                 Ok(saved) => {
-                    let _ = fetch_and_emit_bot_scope(&client, &bot_id, &tx).await;
+                    let _ =
+                        fetch_and_emit_bot_scope(&client, &bot_id, conv.as_deref(), &tx).await;
                     Ok(saved.routine_id)
                 }
                 Err(err) => Err(format_automation_api_error_ko(&err)),
@@ -4201,9 +4338,10 @@ impl BackendController {
             return;
         };
         let tx = self.ui_tx.clone();
+        let conv = self.active_bot_conversation(&bot_id);
         self.runtime.spawn(async move {
             let res = match client.delete_bot_routine(&bot_id, &routine_id).await {
-                Ok(_) => fetch_and_emit_bot_scope(&client, &bot_id, &tx).await,
+                Ok(_) => fetch_and_emit_bot_scope(&client, &bot_id, conv.as_deref(), &tx).await,
                 Err(err) => Err(format_automation_api_error_ko(&err)),
             };
             if from_modal {
@@ -4582,9 +4720,10 @@ impl BackendController {
             return;
         };
         let tx = self.ui_tx.clone();
+        let conv = self.active_bot_conversation(&bot_id);
         self.runtime.spawn(async move {
             let res = match client.run_bot_routine(&bot_id, &routine_id).await {
-                Ok(_) => fetch_and_emit_bot_scope(&client, &bot_id, &tx).await,
+                Ok(_) => fetch_and_emit_bot_scope(&client, &bot_id, conv.as_deref(), &tx).await,
                 Err(err) => Err(format_automation_api_error_ko(&err)),
             };
             let _ = tx.send(BackendMsg::BotsActionResult(res)).await;
@@ -4600,8 +4739,9 @@ impl BackendController {
             return;
         };
         let tx = self.ui_tx.clone();
+        let conv = self.active_bot_conversation(&bot_id);
         self.runtime.spawn(async move {
-            let _ = fetch_and_emit_bot_scope(&client, &bot_id, &tx).await;
+            let _ = fetch_and_emit_bot_scope(&client, &bot_id, conv.as_deref(), &tx).await;
             let routine_res = match client.get_bot_detail(&bot_id).await {
                 Ok(detail) => {
                     if let Some(routine) = detail
@@ -4657,10 +4797,12 @@ impl BackendController {
             return;
         };
         let tx = self.ui_tx.clone();
+        let conv = self.active_bot_conversation(&bot_id);
         self.runtime.spawn(async move {
             let res = match client.create_bot_workflow(&bot_id, &req).await {
                 Ok(saved) => {
-                    let _ = fetch_and_emit_bot_scope(&client, &bot_id, &tx).await;
+                    let _ =
+                        fetch_and_emit_bot_scope(&client, &bot_id, conv.as_deref(), &tx).await;
                     Ok(saved.workflow_id)
                 }
                 Err(err) => Err(format_automation_api_error_ko(&err)),
@@ -4682,10 +4824,12 @@ impl BackendController {
             return;
         };
         let tx = self.ui_tx.clone();
+        let conv = self.active_bot_conversation(&bot_id);
         self.runtime.spawn(async move {
             let res = match client.patch_bot_workflow(&bot_id, &workflow_id, &patch).await {
                 Ok(saved) => {
-                    let _ = fetch_and_emit_bot_scope(&client, &bot_id, &tx).await;
+                    let _ =
+                        fetch_and_emit_bot_scope(&client, &bot_id, conv.as_deref(), &tx).await;
                     Ok(saved.workflow_id)
                 }
                 Err(err) => Err(format_automation_api_error_ko(&err)),
@@ -4702,9 +4846,10 @@ impl BackendController {
             return;
         };
         let tx = self.ui_tx.clone();
+        let conv = self.active_bot_conversation(&bot_id);
         self.runtime.spawn(async move {
             let res = match client.delete_bot_workflow(&bot_id, &workflow_id).await {
-                Ok(_) => fetch_and_emit_bot_scope(&client, &bot_id, &tx).await,
+                Ok(_) => fetch_and_emit_bot_scope(&client, &bot_id, conv.as_deref(), &tx).await,
                 Err(err) => Err(format_automation_api_error_ko(&err)),
             };
             let _ = tx.send(BackendMsg::BotsActionResult(res)).await;
@@ -4736,10 +4881,12 @@ impl BackendController {
             return;
         };
         let tx = self.ui_tx.clone();
+        let conv = self.active_bot_conversation(&bot_id);
         self.runtime.spawn(async move {
             let res = match client.run_bot_workflow(&bot_id, &workflow_id).await {
                 Ok(run) => {
-                    let _ = fetch_and_emit_bot_scope(&client, &bot_id, &tx).await;
+                    let _ =
+                        fetch_and_emit_bot_scope(&client, &bot_id, conv.as_deref(), &tx).await;
                     if let Ok(trace) = client.get_workflow_run_steps(&run.workflow_run_id).await {
                         let _ = tx.send(BackendMsg::WorkflowStepsLoaded(Ok(trace))).await;
                     }
@@ -4770,13 +4917,14 @@ impl BackendController {
             return;
         };
         let tx = self.ui_tx.clone();
+        let conv = self.active_bot_conversation(&bot_id);
         self.runtime.spawn(async move {
             let res = match client.cancel_workflow_run(&run_id).await {
                 Ok(_) => {
                     if let Ok(trace) = client.get_workflow_run_steps(&run_id).await {
                         let _ = tx.send(BackendMsg::WorkflowStepsLoaded(Ok(trace))).await;
                     }
-                    fetch_and_emit_bot_scope(&client, &bot_id, &tx).await
+                    fetch_and_emit_bot_scope(&client, &bot_id, conv.as_deref(), &tx).await
                 }
                 Err(err) => Err(err.to_string()),
             };
@@ -4795,6 +4943,7 @@ impl BackendController {
             return;
         };
         let tx = self.ui_tx.clone();
+        let conv = self.active_bot_conversation(&bot_id);
         self.runtime.spawn(async move {
             let payload = serde_json::json!({
                 "decision": if approved { "approve" } else { "reject" },
@@ -4808,7 +4957,7 @@ impl BackendController {
                     if let Ok(trace) = client.get_workflow_run_steps(&run_id).await {
                         let _ = tx.send(BackendMsg::WorkflowStepsLoaded(Ok(trace))).await;
                     }
-                    fetch_and_emit_bot_scope(&client, &bot_id, &tx).await
+                    fetch_and_emit_bot_scope(&client, &bot_id, conv.as_deref(), &tx).await
                 }
                 Err(err) => Err(err.to_string()),
             };
@@ -5460,6 +5609,7 @@ impl BackendController {
         };
         let tx = self.ui_tx.clone();
         let active_bot_slot = self.active_bot_slot.clone();
+        let active_bot_conversations = self.active_bot_conversations.clone();
         self.runtime.spawn(async move {
             let mut known_bots = match client.list_bots().await {
                 Ok(bots) => bots,
@@ -5477,7 +5627,13 @@ impl BackendController {
                     }
                     Err(err) => {
                         if created_any {
-                            let _ = fetch_and_emit_bots(&client, &active_bot_slot, &tx).await;
+                            let _ = fetch_and_emit_bots(
+                                &client,
+                                &active_bot_slot,
+                                &active_bot_conversations,
+                                &tx,
+                            )
+                            .await;
                         }
                         let _ = tx.send(BackendMsg::RoomCreated(Err(err))).await;
                         return;
@@ -5494,7 +5650,13 @@ impl BackendController {
                     }
                     Err(err) => {
                         if created_any {
-                            let _ = fetch_and_emit_bots(&client, &active_bot_slot, &tx).await;
+                            let _ = fetch_and_emit_bots(
+                                &client,
+                                &active_bot_slot,
+                                &active_bot_conversations,
+                                &tx,
+                            )
+                            .await;
                         }
                         let _ = tx.send(BackendMsg::RoomCreated(Err(err))).await;
                         return;
@@ -5512,7 +5674,13 @@ impl BackendController {
                 starter_prompt: plan.starter_prompt,
             };
 
-            let _ = fetch_and_emit_bots(&client, &active_bot_slot, &tx).await;
+            let _ = fetch_and_emit_bots(
+                &client,
+                &active_bot_slot,
+                &active_bot_conversations,
+                &tx,
+            )
+            .await;
 
             match client.create_room(&room_req).await {
                 Ok(room) => {
@@ -5589,6 +5757,7 @@ impl BackendController {
         conversation_id: Option<String>,
         before_seq: Option<String>,
         limit: usize,
+        request_generation: Option<u64>,
     ) {
         let Some(client) = self.client_slot.lock().expect("client").clone() else {
             return;
@@ -5609,6 +5778,8 @@ impl BackendController {
             let _ = tx
                 .send(BackendMsg::BotMessagesPageLoaded {
                     bot_id,
+                    requested_conversation_id: conversation_id,
+                    request_generation,
                     before_seq,
                     requested_at,
                     result: res,
@@ -6178,9 +6349,19 @@ async fn refresh_qa_requests_after_mutation(
         .await;
 }
 
+fn lookup_bot_conversation(
+    map: &Arc<Mutex<HashMap<String, String>>>,
+    bot_id: &str,
+) -> Option<String> {
+    map.lock()
+        .ok()
+        .and_then(|guard| guard.get(bot_id).cloned())
+}
+
 async fn fetch_and_emit_bots(
     client: &DeskClient,
     active_bot_slot: &Arc<Mutex<Option<String>>>,
+    active_bot_conversations: &Arc<Mutex<HashMap<String, String>>>,
     tx: &async_channel::Sender<BackendMsg>,
 ) -> std::result::Result<(), String> {
     let requested_at = Instant::now();
@@ -6188,6 +6369,20 @@ async fn fetch_and_emit_bots(
     let (status_res, bots_res) = tokio::join!(client.get_bots_status(), client.list_bots());
     let status = status_res.map_err(|e| e.to_string())?;
     let bots = bots_res.map_err(|e| e.to_string())?;
+
+    if let Ok(mut map) = active_bot_conversations.lock() {
+        for bot in &bots {
+            if let Some(cid) = bot
+                .conversation_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                map.entry(bot.bot_id.clone())
+                    .or_insert_with(|| cid.to_string());
+            }
+        }
+    }
 
     let target_bot_id = {
         let mut slot = active_bot_slot.lock().expect("active bot slot");
@@ -6259,7 +6454,8 @@ async fn fetch_and_emit_bots(
     }
 
     if let Some(bot_id) = target_bot_id {
-        fetch_and_emit_bot_scope(client, &bot_id, tx).await?;
+        let target_conv = lookup_bot_conversation(active_bot_conversations, &bot_id);
+        fetch_and_emit_bot_scope(client, &bot_id, target_conv.as_deref(), tx).await?;
     }
     Ok(())
 }
@@ -6318,14 +6514,21 @@ async fn fetch_and_emit_connectors(
 async fn fetch_and_emit_bot_messages(
     client: &DeskClient,
     bot_id: &str,
+    conversation_id: Option<String>,
+    request_generation: Option<u64>,
     tx: &async_channel::Sender<BackendMsg>,
 ) {
     let requested_at = Instant::now();
-    match client.list_bot_messages_page(bot_id, None, None, 40).await {
+    match client
+        .list_bot_messages_page(bot_id, conversation_id.as_deref(), None, 40)
+        .await
+    {
         Ok(page) => {
             let _ = tx
                 .send(BackendMsg::BotMessagesPageLoaded {
                     bot_id: bot_id.to_string(),
+                    requested_conversation_id: conversation_id,
+                    request_generation,
                     before_seq: None,
                     requested_at,
                     result: Ok(Box::new(page)),
@@ -6337,6 +6540,8 @@ async fn fetch_and_emit_bot_messages(
                 let _ = tx
                     .send(BackendMsg::BotMessagesLoaded {
                         bot_id: bot_id.to_string(),
+                        requested_conversation_id: conversation_id,
+                        request_generation,
                         messages,
                         requested_at,
                     })
@@ -6349,9 +6554,14 @@ async fn fetch_and_emit_bot_messages(
 async fn fetch_and_emit_bot_scope(
     client: &DeskClient,
     bot_id: &str,
+    conversation_id: Option<&str>,
     tx: &async_channel::Sender<BackendMsg>,
 ) -> std::result::Result<(), String> {
     let requested_at = Instant::now();
+    let requested_conversation_id = conversation_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
     let (
         runs_res,
         (),
@@ -6367,7 +6577,7 @@ async fn fetch_and_emit_bot_scope(
         mcp_preview_res,
     ) = tokio::join!(
         client.list_bot_runs(bot_id),
-        fetch_and_emit_bot_messages(client, bot_id, tx),
+        fetch_and_emit_bot_messages(client, bot_id, requested_conversation_id, None, tx),
         client.get_bot_walkthrough(bot_id),
         client.list_bot_genui(bot_id),
         client.get_bot_detail(bot_id),
@@ -6893,50 +7103,59 @@ pub fn map_realtime_notice_to_backend_msg(notice: RealtimeNotice, connection: u6
         RealtimeNotice::BotBrowserWall(ev) => Some(BackendMsg::BotBrowserWall(ev)),
         RealtimeNotice::BotChatDelta {
             bot_id,
+            conversation_id,
             message_id,
             seq,
             delta,
-            ..
         } => Some(BackendMsg::BotChatDelta {
             bot_id,
+            conversation_id,
             message_id,
             seq,
             delta,
         }),
         RealtimeNotice::BotChatDone {
             bot_id,
+            conversation_id,
             message_id,
             content,
             ..
         } => Some(BackendMsg::BotChatDone {
             bot_id,
+            conversation_id,
             message_id,
             content,
         }),
         RealtimeNotice::BotChatProgress {
             bot_id,
+            conversation_id,
             message_id,
             phase,
             label,
             heartbeat,
-            ..
         } => Some(BackendMsg::BotChatProgress {
             bot_id,
+            conversation_id,
             progress: BotChatProgress {
                 message_id,
                 phase,
+                is_final: None,
                 label: (!label.trim().is_empty()).then_some(label),
                 heartbeat,
             },
         }),
         RealtimeNotice::BotChatUpdated {
             bot_id,
+            conversation_id,
             event_type,
             progress,
-            ..
         } => {
             if event_type.starts_with("bot.chat.") {
-                Some(BackendMsg::BotChatChanged { bot_id, progress })
+                Some(BackendMsg::BotChatChanged {
+                    bot_id,
+                    conversation_id,
+                    progress,
+                })
             } else {
                 Some(BackendMsg::BotScopeChanged(bot_id))
             }

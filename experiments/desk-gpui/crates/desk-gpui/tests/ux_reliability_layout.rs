@@ -536,6 +536,7 @@ fn measure_approval_reason_callouts(window: &mut Window, cx: &mut App, failures:
             role: "코딩".to_string(),
             avatar_seed: None,
             origin_template_id: None,
+            conversation_id: Some("conv-bot-1".to_string()),
             state: "waiting".to_string(),
             autonomy_level: 0,
             approval_mode: Some("ask_every_time".to_string()),
@@ -1854,6 +1855,7 @@ fn measure_wave2_virtualized_transcript_prepend_anchor_and_compact_card(
             name: "대용량 코딩 봇".to_string(),
             role: "개발".to_string(),
             origin_template_id: None,
+            conversation_id: Some("conv-bot-10k".to_string()),
             avatar_seed: None,
             state: "idle".to_string(),
             autonomy_level: 1,
@@ -1865,15 +1867,18 @@ fn measure_wave2_virtualized_transcript_prepend_anchor_and_compact_card(
         };
         p.set_bots(vec![bot], Some("bot-10k".to_string()), cx);
         p.select_bot_external("bot-10k".to_string(), cx);
-        p.on_load_bot_messages_page = Some(Arc::new(|_, _, _, _| {}));
+        p.on_load_bot_messages_page = Some(Arc::new(|_| {}));
         p.on_load_room_messages_page = Some(Arc::new(|_, _, _| {}));
         let bot_messages: Vec<crate::bots_pane::BotChatMessageView> = (41..=10_040)
             .map(|i| crate::bots_pane::BotChatMessageView {
                 message_id: format!("bm-{i}"),
+                conversation_id: Some("conv-bot-10k".to_string()),
                 role: if i % 2 == 0 { "assistant" } else { "user" }.to_string(),
                 content: format!("대용량 가상화 1:1 메시지 #{i} 검증 본문"),
                 page_seq: Some(i.to_string()),
                 content_revision: Some(1),
+                phase: desk_protocol::BotMessagePhase::Done,
+                is_final: Some(true),
                 ..Default::default()
             })
             .collect();
@@ -1881,6 +1886,9 @@ fn measure_wave2_virtualized_transcript_prepend_anchor_and_compact_card(
             "bot-10k",
             crate::bots_pane::BotMessagesPageUpdate {
                 requested_at: std::time::Instant::now(),
+                request_generation: Some(0),
+                requested_conversation_id: Some("conv-bot-10k".to_string()),
+                response_conversation_id: Some("conv-bot-10k".to_string()),
                 before_seq: None,
                 messages: bot_messages,
                 has_more: true,
@@ -1946,10 +1954,13 @@ fn measure_wave2_virtualized_transcript_prepend_anchor_and_compact_card(
     let bot_older_40: Vec<crate::bots_pane::BotChatMessageView> = (1..=40)
         .map(|i| crate::bots_pane::BotChatMessageView {
             message_id: format!("bm-{i}"),
+            conversation_id: Some("conv-bot-10k".to_string()),
             role: if i % 2 == 0 { "assistant" } else { "user" }.to_string(),
             content: format!("이전 페이지 1:1 메시지 #{i} 검증 본문"),
             page_seq: Some(i.to_string()),
             content_revision: Some(1),
+            phase: desk_protocol::BotMessagePhase::Done,
+            is_final: Some(true),
             ..Default::default()
         })
         .collect();
@@ -1959,6 +1970,9 @@ fn measure_wave2_virtualized_transcript_prepend_anchor_and_compact_card(
             "bot-10k",
             crate::bots_pane::BotMessagesPageUpdate {
                 requested_at: std::time::Instant::now(),
+                request_generation: Some(0),
+                requested_conversation_id: Some("conv-bot-10k".to_string()),
+                response_conversation_id: Some("conv-bot-10k".to_string()),
                 before_seq: Some("41".to_string()),
                 messages: bot_older_40,
                 has_more: false,
@@ -2004,6 +2018,7 @@ fn measure_wave2_virtualized_transcript_prepend_anchor_and_compact_card(
         for step in 1..=10u64 {
             p.apply_chat_delta(
                 "bot-10k",
+                Some("conv-bot-10k"),
                 "m-live-stream",
                 step,
                 &format!("조각{step} "),
@@ -2014,13 +2029,19 @@ fn measure_wave2_virtualized_transcript_prepend_anchor_and_compact_card(
             "bot-10k",
             crate::bots_pane::BotMessagesPageUpdate {
                 requested_at: std::time::Instant::now(),
+                request_generation: Some(0),
+                requested_conversation_id: Some("conv-bot-10k".to_string()),
+                response_conversation_id: Some("conv-bot-10k".to_string()),
                 before_seq: None,
                 messages: vec![crate::bots_pane::BotChatMessageView {
                     message_id: "m-live-stream".to_string(),
+                    conversation_id: Some("conv-bot-10k".to_string()),
                     role: "assistant".to_string(),
                     content: "서버 확정 응답 본문".to_string(),
                     page_seq: Some("10041".to_string()),
                     content_revision: Some(1),
+                    phase: desk_protocol::BotMessagePhase::Done,
+                    is_final: Some(true),
                     tool_output_blob_id: Some("blob-live-1".to_string()),
                     truncated: true,
                     ..Default::default()

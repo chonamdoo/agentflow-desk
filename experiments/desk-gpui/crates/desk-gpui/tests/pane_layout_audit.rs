@@ -756,6 +756,7 @@ fn measure_bots_pane(
             name: "딥 드릴 전략 리서치 & 아키텍처 리뷰어".to_string(),
             role: "심층 코드·디자인 분석".to_string(),
             origin_template_id: None,
+            conversation_id: Some("conv-bot-deep-drill".to_string()),
             avatar_seed: None,
             state: "active".to_string(),
             autonomy_level: 2,
@@ -772,6 +773,7 @@ fn measure_bots_pane(
             name: "모바일 QA 크로스체크 검증 봇".to_string(),
             role: "QA 검증".to_string(),
             origin_template_id: None,
+            conversation_id: Some("conv-bot-qa-auditor".to_string()),
             avatar_seed: None,
             state: "active".to_string(),
             autonomy_level: 1,
@@ -1001,7 +1003,14 @@ fn measure_bots_pane(
         accumulated_stream.push_str(chunk);
         probe.lock().expect("clear").clear();
         bots_pane.update(cx, |pane, cx| {
-            pane.apply_chat_delta("bot-deep-drill", "msg-stream-1", (step_ix + 1) as u64, chunk, cx);
+            pane.apply_chat_delta(
+                "bot-deep-drill",
+                Some("conv-bot-deep-drill"),
+                "msg-stream-1",
+                (step_ix + 1) as u64,
+                chunk,
+                cx,
+            );
         });
         prepaint_sized(
             div().w(px(pane_w)).h(px(pane_h)).child(bots_pane.clone()).into_any_element(),
@@ -1057,7 +1066,13 @@ fn measure_bots_pane(
 
     probe.lock().expect("clear").clear();
     bots_pane.update(cx, |pane, cx| {
-        pane.apply_chat_done("bot-deep-drill", "msg-stream-1", &accumulated_stream, cx);
+        pane.apply_chat_done(
+            "bot-deep-drill",
+            Some("conv-bot-deep-drill"),
+            "msg-stream-1",
+            &accumulated_stream,
+            cx,
+        );
     });
     prepaint_sized(
         div().w(px(pane_w)).h(px(pane_h)).child(bots_pane.clone()).into_any_element(),

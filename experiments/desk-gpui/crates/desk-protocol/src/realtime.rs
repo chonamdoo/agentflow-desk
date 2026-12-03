@@ -65,17 +65,37 @@ pub struct ProviderLimitReachedNotice {
 /// Discrete notification emitted when `/ws` state changes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BotChatPhase {
+    Pending,
     Pass1,
     Pass2,
     Single,
     Done,
     Failed,
+    Unknown,
+}
+
+impl BotChatPhase {
+    pub const fn is_final(self) -> bool {
+        matches!(self, Self::Done | Self::Failed)
+    }
+
+    pub const fn to_message_phase(self) -> crate::bots::BotMessagePhase {
+        match self {
+            Self::Pending => crate::bots::BotMessagePhase::Pending,
+            Self::Pass1 => crate::bots::BotMessagePhase::Pass1,
+            Self::Pass2 => crate::bots::BotMessagePhase::Pass2,
+            Self::Done => crate::bots::BotMessagePhase::Done,
+            Self::Failed => crate::bots::BotMessagePhase::Failed,
+            Self::Single | Self::Unknown => crate::bots::BotMessagePhase::Unknown,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BotChatProgress {
     pub message_id: String,
     pub phase: BotChatPhase,
+    pub is_final: Option<bool>,
     pub label: Option<String>,
     pub heartbeat: bool,
 }
@@ -879,14 +899,15 @@ fn parse_bot_chat_ws_event(event: &Value) -> Option<RealtimeNotice> {
     })
 }
 
-fn parse_bot_chat_phase(raw: &str) -> Option<BotChatPhase> {
+pub fn parse_bot_chat_phase(raw: &str) -> BotChatPhase {
     match raw.trim().to_ascii_lowercase().as_str() {
-        "pass1" => Some(BotChatPhase::Pass1),
-        "pass2" => Some(BotChatPhase::Pass2),
-        "single" => Some(BotChatPhase::Single),
-        "done" => Some(BotChatPhase::Done),
-        "failed" => Some(BotChatPhase::Failed),
-        _ => None,
+        "pending" => BotChatPhase::Pending,
+        "pass1" => BotChatPhase::Pass1,
+        "pass2" => BotChatPhase::Pass2,
+        "single" => BotChatPhase::Single,
+        "done" => BotChatPhase::Done,
+        "failed" => BotChatPhase::Failed,
+        _ => BotChatPhase::Unknown,
     }
 }
 
@@ -903,7 +924,11 @@ fn parse_bot_chat_progress_ws_event(event: &Value) -> Option<RealtimeNotice> {
     let bot_id = extract_non_empty_str(payload, &["botId", "bot_id"])
         .or_else(|| extract_non_empty_str(event, &["botId", "bot_id"]))?;
     let message_id = extract_non_empty_str(payload, &["messageId", "message_id"])?;
-    let phase = parse_bot_chat_phase(payload.get("phase")?.as_str()?)?;
+    let phase = payload
+        .get("phase")
+        .and_then(Value::as_str)
+        .map(parse_bot_chat_phase)
+        .unwrap_or(BotChatPhase::Unknown);
     let label = extract_non_empty_str(payload, &["label"])?;
     let conversation_id = extract_non_empty_str(payload, &["conversationId", "conversation_id"])
         .or_else(|| extract_non_empty_str(event, &["conversationId", "conversation_id"]));
@@ -925,15 +950,25 @@ fn parse_bot_chat_progress(event_type: &str, payload: &Value) -> Option<BotChatP
     if event_type != "bot.chat.message" {
         return None;
     }
-    let phase = parse_bot_chat_phase(payload.get("phase")?.as_str()?)?;
+    let message_id = extract_non_empty_str(payload, &["messageId", "message_id"])?;
+    let phase = payload
+        .get("phase")
+        .and_then(Value::as_str)
+        .map(parse_bot_chat_phase)
+        .unwrap_or(BotChatPhase::Unknown);
+    let is_final = payload
+        .get("isFinal")
+        .or_else(|| payload.get("is_final"))
+        .and_then(Value::as_bool);
     let label = extract_non_empty_str(payload, &["label"]);
     let heartbeat = payload
         .get("heartbeat")
         .and_then(Value::as_bool)
         .unwrap_or(false);
     Some(BotChatProgress {
-        message_id: extract_non_empty_str(payload, &["messageId", "message_id"])?,
+        message_id,
         phase,
+        is_final,
         label,
         heartbeat,
     })
@@ -1529,6 +1564,69 @@ mod tests {
                 progress: Some(BotChatProgress {
                     message_id: "msg-7".into(),
                     phase: BotChatPhase::Pass2,
+                    is_final: None,
+                    label: None,
+                    heartbeat: false,
+                }),
+            }]
+        );
+
+        let with_unknown_and_final = RawEventEnvelope {
+            seq: 103,
+            session_id: None,
+            event_type: "bot.chat.message".into(),
+            payload: serde_json::json!({
+                "botId": "bot-dd",
+                "conversationId": "conv-1",
+                "messageId": "msg-8",
+                "phase": "future_phase",
+                "isFinal": true
+            }),
+            ts: String::new(),
+        };
+        assert_eq!(
+            classify_realtime_event_notices(&with_unknown_and_final),
+            vec![RealtimeNotice::BotChatUpdated {
+                bot_id: "bot-dd".into(),
+                conversation_id: Some("conv-1".into()),
+                event_type: "bot.chat.message".into(),
+                progress: Some(BotChatProgress {
+                    message_id: "msg-8".into(),
+                    phase: BotChatPhase::Unknown,
+                    is_final: Some(true),
+                    label: None,
+                    heartbeat: false,
+                }),
+            }]
+        );
+        assert!(!BotChatPhase::Unknown.is_final());
+        assert!(!BotChatPhase::Pending.is_final());
+        assert!(BotChatPhase::Done.is_final());
+        assert!(BotChatPhase::Failed.is_final());
+
+        let pending_env = RawEventEnvelope {
+            seq: 104,
+            session_id: None,
+            event_type: "bot.chat.message".into(),
+            payload: serde_json::json!({
+                "botId": "bot-dd",
+                "conversationId": "conv-1",
+                "messageId": "msg-9",
+                "phase": "pending",
+                "isFinal": false
+            }),
+            ts: String::new(),
+        };
+        assert_eq!(
+            classify_realtime_event_notices(&pending_env),
+            vec![RealtimeNotice::BotChatUpdated {
+                bot_id: "bot-dd".into(),
+                conversation_id: Some("conv-1".into()),
+                event_type: "bot.chat.message".into(),
+                progress: Some(BotChatProgress {
+                    message_id: "msg-9".into(),
+                    phase: BotChatPhase::Pending,
+                    is_final: Some(false),
                     label: None,
                     heartbeat: false,
                 }),
