@@ -1076,13 +1076,8 @@ async fn handle_workbench(
         Ok(s) => s,
         Err(err) => return Some(db_error_response(err, &b1)),
     };
-    let workdir = PathBuf::from(
-        session
-            .worktree_path
-            .as_deref()
-            .filter(|s| !s.is_empty())
-            .unwrap_or(&session.cwd),
-    );
+    let workdir =
+        PathBuf::from(crate::session_runner::resolve_effective_session_cwd(ctx.db, &session).await);
 
     if sub == "checkpoints" && *method == Method::GET {
         return Some(json_response_opts(

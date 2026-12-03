@@ -158,7 +158,7 @@ impl ClaudeAdapter {
         match permission.policy() {
             TurnPermissionPolicy::WorkspaceAutoEdit => {
                 args.push("--permission-mode".to_string());
-                args.push("acceptEdits".to_string());
+                args.push("auto".to_string());
             }
             TurnPermissionPolicy::FullBypass => {
                 args.push("--dangerously-skip-permissions".to_string());

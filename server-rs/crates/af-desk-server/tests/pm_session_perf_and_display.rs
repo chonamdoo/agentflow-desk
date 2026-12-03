@@ -1126,3 +1126,113 @@ fn evaluate_session_resume_policy_covers_thresholds_legacy_rows_roles_providers_
     assert_eq!(d_no_tok_after_timeout.reseed_reason, None);
     assert!(d_no_tok_after_timeout.use_structured_handoff);
 }
+
+#[tokio::test]
+async fn legacy_pm_session_with_dot_cwd_resolves_project_path_and_passes_claude_auto_mode() {
+    let script = r#"#!/bin/sh
+echo "PWD=$(pwd)" >> "__CALLS_LOG__"
+for arg in "$@"; do
+  printf 'ARG=%s\n' "$arg" >> "__CALLS_LOG__"
+done
+printf '{"type":"system","subtype":"init","session_id":"cli-auto-cwd-1"}\n'
+printf '{"type":"assistant","message":{"id":"msg_auto_1","content":[{"type":"text","text":"QA 테스트 실행 완료"}],"usage":{"input_tokens":120,"output_tokens":40,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}}}\n'
+printf '{"type":"result","subtype":"success","session_id":"cli-auto-cwd-1","result":"QA 테스트 실행 완료"}\n'
+"#;
+
+    let harness = TestHarness::start("dot-cwd-auto-mode", script).await;
+    fs::write(harness.repo_dir.join("qa-marker.txt"), "ok\n").expect("write marker file");
+
+    let db = harness.open_db();
+    let (project, _) = db
+        .create_project(&json!({
+            "name": "agentflow-desk",
+            "path": harness.repo_dir.display().to_string(),
+        }))
+        .expect("create project");
+    let (session, _) = db
+        .create_session(&json!({
+            "projectId": project.id,
+            "role": "pm",
+            "provider": "claude",
+            "model": "claude-opus-5-5",
+            "cwd": harness.repo_dir.display().to_string(),
+            "startMeta": { "autonomyExplicit": false }
+        }))
+        .expect("create pm session");
+
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE sessions SET cwd = '.', autonomy = 'supervised', start_meta = NULL WHERE id = ?1",
+            params![session.id],
+        )?;
+        Ok(())
+    })
+    .expect("simulate legacy dot cwd session");
+
+    let (post_status, _) = harness
+        .req(
+            Method::POST,
+            &format!("/api/sessions/{}/messages", session.id),
+            Some(json!({ "text": "버그가 더 있을지 모르니 qa봇 호출해서 테스트 진행해" })),
+        )
+        .await;
+    assert_eq!(post_status, StatusCode::OK);
+
+    let detail = harness.wait_idle(&session.id, 1).await;
+    assert_eq!(detail["turns"][0]["status"].as_str(), Some("completed"));
+
+    let logged = fs::read_to_string(&harness.calls_log).expect("read calls log");
+    let canonical_repo = fs::canonicalize(&harness.repo_dir).expect("canonical repo");
+    let logged_pwd = logged
+        .lines()
+        .find_map(|line| line.strip_prefix("PWD="))
+        .expect("logged PWD line");
+    assert_eq!(
+        fs::canonicalize(logged_pwd).expect("canonical logged pwd"),
+        canonical_repo,
+        "legacy cwd='.' PM session must spawn Claude inside project.path, got log:\n{logged}"
+    );
+
+    let logged_args: Vec<&str> = logged
+        .lines()
+        .filter_map(|line| line.strip_prefix("ARG="))
+        .collect();
+    assert!(
+        logged_args
+            .windows(2)
+            .any(|w| w == ["--permission-mode", "auto"]),
+        "default auto autonomy must pass --permission-mode auto to Claude, got: {logged_args:?}"
+    );
+    assert!(
+        !logged_args
+            .windows(2)
+            .any(|w| w == ["--permission-mode", "acceptEdits"]),
+        "Claude headless default auto autonomy must not fall back to acceptEdits: {logged_args:?}"
+    );
+    let system_prompt = logged_args
+        .windows(2)
+        .find_map(|w| (w[0] == "--append-system-prompt").then_some(w[1]))
+        .expect("append-system-prompt arg");
+    assert!(
+        system_prompt.contains(&format!("(workspace: {})", harness.repo_dir.display())),
+        "PM role prompt must embed resolved project path, got: {system_prompt}"
+    );
+    assert!(
+        !system_prompt.contains("(workspace: .)"),
+        "PM role prompt must not embed placeholder dot workspace: {system_prompt}"
+    );
+
+    let (files_status, files_body) = harness
+        .req(
+            Method::GET,
+            &format!("/api/sessions/{}/files", session.id),
+            None,
+        )
+        .await;
+    assert_eq!(files_status, StatusCode::OK, "{files_body}");
+    let files_json = files_body.to_string();
+    assert!(
+        files_json.contains("qa-marker.txt"),
+        "session files API must list project.path for legacy cwd='.' session, got: {files_json}"
+    );
+}

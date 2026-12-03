@@ -159,8 +159,8 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
                 Ok(s) => s,
                 Err(err) => return Some(db_error_response(err, ctx)),
             };
-            let folder = session.worktree_path.as_deref().unwrap_or(&session.cwd);
-            Some(match list_folder_tree(Path::new(folder)) {
+            let folder = crate::session_runner::resolve_effective_session_cwd(ctx.db, &session).await;
+            Some(match list_folder_tree(Path::new(&folder)) {
                 Ok(resp) => json_response_opts(StatusCode::OK, &resp, ctx.csp_host, ctx.skip_csp),
                 Err((code, msg)) => json_error_opts(
                     StatusCode::NOT_FOUND,
@@ -187,9 +187,9 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
                 Ok(s) => s,
                 Err(err) => return Some(db_error_response(err, ctx)),
             };
-            let folder = session.worktree_path.as_deref().unwrap_or(&session.cwd);
+            let folder = crate::session_runner::resolve_effective_session_cwd(ctx.db, &session).await;
             Some(read_session_file_content(
-                Path::new(folder),
+                Path::new(&folder),
                 &req_path,
                 ctx.csp_host,
                 ctx.skip_csp,

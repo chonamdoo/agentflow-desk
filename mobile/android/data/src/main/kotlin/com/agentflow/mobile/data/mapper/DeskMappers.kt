@@ -222,17 +222,29 @@ object DeskMappers {
     }
 
     fun mapBotRoutine(dto: BotRoutineDto, botId: String): BotRoutineSummary {
-        val paused = dto.watchDisabled || dto.state.equals("paused", ignoreCase = true)
+        val paused = (dto.paused == true) || dto.watchDisabled || dto.state.equals("paused", ignoreCase = true)
+        val resolvedTitle = dto.title?.takeIf { it.isNotBlank() }
+            ?: dto.meta?.title?.takeIf { it.isNotBlank() }
+            ?: dto.meta?.name?.takeIf { it.isNotBlank() }
+            ?: dto.routineId
+        val resolvedCron = dto.cron?.takeIf { it.isNotBlank() }
+            ?: dto.meta?.cron?.takeIf { it.isNotBlank() }
+            ?: dto.meta?.scheduleExpr?.takeIf { it.isNotBlank() }
+        val resolvedTimezone = dto.timezone?.takeIf { it.isNotBlank() }
+            ?: dto.meta?.timezone?.takeIf { it.isNotBlank() }
+        val resolvedScheduleMode = dto.scheduleMode?.takeIf { it.isNotBlank() }
+            ?: dto.meta?.scheduleMode?.takeIf { it.isNotBlank() }
+            ?: dto.meta?.scheduleKind?.takeIf { it.isNotBlank() }
         return BotRoutineSummary(
             routineId = dto.routineId,
             botId = botId,
-            title = dto.title?.takeIf { it.isNotBlank() } ?: dto.routineId,
+            title = resolvedTitle,
             triggerKind = dto.triggerKind,
             state = dto.state,
             paused = paused,
-            cron = dto.cron?.takeIf { it.isNotBlank() },
-            timezone = dto.timezone?.takeIf { it.isNotBlank() },
-            scheduleMode = dto.scheduleMode?.takeIf { it.isNotBlank() },
+            cron = resolvedCron,
+            timezone = resolvedTimezone,
+            scheduleMode = resolvedScheduleMode,
             nextRunAtEpochMs = dto.nextRunAtMs?.let(::normalizeEpochMs),
             lastTickAtEpochMs = dto.lastTickAt?.let(::normalizeEpochMs),
             lastTickResult = dto.lastTickResult?.takeIf { it.isNotBlank() },

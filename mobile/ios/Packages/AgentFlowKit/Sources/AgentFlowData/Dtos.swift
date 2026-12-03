@@ -93,11 +93,22 @@ public struct BotDetailResponseDTO: Decodable, Sendable {
         public let scopeJson: String?
     }
 
+    public struct RoutineMetaDTO: Decodable, Sendable {
+        public let title: String?
+        public let name: String?
+        public let cron: String?
+        public let scheduleExpr: String?
+        public let scheduleMode: String?
+        public let scheduleKind: String?
+        public let timezone: String?
+    }
+
     public struct RoutineDTO: Decodable, Sendable {
         public let routineId: String
         public let title: String?
         public let triggerKind: String?
         public let state: String?
+        public let paused: Bool?
         public let watchDisabled: Bool?
         public let cron: String?
         public let timezone: String?
@@ -105,6 +116,7 @@ public struct BotDetailResponseDTO: Decodable, Sendable {
         public let nextRunAtMs: Int64?
         public let consecutiveErrors: Int?
         public let needsYouCardId: String?
+        public let meta: RoutineMetaDTO?
     }
 
     public struct ProviderPreference: Decodable, Sendable {
@@ -862,16 +874,28 @@ extension DtoMapper {
     }
 
     static func mapRoutine(_ dto: BotDetailResponseDTO.RoutineDTO) -> BotRoutineSummary {
-        let disabled = dto.watchDisabled ?? (dto.state?.lowercased() == "paused")
+        let disabled = (dto.paused == true) || (dto.watchDisabled == true) || (dto.state?.lowercased() == "paused")
+        let resolvedTitle = [dto.title, dto.meta?.title, dto.meta?.name]
+            .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .first(where: { !$0.isEmpty })
+        let resolvedCron = [dto.cron, dto.meta?.cron, dto.meta?.scheduleExpr]
+            .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .first(where: { !$0.isEmpty })
+        let resolvedTimezone = [dto.timezone, dto.meta?.timezone]
+            .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .first(where: { !$0.isEmpty })
+        let resolvedScheduleMode = [dto.scheduleMode, dto.meta?.scheduleMode, dto.meta?.scheduleKind]
+            .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .first(where: { !$0.isEmpty })
         return BotRoutineSummary(
             routineId: dto.routineId,
-            title: dto.title,
+            title: resolvedTitle,
             triggerKind: dto.triggerKind ?? "schedule",
             state: dto.state ?? (disabled ? "paused" : "enabled"),
             watchDisabled: disabled,
-            cron: dto.cron,
-            timezone: dto.timezone,
-            scheduleMode: dto.scheduleMode,
+            cron: resolvedCron,
+            timezone: resolvedTimezone,
+            scheduleMode: resolvedScheduleMode,
             nextRunAtMs: dto.nextRunAtMs,
             consecutiveErrors: dto.consecutiveErrors ?? 0,
             needsYouCardId: dto.needsYouCardId
@@ -979,9 +1003,10 @@ public struct PatchRoutineRequestDTO: Encodable, Sendable {
 }
 
 public struct PatchRoutineResponseDTO: Decodable, Sendable {
-    public let routineId: String
-    public let state: String
-    public let paused: Bool
+    public let routine: BotDetailResponseDTO.RoutineDTO?
+    public let routineId: String?
+    public let state: String?
+    public let paused: Bool?
 }
 
 public struct BrowserWallResolveRequestDTO: Encodable, Sendable {

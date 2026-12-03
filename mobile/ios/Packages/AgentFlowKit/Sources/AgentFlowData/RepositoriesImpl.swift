@@ -197,7 +197,9 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, BotReposito
             path: "/api/bots",
             bearerToken: token
         )
-        return dto.bots.map { DtoMapper.mapBot($0) }
+        return dto.bots
+            .filter { ($0.state ?? "").lowercased() != "archived" }
+            .map { DtoMapper.mapBot($0) }
     }
 
     public func fetchRooms() async throws -> [RoomSummary] {
@@ -475,10 +477,14 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, BotReposito
             body: PatchRoutineRequestDTO(paused: paused),
             bearerToken: token
         )
+        if let routine = response.routine {
+            return DtoMapper.mapRoutine(routine)
+        }
+        let resolvedPaused = response.paused ?? paused
         return BotRoutineSummary(
-            routineId: response.routineId,
-            state: response.state,
-            watchDisabled: response.paused
+            routineId: response.routineId ?? routineId,
+            state: response.state ?? (resolvedPaused ? "paused" : "enabled"),
+            watchDisabled: resolvedPaused
         )
     }
 

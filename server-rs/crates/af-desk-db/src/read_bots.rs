@@ -2397,6 +2397,17 @@ fn list_bot_routines_on_conn(conn: &Connection, bot_id: &str) -> Result<Vec<Valu
                         obj.insert(key.to_string(), val.clone());
                     }
                 }
+                for (alias, canonical) in [
+                    ("name", "title"),
+                    ("scheduleExpr", "cron"),
+                    ("scheduleKind", "scheduleMode"),
+                ] {
+                    if !obj.contains_key(canonical)
+                        && let Some(val) = meta_obj.get(alias)
+                    {
+                        obj.insert(canonical.to_string(), val.clone());
+                    }
+                }
             }
             Ok(Value::Object(obj))
         })?

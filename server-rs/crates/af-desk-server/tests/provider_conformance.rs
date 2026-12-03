@@ -543,7 +543,8 @@ fn assert_provider_permission_flags(
                         !spec
                             .args
                             .windows(2)
-                            .any(|w| w == ["--permission-mode", "acceptEdits"])
+                            .any(|w| w == ["--permission-mode", "auto"]
+                                || w == ["--permission-mode", "acceptEdits"])
                     );
                 }
                 TurnPermissionPolicy::UnattendedReject => {
@@ -557,7 +558,7 @@ fn assert_provider_permission_flags(
                     assert!(
                         spec.args
                             .windows(2)
-                            .any(|w| w == ["--permission-mode", "acceptEdits"])
+                            .any(|w| w == ["--permission-mode", "auto"])
                     );
                 }
                 TurnPermissionPolicy::FullBypass => {

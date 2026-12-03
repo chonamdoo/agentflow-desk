@@ -4119,12 +4119,15 @@ async fn handle_bot_subroute(
             let bid = bot_id.clone();
             let res = run_db(ctx.db, move |db| db.create_bot_routine(&bid, &body)).await;
             return Some(match res {
-                Ok(routine) => json_response_opts(
-                    StatusCode::CREATED,
-                    &json!({ "routine": routine, "routineId": routine.get("routineId").cloned().unwrap_or(Value::Null), "botId": bot_id }),
-                    ctx.csp_host,
-                    ctx.skip_csp,
-                ),
+                Ok(routine) => {
+                    crate::routes_batch4::sync_db_events_and_notify(ctx.db, ctx.realtime).await;
+                    json_response_opts(
+                        StatusCode::CREATED,
+                        &json!({ "routine": routine, "routineId": routine.get("routineId").cloned().unwrap_or(Value::Null), "botId": bot_id }),
+                        ctx.csp_host,
+                        ctx.skip_csp,
+                    )
+                }
                 Err(err) => db_error_response(err, &b1),
             });
         }
@@ -4174,22 +4177,50 @@ async fn handle_bot_subroute(
                     Ok(v) => v,
                     Err(r) => return Some(*r),
                 };
+                let bid = bot_id.clone();
+                let rid_for_resp = rid.clone();
                 let res =
-                    run_db(ctx.db, move |db| db.patch_bot_routine(&bot_id, &rid, &body)).await;
+                    run_db(ctx.db, move |db| db.patch_bot_routine(&bid, &rid, &body)).await;
                 return Some(match res {
-                    Ok(routine) => json_response_opts(
-                        StatusCode::OK,
-                        &json!({ "routine": routine }),
-                        ctx.csp_host,
-                        ctx.skip_csp,
-                    ),
+                    Ok(routine) => {
+                        crate::routes_batch4::sync_db_events_and_notify(ctx.db, ctx.realtime).await;
+                        let resp_routine_id = routine
+                            .get("routineId")
+                            .and_then(Value::as_str)
+                            .unwrap_or(&rid_for_resp)
+                            .to_string();
+                        let resp_paused = routine
+                            .get("paused")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false);
+                        let resp_state = routine
+                            .get("state")
+                            .and_then(Value::as_str)
+                            .unwrap_or(if resp_paused { "paused" } else { "enabled" })
+                            .to_string();
+                        json_response_opts(
+                            StatusCode::OK,
+                            &json!({
+                                "routine": routine,
+                                "routineId": resp_routine_id,
+                                "botId": bot_id,
+                                "paused": resp_paused,
+                                "state": resp_state,
+                            }),
+                            ctx.csp_host,
+                            ctx.skip_csp,
+                        )
+                    }
                     Err(err) => db_error_response(err, &b1),
                 });
             }
             if *method == Method::DELETE {
                 let res = run_db(ctx.db, move |db| db.delete_bot_routine(&bot_id, &rid)).await;
                 return Some(match res {
-                    Ok(v) => json_response_opts(StatusCode::OK, &v, ctx.csp_host, ctx.skip_csp),
+                    Ok(v) => {
+                        crate::routes_batch4::sync_db_events_and_notify(ctx.db, ctx.realtime).await;
+                        json_response_opts(StatusCode::OK, &v, ctx.csp_host, ctx.skip_csp)
+                    }
                     Err(err) => db_error_response(err, &b1),
                 });
             }

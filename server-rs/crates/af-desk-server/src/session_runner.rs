@@ -8,8 +8,9 @@ use af_desk_db::validation::truncate_utf8_chars;
 use af_desk_db::write_usage::CodexCumulativeContext;
 use af_desk_db::{
     DbError, DeskDb, RecordRateLimitWindowInput, RecordTurnUsageInput, SessionLatestUsage,
-    SessionRecord, is_resume_poisoning_failure_code, normalize_autonomy_level,
-    normalize_provider_id, read_settings_json,
+    SessionRecord, is_placeholder_session_cwd, is_resume_poisoning_failure_code,
+    normalize_autonomy_level, normalize_provider_id, read_settings_json,
+    resolve_session_cwd_from_project,
 };
 use af_redact::redact_sensitive_text_untruncated;
 use af_skill_bundle::auto_resolve::{
@@ -2385,6 +2386,44 @@ pub(crate) async fn resolve_agy_env_for_session(
     .env
 }
 
+pub(crate) async fn resolve_effective_session_cwd(
+    db: &Arc<DeskDb>,
+    session: &SessionRecord,
+) -> String {
+    let has_worktree = session
+        .worktree_path
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty());
+    if has_worktree || !is_placeholder_session_cwd(&session.cwd) {
+        return resolve_session_cwd_from_project(
+            session.worktree_path.as_deref(),
+            &session.cwd,
+            None,
+        );
+    }
+    let project_path = match session
+        .project_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(pid) => {
+            let pid = pid.to_string();
+            run_db(db, move |d| d.get_project(&pid))
+                .await
+                .ok()
+                .map(|p| p.path)
+        }
+        None => None,
+    };
+    resolve_session_cwd_from_project(
+        session.worktree_path.as_deref(),
+        &session.cwd,
+        project_path.as_deref(),
+    )
+}
+
 async fn resolve_session_project_metadata(
     db: &Arc<DeskDb>,
     data_dir: &Path,
@@ -2392,7 +2431,7 @@ async fn resolve_session_project_metadata(
     cwd: &str,
 ) -> (Option<String>, Option<PathBuf>) {
     let trimmed_cwd = cwd.trim();
-    let cwd_fallback = (!trimmed_cwd.is_empty() && Path::new(trimmed_cwd) != data_dir)
+    let cwd_fallback = (!is_placeholder_session_cwd(trimmed_cwd) && Path::new(trimmed_cwd) != data_dir)
         .then(|| PathBuf::from(trimmed_cwd));
     let Some(pid) = project_id
         .map(str::trim)
@@ -2658,10 +2697,18 @@ pub async fn prepare_session_turn_context(
     let base_instructions = if inst_policy.channel.resolves_role_context(has_resume) {
         let (role_prompt, project_dir) = match role_lower.as_str() {
             "pm" => {
+                let prompt_cwd = if is_placeholder_session_cwd(cwd) {
+                    workspace_dir
+                        .as_deref()
+                        .and_then(|p| p.to_str())
+                        .unwrap_or(cwd)
+                } else {
+                    cwd
+                };
                 let role = build_role_system_prompt(&RolePromptContext {
                     role: "pm",
                     project_name: project_name.as_deref(),
-                    cwd,
+                    cwd: prompt_cwd,
                 });
                 (role, workspace_dir.clone())
             }
@@ -3291,7 +3338,7 @@ async fn run_session_bot_handoff(
     let thread_id = turn.thread_id.to_string();
     let turn_id = turn.turn_id.to_string();
     let parent_invocation_id = turn.invocation_id.to_string();
-    let cwd = PathBuf::from(&turn.session.cwd);
+    let cwd = PathBuf::from(resolve_effective_session_cwd(&runtime.db, turn.session).await);
     let body = json!({
         "content": task,
         "clientMessageId": format!("session-{}-{}", turn.session.id, turn.turn_id),
@@ -3880,13 +3927,8 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
             }
         };
 
-        let preferred_cwd = session
-            .worktree_path
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(session.cwd.as_str());
-        let cli = match ProviderCli::resolve(&state, provider, &data_dir, Path::new(preferred_cwd))
+        let preferred_cwd = resolve_effective_session_cwd(&db, &session).await;
+        let cli = match ProviderCli::resolve(&state, provider, &data_dir, Path::new(&preferred_cwd))
         {
             Ok(cli) => cli,
             Err(error) => {
@@ -4004,7 +4046,7 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
         };
 
         let prepared_turn =
-            prepare_session_turn_context(&db, &data_dir, &session, preferred_cwd, &prompt).await;
+            prepare_session_turn_context(&db, &data_dir, &session, &preferred_cwd, &prompt).await;
         if prepared_turn.persist_loaded_receipt && !prepared_turn.loaded_receipt.is_empty() {
             let receipt_dir = data_dir.clone();
             let receipt_sid = session.id.clone();
@@ -7567,7 +7609,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
             claude_auto
                 .args
                 .windows(2)
-                .any(|w| w == ["--permission-mode", "acceptEdits"])
+                .any(|w| w == ["--permission-mode", "auto"])
         );
         assert!(
             !claude_auto
@@ -7876,7 +7918,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
             claude_default
                 .args
                 .windows(2)
-                .any(|w| w == ["--permission-mode", "acceptEdits"])
+                .any(|w| w == ["--permission-mode", "auto"])
         );
         let codex_default = build_cli_turn_invocation(&CliTurnInvocationInput {
             provider: "codex",
