@@ -72,7 +72,7 @@ scope: agentflow-desk, crates/af-provider-exec
 ### 2.6 순수 Rust 핫패스·속도·크기 게이트 (`ADR-0002 §2.6` 연계 재확인)
 
 - **단일 크레이트·무의존성·크기 상한 재확인:** `crates/af-provider-exec`는 `#![forbid(unsafe_code)]`, 외부 크레이트 0개(`std` 전용), `[profile.release]` 크기 최적화 설정을 유지한다. 릴리스 바이너리 크기는 절대 상한 **`< 1 MiB` (`< 1,048,576` B)**, 목표 **`<= 512 KiB`**(기준선 `471,056` B / `460.0 KiB`)를 게이트로 집행한다.
-- **속도 게이트 (`bench --iterations 1000`):** `./target/release/af-provider-exec bench --iterations 1000`은 결정적 핫패스 프리미티브 전반에서 `bun`과 `node`/TSRS 양쪽보다 엄격히 빨라야 하며 성능 회귀 0건을 유지한다.
+- **속도 게이트 (`af-provider-exec-bench --iterations 1000`):** `./target/release/af-provider-exec-bench --iterations 1000`은 결정적 핫패스 프리미티브 전반에서 `bun`과 `node`/TSRS 양쪽보다 엄격히 빨라야 하며 성능 회귀 0건을 유지한다.
 - **신규 핫패스 재사용 및 `*.hot.ts` 할당 0 규율:** 채널·이메일·스킬·코딩 위임 경로는 `af-provider-exec` 프리미티브 및 `@codeden/providers` 쌍둥이(`check-egress-ip`, `validate-envelope`, `verify-skill-manifest`, `check-scope`, `redact-mcp-target`)를 단일 원천(`ssrf-policy.ts` 위임 포함)으로 재사용하며 동일 검증 로직을 JS로 중복 작성하지 않는다. 고빈도 TS 루프(보드 투영, 틱 드레인, 스냅샷 델타 등)는 `*.hot.ts`로 격리하고 틱당 힙 할당과 타이머 생성을 0으로 유지한다(`lint-renderer-memory.mjs`, `lint-anti-slop.mjs`).
 
 ---

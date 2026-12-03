@@ -1625,8 +1625,8 @@ fn b1_check_adr_ci_fails_closed_under_ci_true_and_strict_when_vitest_missing() {
         .expect("run check-adr-ci locally");
     assert_eq!(local_ok.status.code(), Some(0));
     let local_stdout = String::from_utf8_lossy(&local_ok.stdout);
-    assert!(local_stdout.contains("PASS (local): 7/8 stages ran; Stage 7 skipped"));
-    assert!(!local_stdout.contains("all 8 stages passed"));
+    assert!(local_stdout.contains("PASS (local): 9/10 stages ran; Stage 7 skipped"));
+    assert!(!local_stdout.contains("all 10 stages passed"));
 }
 
 #[test]
@@ -1896,7 +1896,8 @@ fn rejection_code_negative_test_pairing_blocks_untested_4xx_and_allows_verified_
     let mut existing_before_delete = BTreeMap::new();
     existing_before_delete.insert(
         "server-rs/crates/af-desk-server/tests/existing.rs".to_string(),
-        "#[test]\nfn checks_existing() { assert_eq!(err_code(), \"sample_denied\"); }\n".to_string(),
+        "#[test]\nfn checks_existing() { assert_eq!(err_code(), \"sample_denied\"); }\n"
+            .to_string(),
     );
     assert!(has_rule(
         &lint_diff_text_with_files(&deleted_existing_test_diff, &existing_before_delete, false),
@@ -1931,7 +1932,10 @@ fn rejection_code_negative_test_pairing_blocks_untested_4xx_and_allows_verified_
         )
     );
     let paired_v = lint_diff_text(&paired_integration, false);
-    assert!(paired_v.is_empty(), "expected paired test to pass: {paired_v:?}");
+    assert!(
+        paired_v.is_empty(),
+        "expected paired test to pass: {paired_v:?}"
+    );
 
     let paired_table_driven = format!(
         "{}{}",
@@ -1942,19 +1946,26 @@ fn rejection_code_negative_test_pairing_blocks_untested_4xx_and_allows_verified_
         )
     );
     let table_v = lint_diff_text(&paired_table_driven, false);
-    assert!(table_v.is_empty(), "expected table-driven test to pass: {table_v:?}");
+    assert!(
+        table_v.is_empty(),
+        "expected table-driven test to pass: {table_v:?}"
+    );
 
     let paired_cfg_test = make_added_file_diff(
         "server-rs/crates/af-desk-server/src/routes_batch3/sample.rs",
         "pub fn handle(ctx: &Ctx) -> Resp { ctx.err(StatusCode::CONFLICT, \"unit_tested_conflict\", \"dup\") }\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn rejects_conflict() {\n        assert_eq!(\"unit_tested_conflict\", \"unit_tested_conflict\");\n    }\n}",
     );
     let cfg_v = lint_diff_text(&paired_cfg_test, false);
-    assert!(cfg_v.is_empty(), "expected #[cfg(test)] pairing to pass: {cfg_v:?}");
+    assert!(
+        cfg_v.is_empty(),
+        "expected #[cfg(test)] pairing to pass: {cfg_v:?}"
+    );
 
     let mut pre_existing_files = BTreeMap::new();
     pre_existing_files.insert(
         "server-rs/crates/af-desk-server/tests/existing.rs".to_string(),
-        "#[test]\nfn checks_existing() { assert_eq!(err_code(), \"sample_denied\"); }\n".to_string(),
+        "#[test]\nfn checks_existing() { assert_eq!(err_code(), \"sample_denied\"); }\n"
+            .to_string(),
     );
     let pre_existing_v = lint_diff_text_with_files(&untested_single, &pre_existing_files, false);
     assert!(
@@ -2052,7 +2063,10 @@ fn real_git_repo_staged_rejection_pairing_rejects_unstaged_test_bypass() {
 
     run_git_cmd(
         repo.path(),
-        &["add", "server-rs/crates/af-desk-server/tests/untracked_api.rs"],
+        &[
+            "add",
+            "server-rs/crates/af-desk-server/tests/untracked_api.rs",
+        ],
     );
     let base_tracked_ok = run_cli(&["--base", "main", "--repo-root", root_str], &[]);
     assert_eq!(
@@ -2088,6 +2102,10 @@ val = 10 // 2
         "x = 1  # noqa: F401\ny = 2  # type: ignore[assignment]\n",
     );
     let bad_v = lint_diff_text(&bad_diff, false);
-    assert_eq!(bad_v.len(), 2, "expected 2 python suppression violations: {bad_v:?}");
+    assert_eq!(
+        bad_v.len(),
+        2,
+        "expected 2 python suppression violations: {bad_v:?}"
+    );
     assert!(bad_v.iter().all(|v| v.rule == "ADR-0001-LINT-SUPPRESSION"));
 }

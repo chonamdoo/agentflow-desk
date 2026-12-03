@@ -32,6 +32,10 @@ fn bin_path() -> &'static str {
     env!("CARGO_BIN_EXE_af-provider-exec")
 }
 
+fn bench_bin_path() -> &'static str {
+    env!("CARGO_BIN_EXE_af-provider-exec-bench")
+}
+
 fn temp_dir(label: &str) -> PathBuf {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1141,7 +1145,22 @@ fn cli_p5_subcommands_end_to_end() {
         Some("invalid_envelope")
     );
 
-    let missing_rt = Command::new(bin_path())
+    let removed_bench = Command::new(bin_path())
+        .args(["bench", "--iterations", "5"])
+        .output()
+        .expect("run removed bench subcommand on main binary");
+    assert_eq!(removed_bench.status.code(), Some(2));
+    let removed_bench_json =
+        json::parse(String::from_utf8_lossy(&removed_bench.stderr).trim()).expect("err json");
+    assert_eq!(
+        removed_bench_json
+            .as_object()
+            .and_then(|m| m.get("code"))
+            .and_then(JsonValue::as_str),
+        Some("invalid_args")
+    );
+
+    let missing_rt = Command::new(bench_bin_path())
         .args(["bench", "--iterations", "5"])
         .env("PATH", "/nonexistent-bin-dir")
         .output()
@@ -1157,12 +1176,21 @@ fn cli_p5_subcommands_end_to_end() {
         Some("runtime_unavailable")
     );
 
-    let opt_out_rt = Command::new(bin_path())
-        .args(["bench", "--iterations", "5", "--allow-missing-runtime"])
+    let opt_out_rt = Command::new(bench_bin_path())
+        .args(["--iterations", "5", "--allow-missing-runtime"])
         .env("PATH", "/nonexistent-bin-dir")
         .output()
         .expect("run bench with --allow-missing-runtime");
     assert!(opt_out_rt.status.success());
+    let opt_out_json =
+        json::parse(String::from_utf8_lossy(&opt_out_rt.stdout).trim()).expect("bench json");
+    let rust_section = opt_out_json
+        .as_object()
+        .and_then(|m| m.get("rust"))
+        .and_then(JsonValue::as_object)
+        .expect("rust section");
+    assert!(rust_section.contains_key("startup_ms"));
+    assert!(rust_section.contains_key("sha256_cli_wall_ms"));
 
     let egress_ok = Command::new(bin_path())
         .args(["check-egress-ip", "--ip", "93.184.216.34"])

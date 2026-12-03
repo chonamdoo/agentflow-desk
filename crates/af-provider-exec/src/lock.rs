@@ -8,8 +8,8 @@ use std::time::SystemTime;
 #[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
-use crate::error::{ExecError, ExecResult};
-use crate::json::{self, JsonValue};
+use crate::error::{self, ExecError, ExecResult};
+use crate::json::{self, JsonRef, JsonValue};
 use crate::sha256;
 
 const MAX_LOCK_FILE_BYTES: usize = 1024 * 1024;
@@ -125,19 +125,26 @@ pub fn has_control_chars(value: &str) -> bool {
 }
 
 fn is_proc_environ_path(path: &Path) -> bool {
-    let mut parts: Vec<&str> = Vec::new();
+    let mut parts = [""; 5];
+    let mut count = 0usize;
     let mut has_root = false;
     for component in path.components() {
         match component {
             Component::RootDir => has_root = true,
-            Component::Normal(seg) => parts.push(seg.to_str().unwrap_or("")),
+            Component::Normal(seg) => {
+                if count >= parts.len() {
+                    return false;
+                }
+                parts[count] = seg.to_str().unwrap_or("");
+                count += 1;
+            }
             _ => return false,
         }
     }
     if !has_root {
         return false;
     }
-    match parts.as_slice() {
+    match &parts[..count] {
         ["proc", pid, "environ"] => !pid.is_empty(),
         ["proc", pid, "task", tid, "environ"] => !pid.is_empty() && !tid.is_empty(),
         _ => false,
@@ -154,7 +161,7 @@ fn is_forbidden_env_segment(lower: &str) -> bool {
         if is_code_ident {
             return false;
         }
-        return !lower.contains("example");
+        return !lower.as_bytes().windows(7).any(|w| w == b"example");
     }
     false
 }
@@ -232,6 +239,57 @@ fn is_forbidden_folder_file(folder: &str, file: &str) -> bool {
     }
 }
 
+enum LowerBuf {
+    Empty,
+    Stack([u8; 128], usize),
+    Heap(String),
+}
+
+impl LowerBuf {
+    fn as_str(&self) -> &str {
+        match self {
+            Self::Empty => "",
+            Self::Stack(buf, len) => std::str::from_utf8(&buf[..*len]).unwrap_or(""),
+            Self::Heap(s) => s.as_str(),
+        }
+    }
+
+    fn set_segment(&mut self, segment: &std::ffi::OsStr) {
+        if let Some(text) = segment.to_str() {
+            let bytes = text.as_bytes();
+            if bytes.len() <= 128 {
+                let mut buf = [0u8; 128];
+                for (dst, &src) in buf[..bytes.len()].iter_mut().zip(bytes) {
+                    *dst = src.to_ascii_lowercase();
+                }
+                if std::str::from_utf8(&buf[..bytes.len()]).is_ok() {
+                    *self = Self::Stack(buf, bytes.len());
+                    return;
+                }
+            }
+        }
+        let lossy = segment.to_string_lossy();
+        let mut s = match std::mem::replace(self, Self::Empty) {
+            Self::Heap(mut existing) => {
+                existing.clear();
+                existing
+            }
+            _ => String::with_capacity(lossy.len()),
+        };
+        for ch in lossy.chars() {
+            s.push(ch.to_ascii_lowercase());
+        }
+        *self = Self::Heap(s);
+    }
+
+    fn clear(&mut self) {
+        match self {
+            Self::Heap(s) => s.clear(),
+            _ => *self = Self::Empty,
+        }
+    }
+}
+
 pub fn is_forbidden_secret_path_with_login_dirs(path: &Path, login_dirs: &[PathBuf]) -> bool {
     if let Some(raw) = path.to_str()
         && has_control_chars(raw)
@@ -247,35 +305,34 @@ pub fn is_forbidden_secret_path_with_login_dirs(path: &Path, login_dirs: &[PathB
         }
     }
 
-    let mut prev_lower = String::new();
-    let mut lower = String::new();
+    let mut prev_lower = LowerBuf::Empty;
+    let mut lower = LowerBuf::Empty;
     for component in path.components() {
         let Component::Normal(segment) = component else {
             prev_lower.clear();
             continue;
         };
-        lower.clear();
-        for ch in segment.to_string_lossy().chars() {
-            lower.push(ch.to_ascii_lowercase());
-        }
-        if FORBIDDEN_EXACT_SEGMENTS.contains(&lower.as_str()) {
+        lower.set_segment(segment);
+        let cur = lower.as_str();
+        if FORBIDDEN_EXACT_SEGMENTS.contains(&cur) {
             return true;
         }
-        if !prev_lower.is_empty() && is_forbidden_folder_file(&prev_lower, &lower) {
+        let prev = prev_lower.as_str();
+        if !prev.is_empty() && is_forbidden_folder_file(prev, cur) {
             return true;
         }
-        if is_forbidden_env_segment(&lower) {
+        if is_forbidden_env_segment(cur) {
             return true;
         }
         if FORBIDDEN_PREFIXES
             .iter()
-            .any(|prefix| lower.starts_with(prefix))
+            .any(|prefix| cur.starts_with(prefix))
         {
             return true;
         }
         if FORBIDDEN_SUFFIXES
             .iter()
-            .any(|suffix| lower.ends_with(suffix))
+            .any(|suffix| cur.ends_with(suffix))
         {
             return true;
         }
@@ -295,11 +352,21 @@ fn is_valid_sha256_hex(value: &str) -> bool {
     value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
-fn validate_absolute_path(raw: &str, field: &str) -> ExecResult<PathBuf> {
+fn validate_absolute_path(
+    raw: &str,
+    field_prefix: &str,
+    field_mid: &str,
+    field_suffix: &str,
+) -> ExecResult<PathBuf> {
     if raw.is_empty() || has_control_chars(raw) {
         return Err(ExecError::new(
             "invalid_lock",
-            format!("{field} must be a valid non-empty path without control characters"),
+            error::concat_parts(&[
+                field_prefix,
+                field_mid,
+                field_suffix,
+                " must be a valid non-empty path without control characters",
+            ]),
             2,
         ));
     }
@@ -307,14 +374,28 @@ fn validate_absolute_path(raw: &str, field: &str) -> ExecResult<PathBuf> {
     if !path.is_absolute() {
         return Err(ExecError::new(
             "invalid_lock",
-            format!("{field} must be an absolute path: '{raw}'"),
+            error::concat_parts(&[
+                field_prefix,
+                field_mid,
+                field_suffix,
+                " must be an absolute path: '",
+                raw,
+                "'",
+            ]),
             2,
         ));
     }
     if is_forbidden_secret_path(&path) {
         return Err(ExecError::new(
             "forbidden_path",
-            format!("{field} points to a forbidden secret or login path: '{raw}'"),
+            error::concat_parts(&[
+                field_prefix,
+                field_mid,
+                field_suffix,
+                " points to a forbidden secret or login path: '",
+                raw,
+                "'",
+            ]),
             2,
         ));
     }
@@ -337,63 +418,73 @@ pub fn open_verified_regular_file(
     not_file_code: &'static str,
 ) -> ExecResult<(File, FileIdentity, PathBuf, fs::Metadata)> {
     if is_forbidden_secret_path(path) {
+        let shown = path.to_string_lossy();
         return Err(ExecError::new(
             "forbidden_path",
-            format!(
-                "path points to a forbidden secret or login path: '{}'",
-                path.display()
-            ),
+            error::concat_parts(&[
+                "path points to a forbidden secret or login path: '",
+                &shown,
+                "'",
+            ]),
             2,
         ));
     }
     let canonical = fs::canonicalize(path).map_err(|err| {
+        let shown = path.to_string_lossy();
         ExecError::new(
             not_found_code,
-            format!("failed to canonicalize {}: {err}", path.display()),
+            error::io_err_msg("failed to canonicalize ", &shown, &err),
             2,
         )
     })?;
     if canonical != path && is_forbidden_secret_path(&canonical) {
+        let shown = canonical.to_string_lossy();
         return Err(ExecError::new(
             "forbidden_path",
-            format!(
-                "canonical target '{}' points to a forbidden secret or login path",
-                canonical.display()
-            ),
+            error::concat_parts(&[
+                "canonical target '",
+                &shown,
+                "' points to a forbidden secret or login path",
+            ]),
             2,
         ));
     }
-    let pre_meta = fs::metadata(&canonical)
-        .map_err(|err| ExecError::io(format!("failed to stat {}: {err}", canonical.display())))?;
+    let pre_meta = fs::metadata(&canonical).map_err(|err| {
+        let shown = canonical.to_string_lossy();
+        ExecError::io(error::io_err_msg("failed to stat ", &shown, &err))
+    })?;
     if !pre_meta.is_file() {
+        let shown = canonical.to_string_lossy();
         return Err(ExecError::new(
             not_file_code,
-            format!("{} is not a regular file", canonical.display()),
+            error::concat_parts(&[&shown, " is not a regular file"]),
             2,
         ));
     }
     let pre_identity = FileIdentity::from_metadata(&pre_meta);
 
-    let file = File::open(&canonical)
-        .map_err(|err| ExecError::io(format!("failed to open {}: {err}", canonical.display())))?;
-    let open_meta = file
-        .metadata()
-        .map_err(|err| ExecError::io(format!("failed to fstat {}: {err}", canonical.display())))?;
+    let file = File::open(&canonical).map_err(|err| {
+        let shown = canonical.to_string_lossy();
+        ExecError::io(error::io_err_msg("failed to open ", &shown, &err))
+    })?;
+    let open_meta = file.metadata().map_err(|err| {
+        let shown = canonical.to_string_lossy();
+        ExecError::io(error::io_err_msg("failed to fstat ", &shown, &err))
+    })?;
     if !open_meta.is_file() {
+        let shown = canonical.to_string_lossy();
         return Err(ExecError::new(
             not_file_code,
-            format!("{} is not a regular file", canonical.display()),
+            error::concat_parts(&[&shown, " is not a regular file"]),
             2,
         ));
     }
     let open_identity = FileIdentity::from_metadata(&open_meta);
     if open_identity != pre_identity {
+        let shown = canonical.to_string_lossy();
         return Err(ExecError::new(
             "file_changed",
-            format!(
-                "file identity changed while opening {}",
-                canonical.display()
-            ),
+            error::concat_parts(&["file identity changed while opening ", &shown]),
             2,
         ));
     }
@@ -406,28 +497,26 @@ pub fn verify_open_file_identity(
     expected: &FileIdentity,
 ) -> ExecResult<()> {
     let fstat_meta = file.metadata().map_err(|err| {
-        ExecError::io(format!(
-            "failed to fstat {}: {err}",
-            canonical_path.display()
-        ))
+        let shown = canonical_path.to_string_lossy();
+        ExecError::io(error::io_err_msg("failed to fstat ", &shown, &err))
     })?;
     if FileIdentity::from_metadata(&fstat_meta) != *expected {
+        let shown = canonical_path.to_string_lossy();
         return Err(ExecError::new(
             "file_changed",
-            format!("file changed while reading {}", canonical_path.display()),
+            error::concat_parts(&["file changed while reading ", &shown]),
             2,
         ));
     }
     let path_meta = fs::metadata(canonical_path).map_err(|err| {
-        ExecError::io(format!(
-            "failed to stat {}: {err}",
-            canonical_path.display()
-        ))
+        let shown = canonical_path.to_string_lossy();
+        ExecError::io(error::io_err_msg("failed to stat ", &shown, &err))
     })?;
     if FileIdentity::from_metadata(&path_meta) != *expected {
+        let shown = canonical_path.to_string_lossy();
         return Err(ExecError::new(
             "file_changed",
-            format!("file replaced while reading {}", canonical_path.display()),
+            error::concat_parts(&["file replaced while reading ", &shown]),
             2,
         ));
     }
@@ -436,19 +525,19 @@ pub fn verify_open_file_identity(
 
 fn verify_executable_file(
     raw_path: &str,
-    field: &str,
+    field_prefix: &str,
+    field_mid: &str,
+    field_suffix: &str,
     expected_sha256: Option<&str>,
 ) -> ExecResult<VerifiedExecutable> {
-    let declared_path = validate_absolute_path(raw_path, field)?;
+    let declared_path = validate_absolute_path(raw_path, field_prefix, field_mid, field_suffix)?;
     let (mut file, identity, canonical_path, open_meta) =
         open_verified_regular_file(&declared_path, "path_not_found", "not_a_file")?;
     if !exec_bit_present(&open_meta) {
+        let shown = canonical_path.to_string_lossy();
         return Err(ExecError::new(
             "not_executable",
-            format!(
-                "{} does not have executable permission",
-                canonical_path.display()
-            ),
+            error::concat_parts(&[&shown, " does not have executable permission"]),
             2,
         ));
     }
@@ -456,13 +545,20 @@ fn verify_executable_file(
     let computed_sha = match expected_sha256 {
         Some(expected) => {
             let actual = sha256::digest_reader(&mut file)?;
-            if actual != expected.to_ascii_lowercase() {
+            if !actual.eq_ignore_ascii_case(expected) {
+                let lower_expected = expected.to_ascii_lowercase();
                 return Err(ExecError::new(
                     "sha256_mismatch",
-                    format!(
-                        "sha256 mismatch for '{field}': expected {}, computed {actual}",
-                        expected.to_ascii_lowercase()
-                    ),
+                    error::concat_parts(&[
+                        "sha256 mismatch for '",
+                        field_prefix,
+                        field_mid,
+                        field_suffix,
+                        "': expected ",
+                        &lower_expected,
+                        ", computed ",
+                        &actual,
+                    ]),
                     2,
                 ));
             }
@@ -474,15 +570,14 @@ fn verify_executable_file(
     verify_open_file_identity(&file, &canonical_path, &identity)?;
     if declared_path != canonical_path {
         let declared_meta = fs::metadata(&declared_path).map_err(|err| {
-            ExecError::io(format!("failed to stat {}: {err}", declared_path.display()))
+            let shown = declared_path.to_string_lossy();
+            ExecError::io(error::io_err_msg("failed to stat ", &shown, &err))
         })?;
         if FileIdentity::from_metadata(&declared_meta) != identity {
+            let shown = declared_path.to_string_lossy();
             return Err(ExecError::new(
                 "file_changed",
-                format!(
-                    "declared path {} changed during verification",
-                    declared_path.display()
-                ),
+                error::concat_parts(&["declared path ", &shown, " changed during verification"]),
                 2,
             ));
         }
@@ -504,18 +599,20 @@ fn read_lock_file(state_root: &Path) -> ExecResult<String> {
         ));
     }
     if !state_root.is_absolute() {
-        return Err(ExecError::invalid_args(format!(
-            "state-root must be an absolute path: '{}'",
-            state_root.display()
-        )));
+        return Err(ExecError::invalid_args(error::concat_parts(&[
+            "state-root must be an absolute path: '",
+            raw_state_root,
+            "'",
+        ])));
     }
     if is_forbidden_secret_path(state_root) {
         return Err(ExecError::new(
             "forbidden_path",
-            format!(
-                "state-root points to a forbidden secret or login path: '{}'",
-                state_root.display()
-            ),
+            error::concat_parts(&[
+                "state-root points to a forbidden secret or login path: '",
+                raw_state_root,
+                "'",
+            ]),
             2,
         ));
     }
@@ -523,53 +620,50 @@ fn read_lock_file(state_root: &Path) -> ExecResult<String> {
     let canonical_root = fs::canonicalize(state_root).map_err(|err| {
         ExecError::new(
             "lock_not_found",
-            format!(
-                "failed to canonicalize state-root {}: {err}",
-                state_root.display()
-            ),
+            error::io_err_msg("failed to canonicalize state-root ", raw_state_root, &err),
             2,
         )
     })?;
     if canonical_root != state_root && is_forbidden_secret_path(&canonical_root) {
+        let shown = canonical_root.to_string_lossy();
         return Err(ExecError::new(
             "forbidden_path",
-            format!(
-                "canonical state-root '{}' points to a forbidden secret or login path",
-                canonical_root.display()
-            ),
+            error::concat_parts(&[
+                "canonical state-root '",
+                &shown,
+                "' points to a forbidden secret or login path",
+            ]),
             2,
         ));
     }
     let root_meta = fs::metadata(&canonical_root).map_err(|err| {
+        let shown = canonical_root.to_string_lossy();
         ExecError::new(
             "lock_not_found",
-            format!(
-                "failed to stat state-root {}: {err}",
-                canonical_root.display()
-            ),
+            error::io_err_msg("failed to stat state-root ", &shown, &err),
             2,
         )
     })?;
     if !root_meta.is_dir() {
+        let shown = canonical_root.to_string_lossy();
         return Err(ExecError::new(
             "invalid_lock",
-            format!("state-root {} is not a directory", canonical_root.display()),
+            error::concat_parts(&["state-root ", &shown, " is not a directory"]),
             2,
         ));
     }
 
     let raw_lock_path = canonical_root.join("tools.lock.json");
-    let (mut file, identity, canonical_lock_path, _) =
+    let (mut file, identity, canonical_lock_path, lock_meta) =
         open_verified_regular_file(&raw_lock_path, "lock_not_found", "invalid_lock")?;
 
-    let mut bytes = Vec::new();
+    let initial_cap = (lock_meta.len() as usize).min(MAX_LOCK_FILE_BYTES);
+    let mut bytes = Vec::with_capacity(initial_cap);
     let mut buf = [0u8; 8192];
     loop {
         let count = file.read(&mut buf).map_err(|err| {
-            ExecError::io(format!(
-                "failed to read {}: {err}",
-                canonical_lock_path.display()
-            ))
+            let shown = canonical_lock_path.to_string_lossy();
+            ExecError::io(error::io_err_msg("failed to read ", &shown, &err))
         })?;
         if count == 0 {
             break;
@@ -577,7 +671,11 @@ fn read_lock_file(state_root: &Path) -> ExecResult<String> {
         if bytes.len() + count > MAX_LOCK_FILE_BYTES {
             return Err(ExecError::new(
                 "invalid_lock",
-                format!("tools.lock.json exceeds {MAX_LOCK_FILE_BYTES} bytes"),
+                error::msg_with_u64(
+                    "tools.lock.json exceeds ",
+                    MAX_LOCK_FILE_BYTES as u64,
+                    " bytes",
+                ),
                 2,
             ));
         }
@@ -586,22 +684,26 @@ fn read_lock_file(state_root: &Path) -> ExecResult<String> {
 
     verify_open_file_identity(&file, &canonical_lock_path, &identity)?;
 
-    String::from_utf8(bytes).map_err(|err| {
-        ExecError::new(
-            "invalid_lock",
-            format!("tools.lock.json is not utf-8: {err}"),
-            2,
-        )
-    })
+    String::from_utf8(bytes)
+        .map_err(|_| ExecError::new("invalid_lock", "tools.lock.json is not utf-8", 2))
 }
 
-pub fn verify_lock(request: &VerifyLockRequest) -> ExecResult<JsonValue> {
+struct VerifiedLockParts {
+    schema: u64,
+    af_path: String,
+    af_canonical_path: String,
+    declared_path: String,
+    canonical_path: String,
+    sha256: String,
+}
+
+fn verify_lock_parts(request: &VerifyLockRequest) -> ExecResult<VerifiedLockParts> {
     if request.provider.trim().is_empty() {
         return Err(ExecError::invalid_args("provider must not be empty"));
     }
 
     let raw_lock = read_lock_file(&request.state_root)?;
-    let root_value = json::parse(&raw_lock)?;
+    let root_value = json::parse_borrowed(&raw_lock)?;
     let root = root_value.as_object().ok_or_else(|| {
         ExecError::new(
             "invalid_lock",
@@ -610,108 +712,138 @@ pub fn verify_lock(request: &VerifyLockRequest) -> ExecResult<JsonValue> {
         )
     })?;
 
-    let schema = root
-        .get("schema")
-        .and_then(JsonValue::as_u64)
+    let schema = json::obj_get(root, "schema")
+        .and_then(JsonRef::as_u64)
         .ok_or_else(|| ExecError::new("invalid_lock", "missing integer 'schema' field", 2))?;
     if schema != 1 {
         return Err(ExecError::new(
             "invalid_schema",
-            format!("unsupported tools.lock.json schema '{schema}', expected 1"),
+            error::msg_with_u64(
+                "unsupported tools.lock.json schema '",
+                schema,
+                "', expected 1",
+            ),
             2,
         ));
     }
 
-    let af_obj = root
-        .get("af")
-        .and_then(JsonValue::as_object)
+    let af_obj = json::obj_get(root, "af")
+        .and_then(JsonRef::as_object)
         .ok_or_else(|| ExecError::new("invalid_lock", "missing 'af' object", 2))?;
-    let af_path_str = af_obj
-        .get("path")
-        .and_then(JsonValue::as_str)
+    let af_path_str = json::obj_get(af_obj, "path")
+        .and_then(JsonRef::as_str)
         .ok_or_else(|| ExecError::new("invalid_lock", "missing 'af.path' string", 2))?;
-    let af_verified = verify_executable_file(af_path_str, "af.path", None)?;
+    let af_verified = verify_executable_file(af_path_str, "af.path", "", "", None)?;
 
-    let providers_obj = root
-        .get("providers")
-        .and_then(JsonValue::as_object)
+    let providers_obj = json::obj_get(root, "providers")
+        .and_then(JsonRef::as_object)
         .ok_or_else(|| ExecError::new("invalid_lock", "missing 'providers' object", 2))?;
-    let provider_obj = providers_obj
-        .get(&request.provider)
-        .and_then(JsonValue::as_object)
+    let provider_obj = json::obj_get(providers_obj, &request.provider)
+        .and_then(JsonRef::as_object)
         .ok_or_else(|| {
             ExecError::new(
                 "provider_not_locked",
-                format!(
-                    "provider '{}' not found in tools.lock.json",
-                    request.provider
-                ),
+                error::concat_parts(&[
+                    "provider '",
+                    &request.provider,
+                    "' not found in tools.lock.json",
+                ]),
                 2,
             )
         })?;
 
-    let declared_path_str = provider_obj
-        .get("path")
-        .and_then(JsonValue::as_str)
+    let declared_path_str = json::obj_get(provider_obj, "path")
+        .and_then(JsonRef::as_str)
         .ok_or_else(|| {
             ExecError::new(
                 "invalid_lock",
-                format!("missing 'providers.{}.path' string", request.provider),
+                error::concat_parts(&["missing 'providers.", &request.provider, ".path' string"]),
                 2,
             )
         })?;
 
-    let expected_sha = provider_obj
-        .get("sha256")
-        .and_then(JsonValue::as_str)
+    let expected_sha = json::obj_get(provider_obj, "sha256")
+        .and_then(JsonRef::as_str)
         .ok_or_else(|| {
             ExecError::new(
                 "invalid_lock",
-                format!("missing 'providers.{}.sha256' string", request.provider),
+                error::concat_parts(&["missing 'providers.", &request.provider, ".sha256' string"]),
                 2,
             )
         })?;
     if !is_valid_sha256_hex(expected_sha) {
         return Err(ExecError::new(
             "invalid_lock",
-            format!(
-                "providers.{}.sha256 must be exactly 64 hex characters",
-                request.provider
-            ),
+            error::concat_parts(&[
+                "providers.",
+                &request.provider,
+                ".sha256 must be exactly 64 hex characters",
+            ]),
             2,
         ));
     }
 
-    let provider_field = format!("providers.{}.path", request.provider);
-    let provider_verified =
-        verify_executable_file(declared_path_str, &provider_field, Some(expected_sha))?;
+    let provider_verified = verify_executable_file(
+        declared_path_str,
+        "providers.",
+        &request.provider,
+        ".path",
+        Some(expected_sha),
+    )?;
 
+    Ok(VerifiedLockParts {
+        schema,
+        af_path: af_path_str.to_string(),
+        af_canonical_path: af_verified.canonical_path.to_string_lossy().into_owned(),
+        declared_path: declared_path_str.to_string(),
+        canonical_path: provider_verified
+            .canonical_path
+            .to_string_lossy()
+            .into_owned(),
+        sha256: provider_verified.sha256.unwrap_or_default(),
+    })
+}
+
+pub fn verify_lock_write_json(request: &VerifyLockRequest, out: &mut String) -> ExecResult<()> {
+    let parts = verify_lock_parts(request)?;
+    out.push_str(r#"{"af_canonical_path":"#);
+    json::write_escaped_string(&parts.af_canonical_path, out);
+    out.push_str(r#","af_path":"#);
+    json::write_escaped_string(&parts.af_path, out);
+    out.push_str(r#","canonical_path":"#);
+    json::write_escaped_string(&parts.canonical_path, out);
+    out.push_str(r#","declared_path":"#);
+    json::write_escaped_string(&parts.declared_path, out);
+    out.push_str(r#","ok":true,"provider":"#);
+    json::write_escaped_string(&request.provider, out);
+    out.push_str(r#","schema":"#);
+    error::push_u64(out, parts.schema);
+    out.push_str(r#","sha256":"#);
+    json::write_escaped_string(&parts.sha256, out);
+    out.push_str(r#","verified":true}"#);
+    Ok(())
+}
+
+pub fn verify_lock(request: &VerifyLockRequest) -> ExecResult<JsonValue> {
+    let parts = verify_lock_parts(request)?;
     let mut receipt = BTreeMap::new();
     receipt.insert("ok".to_string(), JsonValue::Bool(true));
-    receipt.insert("schema".to_string(), JsonValue::u64(schema));
+    receipt.insert("schema".to_string(), JsonValue::u64(parts.schema));
     receipt.insert("provider".to_string(), JsonValue::string(&request.provider));
-    receipt.insert("af_path".to_string(), JsonValue::string(af_path_str));
+    receipt.insert("af_path".to_string(), JsonValue::string(parts.af_path));
     receipt.insert(
         "af_canonical_path".to_string(),
-        JsonValue::string(af_verified.canonical_path.to_string_lossy().into_owned()),
+        JsonValue::string(parts.af_canonical_path),
     );
     receipt.insert(
         "declared_path".to_string(),
-        JsonValue::string(declared_path_str),
+        JsonValue::string(parts.declared_path),
     );
     receipt.insert(
         "canonical_path".to_string(),
-        JsonValue::string(
-            provider_verified
-                .canonical_path
-                .to_string_lossy()
-                .into_owned(),
-        ),
+        JsonValue::string(parts.canonical_path),
     );
-    receipt.insert(
-        "sha256".to_string(),
-        JsonValue::string(provider_verified.sha256.unwrap_or_default()),
-    );
+    receipt.insert("sha256".to_string(), JsonValue::string(parts.sha256));
     receipt.insert("verified".to_string(), JsonValue::Bool(true));
     Ok(JsonValue::Object(receipt))
 }
@@ -991,6 +1123,18 @@ mod tests {
         assert!(!is_forbidden_secret_path_with_login_dirs(
             Path::new("/custom/gemini-home/bin/tool"),
             &login_dirs
+        ));
+
+        let long_dir = "A".repeat(150);
+        let long_forbidden = format!("/{long_dir}/.ENV");
+        assert!(is_forbidden_secret_path_with_login_dirs(
+            Path::new(&long_forbidden),
+            &[]
+        ));
+        let long_allowed = format!("/{long_dir}/bin/tool");
+        assert!(!is_forbidden_secret_path_with_login_dirs(
+            Path::new(&long_allowed),
+            &[]
         ));
     }
 }

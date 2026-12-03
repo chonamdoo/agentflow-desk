@@ -1,6 +1,6 @@
 use std::io::{BufRead, Write};
 
-use crate::error::{ExecError, ExecResult};
+use crate::error::{self, ExecError, ExecResult};
 use crate::json::{self, JsonRef, JsonValue};
 
 pub const DEFAULT_MAX_LINE_BYTES: usize = 4 * 1024 * 1024;
@@ -13,9 +13,9 @@ pub fn read_bounded_line<R: BufRead>(
 ) -> ExecResult<bool> {
     buffer.clear();
     loop {
-        let available = reader
-            .fill_buf()
-            .map_err(|err| ExecError::io(format!("failed reading rpc stream: {err}")))?;
+        let available = reader.fill_buf().map_err(|err| {
+            ExecError::io(error::io_err_msg("failed reading rpc stream", "", &err))
+        })?;
         if available.is_empty() {
             if buffer.is_empty() {
                 return Ok(false);
@@ -30,7 +30,11 @@ pub fn read_bounded_line<R: BufRead>(
             if buffer.len() + newline_pos > max_line_bytes {
                 return Err(ExecError::new(
                     "line_too_long",
-                    format!("rpc frame line exceeds max_line_bytes ({max_line_bytes})"),
+                    error::msg_with_u64(
+                        "rpc frame line exceeds max_line_bytes (",
+                        max_line_bytes as u64,
+                        ")",
+                    ),
                     2,
                 ));
             }
@@ -46,7 +50,11 @@ pub fn read_bounded_line<R: BufRead>(
         if buffer.len() + chunk_len > max_line_bytes {
             return Err(ExecError::new(
                 "line_too_long",
-                format!("rpc frame line exceeds max_line_bytes ({max_line_bytes})"),
+                error::msg_with_u64(
+                    "rpc frame line exceeds max_line_bytes (",
+                    max_line_bytes as u64,
+                    ")",
+                ),
                 2,
             ));
         }
@@ -192,7 +200,7 @@ fn process_rpc_line<W: Write>(
     encoded.push('\n');
     writer
         .write_all(encoded.as_bytes())
-        .map_err(|err| ExecError::io(format!("failed writing rpc frame: {err}")))?;
+        .map_err(|err| ExecError::io(error::io_err_msg("failed writing rpc frame", "", &err)))?;
     *frames += 1;
     Ok(())
 }
@@ -208,8 +216,10 @@ pub fn frame_stream<R: BufRead, W: Write>(
         ));
     }
     if max_line_bytes > MAX_ALLOWED_LINE_BYTES {
-        return Err(ExecError::invalid_args(format!(
-            "--max-line-bytes must not exceed {MAX_ALLOWED_LINE_BYTES}"
+        return Err(ExecError::invalid_args(error::msg_with_u64(
+            "--max-line-bytes must not exceed ",
+            MAX_ALLOWED_LINE_BYTES as u64,
+            "",
         )));
     }
 
@@ -218,9 +228,9 @@ pub fn frame_stream<R: BufRead, W: Write>(
     let mut frames = 0u64;
 
     loop {
-        let available = reader
-            .fill_buf()
-            .map_err(|err| ExecError::io(format!("failed reading rpc stream: {err}")))?;
+        let available = reader.fill_buf().map_err(|err| {
+            ExecError::io(error::io_err_msg("failed reading rpc stream", "", &err))
+        })?;
         if available.is_empty() {
             if !buffer.is_empty() {
                 if buffer.last() == Some(&b'\r') {
@@ -235,7 +245,11 @@ pub fn frame_stream<R: BufRead, W: Write>(
             if buffer.len() + newline_pos > max_line_bytes {
                 return Err(ExecError::new(
                     "line_too_long",
-                    format!("rpc frame line exceeds max_line_bytes ({max_line_bytes})"),
+                    error::msg_with_u64(
+                        "rpc frame line exceeds max_line_bytes (",
+                        max_line_bytes as u64,
+                        ")",
+                    ),
                     2,
                 ));
             }
@@ -261,7 +275,11 @@ pub fn frame_stream<R: BufRead, W: Write>(
         if buffer.len() + chunk_len > max_line_bytes {
             return Err(ExecError::new(
                 "line_too_long",
-                format!("rpc frame line exceeds max_line_bytes ({max_line_bytes})"),
+                error::msg_with_u64(
+                    "rpc frame line exceeds max_line_bytes (",
+                    max_line_bytes as u64,
+                    ")",
+                ),
                 2,
             ));
         }
@@ -271,7 +289,7 @@ pub fn frame_stream<R: BufRead, W: Write>(
 
     writer
         .flush()
-        .map_err(|err| ExecError::io(format!("failed flushing rpc output: {err}")))?;
+        .map_err(|err| ExecError::io(error::io_err_msg("failed flushing rpc output", "", &err)))?;
     Ok(frames)
 }
 

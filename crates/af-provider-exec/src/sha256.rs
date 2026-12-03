@@ -1,7 +1,7 @@
 use std::io::Read;
 use std::path::Path;
 
-use crate::error::{ExecError, ExecResult};
+use crate::error::{self, ExecError, ExecResult};
 use crate::lock;
 
 const INITIAL_STATE: [u32; 8] = [
@@ -94,104 +94,56 @@ impl Sha256 {
     }
 
     fn compress(&mut self, chunk: &[u8; 64]) {
-        let mut w0 = u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-        let mut w1 = u32::from_be_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
-        let mut w2 = u32::from_be_bytes([chunk[8], chunk[9], chunk[10], chunk[11]]);
-        let mut w3 = u32::from_be_bytes([chunk[12], chunk[13], chunk[14], chunk[15]]);
-        let mut w4 = u32::from_be_bytes([chunk[16], chunk[17], chunk[18], chunk[19]]);
-        let mut w5 = u32::from_be_bytes([chunk[20], chunk[21], chunk[22], chunk[23]]);
-        let mut w6 = u32::from_be_bytes([chunk[24], chunk[25], chunk[26], chunk[27]]);
-        let mut w7 = u32::from_be_bytes([chunk[28], chunk[29], chunk[30], chunk[31]]);
-        let mut w8 = u32::from_be_bytes([chunk[32], chunk[33], chunk[34], chunk[35]]);
-        let mut w9 = u32::from_be_bytes([chunk[36], chunk[37], chunk[38], chunk[39]]);
-        let mut w10 = u32::from_be_bytes([chunk[40], chunk[41], chunk[42], chunk[43]]);
-        let mut w11 = u32::from_be_bytes([chunk[44], chunk[45], chunk[46], chunk[47]]);
-        let mut w12 = u32::from_be_bytes([chunk[48], chunk[49], chunk[50], chunk[51]]);
-        let mut w13 = u32::from_be_bytes([chunk[52], chunk[53], chunk[54], chunk[55]]);
-        let mut w14 = u32::from_be_bytes([chunk[56], chunk[57], chunk[58], chunk[59]]);
-        let mut w15 = u32::from_be_bytes([chunk[60], chunk[61], chunk[62], chunk[63]]);
-
-        macro_rules! r {
-            ($a:ident, $b:ident, $c:ident, $d:ident, $e:ident, $f:ident, $g:ident, $h:ident, $k:expr, $wt:expr) => {{
-                let hkw = $h.wrapping_add($k).wrapping_add($wt);
-                let s1 = $e.rotate_right(6) ^ $e.rotate_right(11) ^ $e.rotate_right(25);
-                let ch = $g ^ ($e & ($f ^ $g));
-                let temp1 = hkw.wrapping_add(s1.wrapping_add(ch));
-                let s0 = $a.rotate_right(2) ^ $a.rotate_right(13) ^ $a.rotate_right(22);
-                let maj = ($a & $b) ^ ($c & ($a ^ $b));
-                let temp2 = s0.wrapping_add(maj);
-                $d = $d.wrapping_add(temp1);
-                $h = temp1.wrapping_add(temp2);
-            }};
-        }
-
-        macro_rules! step_sched {
-            ($dst:ident, $s0src:ident, $s7src:ident, $s1src:ident) => {{
-                let s0 = $s0src.rotate_right(7) ^ $s0src.rotate_right(18) ^ ($s0src >> 3);
-                let s1 = $s1src.rotate_right(17) ^ $s1src.rotate_right(19) ^ ($s1src >> 10);
-                $dst = $dst.wrapping_add(s0).wrapping_add($s7src).wrapping_add(s1);
-            }};
+        let mut w = [0u32; 16];
+        for (index, slot) in w.iter_mut().enumerate() {
+            let offset = index * 4;
+            *slot = u32::from_be_bytes([
+                chunk[offset],
+                chunk[offset + 1],
+                chunk[offset + 2],
+                chunk[offset + 3],
+            ]);
         }
 
         let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = self.state;
 
-        r!(a, b, c, d, e, f, g, h, ROUND_CONSTANTS[0], w0);
-        r!(h, a, b, c, d, e, f, g, ROUND_CONSTANTS[1], w1);
-        r!(g, h, a, b, c, d, e, f, ROUND_CONSTANTS[2], w2);
-        r!(f, g, h, a, b, c, d, e, ROUND_CONSTANTS[3], w3);
-        r!(e, f, g, h, a, b, c, d, ROUND_CONSTANTS[4], w4);
-        r!(d, e, f, g, h, a, b, c, ROUND_CONSTANTS[5], w5);
-        r!(c, d, e, f, g, h, a, b, ROUND_CONSTANTS[6], w6);
-        r!(b, c, d, e, f, g, h, a, ROUND_CONSTANTS[7], w7);
-        r!(a, b, c, d, e, f, g, h, ROUND_CONSTANTS[8], w8);
-        r!(h, a, b, c, d, e, f, g, ROUND_CONSTANTS[9], w9);
-        r!(g, h, a, b, c, d, e, f, ROUND_CONSTANTS[10], w10);
-        r!(f, g, h, a, b, c, d, e, ROUND_CONSTANTS[11], w11);
-        r!(e, f, g, h, a, b, c, d, ROUND_CONSTANTS[12], w12);
-        r!(d, e, f, g, h, a, b, c, ROUND_CONSTANTS[13], w13);
-        r!(c, d, e, f, g, h, a, b, ROUND_CONSTANTS[14], w14);
-        r!(b, c, d, e, f, g, h, a, ROUND_CONSTANTS[15], w15);
-
-        macro_rules! round16 {
-            ($base:expr) => {
-                step_sched!(w0, w1, w9, w14);
-                r!(a, b, c, d, e, f, g, h, ROUND_CONSTANTS[$base], w0);
-                step_sched!(w1, w2, w10, w15);
-                r!(h, a, b, c, d, e, f, g, ROUND_CONSTANTS[$base + 1], w1);
-                step_sched!(w2, w3, w11, w0);
-                r!(g, h, a, b, c, d, e, f, ROUND_CONSTANTS[$base + 2], w2);
-                step_sched!(w3, w4, w12, w1);
-                r!(f, g, h, a, b, c, d, e, ROUND_CONSTANTS[$base + 3], w3);
-                step_sched!(w4, w5, w13, w2);
-                r!(e, f, g, h, a, b, c, d, ROUND_CONSTANTS[$base + 4], w4);
-                step_sched!(w5, w6, w14, w3);
-                r!(d, e, f, g, h, a, b, c, ROUND_CONSTANTS[$base + 5], w5);
-                step_sched!(w6, w7, w15, w4);
-                r!(c, d, e, f, g, h, a, b, ROUND_CONSTANTS[$base + 6], w6);
-                step_sched!(w7, w8, w0, w5);
-                r!(b, c, d, e, f, g, h, a, ROUND_CONSTANTS[$base + 7], w7);
-                step_sched!(w8, w9, w1, w6);
-                r!(a, b, c, d, e, f, g, h, ROUND_CONSTANTS[$base + 8], w8);
-                step_sched!(w9, w10, w2, w7);
-                r!(h, a, b, c, d, e, f, g, ROUND_CONSTANTS[$base + 9], w9);
-                step_sched!(w10, w11, w3, w8);
-                r!(g, h, a, b, c, d, e, f, ROUND_CONSTANTS[$base + 10], w10);
-                step_sched!(w11, w12, w4, w9);
-                r!(f, g, h, a, b, c, d, e, ROUND_CONSTANTS[$base + 11], w11);
-                step_sched!(w12, w13, w5, w10);
-                r!(e, f, g, h, a, b, c, d, ROUND_CONSTANTS[$base + 12], w12);
-                step_sched!(w13, w14, w6, w11);
-                r!(d, e, f, g, h, a, b, c, ROUND_CONSTANTS[$base + 13], w13);
-                step_sched!(w14, w15, w7, w12);
-                r!(c, d, e, f, g, h, a, b, ROUND_CONSTANTS[$base + 14], w14);
-                step_sched!(w15, w0, w8, w13);
-                r!(b, c, d, e, f, g, h, a, ROUND_CONSTANTS[$base + 15], w15);
+        for (round, &k) in ROUND_CONSTANTS.iter().enumerate() {
+            let idx = round & 15;
+            let wt = if round < 16 {
+                w[idx]
+            } else {
+                let s0src = w[(idx + 1) & 15];
+                let s1src = w[(idx + 14) & 15];
+                let s0 = s0src.rotate_right(7) ^ s0src.rotate_right(18) ^ (s0src >> 3);
+                let s1 = s1src.rotate_right(17) ^ s1src.rotate_right(19) ^ (s1src >> 10);
+                let next = w[idx]
+                    .wrapping_add(s0)
+                    .wrapping_add(w[(idx + 9) & 15])
+                    .wrapping_add(s1);
+                w[idx] = next;
+                next
             };
-        }
 
-        round16!(16);
-        round16!(32);
-        round16!(48);
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = g ^ (e & (f ^ g));
+            let temp1 = h
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(k)
+                .wrapping_add(wt);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (c & (a ^ b));
+            let temp2 = s0.wrapping_add(maj);
+
+            h = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+        }
 
         self.state[0] = self.state[0].wrapping_add(a);
         self.state[1] = self.state[1].wrapping_add(b);
@@ -212,10 +164,13 @@ pub fn write_hex_lower(digest: &[u8; 32], out: &mut [u8; 64]) {
 }
 
 pub fn to_hex_lower(digest: &[u8; 32]) -> String {
-    let mut out = vec![0u8; 64];
-    let out_arr: &mut [u8; 64] = out.as_mut_slice().try_into().expect("64-byte slice");
-    write_hex_lower(digest, out_arr);
-    String::from_utf8(out).expect("ascii hex")
+    let mut hex = [0u8; 64];
+    write_hex_lower(digest, &mut hex);
+    let mut out = String::with_capacity(64);
+    for byte in hex {
+        out.push(byte as char);
+    }
+    out
 }
 
 pub fn digest_bytes(data: &[u8]) -> [u8; 32] {
@@ -235,11 +190,15 @@ pub fn digest_hex(data: &[u8]) -> String {
 
 pub fn digest_reader<R: Read>(mut reader: R) -> ExecResult<String> {
     let mut hasher = Sha256::new();
-    let mut buffer = [0u8; 65_536];
+    let mut buffer = [0u8; 16_384];
     loop {
-        let read = reader
-            .read(&mut buffer)
-            .map_err(|err| ExecError::io(format!("failed reading stream for sha256: {err}")))?;
+        let read = reader.read(&mut buffer).map_err(|err| {
+            ExecError::io(error::io_err_msg(
+                "failed reading stream for sha256",
+                "",
+                &err,
+            ))
+        })?;
         if read == 0 {
             break;
         }
