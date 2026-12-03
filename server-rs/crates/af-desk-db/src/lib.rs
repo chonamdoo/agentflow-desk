@@ -3,6 +3,7 @@
 pub mod bot_home_skills;
 pub mod bot_policy;
 pub mod bot_turn_context;
+pub mod doctor_probe;
 pub mod factory;
 pub mod history_paging;
 pub mod migrate;
@@ -28,6 +29,7 @@ pub mod write_realtime;
 pub mod write_sessions;
 pub mod write_usage;
 
+pub use doctor_probe::{DbProbeReport, DoctorStorageStats, DoctorTableCounts, probe_readonly};
 pub use factory::{
     FACTORY_AUTONOMY_MODES, is_factory_autonomy_mode, normalize_factory_autonomy_mode,
 };

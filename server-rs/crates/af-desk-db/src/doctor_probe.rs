@@ -1,0 +1,459 @@
+use std::collections::HashSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use af_redact::redact_sensitive_text;
+use rusqlite::{Connection, OpenFlags, OptionalExtension};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use crate::migrate::find_migrations_dir;
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DoctorTableCounts {
+    pub bots: u64,
+    pub conversations: u64,
+    pub open_bot_messages: u64,
+    pub rooms: u64,
+    pub usage_ledger_rows: u64,
+    pub active_qa_nodes: u64,
+    pub active_qa_leases: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DoctorStorageStats {
+    pub db_bytes: u64,
+    pub wal_bytes: u64,
+    pub shm_bytes: u64,
+    pub wal_exists: bool,
+    pub shm_exists: bool,
+    pub free_disk_bytes: Option<u64>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DbProbeReport {
+    pub db_path: String,
+    pub exists: bool,
+    pub readable: bool,
+    pub opened_immutable: bool,
+    pub quick_check_ok: bool,
+    pub quick_check_detail: Option<String>,
+    pub schema_version: i64,
+    pub migrations_table_present: bool,
+    pub applied_migrations: usize,
+    pub expected_migrations: Option<usize>,
+    pub missing_migrations: Vec<String>,
+    pub latest_migration: Option<String>,
+    pub tables: DoctorTableCounts,
+    pub storage: DoctorStorageStats,
+    pub error: Option<String>,
+}
+
+pub fn probe_readonly(db_path: &Path, migrations_dir: Option<&Path>) -> DbProbeReport {
+    let storage = collect_storage_stats(db_path);
+    let mut report = DbProbeReport {
+        db_path: redact_sensitive_text(&db_path.display().to_string()),
+        exists: false,
+        readable: false,
+        opened_immutable: false,
+        quick_check_ok: false,
+        quick_check_detail: None,
+        schema_version: 0,
+        migrations_table_present: false,
+        applied_migrations: 0,
+        expected_migrations: None,
+        missing_migrations: Vec::new(),
+        latest_migration: None,
+        tables: DoctorTableCounts::default(),
+        storage,
+        error: None,
+    };
+
+    let meta = match fs::symlink_metadata(db_path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            report.error = Some("database file not found".to_string());
+            return report;
+        }
+        Err(err) => {
+            report.error = Some(redact_sensitive_text(&format!(
+                "database metadata error: {err}"
+            )));
+            return report;
+        }
+    };
+
+    if meta.file_type().is_symlink() {
+        report.exists = true;
+        report.error = Some("database path is a symlink".to_string());
+        return report;
+    }
+    if !meta.is_file() {
+        report.exists = true;
+        report.error = Some("database path is not a regular file".to_string());
+        return report;
+    }
+
+    report.exists = true;
+
+    let (conn, opened_immutable) = match open_strictly_readonly(
+        db_path,
+        report.storage.wal_exists && report.storage.wal_bytes > 0,
+        report.storage.shm_exists,
+    ) {
+        Ok(pair) => pair,
+        Err(err) => {
+            report.error = Some(redact_sensitive_text(&format!(
+                "failed to open database read-only: {err}"
+            )));
+            return report;
+        }
+    };
+
+    report.opened_immutable = opened_immutable;
+
+    if let Err(err) = conn.execute_batch("PRAGMA query_only = ON; PRAGMA busy_timeout = 500;") {
+        report.error = Some(redact_sensitive_text(&format!(
+            "failed to enforce read-only pragmas: {err}"
+        )));
+        return report;
+    }
+
+    match run_quick_check(&conn) {
+        Ok((ok, detail)) => {
+            report.readable = true;
+            report.quick_check_ok = ok;
+            report.quick_check_detail = detail;
+            if !ok {
+                report.error = Some("sqlite quick_check failed".to_string());
+                return report;
+            }
+        }
+        Err(err) => {
+            report.error = Some(redact_sensitive_text(&format!(
+                "sqlite quick_check error: {err}"
+            )));
+            return report;
+        }
+    }
+
+    report.schema_version = conn
+        .query_row("PRAGMA user_version;", [], |row| row.get::<_, i64>(0))
+        .unwrap_or(0);
+
+    let resolved_migrations_dir = migrations_dir
+        .filter(|dir| dir.is_dir())
+        .map(Path::to_path_buf)
+        .or_else(|| find_migrations_dir(None).ok());
+
+    if let Err(err) =
+        collect_migration_status(&conn, resolved_migrations_dir.as_deref(), &mut report)
+    {
+        report.error = Some(redact_sensitive_text(&format!(
+            "migration inspection error: {err}"
+        )));
+        return report;
+    }
+
+    if let Err(err) = collect_table_counts(&conn, &mut report.tables) {
+        report.error = Some(redact_sensitive_text(&format!(
+            "table count inspection error: {err}"
+        )));
+        return report;
+    }
+
+    report
+}
+
+fn open_strictly_readonly(
+    db_path: &Path,
+    has_nonempty_wal: bool,
+    shm_exists: bool,
+) -> Result<(Connection, bool), rusqlite::Error> {
+    if has_nonempty_wal && shm_exists {
+        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        if let Ok(conn) = Connection::open_with_flags(db_path, flags) {
+            return Ok((conn, false));
+        }
+    }
+
+    let uri = build_readonly_immutable_uri(db_path);
+    let uri_flags = OpenFlags::SQLITE_OPEN_READ_ONLY
+        | OpenFlags::SQLITE_OPEN_NO_MUTEX
+        | OpenFlags::SQLITE_OPEN_URI;
+    match Connection::open_with_flags(&uri, uri_flags) {
+        Ok(conn) => Ok((conn, true)),
+        Err(uri_err) => {
+            let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+            Connection::open_with_flags(db_path, flags)
+                .map(|conn| (conn, false))
+                .map_err(|_| uri_err)
+        }
+    }
+}
+
+fn build_readonly_immutable_uri(db_path: &Path) -> String {
+    let abs = if db_path.is_absolute() {
+        db_path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(db_path))
+            .unwrap_or_else(|_| db_path.to_path_buf())
+    };
+    let raw = abs.to_string_lossy();
+    let mut encoded = String::with_capacity(raw.len() + 32);
+    encoded.push_str("file:");
+    for ch in raw.chars() {
+        match ch {
+            '%' => encoded.push_str("%25"),
+            '?' => encoded.push_str("%3F"),
+            '#' => encoded.push_str("%23"),
+            '\\' if cfg!(windows) => encoded.push('/'),
+            other => encoded.push(other),
+        }
+    }
+    encoded.push_str("?mode=ro&immutable=1");
+    encoded
+}
+
+fn run_quick_check(conn: &Connection) -> Result<(bool, Option<String>), rusqlite::Error> {
+    let mut stmt = conn.prepare("PRAGMA quick_check(1);")?;
+    let mut rows = stmt.query([])?;
+    let mut results = Vec::new();
+    while let Some(row) = rows.next()? {
+        let text: String = row.get(0)?;
+        results.push(text);
+    }
+    if results.len() == 1 && results[0].eq_ignore_ascii_case("ok") {
+        Ok((true, Some("ok".to_string())))
+    } else if results.is_empty() {
+        Ok((false, Some("empty quick_check output".to_string())))
+    } else {
+        Ok((false, Some(redact_sensitive_text(&results.join("; ")))))
+    }
+}
+
+fn collect_migration_status(
+    conn: &Connection,
+    migrations_dir: Option<&Path>,
+    report: &mut DbProbeReport,
+) -> Result<(), rusqlite::Error> {
+    let has_mig_table = has_table(conn, "__drizzle_migrations")?;
+    report.migrations_table_present = has_mig_table;
+
+    let mut applied_hashes = HashSet::new();
+    let mut applied_names = HashSet::new();
+
+    if has_mig_table {
+        let cols = table_columns(conn, "__drizzle_migrations")?;
+        let has_name_col = cols.contains("name");
+        let query = if has_name_col {
+            "SELECT hash, name FROM __drizzle_migrations ORDER BY id ASC"
+        } else {
+            "SELECT hash, NULL FROM __drizzle_migrations ORDER BY id ASC"
+        };
+        let mut stmt = conn.prepare(query)?;
+        let mut rows = stmt.query([])?;
+        let mut count = 0usize;
+        let mut latest_name: Option<String> = None;
+        while let Some(row) = rows.next()? {
+            count += 1;
+            if let Ok(hash) = row.get::<_, String>(0) {
+                applied_hashes.insert(hash);
+            }
+            if let Ok(Some(name)) = row.get::<_, Option<String>>(1) {
+                if !name.is_empty() {
+                    latest_name = Some(name.clone());
+                }
+                applied_names.insert(name);
+            }
+        }
+        report.applied_migrations = count;
+        report.latest_migration = latest_name;
+    }
+
+    if let Some(dir) = migrations_dir
+        && let Ok(expected) = list_expected_migrations(dir)
+    {
+        report.expected_migrations = Some(expected.len());
+        let mut missing = Vec::new();
+        for (name, hash) in expected {
+            if !applied_names.contains(&name) && !applied_hashes.contains(&hash) {
+                missing.push(name);
+            }
+        }
+        report.missing_migrations = missing;
+    }
+
+    Ok(())
+}
+
+fn list_expected_migrations(dir: &Path) -> Result<Vec<(String, String)>, std::io::Error> {
+    let mut folders = Vec::new();
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if name == "meta" {
+            continue;
+        }
+        let sql_path = path.join("migration.sql");
+        if sql_path.is_file() {
+            folders.push((name.to_string(), sql_path));
+        }
+    }
+    folders.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let mut out = Vec::with_capacity(folders.len());
+    for (name, sql_path) in folders {
+        let sql_bytes = fs::read(&sql_path)?;
+        let mut hasher = Sha256::new();
+        hasher.update(&sql_bytes);
+        let hash = format!("{:x}", hasher.finalize());
+        out.push((name, hash));
+    }
+    Ok(out)
+}
+
+fn collect_table_counts(
+    conn: &Connection,
+    counts: &mut DoctorTableCounts,
+) -> Result<(), rusqlite::Error> {
+    counts.bots = count_if_table_exists(conn, "bots", "SELECT COUNT(*) FROM bots")?;
+    counts.conversations = count_if_table_exists(
+        conn,
+        "bot_conversations",
+        "SELECT COUNT(*) FROM bot_conversations",
+    )?;
+    if has_table(conn, "bot_chat_messages")?
+        && table_columns(conn, "bot_chat_messages")?.contains("phase")
+    {
+        counts.open_bot_messages = query_count(
+            conn,
+            "SELECT COUNT(*) FROM bot_chat_messages WHERE phase NOT IN ('done', 'failed')",
+        )?;
+    }
+    counts.rooms = count_if_table_exists(conn, "p4_rooms", "SELECT COUNT(*) FROM p4_rooms")?;
+    counts.usage_ledger_rows =
+        count_if_table_exists(conn, "usage_ledger", "SELECT COUNT(*) FROM usage_ledger")?;
+    counts.active_qa_nodes = count_if_table_exists(
+        conn,
+        "qa_nodes",
+        "SELECT COUNT(*) FROM qa_nodes WHERE state = 'active'",
+    )?;
+    counts.active_qa_leases = count_if_table_exists(
+        conn,
+        "qa_job_leases",
+        "SELECT COUNT(*) FROM qa_job_leases WHERE state = 'active'",
+    )?;
+    Ok(())
+}
+
+fn count_if_table_exists(
+    conn: &Connection,
+    table: &str,
+    sql: &str,
+) -> Result<u64, rusqlite::Error> {
+    if !has_table(conn, table)? {
+        return Ok(0);
+    }
+    query_count(conn, sql)
+}
+
+fn query_count(conn: &Connection, sql: &str) -> Result<u64, rusqlite::Error> {
+    let raw: i64 = conn.query_row(sql, [], |row| row.get(0))?;
+    Ok(u64::try_from(raw.max(0)).unwrap_or(0))
+}
+
+fn has_table(conn: &Connection, name: &str) -> Result<bool, rusqlite::Error> {
+    let hit: Option<i64> = conn
+        .query_row(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1 LIMIT 1",
+            [name],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(hit.is_some())
+}
+
+fn table_columns(conn: &Connection, table: &str) -> Result<HashSet<String>, rusqlite::Error> {
+    let mut stmt = conn.prepare(&format!(
+        "PRAGMA table_info(\"{}\")",
+        table.replace('"', "")
+    ))?;
+    let rows = stmt.query_map([], |row| row.get::<_, String>(1))?;
+    let mut cols = HashSet::new();
+    for row in rows {
+        cols.insert(row?);
+    }
+    Ok(cols)
+}
+
+fn sidecar_path(db_path: &Path, suffix: &str) -> PathBuf {
+    let mut os = db_path.as_os_str().to_os_string();
+    os.push(suffix);
+    PathBuf::from(os)
+}
+
+fn file_size_readonly(path: &Path) -> (bool, u64) {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_file() => (true, meta.len()),
+        _ => (false, 0),
+    }
+}
+
+fn collect_storage_stats(db_path: &Path) -> DoctorStorageStats {
+    let (_, db_bytes) = file_size_readonly(db_path);
+    let (wal_exists, wal_bytes) = file_size_readonly(&sidecar_path(db_path, "-wal"));
+    let (shm_exists, shm_bytes) = file_size_readonly(&sidecar_path(db_path, "-shm"));
+    let free_disk_bytes = probe_free_disk_bytes(db_path);
+    DoctorStorageStats {
+        db_bytes,
+        wal_bytes,
+        shm_bytes,
+        wal_exists,
+        shm_exists,
+        free_disk_bytes,
+    }
+}
+
+fn probe_free_disk_bytes(path: &Path) -> Option<u64> {
+    let target = existing_ancestor(path)?;
+    let output = Command::new("df")
+        .arg("-Pk")
+        .arg("--")
+        .arg(target)
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let data_line = stdout
+        .lines()
+        .skip(1)
+        .find(|line| !line.trim().is_empty())?;
+    let cols: Vec<&str> = data_line.split_whitespace().collect();
+    let avail_kib = cols.get(3)?.parse::<u64>().ok()?;
+    Some(avail_kib.saturating_mul(1024))
+}
+
+fn existing_ancestor(path: &Path) -> Option<&Path> {
+    let mut current = Some(path);
+    while let Some(candidate) = current {
+        if candidate.exists() {
+            return Some(candidate);
+        }
+        current = candidate.parent();
+    }
+    None
+}
