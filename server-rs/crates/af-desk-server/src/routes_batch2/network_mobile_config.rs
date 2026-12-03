@@ -30,7 +30,7 @@ use crate::routes_batch1::system_fs::{
 use crate::routes_batch1::{db_error_response, parse_query_map, resolve_contained_path, run_db};
 use crate::routes_batch2::{
     Batch2Context, IssuedPairCode, PAIR_VERIFICATION_VERSION, PairExchangeError, PairExchangeInput,
-    PairExchangeTxError, SCOPE_MOBILE_STANDARD, SCOPE_QA_NODE, hosts_match,
+    PairExchangeTxError, QaNodeGrantScope, SCOPE_MOBILE_STANDARD, SCOPE_QA_NODE, hosts_match,
     is_loopback_bound_host, is_valid_pair_scope, pair_verification_code, parse_json_body,
     parse_json_body_or_empty_obj,
 };
@@ -2176,6 +2176,8 @@ fn pair_issuance_body(base_url: &str, issued: &IssuedPairCode, extra: Value) -> 
     body.insert("environmentId".to_string(), json!(issued.environment_id));
     if let Some(ref nid) = issued.node_id {
         body.insert("nodeId".to_string(), json!(nid));
+        body.insert("projectIds".to_string(), json!(issued.allowed_project_ids));
+        body.insert("platforms".to_string(), json!(issued.allowed_platforms));
     }
     if let Value::Object(fields) = extra {
         body.extend(fields);
@@ -2258,6 +2260,67 @@ fn parse_optional_node_id(
         )));
     }
     Ok(Some(trimmed.to_string()))
+}
+
+fn parse_optional_string_list(
+    raw: Option<&Value>,
+    ctx: &Batch2Context<'_>,
+) -> Result<Option<Vec<String>>, Box<Response<Full<Bytes>>>> {
+    let Some(val) = raw else {
+        return Ok(None);
+    };
+    if val.is_null() {
+        return Ok(None);
+    }
+    let Some(arr) = val.as_array() else {
+        return Err(Box::new(json_error_opts(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "Expected an array of strings.",
+            ctx.csp_host,
+            ctx.skip_csp,
+        )));
+    };
+    let mut out = Vec::new();
+    for item in arr {
+        let Some(s) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+            return Err(Box::new(json_error_opts(
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+                "Expected non-empty string items.",
+                ctx.csp_host,
+                ctx.skip_csp,
+            )));
+        };
+        if !out.iter().any(|existing| existing == s) {
+            out.push(s.to_string());
+        }
+    }
+    Ok(Some(out))
+}
+
+fn parse_optional_qa_platforms(
+    raw: Option<&Value>,
+    ctx: &Batch2Context<'_>,
+) -> Result<Option<Vec<String>>, Box<Response<Full<Bytes>>>> {
+    let Some(list) = parse_optional_string_list(raw, ctx)? else {
+        return Ok(None);
+    };
+    let mut out = Vec::new();
+    for item in list {
+        if !matches!(item.as_str(), "android" | "ios") {
+            return Err(Box::new(json_error_opts(
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+                "QA platform must be android or ios.",
+                ctx.csp_host,
+                ctx.skip_csp,
+            )));
+        }
+        out.push(item);
+    }
+    out.sort();
+    Ok(Some(out))
 }
 
 async fn handle_tailscale_status(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
@@ -2419,6 +2482,14 @@ async fn handle_tailscale_pair(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>>
         Ok(n) => n,
         Err(resp) => return *resp,
     };
+    let grant_project_ids = match parse_optional_string_list(body.get("projectIds"), ctx) {
+        Ok(v) => v.unwrap_or_default(),
+        Err(resp) => return *resp,
+    };
+    let grant_platforms = match parse_optional_qa_platforms(body.get("platforms"), ctx) {
+        Ok(v) => v.unwrap_or_default(),
+        Err(resp) => return *resp,
+    };
 
     let Some(snap) = manager.verified_active_snapshot().await else {
         if manager.last_error_code().as_deref() == Some("tailscale_funnel_enabled") {
@@ -2434,11 +2505,15 @@ async fn handle_tailscale_pair(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>>
     };
 
     let env_id = resolve_environment_id(Some(ctx.data_dir), "");
-    let issued = ctx.state.issue_pair_code_with_node(
+    let issued = ctx.state.issue_pair_code_with_qa_grant(
         snap.host.clone(),
         env_id.clone(),
         scope.clone(),
-        node_id,
+        QaNodeGrantScope {
+            node_id,
+            project_ids: grant_project_ids,
+            platforms: grant_platforms,
+        },
     );
     let pair_id = af_desk_db::write::new_uuid();
 
@@ -2469,6 +2544,8 @@ async fn handle_tailscale_pair(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>>
 struct MobilePairRequest {
     scope: Option<String>,
     node_id: Option<String>,
+    project_ids: Vec<String>,
+    platforms: Vec<String>,
     allow_loopback: bool,
 }
 
@@ -2478,6 +2555,8 @@ fn parse_mobile_pair_request(
 ) -> Result<MobilePairRequest, Box<Response<Full<Bytes>>>> {
     if *method == Method::POST {
         let body = parse_json_body_or_empty_obj(ctx.body, ctx)?;
+        let project_ids = parse_optional_string_list(body.get("projectIds"), ctx)?.unwrap_or_default();
+        let platforms = parse_optional_qa_platforms(body.get("platforms"), ctx)?.unwrap_or_default();
         return Ok(MobilePairRequest {
             scope: body
                 .get("scope")
@@ -2489,6 +2568,8 @@ fn parse_mobile_pair_request(
                 .get("nodeId")
                 .and_then(Value::as_str)
                 .map(ToString::to_string),
+            project_ids,
+            platforms,
             allow_loopback: body.get("allowLoopback").and_then(Value::as_bool) == Some(true),
         });
     }
@@ -2499,6 +2580,8 @@ fn parse_mobile_pair_request(
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty()),
         node_id: query.get("nodeId").cloned(),
+        project_ids: Vec::new(),
+        platforms: Vec::new(),
         allow_loopback: query
             .get("allowLoopback")
             .is_some_and(|v| v.trim() == "true"),
@@ -2541,6 +2624,12 @@ async fn handle_mobile_pair(method: &Method, ctx: &Batch2Context<'_>) -> Option<
         Err(resp) => return Some(*resp),
     };
 
+    let qa_grant = QaNodeGrantScope {
+        node_id,
+        project_ids: request.project_ids,
+        platforms: request.platforms,
+    };
+
     let env_id = resolve_environment_id(Some(ctx.data_dir), "");
     let local_base_url = format!("http://127.0.0.1:{}", ctx.port);
 
@@ -2548,7 +2637,7 @@ async fn handle_mobile_pair(method: &Method, ctx: &Batch2Context<'_>) -> Option<
         if let Some(snap) = manager.verified_active_snapshot().await {
             let issued = ctx
                 .state
-                .issue_pair_code_with_node(snap.host, env_id, scope, node_id);
+                .issue_pair_code_with_qa_grant(snap.host, env_id, scope, qa_grant);
             return Some(pair_issuance_response(
                 &snap.base_url,
                 &issued,
@@ -2581,7 +2670,7 @@ async fn handle_mobile_pair(method: &Method, ctx: &Batch2Context<'_>) -> Option<
     let bound_host = format!("127.0.0.1:{}", ctx.port);
     let issued = ctx
         .state
-        .issue_pair_code_with_node(bound_host, env_id, scope, node_id);
+        .issue_pair_code_with_qa_grant(bound_host, env_id, scope, qa_grant);
 
     Some(pair_issuance_response(
         &local_base_url,
@@ -2885,6 +2974,14 @@ async fn handle_pair_exchange(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> 
         Ok(nid) => nid,
         Err(resp) => return *resp,
     };
+    let requested_project_ids = match parse_optional_string_list(body.get("projectIds"), ctx) {
+        Ok(v) => v,
+        Err(resp) => return *resp,
+    };
+    let requested_platforms = match parse_optional_qa_platforms(body.get("platforms"), ctx) {
+        Ok(v) => v,
+        Err(resp) => return *resp,
+    };
 
     let device_id = body
         .get("deviceId")
@@ -3055,8 +3152,6 @@ async fn handle_pair_exchange(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> 
     let device_id_for_persist = device_id.clone();
     let host_id_for_persist = effective_host_id.clone();
     let label_for_qa_node = device_name.clone();
-    let qa_platforms = body.get("platforms").cloned();
-    let qa_project_ids = body.get("projectIds").cloned();
     let output = match ctx.state.exchange_pair_code_with_persist(
         PairExchangeInput {
             code,
@@ -3067,6 +3162,8 @@ async fn handle_pair_exchange(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> 
             host,
             biometric_public_key,
             node_id: requested_node_id,
+            requested_project_ids,
+            requested_platforms,
         },
         |device_record| {
             let mut net = read_network_json_for_update(ctx.data_dir, ctx.port)?;
@@ -3116,6 +3213,15 @@ async fn handle_pair_exchange(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> 
                 ctx.skip_csp,
             );
         }
+        Err(PairExchangeTxError::Exchange(PairExchangeError::QaNodeScopeMismatch)) => {
+            return json_error_opts(
+                StatusCode::FORBIDDEN,
+                "qa_node_scope_mismatch",
+                "Requested projectIds or platforms exceed owner pairing grant.",
+                ctx.csp_host,
+                ctx.skip_csp,
+            );
+        }
         Err(PairExchangeTxError::Persist(err)) => {
             return json_error_opts(
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -3130,19 +3236,13 @@ async fn handle_pair_exchange(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> 
     if output.scope == SCOPE_QA_NODE
         && let Some(ref nid) = output.node_id
     {
-        let mut reg_payload = json!({
+        let reg_payload = json!({
             "nodeId": nid,
             "sessionId": output.session_id,
             "label": label_for_qa_node,
+            "platforms": output.allowed_platforms,
+            "projectIds": output.allowed_project_ids,
         });
-        if let Some(obj) = reg_payload.as_object_mut() {
-            if let Some(plats) = qa_platforms {
-                obj.insert("platforms".to_string(), plats);
-            }
-            if let Some(projs) = qa_project_ids {
-                obj.insert("projectIds".to_string(), projs);
-            }
-        }
         if let Err(err) = run_db(ctx.db, move |db| db.register_qa_node(&reg_payload)).await {
             let sid = output.session_id.clone();
             let _ = ctx.state.revoke_device_with_persist(&sid, || {
@@ -3168,6 +3268,8 @@ async fn handle_pair_exchange(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> 
     });
     if let (Some(nid), Some(obj)) = (output.node_id.as_ref(), payload.as_object_mut()) {
         obj.insert("nodeId".to_string(), json!(nid));
+        obj.insert("projectIds".to_string(), json!(output.allowed_project_ids));
+        obj.insert("platforms".to_string(), json!(output.allowed_platforms));
     }
 
     json_response_opts(StatusCode::OK, &payload, ctx.csp_host, ctx.skip_csp)

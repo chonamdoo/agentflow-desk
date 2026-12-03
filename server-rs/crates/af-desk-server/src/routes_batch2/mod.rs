@@ -48,6 +48,8 @@ struct PairCodeGrant {
     environment_id: String,
     scope: String,
     node_id: Option<String>,
+    allowed_project_ids: Vec<String>,
+    allowed_platforms: Vec<String>,
     expires_at: Instant,
 }
 
@@ -56,7 +58,16 @@ struct MobileSessionRecord {
     scope: String,
     bound_host: String,
     node_id: Option<String>,
+    allowed_project_ids: Vec<String>,
+    allowed_platforms: Vec<String>,
     expires_at: Instant,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct QaNodeGrantScope {
+    pub node_id: Option<String>,
+    pub project_ids: Vec<String>,
+    pub platforms: Vec<String>,
 }
 
 pub struct IssuedPairCode {
@@ -67,6 +78,8 @@ pub struct IssuedPairCode {
     pub bound_host: String,
     pub environment_id: String,
     pub node_id: Option<String>,
+    pub allowed_project_ids: Vec<String>,
+    pub allowed_platforms: Vec<String>,
 }
 
 pub struct PairExchangeInput {
@@ -78,6 +91,8 @@ pub struct PairExchangeInput {
     pub host: Option<String>,
     pub biometric_public_key: Option<String>,
     pub node_id: Option<String>,
+    pub requested_project_ids: Option<Vec<String>>,
+    pub requested_platforms: Option<Vec<String>>,
 }
 
 pub struct PairExchangeOutput {
@@ -90,6 +105,8 @@ pub struct PairExchangeOutput {
     pub server_version: &'static str,
     pub device_record: Value,
     pub node_id: Option<String>,
+    pub allowed_project_ids: Vec<String>,
+    pub allowed_platforms: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -97,6 +114,7 @@ pub enum PairExchangeError {
     InvalidCode,
     ScopeDenied,
     NodeIdentityMismatch,
+    QaNodeScopeMismatch,
 }
 
 #[derive(Debug)]
@@ -111,6 +129,8 @@ pub struct VerifiedMobileSession {
     pub scope: String,
     pub bound_host: String,
     pub node_id: Option<String>,
+    pub allowed_project_ids: Vec<String>,
+    pub allowed_platforms: Vec<String>,
 }
 
 #[derive(Default)]
@@ -167,15 +187,20 @@ impl Batch2State {
         environment_id: String,
         scope: String,
     ) -> IssuedPairCode {
-        self.issue_pair_code_with_node(bound_host, environment_id, scope, None)
+        self.issue_pair_code_with_qa_grant(
+            bound_host,
+            environment_id,
+            scope,
+            QaNodeGrantScope::default(),
+        )
     }
 
-    pub fn issue_pair_code_with_node(
+    pub fn issue_pair_code_with_qa_grant(
         &self,
         bound_host: String,
         environment_id: String,
         scope: String,
-        node_id: Option<String>,
+        qa_grant: QaNodeGrantScope,
     ) -> IssuedPairCode {
         let code = format!("afp_{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
         let code_digest = sha256_digest(code.as_bytes());
@@ -185,15 +210,20 @@ impl Batch2State {
         let expires_utc = Utc::now() + chrono::Duration::seconds(PAIR_CODE_TTL.as_secs() as i64);
         let expires_at = expires_utc.to_rfc3339_opts(SecondsFormat::Millis, true);
         let expires_at_ms = expires_utc.timestamp_millis();
-        let bound_node_id = if scope == SCOPE_QA_NODE {
-            Some(
-                node_id
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or_else(|| format!("qa-node-{}", new_uuid())),
-            )
+        let (bound_node_id, allowed_project_ids, allowed_platforms) = if scope == SCOPE_QA_NODE {
+            let nid = qa_grant
+                .node_id
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| format!("qa-node-{}", new_uuid()));
+            let plats = if qa_grant.platforms.is_empty() {
+                vec!["android".to_string(), "ios".to_string()]
+            } else {
+                qa_grant.platforms
+            };
+            (Some(nid), qa_grant.project_ids, plats)
         } else {
-            None
+            (None, Vec::new(), Vec::new())
         };
 
         if let Ok(mut map) = self.pair_codes.lock() {
@@ -216,6 +246,8 @@ impl Batch2State {
                     environment_id: environment_id.clone(),
                     scope: scope.clone(),
                     node_id: bound_node_id.clone(),
+                    allowed_project_ids: allowed_project_ids.clone(),
+                    allowed_platforms: allowed_platforms.clone(),
                     expires_at: expires_instant,
                 },
             );
@@ -229,6 +261,8 @@ impl Batch2State {
             bound_host,
             environment_id,
             node_id: bound_node_id,
+            allowed_project_ids,
+            allowed_platforms,
         }
     }
 
@@ -272,7 +306,15 @@ impl Batch2State {
         }
         let candidate_digest = sha256_digest(trimmed_code.as_bytes());
         let now = Instant::now();
-        let (key, bound_host, environment_id, effective_scope, bound_node_id) = {
+        let (
+            key,
+            bound_host,
+            environment_id,
+            effective_scope,
+            bound_node_id,
+            allowed_project_ids,
+            allowed_platforms,
+        ) = {
             let Ok(mut map) = self.pair_codes.lock() else {
                 return Err(PairExchangeTxError::Exchange(PairExchangeError::InvalidCode));
             };
@@ -317,28 +359,53 @@ impl Batch2State {
                 }
                 None => grant.scope.clone(),
             };
-            let bound_node_id = if effective_scope == SCOPE_QA_NODE {
-                let assigned = grant
-                    .node_id
-                    .clone()
-                    .unwrap_or_else(|| format!("qa-node-{}", new_uuid()));
-                if let Some(ref req_nid) = input.node_id
-                    && req_nid.trim() != assigned
-                {
-                    return Err(PairExchangeTxError::Exchange(
-                        PairExchangeError::NodeIdentityMismatch,
-                    ));
-                }
-                Some(assigned)
-            } else {
-                None
-            };
+            let (bound_node_id, allowed_project_ids, allowed_platforms) =
+                if effective_scope == SCOPE_QA_NODE {
+                    let assigned = grant
+                        .node_id
+                        .clone()
+                        .unwrap_or_else(|| format!("qa-node-{}", new_uuid()));
+                    if let Some(ref req_nid) = input.node_id
+                        && req_nid.trim() != assigned
+                    {
+                        return Err(PairExchangeTxError::Exchange(
+                            PairExchangeError::NodeIdentityMismatch,
+                        ));
+                    }
+                    if let Some(ref req_projs) = input.requested_project_ids
+                        && req_projs
+                            .iter()
+                            .any(|p| !grant.allowed_project_ids.contains(p))
+                    {
+                        return Err(PairExchangeTxError::Exchange(
+                            PairExchangeError::QaNodeScopeMismatch,
+                        ));
+                    }
+                    if let Some(ref req_plats) = input.requested_platforms
+                        && req_plats
+                            .iter()
+                            .any(|p| !grant.allowed_platforms.contains(p))
+                    {
+                        return Err(PairExchangeTxError::Exchange(
+                            PairExchangeError::QaNodeScopeMismatch,
+                        ));
+                    }
+                    (
+                        Some(assigned),
+                        grant.allowed_project_ids.clone(),
+                        grant.allowed_platforms.clone(),
+                    )
+                } else {
+                    (None, Vec::new(), Vec::new())
+                };
             (
                 key,
                 grant.bound_host.clone(),
                 grant.environment_id.clone(),
                 effective_scope,
                 bound_node_id,
+                allowed_project_ids,
+                allowed_platforms,
             )
         };
 
@@ -371,6 +438,8 @@ impl Batch2State {
         });
         if let (Some(nid), Some(obj)) = (bound_node_id.as_ref(), device_record.as_object_mut()) {
             obj.insert("nodeId".to_string(), json!(nid));
+            obj.insert("projectIds".to_string(), json!(allowed_project_ids));
+            obj.insert("platforms".to_string(), json!(allowed_platforms));
         }
 
         persist(&device_record).map_err(PairExchangeTxError::Persist)?;
@@ -387,6 +456,8 @@ impl Batch2State {
                     scope: effective_scope.clone(),
                     bound_host: bound_host.clone(),
                     node_id: bound_node_id.clone(),
+                    allowed_project_ids: allowed_project_ids.clone(),
+                    allowed_platforms: allowed_platforms.clone(),
                     expires_at: expires_instant,
                 },
             );
@@ -402,6 +473,8 @@ impl Batch2State {
             server_version: env!("CARGO_PKG_VERSION"),
             device_record,
             node_id: bound_node_id,
+            allowed_project_ids,
+            allowed_platforms,
         })
     }
 
@@ -421,6 +494,8 @@ impl Batch2State {
                     scope: record.scope.clone(),
                     bound_host: record.bound_host.clone(),
                     node_id: record.node_id.clone(),
+                    allowed_project_ids: record.allowed_project_ids.clone(),
+                    allowed_platforms: record.allowed_platforms.clone(),
                 })
             } else {
                 None
@@ -576,6 +651,30 @@ impl Batch2State {
             if scope == SCOPE_QA_NODE && node_id.is_none() {
                 continue;
             }
+            let allowed_project_ids = item
+                .get("projectIds")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToString::to_string)
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            let allowed_platforms = item
+                .get("platforms")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| matches!(*s, "android" | "ios"))
+                        .map(ToString::to_string)
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
             let bound_host = item
                 .get("boundHost")
                 .and_then(Value::as_str)
@@ -591,6 +690,8 @@ impl Batch2State {
                     scope,
                     bound_host,
                     node_id,
+                    allowed_project_ids,
+                    allowed_platforms,
                     expires_at: now_inst + rem,
                 },
             );

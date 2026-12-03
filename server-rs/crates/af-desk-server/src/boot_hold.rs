@@ -117,6 +117,8 @@ pub fn is_boot_hold_blocked_start_path(method: &str, path: &str) -> bool {
             | ["bots", _, "runs" | "messages"]
             | ["bots", _, "routines" | "workflows", _, "run"]
             | ["bots", _, "approvals", _, "execute"]
+            | ["bots", "rooms", _, "messages" | "advance"]
+            | ["bots", "rooms", _, "cards", _, "commit"]
             | ["rooms", _, "messages" | "advance" | "chains" | "trigger"]
             | ["rooms", _, "cards", _, "commit"]
             | ["qa", "sessions"]
@@ -124,6 +126,8 @@ pub fn is_boot_hold_blocked_start_path(method: &str, path: &str) -> bool {
             | ["qa", "requests", _, "run"]
             | ["qa", "requests", _, "jobs", _, "rerun"]
             | ["qa", "mobile", "devices", _, _, "boot" | "launch"]
+            | ["qa-node", "claim" | "started"]
+            | ["qa-node", "jobs", _, _, _, "started"]
             | ["orchestration", "orchestrator"]
             | ["orchestration", "orchestrator", "messages" | "start-fresh"]
             | ["orchestration", "home", "project-request"]
@@ -210,6 +214,9 @@ mod tests {
     #[test]
     fn rooms_qa_sessions_and_self_improvement_mutations_blocked_in_boot_hold() {
         for path in [
+            "/api/bots/rooms/room-1/messages",
+            "/api/bots/rooms/room-1/advance",
+            "/api/bots/rooms/room-1/cards/card-1/commit",
             "/api/rooms/room-1/messages",
             "/api/rooms/room-1/advance",
             "/api/rooms/room-1/chains",
@@ -221,6 +228,9 @@ mod tests {
             "/api/qa/requests/req-1/jobs/android/rerun",
             "/api/qa/mobile/devices/ios/udid-1/boot",
             "/api/qa/mobile/devices/android/avd-1/launch",
+            "/api/qa-node/claim",
+            "/api/qa-node/started",
+            "/api/qa-node/jobs/req-1/android/1/started",
             "/api/projects/proj-1/self-improvement/refresh",
             "/api/projects/proj-1/self-improvement/arch-proposals",
             "/api/projects/proj-1/self-improvement/lessons",
@@ -235,11 +245,18 @@ mod tests {
             );
         }
         for allowed in [
+            "/api/bots/rooms/room-1/halt",
+            "/api/bots/rooms/room-1/archive",
             "/api/rooms/room-1/halt",
             "/api/rooms/room-1/archive",
             "/api/qa/requests/req-1/approve",
             "/api/qa/requests/req-1/discard",
             "/api/qa/requests/req-1/jobs/android/1/cancel",
+            "/api/qa-node/heartbeat",
+            "/api/qa-node/jobs/req-1/android/1/heartbeat",
+            "/api/qa-node/jobs/req-1/android/1/report",
+            "/api/qa-node/jobs/req-1/android/1/cancel-ack",
+            "/api/qa-node/jobs/req-1/android/1/release",
         ] {
             assert!(
                 !is_boot_hold_blocked_start_path("POST", allowed),

@@ -654,6 +654,12 @@ fn check_lease_match_on_conn(
                 message: "Active lease requires matching leaseId".to_string(),
             });
         }
+        if supplied_node_id.is_some() {
+            return Err(DbError::Forbidden {
+                code: "lease_owner_mismatch",
+                message: "QA node lifecycle actions require a matching leaseId".to_string(),
+            });
+        }
         return Ok(());
     };
     if let Some(active_lid) = attempt_row.4.as_deref() {
@@ -1291,6 +1297,10 @@ impl DeskDb {
         let req_session_id = input.get("sessionId").and_then(Value::as_str);
         let req_platforms = normalize_platforms_from_value(input.get("platforms"), false)?;
         let req_projects = normalize_string_list_from_value(input.get("projectIds"));
+        let enforce_project_allowlist = input
+            .get("enforceProjectAllowlist")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
 
         self.with_conn(|conn| {
             sweep_expired_qa_leases_on_conn(conn, mono)?;
@@ -1310,16 +1320,31 @@ impl DeskDb {
                 return Ok(json!({ "job": Value::Null }));
             }
 
-            let allowed_projects: Option<Vec<String>> = match (node_projects.is_empty(), req_projects.is_empty()) {
-                (true, true) => None,
-                (false, true) => Some(node_projects),
-                (true, false) => Some(req_projects),
-                (false, false) => Some(
-                    req_projects
-                        .into_iter()
-                        .filter(|p| node_projects.contains(p))
-                        .collect(),
-                ),
+            let allowed_projects: Option<Vec<String>> = if enforce_project_allowlist {
+                if node_projects.is_empty() {
+                    Some(Vec::new())
+                } else if req_projects.is_empty() {
+                    Some(node_projects)
+                } else {
+                    Some(
+                        req_projects
+                            .into_iter()
+                            .filter(|p| node_projects.contains(p))
+                            .collect(),
+                    )
+                }
+            } else {
+                match (node_projects.is_empty(), req_projects.is_empty()) {
+                    (true, true) => None,
+                    (false, true) => Some(node_projects),
+                    (true, false) => Some(req_projects),
+                    (false, false) => Some(
+                        req_projects
+                            .into_iter()
+                            .filter(|p| node_projects.contains(p))
+                            .collect(),
+                    ),
+                }
             };
             if allowed_projects.as_ref().is_some_and(Vec::is_empty) {
                 with_write_tx(conn, |tx| touch_node_on_conn(tx, &node_id, &now, mono))?;
@@ -2088,19 +2113,23 @@ impl DeskDb {
                     |r| Ok((r.get(0)?, r.get(1)?)),
                 )
                 .optional()?;
-            if let Some((found_nid, state)) = row {
-                if found_nid != node_id {
-                    return Err(DbError::Forbidden {
-                        code: "qa_node_identity_mismatch",
-                        message: "QA nodeId does not match authenticated session".to_string(),
-                    });
-                }
-                if state != "active" {
-                    return Err(DbError::Forbidden {
-                        code: "qa_node_revoked",
-                        message: "QA node is revoked".to_string(),
-                    });
-                }
+            let Some((found_nid, state)) = row else {
+                return Err(DbError::Forbidden {
+                    code: "qa_node_unauthorized",
+                    message: "QA node session is not registered".to_string(),
+                });
+            };
+            if found_nid != node_id {
+                return Err(DbError::Forbidden {
+                    code: "qa_node_identity_mismatch",
+                    message: "QA nodeId does not match authenticated session".to_string(),
+                });
+            }
+            if state != "active" {
+                return Err(DbError::Forbidden {
+                    code: "qa_node_revoked",
+                    message: "QA node is revoked".to_string(),
+                });
             }
             Ok(())
         })
@@ -2172,11 +2201,17 @@ impl DeskDb {
         })
     }
 
-    pub fn qa_artifact_bytes_totals(&self, request_id: &str) -> Result<(u64, u64), DbError> {
+    pub fn qa_artifact_bytes_totals(
+        &self,
+        request_id: &str,
+        platform: &str,
+        attempt: i64,
+    ) -> Result<(u64, u64), DbError> {
         self.with_conn(|conn| {
-            let run_bytes: i64 = conn.query_row(
-                "SELECT COALESCE(SUM(bytes), 0) FROM qa_artifacts WHERE request_id = ?1",
-                [request_id],
+            let job_bytes: i64 = conn.query_row(
+                "SELECT COALESCE(SUM(bytes), 0) FROM qa_artifacts
+                 WHERE request_id = ?1 AND platform = ?2 AND attempt = ?3",
+                params![request_id, platform, attempt],
                 |r| r.get(0),
             )?;
             let total_bytes: i64 = conn.query_row(
@@ -2185,7 +2220,7 @@ impl DeskDb {
                 |r| r.get(0),
             )?;
             Ok((
-                u64::try_from(run_bytes).unwrap_or(0),
+                u64::try_from(job_bytes).unwrap_or(0),
                 u64::try_from(total_bytes).unwrap_or(0),
             ))
         })

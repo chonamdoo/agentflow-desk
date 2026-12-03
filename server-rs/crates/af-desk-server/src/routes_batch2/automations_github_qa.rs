@@ -26,23 +26,28 @@ use crate::routes_batch2::{
 };
 use crate::routes_wave0::{json_error_opts, json_response_opts};
 
-pub const MAX_QA_ARTIFACT_BYTES: u64 = 200 * 1024 * 1024;
-pub const MAX_QA_RUN_ARTIFACTS_BYTES: u64 = 5 * 1024 * 1024 * 1024;
+pub const MAX_QA_ARTIFACT_BYTES: u64 = 20 * 1024 * 1024;
+pub const MAX_QA_JOB_ARTIFACTS_BYTES: u64 = 200 * 1024 * 1024;
 pub const MAX_QA_TOTAL_ARTIFACTS_BYTES: u64 = 5 * 1024 * 1024 * 1024;
 
 const QA_ARTIFACT_MAX_FILE_ENV: &str = "AFDESK_QA_ARTIFACT_MAX_FILE_BYTES";
-const QA_ARTIFACT_MAX_RUN_ENV: &str = "AFDESK_QA_ARTIFACT_MAX_RUN_BYTES";
+const QA_ARTIFACT_MAX_JOB_ENV: &str = "AFDESK_QA_ARTIFACT_MAX_JOB_BYTES";
 const QA_ARTIFACT_MAX_TOTAL_ENV: &str = "AFDESK_QA_ARTIFACT_MAX_TOTAL_BYTES";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum QaNodeCaller {
-    BoundSession { session_id: String, node_id: String },
+    BoundSession {
+        session_id: String,
+        node_id: String,
+        allowed_project_ids: Vec<String>,
+        allowed_platforms: Vec<String>,
+    },
     LocalInstallToken,
 }
 
 enum ArtifactWriteError {
     Conflict,
-    Io(String),
+    Io,
 }
 
 fn parse_env_u64(key: &str, default_value: u64) -> u64 {
@@ -55,28 +60,28 @@ fn parse_env_u64(key: &str, default_value: u64) -> u64 {
 
 pub fn check_qa_artifact_quotas(
     payload_bytes: u64,
-    run_bytes: u64,
+    job_bytes: u64,
     total_bytes: u64,
     max_artifact_bytes: u64,
-    max_run_bytes: u64,
+    max_job_bytes: u64,
     max_total_bytes: u64,
 ) -> Result<(), (StatusCode, &'static str, String)> {
     if payload_bytes > max_artifact_bytes {
         return Err((
-            StatusCode::PAYLOAD_TOO_LARGE,
+            StatusCode::INSUFFICIENT_STORAGE,
             "artifact_too_large",
             format!(
                 "QA artifact exceeds maximum single-file size ({payload_bytes} > {max_artifact_bytes} bytes)"
             ),
         ));
     }
-    if run_bytes.saturating_add(payload_bytes) > max_run_bytes {
+    if job_bytes.saturating_add(payload_bytes) > max_job_bytes {
         return Err((
-            StatusCode::PAYLOAD_TOO_LARGE,
-            "qa_run_artifact_quota_exceeded",
+            StatusCode::INSUFFICIENT_STORAGE,
+            "qa_job_artifact_quota_exceeded",
             format!(
-                "QA run artifact quota exceeded ({} > {max_run_bytes} bytes)",
-                run_bytes.saturating_add(payload_bytes)
+                "QA job artifact quota exceeded ({} > {max_job_bytes} bytes)",
+                job_bytes.saturating_add(payload_bytes)
             ),
         ));
     }
@@ -163,6 +168,8 @@ async fn resolve_qa_node_caller(
         return Ok(QaNodeCaller::BoundSession {
             session_id: verified.session_id,
             node_id,
+            allowed_project_ids: verified.allowed_project_ids,
+            allowed_platforms: verified.allowed_platforms,
         });
     }
     if matches!(ctx.ingress_mode, IngressMode::TailscaleServe { .. }) {
@@ -197,6 +204,7 @@ fn bind_qa_node_body(
     let QaNodeCaller::BoundSession {
         session_id,
         node_id,
+        ..
     } = caller
     else {
         return Ok(());
@@ -249,57 +257,224 @@ fn bind_qa_node_body(
     Ok(())
 }
 
+fn enforce_bound_qa_node_allowlist(
+    body: &mut Value,
+    caller: &QaNodeCaller,
+    is_claim: bool,
+    ctx: &Batch2Context<'_>,
+) -> Result<(), Box<Response<Full<Bytes>>>> {
+    let QaNodeCaller::BoundSession {
+        allowed_project_ids,
+        allowed_platforms,
+        ..
+    } = caller
+    else {
+        return Ok(());
+    };
+    let Some(obj) = body.as_object_mut() else {
+        return Err(Box::new(json_error_opts(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "Expected JSON object body",
+            ctx.csp_host,
+            ctx.skip_csp,
+        )));
+    };
+    let mut effective_projects = allowed_project_ids.clone();
+    if let Some(raw_projs) = obj.get("projectIds")
+        && !raw_projs.is_null()
+    {
+        let Some(arr) = raw_projs.as_array() else {
+            return Err(Box::new(json_error_opts(
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+                "projectIds must be an array of strings.",
+                ctx.csp_host,
+                ctx.skip_csp,
+            )));
+        };
+        let mut supplied = Vec::new();
+        for item in arr {
+            let Some(p) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+                return Err(Box::new(json_error_opts(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request",
+                    "projectIds must contain non-empty strings.",
+                    ctx.csp_host,
+                    ctx.skip_csp,
+                )));
+            };
+            if !allowed_project_ids.iter().any(|allowed| allowed == p) {
+                return Err(Box::new(json_error_opts(
+                    StatusCode::FORBIDDEN,
+                    "qa_node_scope_mismatch",
+                    "Requested projectIds exceed authenticated qa:node allowlist.",
+                    ctx.csp_host,
+                    ctx.skip_csp,
+                )));
+            }
+            if !supplied.iter().any(|existing| existing == p) {
+                supplied.push(p.to_string());
+            }
+        }
+        if is_claim && !supplied.is_empty() {
+            effective_projects = supplied;
+        }
+    }
+    let mut effective_platforms = allowed_platforms.clone();
+    if let Some(raw_plats) = obj.get("platforms")
+        && !raw_plats.is_null()
+    {
+        let Some(arr) = raw_plats.as_array() else {
+            return Err(Box::new(json_error_opts(
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+                "platforms must be an array of strings.",
+                ctx.csp_host,
+                ctx.skip_csp,
+            )));
+        };
+        let mut supplied = Vec::new();
+        for item in arr {
+            let Some(p) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+                return Err(Box::new(json_error_opts(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request",
+                    "platforms must contain non-empty strings.",
+                    ctx.csp_host,
+                    ctx.skip_csp,
+                )));
+            };
+            if !allowed_platforms.iter().any(|allowed| allowed == p) {
+                return Err(Box::new(json_error_opts(
+                    StatusCode::FORBIDDEN,
+                    "qa_node_scope_mismatch",
+                    "Requested platforms exceed authenticated qa:node allowlist.",
+                    ctx.csp_host,
+                    ctx.skip_csp,
+                )));
+            }
+            if !supplied.iter().any(|existing| existing == p) {
+                supplied.push(p.to_string());
+            }
+        }
+        if is_claim && !supplied.is_empty() {
+            effective_platforms = supplied;
+        }
+    }
+    obj.insert("projectIds".to_string(), json!(effective_projects));
+    obj.insert("platforms".to_string(), json!(effective_platforms));
+    if is_claim {
+        obj.insert("enforceProjectAllowlist".to_string(), json!(true));
+    }
+    Ok(())
+}
+
+async fn require_bound_session_lease_and_ownership(
+    caller: &QaNodeCaller,
+    body: &Value,
+    request_id: Option<&str>,
+    platform: Option<&str>,
+    attempt: Option<i64>,
+    ctx: &Batch2Context<'_>,
+) -> Result<(), Box<Response<Full<Bytes>>>> {
+    let QaNodeCaller::BoundSession {
+        session_id,
+        node_id,
+        ..
+    } = caller
+    else {
+        return Ok(());
+    };
+    let has_lease = body
+        .get("leaseId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty());
+    if !has_lease {
+        return Err(Box::new(json_error_opts(
+            StatusCode::FORBIDDEN,
+            "lease_owner_mismatch",
+            "Authenticated qa:node job actions require a matching leaseId.",
+            ctx.csp_host,
+            ctx.skip_csp,
+        )));
+    }
+    if let (Some(rid), Some(plat), Some(att)) = (request_id, platform, attempt) {
+        let rid_s = rid.to_string();
+        let plat_s = plat.to_string();
+        let nid_s = node_id.clone();
+        let sid_s = session_id.clone();
+        let b1 = ctx.as_batch1();
+        if let Err(err) = run_db(ctx.db, move |db| {
+            db.verify_qa_node_owns_attempt(&rid_s, &plat_s, att, &nid_s, &sid_s)
+        })
+        .await
+        {
+            return Err(Box::new(db_error_response(err, &b1)));
+        }
+    }
+    Ok(())
+}
+
 fn write_qa_artifact_atomic_durable(
     target: &Path,
     payload: &[u8],
     expected_sha256: &str,
 ) -> Result<bool, ArtifactWriteError> {
     let Some(parent) = target.parent() else {
-        return Err(ArtifactWriteError::Io(
-            "Target artifact path has no parent directory".to_string(),
-        ));
+        return Err(ArtifactWriteError::Io);
     };
-    fs::create_dir_all(parent).map_err(|err| ArtifactWriteError::Io(err.to_string()))?;
-
-    if target.exists() {
-        let existing =
-            fs::read(target).map_err(|err| ArtifactWriteError::Io(err.to_string()))?;
-        if sha256_lower_hex(&existing).eq_ignore_ascii_case(expected_sha256)
-            && existing.len() == payload.len()
-        {
-            return Ok(false);
-        }
-        return Err(ArtifactWriteError::Conflict);
-    }
+    fs::create_dir_all(parent).map_err(|_| ArtifactWriteError::Io)?;
 
     let tmp_path = parent.join(format!(".tmp-{}-{}.part", new_uuid(), std::process::id()));
-    let write_res: Result<(), String> = (|| {
+    let prep_res: Result<(), ()> = (|| {
         let mut file = OpenOptions::new()
             .write(true)
             .create_new(true)
             .open(&tmp_path)
-            .map_err(|err| err.to_string())?;
-        file.write_all(payload).map_err(|err| err.to_string())?;
-        file.sync_all().map_err(|err| err.to_string())?;
+            .map_err(|_| ())?;
+        file.write_all(payload).map_err(|_| ())?;
+        file.sync_all().map_err(|_| ())?;
         drop(file);
-        let verified_bytes = fs::read(&tmp_path).map_err(|err| err.to_string())?;
+        let verified_bytes = fs::read(&tmp_path).map_err(|_| ())?;
         if verified_bytes.len() != payload.len()
             || !sha256_lower_hex(&verified_bytes).eq_ignore_ascii_case(expected_sha256)
         {
-            return Err("Persisted QA artifact failed SHA-256 verification".to_string());
-        }
-        fs::rename(&tmp_path, target).map_err(|err| err.to_string())?;
-        if let Ok(dir_handle) = File::open(parent) {
-            let _ = dir_handle.sync_all();
+            return Err(());
         }
         Ok(())
     })();
 
-    if let Err(err) = write_res {
+    if prep_res.is_err() {
         let _ = fs::remove_file(&tmp_path);
-        return Err(ArtifactWriteError::Io(err));
+        return Err(ArtifactWriteError::Io);
     }
-    Ok(true)
+
+    let link_res = fs::hard_link(&tmp_path, target);
+    let _ = fs::remove_file(&tmp_path);
+
+    match link_res {
+        Ok(()) => {
+            let sync_ok = File::open(parent).and_then(|dir| dir.sync_all()).is_ok();
+            if !sync_ok {
+                let _ = fs::remove_file(target);
+                return Err(ArtifactWriteError::Io);
+            }
+            Ok(true)
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+            let existing = fs::read(target).map_err(|_| ArtifactWriteError::Io)?;
+            if existing.len() == payload.len()
+                && sha256_lower_hex(&existing).eq_ignore_ascii_case(expected_sha256)
+            {
+                Ok(false)
+            } else {
+                Err(ArtifactWriteError::Conflict)
+            }
+        }
+        Err(_) => Err(ArtifactWriteError::Io),
+    }
 }
 
 pub(crate) struct QaContext<'a> {
@@ -1397,6 +1572,7 @@ async fn handle_qa(
                 if let QaNodeCaller::BoundSession {
                     ref session_id,
                     ref node_id,
+                    ..
                 } = caller
                 {
                     let rid_own = rid.clone();
@@ -1424,11 +1600,11 @@ async fn handle_qa(
                 }
                 let qa_root = ctx.data_dir.join("qa-artifacts");
                 let rel = format!("{rid}/{plat}/{att}/{aid}");
-                if let Err(err) = fs::create_dir_all(&qa_root) {
+                if fs::create_dir_all(&qa_root).is_err() {
                     return Some(json_error_opts(
                         StatusCode::INTERNAL_SERVER_ERROR,
                         "write_failed",
-                        &format!("Failed to initialize QA artifact directory: {err}"),
+                        "Failed to store QA artifact",
                         ctx.csp_host,
                         ctx.skip_csp,
                     ));
@@ -1447,13 +1623,13 @@ async fn handle_qa(
                 let bytes_len = ctx.body.len() as i64;
                 let max_file_bytes =
                     parse_env_u64(QA_ARTIFACT_MAX_FILE_ENV, MAX_QA_ARTIFACT_BYTES);
-                let max_run_bytes =
-                    parse_env_u64(QA_ARTIFACT_MAX_RUN_ENV, MAX_QA_RUN_ARTIFACTS_BYTES);
+                let max_job_bytes =
+                    parse_env_u64(QA_ARTIFACT_MAX_JOB_ENV, MAX_QA_JOB_ARTIFACTS_BYTES);
                 let max_total_bytes =
                     parse_env_u64(QA_ARTIFACT_MAX_TOTAL_ENV, MAX_QA_TOTAL_ARTIFACTS_BYTES);
                 if payload_bytes > max_file_bytes {
                     return Some(json_error_opts(
-                        StatusCode::PAYLOAD_TOO_LARGE,
+                        StatusCode::INSUFFICIENT_STORAGE,
                         "artifact_too_large",
                         &format!(
                             "QA artifact exceeds maximum single-file size ({payload_bytes} > {max_file_bytes} bytes)"
@@ -1476,26 +1652,37 @@ async fn handle_qa(
                 };
                 if let Some((prev_rel, prev_sha, prev_bytes)) = existing_meta {
                     if prev_sha.eq_ignore_ascii_case(&sha) && prev_bytes == bytes_len {
-                        if !target.exists()
-                            && let Err(err) =
-                                write_qa_artifact_atomic_durable(&target, ctx.body, &sha)
-                        {
-                            return Some(match err {
-                                ArtifactWriteError::Conflict => json_error_opts(
-                                    StatusCode::CONFLICT,
-                                    "artifact_conflict",
-                                    "QA artifact already exists on disk with a different digest",
-                                    ctx.csp_host,
-                                    ctx.skip_csp,
-                                ),
-                                ArtifactWriteError::Io(msg) => json_error_opts(
-                                    StatusCode::INTERNAL_SERVER_ERROR,
-                                    "write_failed",
-                                    &format!("Failed to store QA artifact: {msg}"),
-                                    ctx.csp_host,
-                                    ctx.skip_csp,
-                                ),
-                            });
+                        if !target.exists() {
+                            let target_repair = target.clone();
+                            let payload_repair = ctx.body.to_vec();
+                            let sha_repair = sha.clone();
+                            let repair_res = tokio::task::spawn_blocking(move || {
+                                write_qa_artifact_atomic_durable(
+                                    &target_repair,
+                                    &payload_repair,
+                                    &sha_repair,
+                                )
+                            })
+                            .await
+                            .unwrap_or(Err(ArtifactWriteError::Io));
+                            if let Err(err) = repair_res {
+                                return Some(match err {
+                                    ArtifactWriteError::Conflict => json_error_opts(
+                                        StatusCode::CONFLICT,
+                                        "artifact_conflict",
+                                        "QA artifact already exists on disk with a different digest",
+                                        ctx.csp_host,
+                                        ctx.skip_csp,
+                                    ),
+                                    ArtifactWriteError::Io => json_error_opts(
+                                        StatusCode::INTERNAL_SERVER_ERROR,
+                                        "write_failed",
+                                        "Failed to store QA artifact",
+                                        ctx.csp_host,
+                                        ctx.skip_csp,
+                                    ),
+                                });
+                            }
                         }
                         return Some(json_response_opts(
                             StatusCode::OK,
@@ -1522,26 +1709,42 @@ async fn handle_qa(
                     ));
                 }
 
-                let disk_res = match ctx.server_state.as_ref() {
-                    Some(srv) => srv
-                        .batch3_state
-                        .disk_guard
-                        .ensure_free_space(&qa_root, payload_bytes),
-                    None => DiskGuard::new().ensure_free_space(&qa_root, payload_bytes),
-                };
-                if let Err(disk_err) = disk_res {
-                    return Some(json_error_opts(
-                        StatusCode::INSUFFICIENT_STORAGE,
-                        "insufficient_disk_space",
-                        &disk_err.message,
-                        ctx.csp_host,
-                        ctx.skip_csp,
-                    ));
+                let disk_guard_arc = ctx
+                    .server_state
+                    .as_ref()
+                    .map(|srv| Arc::clone(&srv.batch3_state.disk_guard));
+                let qa_root_disk = qa_root.clone();
+                let disk_res = tokio::task::spawn_blocking(move || match disk_guard_arc {
+                    Some(guard) => guard.ensure_free_space(&qa_root_disk, payload_bytes),
+                    None => DiskGuard::new().ensure_free_space(&qa_root_disk, payload_bytes),
+                })
+                .await;
+                match disk_res {
+                    Ok(Ok(_)) => {}
+                    Ok(Err(disk_err)) => {
+                        return Some(json_error_opts(
+                            StatusCode::INSUFFICIENT_STORAGE,
+                            "insufficient_disk_space",
+                            &disk_err.message,
+                            ctx.csp_host,
+                            ctx.skip_csp,
+                        ));
+                    }
+                    Err(_) => {
+                        return Some(json_error_opts(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            "write_failed",
+                            "Failed to store QA artifact",
+                            ctx.csp_host,
+                            ctx.skip_csp,
+                        ));
+                    }
                 }
 
                 let rid_quota = rid.clone();
-                let (run_bytes, total_bytes) = match run_db(ctx.db, move |db| {
-                    db.qa_artifact_bytes_totals(&rid_quota)
+                let plat_quota = plat.clone();
+                let (job_bytes, total_bytes) = match run_db(ctx.db, move |db| {
+                    db.qa_artifact_bytes_totals(&rid_quota, &plat_quota, att)
                 })
                 .await
                 {
@@ -1550,10 +1753,10 @@ async fn handle_qa(
                 };
                 if let Err((status, code, msg)) = check_qa_artifact_quotas(
                     payload_bytes,
-                    run_bytes,
+                    job_bytes,
                     total_bytes,
                     max_file_bytes,
-                    max_run_bytes,
+                    max_job_bytes,
                     max_total_bytes,
                 ) {
                     return Some(json_error_opts(
@@ -1565,28 +1768,35 @@ async fn handle_qa(
                     ));
                 }
 
-                let created_new_file =
-                    match write_qa_artifact_atomic_durable(&target, ctx.body, &sha) {
-                        Ok(created) => created,
-                        Err(ArtifactWriteError::Conflict) => {
-                            return Some(json_error_opts(
-                                StatusCode::CONFLICT,
-                                "artifact_conflict",
-                                "QA artifact already exists with a different digest",
-                                ctx.csp_host,
-                                ctx.skip_csp,
-                            ));
-                        }
-                        Err(ArtifactWriteError::Io(msg)) => {
-                            return Some(json_error_opts(
-                                StatusCode::INTERNAL_SERVER_ERROR,
-                                "write_failed",
-                                &format!("Failed to store QA artifact: {msg}"),
-                                ctx.csp_host,
-                                ctx.skip_csp,
-                            ));
-                        }
-                    };
+                let target_write = target.clone();
+                let payload_write = ctx.body.to_vec();
+                let sha_write = sha.clone();
+                let write_res = tokio::task::spawn_blocking(move || {
+                    write_qa_artifact_atomic_durable(&target_write, &payload_write, &sha_write)
+                })
+                .await
+                .unwrap_or(Err(ArtifactWriteError::Io));
+                let created_new_file = match write_res {
+                    Ok(created) => created,
+                    Err(ArtifactWriteError::Conflict) => {
+                        return Some(json_error_opts(
+                            StatusCode::CONFLICT,
+                            "artifact_conflict",
+                            "QA artifact already exists with a different digest",
+                            ctx.csp_host,
+                            ctx.skip_csp,
+                        ));
+                    }
+                    Err(ArtifactWriteError::Io) => {
+                        return Some(json_error_opts(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            "write_failed",
+                            "Failed to store QA artifact",
+                            ctx.csp_host,
+                            ctx.skip_csp,
+                        ));
+                    }
+                };
                 let res = run_db(ctx.db, move |db| {
                     db.record_qa_artifact_idempotent(QaArtifactInput {
                         request_id: &rid,
@@ -1620,6 +1830,21 @@ async fn handle_qa(
                     Err(r) => return Some(*r),
                 };
                 if let Err(resp) = bind_qa_node_body(&mut body, &caller, ctx) {
+                    return Some(*resp);
+                }
+                if matches!(
+                    action,
+                    "heartbeat" | "started" | "report" | "cancel-ack" | "release"
+                ) && let Err(resp) = require_bound_session_lease_and_ownership(
+                    &caller,
+                    &body,
+                    Some(&rid),
+                    Some(&plat),
+                    Some(att),
+                    ctx,
+                )
+                .await
+                {
                     return Some(*resp);
                 }
                 let res = match action {
@@ -1674,6 +1899,26 @@ async fn handle_qa(
             if let Err(resp) = bind_qa_node_body(&mut body, &caller, ctx) {
                 return Some(*resp);
             }
+            if matches!(rest, "register" | "claim")
+                && let Err(resp) =
+                    enforce_bound_qa_node_allowlist(&mut body, &caller, rest == "claim", ctx)
+            {
+                return Some(*resp);
+            }
+            if rest == "claim"
+                && let QaNodeCaller::BoundSession {
+                    ref allowed_project_ids,
+                    ..
+                } = caller
+                && allowed_project_ids.is_empty()
+            {
+                return Some(json_response_opts(
+                    StatusCode::OK,
+                    &json!({ "job": Value::Null }),
+                    ctx.csp_host,
+                    ctx.skip_csp,
+                ));
+            }
             let req_id = body
                 .get("requestId")
                 .and_then(Value::as_str)
@@ -1683,6 +1928,36 @@ async fn handle_qa(
                 .and_then(Value::as_str)
                 .map(ToString::to_string);
             let att = body.get("attempt").and_then(Value::as_i64);
+            if matches!(rest, "started" | "report" | "cancel-ack" | "release")
+                && let Err(resp) = require_bound_session_lease_and_ownership(
+                    &caller,
+                    &body,
+                    req_id.as_deref(),
+                    plat.as_deref(),
+                    att,
+                    ctx,
+                )
+                .await
+            {
+                return Some(*resp);
+            }
+            if rest == "heartbeat"
+                && body
+                    .get("leaseId")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.trim().is_empty())
+                && let Err(resp) = require_bound_session_lease_and_ownership(
+                    &caller,
+                    &body,
+                    req_id.as_deref(),
+                    plat.as_deref(),
+                    att,
+                    ctx,
+                )
+                .await
+            {
+                return Some(*resp);
+            }
             let res = match rest {
                 "register" => run_db(ctx.db, move |db| db.register_qa_node(&body)).await,
                 "heartbeat" => run_db(ctx.db, move |db| db.heartbeat_qa_node(&body)).await,

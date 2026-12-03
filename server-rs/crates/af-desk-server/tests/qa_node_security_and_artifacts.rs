@@ -8,7 +8,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use af_desk_server::config::{Config, HostMode};
 use af_desk_server::routes_batch2::automations_github_qa::{
-    MAX_QA_ARTIFACT_BYTES, MAX_QA_RUN_ARTIFACTS_BYTES, MAX_QA_TOTAL_ARTIFACTS_BYTES,
+    MAX_QA_ARTIFACT_BYTES, MAX_QA_JOB_ARTIFACTS_BYTES, MAX_QA_TOTAL_ARTIFACTS_BYTES,
     check_qa_artifact_quotas,
 };
 use af_desk_server::server::{ServerState, ShutdownSignals, serve_with_signals};
@@ -157,11 +157,19 @@ async fn pair_session(
     port: u16,
     scope: &str,
     node_id: Option<&str>,
+    project_ids: &[&str],
+    platforms: &[&str],
     device_name: &str,
 ) -> (String, String, Option<String>) {
     let mut pair_req = json!({ "scope": scope, "allowLoopback": true });
     if let Some(nid) = node_id {
         pair_req["nodeId"] = json!(nid);
+    }
+    if scope == "qa:node" {
+        pair_req["projectIds"] = json!(project_ids);
+        if !platforms.is_empty() {
+            pair_req["platforms"] = json!(platforms);
+        }
     }
     let (st, issued) = send_json_auth(
         port,
@@ -184,7 +192,6 @@ async fn pair_session(
             "code": code,
             "deviceName": device_name,
             "scope": scope,
-            "platforms": ["android", "ios"],
         })),
     )
     .await;
@@ -282,8 +289,10 @@ async fn qa_node_scope_isolation_and_spoofing_rejected() {
         "web cookie must not access /api/qa-node/*: {cookie_resp}"
     );
 
-    let (_, mobile_std_token, _) = pair_session(port, "mobile:standard", None, "OwnerPhone").await;
-    let (_, mobile_ro_token, _) = pair_session(port, "mobile:readonly", None, "ReadonlyPhone").await;
+    let (_, mobile_std_token, _) =
+        pair_session(port, "mobile:standard", None, &[], &[], "OwnerPhone").await;
+    let (_, mobile_ro_token, _) =
+        pair_session(port, "mobile:readonly", None, &[], &[], "ReadonlyPhone").await;
 
     for tok in [&mobile_std_token, &mobile_ro_token] {
         let (st, resp) =
@@ -324,11 +333,19 @@ async fn qa_node_scope_isolation_and_spoofing_rejected() {
         "POST",
         "/api/network/mobile-pair",
         Some(TEST_TOKEN),
-        Some(&json!({ "scope": "qa:node", "nodeId": "node-fixed", "allowLoopback": true })),
+        Some(&json!({
+            "scope": "qa:node",
+            "nodeId": "node-fixed",
+            "projectIds": [pid],
+            "platforms": ["android"],
+            "allowLoopback": true
+        })),
     )
     .await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(qa_pair_grant["nodeId"], "node-fixed");
+    assert_eq!(qa_pair_grant["projectIds"], json!([pid]));
+    assert_eq!(qa_pair_grant["platforms"], json!(["android"]));
 
     let (st, cross_scope_err) = send_json_auth(
         port,
@@ -368,13 +385,92 @@ async fn qa_node_scope_isolation_and_spoofing_rejected() {
     );
     assert_eq!(wrong_node_err["error"]["code"], "qa_node_identity_mismatch");
 
-    let (sess_a, token_a, node_a) =
-        pair_session(port, "qa:node", Some("node-alpha"), "MacQA-Alpha").await;
+    let (st, wider_proj_err) = send_json_auth(
+        port,
+        "POST",
+        "/api/auth/pair/exchange",
+        None,
+        Some(&json!({
+            "code": qa_pair_grant["code"],
+            "deviceName": "WiderProjNode",
+            "scope": "qa:node",
+            "projectIds": ["other-project"]
+        })),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::FORBIDDEN,
+        "self-selected projectIds exceeding grant must fail: {wider_proj_err}"
+    );
+    assert_eq!(wider_proj_err["error"]["code"], "qa_node_scope_mismatch");
+
+    let (st, wider_plat_err) = send_json_auth(
+        port,
+        "POST",
+        "/api/auth/pair/exchange",
+        None,
+        Some(&json!({
+            "code": qa_pair_grant["code"],
+            "deviceName": "WiderPlatNode",
+            "scope": "qa:node",
+            "platforms": ["ios"]
+        })),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::FORBIDDEN,
+        "self-selected platforms exceeding grant must fail: {wider_plat_err}"
+    );
+    assert_eq!(wider_plat_err["error"]["code"], "qa_node_scope_mismatch");
+
+    let (_, token_empty_allowlist, _) =
+        pair_session(port, "qa:node", Some("node-empty"), &[], &["android"], "MacQA-Empty").await;
+
+    let (sess_a, token_a, node_a) = pair_session(
+        port,
+        "qa:node",
+        Some("node-alpha"),
+        &[&pid],
+        &["android"],
+        "MacQA-Alpha",
+    )
+    .await;
     assert_eq!(node_a.as_deref(), Some("node-alpha"));
 
-    let (_, token_b, node_b) =
-        pair_session(port, "qa:node", Some("node-beta"), "MacQA-Beta").await;
+    let (_, token_b, node_b) = pair_session(
+        port,
+        "qa:node",
+        Some("node-beta"),
+        &[&pid],
+        &["android", "ios"],
+        "MacQA-Beta",
+    )
+    .await;
     assert_eq!(node_b.as_deref(), Some("node-beta"));
+
+    let (st, reg_expand_proj) = send_json_auth(
+        port,
+        "POST",
+        "/api/qa-node/register",
+        Some(&token_a),
+        Some(&json!({ "projectIds": ["ungranted-proj"] })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    assert_eq!(reg_expand_proj["error"]["code"], "qa_node_scope_mismatch");
+
+    let (st, reg_expand_plat) = send_json_auth(
+        port,
+        "POST",
+        "/api/qa-node/register",
+        Some(&token_a),
+        Some(&json!({ "platforms": ["ios"] })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    assert_eq!(reg_expand_plat["error"]["code"], "qa_node_scope_mismatch");
 
     let (st, health) = send_json_auth(port, "GET", "/api/health", Some(&token_a), None).await;
     assert_eq!(st, StatusCode::OK, "qa:node may read /api/health: {health}");
@@ -447,6 +543,20 @@ async fn qa_node_scope_isolation_and_spoofing_rejected() {
     .await;
     assert_eq!(st, StatusCode::OK);
 
+    let (st, empty_claim) = send_json_auth(
+        port,
+        "POST",
+        "/api/qa-node/claim",
+        Some(&token_empty_allowlist),
+        Some(&json!({ "platforms": ["android"] })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(
+        empty_claim["job"].is_null(),
+        "empty projectIds allowlist must grant zero projects, not wildcard: {empty_claim}"
+    );
+
     let (st, claimed_b) = send_json_auth(
         port,
         "POST",
@@ -512,6 +622,87 @@ async fn qa_node_scope_isolation_and_spoofing_rejected() {
     assert_eq!(st, StatusCode::OK, "node-beta own start: {started_b}");
     assert_eq!(started_b["state"], "running");
 
+    let sha_art = "a".repeat(64);
+    let (st, reported_b) = send_json_auth(
+        port,
+        "POST",
+        "/api/qa-node/jobs/req-sec-1/android/1/report",
+        Some(&token_b),
+        Some(&json!({
+            "leaseId": lease_b,
+            "verdict": "PASS",
+            "builtCommitSha": "abc1234",
+            "checkoutSha": "abc1234",
+            "artifactSha256": sha_art,
+            "installedSha256": sha_art,
+            "appQaRunId": "dq-req-sec-1-android-1",
+            "requiredTestIds": ["smoke.1"],
+            "tests": [{ "id": "smoke.1", "status": "PASS" }]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "node-beta report: {reported_b}");
+    assert_eq!(reported_b["verdict"], "PASS");
+
+    let (st, hijack_report_no_lease) = send_json_auth(
+        port,
+        "POST",
+        "/api/qa-node/jobs/req-sec-1/android/1/report",
+        Some(&token_a),
+        Some(&json!({ "verdict": "FAIL" })),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::FORBIDDEN,
+        "node-alpha cannot overwrite reported verdict without leaseId: {hijack_report_no_lease}"
+    );
+    assert_eq!(hijack_report_no_lease["error"]["code"], "lease_owner_mismatch");
+
+    let (st, hijack_report_flat_no_lease) = send_json_auth(
+        port,
+        "POST",
+        "/api/qa-node/report",
+        Some(&token_a),
+        Some(&json!({
+            "requestId": "req-sec-1",
+            "platform": "android",
+            "attempt": 1,
+            "verdict": "FAIL"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    assert_eq!(
+        hijack_report_flat_no_lease["error"]["code"],
+        "lease_owner_mismatch"
+    );
+
+    let (st, hijack_report_with_lease) = send_json_auth(
+        port,
+        "POST",
+        "/api/qa-node/jobs/req-sec-1/android/1/report",
+        Some(&token_a),
+        Some(&json!({ "leaseId": lease_b, "verdict": "FAIL" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    assert_eq!(
+        hijack_report_with_lease["error"]["code"],
+        "lease_owner_mismatch"
+    );
+
+    let (st, req_after_hijack) = send_json_auth(
+        port,
+        "GET",
+        "/api/qa/requests/req-sec-1",
+        Some(TEST_TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(req_after_hijack["attempts"][0]["verdict"], "PASS");
+
     let (st, revoked) = send_json_auth(
         port,
         "DELETE",
@@ -543,6 +734,11 @@ async fn qa_node_scope_isolation_and_spoofing_rejected() {
         .expect("qa:node session must reload from disk");
     assert_eq!(reloaded_b.scope, "qa:node");
     assert_eq!(reloaded_b.node_id.as_deref(), Some("node-beta"));
+    assert_eq!(reloaded_b.allowed_project_ids, vec![pid]);
+    assert_eq!(
+        reloaded_b.allowed_platforms,
+        vec!["android".to_string(), "ios".to_string()]
+    );
 
     task.abort();
     state.release_lock();
@@ -566,7 +762,15 @@ async fn qa_artifact_upload_enforces_disk_guard_atomic_idempotency_and_traversal
     assert_eq!(st, StatusCode::CREATED);
     let pid = proj["project"]["id"].as_str().expect("pid").to_string();
 
-    let (_, token_qa, _) = pair_session(port, "qa:node", Some("node-art-1"), "MacArt").await;
+    let (_, token_qa, _) = pair_session(
+        port,
+        "qa:node",
+        Some("node-art-1"),
+        &[&pid],
+        &["android", "ios"],
+        "MacArt",
+    )
+    .await;
 
     let (st, _) = send_json_auth(
         port,
@@ -735,36 +939,87 @@ async fn qa_artifact_upload_enforces_disk_guard_atomic_idempotency_and_traversal
     assert!(!data_dir.join("qa-artifacts/req-art-1/android/1/evil.png").exists());
     assert!(!data_dir.join("qa-artifacts/evil.png").exists());
 
+    let (r1, r2) = tokio::join!(
+        send_raw_request(
+            port,
+            "PUT",
+            "/api/qa-node/jobs/req-art-1/android/1/artifacts/race.png",
+            Some(&token_qa),
+            None,
+            Some("image/png"),
+            VALID_PNG_A.to_vec(),
+        ),
+        send_raw_request(
+            port,
+            "PUT",
+            "/api/qa-node/jobs/req-art-1/android/1/artifacts/race.png",
+            Some(&token_qa),
+            None,
+            Some("image/png"),
+            VALID_PNG_B.to_vec(),
+        )
+    );
+    let statuses = [r1.0, r2.0];
+    assert!(
+        statuses.contains(&StatusCode::OK) && statuses.contains(&StatusCode::CONFLICT),
+        "concurrent conflicting PUT must yield one 200 and one 409, got {statuses:?}: r1={} r2={}",
+        r1.1,
+        r2.1
+    );
+    let winner_bytes = if r1.0 == StatusCode::OK {
+        VALID_PNG_A
+    } else {
+        VALID_PNG_B
+    };
+    let winner_sha = if r1.0 == StatusCode::OK {
+        r1.1["sha256"].as_str().expect("winner sha").to_string()
+    } else {
+        r2.1["sha256"].as_str().expect("winner sha").to_string()
+    };
+    assert_eq!(
+        fs::read(art_dir.join("race.png")).expect("winner file must survive"),
+        winner_bytes
+    );
+    let (_, db_race_sha, _) = db
+        .get_qa_artifact_meta("req-art-1", "android", 1, "race.png")
+        .expect("race meta")
+        .expect("race row must exist");
+    assert_eq!(db_race_sha, winner_sha);
+
+    assert_eq!(MAX_QA_ARTIFACT_BYTES, 20 * 1024 * 1024);
+    assert_eq!(MAX_QA_JOB_ARTIFACTS_BYTES, 200 * 1024 * 1024);
+    assert_eq!(MAX_QA_TOTAL_ARTIFACTS_BYTES, 5 * 1024 * 1024 * 1024);
+
     let file_cap = check_qa_artifact_quotas(
         MAX_QA_ARTIFACT_BYTES + 1,
         0,
         0,
         MAX_QA_ARTIFACT_BYTES,
-        MAX_QA_RUN_ARTIFACTS_BYTES,
+        MAX_QA_JOB_ARTIFACTS_BYTES,
         MAX_QA_TOTAL_ARTIFACTS_BYTES,
     )
-    .expect_err("file over 200 MiB must fail");
-    assert_eq!(file_cap.0, StatusCode::PAYLOAD_TOO_LARGE);
+    .expect_err("file over 20 MiB must fail");
+    assert_eq!(file_cap.0, StatusCode::INSUFFICIENT_STORAGE);
     assert_eq!(file_cap.1, "artifact_too_large");
 
-    let run_cap = check_qa_artifact_quotas(
+    let job_cap = check_qa_artifact_quotas(
         1024,
-        MAX_QA_RUN_ARTIFACTS_BYTES,
-        MAX_QA_RUN_ARTIFACTS_BYTES,
+        MAX_QA_JOB_ARTIFACTS_BYTES,
+        MAX_QA_JOB_ARTIFACTS_BYTES,
         MAX_QA_ARTIFACT_BYTES,
-        MAX_QA_RUN_ARTIFACTS_BYTES,
-        MAX_QA_TOTAL_ARTIFACTS_BYTES + 4096,
+        MAX_QA_JOB_ARTIFACTS_BYTES,
+        MAX_QA_TOTAL_ARTIFACTS_BYTES,
     )
-    .expect_err("run quota exceeded must fail");
-    assert_eq!(run_cap.0, StatusCode::PAYLOAD_TOO_LARGE);
-    assert_eq!(run_cap.1, "qa_run_artifact_quota_exceeded");
+    .expect_err("job over 200 MiB must fail");
+    assert_eq!(job_cap.0, StatusCode::INSUFFICIENT_STORAGE);
+    assert_eq!(job_cap.1, "qa_job_artifact_quota_exceeded");
 
     let total_cap = check_qa_artifact_quotas(
         1024,
         0,
         MAX_QA_TOTAL_ARTIFACTS_BYTES,
         MAX_QA_ARTIFACT_BYTES,
-        MAX_QA_RUN_ARTIFACTS_BYTES,
+        MAX_QA_JOB_ARTIFACTS_BYTES,
         MAX_QA_TOTAL_ARTIFACTS_BYTES,
     )
     .expect_err("total 5 GiB quota exceeded must fail");
@@ -785,12 +1040,18 @@ async fn boot_hold_blocks_rooms_qa_sessions_and_self_improvement_mutations() {
     assert_eq!(health["hostMode"], "boot-hold");
 
     for path in [
+        "/api/bots/rooms/room-1/messages",
+        "/api/bots/rooms/room-1/advance",
+        "/api/bots/rooms/room-1/cards/card-1/commit",
         "/api/rooms/room-1/messages",
         "/api/rooms/room-1/chains",
         "/api/rooms/room-1/trigger",
         "/api/qa/sessions",
         "/api/qa/browser/sessions",
         "/api/qa/requests/req-1/run",
+        "/api/qa-node/claim",
+        "/api/qa-node/started",
+        "/api/qa-node/jobs/req-1/android/1/started",
         "/api/projects/proj-1/self-improvement/refresh",
         "/api/projects/proj-1/self-improvement/arch-proposals",
     ] {
@@ -802,6 +1063,25 @@ async fn boot_hold_blocks_rooms_qa_sessions_and_self_improvement_mutations() {
             "POST {path} must be blocked with 409 during boot-hold: {resp}"
         );
         assert_eq!(resp["error"]["code"], "host_boot_hold");
+    }
+
+    for allowed_in_hold in [
+        "/api/qa-node/heartbeat",
+        "/api/qa-node/jobs/req-1/android/1/report",
+        "/api/qa-node/jobs/req-1/android/1/cancel-ack",
+    ] {
+        let (_, resp) = send_json_auth(
+            port,
+            "POST",
+            allowed_in_hold,
+            Some(TEST_TOKEN),
+            Some(&json!({})),
+        )
+        .await;
+        assert_ne!(
+            resp["error"]["code"], "host_boot_hold",
+            "POST {allowed_in_hold} must NOT be blocked by boot-hold: {resp}"
+        );
     }
 
     task.abort();
