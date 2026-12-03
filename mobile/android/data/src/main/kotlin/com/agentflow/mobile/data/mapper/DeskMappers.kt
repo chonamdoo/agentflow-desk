@@ -451,9 +451,12 @@ object DeskMappers {
         fallback = toolCalls.map { it.toActivityInput() },
     )
 
-    fun mapBotChatMessage(dto: BotChatMessageDto): BotChatMessage = BotChatMessage(
+    fun mapBotChatMessage(
+        dto: BotChatMessageDto,
+        fallbackConversationId: String? = null,
+    ): BotChatMessage = BotChatMessage(
         messageId = dto.messageId.ifBlank { "msg-${dto.seq}-${dto.createdAt}" },
-        conversationId = dto.conversationId,
+        conversationId = dto.conversationId.trim().ifEmpty { fallbackConversationId?.trim().orEmpty() },
         seq = dto.seq,
         role = BotChatRole.fromWire(dto.role),
         content = dto.content,

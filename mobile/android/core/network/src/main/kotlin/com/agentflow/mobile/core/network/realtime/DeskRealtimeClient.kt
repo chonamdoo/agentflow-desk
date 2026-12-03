@@ -9,6 +9,9 @@ import com.agentflow.mobile.core.model.TailscaleHostValidator
 import com.agentflow.mobile.core.network.dto.BotToolEventListSerializer
 import java.time.Instant
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
@@ -57,10 +60,49 @@ object DeskRealtimeEventParser {
         return listOfNotNull(parseSingleEvent(root, fallbackNowMs))
     }
 
+    internal data class ResyncSignal(
+        val reason: String,
+        val headSeq: Long?,
+        val timestampEpochMs: Long,
+    )
+
     fun parseHelloSeq(rawJson: String): Long? {
         val root = runCatching { json.parseToJsonElement(rawJson).jsonObject }.getOrNull() ?: return null
         if (root.optionalString("type") != "hello") return null
         return root["seq"]?.jsonPrimitive?.longOrNull ?: 0L
+    }
+
+    internal fun parseResyncRequired(
+        rawJson: String,
+        fallbackNowMs: Long = System.currentTimeMillis(),
+    ): ResyncSignal? {
+        val root = runCatching { json.parseToJsonElement(rawJson).jsonObject }.getOrNull() ?: return null
+        if (root.optionalString("type") != "resync_required") return null
+        val reason = root.optionalString("reason") ?: "resync_required"
+        val headSeq = root["headSeq"]?.takeIf { it !is JsonNull }?.jsonPrimitive?.longOrNull
+        return ResyncSignal(
+            reason = reason,
+            headSeq = headSeq,
+            timestampEpochMs = parseTimestampMs(root, root) ?: fallbackNowMs,
+        )
+    }
+
+    internal fun parseMaxEventSeq(rawJson: String): Long? {
+        val root = runCatching { json.parseToJsonElement(rawJson).jsonObject }.getOrNull() ?: return null
+        val frameType = root.optionalString("type") ?: return null
+        if (frameType == "events") {
+            val array = root["events"] as? JsonArray ?: return null
+            var maxSeq: Long? = null
+            for (elem in array) {
+                val obj = elem as? JsonObject ?: continue
+                val seq = obj["seq"]?.takeIf { it !is JsonNull }?.jsonPrimitive?.longOrNull ?: continue
+                if (maxSeq == null || seq > maxSeq) {
+                    maxSeq = seq
+                }
+            }
+            return maxSeq
+        }
+        return root["seq"]?.takeIf { it !is JsonNull }?.jsonPrimitive?.longOrNull
     }
 
     private fun parseSingleEvent(
@@ -303,9 +345,12 @@ class DeskRealtimeClient(
             .pingInterval(20, TimeUnit.SECONDS)
             .build()
 
-        var attempt = 0
+        val attempt = AtomicInteger(0)
+        val lastSeenSeq = AtomicReference<Long?>(null)
+        val hasCompletedHandshake = AtomicBoolean(false)
         while (currentCoroutineContext().isActive) {
             val closedSignal = Channel<Unit>(Channel.CONFLATED)
+            val socketClosed = AtomicBoolean(false)
             val requestBuilder = Request.Builder().url(wsUrl)
             if (!bearerToken.isNullOrBlank()) {
                 requestBuilder.header("Authorization", "Bearer $bearerToken")
@@ -315,25 +360,71 @@ class DeskRealtimeClient(
                 requestBuilder.build(),
                 object : WebSocketListener() {
                     override fun onOpen(webSocket: WebSocket, response: Response) {
-                        attempt = 0
+                        if (socketClosed.get()) return
+                        attempt.set(0)
                     }
 
                     override fun onMessage(webSocket: WebSocket, text: String) {
+                        if (socketClosed.get()) return
                         val helloSeq = DeskRealtimeEventParser.parseHelloSeq(text)
                         if (helloSeq != null) {
-                            webSocket.send("""{"type":"subscribe","fromSeq":$helloSeq}""")
+                            val previousSeq = lastSeenSeq.get()
+                            val subscribeFromSeq = if (previousSeq != null && helloSeq >= previousSeq) {
+                                previousSeq
+                            } else {
+                                helloSeq
+                            }
+                            if (previousSeq == null || helloSeq < previousSeq) {
+                                lastSeenSeq.set(helloSeq)
+                            }
+                            webSocket.send("""{"type":"subscribe","fromSeq":$subscribeFromSeq}""")
+                            if (hasCompletedHandshake.getAndSet(true)) {
+                                trySend(
+                                    DeskRealtimeEvent.Reconnected(
+                                        reason = "ws_reconnected",
+                                        timestampEpochMs = System.currentTimeMillis(),
+                                    ),
+                                )
+                            }
                             return
+                        }
+                        val resync = DeskRealtimeEventParser.parseResyncRequired(text)
+                        if (resync != null) {
+                            resync.headSeq?.let { head ->
+                                lastSeenSeq.updateAndGet { prev -> if (prev == null) head else maxOf(prev, head) }
+                            }
+                            trySend(
+                                DeskRealtimeEvent.Reconnected(
+                                    reason = resync.reason,
+                                    timestampEpochMs = resync.timestampEpochMs,
+                                ),
+                            )
+                            return
+                        }
+                        DeskRealtimeEventParser.parseMaxEventSeq(text)?.let { seq ->
+                            lastSeenSeq.updateAndGet { prev -> if (prev == null) seq else maxOf(prev, seq) }
                         }
                         val events = DeskRealtimeEventParser.parseFrame(text)
                         events.forEach { event -> trySend(event) }
                     }
 
+                    override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                        webSocket.close(code, reason)
+                        if (socketClosed.compareAndSet(false, true)) {
+                            closedSignal.trySend(Unit)
+                        }
+                    }
+
                     override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
-                        closedSignal.trySend(Unit)
+                        if (socketClosed.compareAndSet(false, true)) {
+                            closedSignal.trySend(Unit)
+                        }
                     }
 
                     override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                        closedSignal.trySend(Unit)
+                        if (socketClosed.compareAndSet(false, true)) {
+                            closedSignal.trySend(Unit)
+                        }
                     }
                 },
             )
@@ -341,11 +432,12 @@ class DeskRealtimeClient(
             try {
                 closedSignal.receive()
             } finally {
+                socketClosed.set(true)
                 socket.cancel()
             }
 
-            val backoffMs = (initialReconnectDelayMs shl attempt.coerceAtMost(4)).coerceAtMost(maxReconnectDelayMs)
-            attempt += 1
+            val currentAttempt = attempt.getAndIncrement()
+            val backoffMs = (initialReconnectDelayMs shl currentAttempt.coerceAtMost(4)).coerceAtMost(maxReconnectDelayMs)
             delay(backoffMs)
         }
     }

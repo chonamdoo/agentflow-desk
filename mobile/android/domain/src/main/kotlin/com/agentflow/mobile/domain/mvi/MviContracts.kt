@@ -260,7 +260,20 @@ object BotChatComposerReducer {
     fun sending(state: BotChatComposerState): BotChatComposerState =
         state.copy(isSending = true, errorMessage = null)
 
-    fun sent(state: BotChatComposerState): BotChatComposerState = BotChatComposerState(selectedModel = state.selectedModel)
+    fun sent(
+        state: BotChatComposerState,
+        sentInput: String? = null,
+        sentAttachmentIds: Set<String> = emptySet(),
+    ): BotChatComposerState = if (sentInput == null && sentAttachmentIds.isEmpty()) {
+        BotChatComposerState(selectedModel = state.selectedModel)
+    } else {
+        state.copy(
+            input = if (state.input.trim() == sentInput) "" else state.input,
+            attachments = state.attachments.filterNot { it.id in sentAttachmentIds }.toImmutableList(),
+            isSending = false,
+            errorMessage = null,
+        )
+    }
 
     fun failed(state: BotChatComposerState, message: String): BotChatComposerState =
         state.copy(isSending = false, errorMessage = message)

@@ -5,7 +5,18 @@ import com.agentflow.mobile.core.model.BotToolActivityKind
 import com.agentflow.mobile.core.model.DeskRealtimeEvent
 import com.agentflow.mobile.core.network.realtime.DeskRealtimeClient
 import com.agentflow.mobile.core.network.realtime.DeskRealtimeEventParser
+import java.util.concurrent.CopyOnWriteArrayList
+import kotlinx.coroutines.async
+import kotlinx.coroutines.flow.take
+import kotlinx.coroutines.flow.toList
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import okhttp3.OkHttpClient
+import okhttp3.Response
+import okhttp3.WebSocket
+import okhttp3.WebSocketListener
+import okhttp3.mockwebserver.MockResponse
+import okhttp3.mockwebserver.MockWebServer
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -416,5 +427,109 @@ class DeskRealtimeEventParserTest {
         assertEquals(BotMessagePhase.UNKNOWN, events[4].phase)
         assertEquals(true, events[4].isFinal)
         assertFalse(events[4].isTerminal)
+    }
+
+    @Test
+    fun deskRealtimeClientResumesFromLastSeenSeqAndEmitsReconnectedAcrossDisconnects() = runBlocking {
+        MockWebServer().use { server ->
+            val subscribeFrames = CopyOnWriteArrayList<String>()
+
+            server.enqueue(
+                MockResponse().withWebSocketUpgrade(
+                    object : WebSocketListener() {
+                        override fun onOpen(webSocket: WebSocket, response: Response) {
+                            webSocket.send("""{"type":"hello","protocolVersion":1,"seq":898}""")
+                        }
+
+                        override fun onMessage(webSocket: WebSocket, text: String) {
+                            subscribeFrames.add(text)
+                            webSocket.send(
+                                """
+                                {
+                                  "type": "events",
+                                  "events": [
+                                    {
+                                      "seq": 899,
+                                      "type": "bot.chat.message",
+                                      "ts": 1764755172000,
+                                      "payload": {
+                                        "botId": "bot-1",
+                                        "conversationId": "conv-1",
+                                        "messageId": "m-6",
+                                        "phase": "done",
+                                        "isFinal": true,
+                                        "contentRevision": 1
+                                      }
+                                    }
+                                  ]
+                                }
+                                """.trimIndent(),
+                            )
+                            webSocket.close(1000, "idle-drop")
+                        }
+                    },
+                ),
+            )
+            server.enqueue(
+                MockResponse().withWebSocketUpgrade(
+                    object : WebSocketListener() {
+                        override fun onOpen(webSocket: WebSocket, response: Response) {
+                            webSocket.send("""{"type":"hello","protocolVersion":1,"seq":901}""")
+                        }
+
+                        override fun onMessage(webSocket: WebSocket, text: String) {
+                            subscribeFrames.add(text)
+                            webSocket.send(
+                                """
+                                {
+                                  "type": "events",
+                                  "events": [
+                                    {
+                                      "seq": 900,
+                                      "type": "bot.chat.message",
+                                      "ts": 1764755180000,
+                                      "payload": {
+                                        "botId": "bot-1",
+                                        "conversationId": "conv-1",
+                                        "messageId": "m-8",
+                                        "phase": "done",
+                                        "isFinal": true,
+                                        "contentRevision": 1
+                                      }
+                                    }
+                                  ]
+                                }
+                                """.trimIndent(),
+                            )
+                            webSocket.send(
+                                """{"type":"resync_required","reason":"retention_gap","requestedFromSeq":900,"minAvailableSeq":950,"headSeq":960}""",
+                            )
+                        }
+                    },
+                ),
+            )
+
+            val client = DeskRealtimeClient(
+                httpClient = OkHttpClient(),
+                initialReconnectDelayMs = 20L,
+                maxReconnectDelayMs = 40L,
+            )
+            val baseUrl = server.url("/").toString().trimEnd('/')
+            val collected = withTimeout(5_000L) {
+                async { client.observeEvents(baseUrl, bearerToken = null).take(4).toList() }.await()
+            }
+
+            assertEquals(
+                listOf(
+                    """{"type":"subscribe","fromSeq":898}""",
+                    """{"type":"subscribe","fromSeq":899}""",
+                ),
+                subscribeFrames.toList(),
+            )
+            assertEquals("m-6", (collected[0] as DeskRealtimeEvent.BotChatMessageTerminal).messageId)
+            assertEquals("ws_reconnected", (collected[1] as DeskRealtimeEvent.Reconnected).reason)
+            assertEquals("m-8", (collected[2] as DeskRealtimeEvent.BotChatMessageTerminal).messageId)
+            assertEquals("retention_gap", (collected[3] as DeskRealtimeEvent.Reconnected).reason)
+        }
     }
 }

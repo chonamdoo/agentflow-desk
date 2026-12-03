@@ -393,6 +393,12 @@ sealed interface DeskRealtimeEvent {
         val progress: RoomProgressState,
         override val timestampEpochMs: Long = progress.updatedAtEpochMs,
     ) : DeskRealtimeEvent
+
+    @Immutable
+    data class Reconnected(
+        val reason: String,
+        override val timestampEpochMs: Long,
+    ) : DeskRealtimeEvent
 }
 
 fun formatProviderModelBadge(provider: String?, model: String?): String? {
