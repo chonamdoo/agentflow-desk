@@ -1,0 +1,16 @@
+{
+  "name": "@agentflow-desk/exp-code-mode-bench",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Issue #211 P1 Codex native probe and benchmark metrics/rubric aggregator",
+  "scripts": {
+    "test": "node --test test/*.test.ts",
+    "typecheck": "tsc --noEmit",
+    "probe:codex": "node src/codex-probe.ts"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "typescript": "^5.8.3"
+  }
+}
