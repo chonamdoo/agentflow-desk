@@ -242,9 +242,16 @@ public final class AppStores {
                         notifyIfUnauthorized(error)
                         dispatch(.detailFailed("Diff를 불러오지 못했습니다: \(error.localizedDescription)"))
                     }
-                case .dispatchPrompt(let botId, let prompt, let model, let attachments):
+                case .dispatchPrompt(let botId, let prompt, let conversationId, let model, let attachments):
                     do {
-                        dispatch(.promptQueued(botId: botId, runId: try await botRepo.sendBotPrompt(botId: botId, prompt: prompt, model: model, attachments: attachments)))
+                        let result = try await botRepo.sendBotChatMessage(
+                            botId: botId,
+                            prompt: prompt,
+                            conversationId: conversationId,
+                            model: model,
+                            attachments: attachments
+                        )
+                        dispatch(.promptAccepted(botId: botId, result: result))
                     } catch {
                         notifyIfUnauthorized(error)
                         dispatch(.promptFailed(botId: botId, message: error.localizedDescription))

@@ -114,11 +114,19 @@ public final class BotLiveStreamViewModel {
             let rawToken = await self.profileStore.bearerToken(for: profile.id)
             let isSecureTransport = profile.transport == .loopback || profile.baseURL.scheme?.lowercased() == "https"
             let token = isSecureTransport ? rawToken : nil
+            var hasConnectedBefore = false
             for await output in self.client.stream(url: url, bearerToken: token) {
                 if Task.isCancelled { break }
                 switch output {
                 case .status(let status):
+                    let isReconnect = status == .connected && hasConnectedBefore
+                    if status == .connected {
+                        hasConnectedBefore = true
+                    }
                     self.sessionState.connectionStatus = status
+                    if isReconnect {
+                        self.sessionState.botChatRevision += 1
+                    }
                 case .event(let event):
                     self.sessionState = AgUiStateReducer.apply(event, to: self.sessionState)
                 }

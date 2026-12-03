@@ -78,6 +78,7 @@ public final class URLSessionAgUiStreamClient: AgUiStreamingClient, Sendable {
             let task = Task {
                 var attempt = 0
                 var terminatedWithFailure = false
+                var lastEventId: String?
                 while !Task.isCancelled {
                     continuation.yield(.status(attempt == 0 ? .connecting : .reconnecting(attempt: attempt)))
                     do {
@@ -86,6 +87,9 @@ public final class URLSessionAgUiStreamClient: AgUiStreamingClient, Sendable {
                         request.timeoutInterval = .infinity
                         request.setValue("text/event-stream", forHTTPHeaderField: "Accept")
                         request.setValue("no-cache", forHTTPHeaderField: "Cache-Control")
+                        if let lastEventId, !lastEventId.isEmpty {
+                            request.setValue(lastEventId, forHTTPHeaderField: "Last-Event-ID")
+                        }
                         if let bearerToken, !bearerToken.isEmpty {
                             request.setValue("Bearer \(bearerToken)", forHTTPHeaderField: "Authorization")
                         }
@@ -114,15 +118,22 @@ public final class URLSessionAgUiStreamClient: AgUiStreamingClient, Sendable {
                         for try await byte in bytes {
                             if Task.isCancelled { break }
                             if let frame = try parser.feed(byte: byte) {
+                                if let frameId = frame.id, !frameId.isEmpty {
+                                    lastEventId = frameId
+                                }
                                 if let event = try? SseLineParser.decodeAgUiEvent(from: frame) {
                                     continuation.yield(.event(event))
                                 }
                             }
                         }
 
-                        if let trailing = try parser.finish(),
-                           let event = try? SseLineParser.decodeAgUiEvent(from: trailing) {
-                            continuation.yield(.event(event))
+                        if let trailing = try parser.finish() {
+                            if let frameId = trailing.id, !frameId.isEmpty {
+                                lastEventId = frameId
+                            }
+                            if let event = try? SseLineParser.decodeAgUiEvent(from: trailing) {
+                                continuation.yield(.event(event))
+                            }
                         }
 
                         if Task.isCancelled { break }

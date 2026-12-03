@@ -182,6 +182,7 @@ public struct BotsState: Sendable, Equatable {
     public var chatMessagesByBotId: [String: [BotChatMessage]]
     public var chatConversationIdByBotId: [String: String]
     public var chatLoadGenerationByBotId: [String: Int]
+    public var fetchingChatBotIds: Set<String> = []
     public var chatMessagesErrorByBotId: [String: String]
     public var handoffDraftsByBotId: [String: String]
     public var deletingBotIds: Set<String>
@@ -316,6 +317,7 @@ public enum BotsIntent: Sendable, Equatable {
     case diffLoaded([DiffFile])
     case sendPrompt(botId: String, prompt: String, model: ComposerModel? = nil, attachments: [ChatAttachmentDraft] = [])
     case promptQueued(botId: String, runId: String?)
+    case promptAccepted(botId: String, result: BotChatSendResult)
     case promptFailed(botId: String, message: String)
     case submitGenUi(botId: String, blockId: String, values: [String: String])
     case genUiSubmitted(GenUiSubmission)
@@ -391,7 +393,13 @@ public enum BotsEffect: Sendable, Equatable {
     case fetchBotDetail(botId: String)
     case fetchDeliverables(botId: String)
     case fetchRunDiff(runId: String)
-    case dispatchPrompt(botId: String, prompt: String, model: ComposerModel? = nil, attachments: [ChatAttachmentDraft] = [])
+    case dispatchPrompt(
+        botId: String,
+        prompt: String,
+        conversationId: String? = nil,
+        model: ComposerModel? = nil,
+        attachments: [ChatAttachmentDraft] = []
+    )
     case submitGenUi(botId: String, blockId: String, values: [String: String])
     case fetchMcpInstalls
     case patchMcpInstall(installId: String, botId: String, enabled: Bool)
@@ -494,7 +502,19 @@ public struct BotsReducer: MviReducer {
             let cleaned = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
             guard (!cleaned.isEmpty || !attachments.isEmpty), next.sendingPromptBotIds.insert(botId).inserted else { return ReduceResult(state: next) }
             next.promptErrors[botId] = nil
-            return ReduceResult(state: next, effects: [.dispatchPrompt(botId: botId, prompt: cleaned, model: model, attachments: attachments)])
+            let activeConv = BotMessageMergePolicy.normalizedId(next.chatConversationIdByBotId[botId])
+            return ReduceResult(
+                state: next,
+                effects: [
+                    .dispatchPrompt(
+                        botId: botId,
+                        prompt: cleaned,
+                        conversationId: activeConv,
+                        model: model,
+                        attachments: attachments
+                    )
+                ]
+            )
 
         case .promptQueued(let botId, let runId):
             next.sendingPromptBotIds.remove(botId)
@@ -503,9 +523,49 @@ public struct BotsReducer: MviReducer {
             let activeConv = BotMessageMergePolicy.normalizedId(next.chatConversationIdByBotId[botId])
             let generation = (next.chatLoadGenerationByBotId[botId] ?? 0) + 1
             next.chatLoadGenerationByBotId[botId] = generation
+            next.fetchingChatBotIds.insert(botId)
             return ReduceResult(
                 state: next,
                 effects: [.fetchBotMessages(botId: botId, conversationId: activeConv, generation: generation), .fetchBots]
+            )
+
+        case .promptAccepted(let botId, let result):
+            next.sendingPromptBotIds.remove(botId)
+            next.sentPromptCounts[botId, default: 0] += 1
+            next.queuedRunIds[botId] = result.linkedRunId
+            let existingConv = BotMessageMergePolicy.normalizedId(next.chatConversationIdByBotId[botId])
+            let responseConv = BotMessageMergePolicy.normalizedId(result.conversationId)
+            let resolvedConv = responseConv ?? existingConv
+            let targetConvForFetch: String?
+            if let resolvedConv, existingConv == nil || existingConv == resolvedConv {
+                next.chatConversationIdByBotId[botId] = resolvedConv
+                let appended = [result.userMessage, result.assistantMessage].compactMap { $0 }
+                let scopedAppended = BotMessageMergePolicy.filterMessages(appended, conversationId: resolvedConv)
+                if !scopedAppended.isEmpty {
+                    let scopedExisting = BotMessageMergePolicy.filterMessages(
+                        next.chatMessagesByBotId[botId] ?? [],
+                        conversationId: resolvedConv
+                    )
+                    next.chatMessagesByBotId[botId] = BotMessageMergePolicy.mergeMessages(
+                        existing: scopedExisting,
+                        incoming: scopedAppended
+                    )
+                    next.chatMessagesErrorByBotId[botId] = nil
+                    if next.detailErrorBotId == botId {
+                        next.detailError = nil
+                        next.detailErrorBotId = nil
+                    }
+                }
+                targetConvForFetch = resolvedConv
+            } else {
+                targetConvForFetch = existingConv
+            }
+            let generation = (next.chatLoadGenerationByBotId[botId] ?? 0) + 1
+            next.chatLoadGenerationByBotId[botId] = generation
+            next.fetchingChatBotIds.insert(botId)
+            return ReduceResult(
+                state: next,
+                effects: [.fetchBotMessages(botId: botId, conversationId: targetConvForFetch, generation: generation), .fetchBots]
             )
 
         case .promptFailed(let botId, let message):
@@ -784,6 +844,7 @@ public struct BotsReducer: MviReducer {
             let previous = BotMessageMergePolicy.normalizedId(next.chatConversationIdByBotId[botId])
             if normalized != previous {
                 next.chatLoadGenerationByBotId[botId, default: 0] += 1
+                next.fetchingChatBotIds.remove(botId)
                 next.chatConversationIdByBotId[botId] = normalized
                 next.chatMessagesByBotId[botId] = []
                 next.chatMessagesErrorByBotId[botId] = nil
@@ -800,6 +861,7 @@ public struct BotsReducer: MviReducer {
             let targetConv = explicitConv ?? previousConv
             let generation = (next.chatLoadGenerationByBotId[botId] ?? 0) + 1
             next.chatLoadGenerationByBotId[botId] = generation
+            next.fetchingChatBotIds.insert(botId)
             next.chatMessagesErrorByBotId[botId] = nil
             if next.detailErrorBotId == botId {
                 next.detailError = nil
@@ -814,6 +876,7 @@ public struct BotsReducer: MviReducer {
             if let generation, generation != next.chatLoadGenerationByBotId[botId] {
                 return ReduceResult(state: next)
             }
+            next.fetchingChatBotIds.remove(botId)
             let activeBotId = next.selectedBotId ?? botId
             guard let merged = BotMessageMergePolicy.applyPage(
                 activeBotId: activeBotId,
@@ -838,6 +901,7 @@ public struct BotsReducer: MviReducer {
             if let generation, generation != next.chatLoadGenerationByBotId[botId] {
                 return ReduceResult(state: next)
             }
+            next.fetchingChatBotIds.remove(botId)
             if let selectedBotId = next.selectedBotId, selectedBotId != botId {
                 return ReduceResult(state: next)
             }
@@ -886,6 +950,7 @@ public struct BotsReducer: MviReducer {
             next.chatMessagesByBotId[botId] = nil
             next.chatConversationIdByBotId[botId] = nil
             next.chatLoadGenerationByBotId[botId] = nil
+            next.fetchingChatBotIds.remove(botId)
             next.chatMessagesErrorByBotId[botId] = nil
             if next.detailErrorBotId == botId {
                 next.detailError = nil

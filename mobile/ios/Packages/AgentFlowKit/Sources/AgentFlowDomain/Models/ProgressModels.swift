@@ -289,16 +289,19 @@ public struct ProgressLivenessGuard: Sendable, Equatable {
         botChatProgress: BotChatProgressEvent,
         isRunActive: Bool,
         activeRunId: String?,
-        finishedMessageIds: Set<String>
+        finishedMessageIds: Set<String>,
+        activeChatMessageIds: Set<String> = []
     ) -> Bool {
-        guard isRunActive else { return false }
         if isMessageTerminal(botChatProgress.messageId) || finishedMessageIds.contains(botChatProgress.messageId) {
             return false
         }
-        if let activeRunId, isRunTerminal(activeRunId) {
-            return false
+        if isRunActive {
+            if let activeRunId, isRunTerminal(activeRunId) {
+                return false
+            }
+            return true
         }
-        return true
+        return activeChatMessageIds.contains(botChatProgress.messageId)
     }
 
     public func canAccept(roomProgress: RoomProgressEvent, roomState: String) -> Bool {

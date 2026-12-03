@@ -295,6 +295,10 @@ public struct BotLiveRunView: View {
     private let botSummary: BotSummary?
     private let activeConversationId: String?
     private let chatMessages: [BotChatMessage]
+    private let chatMessagesError: String?
+    private let isFetchingChatMessages: Bool
+    private let checkActiveChatMessageIds: (() -> [String])?
+    private let checkIsFetchingChatMessages: (() -> Bool)?
     private let deliverables: [DeliverableReceipt]
     private let hasPendingApproval: Bool
     private let promptError: String?
@@ -388,6 +392,10 @@ public struct BotLiveRunView: View {
         botSummary: BotSummary? = nil,
         activeConversationId: String? = nil,
         chatMessages: [BotChatMessage] = [],
+        chatMessagesError: String? = nil,
+        isFetchingChatMessages: Bool = false,
+        checkActiveChatMessageIds: (() -> [String])? = nil,
+        checkIsFetchingChatMessages: (() -> Bool)? = nil,
         deliverables: [DeliverableReceipt] = [],
         hasPendingApproval: Bool,
         promptError: String? = nil,
@@ -453,6 +461,10 @@ public struct BotLiveRunView: View {
         self.botSummary = botSummary
         self.activeConversationId = activeConversationId
         self.chatMessages = chatMessages
+        self.chatMessagesError = chatMessagesError
+        self.isFetchingChatMessages = isFetchingChatMessages
+        self.checkActiveChatMessageIds = checkActiveChatMessageIds
+        self.checkIsFetchingChatMessages = checkIsFetchingChatMessages
         self.deliverables = deliverables
         self.hasPendingApproval = hasPendingApproval
         self.promptError = promptError
@@ -625,6 +637,16 @@ public struct BotLiveRunView: View {
                 }
                 if let promptError {
                     RefusalNoticeBanner(title: "지시를 보내지 못했습니다", detail: promptError)
+                }
+                if let banner = Self.historyErrorBanner(error: chatMessagesError) {
+                    VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
+                        RefusalNoticeBanner(title: banner.title, detail: banner.detail)
+                        if let onRefreshMessages {
+                            Button(banner.retryTitle, action: onRefreshMessages)
+                                .buttonStyle(SurfaceSecondaryButtonStyle())
+                                .accessibilityIdentifier("bot-chat-retry-history")
+                        }
+                    }
                 }
                 if let runError = state.lastRunError {
                     RefusalNoticeBanner(title: "작업 오류", detail: runError)
@@ -820,7 +842,7 @@ public struct BotLiveRunView: View {
                 .agentFlowCard()
 
                 ForEach(chatMessages) { message in
-                    botChatMessageCard(message, palette: palette)
+                    botChatMessageCard(message, sessionState: state, palette: palette)
                 }
 
                 let persistedIds = Set(chatMessages.map(\.messageId))
@@ -844,6 +866,9 @@ public struct BotLiveRunView: View {
             #if os(iOS)
             .background(ChatBottomAnchor())
             #endif
+        }
+        .refreshable {
+            onRefreshMessages?()
         }
         .scrollDismissesKeyboard(.immediately)
         .screenBackground(palette)
@@ -917,8 +942,20 @@ public struct BotLiveRunView: View {
                 onRefreshMessages?()
             }
         }
-        .onChange(of: state.botChatRevision) { _, _ in
+        .task(id: state.botChatRevision) {
+            guard state.botChatRevision > 0 else { return }
+            try? await Task.sleep(for: .milliseconds(80))
+            guard !Task.isCancelled else { return }
             onRefreshMessages?()
+        }
+        .task(id: "\(botId)-\(scenePhase == .active)-\(BotChatPollPolicy.activeMessageIds(in: chatMessages).joined(separator: ","))") {
+            let activeIds = BotChatPollPolicy.activeMessageIds(in: chatMessages)
+            guard scenePhase == .active, !activeIds.isEmpty, let onRefreshMessages else { return }
+            await Self.runActiveTurnSyncLoop(
+                activeMessageIds: checkActiveChatMessageIds ?? { BotChatPollPolicy.activeMessageIds(in: chatMessages) },
+                isFetching: checkIsFetchingChatMessages ?? { isFetchingChatMessages },
+                onPoll: onRefreshMessages
+            )
         }
         .onChange(of: state.lastHeartbeatSequence) { _, _ in
             if state.isRunning {
@@ -1015,8 +1052,85 @@ public struct BotLiveRunView: View {
         }
     }
 
+    nonisolated static func historyErrorBanner(error: String?) -> (title: String, detail: String, retryTitle: String)? {
+        guard let raw = error?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+            return nil
+        }
+        return (title: "대화 기록을 불러오지 못했습니다", detail: raw, retryTitle: "다시 불러오기")
+    }
+
+    nonisolated static func resolvedAssistantBody(for message: BotChatMessage) -> String {
+        let trimmedBody = message.content.trimmingCharacters(in: .whitespacesAndNewlines)
+        if message.isInProgress && trimmedBody.isEmpty {
+            return "생각 중…"
+        }
+        return UnicodeSafeText.preserveTranscriptBlock(message.content)
+    }
+
+    nonisolated static func inProgressIndicatorLabel(
+        for message: BotChatMessage,
+        sessionState: AgUiSessionState
+    ) -> String? {
+        guard message.isInProgress else { return nil }
+        if sessionState.activeStreamMessageId == message.messageId,
+           let liveLabel = sessionState.liveProgressLabel?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !liveLabel.isEmpty {
+            return liveLabel
+        }
+        return "응답 생성 중…"
+    }
+
+    @MainActor
+    public static func runActiveTurnSyncLoop(
+        policy: BotChatPollPolicy = .default,
+        activeMessageIds: () -> [String],
+        isFetching: () -> Bool,
+        onPoll: () -> Void,
+        sleep: (TimeInterval) async throws -> Void = { seconds in
+            try await Task.sleep(for: .seconds(seconds))
+        }
+    ) async {
+        var activePolls = 0
+        var lastActiveIds = activeMessageIds()
+        while !Task.isCancelled {
+            let currentIds = activeMessageIds()
+            if currentIds != lastActiveIds {
+                activePolls = 0
+                lastActiveIds = currentIds
+            }
+            guard let step = policy.nextStep(hasActiveTurn: !currentIds.isEmpty, activePolls: activePolls) else {
+                break
+            }
+            do {
+                try await sleep(step.delaySeconds)
+            } catch {
+                break
+            }
+            if Task.isCancelled {
+                break
+            }
+            let afterSleepIds = activeMessageIds()
+            guard !afterSleepIds.isEmpty else {
+                break
+            }
+            if afterSleepIds != lastActiveIds {
+                activePolls = 0
+                lastActiveIds = afterSleepIds
+            } else {
+                activePolls = step.nextActivePolls
+            }
+            if !isFetching() {
+                onPoll()
+            }
+        }
+    }
+
     @ViewBuilder
-    private func botChatMessageCard(_ message: BotChatMessage, palette: AgentFlowPalette) -> some View {
+    private func botChatMessageCard(
+        _ message: BotChatMessage,
+        sessionState: AgUiSessionState,
+        palette: AgentFlowPalette
+    ) -> some View {
         switch message.role {
         case .user:
             VStack(alignment: .leading, spacing: 6) {
@@ -1052,11 +1166,25 @@ public struct BotLiveRunView: View {
             )
 
         case .assistant, .tool:
-            BotProseCard(
-                agentName: botName,
-                text: UnicodeSafeText.preserveTranscriptBlock(message.content),
-                toolEvents: message.toolEvents
-            )
+            let displayBody = Self.resolvedAssistantBody(for: message)
+            VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
+                if let progressLabel = Self.inProgressIndicatorLabel(for: message, sessionState: sessionState) {
+                    HStack(spacing: 6) {
+                        ProgressView()
+                            .controlSize(.mini)
+                        Text(progressLabel)
+                            .font(AgentFlowFont.xxxs.weight(.semibold))
+                            .foregroundStyle(palette.fg3)
+                    }
+                    .padding(.horizontal, 4)
+                    .accessibilityIdentifier("bot-chat-message-progress-\(message.messageId)")
+                }
+                BotProseCard(
+                    agentName: botName,
+                    text: displayBody,
+                    toolEvents: message.toolEvents
+                )
+            }
             .accessibilityIdentifier("bot-chat-message-\(message.messageId)")
         }
     }
