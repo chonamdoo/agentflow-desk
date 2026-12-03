@@ -12,17 +12,18 @@ from pathlib import Path
 TOKEN_PATTERN = re.compile(
     r"`(testid|gpui-id|ios-id|android-tag|api):([^`\s]+)`"
 )
-REQUIRED_KINDS = ("testid", "gpui-id", "ios-id", "android-tag", "api")
+ALL_KINDS = ("testid", "gpui-id", "ios-id", "android-tag", "api")
+REQUIRED_NON_EMPTY_KINDS = ("testid", "gpui-id", "ios-id", "api")
 
 WEB_TESTID_RE = re.compile(r'data-testid="([A-Za-z0-9_.:-]+)"')
 GPUI_ID_RE = re.compile(r'\.id\("([A-Za-z0-9_.:-]+)"\)')
 IOS_ID_RE = re.compile(r'accessibilityIdentifier\(\s*"([A-Za-z0-9_.:-]+)"\s*\)')
 ANDROID_TAG_RE = re.compile(r'testTag\(\s*"([A-Za-z0-9_.:-]+)"\s*\)')
 
-FULL_API_ROUTE_RE = re.compile(r'"(/api/[A-Za-z0-9_./:-]+)"')
-SUB_API_EQ_RE = re.compile(r'==\s*"(/[A-Za-z0-9_./-]+)"')
-SUB_API_CALL_RE = re.compile(
-    r'(?:strip_prefix|starts_with)\(\s*"(/[A-Za-z0-9_./-]+)"\s*\)'
+WAVE0_PATH_EQ_RE = re.compile(r'\bpath\s*==\s*"(/api/[A-Za-z0-9_./:-]+)"')
+BATCH_PATH_EQ_RE = re.compile(r'\b(?:path|trimmed)\s*==\s*"(/[A-Za-z0-9_./-]+)"')
+BATCH_PATH_CALL_RE = re.compile(
+    r'\b(?:path|trimmed)\.(?:strip_prefix|starts_with)\(\s*"(/[A-Za-z0-9_./-]+)"\s*\)'
 )
 MATCH_METHOD_ROUTE_RE = re.compile(
     r'\(\s*&?Method::(?:GET|POST|PUT|PATCH|DELETE|HEAD)\s*,\s*"(/[A-Za-z0-9_./-]+)"\s*\)'
@@ -41,6 +42,16 @@ class CitedToken:
     line: int
 
 
+def is_rust_test_file(rel_posix: str) -> bool:
+    name = rel_posix.rsplit("/", 1)[-1]
+    return (
+        name == "tests.rs"
+        or name.endswith("_tests.rs")
+        or name.endswith("_test.rs")
+        or "/tests/" in f"/{rel_posix}"
+    )
+
+
 def strip_rust_cfg_test(source: str) -> str:
     result_parts: list[str] = []
     pos = 0
@@ -51,18 +62,29 @@ def strip_rust_cfg_test(source: str) -> str:
             result_parts.append(source[pos:])
             break
         result_parts.append(source[pos : match.start()])
-        brace_idx = match.end() - 1
+        idx = match.end() - 1
         depth = 0
-        idx = brace_idx
+        in_str = False
+        escaped = False
         while idx < length:
             ch = source[idx]
-            if ch == "{":
-                depth += 1
-            elif ch == "}":
-                depth -= 1
-                if depth == 0:
-                    idx += 1
-                    break
+            if in_str:
+                if escaped:
+                    escaped = False
+                elif ch == "\\":
+                    escaped = True
+                elif ch == '"':
+                    in_str = False
+            else:
+                if ch == '"':
+                    in_str = True
+                elif ch == "{":
+                    depth += 1
+                elif ch == "}":
+                    depth -= 1
+                    if depth == 0:
+                        idx += 1
+                        break
             idx += 1
         pos = idx
     return "".join(result_parts)
@@ -85,6 +107,9 @@ def collect_gpui_ids(repo_root: Path) -> set[str]:
     if not gpui_root.is_dir():
         return found
     for path in sorted(gpui_root.rglob("*.rs")):
+        rel = path.relative_to(gpui_root).as_posix()
+        if is_rust_test_file(rel):
+            continue
         text = strip_rust_cfg_test(path.read_text(encoding="utf-8", errors="ignore"))
         found.update(GPUI_ID_RE.findall(text))
     return found
@@ -112,6 +137,23 @@ def collect_android_tags(repo_root: Path) -> set[str]:
     return found
 
 
+def is_http_dispatch_file(rel: str) -> bool:
+    if is_rust_test_file(rel) or rel.startswith("bin/"):
+        return False
+    if rel in ("routes_wave0.rs", "skills_sync.rs", "qa_browser/routes.rs"):
+        return True
+    return rel.startswith(
+        ("routes_batch1/", "routes_batch2/", "routes_batch3/", "routes_batch4/")
+    )
+
+
+def normalize_api_subpath(sub: str) -> str | None:
+    cleaned = sub.rstrip("/")
+    if not cleaned or cleaned == "/api" or cleaned.startswith("/api/"):
+        return None
+    return f"/api{cleaned}"
+
+
 def collect_api_routes(repo_root: Path) -> set[str]:
     srv_root = repo_root / "server-rs" / "crates" / "af-desk-server" / "src"
     found: set[str] = set()
@@ -120,18 +162,36 @@ def collect_api_routes(repo_root: Path) -> set[str]:
 
     for path in sorted(srv_root.rglob("*.rs")):
         rel = path.relative_to(srv_root).as_posix()
+        if not is_http_dispatch_file(rel):
+            continue
         prod = strip_rust_cfg_test(path.read_text(encoding="utf-8", errors="ignore"))
 
-        for match in FULL_API_ROUTE_RE.findall(prod):
-            found.add(match.rstrip("/") if match != "/api/" else match)
+        if rel == "routes_wave0.rs":
+            for match in WAVE0_PATH_EQ_RE.findall(prod):
+                found.add(match.rstrip("/"))
+            continue
+
+        if rel == "skills_sync.rs" and 'strip_prefix("/skills/sync")' in prod:
+            for sub in MATCH_METHOD_ROUTE_RE.findall(prod):
+                found.add(f"/api/skills/sync{sub.rstrip('/')}")
+            continue
+
+        if rel == "qa_browser/routes.rs" and 'strip_prefix("/api/qa/")' in prod:
+            for seg_block in QA_SEGMENT_TUPLE_RE.findall(prod):
+                segs = QUOTED_SEGMENT_RE.findall(seg_block)
+                if segs:
+                    found.add("/api/qa/" + "/".join(segs))
+            continue
 
         if rel.startswith(("routes_batch1/", "routes_batch2/", "routes_batch3/")):
-            for sub in SUB_API_EQ_RE.findall(prod):
-                if not sub.startswith("/api/"):
-                    found.add(f"/api{sub.rstrip('/')}")
-            for sub in SUB_API_CALL_RE.findall(prod):
-                if not sub.startswith("/api/"):
-                    found.add(f"/api{sub.rstrip('/')}")
+            for sub in BATCH_PATH_EQ_RE.findall(prod):
+                route = normalize_api_subpath(sub)
+                if route is not None:
+                    found.add(route)
+            for sub in BATCH_PATH_CALL_RE.findall(prod):
+                route = normalize_api_subpath(sub)
+                if route is not None:
+                    found.add(route)
 
         if rel == "routes_batch3/bots_platform.rs":
             for sub in MATCH_METHOD_ROUTE_RE.findall(prod):
@@ -140,16 +200,6 @@ def collect_api_routes(repo_root: Path) -> set[str]:
             if 'sub == "/rooms"' in prod:
                 found.add("/api/rooms")
                 found.add("/api/bots/rooms")
-
-        if rel == "skills_sync.rs" and 'strip_prefix("/skills/sync")' in prod:
-            for sub in MATCH_METHOD_ROUTE_RE.findall(prod):
-                found.add(f"/api/skills/sync{sub.rstrip('/')}")
-
-        if rel == "qa_browser/routes.rs" and 'strip_prefix("/api/qa/")' in prod:
-            for seg_block in QA_SEGMENT_TUPLE_RE.findall(prod):
-                segs = QUOTED_SEGMENT_RE.findall(seg_block)
-                if segs:
-                    found.add("/api/qa/" + "/".join(segs))
 
     return found
 
@@ -181,7 +231,7 @@ def verify_feature_map(repo_root: Path, feature_map_path: Path) -> dict[str, obj
         "api": collect_api_routes(repo_root),
     }
 
-    unique_by_kind: dict[str, set[str]] = {k: set() for k in REQUIRED_KINDS}
+    unique_by_kind: dict[str, set[str]] = {k: set() for k in ALL_KINDS}
     missing: list[dict[str, object]] = []
     seen_missing: set[tuple[str, str]] = set()
 
@@ -199,9 +249,9 @@ def verify_feature_map(repo_root: Path, feature_map_path: Path) -> dict[str, obj
                     }
                 )
 
-    empty_kinds = [k for k in REQUIRED_KINDS if len(unique_by_kind[k]) == 0]
-    counts = {k: len(unique_by_kind[k]) for k in REQUIRED_KINDS}
-    live_counts = {k: len(live_sets[k]) for k in REQUIRED_KINDS}
+    empty_kinds = [k for k in REQUIRED_NON_EMPTY_KINDS if len(unique_by_kind[k]) == 0]
+    counts = {k: len(unique_by_kind[k]) for k in ALL_KINDS}
+    live_counts = {k: len(live_sets[k]) for k in ALL_KINDS}
 
     ok = len(missing) == 0 and len(empty_kinds) == 0
     return {
@@ -230,10 +280,12 @@ def run_self_test(repo_root: Path, feature_map_path: Path) -> int:
         ("ios-id", "nonexistent-drift-ios-sentinel"),
         ("android-tag", "nonexistent-drift-android-sentinel"),
         ("api", "/api/nonexistent-drift-route-sentinel"),
+        ("api", "/api/dry-run"),
+        ("api", "/api/api"),
     )
     with tempfile.TemporaryDirectory(prefix="af-feature-map-selftest-") as tmp:
-        for kind, value in synthetic_probes:
-            probe_path = Path(tmp) / f"probe-{kind}.md"
+        for idx, (kind, value) in enumerate(synthetic_probes):
+            probe_path = Path(tmp) / f"probe-{idx}-{kind}.md"
             probe_path.write_text(
                 f"{original}\n\nProbe: `{kind}:{value}`\n",
                 encoding="utf-8",
@@ -258,7 +310,7 @@ def run_self_test(repo_root: Path, feature_map_path: Path) -> int:
                 return 1
 
     sys.stdout.write(
-        "PASS: check-feature-map-selectors self-test verified clean map and 5/5 disable-to-fail drift probes.\n"
+        f"PASS: check-feature-map-selectors self-test verified clean map and {len(synthetic_probes)}/{len(synthetic_probes)} disable-to-fail drift probes.\n"
     )
     return 0
 

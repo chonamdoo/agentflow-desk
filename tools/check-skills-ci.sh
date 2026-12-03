@@ -193,6 +193,11 @@ if [[ "${OVERLAP_EC}" -ne 0 ]]; then
   exit "${OVERLAP_EC}"
 fi
 
+echo "==> [2.5/4] Verifying Desk Feature Map selector and route integrity"
+python3 -B -I "${REPO_ROOT}/tools/check-feature-map-selectors.py" --repo-root "${REPO_ROOT}"
+python3 -B -I "${REPO_ROOT}/tools/check-feature-map-selectors.py" --repo-root "${REPO_ROOT}" --feature-map "skills/desk/control-desk/1.0.0/references/desk-feature-map.md"
+python3 -B -I "${REPO_ROOT}/tools/check-feature-map-selectors.py" --repo-root "${REPO_ROOT}" --self-test
+
 SKILLEVALUATOR_BIN=""
 if command -v skillevaluator >/dev/null 2>&1; then
   SKILLEVALUATOR_BIN="$(command -v skillevaluator)"

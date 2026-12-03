@@ -830,18 +830,23 @@
           "files": [
             {
               "relPath": "SKILL.md",
-              "sha256": "261b50a98fbd1c1769bbd03c215618888171a79d72c9e479ef1444d6d908fe81",
-              "bytes": 6679
+              "sha256": "db379c5a8c7874ec997e09c137314eec7613a0d8ef4260394181162b6b662c11",
+              "bytes": 7302
+            },
+            {
+              "relPath": "references/desk-feature-map.md",
+              "sha256": "9f323b4a00a97b2912102900308f2c9a61192cadd22d492cc522319cb2e2e9ff",
+              "bytes": 5225
             }
           ],
           "tree": {
             "algo": "desk-tree-v1",
-            "sha256": "802bb6d41107efa15cf8515ff1d94e20284c7f221128090ab5c30a5cef7db174"
+            "sha256": "df92033838b511a7def1e586c40abfedda08d6090d392c7d63faffb1c0885ac6"
           },
           "body": {
             "algo": "desk-body-v1",
-            "sha256": "787175139a74577459047fef0970d91a919a16751fc7e444622a997707dfc037",
-            "bytes": 6419
+            "sha256": "af9996065321ac21931f45589b88192edd2f1f17f317db535a29ac35faf22f40",
+            "bytes": 7042
           },
           "toolPolicy": [],
           "license": "MIT",
