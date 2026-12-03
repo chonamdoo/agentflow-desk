@@ -19,6 +19,7 @@ pub mod host_cli;
 pub mod http1;
 pub mod lock;
 pub mod model_discovery;
+pub mod oncall_repro;
 pub mod providers;
 pub mod proxy;
 pub mod publish_credential;

@@ -3,6 +3,7 @@ export const enShell = {
   "nav.orchestrator": "Home",
   "nav.think": "Think / Ideas",
   "nav.bots": "Bots",
+  "nav.healthStudio": "Health Studio",
   "nav.inbox": "Confirm",
   "nav.channels": "Connections & channels",
   "nav.usage": "Usage",

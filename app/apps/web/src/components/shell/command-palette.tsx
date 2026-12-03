@@ -1,6 +1,7 @@
 import { isFactoryMode, type Session, type UiLanguage } from "@codeden/contracts";
 import { useNavigate, useParams } from "@tanstack/react-router";
 import {
+  Activity,
   AlertCircle,
   ArrowRightLeft,
   Bot,
@@ -259,6 +260,12 @@ export function CommandPalette() {
               hint={t("palette.botsHint")}
               value="bots workspace needs you approvals estop"
               onSelect={run(() => navigate({ to: "/bots" }))}
+            />
+            <Row
+              icon={<Activity />}
+              label={t("nav.healthStudio")}
+              value="health studio bot skill oncall repro hill climb"
+              onSelect={run(() => navigate({ to: "/health-studio" }))}
             />
             <Row
               icon={<MessageSquare />}
