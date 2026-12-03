@@ -14,6 +14,7 @@ public struct SettingsView: View {
     private let connectors: [ConnectorHealthSummary]
     private let connectorsError: String?
     private let onOpenQa: (() -> Void)?
+    private let onOpenHealthStudio: (() -> Void)?
     private let onOpenUsage: () -> Void
     private let onOpenIncidents: () -> Void
     private let onOpenCapabilities: () -> Void
@@ -36,6 +37,7 @@ public struct SettingsView: View {
         connectors: [ConnectorHealthSummary] = [],
         connectorsError: String? = nil,
         onOpenQa: (() -> Void)? = nil,
+        onOpenHealthStudio: (() -> Void)? = nil,
         onOpenUsage: @escaping () -> Void,
         onOpenIncidents: @escaping () -> Void,
         onOpenCapabilities: @escaping () -> Void,
@@ -48,6 +50,7 @@ public struct SettingsView: View {
         self.connectors = connectors
         self.connectorsError = connectorsError
         self.onOpenQa = onOpenQa
+        self.onOpenHealthStudio = onOpenHealthStudio
         self.onOpenUsage = onOpenUsage
         self.onOpenIncidents = onOpenIncidents
         self.onOpenCapabilities = onOpenCapabilities
@@ -137,6 +140,10 @@ public struct SettingsView: View {
                 SectionHeading(text: "보기")
                 if let onOpenQa {
                     navRow("모바일 QA", subtitle: "요청 조회·승인·플랫폼별 결과", action: onOpenQa, palette: palette)
+                }
+                if let onOpenHealthStudio {
+                    navRow("봇·스킬 건강 스튜디오", subtitle: "실행 건강, 온콜 재현, 힐클라이밍", action: onOpenHealthStudio, palette: palette)
+                        .accessibilityIdentifier("settings-open-health-studio")
                 }
                 navRow("사용량", subtitle: "읽기 전용", action: onOpenUsage, palette: palette)
                 navRow("장애 접수", subtitle: "초안 읽기", action: onOpenIncidents, palette: palette)

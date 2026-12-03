@@ -20,6 +20,7 @@ public typealias IncidentsStore = MviStore<IncidentsState, IncidentsIntent, Inci
 public typealias EvidenceStore = MviStore<EvidenceState, EvidenceIntent, EvidenceEffect>
 public typealias HostModeStore = MviStore<HostModeState, HostModeIntent, HostModeEffect>
 public typealias QaStore = MviStore<QaState, QaIntent, QaEffect>
+public typealias HealthStudioStore = MviStore<HealthStudioState, HealthStudioIntent, HealthStudioEffect>
 public typealias RoomDetailStore = MviStore<RoomDetailState, RoomDetailIntent, RoomDetailEffect>
 public typealias ProjectSessionStore = MviStore<ProjectSessionState, ProjectSessionIntent, ProjectSessionEffect>
 
@@ -40,6 +41,7 @@ public final class AppStores {
     public let evidence: EvidenceStore
     public let hostMode: HostModeStore
     public let qa: QaStore
+    public let healthStudio: HealthStudioStore
 
     public var onQaPushNavigation: ((QaPushNotificationPayload) -> Void)?
 
@@ -127,6 +129,7 @@ public final class AppStores {
         let pushRepo = container.pushRegistrationRepository()
         let hostModeRepo = container.hostModeRepository()
         let qaRepo = container.qaRepository()
+        let healthStudioRepo = container.healthStudioRepository()
         let signer = container.biometricSigner()
         let roomRealtimeClient = container.roomRealtimeClient()
         self.roomRealtimeClient = roomRealtimeClient
@@ -774,6 +777,68 @@ public final class AppStores {
         }
         self.qa = qa
 
+        let extractHealthRefusal: @Sendable (Error) -> (code: String?, message: String) = { error in
+            if case DomainError.serverRefused(let code, let message) = error {
+                return (code, message)
+            }
+            if case DomainError.networkFailure(let message) = error {
+                if message == "HTTP 403" {
+                    return ("http_403", message)
+                }
+                if message == "HTTP 401" {
+                    return ("http_401", message)
+                }
+                return (nil, message)
+            }
+            return (nil, error.localizedDescription)
+        }
+
+        self.healthStudio = HealthStudioStore(
+            initialState: HealthStudioState(),
+            reducer: HealthStudioReducer()
+        ) { effect, dispatch in
+            Task {
+                switch effect {
+                case .fetchHealthSummary(let days, let generation):
+                    do {
+                        let summary = try await healthStudioRepo.fetchBotSkillHealthSummary(days: days)
+                        dispatch(.healthLoaded(summary, generation: generation))
+                    } catch {
+                        notifyIfUnauthorized(error)
+                        let (code, message) = extractHealthRefusal(error)
+                        dispatch(.healthFailed(code: code, message: message, generation: generation))
+                    }
+                case .fetchReproRuns(let limit, let generation):
+                    do {
+                        let runs = try await healthStudioRepo.fetchOncallReproRuns(limit: limit)
+                        dispatch(.reproRunsLoaded(runs, generation: generation))
+                    } catch {
+                        notifyIfUnauthorized(error)
+                        let (code, message) = extractHealthRefusal(error)
+                        dispatch(.reproRunsFailed(code: code, message: message, generation: generation))
+                    }
+                case .createReproPlan(let input):
+                    do {
+                        let created = try await healthStudioRepo.createOncallReproPlan(input)
+                        dispatch(.reproPlanCreated(created))
+                    } catch {
+                        notifyIfUnauthorized(error)
+                        let (code, message) = extractHealthRefusal(error)
+                        dispatch(.reproPlanCreateFailed(code: code, message: message))
+                    }
+                case .fetchHillClimbRuns(let limit, let generation):
+                    do {
+                        let runs = try await healthStudioRepo.fetchHillClimbRuns(limit: limit)
+                        dispatch(.hillClimbLoaded(runs, generation: generation))
+                    } catch {
+                        notifyIfUnauthorized(error)
+                        let (code, message) = extractHealthRefusal(error)
+                        dispatch(.hillClimbFailed(code: code, message: message, generation: generation))
+                    }
+                }
+            }
+        }
+
         #if canImport(UserNotifications)
         let delegate = ForegroundAlertDelegate { [weak self] payload in
             Task { @MainActor in
@@ -807,6 +872,7 @@ public final class AppStores {
         let scope = connection.state.activeProfile?.scope
         hostMode.send(.updateScope(scope))
         qa.send(.updateScope(scope))
+        healthStudio.send(.updateScope(scope))
     }
 
     public func refreshAll() {

@@ -12,6 +12,7 @@ public struct ThreadsView: View {
     private let onOpenBot: (BotSummary) -> Void
     private let onOpenRoom: ((RoomSummary) -> Void)?
     private let onOpenCatalog: (() -> Void)?
+    private let onOpenHealthStudio: (() -> Void)?
     private let onDeleteBot: ((String) -> Void)?
     private let onPair: () -> Void
     @State private var createRoomPresented = false
@@ -24,6 +25,7 @@ public struct ThreadsView: View {
         onOpenBot: @escaping (BotSummary) -> Void,
         onOpenRoom: ((RoomSummary) -> Void)? = nil,
         onOpenCatalog: (() -> Void)? = nil,
+        onOpenHealthStudio: (() -> Void)? = nil,
         onDeleteBot: ((String) -> Void)? = nil,
         onPair: @escaping () -> Void
     ) {
@@ -33,6 +35,7 @@ public struct ThreadsView: View {
         self.onOpenBot = onOpenBot
         self.onOpenRoom = onOpenRoom
         self.onOpenCatalog = onOpenCatalog
+        self.onOpenHealthStudio = onOpenHealthStudio
         self.onDeleteBot = onDeleteBot
         self.onPair = onPair
     }
@@ -60,6 +63,17 @@ public struct ThreadsView: View {
                         }
                         .buttonStyle(TactileCardButtonStyle())
                         .accessibilityIdentifier("bots-open-catalog")
+                    }
+                    if let onOpenHealthStudio {
+                        Button(action: onOpenHealthStudio) {
+                            NavRowLabel(
+                                title: "봇·스킬 건강 스튜디오",
+                                subtitle: "실행 건강, 온콜 재현, 힐클라이밍"
+                            )
+                            .agentFlowCard()
+                        }
+                        .buttonStyle(TactileCardButtonStyle())
+                        .accessibilityIdentifier("bots-open-health-studio")
                     }
                     if let error = state.errorMessage {
                         RefusalNoticeBanner(title: "봇 목록을 불러오지 못했습니다", detail: error)
