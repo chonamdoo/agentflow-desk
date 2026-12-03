@@ -498,6 +498,39 @@ describe("PiRpcRunner isolation, command allowlist, sentinel enforcement, and re
         }),
       /duplicate tool entries/,
     );
+    assert.throws(
+      () =>
+        assertAllowedActiveTools({
+          activeTools: [
+            { name: "codemode", label: `Hardened ${READONLY_CODEMODE_SENTINEL}`, description: "" },
+          ],
+          toolMetadata: {
+            codemode: { label: "Built-in", description: "models enabled" },
+          },
+        }),
+      /missing hardened sentinel/,
+    );
+    assert.throws(
+      () =>
+        assertAllowedActiveTools({
+          activeTools: [
+            { name: "codemode", label: `Hardened ${READONLY_CODEMODE_SENTINEL}`, description: "" },
+          ],
+          tools: [{ name: "codemode", label: "Built-in", description: "models enabled" }],
+        }),
+      /missing hardened sentinel/,
+    );
+    assert.deepEqual(
+      assertAllowedActiveTools({
+        activeTools: [
+          { name: "codemode", label: `Hardened ${READONLY_CODEMODE_SENTINEL}`, description: "" },
+        ],
+        toolMetadata: {
+          codemode: { description: `Verified ${READONLY_CODEMODE_SENTINEL}` },
+        },
+      }),
+      ["codemode"],
+    );
 
     assert.throws(
       () =>

@@ -15,6 +15,7 @@ use af_desk_server::bot_chat_runner::{
     BotChatOrigin, BotChatRuntime, prepare_bot_chat_turn_with_registry,
     run_bot_turn_with_semaphore, shared_bot_turn_semaphore,
 };
+use af_desk_server::config::{Config, HostMode};
 use af_desk_server::providers::{
     AccountRuntimeEnv, CodexCodeModeExperiment, IsolationScope, ReadOnlyMcpAttachment,
     ResolvedPermission, SupportedProvider, TurnExecutionEvidence, TurnExecutionEvidenceSink,
@@ -25,16 +26,18 @@ use af_desk_server::readonly_brief_mcp::{
     INCOMPLETE_ITEMS_SCHEMA_VERSION, OpenInboxItem, PROJECT_BRIEF_SCHEMA_VERSION,
     ProjectBriefBackend, ProjectQaReadResult, ProjectReadTarget, QA_STATUS_SCHEMA_VERSION,
     READONLY_BRIEF_AUDIT_LOG_FILE, READONLY_BRIEF_SERVER_NAME, READONLY_BRIEF_TOKEN_ENV_VAR,
-    READONLY_BRIEF_TOOLS, ReadOnlyBriefMcpConfig, ReadOnlyBriefMcpServer, SealedAfRunReceipt, SourceError, SourceStatus,
-    TOOL_GET_AF_RUNS, TOOL_GET_PROJECT_BRIEF, TOOL_GET_QA_STATUS, TOOL_LIST_INCOMPLETE_ITEMS,
-    TempMcpConfigFile, TurnReadOnlyCallBudget, maybe_start_readonly_brief_mcp_for_bot,
-    readonly_brief_tool_definitions,
+    READONLY_BRIEF_TOOLS, ReadOnlyBriefMcpConfig, ReadOnlyBriefMcpServer, SealedAfRunReceipt,
+    SourceError, SourceStatus, TOOL_GET_AF_RUNS, TOOL_GET_PROJECT_BRIEF, TOOL_GET_QA_STATUS,
+    TOOL_LIST_INCOMPLETE_ITEMS, TempMcpConfigFile, TurnReadOnlyCallBudget,
+    maybe_start_readonly_brief_mcp_for_bot, maybe_start_readonly_brief_mcp_for_bot_with_budget,
+    persist_readonly_brief_turn_audit, readonly_brief_tool_definitions,
 };
 use af_desk_server::routes_batch3::Batch3State;
 use af_desk_server::routes_batch4::Batch4State;
+use af_desk_server::server::spawn_server;
 use af_desk_server::session_runner::{ToolProfile, TurnPermissionPolicy};
 use chrono::{Duration as ChronoDuration, Utc};
-use http::StatusCode;
+use http::{Method, StatusCode};
 use http_body_util::{BodyExt, Full};
 use hyper::Request;
 use hyper_util::rt::TokioIo;
@@ -2093,4 +2096,513 @@ async fn shared_contract_snapshot_matches_live_rust_tools_and_output_schemas() {
             "nested structuredContent for {tool_name} drifted from afdesk-ro-contract.json"
         );
     }
+}
+
+#[test]
+fn persist_readonly_brief_turn_audit_records_zero_call_turns_and_surfaces_io_errors() {
+    let dir = temp_dir("audit-persist");
+    persist_readonly_brief_turn_audit(&dir, "bot_chat", "turn-zero-1", "bot-pm", &[])
+        .expect("zero-call turn persists cleanly");
+
+    let raw = fs::read_to_string(dir.join(READONLY_BRIEF_AUDIT_LOG_FILE)).expect("read audit");
+    let lines: Vec<Value> = raw
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).expect("parse audit jsonl"))
+        .collect();
+    assert_eq!(lines.len(), 1);
+    assert_eq!(lines[0]["source"], "bot_chat");
+    assert_eq!(lines[0]["turnId"], "turn-zero-1");
+    assert_eq!(lines[0]["botId"], "bot-pm");
+    assert_eq!(lines[0]["subtoolCallsServer"], json!(0));
+    assert_eq!(lines[0]["calls"], json!([]));
+
+    let blocked_dir = temp_dir("audit-persist-err");
+    fs::create_dir_all(blocked_dir.join(READONLY_BRIEF_AUDIT_LOG_FILE))
+        .expect("create blocking directory at audit log path");
+    let err = persist_readonly_brief_turn_audit(
+        &blocked_dir,
+        "room",
+        "room:r1:run1:hop1",
+        "bot-pm",
+        &[],
+    )
+    .expect_err("unwritable audit path must return Err instead of silently succeeding");
+    assert!(
+        !err.to_string().is_empty(),
+        "I/O error must include diagnostic message"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&blocked_dir);
+}
+
+async fn send_authed_api_request(
+    port: u16,
+    token: &str,
+    method: Method,
+    path: &str,
+    body: Value,
+) -> (StatusCode, Value) {
+    let stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port))
+        .await
+        .expect("connect api");
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+        .await
+        .expect("api handshake");
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let bytes = if body.is_null() {
+        bytes::Bytes::new()
+    } else {
+        bytes::Bytes::from(body.to_string())
+    };
+    let req = Request::builder()
+        .method(method)
+        .uri(path)
+        .header("host", format!("127.0.0.1:{port}"))
+        .header("content-type", "application/json")
+        .header("authorization", format!("Bearer {token}"))
+        .body(Full::new(bytes))
+        .expect("build api request");
+    let resp = sender.send_request(req).await.expect("send api request");
+    let status = resp.status();
+    let raw = resp
+        .into_body()
+        .collect()
+        .await
+        .expect("collect api body")
+        .to_bytes();
+    let parsed = serde_json::from_slice(&raw).unwrap_or(Value::Null);
+    (status, parsed)
+}
+
+#[tokio::test]
+async fn room_runner_persists_readonly_brief_audit_for_single_pass_zero_call_and_deep_drill_turns()
+{
+    let root = temp_dir("room-audit");
+    let lock_home = root.join("lock");
+    let data_dir = root.join("data");
+    let project_repo = root.join("repo-room-p1");
+    fs::create_dir_all(&lock_home).expect("mkdir lock");
+    fs::create_dir_all(&data_dir).expect("mkdir data");
+    fs::create_dir_all(project_repo.join(".git")).expect("mkdir repo");
+
+    let api_token = "room-readonly-audit-token-0123456789abcdef";
+    let server = spawn_server(
+        Config {
+            port: 0,
+            host: "127.0.0.1".to_string(),
+            token: api_token.to_string(),
+            allowed_origins: Vec::new(),
+            legacy_upstream: None,
+            shadow_log: None,
+            lock_home,
+            data_dir: Some(data_dir.clone()),
+            web_dir: None,
+            migrations_dir: Some(migrations_dir()),
+            version: "room-audit-test".to_string(),
+            instance_id: "room-audit-test".to_string(),
+            attach_port: None,
+            headless_host: false,
+            host_mode: HostMode::Normal,
+            resume_cmd: None,
+        },
+        None,
+    )
+    .await
+    .expect("spawn server");
+
+    let af_bin = root.join("fake-af");
+    let af_counter = root.join("af-count.log");
+    let board_json = json!({
+        "schema": "af-board/1",
+        "runs": [
+            {
+                "run": "run-room-p1",
+                "desired": "done",
+                "card_state": "READY_TO_MERGE",
+                "origin": "card:room-p1",
+                "waiting_on": "none",
+            }
+        ],
+        "requests": []
+    })
+    .to_string();
+    write_fake_af_script(&af_bin, &af_counter, 0, &board_json);
+    write_tools_lock(&data_dir, &af_bin);
+
+    let fake_cli = root.join("fake-room-codex");
+    let script = r#"#!/usr/bin/env python3
+import json
+import os
+import sys
+import urllib.request
+
+def call_ro(url, token, tool_name):
+    payload = json.dumps({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {
+            "name": tool_name,
+            "arguments": {"projectId": "proj-room-p1"}
+        }
+    }).encode("utf-8")
+    req = urllib.request.Request(
+        url,
+        data=payload,
+        method="POST",
+        headers={
+            "Authorization": f"Bearer {token}",
+            "Content-Type": "application/json",
+            "MCP-Protocol-Version": "2025-11-25",
+        },
+    )
+    with urllib.request.urlopen(req, timeout=5) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+argv = sys.argv[1:]
+url = None
+for item in argv:
+    if item.startswith("mcp_servers.afdesk_ro.url="):
+        url = json.loads(item.split("=", 1)[1])
+token = os.environ.get("AFDESK_RO_TOKEN")
+prompt = argv[-1] if argv else ""
+
+if "ROOM_SINGLE_CALL" in prompt:
+    assert url and token
+    call_ro(url, token, "get_project_brief")
+    reply = "single-pass room brief ok"
+elif "ROOM_ZERO_CALL" in prompt:
+    assert url and token
+    reply = "zero-call room brief ok"
+elif "ROOM_INELIGIBLE" in prompt:
+    assert url is None and token is None
+    reply = "ineligible room ok"
+elif "ROOM_DEEP_DRILL" in prompt and "REWRITTEN_DEEP_PASS2" not in prompt:
+    assert url and token
+    call_ro(url, token, "get_qa_status")
+    reply = "<rewritten_prompt>REWRITTEN_DEEP_PASS2 check work and runs</rewritten_prompt>"
+elif "REWRITTEN_DEEP_PASS2" in prompt:
+    assert url and token
+    call_ro(url, token, "list_incomplete_items")
+    call_ro(url, token, "get_af_runs")
+    reply = "deep-drill pass2 brief ok"
+else:
+    reply = "fallback ok"
+
+sys.stdout.write(json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": reply}}) + "\n")
+"#;
+    write_executable(&fake_cli, script);
+    server.set_test_provider_bin(Some(fake_cli));
+
+    let port = server.port();
+    for (bot_id, slug, exec_mode) in [
+        ("bot-room-single", "room-single", "single_pass"),
+        ("bot-room-zero", "room-zero", "single_pass"),
+        ("bot-room-deep", "room-deep", "rewrite_and_execute"),
+        ("bot-room-ineligible", "room-ineligible", "single_pass"),
+    ] {
+        let (st, created) = send_authed_api_request(
+            port,
+            api_token,
+            Method::POST,
+            "/api/bots",
+            json!({
+                "botId": bot_id,
+                "slug": slug,
+                "displayName": bot_id,
+                "role": "pm",
+                "executionMode": exec_mode,
+                "agentHarness": "codex",
+                "model": "codex-room-test",
+                "instructionsMd": "Report project status."
+            }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "{created}");
+    }
+
+    let db = DeskDb::open(&data_dir.join("agentflow.db"), None).expect("open server db");
+    let now = Utc::now().to_rfc3339();
+    db.with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO projects (id, kind, name, slug, path, is_git_repo, created_at, updated_at, archived_at) \
+             VALUES ('proj-room-p1', 'repo', 'Room Project', 'room-project', ?1, 1, ?2, ?2, NULL)",
+            params![project_repo.display().to_string(), now],
+        )?;
+        for bot_id in ["bot-room-single", "bot-room-zero", "bot-room-deep"] {
+            conn.execute(
+                "INSERT INTO bot_capabilities (bot_id, capability, scope_json) \
+                 VALUES (?1, 'project.read', '{\"projectId\":\"proj-room-p1\"}')",
+                params![bot_id],
+            )?;
+            conn.execute(
+                "INSERT INTO bot_capabilities (bot_id, capability, scope_json) \
+                 VALUES (?1, 'qa.read', '{\"projectId\":\"proj-room-p1\"}')",
+                params![bot_id],
+            )?;
+        }
+        Ok(())
+    })
+    .expect("seed room project and bot capabilities");
+
+    for (room_id, bot_id, content) in [
+        ("room-audit-single", "bot-room-single", "ROOM_SINGLE_CALL"),
+        ("room-audit-zero", "bot-room-zero", "ROOM_ZERO_CALL"),
+        ("room-audit-deep", "bot-room-deep", "ROOM_DEEP_DRILL"),
+        ("room-audit-ineligible", "bot-room-ineligible", "ROOM_INELIGIBLE"),
+    ] {
+        let (st, created_room) = send_authed_api_request(
+            port,
+            api_token,
+            Method::POST,
+            "/api/rooms",
+            json!({
+                "roomId": room_id,
+                "name": room_id,
+                "mode": "pipeline",
+                "memberBotIds": [bot_id]
+            }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "{created_room}");
+
+        let (st, sent) = send_authed_api_request(
+            port,
+            api_token,
+            Method::POST,
+            &format!("/api/rooms/{room_id}/messages"),
+            json!({ "content": content }),
+        )
+        .await;
+        assert!(
+            st == StatusCode::OK || st == StatusCode::CREATED || st == StatusCode::ACCEPTED,
+            "send room message failed ({st}): {sent}"
+        );
+
+        let completed = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let (get_st, room) = send_authed_api_request(
+                    port,
+                    api_token,
+                    Method::GET,
+                    &format!("/api/rooms/{room_id}"),
+                    Value::Null,
+                )
+                .await;
+                assert_eq!(get_st, StatusCode::OK, "{room}");
+                if room["state"].as_str() == Some("COMPLETED") {
+                    return room;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("room {room_id} did not complete in time"));
+        assert_eq!(completed["state"], "COMPLETED");
+    }
+
+    let raw_audit = fs::read_to_string(data_dir.join(READONLY_BRIEF_AUDIT_LOG_FILE))
+        .expect("read room readonly-brief-audit.jsonl");
+    let entries: Vec<Value> = raw_audit
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).expect("parse room audit line"))
+        .collect();
+    assert_eq!(entries.len(), 3, "expected 3 room audit lines: {entries:?}");
+    assert!(
+        !entries
+            .iter()
+            .any(|e| e["botId"].as_str() == Some("bot-room-ineligible")),
+        "ineligible bot without project.read must not write an audit line: {entries:?}"
+    );
+
+    let by_bot = |bot_id: &str| {
+        entries
+            .iter()
+            .find(|e| e["botId"].as_str() == Some(bot_id))
+            .unwrap_or_else(|| panic!("missing audit entry for {bot_id}: {entries:?}"))
+    };
+
+    let single = by_bot("bot-room-single");
+    assert_eq!(single["source"], "room");
+    assert!(
+        single["turnId"]
+            .as_str()
+            .is_some_and(|s| s.starts_with("room:room-audit-single:"))
+    );
+    assert_eq!(single["subtoolCallsServer"], json!(1));
+    assert_eq!(single["calls"][0]["toolName"], TOOL_GET_PROJECT_BRIEF);
+
+    let zero = by_bot("bot-room-zero");
+    assert_eq!(zero["source"], "room");
+    assert!(
+        zero["turnId"]
+            .as_str()
+            .is_some_and(|s| s.starts_with("room:room-audit-zero:"))
+    );
+    assert_eq!(zero["subtoolCallsServer"], json!(0));
+    assert_eq!(zero["calls"], json!([]));
+
+    let deep = by_bot("bot-room-deep");
+    assert_eq!(deep["source"], "room");
+    assert!(
+        deep["turnId"]
+            .as_str()
+            .is_some_and(|s| s.starts_with("room:room-audit-deep:"))
+    );
+    assert_eq!(deep["subtoolCallsServer"], json!(3));
+    let deep_tools: Vec<&str> = deep["calls"]
+        .as_array()
+        .expect("deep calls array")
+        .iter()
+        .filter_map(|c| c["toolName"].as_str())
+        .collect();
+    assert_eq!(
+        deep_tools,
+        vec![
+            TOOL_GET_QA_STATUS,
+            TOOL_LIST_INCOMPLETE_ITEMS,
+            TOOL_GET_AF_RUNS
+        ]
+    );
+
+    drop(server);
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn bot_chat_records_zero_call_audit_and_skips_ineligible_and_failed_claude_attach() {
+    let fixture = FixtureEnv::setup("bot-chat-zero-and-ineligible", 0, None);
+    let ineligible_bot_id = "bot-no-project-read";
+    fixture
+        .db
+        .with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO bots (bot_id, slug, display_name, kind, role, soul_sha256, state, autonomy_level, exec_tier, policy_epoch, created_at, updated_at) \
+                 VALUES (?1, 'no-read', 'No Read Bot', 'specialist', 'pm', ?2, 'active', 0, 1, 1, 1700000000000, 1700000000000)",
+                params![ineligible_bot_id, PAYLOAD_SHA],
+            )?;
+            for bot_id in [fixture.bot_id.as_str(), ineligible_bot_id] {
+                let pref = json!({ "harness": "codex", "model": "gpt-5.4" }).to_string();
+                let pref_key = format!("bot_provider_pref:{bot_id}");
+                conn.execute(
+                    "INSERT INTO desk_flags (key, value, updated_at) VALUES (?1, ?2, 1700000000000) \
+                     ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+                    params![pref_key, pref],
+                )?;
+            }
+            Ok(())
+        })
+        .expect("seed ineligible bot and provider prefs");
+
+    let fake_cli = fixture.root.join("fake-bot-zero-cli.py");
+    let script = r#"#!/usr/bin/env python3
+import json
+import os
+import sys
+
+argv = sys.argv[1:]
+url = None
+for item in argv:
+    if item.startswith("mcp_servers.afdesk_ro.url="):
+        url = json.loads(item.split("=", 1)[1])
+token = os.environ.get("AFDESK_RO_TOKEN")
+prompt = argv[-1] if argv else ""
+
+if "BOT_CHAT_ZERO_CALL" in prompt:
+    assert url and token
+    reply = "bot_chat zero-call ok"
+elif "BOT_CHAT_INELIGIBLE" in prompt:
+    assert url is None and token is None
+    reply = "bot_chat ineligible ok"
+else:
+    reply = "unexpected"
+
+sys.stdout.write(json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": reply}}) + "\n")
+"#;
+    write_executable(&fake_cli, script);
+
+    let state = Arc::new(Batch3State::default());
+    *state.test_provider_bin.lock().expect("lock") = Some(fake_cli);
+    let realtime = Arc::new(Batch4State::default());
+    let runtime = BotChatRuntime {
+        db: Arc::clone(&fixture.db),
+        state: Arc::clone(&state),
+        realtime: Arc::clone(&realtime),
+        data_dir: fixture.data_dir.clone(),
+    };
+
+    let registry = Arc::new(TurnOrderRegistry::default());
+    let (_, eligible_turn_opt) = prepare_bot_chat_turn_with_registry(
+        &fixture.db,
+        &fixture.bot_id,
+        &json!({ "content": "BOT_CHAT_ZERO_CALL", "idempotencyKey": "idem-bot-zero" }),
+        BotChatOrigin::Direct,
+        Arc::clone(&registry),
+    )
+    .expect("prepare eligible zero-call turn");
+    let eligible_turn = eligible_turn_opt.expect("eligible turn");
+    run_bot_turn_with_semaphore(&runtime, &eligible_turn, None, shared_bot_turn_semaphore())
+        .await
+        .expect("eligible zero-call turn succeeds");
+    assert!(eligible_turn.readonly_mcp_was_attached());
+    assert!(eligible_turn.readonly_mcp_audit_snapshot().is_empty());
+
+    let (_, ineligible_turn_opt) = prepare_bot_chat_turn_with_registry(
+        &fixture.db,
+        ineligible_bot_id,
+        &json!({ "content": "BOT_CHAT_INELIGIBLE", "idempotencyKey": "idem-bot-ineligible" }),
+        BotChatOrigin::Direct,
+        registry,
+    )
+    .expect("prepare ineligible turn");
+    let ineligible_turn = ineligible_turn_opt.expect("ineligible turn");
+    run_bot_turn_with_semaphore(
+        &runtime,
+        &ineligible_turn,
+        None,
+        shared_bot_turn_semaphore(),
+    )
+    .await
+    .expect("ineligible turn succeeds");
+    assert!(!ineligible_turn.readonly_mcp_was_attached());
+    assert!(ineligible_turn.readonly_mcp_audit_snapshot().is_empty());
+
+    let raw_audit = fs::read_to_string(fixture.data_dir.join(READONLY_BRIEF_AUDIT_LOG_FILE))
+        .expect("read bot_chat audit log");
+    let entries: Vec<Value> = raw_audit
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).expect("parse bot_chat audit line"))
+        .collect();
+    assert_eq!(entries.len(), 1, "expected exactly 1 bot_chat audit line: {entries:?}");
+    assert_eq!(entries[0]["source"], "bot_chat");
+    assert_eq!(entries[0]["botId"], fixture.bot_id);
+    assert_eq!(entries[0]["subtoolCallsServer"], json!(0));
+    assert_eq!(entries[0]["calls"], json!([]));
+
+    let blocked_data_dir = fixture.root.join("blocked-claude-tmp-data");
+    fs::create_dir_all(&blocked_data_dir).expect("mkdir blocked data dir");
+    fs::write(blocked_data_dir.join("tmp"), b"not-a-directory").expect("block tmp path");
+    let failed_budget = TurnReadOnlyCallBudget::default_budget();
+    let failed_session = maybe_start_readonly_brief_mcp_for_bot_with_budget(
+        Arc::clone(&fixture.db),
+        blocked_data_dir,
+        &fixture.bot_id,
+        SupportedProvider::Claude,
+        Some(failed_budget.clone()),
+    )
+    .await;
+    assert!(
+        failed_session.is_none(),
+        "Claude attachment must return None when tmp mcp config write fails"
+    );
+    assert!(
+        !failed_budget.was_attached(),
+        "failed Claude attachment must leave budget.was_attached() false"
+    );
 }

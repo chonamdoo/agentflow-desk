@@ -855,6 +855,11 @@ impl BotChatTurn {
         self.readonly_mcp_budget.audit_snapshot()
     }
 
+    /// Returns `true` when `afdesk_ro` was attached to at least one pass of this turn.
+    pub fn readonly_mcp_was_attached(&self) -> bool {
+        self.readonly_mcp_budget.was_attached()
+    }
+
     fn clone_for_subagent(&self) -> Self {
         Self {
             model_selection: self.model_selection.clone(),
@@ -5225,13 +5230,20 @@ pub(crate) async fn execute_bot_turn_with_semaphore(
         }
     }
     let readonly_audit = turn.readonly_mcp_audit_snapshot();
-    crate::readonly_brief_mcp::persist_readonly_brief_turn_audit(
-        &runtime.data_dir,
-        "bot_chat",
-        turn.base_turn_id(),
-        turn.bot_id(),
-        &readonly_audit,
-    );
+    if (turn.readonly_mcp_was_attached() || !readonly_audit.is_empty())
+        && let Err(err) = crate::readonly_brief_mcp::persist_readonly_brief_turn_audit(
+            &runtime.data_dir,
+            "bot_chat",
+            turn.base_turn_id(),
+            turn.bot_id(),
+            &readonly_audit,
+        )
+    {
+        eprintln!(
+            "bot_chat_runner failed to persist readonly brief audit for {}: {err}",
+            turn.base_turn_id()
+        );
+    }
     if let Some(ticket) = turn.ticket.as_ref() {
         ticket.release_queue_slot();
     }
