@@ -63,14 +63,15 @@ use tokio::runtime::Runtime;
 use crate::add_bot_modal::{
     PresetBotSpec, PresetRoomProvisionPlan, match_existing_bot_id, next_available_slug_from_strs,
 };
-use crate::af_workflow_codec::build_workflow_default_settings_patch_with_registry;
-use crate::af_workflow_modal::AfWorkflowSave;
 use crate::bot_import_views::BotImportPreviewOutcome;
-
 use crate::cli::Args;
+use crate::features::qa::browser_backend::{BrowserCommand, BrowserUpdate};
+use crate::features::workflows::af_workflow_codec::{
+    AfWorkflowModelDefault, build_workflow_default_settings_patch_with_registry,
+};
+use crate::features::workflows::af_workflow_modal::AfWorkflowSave;
 use crate::inbox_pane::InboxItemView;
 use crate::new_session_modal::NewSessionSubmit;
-use crate::qa_browser_backend::{BrowserCommand, BrowserUpdate};
 use crate::remote_attach::{ManagedSshTunnel, RemoteAttachOptions, connect_remote_desk};
 use crate::server_host::{ManagedDeskServer, ServerLaunchOptions, ensure_local_desk_running};
 use crate::thread_pane::{ThreadItemView, ThreadRoleKind};
@@ -557,7 +558,7 @@ pub enum BackendMsg {
     AfWorkflowModelDefaultsPatched {
         connection: u64,
         keys: Vec<String>,
-        default: Option<crate::af_workflow_codec::AfWorkflowModelDefault>,
+        default: Option<AfWorkflowModelDefault>,
         apply_all: bool,
         result: Result<(), String>,
     },
@@ -2178,7 +2179,7 @@ impl BackendController {
         &self,
         generation: u64,
         keys: Vec<String>,
-        default: Option<crate::af_workflow_codec::AfWorkflowModelDefault>,
+        default: Option<AfWorkflowModelDefault>,
         apply_all: bool,
         patch: serde_json::Value,
     ) {
@@ -8507,7 +8508,7 @@ mod tests {
 
     #[test]
     fn workflow_save_late_http_ack_cannot_patch_or_clear_the_replacement_modal() {
-        use crate::af_workflow_modal::AfWorkflowModalState;
+        use crate::features::workflows::af_workflow_modal::AfWorkflowModalState;
 
         async fn install(backend: &BackendController) -> (TcpListener, u64) {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -8619,7 +8620,7 @@ mod tests {
                 )
                 .unwrap();
                 let connection = install_desk_client(&backend.client_slot, &backend.realtime_gen, &client);
-                let default = crate::af_workflow_codec::AfWorkflowModelDefault {
+                let default = AfWorkflowModelDefault {
                     provider: Some("agy".into()),
                     model: Some("gemini-4-neon-high".into()),
                     effort: None,
@@ -8680,7 +8681,7 @@ mod tests {
         let runtime = Arc::new(tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap());
         let (tx, rx) = async_channel::unbounded();
         let backend = BackendController::new(runtime.clone(), tx);
-        let default = crate::af_workflow_codec::AfWorkflowModelDefault {
+        let default = AfWorkflowModelDefault {
             provider: Some("agy".into()),
             model: Some("gemini-4-neon-high".into()),
             effort: None,
@@ -8771,7 +8772,7 @@ mod tests {
                 .unwrap();
                 let connection = install_desk_client(&backend.client_slot, &backend.realtime_gen, &client);
 
-                let first_default = crate::af_workflow_codec::AfWorkflowModelDefault {
+                let first_default = AfWorkflowModelDefault {
                     provider: Some("agy".into()),
                     model: Some("gemini-4-neon-high".into()),
                     effort: None,
@@ -8780,7 +8781,7 @@ mod tests {
                 let first_patch = serde_json::json!({
                     "af": { "workflowDefaults": { "core-stage1": { "provider": "agy" } } }
                 });
-                let second_default = crate::af_workflow_codec::AfWorkflowModelDefault {
+                let second_default = AfWorkflowModelDefault {
                     provider: Some("codex".into()),
                     model: Some("gpt-6.1-sol".into()),
                     effort: Some("high".into()),

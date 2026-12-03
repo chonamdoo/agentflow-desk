@@ -1,12 +1,15 @@
 #![forbid(unsafe_code)]
 #![allow(dead_code, unused_imports)]
 
-#[path = "../src/af_start_modal.rs"]
-mod af_start_modal;
-#[path = "../src/af_workflow_codec.rs"]
-mod af_workflow_codec;
-#[path = "../src/af_workflow_modal.rs"]
-mod af_workflow_modal;
+#[path = "../src/features"]
+mod features {
+    pub mod workflows {
+        pub mod af_start_modal;
+        pub mod af_workflow_codec;
+        pub mod af_workflow_modal;
+        pub mod workflow_modal;
+    }
+}
 #[path = "../src/add_account_modal.rs"]
 mod add_account_modal;
 #[path = "../src/add_bot_modal/mod.rs"]
@@ -48,8 +51,6 @@ mod selectable_text;
 mod theme;
 #[path = "../src/ui_components.rs"]
 mod ui_components;
-#[path = "../src/workflow_modal.rs"]
-mod workflow_modal;
 
 mod backend {
     #[derive(Debug, Clone, PartialEq, Eq)]
@@ -90,10 +91,13 @@ use crate::add_bot_modal::{
     PickerBotRunEntry, PickerSelection,
 };
 use crate::add_project_modal::AddProjectModal;
-use crate::af_start_modal::{AfStartModalCallbacks, AfStartTaskModal};
-use crate::af_workflow_modal::{AfWorkflowModal, AfWorkflowModalCallbacks, AfWorkflowTab};
 use crate::bot_import_views::AddBotTab;
 use crate::connect_wizard_modal::{ConnectWizardCallbacks, ConnectWizardModal, WizardStep};
+use crate::features::workflows::af_start_modal::{AfStartModalCallbacks, AfStartTaskModal};
+use crate::features::workflows::af_workflow_modal::{
+    AfWorkflowModal, AfWorkflowModalCallbacks, AfWorkflowTab,
+};
+use crate::features::workflows::workflow_modal::{WorkflowModal, WorkflowTriggerChoice};
 use crate::mcp_install_modal::{McpInstallCallbacks, McpInstallModal, McpInstallStep};
 use crate::model_picker::{
     ModelSelection, PickerModelOption, PickerProvider, render_model_picker_popover,
@@ -107,7 +111,6 @@ use crate::ui_components::{
     render_centered_block_scroll_viewport, render_delete_blocker_banner, render_modal_scrim,
     render_restart_recovery_card, render_user_message_bubble, UserMessageBubbleStyle,
 };
-use crate::workflow_modal::{WorkflowModal, WorkflowTriggerChoice};
 
 const WINDOW_SIZES: [(f32, f32); 4] = [
     (900.0, 640.0),

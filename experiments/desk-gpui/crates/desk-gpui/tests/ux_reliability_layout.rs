@@ -35,18 +35,13 @@ mod mobile_pairing_view;
 mod model_picker;
 #[path = "../src/provider_accounts_view.rs"]
 mod provider_accounts_view;
-#[path = "../src/qa_browser_backend.rs"]
-mod qa_browser_backend;
-#[path = "../src/qa_browser_field.rs"]
-mod qa_browser_field;
-#[path = "../src/qa_browser_frame.rs"]
-mod qa_browser_frame;
-#[path = "../src/qa_browser_panel.rs"]
-mod qa_browser_panel;
-#[path = "../src/qa_pane.rs"]
-mod qa_pane;
-#[path = "../src/qa_state.rs"]
-mod qa_state;
+#[path = "../src/features"]
+mod features {
+    pub mod qa;
+    pub mod workflows {
+        pub mod workflow_progress;
+    }
+}
 #[path = "../src/remote_attach.rs"]
 mod remote_attach;
 #[path = "../src/schedule_pane.rs"]
@@ -67,8 +62,6 @@ mod thread_pane;
 mod ui_components;
 #[path = "../src/workbench_git_pane.rs"]
 mod workbench_git_pane;
-#[path = "../src/workflow_progress.rs"]
-mod workflow_progress;
 #[path = "../src/working_card.rs"]
 mod working_card;
 

@@ -33,18 +33,13 @@ mod media_preview;
 mod model_picker;
 #[path = "../src/provider_accounts_view.rs"]
 mod provider_accounts_view;
-#[path = "../src/qa_browser_backend.rs"]
-mod qa_browser_backend;
-#[path = "../src/qa_browser_field.rs"]
-mod qa_browser_field;
-#[path = "../src/qa_browser_frame.rs"]
-mod qa_browser_frame;
-#[path = "../src/qa_browser_panel.rs"]
-mod qa_browser_panel;
-#[path = "../src/qa_pane.rs"]
-mod qa_pane;
-#[path = "../src/qa_state.rs"]
-mod qa_state;
+#[path = "../src/features"]
+mod features {
+    pub mod qa;
+    pub mod workflows {
+        pub mod workflow_progress;
+    }
+}
 #[path = "../src/remote_attach.rs"]
 mod remote_attach;
 #[path = "../src/schedule_pane.rs"]
@@ -67,8 +62,6 @@ mod thread_pane;
 mod ui_components;
 #[path = "../src/workbench_git_pane.rs"]
 mod workbench_git_pane;
-#[path = "../src/workflow_progress.rs"]
-mod workflow_progress;
 #[path = "support/workflow_progress_layout.rs"]
 mod workflow_progress_layout;
 #[path = "../src/working_card.rs"]
@@ -156,6 +149,9 @@ use crate::banners::render_abort_request_banner;
 use crate::bot_avatars::resolve_bot_avatar;
 use crate::bots_pane::{BotListItemView, BotsPane, BotsPaneCallbacks};
 use crate::diff_pane::{DiffPane, DiffPaneCallbacks, DiffScopeChoice, InspectorTab};
+use crate::features::qa::browser_backend::BrowserUpdate;
+use crate::features::qa::browser_panel::DiagnosticsTab;
+use crate::features::qa::pane::{QaPane, QaPaneCallbacks};
 use crate::inbox_pane::{InboxItemView, InboxPane};
 use crate::mcp_marketplace_pane::{McpMarketplaceCallbacks, McpMarketplacePane};
 use crate::media_preview::{
@@ -166,9 +162,6 @@ use crate::model_picker::{PickerModelOption, PickerProvider};
 use crate::provider_accounts_view::{
     ProviderAccountsViewState, render_provider_accounts_settings_observed,
 };
-use crate::qa_browser_backend::BrowserUpdate;
-use crate::qa_browser_panel::DiagnosticsTab;
-use crate::qa_pane::{QaPane, QaPaneCallbacks};
 use crate::schedule_pane::{SchedulePane, SchedulePaneCallbacks};
 use crate::settings_pane::{
     SettingsLayoutProbe, SettingsPane, SettingsPaneCallbacks, SettingsTab,
@@ -508,7 +501,7 @@ fn measure_qa_mobile_device_rows(
         let req_id: Arc<Mutex<Option<u64>>> = Arc::new(Mutex::new(None));
         let req_capture = Arc::clone(&req_id);
         let panel = cx.new(|cx| {
-            let mut p = crate::qa_browser_panel::QaBrowserPanel::new(
+            let mut p = crate::features::qa::browser_panel::QaBrowserPanel::new(
                 Arc::new(move |id, _| {
                     if let Ok(mut guard) = req_capture.lock() {
                         *guard = Some(id);

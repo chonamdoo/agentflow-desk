@@ -3,9 +3,6 @@
 mod add_account_modal;
 mod add_bot_modal;
 mod add_project_modal;
-mod af_start_modal;
-mod af_workflow_codec;
-mod af_workflow_modal;
 mod agent_config_pane;
 mod automations_pane;
 mod backend;
@@ -23,6 +20,7 @@ mod connections_pane;
 mod diff_pane;
 mod factory_incidents_pane;
 mod failover_toast;
+mod features;
 mod genui_view;
 mod global_search_modal;
 mod icons;
@@ -38,12 +36,6 @@ mod model_picker;
 mod new_session_modal;
 #[allow(dead_code)]
 mod provider_accounts_view;
-mod qa_browser_backend;
-mod qa_browser_field;
-mod qa_browser_frame;
-mod qa_browser_panel;
-mod qa_pane;
-mod qa_state;
 #[cfg(test)]
 mod realtime_sync_regressions;
 mod remote_attach;
@@ -61,8 +53,6 @@ mod theme;
 mod thread_pane;
 mod ui_components;
 mod workbench_git_pane;
-mod workflow_modal;
-mod workflow_progress;
 mod working_card;
 
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -92,8 +82,6 @@ use gpui::{
 use crate::add_account_modal::{AddAccountModal, AddAccountPaste};
 use crate::add_bot_modal::{AddBotModal, AddBotPaste};
 use crate::add_project_modal::{AddProjectModal, AddProjectPaste};
-use crate::af_start_modal::{AfStartModalCallbacks, AfStartModalPaste, AfStartTaskModal};
-use crate::af_workflow_modal::{AfWorkflowModal, AfWorkflowModalCallbacks, AfWorkflowModalPaste};
 use crate::agent_config_pane::{
     AgentConfigCopy, AgentConfigPane, AgentConfigPaste, AgentConfigProjectRef,
     AgentConfigSessionRef,
@@ -135,6 +123,19 @@ use crate::diff_pane::{
     DiffFilterPaste, DiffPane, DiffPaneCallbacks, DiffScopeChoice, InspectorTab, format_badge_count,
 };
 use crate::factory_incidents_pane::FactoryIncidentsPane;
+use crate::features::qa::pane::{QaPane, QaPaneCallbacks};
+use crate::features::qa::state::{OverallQaVerdict, compute_qa_overall_verdict};
+use crate::features::workflows::af_start_modal::{
+    AfStartModalCallbacks, AfStartModalPaste, AfStartTaskModal,
+};
+use crate::features::workflows::af_workflow_codec;
+use crate::features::workflows::af_workflow_modal::{
+    AfWorkflowModal, AfWorkflowModalCallbacks, AfWorkflowModalPaste,
+};
+use crate::features::workflows::workflow_modal::{
+    WorkflowModal, WorkflowModalPaste, WorkflowSavePayload,
+};
+use crate::features::workflows::workflow_progress;
 use crate::icons::{DeskAssets, IconName, icon_svg};
 use crate::inbox_pane::{InboxItemView, InboxPane};
 use crate::mcp_install_modal::{McpInstallCallbacks, McpInstallModal, McpInstallPaste, McpInstallStep};
@@ -153,8 +154,6 @@ use crate::model_picker::{
 use crate::new_session_modal::{
     NewSessionModal, NewSessionPaste, NewSessionSubmit, ProjectOption, format_conflict_feedback,
 };
-use crate::qa_pane::{QaPane, QaPaneCallbacks};
-use crate::qa_state::{OverallQaVerdict, compute_qa_overall_verdict};
 use crate::remote_attach::RemoteAttachProgress;
 use crate::composer::ComposerBuffer;
 use crate::reports_pane::{
@@ -189,7 +188,6 @@ use crate::ui_components::{
     BotChatToolEventPayload, BotMentionCandidate, HoverPausableTimer,
     render_block_scroll_viewport, render_delete_blocker_banner, render_modal_scrim,
 };
-use crate::workflow_modal::{WorkflowModal, WorkflowModalPaste, WorkflowSavePayload};
 
 actions!(
     desk_app,
@@ -1664,7 +1662,7 @@ struct DeskApp {
     sessions_meta: HashMap<String, SessionModelMeta>,
     project_defaults: HashMap<String, ProjectDefaultModel>,
     project_paths: HashMap<String, std::path::PathBuf>,
-    af_workflow_defaults: HashMap<String, crate::af_workflow_codec::AfWorkflowModelDefault>,
+    af_workflow_defaults: HashMap<String, af_workflow_codec::AfWorkflowModelDefault>,
     pending_new_task_project_slot: Arc<Mutex<Option<String>>>,
     thread_active_project_slot: Arc<Mutex<Option<String>>>,
     pending_project_task_slot: PendingProjectTaskSlot,
@@ -2899,7 +2897,7 @@ impl DeskApp {
                             .map(|d| d.normalized_with_registry(&registry))
                             .filter(|d| !d.is_empty());
                         let patch =
-                            crate::af_workflow_codec::build_workflow_default_settings_patch_with_registry(
+                            af_workflow_codec::build_workflow_default_settings_patch_with_registry(
                                 &registry,
                                 &key,
                                 normalized.as_ref(),
@@ -2921,7 +2919,7 @@ impl DeskApp {
                             .map(|d| d.normalized_with_registry(&registry))
                             .filter(|d| !d.is_empty());
                         let patch =
-                            crate::af_workflow_codec::build_bulk_workflow_defaults_settings_patch(
+                            af_workflow_codec::build_bulk_workflow_defaults_settings_patch(
                                 &registry,
                                 &keys,
                                 normalized.as_ref(),
@@ -7265,7 +7263,7 @@ impl DeskApp {
                         && let Some(saved_default) = save.model_default.clone()
                     {
                         let norm_key =
-                            crate::af_workflow_codec::normalize_workflow_default_key(&save.id);
+                            af_workflow_codec::normalize_workflow_default_key(&save.id);
                         if !norm_key.is_empty() {
                             if saved_default.is_empty() {
                                 self.af_workflow_defaults.remove(&norm_key);
@@ -7302,7 +7300,7 @@ impl DeskApp {
                         if connection == generation {
                             for raw_key in &keys {
                                 let norm_key =
-                                    crate::af_workflow_codec::normalize_workflow_default_key(raw_key);
+                                    af_workflow_codec::normalize_workflow_default_key(raw_key);
                                 if norm_key.is_empty() {
                                     continue;
                                 }
@@ -8987,7 +8985,7 @@ impl DeskApp {
                 .cloned()
                 .unwrap_or(serde_json::Value::Null);
             self.af_workflow_defaults =
-                crate::af_workflow_codec::parse_workflow_defaults_from_settings(
+                af_workflow_codec::parse_workflow_defaults_from_settings(
                     &registry,
                     &snap.settings,
                 );

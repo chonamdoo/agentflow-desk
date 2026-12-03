@@ -119,7 +119,7 @@ command = [".agent-flow/checks/rust-module-graph.sh"]
 timeout_sec = 30
 graph_policy = "layer_deny"
 from_modules = ["af_desk_db::qa_nodes_leases", "af_desk_server::qa_browser", "af_desk_server::qa_browser::*"]
-deny_targets = ["af_desk_server::routes_batch2::af_cli", "af_desk_server::routes_batch2::af_compositions"]
+deny_targets = ["af_desk_server::routes_batch2::af_cli", "af_desk_server::routes_batch2::af_compositions", "af_desk_server::features::af_cli", "af_desk_server::features::af_cli::*"]
 transitive = true
 origin = "issue-194"
 
@@ -178,3 +178,93 @@ remove_when = "room_runner.rs와 rooms.rs의 기존 too_many_arguments 억제 �
 [rules.fixtures]
 positive = ".agent-flow/checks/fixtures/no-rust-clippy-allow/positive"
 negative = ".agent-flow/checks/fixtures/no-rust-clippy-allow/negative"
+
+[[rules]]
+id = "server-features-read-api-no-later-batches"
+kind = "graph_adapter"
+mode = "blocking"
+enabled = true
+description = "af-desk-server features::read_api는 후속 배치(routes_batch2..4)나 af_cli·realtime 피처에 의존하지 않는다"
+command = [".agent-flow/checks/rust-module-graph.sh"]
+timeout_sec = 30
+graph_policy = "layer_deny"
+from_modules = ["af_desk_server::features::read_api", "af_desk_server::features::read_api::*"]
+deny_targets = ["af_desk_server::routes_batch2", "af_desk_server::routes_batch2::*", "af_desk_server::routes_batch3", "af_desk_server::routes_batch3::*", "af_desk_server::routes_batch4", "af_desk_server::routes_batch4::*", "af_desk_server::features::af_cli", "af_desk_server::features::af_cli::*", "af_desk_server::features::realtime", "af_desk_server::features::realtime::*"]
+transitive = false
+origin = "issue-194-part2"
+
+[rules.fixtures]
+positive = ".agent-flow/checks/fixtures/server-features-read-api-no-later-batches/positive"
+negative = ".agent-flow/checks/fixtures/server-features-read-api-no-later-batches/negative"
+
+[[rules]]
+id = "server-features-af-cli-no-later-batches"
+kind = "graph_adapter"
+mode = "blocking"
+enabled = true
+description = "af-desk-server features::af_cli는 후속 배치(routes_batch3..4), realtime 피처, qa_browser를 직접 참조하지 않는다"
+command = [".agent-flow/checks/rust-module-graph.sh"]
+timeout_sec = 30
+graph_policy = "layer_deny"
+from_modules = ["af_desk_server::features::af_cli", "af_desk_server::features::af_cli::*"]
+deny_targets = ["af_desk_server::routes_batch3", "af_desk_server::routes_batch3::*", "af_desk_server::routes_batch4", "af_desk_server::routes_batch4::*", "af_desk_server::features::realtime", "af_desk_server::features::realtime::*", "af_desk_server::qa_browser", "af_desk_server::qa_browser::*"]
+transitive = false
+origin = "issue-194-part2"
+
+[rules.fixtures]
+positive = ".agent-flow/checks/fixtures/server-features-af-cli-no-later-batches/positive"
+negative = ".agent-flow/checks/fixtures/server-features-af-cli-no-later-batches/negative"
+
+[[rules]]
+id = "server-features-realtime-no-business-batches"
+kind = "graph_adapter"
+mode = "blocking"
+enabled = true
+description = "af-desk-server features::realtime은 routes_batch2..3 및 features::af_cli 업무 라우트를 직접 참조하지 않는다"
+command = [".agent-flow/checks/rust-module-graph.sh"]
+timeout_sec = 30
+graph_policy = "layer_deny"
+from_modules = ["af_desk_server::features::realtime", "af_desk_server::features::realtime::*"]
+deny_targets = ["af_desk_server::routes_batch2", "af_desk_server::routes_batch2::*", "af_desk_server::routes_batch3", "af_desk_server::routes_batch3::*", "af_desk_server::features::af_cli", "af_desk_server::features::af_cli::*"]
+transitive = false
+origin = "issue-194-part2"
+
+[rules.fixtures]
+positive = ".agent-flow/checks/fixtures/server-features-realtime-no-business-batches/positive"
+negative = ".agent-flow/checks/fixtures/server-features-realtime-no-business-batches/negative"
+
+[[rules]]
+id = "desk-gpui-qa-pure-layer-no-transport"
+kind = "graph_adapter"
+mode = "blocking"
+enabled = true
+description = "desk-gpui features::qa의 순수 상태·프레임·입력 계층은 전송 계층과 workflows 피처를 전이적으로도 참조하지 않는다"
+command = [".agent-flow/checks/rust-module-graph.sh"]
+timeout_sec = 30
+graph_policy = "layer_deny"
+from_modules = ["desk_gpui::features::qa::state", "desk_gpui::features::qa::browser_frame", "desk_gpui::features::qa::browser_field"]
+deny_targets = ["desk_gpui::backend", "desk_gpui::backend::*", "desk_gpui::server_host", "desk_gpui::server_host::*", "desk_gpui::remote_attach", "desk_gpui::remote_attach::*", "desk_gpui::chat_transport", "desk_gpui::chat_transport::*", "desk_gpui::features::workflows", "desk_gpui::features::workflows::*"]
+transitive = true
+origin = "issue-194-part2"
+
+[rules.fixtures]
+positive = ".agent-flow/checks/fixtures/desk-gpui-qa-pure-layer-no-transport/positive"
+negative = ".agent-flow/checks/fixtures/desk-gpui-qa-pure-layer-no-transport/negative"
+
+[[rules]]
+id = "desk-gpui-workflows-no-qa-or-transport"
+kind = "graph_adapter"
+mode = "blocking"
+enabled = true
+description = "desk-gpui features::workflows는 전송 계층과 features::qa를 직접 참조하지 않는다"
+command = [".agent-flow/checks/rust-module-graph.sh"]
+timeout_sec = 30
+graph_policy = "layer_deny"
+from_modules = ["desk_gpui::features::workflows", "desk_gpui::features::workflows::*"]
+deny_targets = ["desk_gpui::backend", "desk_gpui::backend::*", "desk_gpui::server_host", "desk_gpui::server_host::*", "desk_gpui::remote_attach", "desk_gpui::remote_attach::*", "desk_gpui::chat_transport", "desk_gpui::chat_transport::*", "desk_gpui::features::qa", "desk_gpui::features::qa::*"]
+transitive = false
+origin = "issue-194-part2"
+
+[rules.fixtures]
+positive = ".agent-flow/checks/fixtures/desk-gpui-workflows-no-qa-or-transport/positive"
+negative = ".agent-flow/checks/fixtures/desk-gpui-workflows-no-qa-or-transport/negative"

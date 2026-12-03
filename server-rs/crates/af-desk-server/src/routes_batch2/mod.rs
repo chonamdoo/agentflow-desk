@@ -1,5 +1,5 @@
-pub mod af_cli;
-pub mod af_compositions;
+pub use crate::features::af_cli::cli as af_cli;
+pub use crate::features::af_cli::compositions as af_compositions;
 pub mod automations_github_qa;
 pub mod network_mobile_config;
 pub mod projects_settings;
