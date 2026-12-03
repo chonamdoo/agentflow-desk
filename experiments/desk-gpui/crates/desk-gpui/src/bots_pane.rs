@@ -41,6 +41,11 @@ use crate::composer::{
     remove_composer_attachment, render_attach_button, render_attachment_chips,
 };
 use crate::connections_pane::connector_kind_label;
+use crate::features::qa::state::{
+    OverallQaVerdict, QaSessionCapability, attempt_reason_code, blocked_reason_info,
+    can_approve_qa_request, can_discard_qa, compute_qa_overall_verdict,
+    latest_attempt_for_platform,
+};
 use crate::genui_view::{
     GenUiCallbacks, GenUiChoiceHandler, GenUiRenderContext, GenUiToggleHandler,
     RoomActionProposalClick, RoomActionProposalClickHandler, RoomActionProposalRenderCtx,
@@ -55,11 +60,6 @@ use crate::model_picker::{
     ModelSelection, PickerProvider, effort_label_ko, format_picker_trigger_label,
     normalize_selection, render_model_picker_anchored_overlay, render_model_picker_fallback_overlay,
     render_model_picker_popover, render_model_picker_trigger,
-};
-use crate::features::qa::state::{
-    OverallQaVerdict, QaSessionCapability, attempt_reason_code, blocked_reason_info,
-    can_approve_qa_request, can_discard_qa, compute_qa_overall_verdict,
-    latest_attempt_for_platform,
 };
 use crate::selectable_text::{
     ChatTextSelection, ContextMenuTarget, SelectableLinkClickHandler, SelectableText,

@@ -82,12 +82,6 @@ use gpui::{
 use crate::add_account_modal::{AddAccountModal, AddAccountPaste};
 use crate::add_bot_modal::{AddBotModal, AddBotPaste};
 use crate::add_project_modal::{AddProjectModal, AddProjectPaste};
-use crate::features::workflows::af_start_modal::{
-    AfStartModalCallbacks, AfStartModalPaste, AfStartTaskModal,
-};
-use crate::features::workflows::af_workflow_modal::{
-    AfWorkflowModal, AfWorkflowModalCallbacks, AfWorkflowModalPaste,
-};
 use crate::agent_config_pane::{
     AgentConfigCopy, AgentConfigPane, AgentConfigPaste, AgentConfigProjectRef,
     AgentConfigSessionRef,
@@ -129,6 +123,19 @@ use crate::diff_pane::{
     DiffFilterPaste, DiffPane, DiffPaneCallbacks, DiffScopeChoice, InspectorTab, format_badge_count,
 };
 use crate::factory_incidents_pane::FactoryIncidentsPane;
+use crate::features::qa::pane::{QaPane, QaPaneCallbacks};
+use crate::features::qa::state::{OverallQaVerdict, compute_qa_overall_verdict};
+use crate::features::workflows::af_start_modal::{
+    AfStartModalCallbacks, AfStartModalPaste, AfStartTaskModal,
+};
+use crate::features::workflows::af_workflow_codec;
+use crate::features::workflows::af_workflow_modal::{
+    AfWorkflowModal, AfWorkflowModalCallbacks, AfWorkflowModalPaste,
+};
+use crate::features::workflows::workflow_modal::{
+    WorkflowModal, WorkflowModalPaste, WorkflowSavePayload,
+};
+use crate::features::workflows::workflow_progress;
 use crate::icons::{DeskAssets, IconName, icon_svg};
 use crate::inbox_pane::{InboxItemView, InboxPane};
 use crate::mcp_install_modal::{McpInstallCallbacks, McpInstallModal, McpInstallPaste, McpInstallStep};
@@ -147,8 +154,6 @@ use crate::model_picker::{
 use crate::new_session_modal::{
     NewSessionModal, NewSessionPaste, NewSessionSubmit, ProjectOption, format_conflict_feedback,
 };
-use crate::features::qa::pane::{QaPane, QaPaneCallbacks};
-use crate::features::qa::state::{OverallQaVerdict, compute_qa_overall_verdict};
 use crate::remote_attach::RemoteAttachProgress;
 use crate::composer::ComposerBuffer;
 use crate::reports_pane::{
@@ -183,10 +188,6 @@ use crate::ui_components::{
     BotChatToolEventPayload, BotMentionCandidate, HoverPausableTimer,
     render_block_scroll_viewport, render_delete_blocker_banner, render_modal_scrim,
 };
-use crate::features::workflows::workflow_modal::{
-    WorkflowModal, WorkflowModalPaste, WorkflowSavePayload,
-};
-use crate::features::workflows::workflow_progress;
 
 actions!(
     desk_app,
@@ -1661,7 +1662,7 @@ struct DeskApp {
     sessions_meta: HashMap<String, SessionModelMeta>,
     project_defaults: HashMap<String, ProjectDefaultModel>,
     project_paths: HashMap<String, std::path::PathBuf>,
-    af_workflow_defaults: HashMap<String, crate::features::workflows::af_workflow_codec::AfWorkflowModelDefault>,
+    af_workflow_defaults: HashMap<String, af_workflow_codec::AfWorkflowModelDefault>,
     pending_new_task_project_slot: Arc<Mutex<Option<String>>>,
     thread_active_project_slot: Arc<Mutex<Option<String>>>,
     pending_project_task_slot: PendingProjectTaskSlot,
@@ -2896,7 +2897,7 @@ impl DeskApp {
                             .map(|d| d.normalized_with_registry(&registry))
                             .filter(|d| !d.is_empty());
                         let patch =
-                            crate::features::workflows::af_workflow_codec::build_workflow_default_settings_patch_with_registry(
+                            af_workflow_codec::build_workflow_default_settings_patch_with_registry(
                                 &registry,
                                 &key,
                                 normalized.as_ref(),
@@ -2918,7 +2919,7 @@ impl DeskApp {
                             .map(|d| d.normalized_with_registry(&registry))
                             .filter(|d| !d.is_empty());
                         let patch =
-                            crate::features::workflows::af_workflow_codec::build_bulk_workflow_defaults_settings_patch(
+                            af_workflow_codec::build_bulk_workflow_defaults_settings_patch(
                                 &registry,
                                 &keys,
                                 normalized.as_ref(),
@@ -7262,7 +7263,7 @@ impl DeskApp {
                         && let Some(saved_default) = save.model_default.clone()
                     {
                         let norm_key =
-                            crate::features::workflows::af_workflow_codec::normalize_workflow_default_key(&save.id);
+                            af_workflow_codec::normalize_workflow_default_key(&save.id);
                         if !norm_key.is_empty() {
                             if saved_default.is_empty() {
                                 self.af_workflow_defaults.remove(&norm_key);
@@ -7299,7 +7300,7 @@ impl DeskApp {
                         if connection == generation {
                             for raw_key in &keys {
                                 let norm_key =
-                                    crate::features::workflows::af_workflow_codec::normalize_workflow_default_key(raw_key);
+                                    af_workflow_codec::normalize_workflow_default_key(raw_key);
                                 if norm_key.is_empty() {
                                     continue;
                                 }
@@ -8984,7 +8985,7 @@ impl DeskApp {
                 .cloned()
                 .unwrap_or(serde_json::Value::Null);
             self.af_workflow_defaults =
-                crate::features::workflows::af_workflow_codec::parse_workflow_defaults_from_settings(
+                af_workflow_codec::parse_workflow_defaults_from_settings(
                     &registry,
                     &snap.settings,
                 );

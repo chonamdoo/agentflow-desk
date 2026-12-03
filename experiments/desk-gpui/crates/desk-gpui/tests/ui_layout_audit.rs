@@ -91,12 +91,13 @@ use crate::add_bot_modal::{
     PickerBotRunEntry, PickerSelection,
 };
 use crate::add_project_modal::AddProjectModal;
+use crate::bot_import_views::AddBotTab;
+use crate::connect_wizard_modal::{ConnectWizardCallbacks, ConnectWizardModal, WizardStep};
 use crate::features::workflows::af_start_modal::{AfStartModalCallbacks, AfStartTaskModal};
 use crate::features::workflows::af_workflow_modal::{
     AfWorkflowModal, AfWorkflowModalCallbacks, AfWorkflowTab,
 };
-use crate::bot_import_views::AddBotTab;
-use crate::connect_wizard_modal::{ConnectWizardCallbacks, ConnectWizardModal, WizardStep};
+use crate::features::workflows::workflow_modal::{WorkflowModal, WorkflowTriggerChoice};
 use crate::mcp_install_modal::{McpInstallCallbacks, McpInstallModal, McpInstallStep};
 use crate::model_picker::{
     ModelSelection, PickerModelOption, PickerProvider, render_model_picker_popover,
@@ -110,7 +111,6 @@ use crate::ui_components::{
     render_centered_block_scroll_viewport, render_delete_blocker_banner, render_modal_scrim,
     render_restart_recovery_card, render_user_message_bubble, UserMessageBubbleStyle,
 };
-use crate::features::workflows::workflow_modal::{WorkflowModal, WorkflowTriggerChoice};
 
 const WINDOW_SIZES: [(f32, f32); 4] = [
     (900.0, 640.0),

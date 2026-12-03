@@ -13,17 +13,18 @@ use gpui::{
     UTF16Selection, UnderlineStyle, Window, actions, div, prelude::*, px, rgb, rgba, size,
 };
 
-use crate::features::workflows::af_workflow_codec::{
-    AfWorkflowModelDefault, StartRefusalActionKind, StartRefusalBannerKo, af_provider_display_name,
-    available_af_efforts_for_model, builtin_flow_label_ko, clamp_af_effort_for_model,
-    format_start_refusal_ko, lookup_workflow_default, normalize_af_provider_id,
-    parse_v2_composition_yaml, resolve_af_models_for_provider,
-};
 use crate::composer::{ComposerBuffer, CursorBlink, floor_char_boundary};
 use crate::model_picker::{PickerModelOption, PickerProvider, effort_label_ko};
 use crate::theme::{
     StatusTone, ThemeMode, ThemePalette, danger_pill_colors, primary_action_style, radius,
     status_pill,
+};
+
+use super::af_workflow_codec::{
+    AfStageKind, AfWorkflowModelDefault, StartRefusalActionKind, StartRefusalBannerKo,
+    af_provider_display_name, available_af_efforts_for_model, builtin_flow_label_ko,
+    clamp_af_effort_for_model, format_start_refusal_ko, lookup_workflow_default,
+    normalize_af_provider_id, parse_v2_composition_yaml, resolve_af_models_for_provider,
 };
 
 actions!(desk_af_start_modal, [AfStartModalPaste]);
@@ -398,7 +399,7 @@ impl AfStartModalState {
             return Some(
                 nodes
                     .iter()
-                    .map(|n| crate::features::workflows::af_workflow_codec::AfStageKind::from_wire(&n.kind).label_ko())
+                    .map(|n| AfStageKind::from_wire(&n.kind).label_ko())
                     .collect::<Vec<_>>()
                     .join(" → "),
             );
@@ -2173,7 +2174,7 @@ mod tests {
         let mut steps = HashMap::new();
         steps.insert(
             "work".to_string(),
-            crate::features::workflows::af_workflow_codec::AfStepModelOverride {
+            super::super::af_workflow_codec::AfStepModelOverride {
                 provider: Some("agy".to_string()),
                 model: Some("gemini-4-neon-high".to_string()),
                 effort: Some("ultra".to_string()),

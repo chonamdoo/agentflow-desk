@@ -149,6 +149,9 @@ use crate::banners::render_abort_request_banner;
 use crate::bot_avatars::resolve_bot_avatar;
 use crate::bots_pane::{BotListItemView, BotsPane, BotsPaneCallbacks};
 use crate::diff_pane::{DiffPane, DiffPaneCallbacks, DiffScopeChoice, InspectorTab};
+use crate::features::qa::browser_backend::BrowserUpdate;
+use crate::features::qa::browser_panel::DiagnosticsTab;
+use crate::features::qa::pane::{QaPane, QaPaneCallbacks};
 use crate::inbox_pane::{InboxItemView, InboxPane};
 use crate::mcp_marketplace_pane::{McpMarketplaceCallbacks, McpMarketplacePane};
 use crate::media_preview::{
@@ -159,9 +162,6 @@ use crate::model_picker::{PickerModelOption, PickerProvider};
 use crate::provider_accounts_view::{
     ProviderAccountsViewState, render_provider_accounts_settings_observed,
 };
-use crate::features::qa::browser_backend::BrowserUpdate;
-use crate::features::qa::browser_panel::DiagnosticsTab;
-use crate::features::qa::pane::{QaPane, QaPaneCallbacks};
 use crate::schedule_pane::{SchedulePane, SchedulePaneCallbacks};
 use crate::settings_pane::{
     SettingsLayoutProbe, SettingsPane, SettingsPaneCallbacks, SettingsTab,

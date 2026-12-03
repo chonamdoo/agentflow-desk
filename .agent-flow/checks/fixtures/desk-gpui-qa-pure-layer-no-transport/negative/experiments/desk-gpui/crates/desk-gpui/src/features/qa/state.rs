@@ -1,3 +1,5 @@
-use crate::backend::ApiClient;
+use crate::helper::fetch_remote;
 
-pub fn load_state(_client: &ApiClient) {}
+pub fn load_state() {
+    let _ = fetch_remote;
+}

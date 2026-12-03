@@ -14,7 +14,14 @@ use gpui::{
     UTF16Selection, UnderlineStyle, Window, actions, div, prelude::*, px, rgb, rgba, size,
 };
 
-use crate::features::workflows::af_workflow_codec::{
+use crate::composer::{ComposerBuffer, CursorBlink, floor_char_boundary};
+use crate::model_picker::{PickerModelOption, PickerProvider, effort_label_ko};
+use crate::theme::{
+    StatusTone, ThemeMode, ThemePalette, danger_pill_colors, primary_action_style, radius,
+    status_pill,
+};
+
+use super::af_workflow_codec::{
     ACTIVE_RUN_IMMUTABILITY_NOTICE_KO, AfStageKind, AfStepModelOverride, AfV2GraphDraft,
     AfWorkflowModelDefault, BUILTIN_APPROVAL_LOCK_NOTICE_KO, EffectiveStepModel,
     MODEL_PRIORITY_SUMMARY_KO, RoundsMaxValue, YAML_INVALID_FORM_LOCK_KO,
@@ -25,12 +32,6 @@ use crate::features::workflows::af_workflow_codec::{
     normalize_af_provider_id, normalize_workflow_default_key, parse_v2_composition_yaml,
     resolve_af_models_for_provider, resolve_effective_step_model_with_registry,
     serialize_v2_composition_yaml,
-};
-use crate::composer::{ComposerBuffer, CursorBlink, floor_char_boundary};
-use crate::model_picker::{PickerModelOption, PickerProvider, effort_label_ko};
-use crate::theme::{
-    StatusTone, ThemeMode, ThemePalette, danger_pill_colors, primary_action_style, radius,
-    status_pill,
 };
 
 const YAML_GUTTER_WIDTH_PX: f32 = 40.0;
@@ -5175,7 +5176,9 @@ impl AfWorkflowModal {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::features::workflows::af_workflow_codec::BUILTIN_TEMPLATE_CORE_STAGE1;
+    use super::super::af_workflow_codec::{
+        BUILTIN_TEMPLATE_CORE_STAGE1, build_bulk_workflow_defaults_settings_patch,
+    };
 
     fn sample_builtin_item() -> AfCompositionItem {
         AfCompositionItem {
@@ -5590,11 +5593,8 @@ mod tests {
             })
         );
 
-        let patch = crate::features::workflows::af_workflow_codec::build_bulk_workflow_defaults_settings_patch(
-            &state.registry,
-            &keys,
-            value.as_ref(),
-        );
+        let patch =
+            build_bulk_workflow_defaults_settings_patch(&state.registry, &keys, value.as_ref());
         assert_eq!(
             patch["af"]["workflowDefaults"]["fast-flow"]["model"],
             serde_json::json!("gpt-6.1-sol")
