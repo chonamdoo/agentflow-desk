@@ -517,6 +517,25 @@ object BotControlPolicy {
         return true
     }
 
+    fun canManageRoutines(
+        scope: String?,
+        estopActive: Boolean,
+        hostMode: HostMode,
+    ): Boolean =
+        MobileScope.isMobileOwner(scope) &&
+            !estopActive &&
+            hostMode != HostMode.QUARANTINE &&
+            hostMode != HostMode.ADOPTING
+
+    fun canRunRoutineNow(
+        scope: String?,
+        estopActive: Boolean,
+        hostMode: HostMode,
+    ): Boolean =
+        MobileScope.isMobileOwner(scope) &&
+            !estopActive &&
+            hostMode == HostMode.NORMAL
+
     fun canResolveWorkflowHandoff(
         scope: String?,
         estopActive: Boolean,

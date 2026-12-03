@@ -41,8 +41,16 @@ import com.agentflow.mobile.core.network.dto.HarnessRunProgressDto
 import com.agentflow.mobile.core.network.dto.IncidentsOverviewDto
 import com.agentflow.mobile.core.network.dto.PatchBotRequestDto
 import com.agentflow.mobile.core.network.dto.PatchBotResponseDto
+import com.agentflow.mobile.core.network.dto.CreateBotRoutineRequestDto
+import com.agentflow.mobile.core.network.dto.CreateBotRoutineResponseDto
+import com.agentflow.mobile.core.network.dto.DeleteBotRoutineResponseDto
+import com.agentflow.mobile.core.network.dto.ParseScheduleRequestDto
+import com.agentflow.mobile.core.network.dto.ParseScheduleResponseDto
 import com.agentflow.mobile.core.network.dto.PatchBotRoutineRequestDto
 import com.agentflow.mobile.core.network.dto.PatchBotRoutineResponseDto
+import com.agentflow.mobile.core.network.dto.RunBotRoutineRequestDto
+import com.agentflow.mobile.core.network.dto.RunBotRoutineResponseDto
+import com.agentflow.mobile.core.network.dto.ScheduleCalendarResponseDto
 import com.agentflow.mobile.core.network.dto.PatchRoomRequestDto
 import com.agentflow.mobile.core.network.dto.QaEvidenceListDto
 import com.agentflow.mobile.core.network.dto.RateLimitsDto
@@ -434,12 +442,42 @@ interface AgentFlowApiService {
         @Path("botId") botId: String,
     ): Response<DeleteBotResponseDto>
 
+    @GET("/api/schedules/calendar")
+    suspend fun getScheduleCalendar(
+        @Query("tzOffsetMinutes") tzOffsetMinutes: Int = 540,
+        @Query("upcomingLimit") upcomingLimit: Int = 25,
+    ): Response<ScheduleCalendarResponseDto>
+
+    @POST("/api/schedules/parse")
+    suspend fun parseSchedule(
+        @Body request: ParseScheduleRequestDto,
+    ): Response<ParseScheduleResponseDto>
+
+    @POST("/api/bots/{botId}/routines")
+    suspend fun createBotRoutine(
+        @Path("botId") botId: String,
+        @Body request: CreateBotRoutineRequestDto,
+    ): Response<CreateBotRoutineResponseDto>
+
     @PATCH("/api/bots/{botId}/routines/{routineId}")
     suspend fun patchBotRoutine(
         @Path("botId") botId: String,
         @Path("routineId") routineId: String,
         @Body request: PatchBotRoutineRequestDto,
     ): Response<PatchBotRoutineResponseDto>
+
+    @DELETE("/api/bots/{botId}/routines/{routineId}")
+    suspend fun deleteBotRoutine(
+        @Path("botId") botId: String,
+        @Path("routineId") routineId: String,
+    ): Response<DeleteBotRoutineResponseDto>
+
+    @POST("/api/bots/{botId}/routines/{routineId}/run")
+    suspend fun runBotRoutine(
+        @Path("botId") botId: String,
+        @Path("routineId") routineId: String,
+        @Body request: RunBotRoutineRequestDto = RunBotRoutineRequestDto(),
+    ): Response<RunBotRoutineResponseDto>
 
     @GET("/api/bots/{botId}/browser/screenshots/{artifactId}")
     suspend fun getBotBrowserScreenshot(

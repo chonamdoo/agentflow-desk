@@ -8,6 +8,9 @@ import com.agentflow.mobile.core.model.BotChatSendResult
 import com.agentflow.mobile.core.model.BotChatThread
 import com.agentflow.mobile.core.model.BotDetailSummary
 import com.agentflow.mobile.core.model.BotIntegrationSummary
+import com.agentflow.mobile.core.model.ParsedScheduleDraft
+import com.agentflow.mobile.core.model.RoutineWriteSpec
+import com.agentflow.mobile.core.model.ScheduleCalendarSnapshot
 import com.agentflow.mobile.core.model.BotRoutineSummary
 import com.agentflow.mobile.core.model.ChatModelOption
 import com.agentflow.mobile.core.model.BotSummary
@@ -294,6 +297,27 @@ interface BotOperationsRepository {
         Result.success(emptyList())
     suspend fun deleteBot(botId: String): Result<Unit> =
         Result.failure(UnsupportedOperationException("deleteBot is not configured"))
+    suspend fun loadScheduleCalendar(tzOffsetMinutes: Int = 540): Result<ScheduleCalendarSnapshot> =
+        Result.failure(UnsupportedOperationException("loadScheduleCalendar is not configured"))
+    suspend fun parseNaturalLanguageSchedule(
+        text: String,
+        tzOffsetMinutes: Int = 540,
+    ): Result<ParsedScheduleDraft> =
+        Result.failure(UnsupportedOperationException("parseNaturalLanguageSchedule is not configured"))
+    suspend fun createRoutine(botId: String, spec: RoutineWriteSpec): Result<BotRoutineSummary> =
+        Result.failure(UnsupportedOperationException("createRoutine is not configured"))
+    suspend fun updateRoutine(
+        botId: String,
+        routineId: String,
+        spec: RoutineWriteSpec,
+    ): Result<BotRoutineSummary> =
+        Result.failure(UnsupportedOperationException("updateRoutine is not configured"))
+    suspend fun deleteRoutine(botId: String, routineId: String): Result<Unit> =
+        Result.failure(UnsupportedOperationException("deleteRoutine is not configured"))
+    suspend fun runRoutineNow(botId: String, routineId: String): Result<String> =
+        Result.failure(UnsupportedOperationException("runRoutineNow is not configured"))
+    suspend fun setBotExecutionMode(botId: String, executionMode: String): Result<BotSummary> =
+        Result.failure(UnsupportedOperationException("setBotExecutionMode is not configured"))
 }
 
 interface SessionRecoveryRepository {

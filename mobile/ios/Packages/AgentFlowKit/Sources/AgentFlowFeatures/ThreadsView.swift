@@ -11,6 +11,7 @@ public struct ThreadsView: View {
     private let estopActive: Bool
     private let onOpenBot: (BotSummary) -> Void
     private let onOpenRoom: ((RoomSummary) -> Void)?
+    private let onOpenSchedules: (() -> Void)?
     private let onOpenCatalog: (() -> Void)?
     private let onOpenHealthStudio: (() -> Void)?
     private let onDeleteBot: ((String) -> Void)?
@@ -24,6 +25,7 @@ public struct ThreadsView: View {
         estopActive: Bool = false,
         onOpenBot: @escaping (BotSummary) -> Void,
         onOpenRoom: ((RoomSummary) -> Void)? = nil,
+        onOpenSchedules: (() -> Void)? = nil,
         onOpenCatalog: (() -> Void)? = nil,
         onOpenHealthStudio: (() -> Void)? = nil,
         onDeleteBot: ((String) -> Void)? = nil,
@@ -34,6 +36,7 @@ public struct ThreadsView: View {
         self.estopActive = estopActive
         self.onOpenBot = onOpenBot
         self.onOpenRoom = onOpenRoom
+        self.onOpenSchedules = onOpenSchedules
         self.onOpenCatalog = onOpenCatalog
         self.onOpenHealthStudio = onOpenHealthStudio
         self.onDeleteBot = onDeleteBot
@@ -53,6 +56,17 @@ public struct ThreadsView: View {
                         action: onPair
                     )
                 } else {
+                    if let onOpenSchedules {
+                        Button(action: onOpenSchedules) {
+                            NavRowLabel(
+                                title: "예약 스케줄",
+                                subtitle: "전체 봇 스케줄 확인, 자연어 등록, 딥 드릴 및 지금 실행"
+                            )
+                            .agentFlowCard()
+                        }
+                        .buttonStyle(TactileCardButtonStyle())
+                        .accessibilityIdentifier("bots-open-schedules")
+                    }
                     if let onOpenCatalog {
                         Button(action: onOpenCatalog) {
                             NavRowLabel(
@@ -346,6 +360,7 @@ public struct BotLiveRunView: View {
     private let onToggleBotState: ((Bool) -> Void)?
     private let onDeleteBot: (() -> Void)?
     private let onToggleRoutine: ((String, Bool) -> Void)?
+    private let onOpenSchedules: (() -> Void)?
     private let onCompleteHandoff: ((String, String, ApprovalResolution, String?) -> Void)?
     private let onLoadScreenshot: ((String) async throws -> Data)?
     private let onResolveBrowserWall: ((String, String?) -> Void)?
@@ -443,6 +458,7 @@ public struct BotLiveRunView: View {
         onToggleBotState: ((Bool) -> Void)? = nil,
         onDeleteBot: (() -> Void)? = nil,
         onToggleRoutine: ((String, Bool) -> Void)? = nil,
+        onOpenSchedules: (() -> Void)? = nil,
         onCompleteHandoff: ((String, String, ApprovalResolution, String?) -> Void)? = nil,
         onLoadScreenshot: ((String) async throws -> Data)? = nil,
         onResolveBrowserWall: ((String, String?) -> Void)? = nil,
@@ -512,6 +528,7 @@ public struct BotLiveRunView: View {
         self.onToggleBotState = onToggleBotState
         self.onDeleteBot = onDeleteBot
         self.onToggleRoutine = onToggleRoutine
+        self.onOpenSchedules = onOpenSchedules
         self.onCompleteHandoff = onCompleteHandoff
         self.onLoadScreenshot = onLoadScreenshot
         self.onResolveBrowserWall = onResolveBrowserWall
@@ -1238,9 +1255,23 @@ public struct BotLiveRunView: View {
 
     @ViewBuilder
     private func botRoutinesSection(palette: AgentFlowPalette) -> some View {
-        let canReadonlyHide = sessionScope == .readonly
-        if !routines.isEmpty || routineError != nil {
-            SectionHeading(text: "스케줄")
+        let isOwner = sessionScope == .standard
+        let canManage = MobileBotActionGate.canManageBotRoutines(
+            scope: sessionScope,
+            estopActive: estopActive,
+            hostMode: hostMode
+        )
+        if !routines.isEmpty || routineError != nil || (canManage && onOpenSchedules != nil) {
+            HStack {
+                SectionHeading(text: "예약 스케줄")
+                Spacer(minLength: 0)
+                if canManage, let onOpenSchedules {
+                    Button("스케줄 관리", action: onOpenSchedules)
+                        .font(AgentFlowFont.xxs.weight(.semibold))
+                        .foregroundStyle(palette.fg2)
+                        .accessibilityIdentifier("bot-manage-schedules")
+                }
+            }
             if let routineError {
                 RefusalNoticeBanner(title: "스케줄 상태를 바꾸지 못했습니다", detail: routineError)
             }
@@ -1252,6 +1283,14 @@ public struct BotLiveRunView: View {
                     detail: "호스트를 재개하기 전에는 스케줄이 자동으로 실행되지 않습니다."
                 )
                 .accessibilityIdentifier("bot-routines-boothold-notice")
+            }
+            if routines.isEmpty {
+                InlineNotice(
+                    tone: .idle,
+                    icon: "calendar",
+                    title: "등록된 예약 스케줄이 없습니다",
+                    detail: "상단의 '스케줄 관리'에서 자연어 입력, 딥 드릴 설정, 지금 실행을 관리할 수 있습니다."
+                )
             }
             ForEach(routines) { routine in
                 let busy = routineBusyIds.contains(routine.routineId)
@@ -1270,6 +1309,11 @@ public struct BotLiveRunView: View {
                             Text(routine.statusLabelKo)
                                 .font(AgentFlowFont.xxxs.weight(.semibold))
                                 .foregroundStyle(palette.badgeTextColor(for: routine.statusTone, isDark: colorScheme == .dark))
+                            if routine.deepDrill {
+                                Text("딥 드릴")
+                                    .font(AgentFlowFont.xxxs.weight(.semibold))
+                                    .foregroundStyle(palette.badgeTextColor(for: .running, isDark: colorScheme == .dark))
+                            }
                             if let nextRun = routine.nextRunDate {
                                 Text("다음: \(nextRun.formatted(date: .abbreviated, time: .shortened))")
                                     .font(AgentFlowFont.monoXxs)
@@ -1282,7 +1326,7 @@ public struct BotLiveRunView: View {
                         }
                     }
                     Spacer(minLength: 0)
-                    if !canReadonlyHide, let onToggleRoutine {
+                    if isOwner, let onToggleRoutine {
                         Button(busy ? "변경 중" : (routine.isPaused ? UserFacingCopy.resumeBotLabel : "일시 멈춤")) {
                             onToggleRoutine(routine.routineId, !routine.isPaused)
                         }
@@ -1300,9 +1344,6 @@ public struct BotLiveRunView: View {
                 .padding(AgentFlowSpace.u3)
                 .agentFlowCard()
             }
-            Text(UserFacingCopy.scheduleDesktopOnlyNotice)
-                .font(AgentFlowFont.xxs)
-                .foregroundStyle(palette.fg3)
         }
     }
 

@@ -81,6 +81,7 @@ import com.agentflow.mobile.core.designsystem.components.PrimaryActionButton
 import com.agentflow.mobile.core.designsystem.components.ScreenTitle
 import com.agentflow.mobile.core.designsystem.components.SecondaryActionButton
 import com.agentflow.mobile.core.designsystem.components.SectionLabel
+import com.agentflow.mobile.core.designsystem.components.TextAction
 import com.agentflow.mobile.core.designsystem.components.StatusPill
 import com.agentflow.mobile.core.designsystem.components.WORKING_LATE_THRESHOLD_MS
 import com.agentflow.mobile.core.designsystem.components.WorkingBotSubject
@@ -111,6 +112,7 @@ import com.agentflow.mobile.core.model.BotChatMessage
 import com.agentflow.mobile.core.model.BotChatRole
 import com.agentflow.mobile.core.model.BotControlPolicy
 import com.agentflow.mobile.core.model.BotIntegrationSummary
+import com.agentflow.mobile.core.model.RoutineWriteSpec
 import com.agentflow.mobile.core.model.BotRoutineSummary
 import com.agentflow.mobile.core.model.BotSummary
 import com.agentflow.mobile.core.model.CardState
@@ -191,6 +193,7 @@ fun ThreadsScreen(
     onOpenBot: (ThreadBot) -> Unit,
     modifier: Modifier = Modifier,
     onOpenCatalog: () -> Unit = {},
+    onOpenSchedules: () -> Unit = {},
     onOpenHealthStudio: () -> Unit = {},
     onOpenRoom: (RoomSummary) -> Unit = {},
     onCreateRoomClick: (() -> Unit)? = null,
@@ -241,6 +244,31 @@ fun ThreadsScreen(
                 )
             }
             return@ScreenList
+        }
+        item(key = "schedules-entry", contentType = "schedules-entry") {
+            DsCard(
+                onClick = onOpenSchedules,
+                modifier = Modifier.testTag("bots-open-schedules"),
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(
+                        modifier = Modifier.weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                    ) {
+                        Text("예약 스케줄", style = MaterialTheme.typography.titleMedium, color = tokens.fg)
+                        Text(
+                            "전체 봇 스케줄 확인, 자연어 등록, 딥 드릴 실행 및 지금 실행을 관리합니다.",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = tokens.fg3,
+                        )
+                    }
+                    Icon(DsIcons.Chevron, contentDescription = "예약 스케줄 열기", tint = tokens.fg3, modifier = Modifier.size(20.dp))
+                }
+            }
         }
         item(key = "catalog-entry", contentType = "catalog-entry") {
             DsCard(onClick = onOpenCatalog) {
@@ -435,6 +463,10 @@ fun BotThreadScreen(
     onToggleBotPaused: (Boolean) -> Unit = {},
     onDeleteBot: () -> Unit = {},
     onToggleRoutinePaused: (String, Boolean) -> Unit = { _, _ -> },
+    onCreateRoutine: (RoutineWriteSpec, () -> Unit) -> Unit = { _, _ -> },
+    onUpdateRoutine: (String, RoutineWriteSpec, () -> Unit) -> Unit = { _, _, _ -> },
+    onDeleteRoutine: (String) -> Unit = {},
+    onRunRoutineNow: (String) -> Unit = {},
     onResolveWorkflowHandoff: (String, String, Boolean) -> Unit = { _, _, _ -> },
     qaRequests: ImmutableList<QaRequest> = persistentListOf(),
     isMutatingQa: Boolean = false,
@@ -578,7 +610,12 @@ fun BotThreadScreen(
             onDeleteBot = onDeleteBot,
             routines = live.routines,
             busyRoutineIds = live.busyRoutineIds,
+            isSavingRoutine = live.isSavingRoutine,
             onToggleRoutinePaused = onToggleRoutinePaused,
+            onCreateRoutine = onCreateRoutine,
+            onUpdateRoutine = onUpdateRoutine,
+            onDeleteRoutine = onDeleteRoutine,
+            onRunRoutineNow = onRunRoutineNow,
             workflows = live.workflows,
             busyWorkflowRunIds = live.busyWorkflowRunIds,
             onResolveWorkflowHandoff = onResolveWorkflowHandoff,
@@ -717,7 +754,12 @@ private fun BotThreadMessageList(
     onDeleteBot: () -> Unit = {},
     routines: ImmutableList<BotRoutineSummary>,
     busyRoutineIds: ImmutableSet<String>,
+    isSavingRoutine: Boolean = false,
     onToggleRoutinePaused: (String, Boolean) -> Unit,
+    onCreateRoutine: (RoutineWriteSpec, () -> Unit) -> Unit = { _, _ -> },
+    onUpdateRoutine: (String, RoutineWriteSpec, () -> Unit) -> Unit = { _, _, _ -> },
+    onDeleteRoutine: (String) -> Unit = {},
+    onRunRoutineNow: (String) -> Unit = {},
     workflows: ImmutableList<WorkflowRunSummary>,
     busyWorkflowRunIds: ImmutableSet<String>,
     onResolveWorkflowHandoff: (String, String, Boolean) -> Unit,
@@ -736,6 +778,9 @@ private fun BotThreadMessageList(
     modifier: Modifier = Modifier,
 ) {
     val tokens = AgentFlowTokens.colors
+    var showCreateRoutineSheet by remember { mutableStateOf(false) }
+    var editingRoutine by remember { mutableStateOf<BotRoutineSummary?>(null) }
+    var deletingRoutine by remember { mutableStateOf<BotRoutineSummary?>(null) }
     ChatScreenList(
         conversationKey = bot?.botId,
         hasMessages = workingCard != null || timelineRows.isNotEmpty(),
@@ -943,15 +988,25 @@ private fun BotThreadMessageList(
                 )
             }
         }
-        if (routines.isNotEmpty()) {
-            item(key = "routines-section", contentType = "section") { SectionLabel("예약 스케줄") }
-            item(key = "routines-desktop-notice", contentType = "notice") {
-                NoticeBox(
-                    title = "스케줄 추가·수정은 데스크톱에서만",
-                    body = "새 예약과 실행 조건 변경은 데스크톱에서 합니다. 폰에서는 켜기·일시 멈춤만 지원합니다.",
-                    icon = DsIcons.Lock,
-                    emphasized = false,
-                )
+        val canManageRoutines = BotControlPolicy.canManageRoutines(scope, estopActive, hostMode)
+        val canRunRoutineNow = BotControlPolicy.canRunRoutineNow(scope, estopActive, hostMode)
+        val showRoutineControls = MobileScope.isMobileOwner(scope)
+        if (routines.isNotEmpty() || showRoutineControls) {
+            item(key = "routines-section", contentType = "section") {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    SectionLabel("예약 스케줄")
+                    if (canManageRoutines) {
+                        TextAction(
+                            label = "+ 스케줄 추가",
+                            onClick = { showCreateRoutineSheet = true },
+                            modifier = Modifier.testTag("bot-add-routine-button"),
+                        )
+                    }
+                }
             }
             if (hostMode == HostMode.BOOT_HOLD) {
                 item(key = "routines-boothold-notice", contentType = "notice") {
@@ -962,23 +1017,37 @@ private fun BotThreadMessageList(
                     )
                 }
             }
+            if (routines.isEmpty()) {
+                item(key = "routines-empty", contentType = "notice") {
+                    NoticeBox(
+                        title = "등록된 예약 스케줄이 없습니다",
+                        body = "'+ 스케줄 추가'를 눌러 원하는 시각에 자동 실행과 딥 드릴 심화 분석을 예약하세요.",
+                        tone = NoticeTone.INFO,
+                    )
+                }
+            }
             items(
                 items = routines,
                 key = { "rt-" + it.routineId },
                 contentType = { "routine-row" },
             ) { routine ->
-                BotRoutineCard(
+                ScheduleRoutineCard(
                     routine = routine,
                     nowMs = nowMs,
+                    showControls = showRoutineControls,
                     canToggle = BotControlPolicy.canToggleRoutine(
                         scope = scope,
                         estopActive = estopActive,
                         hostMode = hostMode,
                         currentlyPaused = routine.paused,
                     ),
-                    showControls = MobileScope.isMobileOwner(scope),
+                    canManage = canManageRoutines,
+                    canRunNow = canRunRoutineNow,
                     isBusy = routine.routineId in busyRoutineIds,
                     onToggle = { onToggleRoutinePaused(routine.routineId, !routine.paused) },
+                    onRunNow = { onRunRoutineNow(routine.routineId) },
+                    onEdit = { editingRoutine = routine },
+                    onDelete = { deletingRoutine = routine },
                 )
             }
         }
@@ -1079,6 +1148,61 @@ private fun BotThreadMessageList(
                 )
             }
         }
+    }
+    if (showCreateRoutineSheet && bot != null) {
+        RoutineEditorSheet(
+            titleLabel = "새 스케줄 만들기",
+            bots = persistentListOf(bot),
+            initialBotId = bot.botId,
+            lockBot = true,
+            initialRoutine = null,
+            isSaving = isSavingRoutine,
+            onDismiss = { showCreateRoutineSheet = false },
+            onSubmit = { _, spec ->
+                onCreateRoutine(spec) { showCreateRoutineSheet = false }
+            },
+        )
+    }
+    editingRoutine?.let { routine ->
+        if (bot != null) {
+            RoutineEditorSheet(
+                titleLabel = "스케줄 편집",
+                bots = persistentListOf(bot),
+                initialBotId = bot.botId,
+                lockBot = true,
+                initialRoutine = routine,
+                isSaving = isSavingRoutine,
+                onDismiss = { editingRoutine = null },
+                onSubmit = { _, spec ->
+                    onUpdateRoutine(routine.routineId, spec) { editingRoutine = null }
+                },
+            )
+        }
+    }
+    deletingRoutine?.let { target ->
+        AlertDialog(
+            onDismissRequest = { deletingRoutine = null },
+            containerColor = tokens.s2,
+            titleContentColor = tokens.fg,
+            textContentColor = tokens.fg2,
+            title = { Text("스케줄을 삭제할까요?") },
+            text = { Text("'${target.title}' 스케줄을 삭제합니다.") },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        onDeleteRoutine(target.routineId)
+                        deletingRoutine = null
+                    },
+                ) {
+                    Text("삭제", color = tokens.failed)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { deletingRoutine = null }) {
+                    Text("취소", color = tokens.fg2)
+                }
+            },
+        )
     }
 }
 
@@ -1181,47 +1305,6 @@ private fun BotThreadHeader(
                 }
             },
         )
-    }
-}
-
-@Composable
-private fun BotRoutineCard(
-    routine: BotRoutineSummary,
-    nowMs: Long,
-    canToggle: Boolean,
-    showControls: Boolean,
-    isBusy: Boolean,
-    onToggle: () -> Unit,
-) {
-    val tokens = AgentFlowTokens.colors
-    DsCard {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                Text(routine.title, style = MaterialTheme.typography.titleMedium, color = tokens.fg)
-                val nextRunText = routine.nextRunAtEpochMs?.let { nextMs ->
-                    val diffMin = ((nextMs - nowMs) / 60_000L).coerceAtLeast(0)
-                    "다음 실행 ${UiFormat.clock(nextMs)} (${diffMin}분 뒤)"
-                } ?: routine.cron?.let { "일정 · $it" } ?: "수동 · 대기"
-                Text(
-                    nextRunText,
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = tokens.fg3,
-                )
-            }
-            StatusPill(routine.statusLabelKo, routine.statusTone)
-        }
-        if (showControls) {
-            SecondaryActionButton(
-                label = if (routine.paused) "다시 켜기" else "일시 멈춤",
-                onClick = onToggle,
-                enabled = canToggle && !isBusy,
-                modifier = Modifier.fillMaxWidth(),
-            )
-        }
     }
 }
 

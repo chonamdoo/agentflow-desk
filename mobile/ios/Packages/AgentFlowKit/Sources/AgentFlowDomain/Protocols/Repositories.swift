@@ -82,6 +82,12 @@ public protocol BotRepository: Sendable {
     func resolveBrowserWall(botId: String, action: String, runId: String?) async throws
     func toggleBotState(botId: String, active: Bool) async throws -> BotSummary
     func toggleBotRoutine(botId: String, routineId: String, paused: Bool) async throws -> BotRoutineSummary
+    func fetchScheduleCalendar(tzOffsetMinutes: Int) async throws -> ScheduleCalendarSnapshot
+    func parseNaturalLanguageSchedule(text: String, tzOffsetMinutes: Int) async throws -> ParsedScheduleDraft
+    func createBotRoutine(botId: String, spec: RoutineWriteSpec) async throws -> BotRoutineSummary
+    func updateBotRoutine(botId: String, routineId: String, spec: RoutineWriteSpec) async throws -> BotRoutineSummary
+    func deleteBotRoutine(botId: String, routineId: String) async throws
+    func runBotRoutineNow(botId: String, routineId: String) async throws -> String
     func fetchWorkflowRuns(botId: String?) async throws -> [WorkflowRunSummary]
     func fetchWorkflowHandoffs(runId: String) async throws -> [WorkflowHandoffSummary]
     func completeWorkflowHandoff(
@@ -188,6 +194,30 @@ public extension BotRepository {
 
     func toggleBotRoutine(botId: String, routineId: String, paused: Bool) async throws -> BotRoutineSummary {
         throw DomainError.serverRefused(code: "mobile_readonly", message: "보기 전용으로 연결된 기기에서는 스케줄을 바꿀 수 없습니다.")
+    }
+
+    func fetchScheduleCalendar(tzOffsetMinutes: Int) async throws -> ScheduleCalendarSnapshot {
+        ScheduleCalendarSnapshot(timezone: "Asia/Seoul", routines: [], upcoming: [])
+    }
+
+    func parseNaturalLanguageSchedule(text: String, tzOffsetMinutes: Int) async throws -> ParsedScheduleDraft {
+        throw DomainError.serverRefused(code: "not_supported", message: "스케줄 해석 기능을 지원하지 않습니다.")
+    }
+
+    func createBotRoutine(botId: String, spec: RoutineWriteSpec) async throws -> BotRoutineSummary {
+        throw DomainError.serverRefused(code: "mobile_readonly", message: "보기 전용으로 연결된 기기에서는 스케줄을 만들 수 없습니다.")
+    }
+
+    func updateBotRoutine(botId: String, routineId: String, spec: RoutineWriteSpec) async throws -> BotRoutineSummary {
+        throw DomainError.serverRefused(code: "mobile_readonly", message: "보기 전용으로 연결된 기기에서는 스케줄을 수정할 수 없습니다.")
+    }
+
+    func deleteBotRoutine(botId: String, routineId: String) async throws {
+        throw DomainError.serverRefused(code: "mobile_readonly", message: "보기 전용으로 연결된 기기에서는 스케줄을 삭제할 수 없습니다.")
+    }
+
+    func runBotRoutineNow(botId: String, routineId: String) async throws -> String {
+        throw DomainError.serverRefused(code: "mobile_readonly", message: "보기 전용으로 연결된 기기에서는 스케줄을 실행할 수 없습니다.")
     }
 
     func fetchWorkflowRuns(botId: String?) async throws -> [WorkflowRunSummary] {

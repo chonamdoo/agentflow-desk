@@ -1395,7 +1395,8 @@ impl DeskDb {
             let mut stmt = conn.prepare(
                 "SELECT c.watch_id, c.bot_id, COALESCE(b.display_name, c.bot_id), b.avatar_seed, \
                  COALESCE(b.role, ''), c.routine_id, c.watermark_json, c.watch_disabled, \
-                 c.updated_at, COALESCE(s.state, CASE WHEN c.watch_disabled = 1 THEN 'paused' ELSE 'enabled' END) \
+                 c.updated_at, COALESCE(s.state, CASE WHEN c.watch_disabled = 1 THEN 'paused' ELSE 'enabled' END), \
+                 (SELECT value FROM desk_flags WHERE key = 'bot_exec_mode:' || c.bot_id) \
                  FROM bot_watch_cursors c \
                  INNER JOIN bots b ON b.bot_id = c.bot_id \
                  LEFT JOIN trigger_routine_state s ON s.routine_id = c.routine_id \
@@ -1409,6 +1410,8 @@ impl DeskDb {
                     let meta = wm.get("routineMeta").cloned().unwrap_or_else(|| json!({}));
                     let disabled = r.get::<_, i64>(7)? != 0;
                     let state: String = r.get(9)?;
+                    let bot_exec_mode = bot_execution_mode(r.get::<_, Option<String>>(10)?.as_deref());
+                    let deep_drill = resolve_effective_routine_deep_drill(&meta, bot_exec_mode);
                     Ok(json!({
                         "watchId": r.get::<_, String>(0)?,
                         "botId": r.get::<_, String>(1)?,
@@ -1419,6 +1422,8 @@ impl DeskDb {
                         "state": state,
                         "paused": disabled || state == "paused",
                         "watchDisabled": disabled,
+                        "botExecutionMode": bot_exec_mode,
+                        "deepDrill": deep_drill,
                         "meta": meta,
                         "updatedAt": r.get::<_, i64>(8)?
                     }))
@@ -2348,7 +2353,18 @@ fn collect_mcp_entries_from_json(
     }
 }
 
+fn resolve_effective_routine_deep_drill(meta: &Value, bot_exec_mode: &str) -> bool {
+    if let Some(explicit) = meta.get("deepDrill").and_then(Value::as_bool) {
+        return explicit;
+    }
+    if let Some(mode) = meta.get("executionMode").and_then(Value::as_str) {
+        return mode.eq_ignore_ascii_case(REWRITE_AND_EXECUTE);
+    }
+    bot_exec_mode == REWRITE_AND_EXECUTE
+}
+
 fn list_bot_routines_on_conn(conn: &Connection, bot_id: &str) -> Result<Vec<Value>, DbError> {
+    let bot_exec_mode = bot_execution_mode(bot_flag_on_conn(conn, "bot_exec_mode", bot_id)?.as_deref());
     let mut stmt = conn.prepare(
         "SELECT c.watch_id, c.bot_id, c.routine_id, c.watermark_json, c.watch_disabled, \
          c.updated_at, COALESCE(s.state, CASE WHEN c.watch_disabled = 1 THEN 'paused' ELSE 'enabled' END) \
@@ -2392,6 +2408,8 @@ fn list_bot_routines_on_conn(conn: &Connection, bot_id: &str) -> Result<Vec<Valu
                     "skillIds",
                     "workflowId",
                     "triggerKind",
+                    "deepDrill",
+                    "executionMode",
                 ] {
                     if let Some(val) = meta_obj.get(key) {
                         obj.insert(key.to_string(), val.clone());
@@ -2409,6 +2427,10 @@ fn list_bot_routines_on_conn(conn: &Connection, bot_id: &str) -> Result<Vec<Valu
                     }
                 }
             }
+            let effective_deep_drill =
+                resolve_effective_routine_deep_drill(&meta, bot_exec_mode);
+            obj.insert("deepDrill".to_string(), json!(effective_deep_drill));
+            obj.insert("botExecutionMode".to_string(), json!(bot_exec_mode));
             Ok(Value::Object(obj))
         })?
         .collect::<Result<Vec<_>, _>>()?;

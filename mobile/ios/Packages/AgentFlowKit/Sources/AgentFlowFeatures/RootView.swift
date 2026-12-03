@@ -95,6 +95,9 @@ public struct RootView: View {
                             onOpenRoom: { room in
                                 router.botsPath.append(.roomDetail(roomId: room.id, roomName: room.name))
                             },
+                            onOpenSchedules: {
+                                router.botsPath.append(.schedules)
+                            },
                             onOpenCatalog: {
                                 router.botsPath.append(.botCatalog)
                             },
@@ -374,6 +377,9 @@ public struct RootView: View {
                 onToggleRoutine: { routineId, paused in
                     stores.bots.send(.toggleRoutine(botId: botId, routineId: routineId, paused: paused))
                 },
+                onOpenSchedules: {
+                    router.push(.schedules)
+                },
                 onCompleteHandoff: { wfRunId, handoffId, decision, reason in
                     stores.bots.send(.completeWorkflowHandoff(runId: wfRunId, handoffId: handoffId, decision: decision, reason: reason))
                 },
@@ -436,6 +442,18 @@ public struct RootView: View {
                 estopActive: stores.halt.state.estop.active,
                 onDeleteBot: { botId in
                     stores.bots.send(.deleteBot(botId: botId))
+                }
+            )
+        case .schedules:
+            SchedulesView(
+                botRepo: stores.botRepo,
+                bots: stores.bots.state.bots,
+                sessionScope: stores.connection.state.activeProfile?.scope,
+                estopActive: stores.halt.state.estop.active,
+                hostMode: stores.hostMode.state.status?.mode,
+                onOpenBot: { bot in
+                    stores.bots.send(.selectBot(bot.id))
+                    router.push(.botThread(botId: bot.id, botName: bot.displayName, runId: bot.activeRunId))
                 }
             )
         case .healthStudio:

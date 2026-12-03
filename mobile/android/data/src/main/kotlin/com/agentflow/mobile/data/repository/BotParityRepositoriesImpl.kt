@@ -10,13 +10,19 @@ import com.agentflow.mobile.core.model.BotTemplateSummary
 import com.agentflow.mobile.core.model.BoundedPaging
 import com.agentflow.mobile.core.model.ConnectorHealthSummary
 import com.agentflow.mobile.core.model.MobileScope
+import com.agentflow.mobile.core.model.ParsedScheduleDraft
+import com.agentflow.mobile.core.model.RoutineWriteSpec
+import com.agentflow.mobile.core.model.ScheduleCalendarSnapshot
 import com.agentflow.mobile.core.model.WorkflowRunStatus
 import com.agentflow.mobile.core.model.WorkflowRunSummary
 import com.agentflow.mobile.core.network.api.AgentFlowApiService
 import com.agentflow.mobile.core.network.dto.CompleteWorkflowHandoffRequestDto
+import com.agentflow.mobile.core.network.dto.CreateBotRoutineRequestDto
+import com.agentflow.mobile.core.network.dto.ParseScheduleRequestDto
 import com.agentflow.mobile.core.network.dto.PatchBotRequestDto
 import com.agentflow.mobile.core.network.dto.PatchBotRoutineRequestDto
 import com.agentflow.mobile.core.network.dto.ResolveBrowserWallRequestDto
+import com.agentflow.mobile.core.network.dto.RunBotRoutineRequestDto
 import com.agentflow.mobile.data.mapper.DeskMappers
 import com.agentflow.mobile.domain.repository.BotBrowserRepository
 import com.agentflow.mobile.domain.repository.BotOperationsRepository
@@ -301,6 +307,178 @@ class BotOperationsRepositoryImpl @Inject constructor(
             )
         }
     }
+
+    override suspend fun loadScheduleCalendar(tzOffsetMinutes: Int): Result<ScheduleCalendarSnapshot> =
+        runCatching {
+            hostRepository.requireConnectedHost()
+            val response = api.getScheduleCalendar(tzOffsetMinutes = tzOffsetMinutes)
+            if (response.code() == 401) throw UnauthorizedSessionException()
+            val body = response.body()
+            if (!response.isSuccessful || body == null) {
+                val err = parseApiError(response.errorBody()?.string())
+                throw IllegalStateException(
+                    mapMutationError(response.code(), err?.code, err?.message, "스케줄 목록을 불러오지 못했습니다"),
+                )
+            }
+            DeskMappers.mapScheduleCalendar(body)
+        }
+
+    override suspend fun parseNaturalLanguageSchedule(
+        text: String,
+        tzOffsetMinutes: Int,
+    ): Result<ParsedScheduleDraft> = runCatching {
+        hostRepository.requireMutableMobileScope()
+        val trimmed = text.trim()
+        require(trimmed.isNotEmpty()) { "스케줄 내용을 입력해 주세요" }
+        val response = api.parseSchedule(
+            ParseScheduleRequestDto(text = trimmed, tzOffsetMinutes = tzOffsetMinutes),
+        )
+        if (response.code() == 401) throw UnauthorizedSessionException()
+        val body = response.body()
+        if (!response.isSuccessful || body == null) {
+            val err = parseApiError(response.errorBody()?.string())
+            throw IllegalStateException(
+                mapMutationError(response.code(), err?.code, err?.message, "스케줄 문장을 해석하지 못했습니다"),
+            )
+        }
+        DeskMappers.mapParsedSchedule(body)
+    }
+
+    override suspend fun createRoutine(
+        botId: String,
+        spec: RoutineWriteSpec,
+    ): Result<BotRoutineSummary> = runCatching {
+        hostRepository.requireMutableMobileScope()
+        val response = api.createBotRoutine(
+            botId = botId,
+            request = CreateBotRoutineRequestDto(
+                title = spec.title.trim(),
+                promptMd = spec.promptMd.trim(),
+                scheduleMode = spec.scheduleMode,
+                timeOfDay = spec.timeOfDay?.takeIf { it.isNotBlank() },
+                daysOfWeek = spec.daysOfWeek?.takeIf { it.isNotEmpty() },
+                dayOfMonth = spec.dayOfMonth,
+                cron = spec.cron?.takeIf { it.isNotBlank() },
+                timezone = spec.timezone.ifBlank { "Asia/Seoul" },
+                deepDrill = spec.deepDrill,
+                paused = spec.paused,
+            ),
+        )
+        if (response.code() == 401) throw UnauthorizedSessionException()
+        val body = response.body()
+        if (!response.isSuccessful || body == null) {
+            val err = parseApiError(response.errorBody()?.string())
+            throw IllegalStateException(
+                mapMutationError(response.code(), err?.code, err?.message, "스케줄을 만들지 못했습니다"),
+            )
+        }
+        body.routine?.let { DeskMappers.mapBotRoutine(it, botId) } ?: BotRoutineSummary(
+            routineId = body.routineId,
+            botId = body.botId.ifBlank { botId },
+            title = spec.title.trim(),
+            promptMd = spec.promptMd.trim(),
+            scheduleMode = spec.scheduleMode,
+            timeOfDay = spec.timeOfDay,
+            cron = spec.cron,
+            timezone = spec.timezone,
+            deepDrill = spec.deepDrill,
+            paused = spec.paused,
+            state = if (spec.paused) "paused" else "enabled",
+        )
+    }
+
+    override suspend fun updateRoutine(
+        botId: String,
+        routineId: String,
+        spec: RoutineWriteSpec,
+    ): Result<BotRoutineSummary> = runCatching {
+        hostRepository.requireMutableMobileScope()
+        val response = api.patchBotRoutine(
+            botId = botId,
+            routineId = routineId,
+            request = PatchBotRoutineRequestDto(
+                paused = spec.paused,
+                title = spec.title.trim(),
+                promptMd = spec.promptMd.trim(),
+                scheduleMode = spec.scheduleMode,
+                timeOfDay = spec.timeOfDay?.takeIf { it.isNotBlank() },
+                daysOfWeek = spec.daysOfWeek?.takeIf { it.isNotEmpty() },
+                dayOfMonth = spec.dayOfMonth,
+                cron = spec.cron?.takeIf { it.isNotBlank() },
+                timezone = spec.timezone.ifBlank { "Asia/Seoul" },
+                deepDrill = spec.deepDrill,
+            ),
+        )
+        if (response.code() == 401) throw UnauthorizedSessionException()
+        val body = response.body()
+        if (!response.isSuccessful || body == null) {
+            val err = parseApiError(response.errorBody()?.string())
+            throw IllegalStateException(
+                mapMutationError(response.code(), err?.code, err?.message, "스케줄을 수정하지 못했습니다"),
+            )
+        }
+        body.routine?.let { DeskMappers.mapBotRoutine(it, botId) } ?: BotRoutineSummary(
+            routineId = body.routineId.ifBlank { routineId },
+            botId = body.botId.ifBlank { botId },
+            title = spec.title.trim(),
+            promptMd = spec.promptMd.trim(),
+            scheduleMode = spec.scheduleMode,
+            timeOfDay = spec.timeOfDay,
+            cron = spec.cron,
+            timezone = spec.timezone,
+            deepDrill = spec.deepDrill,
+            paused = body.paused,
+            state = body.state.ifBlank { if (body.paused) "paused" else "enabled" },
+        )
+    }
+
+    override suspend fun deleteRoutine(botId: String, routineId: String): Result<Unit> = runCatching {
+        hostRepository.requireMutableMobileScope()
+        val response = api.deleteBotRoutine(botId = botId, routineId = routineId)
+        if (response.code() == 401) throw UnauthorizedSessionException()
+        if (!response.isSuccessful) {
+            val err = parseApiError(response.errorBody()?.string())
+            throw IllegalStateException(
+                mapMutationError(response.code(), err?.code, err?.message, "스케줄을 삭제하지 못했습니다"),
+            )
+        }
+    }
+
+    override suspend fun runRoutineNow(botId: String, routineId: String): Result<String> = runCatching {
+        hostRepository.requireMutableMobileScope()
+        val response = api.runBotRoutine(
+            botId = botId,
+            routineId = routineId,
+            request = RunBotRoutineRequestDto(),
+        )
+        if (response.code() == 401) throw UnauthorizedSessionException()
+        val body = response.body()
+        if (!response.isSuccessful || body == null) {
+            val err = parseApiError(response.errorBody()?.string())
+            throw IllegalStateException(
+                mapMutationError(response.code(), err?.code, err?.message, "스케줄을 지금 실행하지 못했습니다"),
+            )
+        }
+        body.runId
+    }
+
+    override suspend fun setBotExecutionMode(botId: String, executionMode: String): Result<BotSummary> =
+        runCatching {
+            hostRepository.requireMutableMobileScope()
+            val response = api.patchBot(
+                botId = botId,
+                request = PatchBotRequestDto(executionMode = executionMode),
+            )
+            if (response.code() == 401) throw UnauthorizedSessionException()
+            val botDto = response.body()?.bot
+            if (!response.isSuccessful || botDto == null) {
+                val err = parseApiError(response.errorBody()?.string())
+                throw IllegalStateException(
+                    mapMutationError(response.code(), err?.code, err?.message, "실행 모드를 변경하지 못했습니다"),
+                )
+            }
+            DeskMappers.mapBot(botDto)
+        }
 
     private fun mapMutationError(
         httpCode: Int,

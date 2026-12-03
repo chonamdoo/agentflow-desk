@@ -49,7 +49,7 @@ public final class AppStores {
     private let biometrics: any BiometricAuthenticator
     private let signer: any BiometricSigner
     let composerModelRepository: any ComposerModelRepository
-    private let botRepo: any BotRepository
+    let botRepo: any BotRepository
     private let evidenceRepo: any EvidenceRepository
     private let pushRepo: any PushRegistrationRepository
     private let qaRepo: any QaRepository

@@ -45,8 +45,16 @@ import com.agentflow.mobile.core.network.dto.IssueBotTicketRequestDto
 import com.agentflow.mobile.core.network.dto.IssueBotTicketResponseDto
 import com.agentflow.mobile.core.network.dto.PatchBotRequestDto
 import com.agentflow.mobile.core.network.dto.PatchBotResponseDto
+import com.agentflow.mobile.core.network.dto.CreateBotRoutineRequestDto
+import com.agentflow.mobile.core.network.dto.CreateBotRoutineResponseDto
+import com.agentflow.mobile.core.network.dto.DeleteBotRoutineResponseDto
+import com.agentflow.mobile.core.network.dto.ParseScheduleRequestDto
+import com.agentflow.mobile.core.network.dto.ParseScheduleResponseDto
 import com.agentflow.mobile.core.network.dto.PatchBotRoutineRequestDto
 import com.agentflow.mobile.core.network.dto.PatchBotRoutineResponseDto
+import com.agentflow.mobile.core.network.dto.RunBotRoutineRequestDto
+import com.agentflow.mobile.core.network.dto.RunBotRoutineResponseDto
+import com.agentflow.mobile.core.network.dto.ScheduleCalendarResponseDto
 import com.agentflow.mobile.core.network.dto.PatchRoomRequestDto
 import com.agentflow.mobile.core.network.dto.ResolveBrowserWallRequestDto
 import com.agentflow.mobile.core.network.dto.ResolveBrowserWallResponseDto
@@ -162,7 +170,12 @@ open class StubApiService : AgentFlowApiService {
     override suspend fun getBotDetail(botId: String): Response<BotDetailResponseDto> = unused()
     override suspend fun patchBot(botId: String, request: PatchBotRequestDto): Response<PatchBotResponseDto> = unused()
     override suspend fun deleteBot(botId: String): Response<DeleteBotResponseDto> = unused()
+    override suspend fun getScheduleCalendar(tzOffsetMinutes: Int, upcomingLimit: Int): Response<ScheduleCalendarResponseDto> = unused()
+    override suspend fun parseSchedule(request: ParseScheduleRequestDto): Response<ParseScheduleResponseDto> = unused()
+    override suspend fun createBotRoutine(botId: String, request: CreateBotRoutineRequestDto): Response<CreateBotRoutineResponseDto> = unused()
     override suspend fun patchBotRoutine(botId: String, routineId: String, request: PatchBotRoutineRequestDto): Response<PatchBotRoutineResponseDto> = unused()
+    override suspend fun deleteBotRoutine(botId: String, routineId: String): Response<DeleteBotRoutineResponseDto> = unused()
+    override suspend fun runBotRoutine(botId: String, routineId: String, request: RunBotRoutineRequestDto): Response<RunBotRoutineResponseDto> = unused()
     override suspend fun getBotBrowserScreenshot(botId: String, artifactId: String): Response<ResponseBody> = unused()
     override suspend fun resolveBotBrowserWall(botId: String, request: ResolveBrowserWallRequestDto): Response<ResolveBrowserWallResponseDto> = unused()
     override suspend fun getWorkflowRuns(botId: String?, status: String?, limit: Int?): Response<WorkflowRunsResponseDto> = unused()

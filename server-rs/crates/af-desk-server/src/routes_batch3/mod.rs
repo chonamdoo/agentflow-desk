@@ -339,6 +339,9 @@ pub async fn try_handle_batch3(
     if trimmed == "/schedules/calendar" {
         return crate::schedule::handle_calendar_route(method, ctx).await;
     }
+    if trimmed == "/schedules/parse" {
+        return crate::schedule::handle_parse_schedule_route(method, ctx).await;
+    }
     if (trimmed == "/sessions"
         || trimmed.starts_with("/sessions/")
         || trimmed == "/inbox"
