@@ -76,6 +76,7 @@ mod publish;
 mod reconcile;
 mod recorder;
 mod registry;
+mod remote;
 mod render_cmd;
 mod retro;
 mod review;
@@ -163,13 +164,15 @@ const USAGE: &str = "usage: af --version | af kit assets --list | af boundary --
                      | af stack confirm|set|remove … [--dry-run] | af stack apply [--drop <seq>] [--dry-run] \
                      | af skill attach|detach <name> --node <path> [--composition <id@ver>] [--local] [--dry-run] \
                      | af skill add <path> [<path> …] [--node <path>] [--dry-run] \
-                     | af skill list [--node <path>] [--run <uuidv7>] [--json] | af skill show <name> | af skill check\n\
+                     | af skill list [--node <path>] [--run <uuidv7>] [--json] | af skill show <name> | af skill check \
+                     | af remote add <alias> --ssh <user@host> [--af <abs-path>] | af remote list | af remote remove <alias> \
+                     | af --remote <alias> <verb> [args...]\n\
                      At the project root, spec confirm and spec approve require --run <uuidv7>. \
                      For spec IDs starting with --, put -- <spec-id> after the options.";
 
 /// Every verb of design §6 (and the v1 compatibility verbs): a directory
 /// with one of these names never shadows the command (#200).
-const KNOWN: [&str; 51] = [
+const KNOWN: [&str; 52] = [
     "abort",
     "boundary",
     "cancel",
@@ -196,6 +199,7 @@ const KNOWN: [&str; 51] = [
     "plan",
     "policy",
     "project",
+    "remote",
     "render",
     "replay",
     "resume",
@@ -226,7 +230,7 @@ const KNOWN: [&str; 51] = [
 /// Commands the origin runs itself (packaging r1 §4.2). `host` is the
 /// read-only adapter view (design §8.2): a pure function of its input, like
 /// `boundary`.
-const SELF_HANDLED: [&str; 17] = [
+const SELF_HANDLED: [&str; 18] = [
     "--version",
     "install",
     "uninstall",
@@ -243,6 +247,7 @@ const SELF_HANDLED: [&str; 17] = [
     "reconcile",
     "tools",
     "project",
+    "remote",
     "state-root",
 ];
 
@@ -417,6 +422,7 @@ fn parse(args: &[String]) -> Option<Command> {
         ["help", "uninstall", ..] => Some(Command::Help(af_install::uninstall::USAGE)),
         ["help", "pause", ..] => Some(Command::Help(lifecycle::PAUSE_USAGE)),
         ["help", "resume", ..] => Some(Command::Help(lifecycle::RESUME_USAGE)),
+        ["help", "remote", ..] => Some(Command::Help(remote::USAGE)),
         ["help", ..] => Some(Command::Help(USAGE)),
         ["kit", "assets", "--list"] => Some(Command::KitAssetsList),
         ["composition", "list", "--routing"] => Some(Command::RoutingTable),
@@ -1690,6 +1696,9 @@ fn main() -> ExitCode {
         } else {
             4
         });
+    }
+    if let Some(code) = remote::try_dispatch(&raw_args) {
+        return code;
     }
     let argv0 = raw_args
         .first()

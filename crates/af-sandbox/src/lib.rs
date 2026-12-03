@@ -106,6 +106,8 @@ const KNOWN_DISABLE_DEVICES: &[&str] = &[
     "global_guard",
     "clear_needs_drain",
     "role_gate_hold",
+    "remote_quoting",
+    "remote_principal_check",
 ];
 
 #[cfg(all(any(target_os = "linux", target_os = "macos"), feature = "test-seams"))]

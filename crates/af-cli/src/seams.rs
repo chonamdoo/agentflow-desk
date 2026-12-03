@@ -148,6 +148,8 @@ pub const DISABLE_DEVICES: &[&str] = &[
     "global_guard",
     "clear_needs_drain",
     "role_gate_hold",
+    "remote_quoting",
+    "remote_principal_check",
 ];
 
 #[cfg(feature = "test-seams")]
@@ -804,7 +806,7 @@ mod tests {
         assert_eq!(points.len(), FAULT_POINTS.len());
         assert_eq!(devices.len(), DISABLE_DEVICES.len());
         assert_eq!(points.len(), 76);
-        assert_eq!(devices.len(), 56);
+        assert_eq!(devices.len(), 58);
         assert!(points.contains("hold.drained"));
         assert!(devices.contains("hold_drain"));
         assert!(devices.contains("hold_obligation"));
@@ -857,6 +859,8 @@ mod tests {
         assert!(devices.contains("runtasks_outside"));
         assert!(devices.contains("pause_cancels_tasks"));
         assert!(devices.contains("role_gate_hold"));
+        assert!(devices.contains("remote_quoting"));
+        assert!(devices.contains("remote_principal_check"));
         assert!(!devices.contains("pin_write_guard"));
     }
 
