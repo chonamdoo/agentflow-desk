@@ -7,8 +7,8 @@ use std::time::Duration;
 use af_desk_db::validation::truncate_utf8_chars;
 use af_desk_db::write_usage::CodexCumulativeContext;
 use af_desk_db::{
-    DbError, DeskDb, RecordRateLimitWindowInput, RecordTurnUsageInput, SessionRecord,
-    normalize_autonomy_level, normalize_provider_id, read_settings_json,
+    DbError, DeskDb, RecordRateLimitWindowInput, RecordTurnUsageInput, SessionLatestUsage,
+    SessionRecord, normalize_autonomy_level, normalize_provider_id, read_settings_json,
 };
 use af_redact::redact_sensitive_text_untruncated;
 use af_skill_bundle::auto_resolve::{
@@ -27,8 +27,11 @@ use crate::agent_instructions::{
 use crate::agy_account::{resolve_agy_account_env, resolve_user_home_dir};
 use crate::agy_acp::AcpTurnPlan;
 use crate::bot_chat_runner::{
-    BotChatOrigin, BotChatRuntime, execute_bot_turn, mentions_estopped_bot, prepare_bot_chat_turn,
-    resolve_mentioned_bot,
+    BotChatOrigin, BotChatRuntime, execute_bot_turn, mentions_estopped_bot,
+    model_context_window_for_id, prepare_bot_chat_turn, resolve_mentioned_bot,
+};
+use crate::prompt_compaction::{
+    CompactionMessage, compact_structured_checkpoint, render_handoff_summary_block,
 };
 use crate::providers::agy::{extract_agy_usage_snapshot, parse_agy_captured_output};
 use crate::providers::drivers::{
@@ -66,6 +69,11 @@ const MAX_ERROR_MESSAGE_CHARS: usize = 2000;
 pub(crate) const MAX_HANDOFF_TURNS: usize = 12;
 const MAX_HANDOFF_CHARS: usize = 8_000;
 const HANDOFF_HEADER: &str = "[Previous Conversation Handoff]";
+/// Context token threshold at which PM and orchestrator sessions drop `--resume` and reseed with a structured handoff.
+pub const PM_SESSION_RESEED_TOKEN_THRESHOLD: i64 = 90_000;
+const PM_SESSION_LEGACY_OUTPUT_RESEED_THRESHOLD: i64 = 30_000;
+const SESSION_RESEED_SUMMARY_MAX_BYTES: usize = 4_096;
+const SESSION_RESEED_RECENT_TURNS: usize = 6;
 /// Hard byte cap for buffered provider CLI stdout (1 MiB).
 pub const MAX_CLI_STDOUT_BYTES: usize = 1_048_576;
 /// Hard byte cap for buffered provider CLI stderr (64 KiB).
@@ -529,6 +537,7 @@ fn build_pm_role_prompt(project_name: Option<&str>, clean_cwd: &str) -> String {
          Maintain strict engineering discipline: keep tight scope focus without unrelated refactors, delegate clearly, fail fast on invalid assumptions, and verify edge cases and regressions with tests rather than assuming correctness. \
          Make sensible defaults for routine choices and escalate only owner-level decisions (destructive or irreversible actions, external releases or deploys, credentials or spending, or conflicting priorities). \
          Always respond concisely in the user's language (respond in Korean when addressed in Korean). \
+         Match tool use to the request: for short conversational check-ins, greetings, or acknowledgements that do not ask for file inspection or code changes, reply directly without running exploratory file-read loops; when project status is asked, prefer a single get_project_brief call if available rather than sweeping the filesystem. \
          {AGENTFLOW_TOOL_BOUNDARY_INSTRUCTION} \
          {AGENTFLOW_NAMING_INSTRUCTION}"
     )
@@ -545,6 +554,7 @@ fn build_orchestrator_role_prompt(clean_cwd: &str) -> String {
          Always identify yourself as the AgentFlow Home Orchestrator. \
          Your responsibilities are summarizing cross-project status, routing project-specific requests to the right project PM, coordinating priorities without directly editing project code, and escalating only owner-level cross-project decisions. \
          Always respond concisely in the user's language (respond in Korean when addressed in Korean). \
+         Match tool use to the request: for short conversational check-ins, greetings, or acknowledgements that do not ask for file inspection, reply directly without running exploratory file-read loops; when project status is asked, prefer a single get_project_brief call if available rather than sweeping the filesystem. \
          {AGENTFLOW_TOOL_BOUNDARY_INSTRUCTION} \
          {AGENTFLOW_NAMING_INSTRUCTION}"
     )
@@ -655,9 +665,9 @@ fn prior_conversation_messages<'a>(
     turns: &'a [Value],
     exclude_turn_id: &'a str,
 ) -> impl Iterator<Item = (i64, &'a str, &'static str, &'a str)> {
-    let queued_turn_ids: HashSet<&'a str> = turns
+    let excluded_turn_ids: HashSet<&'a str> = turns
         .iter()
-        .filter(|turn| turn["status"].as_str() == Some("queued"))
+        .filter(|turn| matches!(turn["status"].as_str(), Some("queued" | "failed")))
         .filter_map(|turn| turn["id"].as_str())
         .collect();
     let current_position = items
@@ -669,7 +679,7 @@ fn prior_conversation_messages<'a>(
         let turn_id = record["turnId"].as_str()?;
         let position = record["position"].as_i64()?;
         if turn_id == exclude_turn_id
-            || queued_turn_ids.contains(turn_id)
+            || excluded_turn_ids.contains(turn_id)
             || current_position.is_some_and(|current| position >= current)
         {
             return None;
@@ -696,14 +706,70 @@ pub(crate) fn build_conversation_handoff_context(
     )
 }
 
+pub(crate) fn build_structured_reseed_handoff_context(
+    items: &[Value],
+    turns: &[Value],
+    exclude_turn_id: &str,
+) -> Option<String> {
+    let mut prior_messages: Vec<_> =
+        prior_conversation_messages(items, turns, exclude_turn_id).collect();
+    prior_messages.sort_unstable_by_key(|message| message.0);
+    if prior_messages.is_empty() {
+        return None;
+    }
+
+    let compaction_messages: Vec<CompactionMessage> = prior_messages
+        .iter()
+        .map(|(position, _, speaker, text)| CompactionMessage {
+            seq: *position,
+            role: if *speaker == "User" {
+                "user".to_string()
+            } else {
+                "assistant".to_string()
+            },
+            content: (*text).to_string(),
+            tool_events: Vec::new(),
+        })
+        .collect();
+    let checkpoint = compact_structured_checkpoint(
+        None,
+        &compaction_messages,
+        None,
+        SESSION_RESEED_SUMMARY_MAX_BYTES,
+    );
+    let rendered_summary = checkpoint.render_bounded(SESSION_RESEED_SUMMARY_MAX_BYTES);
+    let summary_block = (!rendered_summary.trim().is_empty())
+        .then(|| render_handoff_summary_block(&[], &rendered_summary));
+    let recent_handoff = format_conversation_handoff_with_limit(
+        prior_messages
+            .into_iter()
+            .rev()
+            .map(|(_, turn_id, speaker, text)| (turn_id, speaker, text)),
+        SESSION_RESEED_RECENT_TURNS,
+    );
+
+    match (summary_block, recent_handoff) {
+        (Some(summary), Some(recent)) => Some(format!("{summary}\n\n{recent}")),
+        (Some(summary), None) => Some(summary),
+        (None, recent) => recent,
+    }
+}
+
 pub(crate) fn format_conversation_handoff<'a, T: Eq + Hash>(
     recent_messages: impl IntoIterator<Item = (T, &'a str, &'a str)>,
+) -> Option<String> {
+    format_conversation_handoff_with_limit(recent_messages, MAX_HANDOFF_TURNS)
+}
+
+fn format_conversation_handoff_with_limit<'a, T: Eq + Hash>(
+    recent_messages: impl IntoIterator<Item = (T, &'a str, &'a str)>,
+    max_turns: usize,
 ) -> Option<String> {
     let mut remaining = MAX_HANDOFF_CHARS - HANDOFF_HEADER.len();
     let mut turns = HashSet::new();
     let mut lines = Vec::new();
     for (turn_id, speaker, text) in recent_messages {
-        if turns.len() == MAX_HANDOFF_TURNS && !turns.contains(&turn_id) {
+        if turns.len() == max_turns && !turns.contains(&turn_id) {
             continue;
         }
         turns.insert(turn_id);
@@ -718,6 +784,131 @@ pub(crate) fn format_conversation_handoff<'a, T: Eq + Hash>(
     }
     lines.reverse();
     Some(format!("{HANDOFF_HEADER}\n{}", lines.join("\n")))
+}
+
+/// Reason a session turn dropped its existing provider `resume_token` to reseed cleanly.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionReseedReason {
+    ContextThresholdExceeded {
+        estimated_tokens: i64,
+        threshold: i64,
+    },
+    PriorTurnFailed {
+        error_code_is_timeout: bool,
+    },
+}
+
+/// Outcome of evaluating whether a session turn should keep `--resume` or reseed cleanly.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionResumeDecision {
+    pub effective_resume_token: Option<String>,
+    pub reseed_reason: Option<SessionReseedReason>,
+    pub use_structured_handoff: bool,
+}
+
+fn is_pm_or_orchestrator_role(role: &str) -> bool {
+    matches!(
+        role.trim().to_ascii_lowercase().as_str(),
+        "pm" | "orchestrator"
+    )
+}
+
+fn pm_session_reseed_threshold(model: Option<&str>) -> i64 {
+    let half_window = model_context_window_for_id(model).max(0) / 2;
+    if half_window > 0 {
+        PM_SESSION_RESEED_TOKEN_THRESHOLD.min(half_window)
+    } else {
+        PM_SESSION_RESEED_TOKEN_THRESHOLD
+    }
+}
+
+/// Evaluates whether a session turn should keep its provider `resume_token` or reseed with a clean structured handoff.
+pub fn evaluate_session_resume_policy(
+    role: &str,
+    model: Option<&str>,
+    incoming_resume_token: Option<&str>,
+    latest_usage: Option<&SessionLatestUsage>,
+    prior_turn_outcome: Option<(&str, Option<&str>)>,
+) -> SessionResumeDecision {
+    let clean_resume = incoming_resume_token
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let prior_failed = prior_turn_outcome.filter(|(status, _)| *status == "failed");
+
+    let Some(token) = clean_resume else {
+        return SessionResumeDecision {
+            effective_resume_token: None,
+            reseed_reason: None,
+            use_structured_handoff: prior_failed.is_some(),
+        };
+    };
+
+    if let Some((_, error_code)) = prior_failed {
+        return SessionResumeDecision {
+            effective_resume_token: None,
+            reseed_reason: Some(SessionReseedReason::PriorTurnFailed {
+                error_code_is_timeout: error_code == Some("turn_timeout"),
+            }),
+            use_structured_handoff: true,
+        };
+    }
+
+    if is_pm_or_orchestrator_role(role)
+        && let Some(usage) = latest_usage
+    {
+        let threshold = pm_session_reseed_threshold(model);
+        let measured = if usage.last_context_tokens > 0 {
+            Some(usage.last_context_tokens)
+        } else if usage.peak_context_tokens > 0 {
+            Some(usage.peak_context_tokens)
+        } else {
+            None
+        };
+        if let Some(tokens) = measured {
+            if tokens >= threshold {
+                return SessionResumeDecision {
+                    effective_resume_token: None,
+                    reseed_reason: Some(SessionReseedReason::ContextThresholdExceeded {
+                        estimated_tokens: tokens,
+                        threshold,
+                    }),
+                    use_structured_handoff: true,
+                };
+            }
+        } else {
+            let legacy_input = usage
+                .input_tokens
+                .saturating_add(usage.cache_read_tokens)
+                .saturating_add(usage.cache_write_tokens);
+            if legacy_input >= threshold {
+                return SessionResumeDecision {
+                    effective_resume_token: None,
+                    reseed_reason: Some(SessionReseedReason::ContextThresholdExceeded {
+                        estimated_tokens: legacy_input,
+                        threshold,
+                    }),
+                    use_structured_handoff: true,
+                };
+            }
+            if usage.output_tokens >= PM_SESSION_LEGACY_OUTPUT_RESEED_THRESHOLD {
+                return SessionResumeDecision {
+                    effective_resume_token: None,
+                    reseed_reason: Some(SessionReseedReason::ContextThresholdExceeded {
+                        estimated_tokens: usage.output_tokens,
+                        threshold: PM_SESSION_LEGACY_OUTPUT_RESEED_THRESHOLD,
+                    }),
+                    use_structured_handoff: true,
+                };
+            }
+        }
+    }
+
+    SessionResumeDecision {
+        effective_resume_token: Some(token),
+        reseed_reason: None,
+        use_structured_handoff: false,
+    }
 }
 
 #[cfg(test)]
@@ -2616,10 +2807,38 @@ async fn resolve_role_prompt_for_session(
         .map(ToString::to_string)
 }
 
+async fn resolve_session_resume_decision(
+    db: &Arc<DeskDb>,
+    session: &SessionRecord,
+    turn_id: &str,
+) -> Result<SessionResumeDecision, DbError> {
+    let sid = session.id.clone();
+    let tid = turn_id.to_string();
+    let role = session.role.clone();
+    let model = session.model.clone();
+    let incoming_token = session.resume_token.clone();
+    run_db(db, move |d| {
+        let latest_usage = d.latest_session_usage_metrics(&sid, Some(&tid))?;
+        let prior_outcome = d.latest_prior_session_turn_outcome(&sid, &tid)?;
+        let prior_ref = prior_outcome
+            .as_ref()
+            .map(|(status, err_code)| (status.as_str(), err_code.as_deref()));
+        Ok(evaluate_session_resume_policy(
+            &role,
+            model.as_deref(),
+            incoming_token.as_deref(),
+            latest_usage.as_ref(),
+            prior_ref,
+        ))
+    })
+    .await
+}
+
 async fn resolve_handoff_context_for_session(
     db: &Arc<DeskDb>,
     session: &SessionRecord,
     turn_id: &str,
+    structured_reseed: bool,
 ) -> Result<Option<String>, DbError> {
     let Ok(official) = SupportedProvider::from_id(&session.provider) else {
         return Ok(None);
@@ -2627,13 +2846,14 @@ async fn resolve_handoff_context_for_session(
     if session.resume_token.is_some() && !official.descriptor().instructions.handoff_on_resume {
         return Ok(None);
     }
-    load_session_handoff_context(db, &session.id, turn_id).await
+    load_session_handoff_context(db, &session.id, turn_id, structured_reseed).await
 }
 
 async fn load_session_handoff_context(
     db: &Arc<DeskDb>,
     session_id: &str,
     turn_id: &str,
+    structured_reseed: bool,
 ) -> Result<Option<String>, DbError> {
     let session_id = session_id.to_string();
     let exclude_turn_id = turn_id.to_string();
@@ -2653,11 +2873,19 @@ async fn load_session_handoff_context(
                 json!({"turnId": record.turn_id, "position": record.position, "item": record.item})
             })
             .collect();
-        Ok(build_conversation_handoff_context(
-            &items,
-            &turns,
-            &exclude_turn_id,
-        ))
+        if structured_reseed {
+            Ok(build_structured_reseed_handoff_context(
+                &items,
+                &turns,
+                &exclude_turn_id,
+            ))
+        } else {
+            Ok(build_conversation_handoff_context(
+                &items,
+                &turns,
+                &exclude_turn_id,
+            ))
+        }
     })
     .await
 }
@@ -3065,7 +3293,7 @@ async fn run_session_bot_handoff(
     task: String,
     cancel: &mut oneshot::Receiver<()>,
 ) -> Result<String, CliTurnError> {
-    let context = load_session_handoff_context(&runtime.db, &turn.session.id, turn.turn_id)
+    let context = load_session_handoff_context(&runtime.db, &turn.session.id, turn.turn_id, false)
         .await
         .map_err(|_| {
             CliTurnError::new("turn_context_failed", "이전 세션 대화를 읽을 수 없습니다.")
@@ -3733,6 +3961,47 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
                 }
             };
 
+        let resume_decision = match resolve_session_resume_decision(&db, &session, &turn_id).await {
+            Ok(decision) => decision,
+            Err(err) => {
+                let session_lock = state.session_lock(&session.id);
+                let _session_guard = session_lock.lock().await;
+                if finish_active_turn_handle(&state, &session.id, &turn_id, &mut cancel_rx) {
+                    return;
+                }
+                fail_turn_and_notify(
+                    &db,
+                    &realtime,
+                    &turn,
+                    "turn_context_failed",
+                    &err.to_string(),
+                    None,
+                    None,
+                )
+                .await;
+                drain_next_queued_turn(&db, &state, &realtime, &data_dir, &session.id).await;
+                return;
+            }
+        };
+        if resume_decision.reseed_reason.is_some() {
+            let sid_clear = session.id.clone();
+            if let Err(err) = run_db(&db, move |d| d.clear_session_resume_token(&sid_clear)).await {
+                eprintln!(
+                    "Failed to clear reseeded session resume_token for {}: {err}",
+                    session.id
+                );
+            }
+            session.resume_token = None;
+        }
+        let turn = SessionTurn {
+            session: &session,
+            thread_id: &thread_id,
+            turn_id: &turn_id,
+            prompt: &prompt,
+            invocation_id: &trace.invocation_id,
+            emit_native_provider_limit: true,
+        };
+
         let prepared_turn =
             prepare_session_turn_context(&db, &data_dir, &session, preferred_cwd, &prompt).await;
         if prepared_turn.persist_loaded_receipt && !prepared_turn.loaded_receipt.is_empty() {
@@ -3753,8 +4022,14 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
         let instructions = prepared_turn.instructions;
         let prefix_sha256 = compute_static_prefix_sha256(instructions.as_deref());
         let effective_prompt = prepared_turn.effective_prompt;
-        let handoff_context =
-            match resolve_handoff_context_for_session(&db, &session, &turn_id).await {
+        let handoff_context = match resolve_handoff_context_for_session(
+            &db,
+            &session,
+            &turn_id,
+            resume_decision.use_structured_handoff,
+        )
+        .await
+        {
                 Ok(context) => context,
                 Err(err) => {
                     let session_lock = state.session_lock(&session.id);

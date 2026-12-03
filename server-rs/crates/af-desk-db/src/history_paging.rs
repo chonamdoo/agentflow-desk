@@ -780,6 +780,70 @@ impl DeskDb {
             Ok(hit.unwrap_or(0).max(0))
         })
     }
+
+    /// Returns the latest recorded `usage_ledger` token metrics for a session, excluding `exclude_turn_id` when provided.
+    pub fn latest_session_usage_metrics(
+        &self,
+        session_id: &str,
+        exclude_turn_id: Option<&str>,
+    ) -> Result<Option<crate::models::SessionLatestUsage>, DbError> {
+        self.with_conn(|conn| {
+            let row = conn
+                .query_row(
+                    "SELECT turn_id,
+                            COALESCE(last_context_tokens, 0),
+                            COALESCE(peak_context_tokens, 0),
+                            COALESCE(input_tokens, 0),
+                            COALESCE(output_tokens, 0),
+                            COALESCE(cache_read_tokens, 0),
+                            COALESCE(cache_write_tokens, 0)
+                     FROM usage_ledger
+                     WHERE session_id = ?1
+                       AND (?2 IS NULL OR turn_id != ?2)
+                     ORDER BY updated_at DESC, ts DESC, rowid DESC
+                     LIMIT 1",
+                    params![session_id, exclude_turn_id],
+                    |r| {
+                        Ok(crate::models::SessionLatestUsage {
+                            turn_id: r.get(0)?,
+                            last_context_tokens: r.get::<_, i64>(1)?.max(0),
+                            peak_context_tokens: r.get::<_, i64>(2)?.max(0),
+                            input_tokens: r.get::<_, i64>(3)?.max(0),
+                            output_tokens: r.get::<_, i64>(4)?.max(0),
+                            cache_read_tokens: r.get::<_, i64>(5)?.max(0),
+                            cache_write_tokens: r.get::<_, i64>(6)?.max(0),
+                        })
+                    },
+                )
+                .optional()?;
+            Ok(row)
+        })
+    }
+
+    /// Returns the `(status, error_code)` of the most recently settled prior turn for a session, excluding `exclude_turn_id` and queued turns.
+    pub fn latest_prior_session_turn_outcome(
+        &self,
+        session_id: &str,
+        exclude_turn_id: &str,
+    ) -> Result<Option<(String, Option<String>)>, DbError> {
+        self.with_conn(|conn| {
+            let row = conn
+                .query_row(
+                    "SELECT status,
+                            CASE WHEN json_valid(error) THEN json_extract(error, '$.code') END
+                     FROM turns
+                     WHERE session_id = ?1
+                       AND id != ?2
+                       AND status != 'queued'
+                     ORDER BY COALESCE(completed_at, started_at) DESC, started_at DESC, rowid DESC
+                     LIMIT 1",
+                    params![session_id, exclude_turn_id],
+                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)),
+                )
+                .optional()?;
+            Ok(row)
+        })
+    }
 }
 
 fn spill_tool_event_object_fields(

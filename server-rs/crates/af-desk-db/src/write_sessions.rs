@@ -1715,6 +1715,7 @@ impl DeskDb {
                      WHERE session_id = ?1 AND id = ?2",
                     params![sid, trid, now, error_json],
                 )?;
+                let clear_resume = i64::from(code == "turn_timeout");
                 tx.execute(
                     "UPDATE sessions SET \
                      status = CASE \
@@ -1723,9 +1724,10 @@ impl DeskDb {
                          WHEN status IN ('running', 'starting', 'queued') THEN 'idle' \
                          ELSE status \
                      END, \
+                     resume_token = CASE WHEN ?3 != 0 THEN NULL ELSE resume_token END, \
                      updated_at = ?2 \
                      WHERE id = ?1",
-                    params![sid, now],
+                    params![sid, now, clear_resume],
                 )?;
                 let updated = get_session_on_conn(tx, &sid)?;
                 append_event_on_conn(
@@ -1766,6 +1768,20 @@ impl DeskDb {
                     "status": updated.status
                 }))
             })
+        })
+    }
+
+    /// Clears a session's stored `resume_token` so the next turn starts a fresh provider thread.
+    pub fn clear_session_resume_token(&self, session_id: &str) -> Result<bool, DbError> {
+        let sid = session_id.to_string();
+        let now = now_iso();
+        self.with_conn(|conn| {
+            let changed = conn.execute(
+                "UPDATE sessions SET resume_token = NULL, updated_at = ?2 \
+                 WHERE id = ?1 AND resume_token IS NOT NULL",
+                params![sid, now],
+            )?;
+            Ok(changed > 0)
         })
     }
 

@@ -1,0 +1,1053 @@
+#![forbid(unsafe_code)]
+
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use af_desk_db::rusqlite::params;
+use af_desk_db::{DeskDb, SessionLatestUsage};
+use af_desk_server::config::{Config, HostMode};
+use af_desk_server::server::{RunningServer, spawn_server};
+use af_desk_server::session_runner::{
+    PM_SESSION_RESEED_TOKEN_THRESHOLD, RolePromptContext, SessionReseedReason,
+    build_role_system_prompt, evaluate_session_resume_policy,
+};
+use bytes::Bytes;
+use http::{Method, Request, StatusCode};
+use http_body_util::{BodyExt, Full};
+use hyper_util::rt::TokioIo;
+use serde_json::{Value, json};
+use tokio::net::TcpStream;
+
+const TOKEN: &str = "pm-perf-display-test-token-0123456789abcdef";
+static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn unique_temp_dir(label: &str) -> PathBuf {
+    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!(
+        "af-pm-perf-{label}-{}-{seq}-{nanos}",
+        std::process::id()
+    ));
+    fs::create_dir_all(&dir).expect("create temp dir");
+    dir
+}
+
+fn migrations_dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../app/apps/server/drizzle")
+}
+
+fn write_executable(path: &Path, body: &str) {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).expect("create parent dirs");
+    }
+    fs::write(path, body).expect("write script");
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).expect("chmod script");
+}
+
+struct TestHarness {
+    root: PathBuf,
+    data_dir: PathBuf,
+    repo_dir: PathBuf,
+    calls_log: PathBuf,
+    server: RunningServer,
+}
+
+impl TestHarness {
+    async fn start(label: &str, script_template: &str) -> Self {
+        let root = unique_temp_dir(label);
+        let lock_home = root.join("lock");
+        let data_dir = root.join("data");
+        let repo_dir = root.join("repo");
+        fs::create_dir_all(&lock_home).expect("lock dir");
+        fs::create_dir_all(&data_dir).expect("data dir");
+        fs::create_dir_all(&repo_dir).expect("repo dir");
+
+        let calls_log = root.join("calls.log");
+        let cli = root.join("fake-claude.sh");
+        let script = script_template.replace("__CALLS_LOG__", &calls_log.display().to_string());
+        write_executable(&cli, &script);
+
+        let server = spawn_server(
+            Config {
+                port: 0,
+                host: "127.0.0.1".to_string(),
+                token: TOKEN.to_string(),
+                allowed_origins: Vec::new(),
+                legacy_upstream: None,
+                shadow_log: None,
+                lock_home,
+                data_dir: Some(data_dir.clone()),
+                web_dir: None,
+                migrations_dir: Some(migrations_dir()),
+                version: "0.7.10-pm-perf-test".to_string(),
+                instance_id: format!("pm-perf-{label}"),
+                attach_port: None,
+                headless_host: true,
+                host_mode: HostMode::Normal,
+                resume_cmd: None,
+            },
+            None,
+        )
+        .await
+        .expect("spawn server");
+        server.set_test_provider_bin(Some(cli));
+
+        Self {
+            root,
+            data_dir,
+            repo_dir,
+            calls_log,
+            server,
+        }
+    }
+
+    fn open_db(&self) -> DeskDb {
+        DeskDb::open(&self.data_dir.join("agentflow.db"), Some(&migrations_dir())).expect("open db")
+    }
+
+    async fn req(&self, method: Method, path: &str, body: Option<Value>) -> (StatusCode, Value) {
+        let port = self.server.port();
+        let stream = TcpStream::connect(("127.0.0.1", port))
+            .await
+            .expect("connect");
+        let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+            .await
+            .expect("handshake");
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        let payload = body
+            .map(|v| serde_json::to_vec(&v).expect("encode json"))
+            .unwrap_or_default();
+        let mut builder = Request::builder()
+            .method(method)
+            .uri(path)
+            .header("host", format!("127.0.0.1:{port}"))
+            .header("authorization", format!("Bearer {TOKEN}"));
+        if !payload.is_empty() {
+            builder = builder.header("content-type", "application/json");
+        }
+        let req = builder
+            .body(Full::new(Bytes::from(payload)))
+            .expect("build request");
+        let resp = sender.send_request(req).await.expect("send request");
+        let status = resp.status();
+        let raw = resp
+            .into_body()
+            .collect()
+            .await
+            .expect("collect body")
+            .to_bytes();
+        let parsed = serde_json::from_slice::<Value>(&raw).unwrap_or(Value::Null);
+        (status, parsed)
+    }
+
+    async fn wait_idle(&self, session_id: &str, min_settled_turns: usize) -> Value {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let (status, detail) = self
+                .req(Method::GET, &format!("/api/sessions/{session_id}"), None)
+                .await;
+            assert_eq!(status, StatusCode::OK, "{detail}");
+            let settled = detail["turns"]
+                .as_array()
+                .map(|turns| {
+                    turns
+                        .iter()
+                        .filter(|t| {
+                            !matches!(
+                                t["status"].as_str(),
+                                Some("running" | "starting" | "queued")
+                            )
+                        })
+                        .count()
+                })
+                .unwrap_or(0);
+            if detail["session"]["status"] == "idle" && settled >= min_settled_turns {
+                return detail;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for session {session_id} idle (last detail: {detail})"
+            );
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+    }
+
+    async fn finish(self) {
+        self.server.shutdown().await;
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+#[tokio::test]
+async fn get_session_detail_returns_position_33_assistant_message_with_file_evidence_and_gaps() {
+    let harness = TestHarness::start(
+        "display-pos33",
+        "#!/bin/sh\necho '{\"type\":\"result\",\"result\":\"ok\",\"session_id\":\"s-1\"}'\n",
+    )
+    .await;
+
+    let db = harness.open_db();
+    let (project, _) = db
+        .create_project(&json!({
+            "name": "PerfProj",
+            "path": harness.repo_dir.display().to_string(),
+        }))
+        .expect("create project");
+    let (session, _) = db
+        .create_session(&json!({
+            "projectId": project.id,
+            "role": "pm",
+            "provider": "claude",
+            "model": "claude-opus-5-5",
+            "cwd": harness.repo_dir.display().to_string(),
+        }))
+        .expect("create session");
+    let thread_id = session.root_thread_id.clone().expect("root thread");
+    let now = "2026-12-03T11:49:41.265127+00:00";
+
+    db.with_conn(|conn| {
+        for idx in 1..=14 {
+            let turn_id = format!("turn-{idx:02}");
+            conn.execute(
+                "INSERT INTO turns (session_id, id, thread_id, status, started_at, completed_at, kind) \
+                 VALUES (?1, ?2, ?3, 'completed', ?4, ?4, 'messages')",
+                params![session.id, turn_id, thread_id, now],
+            )?;
+            let user_pos = (idx * 2 - 1) as i64;
+            let asst_pos = (idx * 2) as i64;
+            let user_id = format!("item-u-{idx:02}");
+            let asst_id = format!("item-a-{idx:02}");
+            let user_json = json!({
+                "id": user_id,
+                "kind": "user_message",
+                "status": "completed",
+                "input": { "text": format!("question-{idx:02}"), "attachments": [] }
+            })
+            .to_string();
+            let asst_json = json!({
+                "id": asst_id,
+                "kind": "assistant_message",
+                "status": "completed",
+                "text": format!("answer-{idx:02}")
+            })
+            .to_string();
+            conn.execute(
+                "INSERT INTO items (session_id, id, thread_id, turn_id, position, kind, status, data, created_at, updated_at) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, 'user_message', 'completed', ?6, ?7, ?7)",
+                params![session.id, user_id, thread_id, turn_id, user_pos, user_json, now],
+            )?;
+            if idx < 14 {
+                conn.execute(
+                    "INSERT INTO items (session_id, id, thread_id, turn_id, position, kind, status, data, created_at, updated_at) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, 'assistant_message', 'completed', ?6, ?7, ?7)",
+                    params![session.id, asst_id, thread_id, turn_id, asst_pos, asst_json, now],
+                )?;
+            }
+        }
+        conn.execute(
+            "INSERT INTO turns (session_id, id, thread_id, status, started_at, completed_at, error, kind) \
+             VALUES (?1, 'turn-timeout-1', ?2, 'failed', '2026-12-02T08:49:30+00:00', '2026-12-02T08:59:30+00:00', ?3, 'messages')",
+            params![
+                session.id,
+                thread_id,
+                json!({"code":"turn_timeout","message":"Turn timed out after 600s","recoverable":true}).to_string()
+            ],
+        )?;
+        conn.execute(
+            "INSERT INTO items (session_id, id, thread_id, turn_id, position, kind, status, data, created_at, updated_at) \
+             VALUES (?1, 'item-err-29', ?2, 'turn-timeout-1', 29, 'error', 'failed', ?3, ?4, ?4)",
+            params![
+                session.id,
+                thread_id,
+                json!({
+                    "id": "item-err-29",
+                    "kind": "error",
+                    "status": "failed",
+                    "error": {"code": "turn_timeout", "message": "Turn timed out after 600s", "recoverable": true}
+                })
+                .to_string(),
+                now
+            ],
+        )?;
+        conn.execute(
+            "INSERT INTO turns (session_id, id, thread_id, status, started_at, completed_at, error, kind) \
+             VALUES (?1, 'turn-timeout-2', ?2, 'failed', '2026-12-02T08:50:50+00:00', '2026-12-02T09:09:30+00:00', ?3, 'messages')",
+            params![
+                session.id,
+                thread_id,
+                json!({"code":"turn_timeout","message":"Turn timed out after 600s","recoverable":true}).to_string()
+            ],
+        )?;
+        conn.execute(
+            "INSERT INTO items (session_id, id, thread_id, turn_id, position, kind, status, data, created_at, updated_at) \
+             VALUES (?1, 'item-u-30', ?2, 'turn-timeout-2', 30, 'user_message', 'completed', ?3, ?4, ?4)",
+            params![
+                session.id,
+                thread_id,
+                json!({"id":"item-u-30","kind":"user_message","status":"completed","input":{"text":"chatbot 참고","attachments":[]}}).to_string(),
+                now
+            ],
+        )?;
+        conn.execute(
+            "INSERT INTO items (session_id, id, thread_id, turn_id, position, kind, status, data, created_at, updated_at) \
+             VALUES (?1, 'item-err-31', ?2, 'turn-timeout-2', 31, 'error', 'failed', ?3, ?4, ?4)",
+            params![
+                session.id,
+                thread_id,
+                json!({"id":"item-err-31","kind":"error","status":"failed","error":{"code":"turn_timeout","message":"Turn timed out after 600s","recoverable":true}}).to_string(),
+                now
+            ],
+        )?;
+        conn.execute(
+            "INSERT INTO turns (session_id, id, thread_id, status, started_at, completed_at, kind) \
+             VALUES (?1, 'turn-final', ?2, 'completed', '2026-12-03T11:48:08+00:00', '2026-12-03T11:49:41+00:00', 'messages')",
+            params![session.id, thread_id],
+        )?;
+        conn.execute(
+            "INSERT INTO items (session_id, id, thread_id, turn_id, position, kind, status, data, created_at, updated_at) \
+             VALUES (?1, 'item-u-32', ?2, 'turn-final', 32, 'user_message', 'completed', ?3, ?4, ?4)",
+            params![
+                session.id,
+                thread_id,
+                json!({"id":"item-u-32","kind":"user_message","status":"completed","input":{"text":"아","attachments":[]}}).to_string(),
+                now
+            ],
+        )?;
+        conn.execute(
+            "INSERT INTO items (session_id, id, thread_id, turn_id, position, kind, status, data, created_at, updated_at) \
+             VALUES (?1, '4628b85a-1c3d-417e-a422-902c72c2bdf2', ?2, 'turn-final', 33, 'assistant_message', 'completed', ?3, ?4, ?4)",
+            params![
+                session.id,
+                thread_id,
+                json!({
+                    "id": "4628b85a-1c3d-417e-a422-902c72c2bdf2",
+                    "kind": "assistant_message",
+                    "status": "completed",
+                    "text": "**아니요, 아직 완료가 아니에요.**",
+                    "fileEvidence": {
+                        "files": [
+                            {
+                                "action": "read",
+                                "patchTruncated": false,
+                                "path": "/repo/MarkdownText.swift",
+                                "state": "read"
+                            }
+                        ],
+                        "truncated": false
+                    }
+                })
+                .to_string(),
+                now
+            ],
+        )?;
+        Ok(())
+    })
+    .expect("seed 32 items with gap at pos 28");
+
+    let (status, detail) = harness
+        .req(Method::GET, &format!("/api/sessions/{}", session.id), None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{detail}");
+    assert_eq!(detail["session"]["status"], "idle");
+    let items = detail["items"].as_array().expect("items array");
+    assert_eq!(items.len(), 32);
+    let pos32 = &items[30];
+    let pos33 = &items[31];
+    assert_eq!(pos32["position"], 32);
+    assert_eq!(pos32["item"]["kind"], "user_message");
+    assert_eq!(pos32["item"]["input"]["text"], "아");
+    assert_eq!(pos33["position"], 33);
+    assert_eq!(pos33["item"]["id"], "4628b85a-1c3d-417e-a422-902c72c2bdf2");
+    assert_eq!(pos33["item"]["kind"], "assistant_message");
+    assert_eq!(pos33["item"]["status"], "completed");
+    assert_eq!(pos33["item"]["text"], "**아니요, 아직 완료가 아니에요.**");
+    assert_eq!(
+        pos33["item"]["fileEvidence"]["files"][0]["path"],
+        "/repo/MarkdownText.swift"
+    );
+
+    harness.finish().await;
+}
+
+#[tokio::test]
+async fn pm_session_auto_reseeds_when_last_context_tokens_reaches_90k_and_resumes_after_fresh_turn() {
+    let script = r#"#!/bin/sh
+set -eu
+LOG="__CALLS_LOG__"
+COUNT=0
+if [ -f "$LOG" ]; then
+  COUNT=$(wc -l < "$LOG" | tr -d ' ')
+fi
+printf '%s\n' "$(printf '%s ' "$@" | tr '\n' ' ')" >> "$LOG"
+if [ "$COUNT" -eq 0 ]; then
+  printf '%s\n' '{"type":"assistant","message":{"id":"msg-1","model":"claude-opus-5-5","usage":{"input_tokens":2,"output_tokens":831,"cache_read_input_tokens":185445,"cache_creation_input_tokens":2053}}}'
+  printf '%s\n' '{"type":"result","subtype":"success","result":"초기 분석을 완료했습니다. 제약조건: 서버 전용 변경만 허용.","session_id":"bloated-claude-tok-1","usage":{"input_tokens":2,"output_tokens":831,"cache_read_input_tokens":185445,"cache_creation_input_tokens":2053}}'
+elif [ "$COUNT" -eq 1 ]; then
+  printf '%s\n' '{"type":"assistant","message":{"id":"msg-2","model":"claude-opus-5-5","usage":{"input_tokens":200,"output_tokens":120,"cache_read_input_tokens":11000,"cache_creation_input_tokens":800}}}'
+  printf '%s\n' '{"type":"result","subtype":"success","result":"네, 무엇을 도와드릴까요?","session_id":"fresh-claude-tok-2","usage":{"input_tokens":200,"output_tokens":120,"cache_read_input_tokens":11000,"cache_creation_input_tokens":800}}'
+else
+  printf '%s\n' '{"type":"assistant","message":{"id":"msg-3","model":"claude-opus-5-5","usage":{"input_tokens":150,"output_tokens":90,"cache_read_input_tokens":12500,"cache_creation_input_tokens":200}}}'
+  printf '%s\n' '{"type":"result","subtype":"success","result":"계속 이어서 진행할게요.","session_id":"fresh-claude-tok-2","usage":{"input_tokens":150,"output_tokens":90,"cache_read_input_tokens":12500,"cache_creation_input_tokens":200}}'
+fi
+"#;
+    let harness = TestHarness::start("reseed-90k", script).await;
+
+    let (st, proj) = harness
+        .req(
+            Method::POST,
+            "/api/projects",
+            Some(json!({
+                "name": "PmReseedProj",
+                "path": harness.repo_dir.display().to_string(),
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{proj}");
+    let project_id = proj["project"]["id"]
+        .as_str()
+        .or_else(|| proj["id"].as_str())
+        .expect("project id")
+        .to_string();
+
+    let (st, created) = harness
+        .req(
+            Method::POST,
+            "/api/sessions",
+            Some(json!({
+                "projectId": project_id,
+                "role": "pm",
+                "provider": "claude",
+                "model": "claude-opus-5-5",
+                "cwd": harness.repo_dir.display().to_string(),
+                "text": "모바일 앱 릴리즈 전에 반드시 서버만 수정해야 해"
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{created}");
+    let sid = created["sessionId"].as_str().expect("sessionId").to_string();
+
+    let d1 = harness.wait_idle(&sid, 1).await;
+    assert_eq!(d1["session"]["resumeToken"], "bloated-claude-tok-1");
+
+    let (st, msg2) = harness
+        .req(
+            Method::POST,
+            &format!("/api/sessions/{sid}/messages"),
+            Some(json!({ "text": "아" })),
+        )
+        .await;
+    assert!(
+        matches!(st, StatusCode::OK | StatusCode::ACCEPTED),
+        "{msg2}"
+    );
+    let d2 = harness.wait_idle(&sid, 2).await;
+    assert_eq!(d2["session"]["resumeToken"], "fresh-claude-tok-2");
+
+    let (st, msg3) = harness
+        .req(
+            Method::POST,
+            &format!("/api/sessions/{sid}/messages"),
+            Some(json!({ "text": "다음 단계 알려줘" })),
+        )
+        .await;
+    assert!(
+        matches!(st, StatusCode::OK | StatusCode::ACCEPTED),
+        "{msg3}"
+    );
+    let _ = harness.wait_idle(&sid, 3).await;
+
+    let log_text = fs::read_to_string(&harness.calls_log).expect("read calls log");
+    let lines: Vec<&str> = log_text.lines().collect();
+    assert_eq!(lines.len(), 3, "{log_text}");
+    assert!(!lines[0].contains("--resume"), "turn 1: {}", lines[0]);
+    assert!(
+        !lines[1].contains("--resume"),
+        "turn 2 must reseed instead of resuming 187.5K context: {}",
+        lines[1]
+    );
+    assert!(
+        !lines[1].contains("bloated-claude-tok-1"),
+        "turn 2 must drop bloated resume token: {}",
+        lines[1]
+    );
+    assert!(
+        lines[1].contains("[Conversation Summary]"),
+        "turn 2 reseed must include structured conversation summary: {}",
+        lines[1]
+    );
+    assert!(
+        lines[1].contains("[Previous Conversation Handoff]"),
+        "turn 2 reseed must include handoff header: {}",
+        lines[1]
+    );
+    assert!(
+        lines[1].contains("반드시 서버만 수정해야 해"),
+        "turn 2 reseed must preserve user constraint: {}",
+        lines[1]
+    );
+    assert!(
+        lines[2].contains("--resume fresh-claude-tok-2"),
+        "turn 3 after low-context reseed must resume fresh session: {}",
+        lines[2]
+    );
+
+    harness.finish().await;
+}
+
+#[tokio::test]
+async fn pm_session_auto_reseeds_on_legacy_zero_last_context_tokens_huge_turn() {
+    let script = r#"#!/bin/sh
+set -eu
+printf '%s\n' "$(printf '%s ' "$@" | tr '\n' ' ')" >> "__CALLS_LOG__"
+printf '%s\n' '{"type":"assistant","message":{"id":"msg-leg","model":"claude-opus-5-5","usage":{"input_tokens":120,"output_tokens":80,"cache_read_input_tokens":9000,"cache_creation_input_tokens":400}}}'
+printf '%s\n' '{"type":"result","subtype":"success","result":"깔끔하게 새 컨텍스트로 답할게요.","session_id":"fresh-after-legacy","usage":{"input_tokens":120,"output_tokens":80,"cache_read_input_tokens":9000,"cache_creation_input_tokens":400}}'
+"#;
+    let harness = TestHarness::start("reseed-legacy", script).await;
+    let db = harness.open_db();
+    let (project, _) = db
+        .create_project(&json!({
+            "name": "LegacyProj",
+            "path": harness.repo_dir.display().to_string(),
+        }))
+        .expect("create project");
+    let (session, _) = db
+        .create_session(&json!({
+            "projectId": project.id,
+            "role": "pm",
+            "provider": "claude",
+            "model": "claude-opus-5-5",
+            "cwd": harness.repo_dir.display().to_string(),
+        }))
+        .expect("create session");
+    let thread_id = session.root_thread_id.clone().expect("root thread");
+    let now = "2026-12-02T09:09:30.645199+00:00";
+
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE sessions SET resume_token = 'legacy-bloated-tok' WHERE id = ?1",
+            params![session.id],
+        )?;
+        conn.execute(
+            "INSERT INTO turns (session_id, id, thread_id, status, started_at, completed_at, kind) \
+             VALUES (?1, 'legacy-turn-1', ?2, 'completed', ?3, ?3, 'messages')",
+            params![session.id, thread_id, now],
+        )?;
+        conn.execute(
+            "INSERT INTO items (session_id, id, thread_id, turn_id, position, kind, status, data, created_at, updated_at) \
+             VALUES (?1, 'legacy-u1', ?2, 'legacy-turn-1', 1, 'user_message', 'completed', ?3, ?4, ?4)",
+            params![
+                session.id,
+                thread_id,
+                json!({"id":"legacy-u1","kind":"user_message","status":"completed","input":{"text":"기존 결정: Android v19 배포 전 검증 필수","attachments":[]}}).to_string(),
+                now
+            ],
+        )?;
+        conn.execute(
+            "INSERT INTO items (session_id, id, thread_id, turn_id, position, kind, status, data, created_at, updated_at) \
+             VALUES (?1, 'legacy-a1', ?2, 'legacy-turn-1', 2, 'assistant_message', 'completed', ?3, ?4, ?4)",
+            params![
+                session.id,
+                thread_id,
+                json!({"id":"legacy-a1","kind":"assistant_message","status":"completed","text":"확인했습니다. 배포 전 검증을 우선합니다."}).to_string(),
+                now
+            ],
+        )?;
+        conn.execute(
+            "INSERT INTO usage_ledger \
+             (session_id, turn_id, thread_id, project_id, provider, model, role, source, \
+              input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens, \
+              ts, updated_at, turn_kind, api_request_count, last_context_tokens, peak_context_tokens) \
+             VALUES (?1, 'legacy-turn-1', ?2, ?3, 'claude', 'claude-opus-5-5', 'pm', 'user', \
+                     316, 70834, 8014566, 361119, 0, ?4, ?4, 'normal', 1, 0, NULL)",
+            params![session.id, thread_id, project.id, now],
+        )?;
+        Ok(())
+    })
+    .expect("seed legacy pre-wave-a bloated usage");
+
+    let (st, resp) = harness
+        .req(
+            Method::POST,
+            &format!("/api/sessions/{}/messages", session.id),
+            Some(json!({ "text": "아" })),
+        )
+        .await;
+    assert!(
+        matches!(st, StatusCode::OK | StatusCode::ACCEPTED),
+        "{resp}"
+    );
+    let detail = harness.wait_idle(&session.id, 2).await;
+    assert_eq!(detail["session"]["resumeToken"], "fresh-after-legacy");
+
+    let log_text = fs::read_to_string(&harness.calls_log).expect("read calls log");
+    let lines: Vec<&str> = log_text.lines().collect();
+    assert_eq!(lines.len(), 1, "{log_text}");
+    assert!(
+        !lines[0].contains("--resume"),
+        "legacy huge turn with last_context_tokens=0 must trigger reseed: {}",
+        lines[0]
+    );
+    assert!(
+        !lines[0].contains("legacy-bloated-tok"),
+        "legacy bloated resume token must not be passed: {}",
+        lines[0]
+    );
+    assert!(
+        lines[0].contains("[Conversation Summary]")
+            && lines[0].contains("Android v19 배포 전 검증 필수"),
+        "legacy reseed must include structured handoff: {}",
+        lines[0]
+    );
+
+    harness.finish().await;
+}
+
+#[tokio::test]
+async fn pm_session_reseeds_cleanly_after_prior_turn_timeout_and_excludes_failed_turn_prompt() {
+    let script = r#"#!/bin/sh
+set -eu
+printf '%s\n' "$(printf '%s ' "$@" | tr '\n' ' ')" >> "__CALLS_LOG__"
+printf '%s\n' '{"type":"assistant","message":{"id":"msg-post-to","model":"claude-opus-5-5","usage":{"input_tokens":80,"output_tokens":40,"cache_read_input_tokens":6000,"cache_creation_input_tokens":300}}}'
+printf '%s\n' '{"type":"result","subtype":"success","result":"네, 말씀하세요!","session_id":"clean-post-timeout-tok","usage":{"input_tokens":80,"output_tokens":40,"cache_read_input_tokens":6000,"cache_creation_input_tokens":300}}'
+"#;
+    let harness = TestHarness::start("reseed-timeout", script).await;
+    let db = harness.open_db();
+    let (project, _) = db
+        .create_project(&json!({
+            "name": "TimeoutProj",
+            "path": harness.repo_dir.display().to_string(),
+        }))
+        .expect("create project");
+    let (session, _) = db
+        .create_session(&json!({
+            "projectId": project.id,
+            "role": "pm",
+            "provider": "claude",
+            "model": "claude-opus-5-5",
+            "cwd": harness.repo_dir.display().to_string(),
+        }))
+        .expect("create session");
+    let thread_id = session.root_thread_id.clone().expect("root thread");
+
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE sessions SET resume_token = 'poisoned-timeout-tok' WHERE id = ?1",
+            params![session.id],
+        )?;
+        conn.execute(
+            "INSERT INTO turns (session_id, id, thread_id, status, started_at, completed_at, kind) \
+             VALUES (?1, 'turn-ok-1', ?2, 'completed', '2026-12-02T08:45:00+00:00', '2026-12-02T08:46:00+00:00', 'messages')",
+            params![session.id, thread_id],
+        )?;
+        conn.execute(
+            "INSERT INTO items (session_id, id, thread_id, turn_id, position, kind, status, data, created_at, updated_at) \
+             VALUES (?1, 'ok-u1', ?2, 'turn-ok-1', 1, 'user_message', 'completed', ?3, '2026-12-02T08:45:00+00:00', '2026-12-02T08:45:00+00:00')",
+            params![
+                session.id,
+                thread_id,
+                json!({"id":"ok-u1","kind":"user_message","status":"completed","input":{"text":"프로젝트 목표는 모바일 안정화","attachments":[]}}).to_string(),
+            ],
+        )?;
+        conn.execute(
+            "INSERT INTO items (session_id, id, thread_id, turn_id, position, kind, status, data, created_at, updated_at) \
+             VALUES (?1, 'ok-a1', ?2, 'turn-ok-1', 2, 'assistant_message', 'completed', ?3, '2026-12-02T08:46:00+00:00', '2026-12-02T08:46:00+00:00')",
+            params![
+                session.id,
+                thread_id,
+                json!({"id":"ok-a1","kind":"assistant_message","status":"completed","text":"네, 모바일 안정화 목표로 진행할게요."}).to_string(),
+            ],
+        )?;
+        conn.execute(
+            "INSERT INTO turns (session_id, id, thread_id, status, started_at, completed_at, error, kind) \
+             VALUES (?1, 'turn-failed-2', ?2, 'failed', '2026-12-02T08:50:50+00:00', '2026-12-02T09:09:30+00:00', ?3, 'messages')",
+            params![
+                session.id,
+                thread_id,
+                json!({"code":"turn_timeout","message":"Turn timed out after 600s","recoverable":true}).to_string(),
+            ],
+        )?;
+        conn.execute(
+            "INSERT INTO items (session_id, id, thread_id, turn_id, position, kind, status, data, created_at, updated_at) \
+             VALUES (?1, 'fail-u2', ?2, 'turn-failed-2', 3, 'user_message', 'completed', ?3, '2026-12-02T08:50:50+00:00', '2026-12-02T08:50:50+00:00')",
+            params![
+                session.id,
+                thread_id,
+                json!({"id":"fail-u2","kind":"user_message","status":"completed","input":{"text":"https://github.com/chonamdoo/chatbot 코드보면 ui표시하는 방식이있어 참고해봐","attachments":[]}}).to_string(),
+            ],
+        )?;
+        conn.execute(
+            "INSERT INTO items (session_id, id, thread_id, turn_id, position, kind, status, data, created_at, updated_at) \
+             VALUES (?1, 'fail-e2', ?2, 'turn-failed-2', 4, 'error', 'failed', ?3, '2026-12-02T09:09:30+00:00', '2026-12-02T09:09:30+00:00')",
+            params![
+                session.id,
+                thread_id,
+                json!({"id":"fail-e2","kind":"error","status":"failed","error":{"code":"turn_timeout","message":"Turn timed out after 600s","recoverable":true}}).to_string(),
+            ],
+        )?;
+        conn.execute(
+            "INSERT INTO usage_ledger \
+             (session_id, turn_id, thread_id, project_id, provider, model, role, source, \
+              input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens, \
+              ts, updated_at, turn_kind, api_request_count, last_context_tokens, peak_context_tokens) \
+             VALUES (?1, 'turn-failed-2', ?2, ?3, 'claude', 'claude-opus-5-5', 'pm', 'user', \
+                     100, 200, 10000, 500, 0, '2026-12-02T09:09:30+00:00', '2026-12-02T09:09:30+00:00', 'normal', 1, 10600, 10600)",
+            params![session.id, thread_id, project.id],
+        )?;
+        Ok(())
+    })
+    .expect("seed completed + timed-out turns");
+
+    let (st, resp) = harness
+        .req(
+            Method::POST,
+            &format!("/api/sessions/{}/messages", session.id),
+            Some(json!({ "text": "아" })),
+        )
+        .await;
+    assert!(
+        matches!(st, StatusCode::OK | StatusCode::ACCEPTED),
+        "{resp}"
+    );
+    let detail = harness.wait_idle(&session.id, 3).await;
+    assert_eq!(detail["session"]["resumeToken"], "clean-post-timeout-tok");
+
+    let log_text = fs::read_to_string(&harness.calls_log).expect("read calls log");
+    let lines: Vec<&str> = log_text.lines().collect();
+    assert_eq!(lines.len(), 1, "{log_text}");
+    assert!(
+        !lines[0].contains("--resume"),
+        "post-timeout turn must NOT resume poisoned thread: {}",
+        lines[0]
+    );
+    assert!(
+        !lines[0].contains("poisoned-timeout-tok"),
+        "poisoned timeout token must not be reused: {}",
+        lines[0]
+    );
+    assert!(
+        lines[0].contains("프로젝트 목표는 모바일 안정화"),
+        "handoff must retain completed turn context: {}",
+        lines[0]
+    );
+    assert!(
+        !lines[0].contains("chonamdoo/chatbot"),
+        "failed/timed-out turn prompt must NOT leak into handoff to hijack new turn: {}",
+        lines[0]
+    );
+
+    let (turn_timeout_sess, _) = db
+        .create_session(&json!({
+            "projectId": project.id,
+            "role": "pm",
+            "provider": "claude",
+            "cwd": harness.repo_dir.display().to_string(),
+        }))
+        .expect("create timeout clear session");
+    let tt_thread = turn_timeout_sess.root_thread_id.clone().expect("tt thread");
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE sessions SET resume_token = 'tok-before-timeout' WHERE id = ?1",
+            params![turn_timeout_sess.id],
+        )?;
+        conn.execute(
+            "INSERT INTO turns (session_id, id, thread_id, status, started_at, kind) \
+             VALUES (?1, 'tt-turn-1', ?2, 'running', '2026-12-03T12:00:00+00:00', 'messages')",
+            params![turn_timeout_sess.id, tt_thread],
+        )?;
+        Ok(())
+    })
+    .expect("seed running turn");
+    db.fail_session_turn(
+        &turn_timeout_sess.id,
+        &tt_thread,
+        "tt-turn-1",
+        "turn_timeout",
+        "Turn timed out after 600s",
+        None,
+    )
+    .expect("fail turn_timeout");
+    let refreshed = db
+        .get_session(&turn_timeout_sess.id)
+        .expect("reload session after timeout");
+    assert_eq!(
+        refreshed.resume_token, None,
+        "fail_session_turn(turn_timeout) must immediately clear poisoned resume_token"
+    );
+
+    harness.finish().await;
+}
+
+#[tokio::test]
+async fn pm_session_preserves_resume_when_context_below_threshold_and_prior_turn_completed() {
+    let script = r#"#!/bin/sh
+set -eu
+LOG="__CALLS_LOG__"
+COUNT=0
+if [ -f "$LOG" ]; then
+  COUNT=$(wc -l < "$LOG" | tr -d ' ')
+fi
+printf '%s\n' "$(printf '%s ' "$@" | tr '\n' ' ')" >> "$LOG"
+if [ "$COUNT" -eq 0 ]; then
+  printf '%s\n' '{"type":"assistant","message":{"id":"msg-small-1","model":"claude-opus-5-5","usage":{"input_tokens":500,"output_tokens":300,"cache_read_input_tokens":34000,"cache_creation_input_tokens":500}}}'
+  printf '%s\n' '{"type":"result","subtype":"success","result":"1차 응답 완료","session_id":"healthy-tok-1","usage":{"input_tokens":500,"output_tokens":300,"cache_read_input_tokens":250000,"cache_creation_input_tokens":500}}'
+else
+  printf '%s\n' '{"type":"assistant","message":{"id":"msg-small-2","model":"claude-opus-5-5","usage":{"input_tokens":400,"output_tokens":200,"cache_read_input_tokens":36000,"cache_creation_input_tokens":300}}}'
+  printf '%s\n' '{"type":"result","subtype":"success","result":"2차 응답 완료","session_id":"healthy-tok-1","usage":{"input_tokens":400,"output_tokens":200,"cache_read_input_tokens":36000,"cache_creation_input_tokens":300}}'
+fi
+"#;
+    let harness = TestHarness::start("keep-healthy-resume", script).await;
+    let (st, proj) = harness
+        .req(
+            Method::POST,
+            "/api/projects",
+            Some(json!({
+                "name": "HealthyProj",
+                "path": harness.repo_dir.display().to_string(),
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{proj}");
+    let project_id = proj["project"]["id"]
+        .as_str()
+        .or_else(|| proj["id"].as_str())
+        .expect("project id")
+        .to_string();
+
+    let (st, created) = harness
+        .req(
+            Method::POST,
+            "/api/sessions",
+            Some(json!({
+                "projectId": project_id,
+                "role": "pm",
+                "provider": "claude",
+                "model": "claude-opus-5-5",
+                "cwd": harness.repo_dir.display().to_string(),
+                "text": "상태 알려줘"
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{created}");
+    let sid = created["sessionId"].as_str().expect("sessionId").to_string();
+    let _ = harness.wait_idle(&sid, 1).await;
+
+    let (st, msg2) = harness
+        .req(
+            Method::POST,
+            &format!("/api/sessions/{sid}/messages"),
+            Some(json!({ "text": "고마워" })),
+        )
+        .await;
+    assert!(
+        matches!(st, StatusCode::OK | StatusCode::ACCEPTED),
+        "{msg2}"
+    );
+    let _ = harness.wait_idle(&sid, 2).await;
+
+    let log_text = fs::read_to_string(&harness.calls_log).expect("read calls log");
+    let lines: Vec<&str> = log_text.lines().collect();
+    assert_eq!(lines.len(), 2, "{log_text}");
+    assert!(
+        lines[1].contains("--resume healthy-tok-1"),
+        "healthy 35K PM session must keep --resume even when cumulative cache_read is 250K: {}",
+        lines[1]
+    );
+
+    harness.finish().await;
+}
+
+#[test]
+fn pm_and_orchestrator_role_prompts_bound_exploratory_loops_and_remain_single_line() {
+    let pm = build_role_system_prompt(&RolePromptContext {
+        role: "pm",
+        project_name: Some("AgentFlow"),
+        cwd: "/work/agentflow",
+    })
+    .expect("pm prompt");
+    let orch = build_role_system_prompt(&RolePromptContext {
+        role: "orchestrator",
+        project_name: None,
+        cwd: "/work/home",
+    })
+    .expect("orch prompt");
+
+    for prompt in [&pm, &orch] {
+        assert!(!prompt.contains('\n'), "role prompt must be single-line");
+        assert!(
+            prompt.contains("get_project_brief"),
+            "role prompt must guide get_project_brief usage: {prompt}"
+        );
+        assert!(
+            prompt.contains("exploratory file-read loops"),
+            "role prompt must discourage unnecessary file-read loops: {prompt}"
+        );
+    }
+}
+
+#[test]
+fn evaluate_session_resume_policy_covers_thresholds_legacy_rows_roles_and_failures() {
+    let below = SessionLatestUsage {
+        turn_id: "t1".to_string(),
+        last_context_tokens: PM_SESSION_RESEED_TOKEN_THRESHOLD - 1,
+        peak_context_tokens: PM_SESSION_RESEED_TOKEN_THRESHOLD - 1,
+        input_tokens: 100,
+        output_tokens: 200,
+        cache_read_tokens: 500_000,
+        cache_write_tokens: 1_000,
+    };
+    let d_below = evaluate_session_resume_policy(
+        "pm",
+        Some("claude-opus-5-5"),
+        Some("tok-1"),
+        Some(&below),
+        Some(("completed", None)),
+    );
+    assert_eq!(d_below.effective_resume_token.as_deref(), Some("tok-1"));
+    assert_eq!(d_below.reseed_reason, None);
+    assert!(!d_below.use_structured_handoff);
+
+    let at_threshold = SessionLatestUsage {
+        last_context_tokens: PM_SESSION_RESEED_TOKEN_THRESHOLD,
+        ..below.clone()
+    };
+    let d_at = evaluate_session_resume_policy(
+        "pm",
+        Some("claude-opus-5-5"),
+        Some("tok-1"),
+        Some(&at_threshold),
+        Some(("completed", None)),
+    );
+    assert_eq!(d_at.effective_resume_token, None);
+    assert_eq!(
+        d_at.reseed_reason,
+        Some(SessionReseedReason::ContextThresholdExceeded {
+            estimated_tokens: 90_000,
+            threshold: 90_000,
+        })
+    );
+    assert!(d_at.use_structured_handoff);
+
+    let d_orch = evaluate_session_resume_policy(
+        "orchestrator",
+        Some("claude-opus-5-5"),
+        Some("tok-orch"),
+        Some(&at_threshold),
+        Some(("completed", None)),
+    );
+    assert_eq!(d_orch.effective_resume_token, None);
+    assert!(d_orch.use_structured_handoff);
+
+    let d_agent = evaluate_session_resume_policy(
+        "agent",
+        Some("claude-opus-5-5"),
+        Some("tok-agent"),
+        Some(&at_threshold),
+        Some(("completed", None)),
+    );
+    assert_eq!(d_agent.effective_resume_token.as_deref(), Some("tok-agent"));
+    assert_eq!(d_agent.reseed_reason, None);
+
+    let d_agent_failed = evaluate_session_resume_policy(
+        "agent",
+        Some("claude-opus-5-5"),
+        Some("tok-agent"),
+        Some(&below),
+        Some(("failed", Some("turn_timeout"))),
+    );
+    assert_eq!(d_agent_failed.effective_resume_token, None);
+    assert_eq!(
+        d_agent_failed.reseed_reason,
+        Some(SessionReseedReason::PriorTurnFailed {
+            error_code_is_timeout: true,
+        })
+    );
+    assert!(d_agent_failed.use_structured_handoff);
+
+    let legacy_small = SessionLatestUsage {
+        turn_id: "t-leg-small".to_string(),
+        last_context_tokens: 0,
+        peak_context_tokens: 0,
+        input_tokens: 500,
+        output_tokens: 1_200,
+        cache_read_tokens: 20_000,
+        cache_write_tokens: 3_000,
+    };
+    let d_leg_small = evaluate_session_resume_policy(
+        "pm",
+        Some("claude-opus-5-5"),
+        Some("tok-leg"),
+        Some(&legacy_small),
+        Some(("completed", None)),
+    );
+    assert_eq!(
+        d_leg_small.effective_resume_token.as_deref(),
+        Some("tok-leg")
+    );
+    assert_eq!(d_leg_small.reseed_reason, None);
+
+    let legacy_huge_output = SessionLatestUsage {
+        turn_id: "t-leg-out".to_string(),
+        last_context_tokens: 0,
+        peak_context_tokens: 0,
+        input_tokens: 100,
+        output_tokens: 35_000,
+        cache_read_tokens: 5_000,
+        cache_write_tokens: 500,
+    };
+    let d_leg_out = evaluate_session_resume_policy(
+        "pm",
+        Some("claude-opus-5-5"),
+        Some("tok-leg"),
+        Some(&legacy_huge_output),
+        Some(("completed", None)),
+    );
+    assert_eq!(d_leg_out.effective_resume_token, None);
+    assert!(matches!(
+        d_leg_out.reseed_reason,
+        Some(SessionReseedReason::ContextThresholdExceeded { .. })
+    ));
+
+    let gpt4o_mid = SessionLatestUsage {
+        turn_id: "t-gpt4o".to_string(),
+        last_context_tokens: 64_000,
+        peak_context_tokens: 64_000,
+        input_tokens: 100,
+        output_tokens: 100,
+        cache_read_tokens: 0,
+        cache_write_tokens: 0,
+    };
+    let d_gpt4o = evaluate_session_resume_policy(
+        "pm",
+        Some("gpt-4o"),
+        Some("tok-gpt"),
+        Some(&gpt4o_mid),
+        Some(("completed", None)),
+    );
+    assert_eq!(d_gpt4o.effective_resume_token, None);
+    assert_eq!(
+        d_gpt4o.reseed_reason,
+        Some(SessionReseedReason::ContextThresholdExceeded {
+            estimated_tokens: 64_000,
+            threshold: 64_000,
+        })
+    );
+
+    let d_no_tok_after_timeout = evaluate_session_resume_policy(
+        "pm",
+        Some("claude-opus-5-5"),
+        None,
+        Some(&below),
+        Some(("failed", Some("turn_timeout"))),
+    );
+    assert_eq!(d_no_tok_after_timeout.effective_resume_token, None);
+    assert_eq!(d_no_tok_after_timeout.reseed_reason, None);
+    assert!(d_no_tok_after_timeout.use_structured_handoff);
+}
