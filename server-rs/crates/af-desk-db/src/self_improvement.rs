@@ -1,4 +1,4 @@
-use af_redact::redact_sensitive_text_untruncated;
+use af_redact::{MarkerStyle, is_sensitive_key, is_sensitive_key_value, redact_spans};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
@@ -27,41 +27,6 @@ const PROMOTION_GATED_STAGES: &[&str] = &[
     "experiment",
     "auto_attached",
     "auto_promote",
-];
-const SECRET_TOKEN_PREFIXES: &[&str] = &[
-    "sk-",
-    "ghp_",
-    "gho_",
-    "ghu_",
-    "ghs_",
-    "ghr_",
-    "github_pat_",
-    "xoxb-",
-    "xoxp-",
-    "xoxa-",
-    "xoxr-",
-    "akia",
-    "asia",
-    "aiza",
-    "glpat-",
-    "npm_",
-    "pypi-",
-    "eyj",
-];
-const SECRET_KEY_NAMES: &[&str] = &[
-    "password",
-    "passwd",
-    "pwd",
-    "secret",
-    "token",
-    "api_key",
-    "apikey",
-    "access_key",
-    "private_key",
-    "authorization",
-    "bearer",
-    "credential",
-    "client_secret",
 ];
 
 pub(crate) fn ensure_self_improvement_schema(conn: &Connection) -> Result<(), DbError> {
@@ -182,71 +147,21 @@ pub fn validate_proposal_status_or_stage(raw: &str) -> Result<&'static str, DbEr
     }
 }
 
-pub fn redact_lesson_secrets(raw: &str) -> String {
-    let base = redact_sensitive_text_untruncated(raw);
-    let mut words: Vec<String> = Vec::new();
-    let tokens: Vec<&str> = base.split_whitespace().collect();
-    let mut idx = 0usize;
-    while idx < tokens.len() {
-        let token = tokens[idx];
-        let lower = token.to_ascii_lowercase();
-        if lower == "bearer" && idx + 1 < tokens.len() {
-            words.push("Bearer [REDACTED]".to_string());
-            idx += 2;
-            continue;
+fn truncate_preserving_redacted_markers(text: &str, max_chars: usize) -> &str {
+    let prefix = truncate_utf8_chars(text, max_chars);
+    if prefix.len() == text.len() {
+        return prefix;
+    }
+    let marker = "[REDACTED]";
+    let cut = prefix.len();
+    let lookback = cut.saturating_sub(marker.len() - 1);
+    for pos in lookback..cut {
+        if text.is_char_boundary(pos) && text[pos..].starts_with(marker) && pos + marker.len() > cut
+        {
+            return &text[..pos];
         }
-        if let Some(redacted_kv) = redact_key_value_token(token) {
-            words.push(redacted_kv);
-            idx += 1;
-            continue;
-        }
-        if looks_like_secret_token(token) {
-            words.push("[REDACTED]".to_string());
-            idx += 1;
-            continue;
-        }
-        words.push(token.to_string());
-        idx += 1;
     }
-    words.join(" ")
-}
-
-fn redact_key_value_token(token: &str) -> Option<String> {
-    let sep = if let Some(pos) = token.find('=') {
-        Some((pos, '='))
-    } else {
-        token.find(':').map(|pos| (pos, ':'))
-    }?;
-    let (pos, ch) = sep;
-    let key = token[..pos].trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-');
-    let val = token[pos + 1..].trim();
-    if key.is_empty() || val.is_empty() {
-        return None;
-    }
-    let key_lower = key.to_ascii_lowercase().replace('-', "_");
-    let is_sensitive = SECRET_KEY_NAMES
-        .iter()
-        .any(|needle| key_lower == *needle || key_lower.ends_with(&format!("_{needle}")));
-    if !is_sensitive {
-        return None;
-    }
-    Some(format!("{}{}[REDACTED]", &token[..pos], ch))
-}
-
-fn looks_like_secret_token(token: &str) -> bool {
-    let stripped =
-        token.trim_matches(|c: char| matches!(c, '"' | '\'' | ',' | ';' | ')' | '(' | '`' | '.'));
-    if stripped.len() < 12 {
-        return false;
-    }
-    let lower = stripped.to_ascii_lowercase();
-    if SECRET_TOKEN_PREFIXES
-        .iter()
-        .any(|prefix| lower.starts_with(prefix))
-    {
-        return true;
-    }
-    stripped.starts_with("-----BEGIN")
+    prefix
 }
 
 fn sanitize_bounded_text(raw: &str, max_chars: usize) -> String {
@@ -254,9 +169,29 @@ fn sanitize_bounded_text(raw: &str, max_chars: usize) -> String {
         .chars()
         .filter(|ch| !ch.is_control() || ch.is_whitespace())
         .collect();
-    let redacted = redact_lesson_secrets(&cleaned);
-    let collapsed = redacted.split_whitespace().collect::<Vec<_>>().join(" ");
-    truncate_utf8_chars(&collapsed, max_chars).trim().to_string()
+    let redacted = redact_spans(&cleaned, MarkerStyle::Static);
+    truncate_preserving_redacted_markers(redacted.as_str().trim(), max_chars)
+        .trim()
+        .to_string()
+}
+
+fn redact_sensitive_payload_value(key: &str, value: &Value) -> Value {
+    match value {
+        Value::Null | Value::Bool(_) => value.clone(),
+        Value::String(s) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                Value::String(String::new())
+            } else if !is_sensitive_key_value(key, trimmed) {
+                Value::String(sanitize_bounded_text(s, MAX_PROPOSAL_PAYLOAD_STRING_CHARS))
+            } else {
+                Value::String(MarkerStyle::Static.format(trimmed))
+            }
+        }
+        Value::Array(items) if items.is_empty() => Value::Array(Vec::new()),
+        Value::Object(map) if map.is_empty() => Value::Object(Map::new()),
+        _ => Value::String(MarkerStyle::Static.format(key)),
+    }
 }
 
 fn sanitize_json_payload(value: &Value, depth: usize) -> Value {
@@ -264,7 +199,9 @@ fn sanitize_json_payload(value: &Value, depth: usize) -> Value {
         return Value::Null;
     }
     match value {
-        Value::String(s) => Value::String(sanitize_bounded_text(s, MAX_PROPOSAL_PAYLOAD_STRING_CHARS)),
+        Value::String(s) => {
+            Value::String(sanitize_bounded_text(s, MAX_PROPOSAL_PAYLOAD_STRING_CHARS))
+        }
         Value::Array(items) => Value::Array(
             items
                 .iter()
@@ -275,7 +212,13 @@ fn sanitize_json_payload(value: &Value, depth: usize) -> Value {
         Value::Object(map) => {
             let mut out = Map::with_capacity(map.len());
             for (k, v) in map {
-                out.insert(k.clone(), sanitize_json_payload(v, depth + 1));
+                let safe_key = sanitize_bounded_text(k, MAX_PROPOSAL_PAYLOAD_STRING_CHARS);
+                let safe_val = if is_sensitive_key(k) {
+                    redact_sensitive_payload_value(k, v)
+                } else {
+                    sanitize_json_payload(v, depth + 1)
+                };
+                out.insert(safe_key, safe_val);
             }
             Value::Object(out)
         }
@@ -761,7 +704,14 @@ impl DeskDb {
                     "UPDATE self_improvement_proposals
                      SET status = ?3, lesson = ?4, remove_when = ?5, updated_at = ?6
                      WHERE project_id = ?1 AND id = ?2",
-                    params![pid, prop_id, next_status, next_lesson, next_remove_when, now],
+                    params![
+                        pid,
+                        prop_id,
+                        next_status,
+                        next_lesson,
+                        next_remove_when,
+                        now
+                    ],
                 )?;
                 append_event_on_conn(
                     tx,
@@ -995,7 +945,13 @@ mod tests {
         assert_eq!(seeded[0]["reviewStatus"], "inconclusive");
 
         let dismissed = db
-            .update_self_improvement_proposal("proj-1", "prop_abc123", Some("dismissed"), None, None)
+            .update_self_improvement_proposal(
+                "proj-1",
+                "prop_abc123",
+                Some("dismissed"),
+                None,
+                None,
+            )
             .expect("dismiss proposal");
         assert_eq!(dismissed["status"], "dismissed");
 
@@ -1102,6 +1058,20 @@ mod tests {
                 })],
             )
             .expect("upsert secret proposal");
+        assert_eq!(upserted[0]["cue"], "When calling Bearer [REDACTED]");
+        assert_eq!(upserted[0]["lesson"], "Avoid api_key=[REDACTED] in logs");
+        assert_eq!(
+            upserted[0]["evidence"],
+            json!(["password=[REDACTED] leaked"])
+        );
+        assert_eq!(
+            upserted[0]["removeWhen"],
+            "Once token=[REDACTED] is rotated"
+        );
+        assert_eq!(
+            upserted[0]["suggestedCommand"],
+            "af skill detach lx-test --token=[REDACTED]"
+        );
         let encoded = serde_json::to_string(&upserted[0]).expect("serialize");
         for secret in [
             "topSecretToken999999",
@@ -1115,6 +1085,27 @@ mod tests {
                 "Persisted proposal must not retain secret '{secret}'"
             );
         }
+        assert!(af_redact::inspect_text_clean(&encoded).is_ok());
+    }
+
+    #[test]
+    fn sanitize_bounded_text_preserves_whitespace_strips_controls_and_protects_markers() {
+        let with_ws = "Line one   spaced\n  Line two\twith Bearer topSecretToken999999";
+        let redacted = sanitize_bounded_text(with_ws, 200);
+        assert_eq!(
+            redacted,
+            "Line one   spaced\n  Line two\twith Bearer [REDACTED]"
+        );
+
+        let with_ctrl = "Use\x07 key=sk-\x001234567890abcdef123456 safely";
+        let ctrl_redacted = sanitize_bounded_text(with_ctrl, 200);
+        assert_eq!(ctrl_redacted, "Use key=[REDACTED] safely");
+        assert!(af_redact::inspect_text_clean(&ctrl_redacted).is_ok());
+
+        let boundary_raw = format!("{} password=mySecretValue12345", "a".repeat(20));
+        let boundary_out = sanitize_bounded_text(&boundary_raw, 35);
+        assert_eq!(boundary_out, format!("{} password=", "a".repeat(20)));
+        assert!(af_redact::inspect_text_clean(&boundary_out).is_ok());
     }
 
     #[test]
@@ -1129,7 +1120,11 @@ mod tests {
         assert!(!saved_text.contains("superSecretToken123456"));
         assert!(!saved_text.contains("sk-1234567890abcdef123456"));
         assert!(!saved_text.contains("myPassWord99"));
-        assert!(saved_text.contains("[REDACTED"));
+        assert_eq!(
+            saved_text,
+            "Use Bearer [REDACTED] and api_key=[REDACTED] with password=[REDACTED] when testing auth"
+        );
+        assert!(af_redact::inspect_text_clean(saved_text).is_ok());
 
         let factory_count: i64 = db
             .with_conn(|conn| {
