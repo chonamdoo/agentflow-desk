@@ -98,6 +98,9 @@ public struct RootView: View {
                             onOpenCatalog: {
                                 router.botsPath.append(.botCatalog)
                             },
+                            onOpenHealthStudio: {
+                                router.botsPath.append(.healthStudio)
+                            },
                             onDeleteBot: { botId in
                                 stores.bots.send(.deleteBot(botId: botId))
                             },
@@ -192,6 +195,7 @@ public struct RootView: View {
         }
         .onChange(of: stores.connection.state.activeProfile?.id) { _, nextProfileId in
             stores.orchestrator.send(.resetForConnectionChange)
+            stores.healthStudio.send(.resetForConnectionChange)
             if nextProfileId != nil {
                 stores.orchestrator.send(.load)
             }
@@ -421,6 +425,12 @@ public struct RootView: View {
                     stores.bots.send(.deleteBot(botId: botId))
                 }
             )
+        case .healthStudio:
+            HealthStudioView(
+                store: stores.healthStudio,
+                connection: stores.connection,
+                onPair: { router.isPairingPresented = true }
+            )
         case .qaList:
             QaRequestListView(
                 qa: stores.qa,
@@ -478,6 +488,7 @@ public struct RootView: View {
                 connectors: stores.bots.state.connectors,
                 connectorsError: stores.bots.state.connectorsError,
                 onOpenQa: { router.push(.qaList) },
+                onOpenHealthStudio: { router.push(.healthStudio) },
                 onOpenUsage: { router.push(.usage) },
                 onOpenIncidents: { router.push(.incidents) },
                 onOpenCapabilities: { router.push(.capabilities) },

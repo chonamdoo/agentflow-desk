@@ -1,0 +1,1086 @@
+import AgentFlowDesignSystem
+import AgentFlowDomain
+import SwiftUI
+
+public struct HealthStudioView: View {
+    @Environment(\.colorScheme) private var colorScheme
+    private let store: HealthStudioStore
+    private let connection: ConnectionStore
+    private let onPair: () -> Void
+
+    @State private var draftTitle = ""
+    @State private var draftSummary = ""
+    @State private var draftErrorLog = ""
+    @State private var draftSurface: ReproSurface = .web
+    @State private var draftBaselineRef = HealthStudioConstants.defaultBaselineRef
+    @State private var draftTargetRef = HealthStudioConstants.defaultTargetRef
+    @State private var draftAffectedRoute = ""
+    @State private var draftTargetUrl = ""
+    @State private var draftValidationError: String?
+    @State private var healthDiagnosticsExpanded = false
+
+    public init(
+        store: HealthStudioStore,
+        connection: ConnectionStore,
+        onPair: @escaping () -> Void = {}
+    ) {
+        self.store = store
+        self.connection = connection
+        self.onPair = onPair
+    }
+
+    public var body: some View {
+        let palette = AgentFlowPalette.resolved(for: colorScheme)
+        let state = store.state
+        let isConnected = connection.state.activeProfile != nil
+
+        ScrollView {
+            VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
+                if !isConnected {
+                    EmptyStateCard(
+                        title: "연결된 Desk가 없습니다",
+                        detail: "기기를 연결하면 봇·스킬 건강 지표, 온콜 재현 계획, 힐클라이밍 기록을 확인할 수 있습니다.",
+                        actionTitle: "기기 연결",
+                        action: onPair
+                    )
+                } else {
+                    tabBar(state: state, palette: palette)
+
+                    switch state.activeTab {
+                    case .botHealth:
+                        botHealthSection(state: state, palette: palette)
+                    case .oncallRepro:
+                        oncallReproSection(state: state, palette: palette)
+                    case .hillClimb:
+                        hillClimbSection(state: state, palette: palette)
+                    }
+                }
+            }
+            .padding(.horizontal, AgentFlowSpace.u4)
+            .padding(.top, AgentFlowSpace.u3)
+            .padding(.bottom, AgentFlowLayout.scrollBottomClearance)
+        }
+        .refreshable {
+            if isConnected {
+                store.send(.loadAll)
+            }
+        }
+        .screenBackground(palette)
+        .navigationTitle("봇·스킬 건강 스튜디오")
+        #if os(iOS)
+        .navigationBarTitleDisplayMode(.large)
+        #endif
+        .toolbar {
+            if isConnected {
+                ToolbarItem(placement: .primaryAction) {
+                    Button {
+                        store.send(.loadAll)
+                    } label: {
+                        Image(systemName: "arrow.clockwise")
+                            .font(.system(size: 14, weight: .semibold))
+                    }
+                    .environment(\.isEnabled, !state.isRefreshingAny)
+                    .accessibilityLabel("새로고침")
+                    .accessibilityIdentifier("health-studio-refresh-button")
+                }
+            }
+        }
+        .onAppear {
+            store.send(.updateScope(connection.state.activeProfile?.scope))
+            if isConnected,
+               state.healthSummary == nil,
+               state.reproRuns == nil,
+               state.hillClimbRuns == nil,
+               !state.isRefreshingAny {
+                store.send(.loadAll)
+            }
+        }
+        .onChange(of: state.lastCreatedPlanId) { _, createdId in
+            guard createdId != nil else { return }
+            draftTitle = ""
+            draftSummary = ""
+            draftErrorLog = ""
+            draftAffectedRoute = ""
+            draftTargetUrl = ""
+            draftValidationError = nil
+        }
+        .accessibilityIdentifier("health-studio-screen")
+    }
+
+    private func tabBar(state: HealthStudioState, palette: AgentFlowPalette) -> some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: AgentFlowSpace.u2) {
+                ForEach(HealthStudioTab.allCases) { tab in
+                    let badgeCount: Int? = tab == .oncallRepro
+                        ? state.reproRuns.flatMap { $0.awaitingApproval > 0 ? $0.awaitingApproval : nil }
+                        : nil
+                    FilterChip(
+                        title: tab.labelKo,
+                        count: badgeCount,
+                        isSelected: state.activeTab == tab
+                    ) {
+                        store.send(.selectTab(tab))
+                    }
+                    .accessibilityIdentifier(tab.accessibilityId)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func botHealthSection(state: HealthStudioState, palette: AgentFlowPalette) -> some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: AgentFlowSpace.u2) {
+                ForEach(HealthWindowDays.allCases) { window in
+                    FilterChip(
+                        title: window.labelKo,
+                        isSelected: state.windowDays == window
+                    ) {
+                        store.send(.selectWindow(window))
+                    }
+                    .accessibilityIdentifier(window.accessibilityId)
+                }
+            }
+        }
+
+        if let error = state.healthError {
+            RefusalNoticeBanner(title: "봇·스킬 건강 정보를 불러오지 못했습니다", detail: error)
+                .accessibilityIdentifier("health-studio-health-error")
+        }
+
+        if state.isLoadingHealth && state.healthSummary == nil {
+            loadingCard(title: "건강 지표를 집계하고 있습니다", palette: palette)
+        } else if let summary = state.healthSummary {
+            LazyVGrid(
+                columns: [
+                    GridItem(.flexible(), spacing: AgentFlowSpace.u2),
+                    GridItem(.flexible(), spacing: AgentFlowSpace.u2)
+                ],
+                spacing: AgentFlowSpace.u2
+            ) {
+                kpiCard(
+                    label: "전체 봇",
+                    value: "\(summary.summary.totalBots)",
+                    detail: "최근 \(summary.windowDays)일",
+                    tone: nil,
+                    palette: palette
+                )
+                kpiCard(
+                    label: "정상",
+                    value: "\(summary.summary.healthyBots)",
+                    detail: "쉬는 중 \(summary.summary.idleBots)",
+                    tone: .done,
+                    palette: palette
+                )
+                kpiCard(
+                    label: "주의·실패",
+                    value: "\(summary.summary.attentionBots)",
+                    detail: "주의 \(summary.summary.degradedBots) · 실패 \(summary.summary.failingBots)",
+                    tone: summary.summary.attentionBots > 0 ? .failed : .idle,
+                    palette: palette
+                )
+                kpiCard(
+                    label: "캐시 적중률",
+                    value: HealthStudioFormat.percent(summary.summary.overallCacheHitRatio),
+                    detail: "입력 토큰 기준",
+                    tone: .running,
+                    palette: palette
+                )
+                kpiCard(
+                    label: "추정 비용",
+                    value: HealthStudioFormat.usd(summary.totalEstimatedCostUsd),
+                    detail: "원장 단가 집계",
+                    tone: nil,
+                    palette: palette
+                )
+                kpiCard(
+                    label: "고정 스킬",
+                    value: "\(summary.summary.totalPinnedSkills)",
+                    detail: "기본 번들 \(summary.bundledSkillCount)종",
+                    tone: nil,
+                    palette: palette
+                )
+            }
+
+            if !summary.botsWithFailurePatterns.isEmpty || summary.summary.openOrphanedMessages > 0 {
+                SectionHeading(text: "실패·주의 패턴")
+                VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
+                    if summary.summary.openOrphanedMessages > 0 {
+                        InlineNotice(
+                            tone: .needs,
+                            icon: "exclamationmark.triangle",
+                            title: "미완료 응답 \(summary.summary.openOrphanedMessages)건",
+                            detail: "처리가 끝나지 않은 봇 메시지가 있습니다. 아래 봇별 상태를 확인해 주세요."
+                        )
+                    }
+                    ForEach(summary.botsWithFailurePatterns) { bot in
+                        HStack(spacing: AgentFlowSpace.u2) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(bot.displayName)
+                                    .font(AgentFlowFont.ui.weight(.semibold))
+                                    .foregroundStyle(palette.fg)
+                                Text("실패 \(bot.failedCount)건 · 진행 중 \(bot.openCount)건 · 완료율 \(HealthStudioFormat.percent(bot.successRate))")
+                                    .font(AgentFlowFont.xxs)
+                                    .foregroundStyle(palette.fg3)
+                            }
+                            Spacer(minLength: 0)
+                            StatusPill(text: bot.healthStatus.labelKo, tone: bot.healthStatus.tone)
+                        }
+                        .padding(AgentFlowSpace.u3)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .agentFlowCard()
+                    }
+                }
+                .accessibilityIdentifier("health-studio-failure-patterns")
+            }
+
+            SectionHeading(text: "봇별 실행 건강")
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: AgentFlowSpace.u2) {
+                    ForEach(BotHealthFilter.allCases) { filter in
+                        FilterChip(
+                            title: filter.labelKo,
+                            isSelected: state.botFilter == filter
+                        ) {
+                            store.send(.selectBotFilter(filter))
+                        }
+                        .accessibilityIdentifier("health-studio-bot-filter-\(filter.rawValue)")
+                    }
+                }
+            }
+
+            if state.filteredBots.isEmpty {
+                EmptyStateCard(
+                    title: "선택한 상태의 봇이 없습니다",
+                    detail: "다른 상태 필터를 선택하거나 집계 기간을 넓혀 보세요."
+                )
+            } else {
+                ForEach(state.filteredBots) { bot in
+                    botHealthCard(bot: bot, palette: palette)
+                }
+            }
+
+            SectionHeading(text: "스킬별 배포·건강 현황")
+            if summary.skills.isEmpty {
+                EmptyStateCard(
+                    title: "고정된 스킬이 없습니다",
+                    detail: "봇에 스킬을 연결하면 정상·실패 분포와 번들 포함 여부가 여기에 표시됩니다."
+                )
+            } else {
+                ForEach(summary.skills) { skill in
+                    skillHealthCard(skill: skill, palette: palette)
+                }
+            }
+
+            DisclosureGroup(isExpanded: $healthDiagnosticsExpanded) {
+                KeyValueCard(rows: [
+                    ("스키마", summary.schemaVersion),
+                    ("생성 시각", summary.generatedAt),
+                    ("미완료 메시지", "\(summary.summary.openOrphanedMessages)건")
+                ])
+                .padding(.top, AgentFlowSpace.u2)
+            } label: {
+                Text(UserFacingCopy.diagnosticsSectionTitle)
+                    .font(AgentFlowFont.xxs.weight(.semibold))
+                    .foregroundStyle(palette.fg3)
+            }
+            .tint(palette.fg3)
+            .padding(AgentFlowSpace.u3)
+            .agentFlowCard()
+        } else if state.healthError == nil {
+            EmptyStateCard(
+                title: "표시할 건강 데이터가 없습니다",
+                detail: "최근 실행 기록이 쌓이면 봇 성공률, 캐시 적중률, 비용 추이가 여기에 표시됩니다."
+            )
+        }
+    }
+
+    private func botHealthCard(bot: BotHealthEntry, palette: AgentFlowPalette) -> some View {
+        VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
+            HStack(alignment: .top, spacing: AgentFlowSpace.u2) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(bot.displayName)
+                        .font(AgentFlowFont.ui.weight(.semibold))
+                        .foregroundStyle(palette.fg)
+                        .lineLimit(1)
+                    Text("고정 스킬 \(bot.pinnedSkillCount)개 · 턴 \(bot.usageTurns)회")
+                        .font(AgentFlowFont.xxs)
+                        .foregroundStyle(palette.fg3)
+                }
+                Spacer(minLength: 0)
+                StatusPill(text: bot.healthStatus.labelKo, tone: bot.healthStatus.tone)
+            }
+
+            meterRow(
+                label: "완료율",
+                trailing: "\(HealthStudioFormat.percent(bot.successRate)) (\(bot.doneCount) 완료 · \(bot.failedCount) 실패 · \(bot.openCount) 진행 중)",
+                fraction: bot.successRate ?? 0,
+                tint: palette.color(for: bot.healthStatus.tone),
+                palette: palette
+            )
+
+            meterRow(
+                label: "캐시 적중률",
+                trailing: HealthStudioFormat.percent(bot.cacheHitRatio),
+                fraction: bot.cacheHitRatio ?? 0,
+                tint: palette.running,
+                palette: palette
+            )
+
+            HStack {
+                Text("추정 비용 \(HealthStudioFormat.usd(bot.estimatedCostUsd))")
+                    .font(AgentFlowFont.monoSmall)
+                    .foregroundStyle(palette.fg2)
+                Spacer(minLength: 0)
+                Text("입력 \(HealthStudioFormat.tokenCount(bot.inputTokens)) / 캐시 \(HealthStudioFormat.tokenCount(bot.cacheReadTokens))")
+                    .font(AgentFlowFont.monoSmall)
+                    .foregroundStyle(palette.fg3)
+            }
+        }
+        .padding(AgentFlowSpace.u3)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .agentFlowCard()
+        .accessibilityIdentifier("health-studio-bot-card-\(bot.botId)")
+    }
+
+    private func skillHealthCard(skill: SkillHealthEntry, palette: AgentFlowPalette) -> some View {
+        HStack(alignment: .top, spacing: AgentFlowSpace.u2) {
+            VStack(alignment: .leading, spacing: 4) {
+                AgentFlowWrapLayout(spacing: 6) {
+                    Text(skill.skillId)
+                        .font(AgentFlowFont.monoSmall.weight(.semibold))
+                        .foregroundStyle(palette.fg)
+                    StatusPill(
+                        text: skill.bundledPresent ? "기본 번들" : "로컬 전용",
+                        tone: skill.bundledPresent ? .done : .needs
+                    )
+                }
+                Text("연결 봇 \(skill.pinnedBotCount)개 · 활성 \(skill.activeBots.count)개 · 정상 \(skill.healthyBots)개 · 실패 \(skill.failingBots)개")
+                    .font(AgentFlowFont.xxs)
+                    .foregroundStyle(palette.fg3)
+            }
+            Spacer(minLength: 0)
+            StatusPill(text: skill.statusLabelKo, tone: skill.statusTone)
+        }
+        .padding(AgentFlowSpace.u3)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .agentFlowCard()
+        .accessibilityIdentifier("health-studio-skill-card-\(skill.skillId)")
+    }
+
+    @ViewBuilder
+    private func oncallReproSection(state: HealthStudioState, palette: AgentFlowPalette) -> some View {
+        InlineNotice(
+            tone: .needs,
+            icon: "lock.shield",
+            title: "승인·거절은 Mac Desk 소유자 세션에서만 가능합니다",
+            detail: "모바일에서는 읽기 전용 재현 계획 초안 작성과 승인 상태 조회만 지원합니다. 민감 정보는 저장 전에 자동으로 마스킹되며, 저장소나 원장을 자동으로 수정하지 않습니다."
+        )
+        .accessibilityIdentifier("oncall-repro-desktop-owner-notice")
+
+        if state.reproCapabilityUnavailable {
+            InlineNotice(
+                tone: .failed,
+                icon: "exclamationmark.octagon",
+                title: "온콜 재현 기능이 비활성화되어 있습니다",
+                detail: "현재 데스크톱 확장 기능이 꺼져 있어 온콜 재현을 사용할 수 없습니다. 데스크톱 설정에서 확장 기능을 켠 뒤 새로고침해 주세요."
+            )
+            .accessibilityIdentifier("oncall-repro-capability-unavailable-notice")
+        }
+
+        if state.isReadonlySession || state.reproCreateReadonlyBlocked {
+            InlineNotice(
+                tone: .idle,
+                icon: "eye",
+                title: "보기 전용 권한으로 연결되어 있습니다",
+                detail: "보기 전용으로 연결된 기기에서는 새 재현 계획을 만들 수 없습니다. 기존 계획과 증거 조회만 가능합니다."
+            )
+            .accessibilityIdentifier("oncall-repro-readonly-notice")
+        }
+
+        if let error = state.reproError, !state.reproCapabilityUnavailable {
+            RefusalNoticeBanner(title: "온콜 재현 목록을 불러오지 못했습니다", detail: error)
+                .accessibilityIdentifier("oncall-repro-load-error")
+        }
+
+        if let runsData = state.reproRuns {
+            LazyVGrid(
+                columns: [
+                    GridItem(.flexible(), spacing: AgentFlowSpace.u2),
+                    GridItem(.flexible(), spacing: AgentFlowSpace.u2)
+                ],
+                spacing: AgentFlowSpace.u2
+            ) {
+                kpiCard(label: "전체 계획", value: "\(runsData.total)", detail: nil, tone: nil, palette: palette)
+                kpiCard(
+                    label: "승인 대기",
+                    value: "\(runsData.awaitingApproval)",
+                    detail: "Mac Desk 확인 필요",
+                    tone: runsData.awaitingApproval > 0 ? .needs : .idle,
+                    palette: palette
+                )
+                kpiCard(label: "계획 승인됨", value: "\(runsData.approved)", detail: nil, tone: .done, palette: palette)
+                kpiCard(label: "거절됨", value: "\(runsData.rejected)", detail: nil, tone: .refusal, palette: palette)
+            }
+        }
+
+        reproDraftFormCard(state: state, palette: palette)
+
+        SectionHeading(text: "저장된 재현 계획")
+        if state.isLoadingRepro && state.reproRuns == nil {
+            loadingCard(title: "온콜 재현 목록을 불러오고 있습니다", palette: palette)
+        } else if let runs = state.reproRuns?.runs, !runs.isEmpty {
+            ForEach(runs) { plan in
+                OncallReproPlanCard(
+                    plan: plan,
+                    isSelected: state.selectedReproPlan?.planId == plan.planId,
+                    onSelect: { store.send(.selectReproPlan(plan.planId)) }
+                )
+            }
+        } else if !state.reproCapabilityUnavailable {
+            EmptyStateCard(
+                title: "저장된 온콜 재현 계획이 없습니다",
+                detail: "위 양식에 장애 내용과 비교할 커밋을 입력하면 읽기 전용 재현 계획을 만듭니다."
+            )
+        }
+    }
+
+    private func reproDraftFormCard(state: HealthStudioState, palette: AgentFlowPalette) -> some View {
+        let formDisabled = state.isSubmittingReproPlan || !state.canCreateReproPlan
+
+        return VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
+            VStack(alignment: .leading, spacing: 3) {
+                Text("새 온콜 재현 계획 만들기")
+                    .font(AgentFlowFont.title)
+                    .foregroundStyle(palette.fg)
+                Text("장애 내용과 비교 기준을 입력하면 시크릿을 마스킹한 읽기 전용 재현 계획을 만듭니다.")
+                    .font(AgentFlowFont.xxs)
+                    .foregroundStyle(palette.fg3)
+            }
+
+            VStack(alignment: .leading, spacing: 6) {
+                fieldLabel("대상 표면", palette: palette)
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: AgentFlowSpace.u2) {
+                        ForEach(ReproSurface.allCases) { surface in
+                            FilterChip(
+                                title: surface.labelKo,
+                                isSelected: draftSurface == surface
+                            ) {
+                                draftSurface = surface
+                            }
+                            .environment(\.isEnabled, !formDisabled)
+                            .accessibilityIdentifier("oncall-repro-surface-\(surface.rawValue)")
+                        }
+                    }
+                }
+            }
+
+            formTextField(
+                label: "장애 제목",
+                placeholder: "예: 봇 대화 화면에서 503 오류 발생",
+                text: $draftTitle,
+                mono: false,
+                disabled: formDisabled,
+                identifier: "oncall-repro-title-field",
+                palette: palette
+            )
+
+            HStack(spacing: AgentFlowSpace.u2) {
+                formTextField(
+                    label: "기준 커밋",
+                    placeholder: HealthStudioConstants.defaultBaselineRef,
+                    text: $draftBaselineRef,
+                    mono: true,
+                    disabled: formDisabled,
+                    identifier: "oncall-repro-baseline-field",
+                    palette: palette
+                )
+                formTextField(
+                    label: "비교 대상",
+                    placeholder: HealthStudioConstants.defaultTargetRef,
+                    text: $draftTargetRef,
+                    mono: true,
+                    disabled: formDisabled,
+                    identifier: "oncall-repro-target-field",
+                    palette: palette
+                )
+            }
+
+            formTextField(
+                label: "영향 경로 (선택)",
+                placeholder: "/bots 또는 /api/bots/health-summary",
+                text: $draftAffectedRoute,
+                mono: true,
+                disabled: formDisabled,
+                identifier: "oncall-repro-route-field",
+                palette: palette
+            )
+
+            formTextField(
+                label: "대상 URL (선택, 로컬·공개 http/https)",
+                placeholder: "https://example.com/bots",
+                text: $draftTargetUrl,
+                mono: true,
+                disabled: formDisabled,
+                identifier: "oncall-repro-url-field",
+                palette: palette
+            )
+
+            formTextField(
+                label: "장애 요약",
+                placeholder: "발생 조건, 기대 동작, 실제 증상을 적어 주세요.",
+                text: $draftSummary,
+                mono: false,
+                axis: .vertical,
+                disabled: formDisabled,
+                identifier: "oncall-repro-summary-field",
+                palette: palette
+            )
+
+            formTextField(
+                label: "오류 로그·신호 (선택 · 시크릿 자동 마스킹)",
+                placeholder: "오류 메시지, HTTP 상태 코드, 스택 일부를 붙여 넣어 주세요.",
+                text: $draftErrorLog,
+                mono: true,
+                axis: .vertical,
+                disabled: formDisabled,
+                identifier: "oncall-repro-log-field",
+                palette: palette
+            )
+
+            if let errorMessage = draftValidationError ?? state.reproCreateError {
+                RefusalNoticeBanner(title: "재현 계획을 만들지 못했습니다", detail: errorMessage) {
+                    draftValidationError = nil
+                    store.send(.clearReproCreateFeedback)
+                }
+                .accessibilityIdentifier("oncall-repro-form-error")
+            }
+
+            if state.lastCreatedPlanId != nil {
+                InlineNotice(
+                    tone: .done,
+                    icon: "checkmark.circle",
+                    title: "재현 계획 초안이 저장되었습니다",
+                    detail: "새 재현 계획 초안이 승인 대기 목록에 추가되었습니다. Mac Desk에서 검토 후 승인할 수 있습니다."
+                )
+                .accessibilityIdentifier("oncall-repro-form-success")
+            }
+
+            HStack {
+                Text("유료 호출 0회 · 읽기 전용 샌드박스 계획")
+                    .font(AgentFlowFont.xxxs)
+                    .foregroundStyle(palette.fg3)
+                Spacer(minLength: 0)
+            }
+
+            Button {
+                submitReproDraft()
+            } label: {
+                if state.isSubmittingReproPlan {
+                    HStack(spacing: AgentFlowSpace.u2) {
+                        ProgressView().controlSize(.small)
+                        Text("재현 계획 생성 중…")
+                    }
+                    .frame(maxWidth: .infinity)
+                } else {
+                    Text("재현 계획 생성")
+                        .frame(maxWidth: .infinity)
+                }
+            }
+            .buttonStyle(AchromaticPrimaryButtonStyle())
+            .environment(\.isEnabled, !formDisabled)
+            .accessibilityIdentifier("oncall-repro-submit-button")
+        }
+        .padding(AgentFlowSpace.u4)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .agentFlowCard()
+        .accessibilityIdentifier("oncall-repro-form-card")
+    }
+
+    private func submitReproDraft() {
+        let draft = CreateOncallReproPlanInput(
+            title: draftTitle,
+            incidentSummary: draftSummary,
+            errorLog: draftErrorLog.isEmpty ? nil : draftErrorLog,
+            surface: draftSurface,
+            baselineRef: draftBaselineRef,
+            targetRef: draftTargetRef,
+            affectedRoute: draftAffectedRoute.isEmpty ? nil : draftAffectedRoute,
+            targetUrl: draftTargetUrl.isEmpty ? nil : draftTargetUrl
+        )
+        switch ReproPlanDraftValidation.validate(draft) {
+        case .failure(let error):
+            draftValidationError = error.messageKo
+        case .success(let validated):
+            draftValidationError = nil
+            store.send(.submitReproPlan(validated))
+        }
+    }
+
+    @ViewBuilder
+    private func hillClimbSection(state: HealthStudioState, palette: AgentFlowPalette) -> some View {
+        let cap = state.hillClimbRuns?.hardMaxRoundsCap ?? HealthStudioConstants.maxHillClimbRounds
+
+        InlineNotice(
+            tone: .running,
+            icon: "lock.shield",
+            title: "최대 \(cap)라운드 유계 평가, 핀 교체는 Mac Desk 전용",
+            detail: "오프라인 기준(유료 호출 0회)으로 최대 \(cap)라운드까지만 단조 개선을 평가합니다. 블라인드 A/B에서 후보안이 앞서더라도 Mac Desk에서 소유자가 직접 승인하기 전까지 릴리스 핀은 교체되지 않습니다."
+        )
+        .accessibilityIdentifier("hill-climb-policy-notice")
+
+        if let error = state.hillClimbError {
+            RefusalNoticeBanner(title: "힐클라이밍 기록을 불러오지 못했습니다", detail: error)
+                .accessibilityIdentifier("hill-climb-load-error")
+        }
+
+        if state.isLoadingHillClimb && state.hillClimbRuns == nil {
+            loadingCard(title: "힐클라이밍 실행 기록을 불러오고 있습니다", palette: palette)
+        } else if let data = state.hillClimbRuns {
+            LazyVGrid(
+                columns: [
+                    GridItem(.flexible(), spacing: AgentFlowSpace.u2),
+                    GridItem(.flexible(), spacing: AgentFlowSpace.u2)
+                ],
+                spacing: AgentFlowSpace.u2
+            ) {
+                kpiCard(label: "총 실험", value: "\(data.totalRuns)", detail: nil, tone: nil, palette: palette)
+                kpiCard(label: "개선 통과", value: "\(data.passingRuns)", detail: nil, tone: .done, palette: palette)
+                kpiCard(
+                    label: "재검토 필요",
+                    value: "\(data.escalatedRuns)",
+                    detail: nil,
+                    tone: data.escalatedRuns > 0 ? .needs : .idle,
+                    palette: palette
+                )
+                kpiCard(label: "라운드 상한", value: "\(cap)회", detail: "하드 캡", tone: .running, palette: palette)
+            }
+
+            if data.runs.isEmpty {
+                EmptyStateCard(
+                    title: "오프라인 힐클라이밍 기록이 없습니다",
+                    detail: "봉인된 벤치마크 기반 블라인드 A/B 개선 실험을 실행하면 결과가 이곳에 집계됩니다."
+                )
+                .accessibilityIdentifier("hill-climb-empty-state")
+            } else {
+                ForEach(data.runs) { run in
+                    HillClimbRunCard(run: run)
+                }
+            }
+        } else if state.hillClimbError == nil {
+            EmptyStateCard(
+                title: "오프라인 힐클라이밍 기록이 없습니다",
+                detail: "봉인된 벤치마크 기반 블라인드 A/B 개선 실험을 실행하면 결과가 이곳에 집계됩니다."
+            )
+        }
+    }
+
+    private func kpiCard(
+        label: String,
+        value: String,
+        detail: String?,
+        tone: StatusTone?,
+        palette: AgentFlowPalette
+    ) -> some View {
+        let isDark = colorScheme == .dark
+        let valueColor: Color = tone.map { palette.badgeTextColor(for: $0, isDark: isDark) } ?? palette.fg
+        return VStack(alignment: .leading, spacing: 4) {
+            Text(label)
+                .font(AgentFlowFont.xxs.weight(.semibold))
+                .foregroundStyle(palette.fg3)
+                .lineLimit(1)
+            Text(value)
+                .font(AgentFlowFont.h2)
+                .foregroundStyle(valueColor)
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
+            if let detail {
+                Text(detail)
+                    .font(AgentFlowFont.xxxs)
+                    .foregroundStyle(palette.fg4)
+                    .lineLimit(1)
+            }
+        }
+        .padding(AgentFlowSpace.u3)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .agentFlowCard()
+    }
+
+    private func meterRow(
+        label: String,
+        trailing: String,
+        fraction: Double,
+        tint: Color,
+        palette: AgentFlowPalette
+    ) -> some View {
+        let clamped = min(max(fraction.isFinite ? fraction : 0, 0), 1)
+        return VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: AgentFlowSpace.u2) {
+                Text(label)
+                    .font(AgentFlowFont.xxs)
+                    .foregroundStyle(palette.fg3)
+                Spacer(minLength: 0)
+                Text(trailing)
+                    .font(AgentFlowFont.monoSmall)
+                    .foregroundStyle(palette.fg2)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
+            }
+            GeometryReader { proxy in
+                ZStack(alignment: .leading) {
+                    Capsule(style: .continuous)
+                        .fill(palette.sunk)
+                        .overlay(Capsule(style: .continuous).strokeBorder(palette.line, lineWidth: 1))
+                    Capsule(style: .continuous)
+                        .fill(tint)
+                        .frame(width: proxy.size.width * clamped)
+                }
+            }
+            .frame(height: 7)
+        }
+    }
+
+    private func loadingCard(title: String, palette: AgentFlowPalette) -> some View {
+        HStack(spacing: AgentFlowSpace.u3) {
+            ProgressView().controlSize(.small)
+            Text(title)
+                .font(AgentFlowFont.ui)
+                .foregroundStyle(palette.fg2)
+            Spacer(minLength: 0)
+        }
+        .padding(AgentFlowSpace.u4)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .agentFlowCard()
+    }
+
+    private func fieldLabel(_ text: String, palette: AgentFlowPalette) -> some View {
+        Text(text)
+            .font(AgentFlowFont.xxs.weight(.semibold))
+            .foregroundStyle(palette.fg2)
+    }
+
+    private func formTextField(
+        label: String,
+        placeholder: String,
+        text: Binding<String>,
+        mono: Bool,
+        axis: Axis = .horizontal,
+        disabled: Bool,
+        identifier: String,
+        palette: AgentFlowPalette
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            fieldLabel(label, palette: palette)
+            TextField(placeholder, text: text, axis: axis)
+                .font(mono ? AgentFlowFont.monoSmall : AgentFlowFont.body)
+                .foregroundStyle(palette.fg)
+                .lineLimit(axis == .vertical ? 2...5 : 1...1)
+                .urlInputTraits()
+                .environment(\.isEnabled, !disabled)
+                .padding(.horizontal, AgentFlowSpace.u3)
+                .padding(.vertical, 10)
+                .background(
+                    RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous)
+                        .fill(palette.s2)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous)
+                        .strokeBorder(palette.line2, lineWidth: 1)
+                )
+                .accessibilityIdentifier(identifier)
+        }
+    }
+}
+
+private struct OncallReproPlanCard: View {
+    @Environment(\.colorScheme) private var colorScheme
+    let plan: OncallReproPlan
+    let isSelected: Bool
+    let onSelect: () -> Void
+    @State private var diagnosticsExpanded = false
+
+    var body: some View {
+        let palette = AgentFlowPalette.resolved(for: colorScheme)
+
+        VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
+            Button(action: onSelect) {
+                VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
+                    AgentFlowWrapLayout(spacing: 6) {
+                        StatusPill(text: plan.approvalStatus.labelKo, tone: plan.approvalStatus.tone)
+                        StatusPill(text: "심각도 \(plan.severity.labelKo)", tone: plan.severity.tone)
+                        KindTag(plan.surface.labelKo)
+                        if plan.evidenceReceipt.redactionApplied {
+                            StatusPill(
+                                text: "시크릿 \(plan.evidenceReceipt.redactedFieldCount)건 마스킹됨",
+                                tone: .done
+                            )
+                        }
+                    }
+
+                    Text(plan.title)
+                        .font(AgentFlowFont.ui.weight(.semibold))
+                        .foregroundStyle(palette.fg)
+                        .multilineTextAlignment(.leading)
+
+                    Text("\(plan.baselineRef) → \(plan.targetRef) · \(plan.steps.count)단계")
+                        .font(AgentFlowFont.monoSmall)
+                        .foregroundStyle(palette.fg3)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            if isSelected {
+                Rectangle()
+                    .fill(palette.line)
+                    .frame(height: 1)
+
+                Text(plan.incidentSummary)
+                    .font(AgentFlowFont.xxs)
+                    .foregroundStyle(palette.fg2)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                if let actor = plan.decisionActor, !actor.isEmpty {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("처리자: \(HealthStudioFormat.decisionActorLabelKo(actor))")
+                            .font(AgentFlowFont.xxs.weight(.semibold))
+                            .foregroundStyle(palette.fg2)
+                        if let reason = plan.decisionReason, !reason.isEmpty {
+                            Text("사유: \(reason)")
+                                .font(AgentFlowFont.xxs)
+                                .foregroundStyle(palette.fg3)
+                        }
+                    }
+                    .padding(AgentFlowSpace.u2)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(
+                        RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous)
+                            .fill(palette.s2)
+                    )
+                } else if plan.approvalStatus == .awaitingOwnerApproval {
+                    Text("승인·거절은 Mac Desk 소유자 세션에서만 처리할 수 있습니다.")
+                        .font(AgentFlowFont.xxs)
+                        .foregroundStyle(palette.fg3)
+                }
+
+                if !plan.signals.isEmpty {
+                    AgentFlowWrapLayout(spacing: 6) {
+                        ForEach(plan.signals.httpStatuses, id: \.self) { status in
+                            KindTag("HTTP \(status)")
+                        }
+                        ForEach(plan.signals.errorClasses, id: \.self) { errorClass in
+                            KindTag(errorClass)
+                        }
+                        ForEach(plan.signals.routes, id: \.self) { route in
+                            KindTag(route)
+                        }
+                    }
+                }
+
+                if !plan.steps.isEmpty {
+                    VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
+                        Text("읽기 전용 재현 단계 (\(plan.steps.count))")
+                            .font(AgentFlowFont.xxs.weight(.semibold))
+                            .foregroundStyle(palette.fg)
+                        ForEach(plan.steps) { step in
+                            VStack(alignment: .leading, spacing: 3) {
+                                HStack {
+                                    Text("\(step.stepIndex). \(step.title)")
+                                        .font(AgentFlowFont.xxs.weight(.semibold))
+                                        .foregroundStyle(palette.fg)
+                                    Spacer(minLength: 0)
+                                    Text("최대 \(step.maxDurationSec)초 · 읽기 전용")
+                                        .font(AgentFlowFont.monoXxs)
+                                        .foregroundStyle(palette.fg3)
+                                }
+                                Text(step.actionSummary)
+                                    .font(AgentFlowFont.xxxs)
+                                    .foregroundStyle(palette.fg3)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                            .padding(AgentFlowSpace.u2)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(
+                                RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous)
+                                    .fill(palette.s2)
+                            )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous)
+                                    .strokeBorder(palette.line, lineWidth: 1)
+                            )
+                        }
+                    }
+                }
+
+                DisclosureGroup(isExpanded: $diagnosticsExpanded) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        diagnosticRow("계획 ID", plan.planId, palette: palette)
+                        if let actor = plan.decisionActor, !actor.isEmpty {
+                            diagnosticRow("결정 주체", actor, palette: palette)
+                        }
+                        diagnosticRow("사양 해시", plan.evidenceReceipt.specSha256, palette: palette)
+                        diagnosticRow("유료 모델 호출", "\(plan.evidenceReceipt.paidLlmCalls)회", palette: palette)
+                        diagnosticRow("검증 완료 범위", plan.evidenceReceipt.verifiedScope.joined(separator: ", "), palette: palette)
+                        diagnosticRow("미검증 범위", plan.evidenceReceipt.unverifiedScope.joined(separator: ", "), palette: palette)
+                    }
+                    .padding(.top, 4)
+                } label: {
+                    Text(UserFacingCopy.diagnosticsSectionTitle)
+                        .font(AgentFlowFont.xxs.weight(.semibold))
+                        .foregroundStyle(palette.fg3)
+                }
+                .tint(palette.fg3)
+            }
+        }
+        .padding(AgentFlowSpace.u3)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .agentFlowCard(borderColor: isSelected ? palette.line2 : nil)
+        .accessibilityIdentifier("oncall-repro-plan-card-\(plan.planId)")
+    }
+
+    private func diagnosticRow(_ label: String, _ value: String, palette: AgentFlowPalette) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: AgentFlowSpace.u2) {
+            Text(label)
+                .font(AgentFlowFont.xxxs.weight(.semibold))
+                .foregroundStyle(palette.fg3)
+                .frame(minWidth: 82, alignment: .leading)
+            Text(value)
+                .font(AgentFlowFont.monoXxs)
+                .foregroundStyle(palette.fg2)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .textSelection(.enabled)
+        }
+    }
+}
+
+private struct HillClimbRunCard: View {
+    @Environment(\.colorScheme) private var colorScheme
+    let run: HillClimbRunSummary
+    @State private var diagnosticsExpanded = false
+
+    var body: some View {
+        let palette = AgentFlowPalette.resolved(for: colorScheme)
+        let bestFraction = min(max(run.bestScore.isFinite ? run.bestScore : 0, 0), 1)
+
+        VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
+            HStack(alignment: .top, spacing: AgentFlowSpace.u2) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("\(run.skillId) v\(run.skillVersion)")
+                        .font(AgentFlowFont.monoSmall.weight(.semibold))
+                        .foregroundStyle(palette.fg)
+                        .lineLimit(1)
+                    Text("실행 라운드 \(run.roundsExecuted) / \(run.maxRounds) (누적 \(run.cumulativeRoundsUsed) / \(run.hardMaxRoundsCap))")
+                        .font(AgentFlowFont.xxs)
+                        .foregroundStyle(palette.fg3)
+                }
+                Spacer(minLength: 0)
+                StatusPill(text: run.verdictLabelKo, tone: run.verdictTone)
+            }
+
+            AgentFlowWrapLayout(spacing: 6) {
+                StatusPill(
+                    text: "향상폭 \(HealthStudioFormat.liftPoints(run.skillLift))",
+                    tone: run.skillLift > 0 ? .done : .idle
+                )
+                KindTag("블라인드 A/B · \(run.blindAbWinnerLabelKo)")
+                if run.requiresOwnerApprovalToSwapPin {
+                    KindTag("핀 교체: Mac Desk 승인 필요")
+                }
+            }
+
+            VStack(alignment: .leading, spacing: 4) {
+                HStack {
+                    Text("기준 점수 → 최고 점수")
+                        .font(AgentFlowFont.xxs)
+                        .foregroundStyle(palette.fg3)
+                    Spacer(minLength: 0)
+                    Text("\(HealthStudioFormat.scorePercent(run.baselineScore)) → \(HealthStudioFormat.scorePercent(run.bestScore))")
+                        .font(AgentFlowFont.monoSmall)
+                        .foregroundStyle(palette.fg)
+                }
+                GeometryReader { proxy in
+                    ZStack(alignment: .leading) {
+                        Capsule(style: .continuous)
+                            .fill(palette.sunk)
+                            .overlay(Capsule(style: .continuous).strokeBorder(palette.line, lineWidth: 1))
+                        Capsule(style: .continuous)
+                            .fill(palette.color(for: run.verdictTone))
+                            .frame(width: proxy.size.width * bestFraction)
+                    }
+                }
+                .frame(height: 7)
+            }
+
+            if !run.rounds.isEmpty {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("라운드별 단조 개선 추이")
+                        .font(AgentFlowFont.xxxs.weight(.semibold))
+                        .foregroundStyle(palette.fg3)
+                    ForEach(run.rounds) { round in
+                        HStack(spacing: AgentFlowSpace.u2) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("라운드 \(round.roundNumber) · \(round.candidateLabel)")
+                                    .font(AgentFlowFont.xxs.weight(.semibold))
+                                    .foregroundStyle(palette.fg)
+                                    .lineLimit(1)
+                                Text("\(HealthStudioFormat.scorePercent(round.incumbentScore)) → \(HealthStudioFormat.scorePercent(round.candidateScore)) (\(HealthStudioFormat.liftPoints(round.scoreDelta)))")
+                                    .font(AgentFlowFont.monoXxs)
+                                    .foregroundStyle(palette.fg3)
+                            }
+                            Spacer(minLength: 0)
+                            StatusPill(
+                                text: round.accepted ? "채택" : "기각",
+                                tone: round.accepted ? .done : .refusal
+                            )
+                        }
+                        .padding(AgentFlowSpace.u2)
+                        .background(
+                            RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous)
+                                .fill(palette.s2)
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous)
+                                .strokeBorder(palette.line, lineWidth: 1)
+                        )
+                    }
+                }
+            }
+
+            DisclosureGroup(isExpanded: $diagnosticsExpanded) {
+                VStack(alignment: .leading, spacing: 4) {
+                    diagnosticRow("실행 ID", run.runId, palette: palette)
+                    diagnosticRow("원시 판정 코드", run.verdict, palette: palette)
+                    diagnosticRow("벤치마크 봉인", run.benchmarkSha256 ?? "—", palette: palette)
+                    diagnosticRow("유료 모델 호출", "\(run.paidLlmCalls)회", palette: palette)
+                    diagnosticRow("릴리스 핀 교체", run.requiresOwnerApprovalToSwapPin ? "소유자 승인 필수" : "확인 필요", palette: palette)
+                }
+                .padding(.top, 4)
+            } label: {
+                Text(UserFacingCopy.diagnosticsSectionTitle)
+                    .font(AgentFlowFont.xxs.weight(.semibold))
+                    .foregroundStyle(palette.fg3)
+            }
+            .tint(palette.fg3)
+        }
+        .padding(AgentFlowSpace.u3)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .agentFlowCard()
+        .accessibilityIdentifier("hill-climb-run-card-\(run.runId)")
+    }
+
+    private func diagnosticRow(_ label: String, _ value: String, palette: AgentFlowPalette) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: AgentFlowSpace.u2) {
+            Text(label)
+                .font(AgentFlowFont.xxxs.weight(.semibold))
+                .foregroundStyle(palette.fg3)
+                .frame(minWidth: 82, alignment: .leading)
+            Text(value)
+                .font(AgentFlowFont.monoXxs)
+                .foregroundStyle(palette.fg2)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .textSelection(.enabled)
+        }
+    }
+}

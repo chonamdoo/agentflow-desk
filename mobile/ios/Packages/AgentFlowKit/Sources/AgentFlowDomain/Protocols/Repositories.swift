@@ -459,6 +459,13 @@ public extension QaRepository {
     }
 }
 
+public protocol HealthStudioRepository: Sendable {
+    func fetchBotSkillHealthSummary(days: Int) async throws -> BotSkillHealthSummary
+    func fetchOncallReproRuns(limit: Int) async throws -> OncallReproRunsSnapshot
+    func createOncallReproPlan(_ input: CreateOncallReproPlanInput) async throws -> OncallReproPlan
+    func fetchHillClimbRuns(limit: Int) async throws -> HillClimbRunsSnapshot
+}
+
 public protocol ConnectionRepository: Sendable {
     func loadProfiles() async -> [RemoteHostProfile]
     func activeProfile() async -> RemoteHostProfile?
