@@ -398,10 +398,12 @@ class HealthStudioViewModelTest {
         vm.submitReproPlan()
         runCurrent()
         assertTrue(vm.state.value.reproReadOnlyBlocked)
+        assertNotNull(vm.state.value.form.submitError)
 
         hostFlow.value = hostProfile(id = "host-1", scope = "mobile:standard")
         runCurrent()
         assertFalse(vm.state.value.reproReadOnlyBlocked)
+        assertNull(vm.state.value.form.submitError)
         assertTrue(vm.state.value.canCreateReproPlan)
     }
 

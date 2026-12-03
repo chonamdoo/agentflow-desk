@@ -157,9 +157,12 @@ class HealthStudioViewModel @Inject constructor(
                     mutableState.value = HealthStudioUiState(activeScope = nextScope)
                 } else {
                     mutableState.update { current ->
+                        val becameOwner = MobileScope.isMobileOwner(nextScope)
+                        val clearBlockedError = becameOwner && current.reproReadOnlyBlocked
                         current.copy(
                             activeScope = nextScope,
-                            reproReadOnlyBlocked = if (MobileScope.isMobileOwner(nextScope)) false else current.reproReadOnlyBlocked,
+                            reproReadOnlyBlocked = if (becameOwner) false else current.reproReadOnlyBlocked,
+                            form = if (clearBlockedError) current.form.copy(submitError = null) else current.form,
                         )
                     }
                 }
@@ -409,10 +412,13 @@ class HealthStudioViewModel @Inject constructor(
                     val resolvedSelection = current.selectedReproPlanId
                         ?.takeIf { id -> report.runs.any { it.planId == id } }
                         ?: report.runs.firstOrNull()?.planId
+                    val isOwner = MobileScope.isMobileOwner(current.activeScope)
+                    val clearBlockedError = isOwner && current.reproReadOnlyBlocked
                     current.copy(
                         reproRuns = Loadable.Loaded(report),
                         reproCapabilityUnavailable = false,
-                        reproReadOnlyBlocked = if (MobileScope.isMobileOwner(current.activeScope)) false else current.reproReadOnlyBlocked,
+                        reproReadOnlyBlocked = if (isOwner) false else current.reproReadOnlyBlocked,
+                        form = if (clearBlockedError) current.form.copy(submitError = null) else current.form,
                         selectedReproPlanId = resolvedSelection,
                     )
                 }

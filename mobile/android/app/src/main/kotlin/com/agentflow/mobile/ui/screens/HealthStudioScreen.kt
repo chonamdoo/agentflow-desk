@@ -274,7 +274,7 @@ private fun LazyListScope.botHealthTabItems(
                         StudioStatCard(
                             label = "주의·실패",
                             value = attentionCount.toString(),
-                            detail = "주의 ${totals.degradedBots} · 실패 ${totals.failingBots}",
+                            detail = "주의 ${totals.degradedBots}, 실패 ${totals.failingBots}",
                             modifier = Modifier.weight(1f).testTag("health-stat-attention-bots"),
                         )
                         StudioStatCard(
@@ -768,7 +768,7 @@ private fun BotHealthCard(bot: BotHealthEntry) {
 
         StudioMetricBar(
             label = "완료율",
-            valueLabel = "${formatPercent(bot.successRate)} (${bot.doneCount} 완료 · ${bot.failedCount} 실패 · ${bot.openCount} 진행 중)",
+            valueLabel = "${formatPercent(bot.successRate)} (${bot.doneCount} 완료, ${bot.failedCount} 실패, ${bot.openCount} 진행 중)",
             fraction = successFraction,
             barColor = tokens.toneColor(bot.healthStatus.tone),
         )
@@ -957,7 +957,7 @@ private fun OncallReproDraftCard(
             value = form.errorLog,
             onValueChange = onUpdateErrorLog,
             enabled = enabled,
-            label = { Text("오류 신호·로그 (선택 · 시크릿 자동 마스킹)") },
+            label = { Text("오류 신호·로그 (선택, 시크릿 자동 마스킹)") },
             placeholder = { Text("오류 메시지나 상태 코드 로그를 붙여 넣으면 핵심 신호를 추출합니다.") },
             minLines = 2,
             maxLines = 4,
@@ -1143,7 +1143,7 @@ private fun OncallReproRunCard(
                     }
                     plan.steps.forEach { step ->
                         val stepModeLabel = if (step.readOnly) "읽기 전용" else "변경 가능"
-                        val approvalSuffix = if (step.requiresApproval) " · 승인 필요" else ""
+                        val approvalSuffix = if (step.requiresApproval) ", 승인 필요" else ""
                         Column(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -1169,7 +1169,7 @@ private fun OncallReproRunCard(
                                     modifier = Modifier.weight(1f),
                                 )
                                 Text(
-                                    text = "최대 ${step.maxDurationSec}초 · $stepModeLabel$approvalSuffix",
+                                    text = "최대 ${step.maxDurationSec}초, $stepModeLabel$approvalSuffix",
                                     style = MaterialTheme.typography.labelSmall,
                                     color = if (step.readOnly) tokens.fg3 else tokens.accessibleToneTextColor(StatusTone.FAILED),
                                 )
@@ -1313,7 +1313,7 @@ private fun HillClimbRoundRow(round: HillClimbRoundSummary) {
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Text(
-                text = "라운드 ${round.roundNumber} · ${round.candidateLabel}",
+                text = "라운드 ${round.roundNumber}: ${round.candidateLabel}",
                 style = MaterialTheme.typography.labelLarge,
                 color = tokens.fg,
                 maxLines = 1,
