@@ -421,3 +421,13 @@ pub struct EventRecord {
     pub payload: Value,
     pub ts: String,
 }
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SessionLatestUsage {
+    pub last_context_tokens: i64,
+    pub peak_context_tokens: i64,
+    pub input_tokens: i64,
+    pub output_tokens: i64,
+    pub cache_read_tokens: i64,
+    pub cache_write_tokens: i64,
+}
