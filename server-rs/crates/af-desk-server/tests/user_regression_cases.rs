@@ -1707,8 +1707,14 @@ async fn regression_4_pm_and_orchestrator_inject_role_prompts_without_polluting_
         .position(|a| a == "--append-system-prompt")
         .expect("claude orchestrator --append-system-prompt");
     assert!(orch_claude_args[osys_idx + 1].contains("AgentFlow Home Orchestrator"));
-    assert!(orch_claude_args[osys_idx + 1].contains("Alpha Service"));
-    assert!(orch_claude_args[osys_idx + 1].contains("Beta Mobile"));
+    let oprompt_idx = orch_claude_args
+        .iter()
+        .position(|a| a == "-p")
+        .expect("claude orchestrator -p prompt");
+    let orch_claude_user_prompt = &orch_claude_args[oprompt_idx + 1];
+    assert!(orch_claude_user_prompt.contains("[Turn Context]"));
+    assert!(orch_claude_user_prompt.contains("Alpha Service"));
+    assert!(orch_claude_user_prompt.contains("Beta Mobile"));
 
     let orch_codex = turns[5].1.join("\n");
     assert!(orch_codex.contains("[Role & Workspace Context]"));
@@ -1890,7 +1896,14 @@ async fn regression_5_switching_provider_resets_resume_token_emits_ws_and_runs_n
     assert!(handoff.chars().count() <= 8_000);
     assert_eq!(current_prompt, "turn two on codex");
     assert_eq!(&turns[2].1[..3], ["exec", "resume", "codex-resume-tok-1"]);
-    assert_eq!(turns[2].1.last().unwrap(), "turn three resumes");
+    let resumed_prompt = turns[2].1.last().unwrap();
+    assert!(!resumed_prompt.contains("[Role & Workspace Context]"));
+    assert!(!resumed_prompt.contains("[Auto-Loaded Stack Skills]"));
+    if resumed_prompt.contains("[Active Stack Skills Reminder]") {
+        assert!(resumed_prompt.ends_with("\n\n[User Message]\nturn three resumes"));
+    } else {
+        assert_eq!(resumed_prompt, "turn three resumes");
+    }
 
     let (_, after_resume) = http_req(port, Method::GET, &format!("/api/sessions/{sid}"), None).await;
     let before_items = before_patch["items"].as_array().unwrap();

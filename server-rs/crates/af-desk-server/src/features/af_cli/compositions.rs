@@ -740,6 +740,32 @@ fn is_regular_executable(path: &Path) -> bool {
     }
 }
 
+fn resolve_project_af_executable(project_root: &Path) -> Option<PathBuf> {
+    let project_af = project_root.join(".agent-flow").join("bin").join("af");
+    if is_regular_executable(&project_af) {
+        return Some(project_af);
+    }
+    let lstat = fs::symlink_metadata(&project_af).ok()?;
+    if !lstat.file_type().is_symlink() {
+        return None;
+    }
+    let canonical_root = fs::canonicalize(project_root).ok()?;
+    let canonical_target = fs::canonicalize(&project_af).ok()?;
+    let kit_bin = canonical_root
+        .join(".git")
+        .join("agent-flow")
+        .join("kit")
+        .join("bin");
+    let local_bin = canonical_root.join(".agent-flow").join("bin");
+    let in_allowed_bin =
+        canonical_target.starts_with(&kit_bin) || canonical_target.starts_with(&local_bin);
+    if in_allowed_bin && is_regular_executable(&canonical_target) {
+        Some(canonical_target)
+    } else {
+        None
+    }
+}
+
 fn resolve_af_binary_for_compositions(
     data_dir: &Path,
     project_root: &Path,
@@ -750,8 +776,7 @@ fn resolve_af_binary_for_compositions(
         Err(_) => {}
     }
 
-    let project_af = project_root.join(".agent-flow").join("bin").join("af");
-    if is_regular_executable(&project_af) {
+    if let Some(project_af) = resolve_project_af_executable(project_root) {
         return Ok(project_af);
     }
 
@@ -1965,6 +1990,41 @@ mod tests {
         assert_eq!(kit["version"], "2.0.0-alpha.2");
         assert_eq!(kit["supportsCustomWorkflows"], true);
         assert_eq!(kit["capabilities"], json!(["afdesk/1", "afdesk/5"]));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_project_af_accepts_contained_kit_symlink_and_rejects_escape() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let root = std::env::temp_dir().join(format!("af-comp-bin-{nanos}"));
+        let repo = root.join("repo");
+        let kit_bin = repo.join(".git/agent-flow/kit/bin");
+        let af_bin = repo.join(".agent-flow/bin");
+        let outside = root.join("outside-af");
+        fs::create_dir_all(&kit_bin).expect("kit_bin");
+        fs::create_dir_all(&af_bin).expect("af_bin");
+
+        let kit_af = kit_bin.join("af");
+        fs::write(&kit_af, "#!/bin/sh\nexit 0\n").expect("write kit af");
+        fs::set_permissions(&kit_af, fs::Permissions::from_mode(0o755)).expect("chmod kit af");
+        fs::write(&outside, "#!/bin/sh\nexit 0\n").expect("write outside af");
+        fs::set_permissions(&outside, fs::Permissions::from_mode(0o755)).expect("chmod outside");
+
+        let link_path = af_bin.join("af");
+        symlink(&kit_af, &link_path).expect("symlink contained kit af");
+        let resolved = super::resolve_project_af_executable(&repo).expect("contained symlink resolves");
+        assert_eq!(resolved, fs::canonicalize(&kit_af).expect("canonical kit af"));
+
+        fs::remove_file(&link_path).expect("remove first symlink");
+        symlink(&outside, &link_path).expect("symlink outside af");
+        assert!(super::resolve_project_af_executable(&repo).is_none());
 
         let _ = fs::remove_dir_all(&root);
     }

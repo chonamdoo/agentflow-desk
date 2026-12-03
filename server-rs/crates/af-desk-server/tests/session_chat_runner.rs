@@ -2420,7 +2420,12 @@ async fn pm_and_orchestrator_codex_turns_inject_role_prompt_and_skip_git_check_w
     assert!(call2.contains("ARG:resume\n"));
     assert!(call2.contains("ARG:--skip-git-repo-check\n"));
     assert!(!call2.contains("[Role & Workspace Context]"));
-    assert!(call2.contains("ARG:현재 상태 알려줘\n"));
+    assert!(!call2.contains("[Auto-Loaded Stack Skills]"));
+    if call2.contains("[Active Stack Skills Reminder]") {
+        assert!(call2.contains("[User Message]\n현재 상태 알려줘\n"));
+    } else {
+        assert!(call2.contains("ARG:현재 상태 알려줘\n"));
+    }
 
     let call3 = fs::read_to_string(args_dir.join("call-3.txt")).expect("call 3 args");
     assert!(call3.contains("ARG:--skip-git-repo-check\n"));

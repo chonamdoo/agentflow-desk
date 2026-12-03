@@ -107,6 +107,7 @@ import retrofit2.Response
 import retrofit2.http.Body
 import retrofit2.http.DELETE
 import retrofit2.http.GET
+import retrofit2.http.Headers
 import retrofit2.http.PATCH
 import retrofit2.http.POST
 import retrofit2.http.Path
@@ -114,16 +115,19 @@ import retrofit2.http.Query
 import retrofit2.http.Url
 
 interface UnauthenticatedAgentFlowApiService {
+    @Headers("Connection: close")
     @GET
     suspend fun probeHealth(
         @Url fullUrl: String,
     ): Response<HealthResponseDto>
 
+    @Headers("Connection: close")
     @GET
     suspend fun getEnvironmentInfo(
         @Url fullUrl: String,
     ): Response<EnvironmentInfoDto>
 
+    @Headers("Connection: close")
     @POST
     suspend fun exchangePairingCode(
         @Url fullUrl: String,
