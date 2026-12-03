@@ -157,6 +157,7 @@ private final class ScriptedWebSocketConnection: DeskWebSocketConnection, @unche
     enum Step: Sendable {
         case receive(String)
         case fail(URLError.Code)
+        case suspendUntilCancelled
     }
 
     private let lock = NSLock()
@@ -170,19 +171,22 @@ private final class ScriptedWebSocketConnection: DeskWebSocketConnection, @unche
     func resume() {}
 
     func receive() async throws -> URLSessionWebSocketTask.Message {
-        let next: Step? = {
-            lock.lock()
-            defer { lock.unlock() }
-            guard !steps.isEmpty else { return nil }
-            return steps.removeFirst()
-        }()
+        let next = dequeueStep()
         switch next {
         case .receive(let text):
             return .string(text)
         case .fail(let code):
             throw URLError(code)
-        case nil:
+        case .suspendUntilCancelled, nil:
+            try await Task.sleep(for: .seconds(3600))
             throw CancellationError()
+        }
+    }
+
+    private func dequeueStep() -> Step? {
+        lock.withLock {
+            guard !steps.isEmpty else { return nil }
+            return steps.removeFirst()
         }
     }
 
@@ -671,6 +675,21 @@ final class BotChatRealtimeRecoveryTests: XCTestCase {
         ).state
         XCTAssertFalse(BotChatPollPolicy.hasInProgressAssistantMessage(in: state.chatMessagesByBotId[botId] ?? []))
 
+        let queued = reducer.reduce(state: BotsState(selectedBotId: botId), intent: .promptQueued(botId: botId, runId: "run-legacy"))
+        XCTAssertTrue(queued.state.fetchingChatBotIds.contains(botId))
+        let queuedGen = queued.state.chatLoadGenerationByBotId[botId]
+        let queuedFailed = reducer.reduce(
+            state: queued.state,
+            intent: .botMessagesFailed(
+                botId: botId,
+                requestedConversationId: nil,
+                generation: queuedGen,
+                message: "timeout",
+                isNotFound: false
+            )
+        ).state
+        XCTAssertFalse(queuedFailed.fetchingChatBotIds.contains(botId))
+
         state = reducer.reduce(state: state, intent: .loadBotMessages(botId: botId)).state
         XCTAssertTrue(state.fetchingChatBotIds.contains(botId))
         state = reducer.reduce(state: state, intent: .selectBotConversation(botId: botId, conversationId: "conv-other")).state
@@ -699,7 +718,8 @@ final class BotChatRealtimeRecoveryTests: XCTestCase {
         let socket2 = ScriptedWebSocketConnection(steps: [
             .receive(#"{"type":"hello","protocolVersion":1,"seq":902}"#),
             .receive(#"{"type":"resync_required","reason":"retention_gap","requestedFromSeq":899,"minAvailableSeq":901,"headSeq":902}"#),
-            .receive(#"{"type":"events","events":[{"seq":902,"type":"bot.chat.message","payload":{"botId":"b1","conversationId":"c1","messageId":"m-8","phase":"done","isFinal":true,"contentRevision":1},"ts":2000}]}"#)
+            .receive(#"{"type":"events","events":[{"seq":902,"type":"bot.chat.message","payload":{"botId":"b1","conversationId":"c1","messageId":"m-8","phase":"done","isFinal":true,"contentRevision":1},"ts":2000}]}"#),
+            .suspendUntilCancelled
         ])
 
         final class SocketQueue: @unchecked Sendable {
@@ -717,7 +737,7 @@ final class BotChatRealtimeRecoveryTests: XCTestCase {
                 if !sockets.isEmpty {
                     return sockets.removeFirst()
                 }
-                return ScriptedWebSocketConnection(steps: [])
+                return ScriptedWebSocketConnection(steps: [.suspendUntilCancelled])
             }
 
             func recordSleep(_ delay: Double) {
