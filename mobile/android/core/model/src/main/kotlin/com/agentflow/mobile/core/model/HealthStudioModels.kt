@@ -3,7 +3,6 @@ package com.agentflow.mobile.core.model
 import androidx.compose.runtime.Immutable
 import java.nio.charset.StandardCharsets
 
-/** Supported time-window presets for bot and skill health summaries (server bounds: 1..=90 days). */
 enum class HealthWindowOption(
     val days: Int,
     val labelKo: String,
@@ -346,7 +345,6 @@ data class HillClimbRunsReport(
     }
 }
 
-/** Client-side validator mirroring server git-ref and payload-size rules for on-call repro drafts. */
 object HealthStudioValidator {
     const val MAX_GIT_REF_LEN = 64
     const val MAX_INCIDENT_TEXT_BYTES = 32 * 1024

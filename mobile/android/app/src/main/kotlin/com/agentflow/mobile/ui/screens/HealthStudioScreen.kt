@@ -68,7 +68,6 @@ import com.agentflow.mobile.viewmodel.ReproPlanFormState
 import java.util.Locale
 import kotlin.math.roundToInt
 
-/** Stateless screen for Bot/Skill Health, On-Call Auto-Repro drafts, and bounded Hill-Climb runs. */
 @Composable
 fun HealthStudioScreen(
     state: HealthStudioUiState,
@@ -292,7 +291,7 @@ private fun LazyListScope.botHealthTabItems(
                         StudioStatCard(
                             label = "추정 비용",
                             value = formatUsd(report.totalEstimatedCostUsd),
-                            detail = "원장 단가 집계",
+                            detail = "사용 기록 집계",
                             modifier = Modifier.weight(1f).testTag("health-stat-cost"),
                         )
                         StudioStatCard(
@@ -555,8 +554,8 @@ private fun LazyListScope.hillClimbTabItems(
 
     item(key = "hill-policy-banner") {
         NoticeBox(
-            title = "릴리스 핀 교체는 맥 데스크톱 소유자 승인이 필요합니다",
-            body = "유계 힐클라이밍은 오프라인 기준으로 최대 ${hardCap}라운드까지만 개선 여부를 비교합니다. 블라인드 A/B에서 점수가 올라도 맥 데스크톱에서 소유자가 직접 승인하기 전까지 릴리스 핀은 바뀌지 않습니다.",
+            title = "배포 고정 버전 교체는 맥 데스크톱 소유자 승인이 필요합니다",
+            body = "힐클라이밍은 오프라인 기준으로 최대 ${hardCap}라운드까지만 개선 여부를 비교합니다. 가림 비교(A/B)에서 점수가 올라도 맥 데스크톱에서 소유자가 승인하기 전까지 배포 고정 버전은 바뀌지 않습니다.",
             tone = NoticeTone.INFO,
             icon = DsIcons.Shield,
             modifier = Modifier.testTag("hill-climb-policy-banner"),
@@ -636,7 +635,7 @@ private fun LazyListScope.hillClimbTabItems(
                 item(key = "hill-empty") {
                     EmptyStateCard(
                         title = "아직 힐클라이밍 실행 기록이 없습니다",
-                        body = "맥 데스크톱에서 봉인된 벤치마크로 블라인드 A/B 개선 실험을 실행하면 결과가 여기에 집계됩니다.",
+                        body = "맥 데스크톱에서 고정 평가셋으로 가림 비교(A/B) 개선 실험을 실행하면 결과가 여기에 집계됩니다.",
                         modifier = Modifier.testTag("hill-climb-empty"),
                     )
                 }
@@ -755,7 +754,7 @@ private fun BotHealthCard(bot: BotHealthEntry) {
                     overflow = TextOverflow.Ellipsis,
                 )
                 Text(
-                    text = "고정 스킬 ${bot.pinnedSkillCount}개 · 턴 ${bot.usageTurns}회",
+                    text = "고정 스킬 ${bot.pinnedSkillCount}개, 턴 ${bot.usageTurns}회",
                     style = MaterialTheme.typography.bodyMedium,
                     color = tokens.fg3,
                 )
@@ -827,7 +826,7 @@ private fun SkillHealthCard(skill: SkillHealthEntry) {
                     MonoTag(if (skill.bundledPresent) "기본 번들" else "로컬 전용")
                 }
                 Text(
-                    text = "연결 봇 ${skill.pinnedBotCount}개 · 활성 ${skill.activeBots.size}개 · 정상 ${skill.healthyBots}개 · 실패 ${skill.failingBots}개",
+                    text = "연결 봇 ${skill.pinnedBotCount}개, 활성 ${skill.activeBots.size}개, 정상 ${skill.healthyBots}개, 실패 ${skill.failingBots}개",
                     style = MaterialTheme.typography.bodyMedium,
                     color = tokens.fg3,
                 )
@@ -870,12 +869,12 @@ private fun OncallReproDraftCard(
     DsCard(modifier = Modifier.testTag("oncall-repro-form")) {
         Text("새 온콜 재현 계획 초안", style = MaterialTheme.typography.titleMedium, color = tokens.fg)
         Text(
-            text = "대상 표면, 비교할 커밋, 장애 신호를 입력하면 민감 정보를 가린 뒤 읽기 전용 재현 단계를 생성합니다.",
+            text = "실행 환경, 비교할 커밋, 장애 신호를 입력하면 민감 정보를 가린 뒤 읽기 전용 재현 단계 초안을 요청합니다.",
             style = MaterialTheme.typography.bodyMedium,
             color = tokens.fg3,
         )
 
-        Text("대상 표면", style = MaterialTheme.typography.labelLarge, color = tokens.fg2)
+        Text("실행 환경", style = MaterialTheme.typography.labelLarge, color = tokens.fg2)
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -887,7 +886,7 @@ private fun OncallReproDraftCard(
                 FilterPill(
                     label = surface.labelKo,
                     selected = form.surface == surface,
-                    onClick = { onUpdateSurface(surface) },
+                    onClick = { if (enabled) onUpdateSurface(surface) },
                     modifier = Modifier.testTag("oncall-repro-surface-${surface.wire}"),
                 )
             }
@@ -978,7 +977,7 @@ private fun OncallReproDraftCard(
         }
 
         Text(
-            text = "유료 모델 호출 0회 · 읽기 전용 계획 초안",
+            text = "읽기 전용 초안 요청이며 유료 모델 호출 없이 서버에서 생성됩니다.",
             style = MaterialTheme.typography.labelMedium,
             color = tokens.fg3,
         )
@@ -1024,6 +1023,20 @@ private fun OncallReproRunCard(
                 StatusPill(
                     text = "시크릿 ${plan.evidenceReceipt.redactedFieldCount}건 마스킹됨",
                     tone = StatusTone.DONE,
+                )
+            }
+            if (plan.evidenceReceipt.autoMutate) {
+                StatusPill(
+                    text = "자동 수정 주의",
+                    tone = StatusTone.FAILED,
+                    modifier = Modifier.testTag("oncall-repro-automutate-warning-${plan.planId}"),
+                )
+            }
+            if (plan.evidenceReceipt.paidLlmCalls > 0) {
+                StatusPill(
+                    text = "유료 호출 ${plan.evidenceReceipt.paidLlmCalls}회",
+                    tone = StatusTone.NEEDS,
+                    modifier = Modifier.testTag("oncall-repro-paid-warning-${plan.planId}"),
                 )
             }
         }
@@ -1087,23 +1100,60 @@ private fun OncallReproRunCard(
                 }
             }
 
+            if (plan.evidenceReceipt.autoMutate) {
+                NoticeBox(
+                    title = "자동 수정 표시가 켜져 있습니다",
+                    body = "이 계획에는 자동 수정 허용 표시가 포함되어 있습니다. 실행 전 맥 데스크톱에서 단계 내용을 반드시 확인해 주세요.",
+                    tone = NoticeTone.DANGER,
+                    modifier = Modifier.testTag("oncall-repro-automutate-banner-${plan.planId}"),
+                )
+            }
+
+            if (!plan.evidenceReceipt.notAfRunDone) {
+                NoticeBox(
+                    title = "완료 판정 경계 확인이 필요합니다",
+                    body = "재현 결과만으로 작업 완료를 대신할 수 없다는 표시가 빠져 있습니다. 맥 데스크톱에서 실행 기록을 확인해 주세요.",
+                    tone = NoticeTone.WARN,
+                    modifier = Modifier.testTag("oncall-repro-rundone-warning-${plan.planId}"),
+                )
+            }
+
             if (plan.steps.isNotEmpty()) {
+                val hasMutatingStep = plan.steps.any { !it.readOnly }
                 Column(
                     modifier = Modifier.testTag("oncall-repro-steps"),
                     verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
                     Text(
-                        text = "읽기 전용 재현 단계 (${plan.steps.size})",
+                        text = if (hasMutatingStep) {
+                            "재현 단계 (${plan.steps.size}, 변경 가능 단계 포함)"
+                        } else {
+                            "읽기 전용 재현 단계 (${plan.steps.size})"
+                        },
                         style = MaterialTheme.typography.labelLarge,
-                        color = tokens.fg2,
+                        color = if (hasMutatingStep) tokens.accessibleToneTextColor(StatusTone.FAILED) else tokens.fg2,
                     )
+                    if (hasMutatingStep) {
+                        NoticeBox(
+                            title = "읽기 전용이 아닌 단계가 포함되어 있습니다",
+                            body = "일부 단계가 상태를 바꿀 수 있도록 표시되어 있습니다. 맥 데스크톱에서 각 단계를 검토한 뒤 승인해 주세요.",
+                            tone = NoticeTone.DANGER,
+                            modifier = Modifier.testTag("oncall-repro-mutating-step-banner-${plan.planId}"),
+                        )
+                    }
                     plan.steps.forEach { step ->
+                        val stepModeLabel = if (step.readOnly) "읽기 전용" else "변경 가능"
+                        val approvalSuffix = if (step.requiresApproval) " · 승인 필요" else ""
                         Column(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .clip(RoundedCornerShape(AgentFlowRadius.md))
                                 .background(tokens.s2)
-                                .border(1.dp, tokens.line, RoundedCornerShape(AgentFlowRadius.md))
+                                .border(
+                                    1.dp,
+                                    if (step.readOnly) tokens.line else tokens.failed.copy(alpha = 0.45f),
+                                    RoundedCornerShape(AgentFlowRadius.md),
+                                )
                                 .padding(10.dp),
                             verticalArrangement = Arrangement.spacedBy(4.dp),
                         ) {
@@ -1119,9 +1169,9 @@ private fun OncallReproRunCard(
                                     modifier = Modifier.weight(1f),
                                 )
                                 Text(
-                                    text = "최대 ${step.maxDurationSec}초 · 읽기 전용",
+                                    text = "최대 ${step.maxDurationSec}초 · $stepModeLabel$approvalSuffix",
                                     style = MaterialTheme.typography.labelSmall,
-                                    color = tokens.fg3,
+                                    color = if (step.readOnly) tokens.fg3 else tokens.accessibleToneTextColor(StatusTone.FAILED),
                                 )
                             }
                             if (step.actionSummary.isNotBlank()) {
@@ -1143,6 +1193,8 @@ private fun OncallReproRunCard(
                     add(AuthorityEntry("계획 ID", plan.planId))
                     add(AuthorityEntry("사양 해시", plan.evidenceReceipt.specSha256.ifBlank { "—" }))
                     add(AuthorityEntry("유료 모델 호출", "${plan.evidenceReceipt.paidLlmCalls}회"))
+                    add(AuthorityEntry("자동 수정 여부", if (plan.evidenceReceipt.autoMutate) "허용됨(주의)" else "차단됨"))
+                    add(AuthorityEntry("완료 판정 분리", if (plan.evidenceReceipt.notAfRunDone) "유지됨" else "확인 필요"))
                     add(AuthorityEntry("마스킹 필드", "${plan.evidenceReceipt.redactedFieldCount}건"))
                     if (plan.evidenceReceipt.verifiedScope.isNotEmpty()) {
                         add(AuthorityEntry("검증 완료 범위", plan.evidenceReceipt.verifiedScope.joinToString(", ")))
@@ -1173,7 +1225,7 @@ private fun HillClimbRunCard(run: HillClimbRunSummary) {
                 verticalArrangement = Arrangement.spacedBy(2.dp),
             ) {
                 Text(
-                    text = "${run.skillId} v${run.skillVersion}",
+                    text = "${run.skillId} · ${formatSkillVersion(run.skillVersion)}",
                     style = MaterialTheme.typography.titleMedium.copy(fontFamily = FontFamily.Monospace),
                     color = tokens.fg,
                     maxLines = 1,
@@ -1199,7 +1251,7 @@ private fun HillClimbRunCard(run: HillClimbRunSummary) {
                 text = "향상폭 ${formatLiftPoints(run.skillLift)}",
                 tone = if (run.skillLift > 0.0) StatusTone.DONE else StatusTone.IDLE,
             )
-            MonoTag("블라인드 A/B · ${run.blindAbWinnerLabelKo}")
+            MonoTag("가림 비교(A/B) · ${run.blindAbWinnerLabelKo}")
         }
 
         StudioMetricBar(
@@ -1211,7 +1263,7 @@ private fun HillClimbRunCard(run: HillClimbRunSummary) {
 
         if (run.rounds.isNotEmpty()) {
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                Text("라운드별 단조 개선 추이", style = MaterialTheme.typography.labelLarge, color = tokens.fg2)
+                Text("라운드별 점수 변화", style = MaterialTheme.typography.labelLarge, color = tokens.fg2)
                 run.rounds.forEach { round ->
                     HillClimbRoundRow(round = round)
                 }
@@ -1220,8 +1272,8 @@ private fun HillClimbRunCard(run: HillClimbRunSummary) {
 
         if (run.requiresOwnerApprovalToSwapPin) {
             NoticeBox(
-                title = "소유자 승인 전까지 핀이 유지됩니다",
-                body = "릴리스 핀 교체는 맥 데스크톱 소유자 세션에서만 확정할 수 있습니다.",
+                title = "소유자 승인 전까지 고정 버전이 유지됩니다",
+                body = "배포 고정 버전 교체는 맥 데스크톱 소유자 세션에서만 확정할 수 있습니다.",
                 tone = NoticeTone.INFO,
                 icon = DsIcons.Lock,
                 emphasized = false,
@@ -1363,4 +1415,10 @@ internal fun formatTokenCount(count: Long): String {
         count >= 1_000L -> String.format(Locale.US, "%.1fK", count / 1_000.0)
         else -> count.toString()
     }
+}
+
+internal fun formatSkillVersion(version: String): String {
+    val trimmed = version.trim()
+    if (trimmed.isEmpty() || trimmed.equals("pinned", ignoreCase = true)) return "고정 버전"
+    return if (trimmed.startsWith("v", ignoreCase = true)) trimmed else "v$trimmed"
 }

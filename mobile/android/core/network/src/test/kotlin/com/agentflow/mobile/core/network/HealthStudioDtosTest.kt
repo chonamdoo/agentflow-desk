@@ -129,7 +129,7 @@ class HealthStudioDtosTest {
                   "targetRef": "main",
                   "affectedRoute": "/api/bots/health-summary",
                   "targetUrl": null,
-                  "executionMode": "read_only_sandbox_plan",
+                  "executionMode": "read_only_sandbox",
                   "approvalStatus": "awaiting_owner_approval",
                   "decisionActor": null,
                   "decisionReason": null,

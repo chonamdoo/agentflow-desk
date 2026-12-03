@@ -156,7 +156,12 @@ class HealthStudioViewModel @Inject constructor(
                     invalidateInFlightRequests()
                     mutableState.value = HealthStudioUiState(activeScope = nextScope)
                 } else {
-                    mutableState.update { it.copy(activeScope = nextScope) }
+                    mutableState.update { current ->
+                        current.copy(
+                            activeScope = nextScope,
+                            reproReadOnlyBlocked = if (MobileScope.isMobileOwner(nextScope)) false else current.reproReadOnlyBlocked,
+                        )
+                    }
                 }
             }
         }
@@ -228,9 +233,13 @@ class HealthStudioViewModel @Inject constructor(
     fun loadAll(forceRefresh: Boolean = false) {
         if (hostRepository.activeProfile.value == null) return
         val current = mutableState.value
-        val shouldLoadHealth = forceRefresh || current.healthSummary !is Loadable.Loaded
-        val shouldLoadRepro = forceRefresh || (current.reproRuns !is Loadable.Loaded && !current.reproCapabilityUnavailable)
-        val shouldLoadHill = forceRefresh || current.hillClimbRuns !is Loadable.Loaded
+        val shouldLoadHealth = forceRefresh || (current.healthSummary !is Loadable.Loaded && current.healthSummary !is Loadable.Loading)
+        val shouldLoadRepro = forceRefresh || (
+            current.reproRuns !is Loadable.Loaded &&
+                current.reproRuns !is Loadable.Loading &&
+                !current.reproCapabilityUnavailable
+            )
+        val shouldLoadHill = forceRefresh || (current.hillClimbRuns !is Loadable.Loaded && current.hillClimbRuns !is Loadable.Loading)
 
         if (!shouldLoadHealth && !shouldLoadRepro && !shouldLoadHill) return
 
@@ -349,7 +358,7 @@ class HealthStudioViewModel @Inject constructor(
                 val studioError = error as? HealthStudioException
                 val capabilityOff = studioError?.kind == HealthStudioFailureKind.CAPABILITY_UNAVAILABLE
                 val forbidden = studioError?.kind == HealthStudioFailureKind.FORBIDDEN
-                val message = error.message ?: "재현 계획을 만들지 못했습니다."
+                val message = userFacingErrorMessage(error, "재현 계획을 만들지 못했습니다.")
                 mutableState.update { state ->
                     state.copy(
                         reproCapabilityUnavailable = state.reproCapabilityUnavailable || capabilityOff,
@@ -378,7 +387,7 @@ class HealthStudioViewModel @Inject constructor(
                 mutableState.update { it.copy(healthSummary = Loadable.Loaded(report)) }
             }.onFailure { error ->
                 mutableState.update {
-                    it.copy(healthSummary = Loadable.Failed(error.message ?: "봇·스킬 건강 정보를 불러오지 못했습니다."))
+                    it.copy(healthSummary = Loadable.Failed(userFacingErrorMessage(error, "봇·스킬 건강 정보를 불러오지 못했습니다.")))
                 }
             }
         }
@@ -403,6 +412,7 @@ class HealthStudioViewModel @Inject constructor(
                     current.copy(
                         reproRuns = Loadable.Loaded(report),
                         reproCapabilityUnavailable = false,
+                        reproReadOnlyBlocked = if (MobileScope.isMobileOwner(current.activeScope)) false else current.reproReadOnlyBlocked,
                         selectedReproPlanId = resolvedSelection,
                     )
                 }
@@ -412,7 +422,7 @@ class HealthStudioViewModel @Inject constructor(
                 val forbidden = studioError?.kind == HealthStudioFailureKind.FORBIDDEN
                 mutableState.update { current ->
                     current.copy(
-                        reproRuns = Loadable.Failed(error.message ?: "온콜 재현 목록을 불러오지 못했습니다."),
+                        reproRuns = Loadable.Failed(userFacingErrorMessage(error, "온콜 재현 목록을 불러오지 못했습니다.")),
                         reproCapabilityUnavailable = capabilityOff,
                         reproReadOnlyBlocked = current.reproReadOnlyBlocked || forbidden,
                     )
@@ -436,7 +446,7 @@ class HealthStudioViewModel @Inject constructor(
                 mutableState.update { it.copy(hillClimbRuns = Loadable.Loaded(report)) }
             }.onFailure { error ->
                 mutableState.update {
-                    it.copy(hillClimbRuns = Loadable.Failed(error.message ?: "힐클라이밍 기록을 불러오지 못했습니다."))
+                    it.copy(hillClimbRuns = Loadable.Failed(userFacingErrorMessage(error, "힐클라이밍 기록을 불러오지 못했습니다.")))
                 }
             }
         }
@@ -455,5 +465,12 @@ class HealthStudioViewModel @Inject constructor(
         hillClimbJob?.cancel()
         submitJob?.cancel()
         refreshJob?.cancel()
+    }
+
+    private fun userFacingErrorMessage(error: Throwable, fallback: String): String = when (error) {
+        is HealthStudioException -> error.message
+        is com.agentflow.mobile.domain.repository.HostNotConnectedException -> error.message ?: fallback
+        is com.agentflow.mobile.domain.repository.UnauthorizedSessionException -> error.message ?: fallback
+        else -> fallback
     }
 }

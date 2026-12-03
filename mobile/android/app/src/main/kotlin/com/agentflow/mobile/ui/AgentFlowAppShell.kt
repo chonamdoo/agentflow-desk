@@ -567,7 +567,6 @@ fun AgentFlowAppShell(
                             push(AppDestination.BotCatalog)
                         },
                         onOpenHealthStudio = {
-                            healthStudioViewModel.loadAll()
                             push(AppDestination.HealthStudio)
                         },
                         onOpenRoom = { room ->
@@ -882,7 +881,6 @@ fun AgentFlowAppShell(
                         onOpenUsage = { push(AppDestination.Usage) },
                         onOpenIncidents = { push(AppDestination.Incidents) },
                         onOpenHealthStudio = {
-                            healthStudioViewModel.loadAll()
                             push(AppDestination.HealthStudio)
                         },
                         onOpenReference = { push(AppDestination.Reference(it)) },

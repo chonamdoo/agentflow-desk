@@ -28,6 +28,7 @@ import com.agentflow.mobile.domain.repository.HostConnectionRepository
 import com.agentflow.mobile.ui.screens.formatLiftPoints
 import com.agentflow.mobile.ui.screens.formatPercent
 import com.agentflow.mobile.ui.screens.formatScorePercent
+import com.agentflow.mobile.ui.screens.formatSkillVersion
 import com.agentflow.mobile.ui.screens.formatTokenCount
 import com.agentflow.mobile.ui.screens.formatUsd
 import com.agentflow.mobile.viewmodel.HealthStudioViewModel
@@ -142,7 +143,7 @@ class HealthStudioViewModelTest {
         targetRef = "main",
         affectedRoute = "/bots",
         targetUrl = null,
-        executionMode = "read_only_sandbox_plan",
+        executionMode = "read_only_sandbox",
         approvalStatus = ReproApprovalStatus.AWAITING_OWNER_APPROVAL,
         decisionActor = null,
         decisionReason = null,
@@ -306,8 +307,9 @@ class HealthStudioViewModelTest {
     }
 
     @Test
-    fun resetsLoadedStateWhenActiveHostSwitches() = runTest(mainDispatcher) {
+    fun resetsLoadedStateAndDropsInFlightResponseWhenActiveHostSwitches() = runTest(mainDispatcher) {
         val hostFlow = MutableStateFlow<HostProfile?>(hostProfile(id = "host-a"))
+        val gateHostA = CompletableDeferred<Result<BotSkillHealthSummary>>()
         val hostRepo = object : HostConnectionRepository {
             override val profiles = MutableStateFlow(listOf(hostProfile(id = "host-a"), hostProfile(id = "host-b")))
             override val activeProfile = hostFlow
@@ -323,7 +325,56 @@ class HealthStudioViewModelTest {
             override suspend fun previewHost(baseUrl: String) = HostPreview()
         }
         val repo = object : HealthStudioRepository {
-            override suspend fun fetchBotSkillHealthSummary(days: Int) = Result.success(sampleSummary(days))
+            override suspend fun fetchBotSkillHealthSummary(days: Int) = gateHostA.await()
+            override suspend fun fetchOncallReproRuns(limit: Int) = Result.success(
+                OncallReproRunsReport("oncall-repro/1", "", 0, 0, 0, 0, emptyList()),
+            )
+            override suspend fun createOncallReproPlan(draft: CreateOncallReproPlanDraft) =
+                Result.success(samplePlan())
+            override suspend fun fetchHillClimbRuns(limit: Int) = Result.success(
+                HillClimbRunsReport("hill-climb-summary/1", "", 3, true, 0, 0, 0, emptyList()),
+            )
+        }
+
+        val vm = HealthStudioViewModel(hostRepo, repo)
+        vm.loadHealthSummary()
+        runCurrent()
+        assertEquals(Loadable.Loading, vm.state.value.healthSummary)
+
+        hostFlow.value = hostProfile(id = "host-b", scope = "mobile:readonly")
+        runCurrent()
+
+        gateHostA.complete(Result.success(sampleSummary(7)))
+        runCurrent()
+
+        assertEquals(Loadable.Idle, vm.state.value.healthSummary)
+        assertTrue(vm.state.value.isReadOnlyScope)
+    }
+
+    @Test
+    fun loadAllSkipsDuplicateCallsWhileAlreadyLoadingAndClearsReadOnlyFlagOnScopeUpgrade() = runTest(mainDispatcher) {
+        val hostFlow = MutableStateFlow<HostProfile?>(hostProfile(id = "host-1", scope = "mobile:readonly"))
+        val hostRepo = object : HostConnectionRepository {
+            override val profiles = MutableStateFlow(listOf(hostProfile(id = "host-1", scope = "mobile:readonly")))
+            override val activeProfile = hostFlow
+            override val vpnState = MutableStateFlow(VpnTransportState())
+            override suspend fun saveAndActivateProfile(profile: HostProfile, bearerToken: String?) = Unit
+            override suspend fun switchActiveHost(profileId: String): HostProfile? = activeProfile.value
+            override suspend fun removeProfile(profileId: String) = Unit
+            override suspend fun pairFromPayload(payload: PairingPayload, deviceLabel: String) =
+                Result.failure<HostProfile>(UnsupportedOperationException())
+            override suspend fun probeHost(baseUrl: String, bearerToken: String?) = HostProbeResult(true)
+            override suspend fun activeBearerToken(): String = "tok"
+            override suspend fun signOutActiveDevice() = Result.success(Unit)
+            override suspend fun previewHost(baseUrl: String) = HostPreview()
+        }
+        val gate = CompletableDeferred<Result<BotSkillHealthSummary>>()
+        var healthFetches = 0
+        val repo = object : HealthStudioRepository {
+            override suspend fun fetchBotSkillHealthSummary(days: Int): Result<BotSkillHealthSummary> {
+                healthFetches++
+                return gate.await()
+            }
             override suspend fun fetchOncallReproRuns(limit: Int) = Result.success(
                 OncallReproRunsReport("oncall-repro/1", "", 0, 0, 0, 0, emptyList()),
             )
@@ -336,14 +387,22 @@ class HealthStudioViewModelTest {
 
         val vm = HealthStudioViewModel(hostRepo, repo)
         vm.loadAll()
+        vm.loadAll()
         runCurrent()
-        assertTrue(vm.state.value.healthSummary is Loadable.Loaded)
+        assertEquals(1, healthFetches)
 
-        hostFlow.value = hostProfile(id = "host-b", scope = "mobile:readonly")
+        gate.complete(Result.success(sampleSummary(7)))
         runCurrent()
 
-        assertEquals(Loadable.Idle, vm.state.value.healthSummary)
-        assertTrue(vm.state.value.isReadOnlyScope)
+        vm.updateTitle("읽기 전용 시도")
+        vm.submitReproPlan()
+        runCurrent()
+        assertTrue(vm.state.value.reproReadOnlyBlocked)
+
+        hostFlow.value = hostProfile(id = "host-1", scope = "mobile:standard")
+        runCurrent()
+        assertFalse(vm.state.value.reproReadOnlyBlocked)
+        assertTrue(vm.state.value.canCreateReproPlan)
     }
 
     @Test
@@ -360,5 +419,9 @@ class HealthStudioViewModelTest {
         assertEquals("0", formatTokenCount(0L))
         assertEquals("4.5K", formatTokenCount(4_500L))
         assertEquals("1.2M", formatTokenCount(1_200_000L))
+        assertEquals("고정 버전", formatSkillVersion("pinned"))
+        assertEquals("고정 버전", formatSkillVersion("  "))
+        assertEquals("v1.2.0", formatSkillVersion("1.2.0"))
+        assertEquals("v2.0", formatSkillVersion("v2.0"))
     }
 }

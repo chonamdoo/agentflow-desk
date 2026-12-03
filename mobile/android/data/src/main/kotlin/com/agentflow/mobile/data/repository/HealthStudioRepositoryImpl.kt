@@ -39,9 +39,11 @@ import com.agentflow.mobile.domain.repository.HealthStudioRepository
 import com.agentflow.mobile.domain.repository.HostConnectionRepository
 import com.agentflow.mobile.domain.repository.HostNotConnectedException
 import com.agentflow.mobile.domain.repository.UnauthorizedSessionException
+import java.io.IOException
 import javax.inject.Inject
 import javax.inject.Singleton
 import kotlin.coroutines.cancellation.CancellationException
+import kotlinx.serialization.SerializationException
 import retrofit2.Response
 
 internal object HealthStudioMapper {
@@ -341,12 +343,6 @@ internal object HealthStudioMapper {
                     httpStatus = status,
                     message = "현재 기기 권한으로는 이 작업을 수행할 수 없습니다.",
                 )
-                status == 423 -> HealthStudioException(
-                    kind = HealthStudioFailureKind.BOOT_HOLD,
-                    code = normalized,
-                    httpStatus = status,
-                    message = "호스트가 대기 잠금 상태입니다. 잠금을 해제한 뒤 다시 시도해 주세요.",
-                )
                 status >= 500 -> HealthStudioException(
                     kind = HealthStudioFailureKind.SERVER_OR_NETWORK,
                     code = normalized,
@@ -423,8 +419,35 @@ class HealthStudioRepositoryImpl @Inject constructor(
         Result.success(block())
     } catch (ce: CancellationException) {
         throw ce
-    } catch (t: Throwable) {
-        Result.failure(t)
+    } catch (known: HealthStudioException) {
+        Result.failure(known)
+    } catch (notConnected: HostNotConnectedException) {
+        Result.failure(notConnected)
+    } catch (unauthorized: UnauthorizedSessionException) {
+        Result.failure(unauthorized)
+    } catch (_: IOException) {
+        Result.failure(
+            HealthStudioException(
+                kind = HealthStudioFailureKind.SERVER_OR_NETWORK,
+                code = "network_error",
+                message = "호스트에 연결하지 못했습니다. 네트워크 상태를 확인한 뒤 다시 시도해 주세요.",
+            ),
+        )
+    } catch (_: SerializationException) {
+        Result.failure(
+            HealthStudioException(
+                kind = HealthStudioFailureKind.SERVER_OR_NETWORK,
+                code = "invalid_response",
+                message = "서버 응답 형식이 올바르지 않습니다.",
+            ),
+        )
+    } catch (_: Throwable) {
+        Result.failure(
+            HealthStudioException(
+                kind = HealthStudioFailureKind.SERVER_OR_NETWORK,
+                message = "요청을 처리하지 못했습니다. 잠시 후 다시 시도해 주세요.",
+            ),
+        )
     }
 
     private fun <T> requireSuccessBody(response: Response<T>): T {

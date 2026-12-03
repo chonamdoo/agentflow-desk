@@ -22,7 +22,9 @@ import com.agentflow.mobile.domain.repository.HealthStudioException
 import com.agentflow.mobile.domain.repository.HealthStudioFailureKind
 import com.agentflow.mobile.domain.repository.HostNotConnectedException
 import com.agentflow.mobile.domain.repository.UnauthorizedSessionException
+import java.io.IOException
 import kotlinx.coroutines.test.runTest
+import kotlinx.serialization.SerializationException
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.ResponseBody.Companion.toResponseBody
 import org.junit.Assert.assertEquals
@@ -318,5 +320,49 @@ class HealthStudioRepositoryImplTest {
         val result = repo.fetchBotSkillHealthSummary()
 
         assertTrue(result.exceptionOrNull() is HostNotConnectedException)
+    }
+
+    @Test
+    fun mapsBootHold409AndSanitizesNetworkAndSerializationExceptions() = runTest {
+        val bootHoldApi = object : StubApiService() {
+            override suspend fun createOncallReproPlan(
+                request: CreateOncallReproPlanRequestDto,
+            ): Response<OncallReproPlanEnvelopeDto> = Response.error(
+                409,
+                """{"error":{"code":"host_boot_hold","message":"boot hold"}}"""
+                    .toResponseBody("application/json".toMediaType()),
+            )
+        }
+        val draft = CreateOncallReproPlanDraft(title = "장애", incidentSummary = "요약")
+        val bootHoldResult = HealthStudioRepositoryImpl(FakeHostRepository(), bootHoldApi)
+            .createOncallReproPlan(draft)
+        val bootHoldErr = bootHoldResult.exceptionOrNull() as HealthStudioException
+        assertEquals(HealthStudioFailureKind.BOOT_HOLD, bootHoldErr.kind)
+        assertEquals(409, bootHoldErr.httpStatus)
+
+        val ioApi = object : StubApiService() {
+            override suspend fun getBotSkillHealthSummary(days: Int): Response<BotSkillHealthSummaryDto> {
+                throw IOException("Failed to connect to /100.64.0.1:4141")
+            }
+        }
+        val ioErr = HealthStudioRepositoryImpl(FakeHostRepository(), ioApi)
+            .fetchBotSkillHealthSummary()
+            .exceptionOrNull() as HealthStudioException
+        assertEquals(HealthStudioFailureKind.SERVER_OR_NETWORK, ioErr.kind)
+        assertEquals("network_error", ioErr.code)
+        assertTrue(ioErr.message.contains("네트워크"))
+        assertTrue(!ioErr.message.contains("100.64.0.1"))
+
+        val serializationApi = object : StubApiService() {
+            override suspend fun getHillClimbRuns(limit: Int): Response<HillClimbRunsResponseDto> {
+                throw SerializationException("Unexpected JSON token at offset 12")
+            }
+        }
+        val serErr = HealthStudioRepositoryImpl(FakeHostRepository(), serializationApi)
+            .fetchHillClimbRuns()
+            .exceptionOrNull() as HealthStudioException
+        assertEquals(HealthStudioFailureKind.SERVER_OR_NETWORK, serErr.kind)
+        assertEquals("invalid_response", serErr.code)
+        assertTrue(serErr.message.contains("응답 형식"))
     }
 }

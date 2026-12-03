@@ -106,7 +106,7 @@ data class OncallReproPlanDto(
     val targetRef: String = "main",
     val affectedRoute: String? = null,
     val targetUrl: String? = null,
-    val executionMode: String = "read_only_sandbox_plan",
+    val executionMode: String = "read_only_sandbox",
     val approvalStatus: String = "awaiting_owner_approval",
     val decisionActor: String? = null,
     val decisionReason: String? = null,
