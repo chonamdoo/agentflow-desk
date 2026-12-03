@@ -7,6 +7,20 @@ use crate::read::{get_inbox_item_on_conn, get_session_on_conn};
 use crate::settings::{is_known_provider_id, normalize_provider_id};
 use crate::write::{append_event_on_conn, new_uuid, now_iso, with_write_tx};
 
+/// Returns `true` when a turn failure code indicates the provider thread may be mid-loop, poisoned, or unresumable and its `resume_token` must be rotated.
+pub fn is_resume_poisoning_failure_code(error_code: Option<&str>) -> bool {
+    matches!(
+        error_code.map(str::trim),
+        Some(
+            "turn_timeout"
+                | "cli_missing_result"
+                | "cli_wait_failed"
+                | "cli_startup_timeout"
+                | "session_not_found"
+        )
+    )
+}
+
 /// Normalizes a session provider ID or alias (`claude-code` -> `claude`, `antigravity` -> `agy`) when valid.
 pub fn normalize_session_provider_id(raw: &str) -> Option<String> {
     let lower = raw.trim().to_ascii_lowercase();
@@ -399,10 +413,7 @@ fn extract_initial_prompt_text(input: &Value) -> Option<&str> {
 }
 
 fn derive_first_line_title(text: &str) -> Option<String> {
-    let first_line = text
-        .lines()
-        .map(str::trim)
-        .find(|line| !line.is_empty())?;
+    let first_line = text.lines().map(str::trim).find(|line| !line.is_empty())?;
     let truncated = crate::validation::truncate_utf8_chars(first_line, 72).trim_end();
     (!truncated.is_empty()).then(|| truncated.to_string())
 }
@@ -488,11 +499,7 @@ pub(crate) fn create_session_on_conn(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToString::to_string);
-    let default_role = if project_id.is_some() {
-        "pm"
-    } else {
-        "worker"
-    };
+    let default_role = if project_id.is_some() { "pm" } else { "worker" };
     let role = input
         .get("role")
         .and_then(Value::as_str)
@@ -723,18 +730,10 @@ impl DeskDb {
                     current.account_id,
                     Some("invalid_account_id"),
                 )?;
-                let model = patch_optional_nullable_text(
-                    &patch_clone,
-                    &["model"],
-                    current.model,
-                    None,
-                )?;
-                let effort = patch_optional_nullable_text(
-                    &patch_clone,
-                    &["effort"],
-                    current.effort,
-                    None,
-                )?;
+                let model =
+                    patch_optional_nullable_text(&patch_clone, &["model"], current.model, None)?;
+                let effort =
+                    patch_optional_nullable_text(&patch_clone, &["effort"], current.effort, None)?;
                 let patched_autonomy = crate::settings::normalize_autonomy_level(
                     patch_clone.get("autonomy").and_then(Value::as_str),
                 );
@@ -1611,7 +1610,11 @@ impl DeskDb {
     /// A stop/steer has already settled this turn. Attach only the observed
     /// response activity; never reopen the turn or modify the next response.
     pub fn record_interrupted_turn_files(
-        &self, session_id: &str, thread_id: &str, turn_id: &str, files: Value,
+        &self,
+        session_id: &str,
+        thread_id: &str,
+        turn_id: &str,
+        files: Value,
     ) -> Result<(), DbError> {
         let now = now_iso();
         self.with_conn(|conn| with_write_tx(conn, |tx| {
@@ -1715,7 +1718,7 @@ impl DeskDb {
                      WHERE session_id = ?1 AND id = ?2",
                     params![sid, trid, now, error_json],
                 )?;
-                let clear_resume = i64::from(code == "turn_timeout");
+                let clear_resume = i64::from(is_resume_poisoning_failure_code(Some(code.as_str())));
                 tx.execute(
                     "UPDATE sessions SET \
                      status = CASE \
@@ -1771,17 +1774,28 @@ impl DeskDb {
         })
     }
 
-    /// Clears a session's stored `resume_token` so the next turn starts a fresh provider thread.
+    /// Clears a session's stored `resume_token` and emits `session.updated` so the next turn starts a fresh provider thread.
     pub fn clear_session_resume_token(&self, session_id: &str) -> Result<bool, DbError> {
         let sid = session_id.to_string();
         let now = now_iso();
         self.with_conn(|conn| {
-            let changed = conn.execute(
-                "UPDATE sessions SET resume_token = NULL, updated_at = ?2 \
-                 WHERE id = ?1 AND resume_token IS NOT NULL",
-                params![sid, now],
-            )?;
-            Ok(changed > 0)
+            with_write_tx(conn, |tx| {
+                let changed = tx.execute(
+                    "UPDATE sessions SET resume_token = NULL, updated_at = ?2 \
+                     WHERE id = ?1 AND resume_token IS NOT NULL",
+                    params![sid, now],
+                )?;
+                if changed > 0 {
+                    let updated = get_session_on_conn(tx, &sid)?;
+                    append_event_on_conn(
+                        tx,
+                        Some(&sid),
+                        "session.updated",
+                        &json!({ "session": updated }),
+                    )?;
+                }
+                Ok(changed > 0)
+            })
         })
     }
 
@@ -1881,7 +1895,9 @@ impl DeskDb {
                 (source.autonomy.clone(), true)
             } else {
                 (
-                    body_autonomy.unwrap_or(source.autonomy.as_str()).to_string(),
+                    body_autonomy
+                        .unwrap_or(source.autonomy.as_str())
+                        .to_string(),
                     false,
                 )
             };
@@ -2483,7 +2499,10 @@ mod tests {
             queued_unchanged["turnId"].as_str().unwrap(),
         )
         .unwrap();
-        assert_eq!(db.get_session(&session.id).unwrap().effort.as_deref(), Some("xhigh"));
+        assert_eq!(
+            db.get_session(&session.id).unwrap().effort.as_deref(),
+            Some("xhigh")
+        );
 
         let same_model_clear = super::ChatTurnModel {
             provider: "codex".into(),
@@ -2554,7 +2573,13 @@ mod tests {
             ("claude", "claude", "opus", "high", "acc-claude-1"),
             ("codex", "codex", "gpt-5.4", "xhigh", "acc-codex-1"),
             ("agy", "agy", "gemini-4-neon-high", "high", "acc-agy-1"),
-            ("antigravity", "agy", "claude-opus-5-5-medium", "medium", "acc-agy-2"),
+            (
+                "antigravity",
+                "agy",
+                "claude-opus-5-5-medium",
+                "medium",
+                "acc-agy-2",
+            ),
         ] {
             let (created, _) = db
                 .create_session(&json!({
@@ -2581,20 +2606,41 @@ mod tests {
     #[test]
     fn turn_diff_interrupted_evidence_is_idempotent_and_does_not_change_the_next_turn() {
         let db = DeskDb::open_in_memory(Some(&migrations_dir())).unwrap();
-        let (session, _) = db.create_session(&json!({"provider":"codex","cwd":"/tmp"})).unwrap();
-        let first = db.append_session_turn_message(&session.id, "messages", &json!({"text":"one"})).unwrap();
-        let second = db.append_session_turn_message(&session.id, "messages", &json!({"text":"two","whenBusy":"steer"})).unwrap();
+        let (session, _) = db
+            .create_session(&json!({"provider":"codex","cwd":"/tmp"}))
+            .unwrap();
+        let first = db
+            .append_session_turn_message(&session.id, "messages", &json!({"text":"one"}))
+            .unwrap();
+        let second = db
+            .append_session_turn_message(
+                &session.id,
+                "messages",
+                &json!({"text":"two","whenBusy":"steer"}),
+            )
+            .unwrap();
         let tid = first["threadId"].as_str().unwrap();
-        let files = json!({"files":[{"path":"one","action":"edit","state":"applied"}],"truncated":false});
+        let files =
+            json!({"files":[{"path":"one","action":"edit","state":"applied"}],"truncated":false});
         for turn in [&first, &first, &second] {
-            db.record_interrupted_turn_files(&session.id, tid, turn["turnId"].as_str().unwrap(), files.clone()).unwrap();
+            db.record_interrupted_turn_files(
+                &session.id,
+                tid,
+                turn["turnId"].as_str().unwrap(),
+                files.clone(),
+            )
+            .unwrap();
         }
         let snap = db.session_snapshot(&session.id, None).unwrap();
         assert_eq!(snap.turns[0].status, "interrupted");
         assert_eq!(snap.turns[1].status, "running");
         let snapshot = serde_json::to_value(snap).unwrap();
-        let evidence: Vec<_> = snapshot["items"].as_array().unwrap().iter()
-            .filter(|r| r["item"]["fileEvidence"].is_object()).collect();
+        let evidence: Vec<_> = snapshot["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|r| r["item"]["fileEvidence"].is_object())
+            .collect();
         assert_eq!(evidence.len(), 1);
         assert_eq!(evidence[0]["turnId"], first["turnId"]);
         assert_eq!(evidence[0]["item"]["fileEvidence"], files);
@@ -2627,7 +2673,10 @@ mod tests {
             .expect("queued turn");
         assert_eq!(t2["status"], "queued");
         let t2_id = t2["turnId"].as_str().expect("t2 id").to_string();
-        assert!(db.is_session_turn_queued(&sess.id, &t2_id).expect("queued flag"));
+        assert!(
+            db.is_session_turn_queued(&sess.id, &t2_id)
+                .expect("queued flag")
+        );
 
         let snap_mid = db.session_snapshot(&sess.id, None).expect("snapshot");
         assert_eq!(snap_mid.turns[0].status, "running");
@@ -2678,7 +2727,10 @@ mod tests {
             .append_session_turn_message(&sess.id, "messages", &json!({ "text": "omitted-queues" }))
             .expect("t_omitted");
         assert_eq!(t_omitted["status"], "queued");
-        let t_omitted_id = t_omitted["turnId"].as_str().expect("t_omitted id").to_string();
+        let t_omitted_id = t_omitted["turnId"]
+            .as_str()
+            .expect("t_omitted id")
+            .to_string();
 
         let next_q = db
             .next_queued_session_turn(&sess.id)
@@ -2766,7 +2818,12 @@ mod tests {
         let order: Vec<(&str, &str)> = snap
             .items
             .iter()
-            .map(|rec| (rec.turn_id.as_str(), rec.item["kind"].as_str().unwrap_or("")))
+            .map(|rec| {
+                (
+                    rec.turn_id.as_str(),
+                    rec.item["kind"].as_str().unwrap_or(""),
+                )
+            })
             .collect();
         assert_eq!(
             order,
@@ -2942,8 +2999,12 @@ mod tests {
             .expect("t1");
         db.append_session_turn_message(&sess_with_queue.id, "messages", &json!({ "text": "t2" }))
             .expect("t2 queued");
-        db.append_session_turn_message(&sess_without_queue.id, "messages", &json!({ "text": "s1" }))
-            .expect("s1");
+        db.append_session_turn_message(
+            &sess_without_queue.id,
+            "messages",
+            &json!({ "text": "s1" }),
+        )
+        .expect("s1");
 
         db.with_conn(|conn| {
             super::repair_orphaned_running_turns_on_conn(conn)?;

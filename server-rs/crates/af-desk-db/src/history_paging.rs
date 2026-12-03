@@ -333,8 +333,11 @@ impl DeskDb {
                     "items": [],
                 }));
             }
-            let messages =
-                list_bot_chat_messages_on_conn(conn, &canonical_bot_id, Some(&effective_conversation_id))?;
+            let messages = list_bot_chat_messages_on_conn(
+                conn,
+                &canonical_bot_id,
+                Some(&effective_conversation_id),
+            )?;
             Ok(json!({
                 "ok": true,
                 "botId": canonical_bot_id,
@@ -790,8 +793,7 @@ impl DeskDb {
         self.with_conn(|conn| {
             let row = conn
                 .query_row(
-                    "SELECT turn_id,
-                            COALESCE(last_context_tokens, 0),
+                    "SELECT COALESCE(last_context_tokens, 0),
                             COALESCE(peak_context_tokens, 0),
                             COALESCE(input_tokens, 0),
                             COALESCE(output_tokens, 0),
@@ -805,13 +807,12 @@ impl DeskDb {
                     params![session_id, exclude_turn_id],
                     |r| {
                         Ok(crate::models::SessionLatestUsage {
-                            turn_id: r.get(0)?,
-                            last_context_tokens: r.get::<_, i64>(1)?.max(0),
-                            peak_context_tokens: r.get::<_, i64>(2)?.max(0),
-                            input_tokens: r.get::<_, i64>(3)?.max(0),
-                            output_tokens: r.get::<_, i64>(4)?.max(0),
-                            cache_read_tokens: r.get::<_, i64>(5)?.max(0),
-                            cache_write_tokens: r.get::<_, i64>(6)?.max(0),
+                            last_context_tokens: r.get::<_, i64>(0)?.max(0),
+                            peak_context_tokens: r.get::<_, i64>(1)?.max(0),
+                            input_tokens: r.get::<_, i64>(2)?.max(0),
+                            output_tokens: r.get::<_, i64>(3)?.max(0),
+                            cache_read_tokens: r.get::<_, i64>(4)?.max(0),
+                            cache_write_tokens: r.get::<_, i64>(5)?.max(0),
                         })
                     },
                 )

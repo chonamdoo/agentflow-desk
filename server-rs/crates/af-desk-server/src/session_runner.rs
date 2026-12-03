@@ -8,7 +8,8 @@ use af_desk_db::validation::truncate_utf8_chars;
 use af_desk_db::write_usage::CodexCumulativeContext;
 use af_desk_db::{
     DbError, DeskDb, RecordRateLimitWindowInput, RecordTurnUsageInput, SessionLatestUsage,
-    SessionRecord, normalize_autonomy_level, normalize_provider_id, read_settings_json,
+    SessionRecord, is_resume_poisoning_failure_code, normalize_autonomy_level,
+    normalize_provider_id, read_settings_json,
 };
 use af_redact::redact_sensitive_text_untruncated;
 use af_skill_bundle::auto_resolve::{
@@ -27,8 +28,9 @@ use crate::agent_instructions::{
 use crate::agy_account::{resolve_agy_account_env, resolve_user_home_dir};
 use crate::agy_acp::AcpTurnPlan;
 use crate::bot_chat_runner::{
-    BotChatOrigin, BotChatRuntime, execute_bot_turn, mentions_estopped_bot,
-    model_context_window_for_id, prepare_bot_chat_turn, resolve_mentioned_bot,
+    BOT_COMPACTION_TOKEN_THRESHOLD, BotChatOrigin, BotChatRuntime, execute_bot_turn,
+    mentions_estopped_bot, model_context_window_for_id, prepare_bot_chat_turn,
+    resolve_mentioned_bot, should_reseed_bot_resume,
 };
 use crate::prompt_compaction::{
     CompactionMessage, compact_structured_checkpoint, render_handoff_summary_block,
@@ -70,7 +72,7 @@ pub(crate) const MAX_HANDOFF_TURNS: usize = 12;
 const MAX_HANDOFF_CHARS: usize = 8_000;
 const HANDOFF_HEADER: &str = "[Previous Conversation Handoff]";
 /// Context token threshold at which PM and orchestrator sessions drop `--resume` and reseed with a structured handoff.
-pub const PM_SESSION_RESEED_TOKEN_THRESHOLD: i64 = 90_000;
+pub const PM_SESSION_RESEED_TOKEN_THRESHOLD: i64 = BOT_COMPACTION_TOKEN_THRESHOLD;
 const PM_SESSION_LEGACY_OUTPUT_RESEED_THRESHOLD: i64 = 30_000;
 const SESSION_RESEED_SUMMARY_MAX_BYTES: usize = 4_096;
 const SESSION_RESEED_RECENT_TURNS: usize = 6;
@@ -789,13 +791,8 @@ fn format_conversation_handoff_with_limit<'a, T: Eq + Hash>(
 /// Reason a session turn dropped its existing provider `resume_token` to reseed cleanly.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SessionReseedReason {
-    ContextThresholdExceeded {
-        estimated_tokens: i64,
-        threshold: i64,
-    },
-    PriorTurnFailed {
-        error_code_is_timeout: bool,
-    },
+    ContextThresholdExceeded,
+    PriorTurnPoisoned,
 }
 
 /// Outcome of evaluating whether a session turn should keep `--resume` or reseed cleanly.
@@ -813,18 +810,10 @@ fn is_pm_or_orchestrator_role(role: &str) -> bool {
     )
 }
 
-fn pm_session_reseed_threshold(model: Option<&str>) -> i64 {
-    let half_window = model_context_window_for_id(model).max(0) / 2;
-    if half_window > 0 {
-        PM_SESSION_RESEED_TOKEN_THRESHOLD.min(half_window)
-    } else {
-        PM_SESSION_RESEED_TOKEN_THRESHOLD
-    }
-}
-
 /// Evaluates whether a session turn should keep its provider `resume_token` or reseed with a clean structured handoff.
 pub fn evaluate_session_resume_policy(
     role: &str,
+    provider: &str,
     model: Option<&str>,
     incoming_resume_token: Option<&str>,
     latest_usage: Option<&SessionLatestUsage>,
@@ -834,22 +823,21 @@ pub fn evaluate_session_resume_policy(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned);
-    let prior_failed = prior_turn_outcome.filter(|(status, _)| *status == "failed");
+    let prior_poisoned = prior_turn_outcome
+        .is_some_and(|(status, code)| status == "failed" && is_resume_poisoning_failure_code(code));
 
     let Some(token) = clean_resume else {
         return SessionResumeDecision {
             effective_resume_token: None,
             reseed_reason: None,
-            use_structured_handoff: prior_failed.is_some(),
+            use_structured_handoff: prior_poisoned,
         };
     };
 
-    if let Some((_, error_code)) = prior_failed {
+    if prior_poisoned {
         return SessionResumeDecision {
             effective_resume_token: None,
-            reseed_reason: Some(SessionReseedReason::PriorTurnFailed {
-                error_code_is_timeout: error_code == Some("turn_timeout"),
-            }),
+            reseed_reason: Some(SessionReseedReason::PriorTurnPoisoned),
             use_structured_handoff: true,
         };
     }
@@ -857,7 +845,7 @@ pub fn evaluate_session_resume_policy(
     if is_pm_or_orchestrator_role(role)
         && let Some(usage) = latest_usage
     {
-        let threshold = pm_session_reseed_threshold(model);
+        let context_window = model_context_window_for_id(model);
         let measured = if usage.last_context_tokens > 0 {
             Some(usage.last_context_tokens)
         } else if usage.peak_context_tokens > 0 {
@@ -866,38 +854,27 @@ pub fn evaluate_session_resume_policy(
             None
         };
         if let Some(tokens) = measured {
-            if tokens >= threshold {
+            if should_reseed_bot_resume(tokens, context_window) {
                 return SessionResumeDecision {
                     effective_resume_token: None,
-                    reseed_reason: Some(SessionReseedReason::ContextThresholdExceeded {
-                        estimated_tokens: tokens,
-                        threshold,
-                    }),
+                    reseed_reason: Some(SessionReseedReason::ContextThresholdExceeded),
                     use_structured_handoff: true,
                 };
             }
-        } else {
+        } else if matches!(
+            SupportedProvider::from_id(provider),
+            Ok(SupportedProvider::Claude)
+        ) {
             let legacy_input = usage
                 .input_tokens
                 .saturating_add(usage.cache_read_tokens)
                 .saturating_add(usage.cache_write_tokens);
-            if legacy_input >= threshold {
+            if should_reseed_bot_resume(legacy_input, context_window)
+                || usage.output_tokens >= PM_SESSION_LEGACY_OUTPUT_RESEED_THRESHOLD
+            {
                 return SessionResumeDecision {
                     effective_resume_token: None,
-                    reseed_reason: Some(SessionReseedReason::ContextThresholdExceeded {
-                        estimated_tokens: legacy_input,
-                        threshold,
-                    }),
-                    use_structured_handoff: true,
-                };
-            }
-            if usage.output_tokens >= PM_SESSION_LEGACY_OUTPUT_RESEED_THRESHOLD {
-                return SessionResumeDecision {
-                    effective_resume_token: None,
-                    reseed_reason: Some(SessionReseedReason::ContextThresholdExceeded {
-                        estimated_tokens: usage.output_tokens,
-                        threshold: PM_SESSION_LEGACY_OUTPUT_RESEED_THRESHOLD,
-                    }),
+                    reseed_reason: Some(SessionReseedReason::ContextThresholdExceeded),
                     use_structured_handoff: true,
                 };
             }
@@ -2815,6 +2792,7 @@ async fn resolve_session_resume_decision(
     let sid = session.id.clone();
     let tid = turn_id.to_string();
     let role = session.role.clone();
+    let provider = session.provider.clone();
     let model = session.model.clone();
     let incoming_token = session.resume_token.clone();
     run_db(db, move |d| {
@@ -2825,6 +2803,7 @@ async fn resolve_session_resume_decision(
             .map(|(status, err_code)| (status.as_str(), err_code.as_deref()));
         Ok(evaluate_session_resume_policy(
             &role,
+            &provider,
             model.as_deref(),
             incoming_token.as_deref(),
             latest_usage.as_ref(),
@@ -3293,8 +3272,9 @@ async fn run_session_bot_handoff(
     task: String,
     cancel: &mut oneshot::Receiver<()>,
 ) -> Result<String, CliTurnError> {
-    let context = load_session_handoff_context(&runtime.db, &turn.session.id, turn.turn_id, false)
-        .await
+    let context =
+        load_session_handoff_context(&runtime.db, &turn.session.id, turn.turn_id, false)
+            .await
         .map_err(|_| {
             CliTurnError::new("turn_context_failed", "이전 세션 대화를 읽을 수 없습니다.")
         })?;
@@ -3961,37 +3941,58 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
                 }
             };
 
-        let resume_decision = match resolve_session_resume_decision(&db, &session, &turn_id).await {
-            Ok(decision) => decision,
-            Err(err) => {
-                let session_lock = state.session_lock(&session.id);
-                let _session_guard = session_lock.lock().await;
-                if finish_active_turn_handle(&state, &session.id, &turn_id, &mut cancel_rx) {
+        let resume_decision =
+            match resolve_session_resume_decision(&db, &session, &turn_id).await {
+                Ok(decision) => decision,
+                Err(err) => {
+                    let session_lock = state.session_lock(&session.id);
+                    let _session_guard = session_lock.lock().await;
+                    if finish_active_turn_handle(&state, &session.id, &turn_id, &mut cancel_rx) {
+                        return;
+                    }
+                    fail_turn_and_notify(
+                        &db,
+                        &realtime,
+                        &turn,
+                        "turn_context_failed",
+                        &err.to_string(),
+                        None,
+                        None,
+                    )
+                    .await;
+                    drain_next_queued_turn(&db, &state, &realtime, &data_dir, &session.id).await;
                     return;
                 }
-                fail_turn_and_notify(
-                    &db,
-                    &realtime,
-                    &turn,
-                    "turn_context_failed",
-                    &err.to_string(),
-                    None,
-                    None,
-                )
-                .await;
-                drain_next_queued_turn(&db, &state, &realtime, &data_dir, &session.id).await;
-                return;
-            }
-        };
+            };
         if resume_decision.reseed_reason.is_some() {
             let sid_clear = session.id.clone();
-            if let Err(err) = run_db(&db, move |d| d.clear_session_resume_token(&sid_clear)).await {
-                eprintln!(
-                    "Failed to clear reseeded session resume_token for {}: {err}",
-                    session.id
-                );
+            match run_db(&db, move |d| d.clear_session_resume_token(&sid_clear)).await {
+                Ok(cleared) => {
+                    if cleared {
+                        sync_db_events_and_notify(&db, &realtime).await;
+                    }
+                    session.resume_token = None;
+                }
+                Err(err) => {
+                    let session_lock = state.session_lock(&session.id);
+                    let _session_guard = session_lock.lock().await;
+                    if finish_active_turn_handle(&state, &session.id, &turn_id, &mut cancel_rx) {
+                        return;
+                    }
+                    fail_turn_and_notify(
+                        &db,
+                        &realtime,
+                        &turn,
+                        "turn_context_failed",
+                        &err.to_string(),
+                        None,
+                        None,
+                    )
+                    .await;
+                    drain_next_queued_turn(&db, &state, &realtime, &data_dir, &session.id).await;
+                    return;
+                }
             }
-            session.resume_token = None;
         }
         let turn = SessionTurn {
             session: &session,
@@ -4030,27 +4031,27 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
         )
         .await
         {
-                Ok(context) => context,
-                Err(err) => {
-                    let session_lock = state.session_lock(&session.id);
-                    let _session_guard = session_lock.lock().await;
-                    if finish_active_turn_handle(&state, &session.id, &turn_id, &mut cancel_rx) {
-                        return;
-                    }
-                    fail_turn_and_notify(
-                        &db,
-                        &realtime,
-                        &turn,
-                        "turn_context_failed",
-                        &err.to_string(),
-                        None,
-                        None,
-                    )
-                    .await;
-                    drain_next_queued_turn(&db, &state, &realtime, &data_dir, &session.id).await;
+            Ok(context) => context,
+            Err(err) => {
+                let session_lock = state.session_lock(&session.id);
+                let _session_guard = session_lock.lock().await;
+                if finish_active_turn_handle(&state, &session.id, &turn_id, &mut cancel_rx) {
                     return;
                 }
-            };
+                fail_turn_and_notify(
+                    &db,
+                    &realtime,
+                    &turn,
+                    "turn_context_failed",
+                    &err.to_string(),
+                    None,
+                    None,
+                )
+                .await;
+                drain_next_queued_turn(&db, &state, &realtime, &data_dir, &session.id).await;
+                return;
+            }
+        };
 
         let effective_autonomy = load_effective_session_autonomy(&db, &data_dir, &session).await;
         let permission =

@@ -424,7 +424,6 @@ pub struct EventRecord {
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct SessionLatestUsage {
-    pub turn_id: String,
     pub last_context_tokens: i64,
     pub peak_context_tokens: i64,
     pub input_tokens: i64,

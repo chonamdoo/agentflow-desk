@@ -216,10 +216,11 @@ async fn get_session_detail_returns_position_33_assistant_message_with_file_evid
     db.with_conn(|conn| {
         for idx in 1..=14 {
             let turn_id = format!("turn-{idx:02}");
+            let turn_ts = format!("2026-12-01T00:{idx:02}:00+00:00");
             conn.execute(
                 "INSERT INTO turns (session_id, id, thread_id, status, started_at, completed_at, kind) \
                  VALUES (?1, ?2, ?3, 'completed', ?4, ?4, 'messages')",
-                params![session.id, turn_id, thread_id, now],
+                params![session.id, turn_id, thread_id, turn_ts],
             )?;
             let user_pos = (idx * 2 - 1) as i64;
             let asst_pos = (idx * 2) as i64;
@@ -374,11 +375,34 @@ async fn get_session_detail_returns_position_33_assistant_message_with_file_evid
         "/repo/MarkdownText.swift"
     );
 
+    let (snap_status, snap) = harness
+        .req(
+            Method::GET,
+            &format!("/api/sessions/{}/snapshot?turns=2", session.id),
+            None,
+        )
+        .await;
+    assert_eq!(snap_status, StatusCode::OK, "{snap}");
+    assert_eq!(snap["hasMoreTurns"], true);
+    assert!(snap["earlierTurns"].as_i64().unwrap_or(0) > 0);
+    let snap_items = snap["items"].as_array().expect("snapshot items");
+    let snap_last = snap_items.last().expect("snapshot last item");
+    assert_eq!(snap_last["position"], 33);
+    assert_eq!(
+        snap_last["item"]["id"],
+        "4628b85a-1c3d-417e-a422-902c72c2bdf2"
+    );
+    assert_eq!(
+        snap_last["item"]["fileEvidence"]["files"][0]["path"],
+        "/repo/MarkdownText.swift"
+    );
+
     harness.finish().await;
 }
 
 #[tokio::test]
-async fn pm_session_auto_reseeds_when_last_context_tokens_reaches_90k_and_resumes_after_fresh_turn() {
+async fn pm_session_auto_reseeds_when_last_context_tokens_reaches_90k_and_resumes_after_fresh_turn()
+{
     let script = r#"#!/bin/sh
 set -eu
 LOG="__CALLS_LOG__"
@@ -432,7 +456,10 @@ fi
         )
         .await;
     assert_eq!(st, StatusCode::CREATED, "{created}");
-    let sid = created["sessionId"].as_str().expect("sessionId").to_string();
+    let sid = created["sessionId"]
+        .as_str()
+        .expect("sessionId")
+        .to_string();
 
     let d1 = harness.wait_idle(&sid, 1).await;
     assert_eq!(d1["session"]["resumeToken"], "bloated-claude-tok-1");
@@ -836,7 +863,10 @@ fi
         )
         .await;
     assert_eq!(st, StatusCode::CREATED, "{created}");
-    let sid = created["sessionId"].as_str().expect("sessionId").to_string();
+    let sid = created["sessionId"]
+        .as_str()
+        .expect("sessionId")
+        .to_string();
     let _ = harness.wait_idle(&sid, 1).await;
 
     let (st, msg2) = harness
@@ -893,9 +923,8 @@ fn pm_and_orchestrator_role_prompts_bound_exploratory_loops_and_remain_single_li
 }
 
 #[test]
-fn evaluate_session_resume_policy_covers_thresholds_legacy_rows_roles_and_failures() {
+fn evaluate_session_resume_policy_covers_thresholds_legacy_rows_roles_providers_and_failures() {
     let below = SessionLatestUsage {
-        turn_id: "t1".to_string(),
         last_context_tokens: PM_SESSION_RESEED_TOKEN_THRESHOLD - 1,
         peak_context_tokens: PM_SESSION_RESEED_TOKEN_THRESHOLD - 1,
         input_tokens: 100,
@@ -905,6 +934,7 @@ fn evaluate_session_resume_policy_covers_thresholds_legacy_rows_roles_and_failur
     };
     let d_below = evaluate_session_resume_policy(
         "pm",
+        "claude",
         Some("claude-opus-5-5"),
         Some("tok-1"),
         Some(&below),
@@ -920,6 +950,7 @@ fn evaluate_session_resume_policy_covers_thresholds_legacy_rows_roles_and_failur
     };
     let d_at = evaluate_session_resume_policy(
         "pm",
+        "claude",
         Some("claude-opus-5-5"),
         Some("tok-1"),
         Some(&at_threshold),
@@ -928,15 +959,13 @@ fn evaluate_session_resume_policy_covers_thresholds_legacy_rows_roles_and_failur
     assert_eq!(d_at.effective_resume_token, None);
     assert_eq!(
         d_at.reseed_reason,
-        Some(SessionReseedReason::ContextThresholdExceeded {
-            estimated_tokens: 90_000,
-            threshold: 90_000,
-        })
+        Some(SessionReseedReason::ContextThresholdExceeded)
     );
     assert!(d_at.use_structured_handoff);
 
     let d_orch = evaluate_session_resume_policy(
         "orchestrator",
+        "claude",
         Some("claude-opus-5-5"),
         Some("tok-orch"),
         Some(&at_threshold),
@@ -947,6 +976,7 @@ fn evaluate_session_resume_policy_covers_thresholds_legacy_rows_roles_and_failur
 
     let d_agent = evaluate_session_resume_policy(
         "agent",
+        "claude",
         Some("claude-opus-5-5"),
         Some("tok-agent"),
         Some(&at_threshold),
@@ -955,24 +985,45 @@ fn evaluate_session_resume_policy_covers_thresholds_legacy_rows_roles_and_failur
     assert_eq!(d_agent.effective_resume_token.as_deref(), Some("tok-agent"));
     assert_eq!(d_agent.reseed_reason, None);
 
-    let d_agent_failed = evaluate_session_resume_policy(
+    let d_agent_timeout = evaluate_session_resume_policy(
         "agent",
+        "claude",
         Some("claude-opus-5-5"),
         Some("tok-agent"),
         Some(&below),
         Some(("failed", Some("turn_timeout"))),
     );
-    assert_eq!(d_agent_failed.effective_resume_token, None);
+    assert_eq!(d_agent_timeout.effective_resume_token, None);
     assert_eq!(
-        d_agent_failed.reseed_reason,
-        Some(SessionReseedReason::PriorTurnFailed {
-            error_code_is_timeout: true,
-        })
+        d_agent_timeout.reseed_reason,
+        Some(SessionReseedReason::PriorTurnPoisoned)
     );
-    assert!(d_agent_failed.use_structured_handoff);
+    assert!(d_agent_timeout.use_structured_handoff);
+
+    for non_poisoning_code in [
+        "usage_limit_reached",
+        "account_unavailable",
+        "turn_context_failed",
+        "unsupported_provider",
+    ] {
+        let d_keep = evaluate_session_resume_policy(
+            "agent",
+            "claude",
+            Some("claude-opus-5-5"),
+            Some("tok-agent"),
+            Some(&below),
+            Some(("failed", Some(non_poisoning_code))),
+        );
+        assert_eq!(
+            d_keep.effective_resume_token.as_deref(),
+            Some("tok-agent"),
+            "non-poisoning failure {non_poisoning_code} must preserve resume_token"
+        );
+        assert_eq!(d_keep.reseed_reason, None);
+        assert!(!d_keep.use_structured_handoff);
+    }
 
     let legacy_small = SessionLatestUsage {
-        turn_id: "t-leg-small".to_string(),
         last_context_tokens: 0,
         peak_context_tokens: 0,
         input_tokens: 500,
@@ -982,6 +1033,7 @@ fn evaluate_session_resume_policy_covers_thresholds_legacy_rows_roles_and_failur
     };
     let d_leg_small = evaluate_session_resume_policy(
         "pm",
+        "claude",
         Some("claude-opus-5-5"),
         Some("tok-leg"),
         Some(&legacy_small),
@@ -994,7 +1046,6 @@ fn evaluate_session_resume_policy_covers_thresholds_legacy_rows_roles_and_failur
     assert_eq!(d_leg_small.reseed_reason, None);
 
     let legacy_huge_output = SessionLatestUsage {
-        turn_id: "t-leg-out".to_string(),
         last_context_tokens: 0,
         peak_context_tokens: 0,
         input_tokens: 100,
@@ -1004,19 +1055,44 @@ fn evaluate_session_resume_policy_covers_thresholds_legacy_rows_roles_and_failur
     };
     let d_leg_out = evaluate_session_resume_policy(
         "pm",
+        "claude",
         Some("claude-opus-5-5"),
         Some("tok-leg"),
         Some(&legacy_huge_output),
         Some(("completed", None)),
     );
     assert_eq!(d_leg_out.effective_resume_token, None);
-    assert!(matches!(
+    assert_eq!(
         d_leg_out.reseed_reason,
-        Some(SessionReseedReason::ContextThresholdExceeded { .. })
-    ));
+        Some(SessionReseedReason::ContextThresholdExceeded)
+    );
+
+    let codex_cumulative_multistep = SessionLatestUsage {
+        last_context_tokens: 0,
+        peak_context_tokens: 0,
+        input_tokens: 25_000,
+        output_tokens: 3_000,
+        cache_read_tokens: 130_000,
+        cache_write_tokens: 0,
+    };
+    for non_claude in ["codex", "agy"] {
+        let d_non_claude = evaluate_session_resume_policy(
+            "pm",
+            non_claude,
+            Some("gpt-5.4"),
+            Some("tok-non-claude"),
+            Some(&codex_cumulative_multistep),
+            Some(("completed", None)),
+        );
+        assert_eq!(
+            d_non_claude.effective_resume_token.as_deref(),
+            Some("tok-non-claude"),
+            "non-Claude provider {non_claude} with cumulative multi-step tokens and last_context_tokens=0 must keep resume_token"
+        );
+        assert_eq!(d_non_claude.reseed_reason, None);
+    }
 
     let gpt4o_mid = SessionLatestUsage {
-        turn_id: "t-gpt4o".to_string(),
         last_context_tokens: 64_000,
         peak_context_tokens: 64_000,
         input_tokens: 100,
@@ -1026,6 +1102,7 @@ fn evaluate_session_resume_policy_covers_thresholds_legacy_rows_roles_and_failur
     };
     let d_gpt4o = evaluate_session_resume_policy(
         "pm",
+        "codex",
         Some("gpt-4o"),
         Some("tok-gpt"),
         Some(&gpt4o_mid),
@@ -1034,14 +1111,12 @@ fn evaluate_session_resume_policy_covers_thresholds_legacy_rows_roles_and_failur
     assert_eq!(d_gpt4o.effective_resume_token, None);
     assert_eq!(
         d_gpt4o.reseed_reason,
-        Some(SessionReseedReason::ContextThresholdExceeded {
-            estimated_tokens: 64_000,
-            threshold: 64_000,
-        })
+        Some(SessionReseedReason::ContextThresholdExceeded)
     );
 
     let d_no_tok_after_timeout = evaluate_session_resume_policy(
         "pm",
+        "claude",
         Some("claude-opus-5-5"),
         None,
         Some(&below),

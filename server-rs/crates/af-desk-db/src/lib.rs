@@ -65,4 +65,5 @@ pub use validation::{
     validate_strict_datetime,
 };
 pub use write::CreateQaRequestOutcome;
+pub use write_sessions::is_resume_poisoning_failure_code;
 pub use write_usage::{RecordRateLimitWindowInput, RecordTurnUsageInput, SessionUsageAttribution};
