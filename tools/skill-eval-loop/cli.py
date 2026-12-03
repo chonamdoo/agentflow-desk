@@ -27,7 +27,7 @@ from .sealed import (
     HoldoutBoundaryError,
     build_layer2_pass_receipt,
     capture_benchmark_seal,
-    is_inside_directory,
+    validate_external_holdout_path,
     verify_benchmark_seal,
     write_seal_file,
 )
@@ -41,7 +41,8 @@ def _format_report(payload: dict[str, Any], fmt: str) -> str:
     if verdict:
         lines.append(
             f"verdict={verdict} exit={payload.get('exitCode')} "
-            f"rounds={payload.get('roundsExecuted')}/{payload.get('maxRounds')}"
+            f"rounds={payload.get('roundsExecuted')}/{payload.get('maxRounds')} "
+            f"cumulative={payload.get('cumulativeRoundsUsed', payload.get('roundsExecuted'))}/{MAX_HILL_ROUNDS}"
         )
         if "baselineScore" in payload and "finalScore" in payload:
             lines.append(
@@ -97,6 +98,8 @@ def build_parser() -> argparse.ArgumentParser:
     hill_cmd.add_argument("--traces", type=Path, help="Optional baseline trace fixture JSON")
     hill_cmd.add_argument("--candidates", type=Path, nargs="*", default=[], help="Ordered candidate skill revisions")
     hill_cmd.add_argument("--max-rounds", type=int, default=MAX_HILL_ROUNDS)
+    hill_cmd.add_argument("--rounds-used", type=int, default=0, help="Prior rounds already spent on this skill+benchmark")
+    hill_cmd.add_argument("--ledger", type=Path, help="Optional JSON ledger persisting cumulative rounds per (skill_id, benchmark_sha256)")
     hill_cmd.add_argument("--layer", type=int, default=0)
     hill_cmd.add_argument("--live-llm", action="store_true", default=False)
     hill_cmd.add_argument("--budget-usd", type=float, default=0.0)
@@ -112,7 +115,7 @@ def build_parser() -> argparse.ArgumentParser:
     sealed_cmd.add_argument("--skill", type=Path, required=True)
     sealed_cmd.add_argument("--holdout", type=Path, required=True)
     sealed_cmd.add_argument("--seal", type=Path)
-    sealed_cmd.add_argument("--repo-root", type=Path, default=Path.cwd())
+    sealed_cmd.add_argument("--repo-root", type=Path, default=None)
     sealed_cmd.add_argument("--receipt-out", type=Path)
     sealed_cmd.add_argument("--format", choices=["json", "text"], default="json")
 
@@ -128,13 +131,18 @@ def _handle_evaluate(args: argparse.Namespace) -> int:
     seal = None
     if args.benchmark is not None:
         try:
-            seal = capture_benchmark_seal(args.benchmark, manifest_path=args.seal)
-            benchmark_doc = load_json_object(seal.benchmark_path)
+            seal = capture_benchmark_seal(
+                args.benchmark,
+                manifest_path=args.seal,
+                require_manifest=args.seal is not None,
+            )
+            benchmark_doc = seal.benchmark_doc
         except BenchmarkTamperedError as exc:
             payload = {
                 "verdict": VERDICT_BENCHMARK_TAMPERED,
                 "exitCode": EXIT_BENCHMARK_TAMPERED,
                 "detail": str(exc),
+                "reason": exc.reason,
             }
             _emit_output(payload, args.format, args.output)
             return EXIT_BENCHMARK_TAMPERED
@@ -150,6 +158,7 @@ def _handle_evaluate(args: argparse.Namespace) -> int:
                 "verdict": VERDICT_BENCHMARK_TAMPERED,
                 "exitCode": EXIT_BENCHMARK_TAMPERED,
                 "detail": str(exc),
+                "reason": exc.reason,
             }
             _emit_output(payload, args.format, args.output)
             return EXIT_BENCHMARK_TAMPERED
@@ -168,6 +177,8 @@ def _handle_evaluate(args: argparse.Namespace) -> int:
 def _handle_hill_climb(args: argparse.Namespace) -> int:
     config = HillClimbConfig(
         max_rounds=args.max_rounds,
+        rounds_used=args.rounds_used,
+        ledger_path=args.ledger,
         layer=args.layer,
         live_llm=args.live_llm,
         budget_usd=args.budget_usd,
@@ -195,25 +206,29 @@ def _handle_hill_climb(args: argparse.Namespace) -> int:
 
 
 def _handle_verify_sealed(args: argparse.Namespace) -> int:
-    if is_inside_directory(args.holdout, args.repo_root):
-        print(
-            f"ERROR: Layer-2 holdout suite must reside outside repo root: {args.holdout}",
-            file=sys.stderr,
-        )
-        return EXIT_USAGE_ERROR
     try:
-        seal = capture_benchmark_seal(args.holdout, manifest_path=args.seal)
+        validate_external_holdout_path(args.holdout, extra_repo_root=args.repo_root)
+    except HoldoutBoundaryError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return EXIT_USAGE_ERROR
+
+    try:
+        seal = capture_benchmark_seal(
+            args.holdout,
+            manifest_path=args.seal,
+            require_manifest=True,
+        )
     except BenchmarkTamperedError as exc:
         payload = {
             "verdict": VERDICT_BENCHMARK_TAMPERED,
             "exitCode": EXIT_BENCHMARK_TAMPERED,
             "detail": str(exc),
+            "reason": exc.reason,
         }
-        _emit_output(payload, args.format, args.receipt_out)
+        _emit_output(payload, args.format, None)
         return EXIT_BENCHMARK_TAMPERED
 
-    benchmark_doc = load_json_object(seal.benchmark_path)
-    report = strip_internal_fields(evaluate_skill_bundle(args.skill, benchmark=benchmark_doc))
+    report = strip_internal_fields(evaluate_skill_bundle(args.skill, benchmark=seal.benchmark_doc))
     if not report["passed"]:
         _emit_output(report, args.format, None)
         return EXIT_ARCH_OR_CI_GAP if report["taxonomySummary"]["hasArchOrCiGap"] else EXIT_FAILED

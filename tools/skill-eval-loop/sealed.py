@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import subprocess
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -35,6 +36,11 @@ class BenchmarkSeal:
     manifest_path: Path | None
     digest_sha256: str
     file_digests: tuple[tuple[str, str], ...]
+    benchmark_doc: dict[str, Any]
+
+
+def sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
 
 
 def sha256_file(path: Path) -> str:
@@ -72,19 +78,26 @@ def write_seal_file(benchmark_path: Path, seal_path: Path | None = None) -> tupl
     return (target, digest)
 
 
-def _resolve_companion_files(benchmark_path: Path) -> list[Path]:
+def _resolve_companion_files(benchmark_path: Path, payload: dict[str, Any]) -> list[Path]:
     resolved = benchmark_path.resolve()
+    base_dir = resolved.parent
     files = [resolved]
-    try:
-        payload = json.loads(resolved.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return files
-    if isinstance(payload, dict):
-        companion_entries = payload.get("sealed_files", [])
-        if isinstance(companion_entries, list):
-            for entry in companion_entries:
-                if isinstance(entry, str) and entry.strip():
-                    files.append((resolved.parent / entry).resolve())
+    companion_entries = payload.get("sealed_files", [])
+    if isinstance(companion_entries, list):
+        for entry in companion_entries:
+            if not isinstance(entry, str) or not entry.strip():
+                continue
+            raw_entry = Path(entry)
+            if raw_entry.is_absolute():
+                raise BenchmarkTamperedError(
+                    resolved, "relative_companion_path", entry, "absolute_companion_path_forbidden"
+                )
+            candidate = (base_dir / raw_entry).resolve()
+            if not is_inside_directory(candidate, base_dir):
+                raise BenchmarkTamperedError(
+                    resolved, str(base_dir), str(candidate), "companion_path_escapes_benchmark_dir"
+                )
+            files.append(candidate)
     deduped: list[Path] = []
     seen: set[Path] = set()
     for path in sorted(files):
@@ -97,13 +110,16 @@ def _resolve_companion_files(benchmark_path: Path) -> list[Path]:
 def capture_benchmark_seal(
     benchmark_path: Path,
     manifest_path: Path | None = None,
+    *,
+    require_manifest: bool = True,
 ) -> BenchmarkSeal:
     resolved_benchmark = benchmark_path.resolve()
     if not resolved_benchmark.is_file():
         raise BenchmarkTamperedError(
             resolved_benchmark, "existing_file", "missing", "benchmark_file_missing"
         )
-    digest = sha256_file(resolved_benchmark)
+    raw_bytes = resolved_benchmark.read_bytes()
+    digest = sha256_bytes(raw_bytes)
 
     resolved_manifest: Path | None = None
     if manifest_path is not None:
@@ -116,6 +132,10 @@ def capture_benchmark_seal(
         candidate_manifest = default_seal_path(resolved_benchmark)
         if candidate_manifest.is_file():
             resolved_manifest = candidate_manifest
+        elif require_manifest:
+            raise BenchmarkTamperedError(
+                candidate_manifest, "existing_seal_manifest", "missing", "seal_manifest_missing"
+            )
 
     if resolved_manifest is not None:
         expected = read_seal_file(resolved_manifest)
@@ -124,9 +144,23 @@ def capture_benchmark_seal(
                 resolved_benchmark, expected, digest, "seal_manifest_mismatch"
             )
 
-    companions = _resolve_companion_files(resolved_benchmark)
+    try:
+        parsed_doc = json.loads(raw_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise BenchmarkTamperedError(
+            resolved_benchmark, "valid_json_object", str(exc), "benchmark_malformed_json"
+        ) from exc
+    if not isinstance(parsed_doc, dict):
+        raise BenchmarkTamperedError(
+            resolved_benchmark, "json_object", type(parsed_doc).__name__, "benchmark_not_object"
+        )
+
+    companions = _resolve_companion_files(resolved_benchmark, parsed_doc)
     file_digests: list[tuple[str, str]] = []
     for path in companions:
+        if path == resolved_benchmark:
+            file_digests.append((str(path), digest))
+            continue
         if not path.is_file():
             raise BenchmarkTamperedError(
                 path, "existing_companion_file", "missing", "sealed_companion_missing"
@@ -138,6 +172,7 @@ def capture_benchmark_seal(
         manifest_path=resolved_manifest,
         digest_sha256=digest,
         file_digests=tuple(file_digests),
+        benchmark_doc=parsed_doc,
     )
 
 
@@ -191,16 +226,68 @@ def is_inside_directory(target_path: Path, directory_path: Path) -> bool:
         return False
 
 
+def derive_harness_repo_root() -> Path:
+    return Path(__file__).resolve().parent.parent.parent
+
+
+def find_git_toplevel(target_path: Path) -> Path | None:
+    resolved = target_path.resolve()
+    probe_dir = resolved if resolved.is_dir() else resolved.parent
+    while not probe_dir.exists() and probe_dir != probe_dir.parent:
+        probe_dir = probe_dir.parent
+    if not probe_dir.is_dir():
+        return None
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(probe_dir), "rev-parse", "--show-toplevel"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if proc.returncode != 0:
+        return None
+    top = proc.stdout.strip()
+    return Path(top).resolve() if top else None
+
+
+def validate_external_holdout_path(
+    holdout_suite_path: Path,
+    extra_repo_root: Path | None = None,
+) -> None:
+    resolved_holdout = holdout_suite_path.resolve()
+    canonical_root = derive_harness_repo_root()
+    if is_inside_directory(resolved_holdout, canonical_root):
+        raise HoldoutBoundaryError(
+            f"Layer-2 sealed holdout suite must live outside harness repo root: {resolved_holdout}"
+        )
+    if extra_repo_root is not None and is_inside_directory(resolved_holdout, extra_repo_root):
+        raise HoldoutBoundaryError(
+            f"Layer-2 sealed holdout suite must live outside repo root: {resolved_holdout}"
+        )
+    git_top = find_git_toplevel(resolved_holdout)
+    if git_top is not None:
+        raise HoldoutBoundaryError(
+            f"Layer-2 sealed holdout suite must live outside any git worktree ({git_top}): {resolved_holdout}"
+        )
+
+
 def build_layer2_pass_receipt(
     skill_path: Path,
     holdout_suite_path: Path,
-    repo_root: Path,
+    repo_root: Path | None,
     eval_report: dict[str, Any],
     seal: BenchmarkSeal,
 ) -> dict[str, Any]:
-    if is_inside_directory(holdout_suite_path, repo_root):
-        raise HoldoutBoundaryError(
-            f"Layer-2 sealed holdout suite must live outside git working tree: {holdout_suite_path}"
+    validate_external_holdout_path(holdout_suite_path, extra_repo_root=repo_root)
+    if seal.manifest_path is None:
+        raise BenchmarkTamperedError(
+            default_seal_path(holdout_suite_path),
+            "existing_seal_manifest",
+            "missing",
+            "seal_manifest_missing",
         )
     verify_benchmark_seal(seal)
     if not eval_report.get("passed", False):

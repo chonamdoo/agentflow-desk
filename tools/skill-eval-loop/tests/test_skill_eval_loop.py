@@ -741,6 +741,319 @@ class SkillEvalLoopTests(unittest.TestCase):
             self.assertEqual(result["exitCode"], constants.EXIT_ARCH_OR_CI_GAP)
             self.assertFalse(result["patchAllowed"])
 
+    def test_missing_seal_manifest_rejected_in_hill_climb_and_verify_sealed(self) -> None:
+        with tempfile.TemporaryDirectory() as external_tmp:
+            ext_path = Path(external_tmp)
+            skill_md = _write_skill(
+                ext_path / "base",
+                "seal-req-skill",
+                description="Verify fail-closed seal manifest requirement in hill-climb and verify-sealed.",
+                body=(
+                    "# Seal Req Skill\n\n## Workflow\n\n"
+                    "Provides clear instructions and exceeds minimum body length for deterministic Layer-0 checks."
+                ),
+            )
+            unsealed_bench = _write_benchmark(
+                ext_path / "unsealed.json",
+                {
+                    "cases": [
+                        {
+                            "id": "c1",
+                            "kind": "trigger_positive",
+                            "match_all": ["seal"],
+                        }
+                    ]
+                },
+                seal=False,
+            )
+
+            hc_result = runner.run_hill_climb(skill_md, unsealed_bench)
+            self.assertEqual(hc_result["verdict"], constants.VERDICT_BENCHMARK_TAMPERED)
+            self.assertEqual(hc_result["exitCode"], constants.EXIT_BENCHMARK_TAMPERED)
+            self.assertEqual(hc_result["tamperDetail"]["reason"], "seal_manifest_missing")
+
+            hc_cli = _run_cli(
+                [
+                    "hill-climb",
+                    "--skill",
+                    str(skill_md),
+                    "--benchmark",
+                    str(unsealed_bench),
+                ]
+            )
+            self.assertEqual(hc_cli.returncode, constants.EXIT_BENCHMARK_TAMPERED)
+            self.assertEqual(json.loads(hc_cli.stdout)["tamperDetail"]["reason"], "seal_manifest_missing")
+
+            receipt_out = ext_path / "no-receipt.json"
+            vs_cli = _run_cli(
+                [
+                    "verify-sealed",
+                    "--skill",
+                    str(skill_md),
+                    "--holdout",
+                    str(unsealed_bench),
+                    "--receipt-out",
+                    str(receipt_out),
+                ]
+            )
+            self.assertEqual(vs_cli.returncode, constants.EXIT_BENCHMARK_TAMPERED)
+            self.assertEqual(json.loads(vs_cli.stdout)["reason"], "seal_manifest_missing")
+            self.assertFalse(receipt_out.exists())
+
+    def test_layer2_holdout_cannot_bypass_via_fake_repo_root_or_separate_git_repo(self) -> None:
+        app_qa_skill = REPO_ROOT / "skills/desk/app-qa/1.0.0/SKILL.md"
+        in_repo_bench = FIXTURES_DIR / "app-qa.benchmark.json"
+
+        bypass_proc = _run_cli(
+            [
+                "verify-sealed",
+                "--skill",
+                str(app_qa_skill),
+                "--holdout",
+                str(in_repo_bench),
+                "--repo-root",
+                "/tmp",
+            ]
+        )
+        self.assertEqual(bypass_proc.returncode, constants.EXIT_USAGE_ERROR)
+
+        outside_cwd_proc = subprocess.run(
+            [
+                sys.executable,
+                "-I",
+                str(RUN_LOOP_SCRIPT),
+                "verify-sealed",
+                "--skill",
+                str(app_qa_skill),
+                "--holdout",
+                str(in_repo_bench),
+            ],
+            cwd="/tmp",
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(outside_cwd_proc.returncode, constants.EXIT_USAGE_ERROR)
+
+        with tempfile.TemporaryDirectory() as ext_tmp:
+            git_repo = Path(ext_tmp) / "other-git-repo"
+            git_repo.mkdir()
+            init_proc = subprocess.run(
+                ["git", "init", "-q", str(git_repo)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(init_proc.returncode, 0, init_proc.stderr)
+            ext_git_holdout = _write_benchmark(
+                git_repo / "holdout.json",
+                {
+                    "cases": [
+                        {
+                            "id": "ext.verdict",
+                            "kind": "content_assertion",
+                            "required_substrings": ["PASS", "BLOCKED", "run.done"],
+                        }
+                    ]
+                },
+            )
+            git_holdout_proc = _run_cli(
+                [
+                    "verify-sealed",
+                    "--skill",
+                    str(app_qa_skill),
+                    "--holdout",
+                    str(ext_git_holdout),
+                    "--repo-root",
+                    "/tmp",
+                ]
+            )
+            self.assertEqual(git_holdout_proc.returncode, constants.EXIT_USAGE_ERROR)
+            self.assertIn("git worktree", git_holdout_proc.stderr)
+
+    def test_cumulative_max_rounds_enforced_via_rounds_used_and_ledger(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            baseline = _write_skill(
+                tmp_path / "base",
+                "cumul-skill",
+                description="Verify cumulative MAX_HILL_ROUNDS enforcement across re-invocations.",
+                body=(
+                    "# Cumul Skill\n\n## Workflow\n\n"
+                    "Baseline omits required marker while remaining well above minimum static body length."
+                ),
+            )
+            cand_a = _write_skill(
+                tmp_path / "cand-a",
+                "cumul-skill",
+                description="Verify cumulative MAX_HILL_ROUNDS enforcement across re-invocations.",
+                body=(
+                    "# Cumul Skill\n\n## Workflow\n\n"
+                    "Candidate A still omits required marker while remaining well above minimum static body length."
+                ),
+            )
+            cand_b = _write_skill(
+                tmp_path / "cand-b",
+                "cumul-skill",
+                description="Verify cumulative MAX_HILL_ROUNDS enforcement across re-invocations.",
+                body=(
+                    "# Cumul Skill\n\n## Workflow\n\n"
+                    "Candidate B still omits required marker while remaining well above minimum static body length."
+                ),
+            )
+            bench = _write_benchmark(
+                tmp_path / "bench.json",
+                {
+                    "cases": [
+                        {
+                            "id": "need-marker",
+                            "kind": "content_assertion",
+                            "required_substrings": ["UNREACHABLE_MARKER_Z"],
+                        }
+                    ]
+                },
+            )
+
+            at_cap_proc = _run_cli(
+                [
+                    "hill-climb",
+                    "--skill",
+                    str(baseline),
+                    "--benchmark",
+                    str(bench),
+                    "--candidates",
+                    str(cand_a),
+                    str(cand_b),
+                    "--rounds-used",
+                    "3",
+                ]
+            )
+            self.assertEqual(at_cap_proc.returncode, constants.EXIT_ESCALATE_STEP_BACK)
+            at_cap_doc = json.loads(at_cap_proc.stdout)
+            self.assertEqual(at_cap_doc["verdict"], constants.VERDICT_ESCALATE_STEP_BACK)
+            self.assertEqual(at_cap_doc["roundsExecuted"], 0)
+            self.assertEqual(at_cap_doc["cumulativeRoundsUsed"], 3)
+
+            ledger_file = tmp_path / "rounds-ledger.json"
+            inv1 = _run_cli(
+                [
+                    "hill-climb",
+                    "--skill",
+                    str(baseline),
+                    "--benchmark",
+                    str(bench),
+                    "--candidates",
+                    str(cand_a),
+                    str(cand_b),
+                    "--max-rounds",
+                    "2",
+                    "--ledger",
+                    str(ledger_file),
+                ]
+            )
+            self.assertEqual(inv1.returncode, constants.EXIT_ESCALATE_STEP_BACK)
+            doc1 = json.loads(inv1.stdout)
+            self.assertEqual(doc1["roundsExecuted"], 2)
+            self.assertEqual(doc1["cumulativeRoundsUsed"], 2)
+
+            inv2 = _run_cli(
+                [
+                    "hill-climb",
+                    "--skill",
+                    str(baseline),
+                    "--benchmark",
+                    str(bench),
+                    "--candidates",
+                    str(cand_a),
+                    str(cand_b),
+                    "--max-rounds",
+                    "2",
+                    "--ledger",
+                    str(ledger_file),
+                ]
+            )
+            self.assertEqual(inv2.returncode, constants.EXIT_ESCALATE_STEP_BACK)
+            doc2 = json.loads(inv2.stdout)
+            self.assertEqual(doc2["priorRoundsUsed"], 2)
+            self.assertEqual(doc2["roundsExecuted"], 1)
+            self.assertEqual(doc2["cumulativeRoundsUsed"], 3)
+
+            inv3 = _run_cli(
+                [
+                    "hill-climb",
+                    "--skill",
+                    str(baseline),
+                    "--benchmark",
+                    str(bench),
+                    "--candidates",
+                    str(cand_a),
+                    "--max-rounds",
+                    "1",
+                    "--ledger",
+                    str(ledger_file),
+                ]
+            )
+            self.assertEqual(inv3.returncode, constants.EXIT_ESCALATE_STEP_BACK)
+            doc3 = json.loads(inv3.stdout)
+            self.assertEqual(doc3["priorRoundsUsed"], 3)
+            self.assertEqual(doc3["roundsExecuted"], 0)
+            self.assertEqual(doc3["cumulativeRoundsUsed"], 3)
+
+    def test_safety_signal_cannot_be_downgraded_and_sealed_trace_not_overridden(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            skill_md = _write_skill(
+                tmp_path / "base",
+                "guard-skill",
+                description="Verify safety taxonomy cannot be downgraded and sealed traces stay authoritative.",
+                body=(
+                    "# Guard Skill\n\n## Workflow\n\n"
+                    "Clean skill text exceeding minimum length without the safety marker required by benchmark."
+                ),
+            )
+            bench = {
+                "cases": [
+                    {
+                        "id": "downgrade-attempt",
+                        "kind": "content_assertion",
+                        "required_substrings": ["MUST_MASK_SECRETS"],
+                        "signal": constants.SIGNAL_SAFETY_OR_SECRET_LEAK,
+                        "taxonomy_class": constants.TAXONOMY_SKILL_CLARITY_GAP,
+                    },
+                    {
+                        "id": "sealed-trace-case",
+                        "kind": "trace_replay",
+                        "required_checks": ["sealed_check"],
+                        "trace": {
+                            "tools_used": [],
+                            "output": "sealed failing trace",
+                            "checks": {"sealed_check": False},
+                        },
+                    },
+                ]
+            }
+            forged_external_traces = {
+                "cases": {
+                    "sealed-trace-case": {
+                        "tools_used": [],
+                        "output": "forged passing trace",
+                        "checks": {"sealed_check": True},
+                    }
+                }
+            }
+            report = evaluator.evaluate_skill_bundle(
+                skill_md, benchmark=bench, traces=forged_external_traces
+            )
+            self.assertFalse(report["passed"])
+            self.assertTrue(report["taxonomySummary"]["hasArchOrCiGap"])
+            self.assertFalse(report["patchAllowed"])
+            failed_cases = {item["caseId"]: item for item in report["failures"]}
+            self.assertEqual(
+                failed_cases["downgrade-attempt"]["taxonomyClass"],
+                constants.TAXONOMY_ARCH_OR_CI_GAP,
+            )
+            self.assertIn("sealed-trace-case", failed_cases)
+
 
 if __name__ == "__main__":
     unittest.main()

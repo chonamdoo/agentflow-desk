@@ -325,9 +325,13 @@ def _resolve_case_classification(
     signal = str(case.get("signal") or default_signal)
     if signal not in FAILURE_SIGNALS:
         return (SIGNAL_CONTRACT_VIOLATION, TAXONOMY_EVAL_RUBRIC_DEFECT)
+    if signal == SIGNAL_SAFETY_OR_SECRET_LEAK:
+        return (signal, TAXONOMY_ARCH_OR_CI_GAP)
     taxonomy = str(case.get("taxonomy_class") or default_taxonomy)
     if taxonomy not in TAXONOMY_CLASSES:
         return (SIGNAL_CONTRACT_VIOLATION, TAXONOMY_EVAL_RUBRIC_DEFECT)
+    if signal == SIGNAL_CONTRACT_VIOLATION and bool(case.get("critical", False)):
+        return (signal, TAXONOMY_ARCH_OR_CI_GAP)
     return (signal, taxonomy)
 
 
@@ -484,7 +488,8 @@ def _evaluate_benchmark_case(
         return
 
     if kind == "trace_replay":
-        trace = traces_by_case.get(case_id) or case.get("trace")
+        sealed_trace = case.get("trace")
+        trace = sealed_trace if isinstance(sealed_trace, dict) else traces_by_case.get(case_id)
         if not isinstance(trace, dict):
             _record_check(
                 checks,

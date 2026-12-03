@@ -26,6 +26,22 @@ def _opaque_hex(seed: str, salt: str) -> str:
     return hashlib.sha256(f"{seed}:{salt}".encode("utf-8")).hexdigest()[:12]
 
 
+def _scrub_string(value: str, scrub_markers: tuple[str, ...]) -> str:
+    out = value
+    for marker in scrub_markers:
+        if marker:
+            out = out.replace(marker, "[REDACTED_ARM_ID]")
+    return out
+
+
+def _scrub_rel_path(rel: Path, scrub_markers: tuple[str, ...]) -> Path:
+    parts = [
+        _scrub_string(part, scrub_markers).replace("[REDACTED_ARM_ID]", "arm-item")
+        for part in rel.parts
+    ]
+    return Path(*parts)
+
+
 def _copy_scrubbed_tree(
     source_dir: Path,
     dest_dir: Path,
@@ -35,16 +51,17 @@ def _copy_scrubbed_tree(
     for item in sorted(source_dir.rglob("*")):
         if ".git" in item.parts or "__pycache__" in item.parts:
             continue
+        if item.is_symlink():
+            continue
         rel = item.relative_to(source_dir)
-        target = dest_dir / rel
+        scrubbed_rel = _scrub_rel_path(rel, scrub_markers)
+        target = dest_dir / scrubbed_rel
         if item.is_dir():
             target.mkdir(parents=True, exist_ok=True)
             continue
+        target.parent.mkdir(parents=True, exist_ok=True)
         if item.suffix.lower() in (".md", ".txt", ".json", ".yaml", ".yml"):
-            text = item.read_text(encoding="utf-8")
-            for marker in scrub_markers:
-                if marker:
-                    text = text.replace(marker, "[REDACTED_ARM_ID]")
+            text = _scrub_string(item.read_text(encoding="utf-8"), scrub_markers)
             target.write_text(text, encoding="utf-8")
         else:
             shutil.copy2(item, target)
