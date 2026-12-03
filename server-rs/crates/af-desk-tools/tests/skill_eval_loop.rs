@@ -1089,6 +1089,8 @@ fn layer2_holdout_cannot_bypass_via_fake_repo_root_or_separate_git_repo() {
         }),
         true,
     );
+    let fake_repo = ext_tmp.path.join("fake-repo");
+    fs::create_dir_all(&fake_repo).expect("mkdir");
     let git_holdout_proc = run_cli(
         &[
             s("verify-sealed"),
@@ -1097,7 +1099,7 @@ fn layer2_holdout_cannot_bypass_via_fake_repo_root_or_separate_git_repo() {
             s("--holdout"),
             ext_git_holdout.display().to_string(),
             s("--repo-root"),
-            s("/tmp"),
+            fake_repo.display().to_string(),
         ],
         &[],
     );
@@ -1331,6 +1333,8 @@ fn git_dir_env_poisoning_and_git_errors_fail_closed() {
         }),
         true,
     );
+    let fake_repo = ext_tmp.path.join("fake-repo");
+    fs::create_dir_all(&fake_repo).expect("mkdir");
     let ceiling = git_repo.parent().expect("parent").display().to_string();
     let poisoned_proc = run_cli(
         &[
@@ -1340,7 +1344,7 @@ fn git_dir_env_poisoning_and_git_errors_fail_closed() {
             s("--holdout"),
             ext_git_holdout.display().to_string(),
             s("--repo-root"),
-            s("/tmp"),
+            fake_repo.display().to_string(),
         ],
         &[
             ("GIT_DIR", "/nonexistent-x"),
