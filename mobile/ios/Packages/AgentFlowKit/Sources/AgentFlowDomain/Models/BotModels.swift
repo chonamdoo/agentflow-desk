@@ -246,6 +246,51 @@ public struct BotChatThread: Sendable, Equatable, Hashable {
     }
 }
 
+public struct BotChatSendResult: Sendable, Equatable, Hashable {
+    public let conversationId: String?
+    public let linkedRunId: String?
+    public let userMessage: BotChatMessage?
+    public let assistantMessage: BotChatMessage?
+
+    public init(
+        conversationId: String? = nil,
+        linkedRunId: String? = nil,
+        userMessage: BotChatMessage? = nil,
+        assistantMessage: BotChatMessage? = nil
+    ) {
+        self.conversationId = conversationId
+        self.linkedRunId = linkedRunId
+        self.userMessage = userMessage
+        self.assistantMessage = assistantMessage
+    }
+}
+
+public struct BotChatPollPolicy: Sendable, Equatable {
+    public let activeIntervalSeconds: TimeInterval
+    public let maxActivePolls: Int
+
+    public init(
+        activeIntervalSeconds: TimeInterval = 2,
+        maxActivePolls: Int = 180
+    ) {
+        self.activeIntervalSeconds = activeIntervalSeconds
+        self.maxActivePolls = maxActivePolls
+    }
+
+    public static let `default` = BotChatPollPolicy()
+
+    public static func hasInProgressAssistantMessage(in messages: [BotChatMessage]) -> Bool {
+        messages.contains { $0.role == .assistant && $0.phase.isInProgress }
+    }
+
+    public func nextDelay(hasActiveTurn: Bool, activePolls: Int) -> TimeInterval? {
+        guard hasActiveTurn, activePolls < maxActivePolls else {
+            return nil
+        }
+        return activeIntervalSeconds
+    }
+}
+
 public struct BotSummary: Identifiable, Codable, Sendable, Equatable, Hashable {
     public let id: String
     public let slug: String

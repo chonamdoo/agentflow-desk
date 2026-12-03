@@ -86,6 +86,7 @@ public struct AgUiSessionState: Sendable, Equatable {
     public var botChatRevision: Int
     public var activeConversationId: String?
     public var activeStreamMessageId: String?
+    public var activeChatMessageIds: Set<String>
     public var lastTerminalBotChatMessage: BotChatMessageEvent?
 
     public init(
@@ -113,6 +114,7 @@ public struct AgUiSessionState: Sendable, Equatable {
         botChatRevision: Int = 0,
         activeConversationId: String? = nil,
         activeStreamMessageId: String? = nil,
+        activeChatMessageIds: Set<String> = [],
         lastTerminalBotChatMessage: BotChatMessageEvent? = nil
     ) {
         self.connectionStatus = connectionStatus
@@ -139,6 +141,7 @@ public struct AgUiSessionState: Sendable, Equatable {
         self.botChatRevision = botChatRevision
         self.activeConversationId = activeConversationId
         self.activeStreamMessageId = activeStreamMessageId
+        self.activeChatMessageIds = activeChatMessageIds
         self.lastTerminalBotChatMessage = lastTerminalBotChatMessage
     }
 
@@ -383,6 +386,8 @@ public enum AgUiStateReducer {
             } else if name == "bot.chat.message", let obj = value.objectValue,
                       let event = decodeFromContent(BotChatMessageEvent.self, content: obj) {
                 applyBotChatMessage(event, timestamp: timestamp, to: &next)
+            } else if name == "resync_required" || name == "desk.realtime.resync" {
+                next.botChatRevision += 1
             }
 
         case .botBrowserStep(let step, _):
@@ -419,6 +424,20 @@ public enum AgUiStateReducer {
         if let targetConv {
             next.activeConversationId = targetConv
         }
+        let scopedMessages = targetConv.map { BotMessageMergePolicy.filterMessages(messages, conversationId: $0) } ?? messages
+        var inProgressIds = Set<String>()
+        for message in scopedMessages where message.role == .assistant {
+            if BotMessageMergePolicy.isFinal(message.phase) {
+                next.progressGuard.markMessageTerminal(message.messageId)
+            } else if message.phase.isInProgress {
+                inProgressIds.insert(message.messageId)
+            }
+        }
+        next.activeChatMessageIds = inProgressIds
+        if inProgressIds.isEmpty && !next.isRunning && next.activeStreamMessageId == nil {
+            next.liveProgressLabel = nil
+            next.liveProgressPhase = nil
+        }
         guard let targetConv,
               let streamMessageId = BotMessageMergePolicy.normalizedId(next.activeStreamMessageId) else {
             return next
@@ -430,6 +449,7 @@ public enum AgUiStateReducer {
             terminalEvent: next.lastTerminalBotChatMessage
         ) {
             next.progressGuard.markMessageTerminal(streamMessageId)
+            next.activeChatMessageIds.remove(streamMessageId)
             next.liveProgressLabel = nil
             next.liveProgressPhase = nil
             next.activeStreamMessageId = nil
@@ -481,7 +501,8 @@ public enum AgUiStateReducer {
                 botChatProgress: progress,
                 isRunActive: state.isRunning,
                 activeRunId: state.activeRunId,
-                finishedMessageIds: finishedMessageIds
+                finishedMessageIds: finishedMessageIds,
+                activeChatMessageIds: state.activeChatMessageIds
               ) else {
             return
         }
@@ -516,6 +537,7 @@ public enum AgUiStateReducer {
             return
         }
         state.progressGuard.markMessageTerminal(messageId)
+        state.activeChatMessageIds.remove(messageId)
         state.lastTerminalBotChatMessage = message
         if state.activeStreamMessageId == nil || state.activeStreamMessageId == messageId {
             state.liveProgressLabel = nil

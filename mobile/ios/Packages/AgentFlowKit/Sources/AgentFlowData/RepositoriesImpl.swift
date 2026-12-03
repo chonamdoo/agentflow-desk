@@ -684,24 +684,46 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, BotReposito
         model: ComposerModel? = nil,
         attachments: [ChatAttachmentDraft]
     ) async throws -> String? {
+        try await sendBotChatMessage(
+            botId: botId,
+            prompt: prompt,
+            conversationId: nil,
+            model: model,
+            attachments: attachments
+        ).linkedRunId
+    }
+
+    public func sendBotChatMessage(
+        botId: String,
+        prompt: String,
+        conversationId: String? = nil,
+        model: ComposerModel? = nil,
+        attachments: [ChatAttachmentDraft] = []
+    ) async throws -> BotChatSendResult {
         let (profile, token) = try await activeContext()
         guard profile.scope == .standard else {
             throw DomainError.serverRefused(code: "mobile_forbidden", message: "읽기 전용 기기에서는 메시지를 보낼 수 없습니다.")
         }
         let encodedBot = try encodedSegment(botId, field: "botId")
+        let normalizedConversationId = BotMessageMergePolicy.normalizedId(conversationId)
         let encodedAttachments = attachments.isEmpty ? nil : attachments.map(ChatAttachmentUploadDTO.init)
         let response: BotChatReceipt = try await apiClient.post(
             baseURL: profile.baseURL,
             path: "/api/bots/\(encodedBot)/messages",
             body: BotChatRequest(
                 content: prompt,
+                conversationId: normalizedConversationId,
                 clientMessageId: UUID().uuidString,
                 modelSelection: model.map(ComposerSelectionDTO.init),
                 attachments: encodedAttachments
             ),
             bearerToken: token
         )
-        return response.assistantMessage?.linkedRunId
+        return DtoMapper.mapBotChatSendResult(
+            response,
+            fallbackBotId: botId,
+            fallbackConversationId: normalizedConversationId
+        )
     }
 
     public func fetchMcpInstalls() async throws -> [McpInstallSummary] {

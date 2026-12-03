@@ -394,6 +394,9 @@ public enum AgUiEvent: Codable, Sendable, Equatable, Hashable {
                 ?? (try? JsonValue(from: decoder))
                 ?? .null
             self = .custom(name: type, value: payloadValue, timestamp: timestamp)
+        case "RESYNC_REQUIRED":
+            let payloadValue = (try? JsonValue(from: decoder)) ?? .null
+            self = .custom(name: "resync_required", value: payloadValue, timestamp: timestamp)
         default:
             throw DecodingError.dataCorruptedError(
                 forKey: .type,

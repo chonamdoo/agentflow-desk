@@ -533,18 +533,16 @@ public struct ComposerSelectionDTO: Encodable, Sendable {
 
 struct BotChatRequest: Encodable {
     let content: String
+    let conversationId: String?
     let clientMessageId: String
     let modelSelection: ComposerSelectionDTO?
     let attachments: [ChatAttachmentUploadDTO]?
 }
 
 struct BotChatReceipt: Decodable {
-    struct Message: Decodable {
-        let linkedRunId: String?
-    }
-
-    let conversationId: String
-    let assistantMessage: Message?
+    let conversationId: String?
+    let userMessage: BotChatMessageDTO?
+    let assistantMessage: BotChatMessageDTO?
 }
 
 enum DtoMapper {
@@ -1416,10 +1414,15 @@ extension DtoMapper {
         }
     }
 
-    static func mapBotChatMessage(_ dto: BotChatMessageDTO, fallbackBotId: String = "") -> BotChatMessage {
-        BotChatMessage(
+    static func mapBotChatMessage(
+        _ dto: BotChatMessageDTO,
+        fallbackBotId: String = "",
+        fallbackConversationId: String? = nil
+    ) -> BotChatMessage {
+        let resolvedConversationId = dto.conversationId ?? fallbackConversationId ?? ""
+        return BotChatMessage(
             messageId: dto.messageId,
-            conversationId: dto.conversationId ?? "",
+            conversationId: resolvedConversationId,
             botId: (dto.botId?.isEmpty == false ? dto.botId : nil) ?? fallbackBotId,
             seq: dto.seq ?? 0,
             role: BotChatRole(rawOptional: dto.role),
@@ -1433,6 +1436,27 @@ extension DtoMapper {
             contentRevision: dto.contentRevision,
             phase: BotMessagePhase(rawOptional: dto.phase),
             isFinal: dto.isFinal
+        )
+    }
+
+    static func mapBotChatSendResult(
+        _ dto: BotChatReceipt,
+        fallbackBotId: String,
+        fallbackConversationId: String? = nil
+    ) -> BotChatSendResult {
+        let resolvedConv = BotMessageMergePolicy.normalizedId(dto.conversationId)
+            ?? BotMessageMergePolicy.normalizedId(fallbackConversationId)
+        let userMsg = dto.userMessage.map {
+            mapBotChatMessage($0, fallbackBotId: fallbackBotId, fallbackConversationId: resolvedConv)
+        }
+        let assistantMsg = dto.assistantMessage.map {
+            mapBotChatMessage($0, fallbackBotId: fallbackBotId, fallbackConversationId: resolvedConv)
+        }
+        return BotChatSendResult(
+            conversationId: resolvedConv,
+            linkedRunId: dto.assistantMessage?.linkedRunId,
+            userMessage: userMsg,
+            assistantMessage: assistantMsg
         )
     }
 

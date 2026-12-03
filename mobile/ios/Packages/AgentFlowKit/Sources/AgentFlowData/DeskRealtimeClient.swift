@@ -66,6 +66,27 @@ public enum DeskRealtimeFrameParser {
         return frame.seq
     }
 
+    public static func isResyncRequired(from data: Data) -> Bool {
+        guard let frame = try? JSONDecoder().decode(WsEventsFrame.self, from: data) else {
+            return false
+        }
+        return frame.type == "resync_required"
+    }
+
+    public static func maxEventSequence(from data: Data) -> Int64? {
+        let decoder = JSONDecoder()
+        if let frame = try? decoder.decode(WsEventsFrame.self, from: data),
+           let events = frame.events {
+            return events.compactMap(\.seq).filter { $0 >= 0 }.max()
+        }
+        if let single = try? decoder.decode(WsEventEnvelope.self, from: data),
+           let seq = single.seq,
+           seq >= 0 {
+            return seq
+        }
+        return nil
+    }
+
     public static func parseRoomEvents(from data: Data) -> [DeskRoomEvent] {
         let decoder = JSONDecoder()
         if let frame = try? decoder.decode(WsEventsFrame.self, from: data),
@@ -211,6 +232,58 @@ public enum DeskRealtimeFrameParser {
     }
 }
 
+public struct DeskRealtimeReconnectState: Sendable, Equatable {
+    public private(set) var lastSeenSeq: Int64?
+    public private(set) var hasConnectedBefore: Bool
+    public private(set) var consecutiveFailures: Int
+
+    public init(
+        lastSeenSeq: Int64? = nil,
+        hasConnectedBefore: Bool = false,
+        consecutiveFailures: Int = 0
+    ) {
+        self.lastSeenSeq = lastSeenSeq
+        self.hasConnectedBefore = hasConnectedBefore
+        self.consecutiveFailures = consecutiveFailures
+    }
+
+    public mutating func handleHello(headSeq: Int64) -> (subscribeFromSeq: Int64, shouldResync: Bool) {
+        let isReconnect = hasConnectedBefore
+        hasConnectedBefore = true
+        consecutiveFailures = 0
+        if isReconnect, let previous = lastSeenSeq {
+            if headSeq < previous {
+                lastSeenSeq = headSeq
+                return (headSeq, true)
+            }
+            return (previous, true)
+        }
+        if lastSeenSeq == nil {
+            lastSeenSeq = headSeq
+        }
+        return (headSeq, isReconnect)
+    }
+
+    public mutating func recordFrame(maxEventSeq: Int64?, isResyncRequired: Bool) -> Bool {
+        consecutiveFailures = 0
+        if let maxEventSeq {
+            if let current = lastSeenSeq {
+                if maxEventSeq > current {
+                    lastSeenSeq = maxEventSeq
+                }
+            } else {
+                lastSeenSeq = maxEventSeq
+            }
+        }
+        return isResyncRequired
+    }
+
+    public mutating func recordFailureDelaySeconds() -> Double {
+        consecutiveFailures += 1
+        return min(15.0, 0.75 * pow(2.0, Double(max(0, consecutiveFailures - 1))))
+    }
+}
+
 /// Connects to Desk `/ws` and yields live `DeskRoomEvent` and progress `AgUiEvent` updates.
 public final class LiveDeskRoomRealtimeClient: RoomRealtimeClient, DeskProgressStreamingClient, Sendable {
     private let profileStore: RemoteProfileStore
@@ -271,7 +344,15 @@ public final class LiveDeskRoomRealtimeClient: RoomRealtimeClient, DeskProgressS
     }
 
     public func streamProgressEvents(botId: String, runId: String?) -> AsyncStream<AgUiEvent> {
-        streamWebSocketFrames { data in
+        streamWebSocketFrames(
+            onResync: {
+                .custom(
+                    name: "desk.realtime.resync",
+                    value: .object(["botId": .string(botId)]),
+                    timestamp: 0
+                )
+            }
+        ) { data in
             DeskRealtimeFrameParser.parseAgUiEvents(from: data).filter { event in
                 Self.matchesBotScope(event: event, botId: botId, runId: runId)
             }
@@ -324,13 +405,14 @@ public final class LiveDeskRoomRealtimeClient: RoomRealtimeClient, DeskProgressS
     }
 
     private func streamWebSocketFrames<Element: Sendable>(
+        onResync: (@Sendable () -> Element)? = nil,
         decode: @escaping @Sendable (Data) -> [Element]
     ) -> AsyncStream<Element> {
         let profileStore = self.profileStore
         let session = self.session
         return AsyncStream { continuation in
             let task = Task {
-                var attempt = 0
+                var reconnectState = DeskRealtimeReconnectState()
                 while !Task.isCancelled {
                     guard let profile = await profileStore.activeProfile(),
                           let wsURL = Self.webSocketURL(for: profile) else {
@@ -345,7 +427,6 @@ public final class LiveDeskRoomRealtimeClient: RoomRealtimeClient, DeskProgressS
                     }
                     let socket = session.webSocketTask(with: request)
                     socket.resume()
-                    attempt = 0
 
                     do {
                         while !Task.isCancelled {
@@ -360,8 +441,20 @@ public final class LiveDeskRoomRealtimeClient: RoomRealtimeClient, DeskProgressS
                                 continue
                             }
                             if let headSeq = DeskRealtimeFrameParser.helloSequence(from: data) {
-                                let subscribePayload = #"{"type":"subscribe","fromSeq":\#(headSeq)}"#
+                                let decision = reconnectState.handleHello(headSeq: headSeq)
+                                let subscribePayload = #"{"type":"subscribe","fromSeq":\#(decision.subscribeFromSeq)}"#
                                 try? await socket.send(.string(subscribePayload))
+                                if decision.shouldResync, let resyncItem = onResync?() {
+                                    continuation.yield(resyncItem)
+                                }
+                                continue
+                            }
+                            let needsResync = reconnectState.recordFrame(
+                                maxEventSeq: DeskRealtimeFrameParser.maxEventSequence(from: data),
+                                isResyncRequired: DeskRealtimeFrameParser.isResyncRequired(from: data)
+                            )
+                            if needsResync, let resyncItem = onResync?() {
+                                continuation.yield(resyncItem)
                                 continue
                             }
                             for item in decode(data) {
@@ -374,8 +467,7 @@ public final class LiveDeskRoomRealtimeClient: RoomRealtimeClient, DeskProgressS
 
                     socket.cancel(with: .normalClosure, reason: nil)
                     if Task.isCancelled { break }
-                    attempt += 1
-                    let delaySeconds = min(15.0, 0.75 * pow(2.0, Double(max(0, attempt - 1))))
+                    let delaySeconds = reconnectState.recordFailureDelaySeconds()
                     try? await Task.sleep(nanoseconds: UInt64(delaySeconds * 1_000_000_000))
                 }
                 continuation.finish()

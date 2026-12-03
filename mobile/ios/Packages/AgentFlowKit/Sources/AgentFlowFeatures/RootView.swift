@@ -303,6 +303,16 @@ public struct RootView: View {
                 botSummary: bot,
                 activeConversationId: stores.bots.state.chatConversationIdByBotId[botId],
                 chatMessages: stores.bots.state.chatMessagesByBotId[botId] ?? [],
+                chatMessagesError: stores.bots.state.chatMessagesErrorByBotId[botId],
+                isFetchingChatMessages: stores.bots.state.fetchingChatBotIds.contains(botId),
+                checkHasActiveChatTurn: {
+                    BotChatPollPolicy.hasInProgressAssistantMessage(
+                        in: stores.bots.state.chatMessagesByBotId[botId] ?? []
+                    )
+                },
+                checkIsFetchingChatMessages: {
+                    stores.bots.state.fetchingChatBotIds.contains(botId)
+                },
                 deliverables: stores.bots.state.deliverables,
                 hasPendingApproval: stores.inbox.state.approvals.contains { $0.botId == botId },
                 promptError: stores.bots.state.promptErrors[botId],
@@ -380,6 +390,9 @@ public struct RootView: View {
                     stores.bots.send(.dismissResumableNotice)
                 },
                 onLoadPreSendContext: {
+                    if stores.bots.state.selectedBotId != botId {
+                        stores.bots.send(.selectBot(botId))
+                    }
                     stores.bots.send(.loadBotMessages(botId: botId))
                     stores.bots.send(.loadMcpPreview(projectId: stores.projects.state.selectedProjectId, botId: botId))
                     stores.bots.send(.loadBotIntegrations(botId: botId))

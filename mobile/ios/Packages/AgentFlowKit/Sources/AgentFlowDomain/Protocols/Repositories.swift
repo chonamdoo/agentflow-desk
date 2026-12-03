@@ -66,6 +66,13 @@ public protocol BotRepository: Sendable {
         attachments: [ChatAttachmentDraft]
     ) async throws -> String?
     func sendBotPrompt(botId: String, prompt: String, model: ComposerModel?) async throws -> String?
+    func sendBotChatMessage(
+        botId: String,
+        prompt: String,
+        conversationId: String?,
+        model: ComposerModel?,
+        attachments: [ChatAttachmentDraft]
+    ) async throws -> BotChatSendResult
     /// Submits a bot-drawn form. The server answers with the pending approval it created.
     func submitGenUi(botId: String, blockId: String, values: [String: String]) async throws -> GenUiSubmission
     func fetchMcpInstalls() async throws -> [McpInstallSummary]
@@ -144,6 +151,17 @@ public extension BotRepository {
         attachments: [ChatAttachmentDraft]
     ) async throws -> String? {
         try await sendBotPrompt(botId: botId, prompt: prompt, model: model)
+    }
+
+    func sendBotChatMessage(
+        botId: String,
+        prompt: String,
+        conversationId: String?,
+        model: ComposerModel?,
+        attachments: [ChatAttachmentDraft]
+    ) async throws -> BotChatSendResult {
+        let runId = try await sendBotPrompt(botId: botId, prompt: prompt, model: model, attachments: attachments)
+        return BotChatSendResult(conversationId: conversationId, linkedRunId: runId)
     }
 
     func fetchMcpInstalls() async throws -> [McpInstallSummary] {
