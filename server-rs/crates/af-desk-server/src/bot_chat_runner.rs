@@ -2612,7 +2612,7 @@ fn format_bot_turn_prompt_for_date(
     if prompt.trim().is_empty() {
         dynamic_head
     } else {
-        format!("{dynamic_head}\n\n{prompt}")
+        format!("{dynamic_head}\n\n[User Message]\n{prompt}")
     }
 }
 
@@ -5894,17 +5894,25 @@ mod tests {
         assert!(user1.contains("slot 0: harness=claude"));
         assert!(user1.contains("slot 1: harness=codex"));
         assert!(user1.contains("<subagent_plan>"));
+        assert!(user1.ends_with("\n\n[User Message]\nInspect diff"), "{user1}");
 
         assert!(user2.contains("Current UTC date: 2026-11-30."));
         assert!(user2.contains("slot 0: harness=claude"));
         assert!(!user2.contains("slot 1: harness=codex"));
+        assert!(user2.ends_with("\n\n[User Message]\nInspect diff"), "{user2}");
 
         assert!(user3.contains("Current UTC date: 2026-11-30."));
         assert!(!user3.contains("Available Sub-Agents"));
+        assert!(user3.ends_with("\n\n[User Message]\nInspect diff"), "{user3}");
 
+        assert!(prompt_agy_full.starts_with("[Turn Context]\n"));
         assert!(prompt_agy_full.contains("Current UTC date: 2026-11-29."));
         assert!(prompt_agy_full.contains("delegate_subagents"));
         assert!(!prompt_agy_full.contains("<subagent_plan>"));
+        assert!(
+            prompt_agy_full.ends_with("\n\n[User Message]\nInspect diff"),
+            "{prompt_agy_full}"
+        );
     }
 
     #[cfg(unix)]

@@ -782,7 +782,7 @@ pub fn frame_prompt(
         formatted.push_str(handoff_context);
         formatted.push_str("\n\n");
     }
-    if !formatted.is_empty() {
+    if !formatted.is_empty() && !prompt.starts_with("[Turn Context]\n") {
         formatted.push_str("[User Message]\n");
     }
     formatted.push_str(prompt);

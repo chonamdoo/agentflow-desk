@@ -1617,7 +1617,7 @@ async fn execute_single_room_bot_cli(
         let pass1_prompt = if turn_prompt.trim().is_empty() {
             date_ctx
         } else {
-            format!("{date_ctx}\n\n{turn_prompt}")
+            format!("{date_ctx}\n\n[User Message]\n{turn_prompt}")
         };
         let pass1_output = match run_room_cli_pass(
             &RoomCliRunParams {
@@ -2809,13 +2809,37 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(unix)]
     #[tokio::test]
-    async fn persist_room_pass_usage_records_static_prefix_sha256_peak_context_and_started_at() {
+    async fn run_room_cli_pass_wires_static_prefix_sha256_peak_context_and_started_at_into_ledger() {
+        use std::os::unix::fs::PermissionsExt;
+
         let dir = std::env::temp_dir().join(format!("room-usage-p1-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).expect("temp dir");
         let migrations =
             PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../app/apps/server/drizzle");
         let db = Arc::new(DeskDb::open_in_memory(Some(&migrations)).expect("db"));
+        db.create_bot(&json!({
+            "botId": "bot-a",
+            "slug": "alpha",
+            "displayName": "Alpha",
+            "role": "reviewer",
+            "agentHarness": "claude"
+        }))
+        .expect("create bot-a");
+        let created_room = db
+            .create_or_upsert_p4_room(&json!({
+                "roomId": "room-p1",
+                "name": "Ledger Room",
+                "mode": "coordinator",
+                "coordinatorBotId": "bot-a",
+                "members": ["bot-a"]
+            }))
+            .expect("create room");
+        let room_id = created_room["roomId"]
+            .as_str()
+            .expect("room id")
+            .to_string();
         let runtime = RoomRunnerRuntime {
             db: Arc::clone(&db),
             state: Arc::new(Batch3State::default()),
@@ -2825,7 +2849,7 @@ mod tests {
         let bot = json!({ "botId": "bot-a", "displayName": "Alpha", "role": "reviewer" });
         let bots_by_id = HashMap::from([("bot-a".to_string(), bot.clone())]);
         let snapshot = RoomExecutionSnapshot {
-            room_id: "room-p1".to_string(),
+            room_id: room_id.clone(),
             name: "Ledger Room".to_string(),
             mode: "coordinator".to_string(),
             coordinator_bot_id: Some("bot-a".to_string()),
@@ -2836,7 +2860,7 @@ mod tests {
             max_hops: 6,
             standup_next_index: 0,
             pending_pipeline_index: 0,
-            active_chain_id: Some("chain-p1".to_string()),
+            active_chain_id: None,
             active_chain_tokens_used: 0,
             active_chain_token_budget: 50_000,
             members: vec!["bot-a".to_string()],
@@ -2857,11 +2881,77 @@ mod tests {
             Some(role_prompt),
             EffectiveInstructions::empty_for_compat(),
         );
-        let expected_hash =
-            compute_static_prefix_sha256(turn_instructions.as_deref()).expect("prefix hash");
+        let captured_sys_path = dir.join("captured-sys.txt");
+        let mock_cli = dir.join("mock-claude.sh");
+        let stream_lines = [
+            json!({
+                "type": "assistant",
+                "parent_tool_use_id": null,
+                "message": {
+                    "id": "msg_room_1",
+                    "model": "claude-sonnet-5-5",
+                    "usage": {
+                        "input_tokens": 2_000,
+                        "output_tokens": 200,
+                        "cache_read_input_tokens": 40_000,
+                        "cache_creation_input_tokens": 3_000
+                    }
+                }
+            }),
+            json!({
+                "type": "assistant",
+                "parent_tool_use_id": "toolu_sub_1",
+                "message": {
+                    "id": "msg_room_sub",
+                    "model": "claude-sonnet-5-5",
+                    "usage": {
+                        "input_tokens": 1_000,
+                        "output_tokens": 100,
+                        "cache_read_input_tokens": 90_000,
+                        "cache_creation_input_tokens": 8_000
+                    }
+                }
+            }),
+            json!({
+                "type": "assistant",
+                "parent_tool_use_id": null,
+                "message": {
+                    "id": "msg_room_2",
+                    "model": "claude-sonnet-5-5",
+                    "usage": {
+                        "input_tokens": 1_000,
+                        "output_tokens": 250,
+                        "cache_read_input_tokens": 15_000,
+                        "cache_creation_input_tokens": 2_000
+                    }
+                }
+            }),
+            json!({
+                "type": "result",
+                "result": "Room review complete",
+                "usage": {
+                    "input_tokens": 4_000,
+                    "output_tokens": 550,
+                    "cache_read_input_tokens": 145_000,
+                    "cache_creation_input_tokens": 13_000
+                }
+            }),
+        ]
+        .iter()
+        .map(Value::to_string)
+        .collect::<Vec<_>>()
+        .join("\n");
+        let script_body = format!(
+            "#!/bin/sh\nset -eu\nwhile [ $# -gt 0 ]; do\n  if [ \"$1\" = \"--append-system-prompt\" ]; then\n    printf '%s' \"$2\" > \"{}\"\n    shift 2\n  else\n    shift\n  fi\ndone\ncat <<'EOF'\n{stream_lines}\nEOF\n",
+            captured_sys_path.display()
+        );
+        std::fs::write(&mock_cli, script_body).expect("write mock cli");
+        std::fs::set_permissions(&mock_cli, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod mock cli");
+
         let cli = ProviderCli {
-            binary: dir.join("fake-claude"),
-            path: String::new(),
+            binary: mock_cli,
+            path: std::env::var("PATH").unwrap_or_default(),
             cwd: dir.clone(),
         };
         let budget = crate::readonly_brief_mcp::TurnReadOnlyCallBudget::default_budget();
@@ -2888,41 +2978,35 @@ mod tests {
             estop_epoch: 0,
             readonly_mcp_budget: &budget,
         };
-        let mut usage = CliUsageSnapshot {
-            input_tokens: 800,
-            output_tokens: 200,
-            cache_read_tokens: 25_000,
-            cache_write_tokens: 1_200,
-            ..Default::default()
-        };
-        let metrics = usage.cache_metrics_mut();
-        metrics.api_request_count = Some(2);
-        metrics.last_context_tokens = Some(19_000);
-        metrics.peak_context_tokens = Some(27_000);
+        let before_ms = chrono::Utc::now().timestamp_millis();
+        let (_cancel_tx, mut cancel_rx) = oneshot::channel();
+        let outcome = run_room_cli_pass(&params, &mut cancel_rx).await;
+        let after_ms = chrono::Utc::now().timestamp_millis();
+        assert!(matches!(outcome, TurnExecutionResult::Succeeded(_)));
 
-        persist_room_pass_usage(
-            &params,
-            Some(&usage),
-            Some(&expected_hash),
-            Some(1_796_292_999_000),
-        )
-        .await;
-
+        let captured_sys = std::fs::read_to_string(&captured_sys_path).expect("captured sys");
+        let expected_hash =
+            compute_static_prefix_sha256(Some(&captured_sys)).expect("prefix hash");
+        let expected_session_id = format!("room:{room_id}");
         let stored: (Option<String>, Option<i64>, Option<i64>, i64) = db
             .with_conn(|conn| {
                 Ok(conn.query_row(
                     "SELECT prefix_sha256, peak_context_tokens, started_at, last_context_tokens
                      FROM usage_ledger
-                     WHERE session_id = 'room:room-p1' LIMIT 1",
-                    [],
+                     WHERE session_id = ?1 LIMIT 1",
+                    [expected_session_id.as_str()],
                     |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
                 )?)
             })
             .expect("query room usage");
-        assert_eq!(
-            stored,
-            (Some(expected_hash), Some(27_000), Some(1_796_292_999_000), 19_000)
+        assert_eq!(stored.0.as_deref(), Some(expected_hash.as_str()));
+        assert_eq!(stored.1, Some(45_000));
+        let recorded_started = stored.2.expect("started_at recorded");
+        assert!(
+            before_ms <= recorded_started && recorded_started <= after_ms,
+            "started_at {recorded_started} outside [{before_ms}, {after_ms}]"
         );
+        assert_eq!(stored.3, 18_000);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

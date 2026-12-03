@@ -473,7 +473,7 @@ fn usage_ledger_upgrades_pre_migration_db_and_preserves_legacy_rows_and_upsert_i
             ts: Some("2026-12-03T09:05:05Z".to_string()),
             ..Default::default()
         })
-        .expect("upsert keeps max peak and earliest started_at");
+        .expect("upsert replaces non-null fields and preserves omitted nullable fields");
 
     let csv = upgraded
         .usage_csv_with_tz("2026-12-03", "2026-12-03", None, 0)
@@ -489,8 +489,8 @@ fn usage_ledger_upgrades_pre_migration_db_and_preserves_legacy_rows_and_upsert_i
 
     assert_eq!(rows[1][col("turnId")], "t-1");
     assert_eq!(rows[1][col("prefixSha256")], "deadbeef");
-    assert_eq!(rows[1][col("peakContextTokens")], "50000");
-    assert_eq!(rows[1][col("startedAt")], "1796290000000");
+    assert_eq!(rows[1][col("peakContextTokens")], "25000");
+    assert_eq!(rows[1][col("startedAt")], "1796290005000");
 
     upgraded.close().expect("close upgraded");
     drop(upgraded);

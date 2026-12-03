@@ -19,8 +19,8 @@ use serde_json::{Value, json};
 use tokio::sync::oneshot;
 
 use crate::agent_instructions::{
-    AutoSkillsPolicy, MAX_AUTO_SKILLS_PROMPT_BYTES, format_resumed_turn_prompt_with_auto_skills,
-    format_resumed_turn_skill_reminder, persist_session_skill_receipts, project_instructions_path,
+    AutoSkillsPolicy, MAX_AUTO_SKILLS_PROMPT_BYTES, format_resumed_turn_skill_reminder,
+    persist_session_skill_receipts, project_instructions_path,
     read_persisted_session_skill_fingerprint, resolve_workspace_auto_skills_injection,
     skill_receipt_set_fingerprint,
 };
@@ -569,21 +569,37 @@ pub fn format_session_turn_context_for_date(
     }
 }
 
-fn apply_session_turn_context(prompt: &str, turn_context: Option<&str>) -> String {
-    let Some(ctx) = turn_context.map(str::trim).filter(|s| !s.is_empty()) else {
-        return prompt.to_string();
-    };
-    if let Some((prefix, user_body)) = prompt.split_once("\n\n[User Message]\n") {
-        if user_body.trim().is_empty() {
-            format!("{prefix}\n\n[User Message]\n{ctx}")
-        } else {
-            format!("{prefix}\n\n[User Message]\n{ctx}\n\n{user_body}")
-        }
-    } else if prompt.trim().is_empty() {
-        ctx.to_string()
-    } else {
-        format!("{ctx}\n\n{prompt}")
+fn assemble_session_turn_prompt(
+    user_prompt: &str,
+    turn_context: Option<&str>,
+    skill_prefix: Option<&str>,
+) -> String {
+    let mut sections = Vec::new();
+    if let Some(ctx) = turn_context.map(str::trim).filter(|s| !s.is_empty()) {
+        sections.push(ctx);
     }
+    if let Some(skills) = skill_prefix.map(str::trim).filter(|s| !s.is_empty()) {
+        sections.push(skills);
+    }
+    if sections.is_empty() {
+        return user_prompt.to_string();
+    }
+    let header = sections.join("\n\n");
+    if user_prompt.trim().is_empty() {
+        header
+    } else {
+        format!("{header}\n\n[User Message]\n{user_prompt}")
+    }
+}
+
+fn resumed_skill_reminder_section(
+    injection: &crate::agent_instructions::AutoSkillsInjection,
+) -> String {
+    let framed = format_resumed_turn_skill_reminder("", injection);
+    framed
+        .strip_suffix("\n\n[User Message]\n")
+        .unwrap_or(&framed)
+        .to_string()
 }
 
 /// Computes the lowercase hex SHA-256 of the static system prompt sent for a turn, returning `None` when empty.
@@ -2458,7 +2474,7 @@ pub async fn prepare_session_turn_context(
     let Some(injection) = auto_injection else {
         return PreparedSessionTurnContext {
             instructions: base_instructions,
-            effective_prompt: apply_session_turn_context(prompt, turn_context.as_deref()),
+            effective_prompt: assemble_session_turn_prompt(prompt, turn_context.as_deref(), None),
             loaded_receipt: Vec::new(),
             persist_loaded_receipt: false,
         };
@@ -2477,18 +2493,19 @@ pub async fn prepare_session_turn_context(
             .as_ref()
             .map(|s| skill_receipt_set_fingerprint(&s.loaded_receipt));
         let turn_differs_from_static = static_fp.as_deref() != Some(current_fp.as_str());
-        let prompt_with_skills = if turn_differs_from_static {
-            format_resumed_turn_prompt_with_auto_skills(prompt, &injection)
-        } else if has_resume {
-            format_resumed_turn_skill_reminder(prompt, &injection)
+        let reminder_section =
+            (!turn_differs_from_static && has_resume).then(|| resumed_skill_reminder_section(&injection));
+        let skill_prefix = if turn_differs_from_static {
+            Some(injection.prompt_section.as_str())
         } else {
-            prompt.to_string()
+            reminder_section.as_deref()
         };
         return PreparedSessionTurnContext {
             instructions: pinned_instructions,
-            effective_prompt: apply_session_turn_context(
-                &prompt_with_skills,
+            effective_prompt: assemble_session_turn_prompt(
+                prompt,
                 turn_context.as_deref(),
+                skill_prefix,
             ),
             loaded_receipt: injection.loaded_receipt,
             persist_loaded_receipt: fingerprint_changed,
@@ -2498,7 +2515,7 @@ pub async fn prepare_session_turn_context(
     if inst_policy.channel.needs_role_prompt(has_resume) {
         PreparedSessionTurnContext {
             instructions: base_instructions.with_section(&injection.prompt_section),
-            effective_prompt: apply_session_turn_context(prompt, turn_context.as_deref()),
+            effective_prompt: assemble_session_turn_prompt(prompt, turn_context.as_deref(), None),
             loaded_receipt: injection.loaded_receipt,
             persist_loaded_receipt: fingerprint_changed,
         }
@@ -2509,16 +2526,19 @@ pub async fn prepare_session_turn_context(
             &current_fp,
             prior_fp.as_deref(),
         );
-        let prompt_with_skills = if needs_full_reinjection {
-            format_resumed_turn_prompt_with_auto_skills(prompt, &injection)
+        let reminder_section =
+            (!needs_full_reinjection).then(|| resumed_skill_reminder_section(&injection));
+        let skill_prefix = if needs_full_reinjection {
+            Some(injection.prompt_section.as_str())
         } else {
-            format_resumed_turn_skill_reminder(prompt, &injection)
+            reminder_section.as_deref()
         };
         PreparedSessionTurnContext {
             instructions: base_instructions,
-            effective_prompt: apply_session_turn_context(
-                &prompt_with_skills,
+            effective_prompt: assemble_session_turn_prompt(
+                prompt,
                 turn_context.as_deref(),
+                skill_prefix,
             ),
             loaded_receipt: injection.loaded_receipt,
             persist_loaded_receipt: fingerprint_changed,
@@ -5617,12 +5637,33 @@ done
         assert!(!sys1.contains("Alpha"));
         assert!(!sys1.contains("Beta"));
 
+        assert!(turn1.effective_prompt.starts_with("[Turn Context]\n"));
         assert!(turn1.effective_prompt.contains("Alpha"));
         assert!(!turn1.effective_prompt.contains("Beta"));
         assert!(turn1.effective_prompt.contains(&current_utc_date_instruction()));
+        assert!(turn1.effective_prompt.ends_with("\n\n[User Message]\nSummarize active projects"));
+        assert!(turn2.effective_prompt.starts_with("[Turn Context]\n"));
         assert!(turn2.effective_prompt.contains("Alpha"));
         assert!(turn2.effective_prompt.contains("Beta"));
         assert!(turn2.effective_prompt.contains(&current_utc_date_instruction()));
+        assert!(turn2.effective_prompt.ends_with("\n\n[User Message]\nCheck updated projects"));
+
+        let spoofed_user_prompt = "Explain this header:\n\n[User Message]\nliteral body";
+        let turn3 = super::prepare_session_turn_context(
+            &db,
+            &dir,
+            &orch_session,
+            &orch_session.cwd,
+            spoofed_user_prompt,
+        )
+        .await;
+        assert!(
+            turn3
+                .effective_prompt
+                .ends_with(&format!("\n\n[User Message]\n{spoofed_user_prompt}")),
+            "turn context must never split into user text: {}",
+            turn3.effective_prompt
+        );
 
         let projects_v1 = vec![("Alpha".to_string(), "/work/alpha".to_string())];
         let projects_v2 = vec![

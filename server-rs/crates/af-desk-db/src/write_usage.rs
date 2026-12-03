@@ -539,12 +539,8 @@ fn record_turn_usage_on_conn(
             cache_write_1h_tokens = excluded.cache_write_1h_tokens,
             idle_gap_ms = COALESCE(excluded.idle_gap_ms, usage_ledger.idle_gap_ms),
             prefix_sha256 = COALESCE(excluded.prefix_sha256, usage_ledger.prefix_sha256),
-            peak_context_tokens = CASE
-                WHEN usage_ledger.peak_context_tokens IS NULL THEN excluded.peak_context_tokens
-                WHEN excluded.peak_context_tokens IS NULL THEN usage_ledger.peak_context_tokens
-                ELSE MAX(usage_ledger.peak_context_tokens, excluded.peak_context_tokens)
-            END,
-            started_at = COALESCE(usage_ledger.started_at, excluded.started_at)",
+            peak_context_tokens = COALESCE(excluded.peak_context_tokens, usage_ledger.peak_context_tokens),
+            started_at = COALESCE(excluded.started_at, usage_ledger.started_at)",
         params![
             session_id,
             turn_id,
