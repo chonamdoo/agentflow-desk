@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import subprocess
 from dataclasses import dataclass
@@ -230,27 +231,52 @@ def derive_harness_repo_root() -> Path:
     return Path(__file__).resolve().parent.parent.parent
 
 
+GIT_ENV_SCRUB_KEYS = (
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_COMMON_DIR",
+    "GIT_INDEX_FILE",
+    "GIT_CEILING_DIRECTORIES",
+    "GIT_DISCOVERY_ACROSS_FILESYSTEM",
+)
+
+
 def find_git_toplevel(target_path: Path) -> Path | None:
     resolved = target_path.resolve()
     probe_dir = resolved if resolved.is_dir() else resolved.parent
     while not probe_dir.exists() and probe_dir != probe_dir.parent:
         probe_dir = probe_dir.parent
     if not probe_dir.is_dir():
-        return None
+        raise HoldoutBoundaryError(
+            f"Unable to locate existing parent directory for holdout boundary check: {target_path}"
+        )
+    env = {k: v for k, v in os.environ.items() if k not in GIT_ENV_SCRUB_KEYS}
+    env["LC_ALL"] = "C"
     try:
         proc = subprocess.run(
             ["git", "-C", str(probe_dir), "rev-parse", "--show-toplevel"],
+            env=env,
             capture_output=True,
             text=True,
             timeout=5,
             check=False,
         )
-    except (OSError, subprocess.TimeoutExpired):
-        return None
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise HoldoutBoundaryError(
+            f"Fail-closed git boundary probe error for {target_path}: {exc}"
+        ) from exc
     if proc.returncode != 0:
-        return None
+        if "not a git repository" in proc.stderr.lower():
+            return None
+        raise HoldoutBoundaryError(
+            f"Fail-closed git boundary probe failed (rc={proc.returncode}) for {target_path}: {proc.stderr.strip()}"
+        )
     top = proc.stdout.strip()
-    return Path(top).resolve() if top else None
+    if not top:
+        raise HoldoutBoundaryError(
+            f"Fail-closed git boundary probe returned empty toplevel for {target_path}"
+        )
+    return Path(top).resolve()
 
 
 def validate_external_holdout_path(

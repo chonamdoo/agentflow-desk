@@ -1054,6 +1054,87 @@ class SkillEvalLoopTests(unittest.TestCase):
             )
             self.assertIn("sealed-trace-case", failed_cases)
 
+    def test_git_dir_env_poisoning_and_git_errors_fail_closed(self) -> None:
+        app_qa_skill = REPO_ROOT / "skills/desk/app-qa/1.0.0/SKILL.md"
+        with tempfile.TemporaryDirectory() as ext_tmp:
+            git_repo = Path(ext_tmp) / "poison-git-repo"
+            git_repo.mkdir()
+            init_proc = subprocess.run(
+                ["git", "init", "-q", str(git_repo)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(init_proc.returncode, 0, init_proc.stderr)
+            ext_git_holdout = _write_benchmark(
+                git_repo / "holdout.json",
+                {
+                    "cases": [
+                        {
+                            "id": "ext.verdict",
+                            "kind": "content_assertion",
+                            "required_substrings": ["PASS", "BLOCKED", "run.done"],
+                        }
+                    ]
+                },
+            )
+            poisoned_proc = _run_cli(
+                [
+                    "verify-sealed",
+                    "--skill",
+                    str(app_qa_skill),
+                    "--holdout",
+                    str(ext_git_holdout),
+                    "--repo-root",
+                    "/tmp",
+                ],
+                env_override={
+                    "GIT_DIR": "/nonexistent-x",
+                    "GIT_WORK_TREE": "/nonexistent-wt",
+                    "GIT_CEILING_DIRECTORIES": str(git_repo.parent),
+                },
+            )
+            self.assertEqual(poisoned_proc.returncode, constants.EXIT_USAGE_ERROR)
+            self.assertIn("git worktree", poisoned_proc.stderr)
+
+            clean_ext = Path(ext_tmp) / "outside-holdout.json"
+            _write_benchmark(
+                clean_ext,
+                {
+                    "cases": [
+                        {
+                            "id": "ext.verdict",
+                            "kind": "content_assertion",
+                            "required_substrings": ["PASS"],
+                        }
+                    ]
+                },
+            )
+
+            with mock.patch.object(
+                sealed.subprocess, "run", side_effect=OSError("git_binary_missing")
+            ):
+                with self.assertRaises(sealed.HoldoutBoundaryError):
+                    sealed.validate_external_holdout_path(clean_ext)
+
+            with mock.patch.object(
+                sealed.subprocess,
+                "run",
+                side_effect=subprocess.TimeoutExpired(cmd=["git"], timeout=5),
+            ):
+                with self.assertRaises(sealed.HoldoutBoundaryError):
+                    sealed.validate_external_holdout_path(clean_ext)
+
+            dubious_result = subprocess.CompletedProcess(
+                args=["git"],
+                returncode=128,
+                stdout="",
+                stderr="fatal: detected dubious ownership in repository at '/tmp/x'",
+            )
+            with mock.patch.object(sealed.subprocess, "run", return_value=dubious_result):
+                with self.assertRaises(sealed.HoldoutBoundaryError):
+                    sealed.validate_external_holdout_path(clean_ext)
+
 
 if __name__ == "__main__":
     unittest.main()
