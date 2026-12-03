@@ -82,12 +82,13 @@ const EXECUTOR_ERROR_PREFIXES: [&str; 3] = [
     "executor error:",
 ];
 const USER_MESSAGE_MARKER: &str = "[User Message]\n";
-const NON_USER_CONTEXT_PREFIXES: [&str; 5] = [
+const NON_USER_CONTEXT_PREFIXES: [&str; 6] = [
     "[Role & Workspace Context]",
     "[Previous Conversation Handoff]",
     "[Shared Room Transcript]",
     "[Group Room Context]",
     "[Bot Instructions]",
+    "[Turn Context]",
 ];
 const RPC_ERROR_REASON_KEYS: [&str; 7] = [
     "reason",
@@ -5324,6 +5325,48 @@ done
         let guarded_unclosed = guard_non_user_slash_commands(unclosed_fence_context);
         assert!(guarded_unclosed.contains("[봇]: `/goal` 실행"));
         assert!(guarded_unclosed.ends_with("\n\n[User Message]\n/plan keep raw"));
+
+        let resumed_turn_context = concat!(
+            "[Turn Context]\n",
+            "Current UTC date: 2026-12-03.\n",
+            "Active registered projects: Alpha (/workspace); Beta (/plan).\n\n",
+            "Available Sub-Agents (max 3 tasks, depth=1 only; sub-agents cannot delegate further):\n",
+            "- slot 0: harness=claude, model=default, effort=default, role=code /plan reviewer\n\n",
+            "[User Message]\n",
+            "/goal keep raw user slash"
+        );
+        let guarded_turn_ctx = guard_non_user_slash_commands(resumed_turn_context);
+        assert!(guarded_turn_ctx.contains("Alpha (`/workspace`)"), "{guarded_turn_ctx}");
+        assert!(guarded_turn_ctx.contains("Beta (`/plan`)"), "{guarded_turn_ctx}");
+        assert!(
+            guarded_turn_ctx.contains("role=code `/plan` reviewer"),
+            "{guarded_turn_ctx}"
+        );
+        assert!(
+            guarded_turn_ctx.ends_with("\n\n[User Message]\n/goal keep raw user slash"),
+            "{guarded_turn_ctx}"
+        );
+
+        let fresh_with_turn_context = crate::providers::drivers::frame_prompt(
+            resumed_turn_context,
+            Some("You are the AgentFlow Home Orchestrator."),
+            None,
+        );
+        assert_eq!(
+            fresh_with_turn_context.matches("[User Message]\n").count(),
+            1,
+            "{fresh_with_turn_context}"
+        );
+        let guarded_fresh = guard_non_user_slash_commands(&fresh_with_turn_context);
+        assert!(guarded_fresh.contains("Alpha (`/workspace`)"), "{guarded_fresh}");
+        assert!(
+            guarded_fresh.contains("role=code `/plan` reviewer"),
+            "{guarded_fresh}"
+        );
+        assert!(
+            guarded_fresh.ends_with("\n\n[User Message]\n/goal keep raw user slash"),
+            "{guarded_fresh}"
+        );
 
         let mut turn_plan = plan(ToolProfile::WriteWorker);
         turn_plan.resume_session_id = Some("missing-1".to_string());

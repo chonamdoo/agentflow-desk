@@ -20,7 +20,7 @@ use af_desk_server::room_runner::{
 };
 use af_desk_server::session_runner::{
     CliTurnInvocationInput, ToolProfile, TurnPermissionPolicy, build_cli_turn_invocation,
-    extract_cli_usage_snapshot, prepare_session_turn_context,
+    current_utc_date_instruction, extract_cli_usage_snapshot, prepare_session_turn_context,
 };
 use serde_json::json;
 
@@ -187,7 +187,26 @@ async fn resumed_claude_session_keeps_append_system_prompt_byte_identical_when_t
             .contains(AUTO_SKILLS_SECTION_HEADER),
         "turn 1 must keep auto-skills in system prompt"
     );
-    assert_eq!(turn1.effective_prompt, "Plan the Kotlin coroutine state holder");
+    assert!(
+        !turn1
+            .instructions
+            .as_deref()
+            .expect("turn1 system")
+            .contains("Current UTC date:"),
+        "static system prompt must not carry dynamic UTC date"
+    );
+    assert!(
+        turn1
+            .effective_prompt
+            .ends_with("Plan the Kotlin coroutine state holder"),
+        "{}",
+        turn1.effective_prompt
+    );
+    assert!(
+        turn1.effective_prompt.contains(&current_utc_date_instruction()),
+        "{}",
+        turn1.effective_prompt
+    );
     persist_session_skill_receipts(&data_dir, &session.id, &turn1.loaded_receipt)
         .expect("persist turn1 receipts");
 
@@ -352,6 +371,7 @@ fn claude_multistep_stream_json_extracts_last_context_count_and_ephemeral_tiers(
     assert_eq!(snap.cache_write_tokens, 12_000);
     assert_eq!(snap.api_request_count(), Some(3));
     assert_eq!(snap.last_context_tokens(), Some(35_000));
+    assert_eq!(snap.peak_context_tokens(), Some(35_000));
     assert_eq!(snap.cache_write_5m_tokens(), Some(3_000));
     assert_eq!(snap.cache_write_1h_tokens(), Some(9_000));
 
@@ -533,6 +553,7 @@ fn claude_assistant_usage_deduplicates_message_ids_and_excludes_sidechains_from_
     let snap = extract_cli_usage_snapshot("claude", &stdout).expect("snapshot");
     assert_eq!(snap.api_request_count(), Some(4));
     assert_eq!(snap.last_context_tokens(), Some(35_000));
+    assert_eq!(snap.peak_context_tokens(), Some(35_000));
     assert_eq!(snap.cache_write_5m_tokens(), Some(2_400));
     assert_eq!(snap.cache_write_1h_tokens(), Some(2_500));
 }

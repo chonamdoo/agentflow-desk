@@ -16,8 +16,9 @@ use af_desk_server::lock::is_pid_alive;
 use af_desk_server::server::{RunningServer, spawn_server};
 use af_desk_server::session_runner::{
     CliTurnInvocationInput, MAX_CLI_STDERR_BYTES, MAX_CLI_STDOUT_BYTES, RolePromptContext,
-    ToolProfile, TurnPermissionPolicy, build_cli_turn_invocation, build_role_system_prompt_for_date,
-    current_utc_date_instruction, finalize_capped_stream_bytes, is_safe_child_pgid,
+    ToolProfile, TurnPermissionPolicy, build_cli_turn_invocation, build_role_system_prompt,
+    current_utc_date_instruction, finalize_capped_stream_bytes,
+    format_session_turn_context_for_date, is_safe_child_pgid,
     tool_profile_for_session_role,
 };
 use bytes::Bytes;
@@ -921,17 +922,15 @@ printf '%s\n' '{{"result":"profile ok","session_id":"prof-sess","thread_id":"pro
         ToolProfile::ReadOnlyExplorer
     );
     let day = chrono::NaiveDate::from_ymd_opt(2026, 11, 30).expect("date");
-    let pm_prompt = build_role_system_prompt_for_date(
-        &RolePromptContext {
-            role: "pm",
-            project_name: Some("Desk"),
-            cwd: "/work/desk",
-            projects: &[],
-        },
-        day,
-    )
+    let pm_prompt = build_role_system_prompt(&RolePromptContext {
+        role: "pm",
+        project_name: Some("Desk"),
+        cwd: "/work/desk",
+    })
     .expect("pm prompt");
-    assert!(pm_prompt.ends_with("Current UTC date: 2026-11-30."));
+    assert!(!pm_prompt.contains("Current UTC date:"));
+    let pm_turn_ctx = format_session_turn_context_for_date("pm", &[], day).expect("pm turn ctx");
+    assert!(pm_turn_ctx.contains("Current UTC date: 2026-11-30."));
     let write_inv = build_cli_turn_invocation(&CliTurnInvocationInput {
         provider: "claude",
         prompt: "edit code",

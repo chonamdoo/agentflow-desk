@@ -1,4 +1,3 @@
-use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fmt::{self, Write as _};
 use std::future::pending;
@@ -46,10 +45,10 @@ use crate::routes_batch4::{Batch4State, sync_db_events_and_notify};
 use crate::session_runner::{
     CliInvocation, CliProgressSignal, CliTurnError, CliTurnInvocationInput, CliUsageSnapshot,
     InvocationTrace, ParsedCliOutput, ProviderCliOutput, ToolProfile, TurnPermissionPolicy,
-    UsagePersistenceTarget, UsageSnapshotSink, classify_cli_turn_error, emit_turn_progress,
-    extract_claude_or_agy_tool_events, format_conversation_handoff, format_utc_date_instruction,
-    merge_activity_events, persist_usage_snapshot, push_activity_event,
-    resolve_agy_env_for_session,
+    UsagePersistenceTarget, UsageSnapshotSink, classify_cli_turn_error,
+    compute_static_prefix_sha256, emit_turn_progress, extract_claude_or_agy_tool_events,
+    format_conversation_handoff, format_utc_date_instruction, merge_activity_events,
+    persist_usage_snapshot, push_activity_event, resolve_agy_env_for_session,
 };
 use crate::turn_files::FileEvidence;
 
@@ -2167,6 +2166,8 @@ impl BotCliTurn {
         &self,
         pass_thread_id: &str,
         pass_turn_id: &str,
+        prefix_sha256: Option<String>,
+        started_at: Option<i64>,
     ) -> UsagePersistenceTarget {
         let (thread_id, turn_id) = self
             .usage_attribution
@@ -2184,24 +2185,20 @@ impl BotCliTurn {
             automation_id: None,
             codex_thread_id: None,
             codex_is_resumed: false,
+            prefix_sha256,
+            started_at,
         }
     }
 
     async fn persist_pass_usage(
         &self,
-        pass_thread_id: &str,
-        pass_turn_id: &str,
+        target: UsagePersistenceTarget,
         snapshot: Option<&CliUsageSnapshot>,
     ) {
         if snapshot.is_none() {
             return;
         }
-        persist_usage_snapshot(
-            &self.db,
-            self.build_usage_target(pass_thread_id, pass_turn_id),
-            snapshot,
-        )
-        .await;
+        persist_usage_snapshot(&self.db, target, snapshot).await;
     }
 
     async fn run_pass_output(
@@ -2262,7 +2259,8 @@ impl BotCliTurn {
         }
         let (thread_id, turn_id) = (pass.thread_id, pass.turn_id);
         let roster = subagent_roster.filter(|slots| !slots.is_empty());
-        let instructions = effective_pass_instructions(pass.instructions, &self.provider, roster);
+        let effective_prompt = format_bot_turn_prompt(pass.prompt, &self.provider, roster);
+        let prefix_sha256 = compute_static_prefix_sha256(pass.instructions.as_deref());
         let mut account_env = ProviderAccountRuntimeEnv::default();
         if let Some(agy) = &self.agy_env {
             account_env
@@ -2306,11 +2304,11 @@ impl BotCliTurn {
                     .await;
                 let transport = provider
                     .launch(&TurnRequest {
-                        prompt: pass.prompt,
+                        prompt: &effective_prompt,
                         resume_token: pass.resume_token,
                         model: self.model.as_deref(),
                         effort: self.effort.as_deref(),
-                        instructions: instructions.as_ref(),
+                        instructions: pass.instructions,
                         handoff_context: self.context.as_deref(),
                         permission: ResolvedPermission::for_bot(tool_profile),
                         isolation: IsolationScope::Bot,
@@ -2323,10 +2321,10 @@ impl BotCliTurn {
             } else if let Some(legacy) = LegacySubagentHarness::from_id(&self.provider) {
                 let mut spawn = legacy_readonly_subagent_invocation(
                     legacy,
-                    pass.prompt,
+                    &effective_prompt,
                     None,
                     self.model.as_deref(),
-                    instructions.as_deref(),
+                    pass.instructions.as_deref(),
                     self.context.as_deref(),
                     tool_profile,
                 );
@@ -2369,14 +2367,15 @@ impl BotCliTurn {
         }
         let is_acp = exec_transport.is_acp();
         let usage_sink: UsageSnapshotSink = Arc::new(std::sync::Mutex::new(None));
-        let target = self.build_usage_target(thread_id, turn_id);
+        let started_at_ms = chrono::Utc::now().timestamp_millis();
+        let target = self.build_usage_target(thread_id, turn_id, prefix_sha256, Some(started_at_ms));
         let (persisted, managed_by_registry) = match &self.subagent_pending {
             Some(reg) => (reg.register(target.clone(), Arc::clone(&usage_sink)), true),
             None => (Arc::new(AtomicBool::new(false)), false),
         };
         if let Ok(mut guard) = self.pending_usage.lock() {
             *guard = Some(PendingTurnUsageState {
-                target,
+                target: target.clone(),
                 sink: Arc::clone(&usage_sink),
                 persisted: Arc::clone(&persisted),
                 managed_by_registry,
@@ -2467,8 +2466,7 @@ impl BotCliTurn {
             BotPassOutcome::Cancelled => {
                 let fallback = usage_sink.lock().ok().and_then(|g| g.clone());
                 if !persisted.load(Ordering::Acquire) && fallback.is_some() {
-                    self.persist_pass_usage(thread_id, turn_id, fallback.as_ref())
-                        .await;
+                    self.persist_pass_usage(target, fallback.as_ref()).await;
                     persisted.store(true, Ordering::Release);
                 }
                 Err((
@@ -2479,16 +2477,14 @@ impl BotCliTurn {
             BotPassOutcome::Stopped(err) => {
                 let fallback = usage_sink.lock().ok().and_then(|g| g.clone());
                 if !persisted.load(Ordering::Acquire) && fallback.is_some() {
-                    self.persist_pass_usage(thread_id, turn_id, fallback.as_ref())
-                        .await;
+                    self.persist_pass_usage(target, fallback.as_ref()).await;
                     persisted.store(true, Ordering::Release);
                 }
                 Err((err, snapshot_evidence(&evidence_sink)))
             }
             BotPassOutcome::Finished(Ok(output)) => {
                 if !persisted.load(Ordering::Acquire) && output.usage.is_some() {
-                    self.persist_pass_usage(thread_id, turn_id, output.usage.as_ref())
-                        .await;
+                    self.persist_pass_usage(target, output.usage.as_ref()).await;
                     persisted.store(true, Ordering::Release);
                 }
                 let empty_reply = output.machine_fallback || output.parsed.text.trim().is_empty();
@@ -2524,8 +2520,7 @@ impl BotCliTurn {
                     guard.absorb_usage(u);
                 }
                 if !persisted.load(Ordering::Acquire) && fallback.is_some() {
-                    self.persist_pass_usage(thread_id, turn_id, fallback.as_ref())
-                        .await;
+                    self.persist_pass_usage(target, fallback.as_ref()).await;
                     persisted.store(true, Ordering::Release);
                 }
                 Err((err, snapshot_evidence(&evidence_sink)))
@@ -2556,20 +2551,40 @@ impl BotCliTurn {
     }
 }
 
-fn effective_pass_instructions<'a>(
-    base: &'a TurnInstructions,
+fn format_bot_turn_prompt_for_date(
+    prompt: &str,
     provider: &str,
     subagent_roster: Option<&[ResolvedSubagentSlot]>,
-) -> Cow<'a, TurnInstructions> {
-    let roster = subagent_roster.filter(|slots| !slots.is_empty());
-    let uses_mcp_routing = SupportedProvider::from_id(provider)
-        .is_ok_and(|p| p.descriptor().capabilities.bot_routing == BotRouting::DeskMcpTools);
-    match roster {
-        Some(slots) => {
-            Cow::Owned(base.with_section(&build_subagent_roster_prompt(slots, uses_mcp_routing)))
-        }
-        None => Cow::Borrowed(base),
+    utc_date: chrono::NaiveDate,
+) -> String {
+    let mut sections = vec![format!(
+        "[Turn Context]\n{}",
+        format_utc_date_instruction(utc_date)
+    )];
+    if let Some(slots) = subagent_roster.filter(|slots| !slots.is_empty()) {
+        let uses_mcp_routing = SupportedProvider::from_id(provider)
+            .is_ok_and(|p| p.descriptor().capabilities.bot_routing == BotRouting::DeskMcpTools);
+        sections.push(build_subagent_roster_prompt(slots, uses_mcp_routing));
     }
+    let dynamic_head = sections.join("\n\n");
+    if prompt.trim().is_empty() {
+        dynamic_head
+    } else {
+        format!("{dynamic_head}\n\n[User Message]\n{prompt}")
+    }
+}
+
+fn format_bot_turn_prompt(
+    prompt: &str,
+    provider: &str,
+    subagent_roster: Option<&[ResolvedSubagentSlot]>,
+) -> String {
+    format_bot_turn_prompt_for_date(
+        prompt,
+        provider,
+        subagent_roster,
+        chrono::Utc::now().date_naive(),
+    )
 }
 
 struct BotPassOutput {
@@ -2668,18 +2683,9 @@ fn emit_bot_progress(
     }
 }
 
-/// Builds the bot system identity prompt for an explicit UTC date (day granularity for prompt-cache stability).
-pub fn build_bot_identity_prompt_for_date(
-    display_name: &str,
-    role: &str,
-    utc_date: chrono::NaiveDate,
-) -> String {
-    let date_line = format_utc_date_instruction(utc_date);
-    format!("You are {display_name}. Your role is {role}.\n{RESPONSE_GUIDANCE}\n{date_line}")
-}
-
-pub(crate) fn build_bot_identity_prompt(display_name: &str, role: &str) -> String {
-    build_bot_identity_prompt_for_date(display_name, role, chrono::Utc::now().date_naive())
+/// Builds the static bot system identity prompt without date or runtime-mutable state.
+pub fn build_bot_identity_prompt(display_name: &str, role: &str) -> String {
+    format!("You are {display_name}. Your role is {role}.\n{RESPONSE_GUIDANCE}")
 }
 
 pub(crate) fn build_deep_drill_pass1_role_prompt(
@@ -4514,14 +4520,11 @@ fn merge_optional_context(prior: Option<String>, extra: Option<String>) -> Optio
 fn build_binding_hash_for_cli(
     cli: &BotCliTurn,
     base_instructions: &TurnInstructions,
-    subagent_roster: Option<&[ResolvedSubagentSlot]>,
     execution_mode: &str,
     through_seq: i64,
 ) -> Option<String> {
     let provider = SupportedProvider::from_id(&cli.provider).ok()?;
     let isolation_args = provider.isolation_binding_args(IsolationScope::Bot);
-    let effective_instructions =
-        effective_pass_instructions(base_instructions, &cli.provider, subagent_roster);
     Some(compute_bot_resume_binding_hash(&BotResumeBindingInput {
         provider: provider.id(),
         account: cli.account_id.as_deref(),
@@ -4531,7 +4534,7 @@ fn build_binding_hash_for_cli(
         isolation: IsolationScope::Bot,
         isolation_args: &isolation_args,
         permission: ResolvedPermission::for_bot(cli.tool_profile),
-        instructions: effective_instructions.as_deref(),
+        instructions: base_instructions.as_deref(),
         execution_mode,
         through_seq,
     }))
@@ -4661,7 +4664,6 @@ async fn run_bot_passes(
                         build_binding_hash_for_cli(
                             &cli,
                             base_inst,
-                            Some(&pool.slots),
                             execution_mode,
                             turn.user_seq - 1,
                         )
@@ -4847,7 +4849,6 @@ async fn run_bot_passes(
                 build_binding_hash_for_cli(
                     active_cli,
                     &base_instructions,
-                    Some(&pool.slots),
                     execution_mode,
                     turn.assistant_seq,
                 )
@@ -5758,18 +5759,123 @@ mod tests {
     }
 
     #[test]
-    fn bot_identity_prompt_injects_day_granular_utc_date_after_static_prefix() {
+    fn bot_system_prompt_stays_byte_identical_across_utc_dates_and_subagent_roster_changes() {
         let day1 = chrono::NaiveDate::from_ymd_opt(2026, 11, 29).expect("date");
         let day2 = chrono::NaiveDate::from_ymd_opt(2026, 11, 30).expect("date");
-        let p1a = build_bot_identity_prompt_for_date("Explorer", "explorer", day1);
-        let p1b = build_bot_identity_prompt_for_date("Explorer", "explorer", day1);
-        let p2 = build_bot_identity_prompt_for_date("Explorer", "explorer", day2);
-        assert_eq!(p1a, p1b);
-        assert!(p1a.ends_with("Current UTC date: 2026-11-29."));
-        assert!(p2.ends_with("Current UTC date: 2026-11-30."));
+        let identity = build_bot_identity_prompt("Explorer", "explorer");
+        assert!(!identity.contains("Current UTC date:"));
+        assert!(!identity.contains("Available Sub-Agents"));
+
+        let base_instructions = TurnInstructions::with_bot_identity(
+            format!("{identity}\n\nKeep responses grounded."),
+            EffectiveInstructions::empty_for_compat(),
+        );
+
+        let full_roster = vec![
+            ResolvedSubagentSlot {
+                slot: 0,
+                harness: "claude".to_string(),
+                account_id: Some("acct-1".to_string()),
+                profile_dir: None,
+                model: Some("claude-sonnet-5-5".to_string()),
+                effort: Some("high".to_string()),
+                role: Some("code reviewer".to_string()),
+            },
+            ResolvedSubagentSlot {
+                slot: 1,
+                harness: "codex".to_string(),
+                account_id: Some("acct-2".to_string()),
+                profile_dir: None,
+                model: Some("gpt-5.4".to_string()),
+                effort: None,
+                role: Some("verifier".to_string()),
+            },
+        ];
+        let degraded_roster = vec![full_roster[0].clone()];
+
+        let prompt_day1_full =
+            format_bot_turn_prompt_for_date("Inspect diff", "claude", Some(&full_roster), day1);
+        let prompt_day2_degraded = format_bot_turn_prompt_for_date(
+            "Inspect diff",
+            "claude",
+            Some(&degraded_roster),
+            day2,
+        );
+        let prompt_day2_empty =
+            format_bot_turn_prompt_for_date("Inspect diff", "claude", None, day2);
+        let prompt_agy_full =
+            format_bot_turn_prompt_for_date("Inspect diff", "agy", Some(&full_roster), day1);
+
+        let env = ProviderAccountRuntimeEnv::default();
+        let launch_claude = |prompt: &str| {
+            let transport = SupportedProvider::Claude.launch(&TurnRequest {
+                prompt,
+                resume_token: None,
+                model: Some("claude-sonnet-5-5"),
+                effort: None,
+                instructions: &base_instructions,
+                handoff_context: None,
+                permission: ResolvedPermission::for_bot(ToolProfile::NoTools),
+                isolation: IsolationScope::Bot,
+                account_env: &env,
+                routing: None,
+                readonly_mcp: None,
+            });
+            match transport {
+                TurnTransport::OneShotCli { spawn, .. } => {
+                    let sys = spawn
+                        .args
+                        .windows(2)
+                        .find(|w| w[0] == "--append-system-prompt")
+                        .map(|w| w[1].clone())
+                        .expect("append system prompt");
+                    let user = spawn
+                        .args
+                        .windows(2)
+                        .find(|w| w[0] == "-p")
+                        .map(|w| w[1].clone())
+                        .expect("user prompt");
+                    (sys, user)
+                }
+                other => panic!("expected OneShotCli for Claude, got {other:?}"),
+            }
+        };
+
+        let (sys1, user1) = launch_claude(&prompt_day1_full);
+        let (sys2, user2) = launch_claude(&prompt_day2_degraded);
+        let (sys3, user3) = launch_claude(&prompt_day2_empty);
+
+        assert_eq!(sys1.as_bytes(), sys2.as_bytes());
+        assert_eq!(sys2.as_bytes(), sys3.as_bytes());
         assert_eq!(
-            p1a.strip_suffix("Current UTC date: 2026-11-29."),
-            p2.strip_suffix("Current UTC date: 2026-11-30.")
+            compute_static_prefix_sha256(Some(&sys1)),
+            compute_static_prefix_sha256(Some(&sys2))
+        );
+        assert!(!sys1.contains("Current UTC date:"));
+        assert!(!sys1.contains("Available Sub-Agents"));
+
+        assert!(user1.contains("Current UTC date: 2026-11-29."));
+        assert!(user1.contains("slot 0: harness=claude"));
+        assert!(user1.contains("slot 1: harness=codex"));
+        assert!(user1.contains("<subagent_plan>"));
+        assert!(user1.ends_with("\n\n[User Message]\nInspect diff"), "{user1}");
+
+        assert!(user2.contains("Current UTC date: 2026-11-30."));
+        assert!(user2.contains("slot 0: harness=claude"));
+        assert!(!user2.contains("slot 1: harness=codex"));
+        assert!(user2.ends_with("\n\n[User Message]\nInspect diff"), "{user2}");
+
+        assert!(user3.contains("Current UTC date: 2026-11-30."));
+        assert!(!user3.contains("Available Sub-Agents"));
+        assert!(user3.ends_with("\n\n[User Message]\nInspect diff"), "{user3}");
+
+        assert!(prompt_agy_full.starts_with("[Turn Context]\n"));
+        assert!(prompt_agy_full.contains("Current UTC date: 2026-11-29."));
+        assert!(prompt_agy_full.contains("delegate_subagents"));
+        assert!(!prompt_agy_full.contains("<subagent_plan>"));
+        assert!(
+            prompt_agy_full.ends_with("\n\n[User Message]\nInspect diff"),
+            "{prompt_agy_full}"
         );
     }
 

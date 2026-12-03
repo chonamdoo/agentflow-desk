@@ -1464,114 +1464,129 @@ impl DeskDb {
         project_id: Option<&str>,
         tz_offset_minutes: i32,
     ) -> Result<String, DbError> {
+        struct UsageCsvRow {
+            ts: String,
+            session_id: String,
+            turn_id: String,
+            project_id: Option<String>,
+            provider: String,
+            model: String,
+            role: String,
+            input_tokens: i64,
+            output_tokens: i64,
+            cache_read_tokens: i64,
+            cache_write_tokens: i64,
+            reasoning_tokens: i64,
+            reported_cost_usd: Option<f64>,
+            source: String,
+            thread_id: String,
+            turn_kind: String,
+            api_request_count: i64,
+            last_context_tokens: i64,
+            cache_write_5m_tokens: i64,
+            cache_write_1h_tokens: i64,
+            idle_gap_ms: Option<i64>,
+            prefix_sha256: Option<String>,
+            peak_context_tokens: Option<i64>,
+            started_at: Option<i64>,
+        }
+
         let range = resolve_usage_date_range(from, to, tz_offset_minutes)?;
         self.with_conn(|conn| {
             let (where_sql, args) = build_usage_where(&range, project_id);
             let sql = format!(
-                "SELECT ts, session_id, turn_id, project_id, provider, model, role, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens, reported_cost_usd, source, thread_id, turn_kind, api_request_count, last_context_tokens, cache_write_5m_tokens, cache_write_1h_tokens, idle_gap_ms
+                "SELECT ts, session_id, turn_id, project_id, provider, model, role, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens, reported_cost_usd, source, thread_id, turn_kind, api_request_count, last_context_tokens, cache_write_5m_tokens, cache_write_1h_tokens, idle_gap_ms, prefix_sha256, peak_context_tokens, started_at
                  FROM usage_ledger{where_sql} ORDER BY ts ASC"
             );
             let mut stmt = conn.prepare(&sql)?;
             let rows = stmt.query_map(params_from_iter(args), |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, Option<String>>(3)?,
-                    r.get::<_, String>(4)?,
-                    r.get::<_, String>(5)?,
-                    r.get::<_, String>(6)?,
-                    r.get::<_, i64>(7)?,
-                    r.get::<_, i64>(8)?,
-                    r.get::<_, i64>(9)?,
-                    r.get::<_, i64>(10)?,
-                    r.get::<_, i64>(11)?,
-                    r.get::<_, Option<f64>>(12)?,
-                    r.get::<_, String>(13)?,
-                    r.get::<_, String>(14)?,
-                    r.get::<_, String>(15)?,
-                    r.get::<_, i64>(16)?,
-                    r.get::<_, i64>(17)?,
-                    r.get::<_, i64>(18)?,
-                    r.get::<_, i64>(19)?,
-                    r.get::<_, Option<i64>>(20)?,
-                ))
+                Ok(UsageCsvRow {
+                    ts: r.get(0)?,
+                    session_id: r.get(1)?,
+                    turn_id: r.get(2)?,
+                    project_id: r.get(3)?,
+                    provider: r.get(4)?,
+                    model: r.get(5)?,
+                    role: r.get(6)?,
+                    input_tokens: r.get(7)?,
+                    output_tokens: r.get(8)?,
+                    cache_read_tokens: r.get(9)?,
+                    cache_write_tokens: r.get(10)?,
+                    reasoning_tokens: r.get(11)?,
+                    reported_cost_usd: r.get(12)?,
+                    source: r.get(13)?,
+                    thread_id: r.get(14)?,
+                    turn_kind: r.get(15)?,
+                    api_request_count: r.get(16)?,
+                    last_context_tokens: r.get(17)?,
+                    cache_write_5m_tokens: r.get(18)?,
+                    cache_write_1h_tokens: r.get(19)?,
+                    idle_gap_ms: r.get(20)?,
+                    prefix_sha256: r.get(21)?,
+                    peak_context_tokens: r.get(22)?,
+                    started_at: r.get(23)?,
+                })
             })?;
             let overrides = load_price_overrides(self.data_dir());
             let mut out = String::from(
-                "ts,sessionId,turnId,projectId,provider,model,role,inputTokens,outputTokens,cacheReadTokens,cacheWriteTokens,reasoningTokens,reportedCostUsd,costUsd,costSource,source,threadId,turnKind,apiRequestCount,lastContextTokens,cacheWrite5mTokens,cacheWrite1hTokens,idleGapMs\n",
+                "ts,sessionId,turnId,projectId,provider,model,role,inputTokens,outputTokens,cacheReadTokens,cacheWriteTokens,reasoningTokens,reportedCostUsd,costUsd,costSource,source,threadId,turnKind,apiRequestCount,lastContextTokens,cacheWrite5mTokens,cacheWrite1hTokens,idleGapMs,prefixSha256,peakContextTokens,startedAt\n",
             );
             for row in rows {
-                let (
-                    ts,
-                    sid,
-                    tid,
-                    pid,
-                    prov,
-                    model,
-                    role,
-                    inp,
-                    outp,
-                    cr,
-                    cw,
-                    reas,
-                    cost,
-                    source,
-                    thread_id,
-                    turn_kind,
-                    api_request_count,
-                    last_context_tokens,
-                    cw5m,
-                    cw1h,
-                    idle_gap_ms,
-                ) = row?;
-                let Some(dt_utc) = parse_ledger_ts_utc(&ts) else {
+                let row = row?;
+                let Some(dt_utc) = parse_ledger_ts_utc(&row.ts) else {
                     continue;
                 };
                 if !range.contains(dt_utc) {
                     continue;
                 }
-                let inp = uncached_ledger_input(&prov, inp, cw);
+                let inp = uncached_ledger_input(&row.provider, row.input_tokens, row.cache_write_tokens);
                 let (effective_cost, cost_source) = resolve_turn_cost_details(
                     &TurnCostInput {
-                        provider: &prov,
-                        model: &model,
+                        provider: &row.provider,
+                        model: &row.model,
                         input_tokens: inp,
-                        output_tokens: outp,
-                        cache_read_tokens: cr,
-                        cache_write_tokens: cw,
-                        cache_write_5m_tokens: cw5m,
-                        cache_write_1h_tokens: cw1h,
-                        reasoning_tokens: reas,
-                        reported_cost_usd: cost,
+                        output_tokens: row.output_tokens,
+                        cache_read_tokens: row.cache_read_tokens,
+                        cache_write_tokens: row.cache_write_tokens,
+                        cache_write_5m_tokens: row.cache_write_5m_tokens,
+                        cache_write_1h_tokens: row.cache_write_1h_tokens,
+                        reasoning_tokens: row.reasoning_tokens,
+                        reported_cost_usd: row.reported_cost_usd,
                     },
                     &overrides,
                 );
                 let line = format!(
-                    "{},{},{},{},{},{},{},{},{},{},{},{},{},{:.6},{},{},{},{},{},{},{},{},{}\n",
-                    csv_cell(&ts),
-                    csv_cell(&sid),
-                    csv_cell(&tid),
-                    csv_cell(pid.as_deref().unwrap_or("")),
-                    csv_cell(&prov),
-                    csv_cell(&model),
-                    csv_cell(&role),
+                    "{},{},{},{},{},{},{},{},{},{},{},{},{},{:.6},{},{},{},{},{},{},{},{},{},{},{},{}\n",
+                    csv_cell(&row.ts),
+                    csv_cell(&row.session_id),
+                    csv_cell(&row.turn_id),
+                    csv_cell(row.project_id.as_deref().unwrap_or("")),
+                    csv_cell(&row.provider),
+                    csv_cell(&row.model),
+                    csv_cell(&row.role),
                     inp,
-                    outp,
-                    cr,
-                    cw,
-                    reas,
-                    cost.map(|c| format!("{c:.6}")).unwrap_or_default(),
+                    row.output_tokens,
+                    row.cache_read_tokens,
+                    row.cache_write_tokens,
+                    row.reasoning_tokens,
+                    row.reported_cost_usd
+                        .map(|c| format!("{c:.6}"))
+                        .unwrap_or_default(),
                     effective_cost,
                     cost_source,
-                    csv_cell(&source),
-                    csv_cell(&thread_id),
-                    csv_cell(&turn_kind),
-                    api_request_count,
-                    last_context_tokens,
-                    cw5m,
-                    cw1h,
-                    idle_gap_ms.map(|v| v.to_string()).unwrap_or_default(),
+                    csv_cell(&row.source),
+                    csv_cell(&row.thread_id),
+                    csv_cell(&row.turn_kind),
+                    row.api_request_count,
+                    row.last_context_tokens,
+                    row.cache_write_5m_tokens,
+                    row.cache_write_1h_tokens,
+                    row.idle_gap_ms.map(|v| v.to_string()).unwrap_or_default(),
+                    csv_cell(row.prefix_sha256.as_deref().unwrap_or("")),
+                    row.peak_context_tokens
+                        .map(|v| v.to_string())
+                        .unwrap_or_default(),
+                    row.started_at.map(|v| v.to_string()).unwrap_or_default(),
                 );
                 out.push_str(&line);
             }

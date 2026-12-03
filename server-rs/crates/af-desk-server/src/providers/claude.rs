@@ -591,6 +591,11 @@ fn apply_claude_assistant_usage(val: &Value, snapshot: &mut CliUsageSnapshot) {
     let step_context = inp + cr + effective_cw;
     if !is_sidechain && step_context > 0 {
         metrics.last_context_tokens = Some(step_context);
+        metrics.peak_context_tokens = Some(
+            metrics
+                .peak_context_tokens
+                .map_or(step_context, |prev| prev.max(step_context)),
+        );
     }
     if is_new_message {
         metrics.api_request_count = Some(metrics.api_request_count.unwrap_or(0) + 1);
@@ -868,5 +873,95 @@ async fn discover_claude_models(
             format!("{err}: {stderr}")
         }),
         Err(_) => Err("Timed out discovering claude models".to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use crate::session_runner::CliUsageSnapshot;
+
+    use super::ingest_claude_value;
+
+    #[test]
+    fn assistant_usage_tracks_peak_and_last_context_across_deduped_steps_excluding_sidechains() {
+        let mut snap = CliUsageSnapshot::default();
+        let events = [
+            json!({
+                "type": "assistant",
+                "parent_tool_use_id": null,
+                "message": {
+                    "id": "msg_main_1",
+                    "model": "claude-sonnet-5-5",
+                    "usage": {
+                        "input_tokens": 2_000,
+                        "output_tokens": 300,
+                        "cache_read_input_tokens": 40_000,
+                        "cache_creation_input_tokens": 3_000
+                    }
+                }
+            }),
+            json!({
+                "type": "assistant",
+                "parent_tool_use_id": null,
+                "message": {
+                    "id": "msg_main_1",
+                    "model": "claude-sonnet-5-5",
+                    "usage": {
+                        "input_tokens": 2_000,
+                        "output_tokens": 300,
+                        "cache_read_input_tokens": 40_000,
+                        "cache_creation_input_tokens": 3_000
+                    }
+                }
+            }),
+            json!({
+                "type": "assistant",
+                "parent_tool_use_id": "toolu_sub_1",
+                "message": {
+                    "id": "msg_sidechain_huge",
+                    "model": "claude-sonnet-5-5",
+                    "usage": {
+                        "input_tokens": 1_000,
+                        "output_tokens": 100,
+                        "cache_read_input_tokens": 90_000,
+                        "cache_creation_input_tokens": 8_000
+                    }
+                }
+            }),
+            json!({
+                "type": "assistant",
+                "parent_tool_use_id": null,
+                "message": {
+                    "id": "msg_main_2",
+                    "model": "claude-sonnet-5-5",
+                    "usage": {
+                        "input_tokens": 1_000,
+                        "output_tokens": 250,
+                        "cache_read_input_tokens": 15_000,
+                        "cache_creation_input_tokens": 2_000
+                    }
+                }
+            }),
+            json!({
+                "type": "result",
+                "result": "done",
+                "usage": {
+                    "input_tokens": 4_000,
+                    "output_tokens": 650,
+                    "cache_read_input_tokens": 145_000,
+                    "cache_creation_input_tokens": 13_000
+                }
+            }),
+        ];
+        let mut saw_result = false;
+        for ev in &events {
+            ingest_claude_value(ev, &mut snap, &mut saw_result);
+        }
+        assert!(saw_result);
+        assert_eq!(snap.api_request_count(), Some(3));
+        assert_eq!(snap.last_context_tokens(), Some(18_000));
+        assert_eq!(snap.peak_context_tokens(), Some(45_000));
     }
 }

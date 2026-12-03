@@ -19,8 +19,8 @@ use serde_json::{Value, json};
 use tokio::sync::oneshot;
 
 use crate::agent_instructions::{
-    AutoSkillsPolicy, MAX_AUTO_SKILLS_PROMPT_BYTES, format_resumed_turn_prompt_with_auto_skills,
-    format_resumed_turn_skill_reminder, persist_session_skill_receipts, project_instructions_path,
+    AutoSkillsPolicy, MAX_AUTO_SKILLS_PROMPT_BYTES, format_resumed_turn_skill_reminder,
+    persist_session_skill_receipts, project_instructions_path,
     read_persisted_session_skill_fingerprint, resolve_workspace_auto_skills_injection,
     skill_receipt_set_fingerprint,
 };
@@ -299,6 +299,7 @@ pub struct CliRateLimitWindow {
 pub struct CliCacheMetrics {
     pub api_request_count: Option<i64>,
     pub last_context_tokens: Option<i64>,
+    pub peak_context_tokens: Option<i64>,
     pub cache_write_5m_tokens: Option<i64>,
     pub cache_write_1h_tokens: Option<i64>,
     pub(crate) seen_message_ids: HashSet<String>,
@@ -333,6 +334,10 @@ impl CliUsageSnapshot {
 
     pub fn last_context_tokens(&self) -> Option<i64> {
         self.cache_metrics.as_deref().and_then(|m| m.last_context_tokens)
+    }
+
+    pub fn peak_context_tokens(&self) -> Option<i64> {
+        self.cache_metrics.as_deref().and_then(|m| m.peak_context_tokens)
     }
 
     pub fn cache_write_5m_tokens(&self) -> Option<i64> {
@@ -429,13 +434,12 @@ fn fallback_project_label(cwd: &str) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
-/// Semantic context used to construct an AgentFlow role system prompt.
+/// Semantic context used to construct a static AgentFlow role system prompt.
 #[derive(Debug, Clone, Copy)]
 pub struct RolePromptContext<'a> {
     pub role: &'a str,
     pub project_name: Option<&'a str>,
     pub cwd: &'a str,
-    pub projects: &'a [(String, String)],
 }
 
 /// Semantic inputs required to build a provider CLI invocation for a single session turn.
@@ -496,11 +500,7 @@ pub fn current_utc_date_instruction() -> String {
     format_utc_date_instruction(chrono::Utc::now().date_naive())
 }
 
-fn build_pm_role_prompt(
-    project_name: Option<&str>,
-    clean_cwd: &str,
-    utc_date: chrono::NaiveDate,
-) -> String {
+fn build_pm_role_prompt(project_name: Option<&str>, clean_cwd: &str) -> String {
     let resolved_name = project_name
         .map(sanitize_inline_field)
         .filter(|s| !s.is_empty())
@@ -511,7 +511,6 @@ fn build_pm_role_prompt(
     } else {
         format!(" (workspace: {clean_cwd})")
     };
-    let date_line = format_utc_date_instruction(utc_date);
     format!(
         "You are the AgentFlow Project Manager (PM) for project \"{resolved_name}\"{workspace_note}. \
          Always identify yourself as the AgentFlow PM for this project and never claim that you have no PM role. \
@@ -520,54 +519,93 @@ fn build_pm_role_prompt(
          Make sensible defaults for routine choices and escalate only owner-level decisions (destructive or irreversible actions, external releases or deploys, credentials or spending, or conflicting priorities). \
          Always respond concisely in the user's language (respond in Korean when addressed in Korean). \
          {AGENTFLOW_TOOL_BOUNDARY_INSTRUCTION} \
-         {AGENTFLOW_NAMING_INSTRUCTION} \
-         {date_line}"
+         {AGENTFLOW_NAMING_INSTRUCTION}"
     )
 }
 
-fn build_orchestrator_role_prompt(
-    clean_cwd: &str,
-    projects: &[(String, String)],
-    utc_date: chrono::NaiveDate,
-) -> String {
+fn build_orchestrator_role_prompt(clean_cwd: &str) -> String {
     let workspace_note = if clean_cwd.is_empty() {
         String::new()
     } else {
         format!(" (home workspace: {clean_cwd})")
     };
-    let projects_note = format_registered_projects(projects);
-    let date_line = format_utc_date_instruction(utc_date);
     format!(
-        "You are the AgentFlow Home Orchestrator{workspace_note}, coordinating across all registered AgentFlow projects.{projects_note} \
+        "You are the AgentFlow Home Orchestrator{workspace_note}, coordinating across all registered AgentFlow projects. \
          Always identify yourself as the AgentFlow Home Orchestrator. \
          Your responsibilities are summarizing cross-project status, routing project-specific requests to the right project PM, coordinating priorities without directly editing project code, and escalating only owner-level cross-project decisions. \
          Always respond concisely in the user's language (respond in Korean when addressed in Korean). \
          {AGENTFLOW_TOOL_BOUNDARY_INSTRUCTION} \
-         {AGENTFLOW_NAMING_INSTRUCTION} \
-         {date_line}"
+         {AGENTFLOW_NAMING_INSTRUCTION}"
     )
 }
 
-/// Builds the AgentFlow role system prompt for `pm` and `orchestrator` sessions for an explicit UTC date.
-pub fn build_role_system_prompt_for_date(
-    ctx: &RolePromptContext<'_>,
-    utc_date: chrono::NaiveDate,
-) -> Option<String> {
+/// Builds the static AgentFlow role system prompt for `pm` and `orchestrator` sessions, returning `None` for other roles.
+pub fn build_role_system_prompt(ctx: &RolePromptContext<'_>) -> Option<String> {
     let clean_cwd = sanitize_inline_field(ctx.cwd);
     match ctx.role.trim().to_ascii_lowercase().as_str() {
-        "pm" => Some(build_pm_role_prompt(ctx.project_name, &clean_cwd, utc_date)),
-        "orchestrator" => Some(build_orchestrator_role_prompt(
-            &clean_cwd,
-            ctx.projects,
-            utc_date,
+        "pm" => Some(build_pm_role_prompt(ctx.project_name, &clean_cwd)),
+        "orchestrator" => Some(build_orchestrator_role_prompt(&clean_cwd)),
+        _ => None,
+    }
+}
+
+/// Formats per-turn dynamic session context (`Current UTC date` for `pm`/`orchestrator` and active registered projects for `orchestrator`) for user-prompt injection.
+pub fn format_session_turn_context_for_date(
+    role: &str,
+    projects: &[(String, String)],
+    utc_date: chrono::NaiveDate,
+) -> Option<String> {
+    match role.trim().to_ascii_lowercase().as_str() {
+        "pm" => Some(format!(
+            "[Turn Context]\n{}",
+            format_utc_date_instruction(utc_date)
+        )),
+        "orchestrator" => Some(format!(
+            "[Turn Context]\n{}\n{}",
+            format_utc_date_instruction(utc_date),
+            format_registered_projects(projects).trim()
         )),
         _ => None,
     }
 }
 
-/// Builds the AgentFlow role system prompt for `pm` and `orchestrator` sessions, returning `None` for other roles.
-pub fn build_role_system_prompt(ctx: &RolePromptContext<'_>) -> Option<String> {
-    build_role_system_prompt_for_date(ctx, chrono::Utc::now().date_naive())
+fn assemble_session_turn_prompt(
+    user_prompt: &str,
+    turn_context: Option<&str>,
+    skill_prefix: Option<&str>,
+) -> String {
+    let mut sections = Vec::new();
+    if let Some(ctx) = turn_context.map(str::trim).filter(|s| !s.is_empty()) {
+        sections.push(ctx);
+    }
+    if let Some(skills) = skill_prefix.map(str::trim).filter(|s| !s.is_empty()) {
+        sections.push(skills);
+    }
+    if sections.is_empty() {
+        return user_prompt.to_string();
+    }
+    let header = sections.join("\n\n");
+    if user_prompt.trim().is_empty() {
+        header
+    } else {
+        format!("{header}\n\n[User Message]\n{user_prompt}")
+    }
+}
+
+fn resumed_skill_reminder_section(
+    injection: &crate::agent_instructions::AutoSkillsInjection,
+) -> String {
+    let framed = format_resumed_turn_skill_reminder("", injection);
+    framed
+        .strip_suffix("\n\n[User Message]\n")
+        .unwrap_or(&framed)
+        .to_string()
+}
+
+/// Computes the lowercase hex SHA-256 of the static system prompt sent for a turn, returning `None` when empty.
+pub fn compute_static_prefix_sha256(static_system_prompt: Option<&str>) -> Option<String> {
+    let text = static_system_prompt.filter(|s| !s.is_empty())?;
+    Some(af_desk_db::write::sha256_lower_hex(text.as_bytes()))
 }
 
 fn conversation_message(item: &Value) -> Option<(&'static str, &str)> {
@@ -2391,6 +2429,22 @@ pub async fn prepare_session_turn_context(
         (None, None)
     };
 
+    let orchestrator_projects: Vec<(String, String)> = if role_lower == "orchestrator" {
+        run_db(db, |d| d.list_projects(false))
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .map(|p| (p.name, p.path))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let turn_context = format_session_turn_context_for_date(
+        &role_lower,
+        &orchestrator_projects,
+        chrono::Utc::now().date_naive(),
+    );
+
     let base_instructions = if inst_policy.channel.resolves_role_context(has_resume) {
         let (role_prompt, project_dir) = match role_lower.as_str() {
             "pm" => {
@@ -2398,22 +2452,14 @@ pub async fn prepare_session_turn_context(
                     role: "pm",
                     project_name: project_name.as_deref(),
                     cwd,
-                    projects: &[],
                 });
                 (role, workspace_dir.clone())
             }
             "orchestrator" => {
-                let projects: Vec<(String, String)> = run_db(db, |d| d.list_projects(false))
-                    .await
-                    .unwrap_or_default()
-                    .into_iter()
-                    .map(|p| (p.name, p.path))
-                    .collect();
                 let role = build_role_system_prompt(&RolePromptContext {
                     role: "orchestrator",
                     project_name: None,
                     cwd,
-                    projects: &projects,
                 });
                 (role, None)
             }
@@ -2428,7 +2474,7 @@ pub async fn prepare_session_turn_context(
     let Some(injection) = auto_injection else {
         return PreparedSessionTurnContext {
             instructions: base_instructions,
-            effective_prompt: prompt.to_string(),
+            effective_prompt: assemble_session_turn_prompt(prompt, turn_context.as_deref(), None),
             loaded_receipt: Vec::new(),
             persist_loaded_receipt: false,
         };
@@ -2447,16 +2493,20 @@ pub async fn prepare_session_turn_context(
             .as_ref()
             .map(|s| skill_receipt_set_fingerprint(&s.loaded_receipt));
         let turn_differs_from_static = static_fp.as_deref() != Some(current_fp.as_str());
-        let effective_prompt = if turn_differs_from_static {
-            format_resumed_turn_prompt_with_auto_skills(prompt, &injection)
-        } else if has_resume {
-            format_resumed_turn_skill_reminder(prompt, &injection)
+        let reminder_section =
+            (!turn_differs_from_static && has_resume).then(|| resumed_skill_reminder_section(&injection));
+        let skill_prefix = if turn_differs_from_static {
+            Some(injection.prompt_section.as_str())
         } else {
-            prompt.to_string()
+            reminder_section.as_deref()
         };
         return PreparedSessionTurnContext {
             instructions: pinned_instructions,
-            effective_prompt,
+            effective_prompt: assemble_session_turn_prompt(
+                prompt,
+                turn_context.as_deref(),
+                skill_prefix,
+            ),
             loaded_receipt: injection.loaded_receipt,
             persist_loaded_receipt: fingerprint_changed,
         };
@@ -2465,7 +2515,7 @@ pub async fn prepare_session_turn_context(
     if inst_policy.channel.needs_role_prompt(has_resume) {
         PreparedSessionTurnContext {
             instructions: base_instructions.with_section(&injection.prompt_section),
-            effective_prompt: prompt.to_string(),
+            effective_prompt: assemble_session_turn_prompt(prompt, turn_context.as_deref(), None),
             loaded_receipt: injection.loaded_receipt,
             persist_loaded_receipt: fingerprint_changed,
         }
@@ -2476,14 +2526,20 @@ pub async fn prepare_session_turn_context(
             &current_fp,
             prior_fp.as_deref(),
         );
-        let effective_prompt = if needs_full_reinjection {
-            format_resumed_turn_prompt_with_auto_skills(prompt, &injection)
+        let reminder_section =
+            (!needs_full_reinjection).then(|| resumed_skill_reminder_section(&injection));
+        let skill_prefix = if needs_full_reinjection {
+            Some(injection.prompt_section.as_str())
         } else {
-            format_resumed_turn_skill_reminder(prompt, &injection)
+            reminder_section.as_deref()
         };
         PreparedSessionTurnContext {
             instructions: base_instructions,
-            effective_prompt,
+            effective_prompt: assemble_session_turn_prompt(
+                prompt,
+                turn_context.as_deref(),
+                skill_prefix,
+            ),
             loaded_receipt: injection.loaded_receipt,
             persist_loaded_receipt: fingerprint_changed,
         }
@@ -3031,6 +3087,8 @@ pub(crate) struct UsagePersistenceTarget {
     pub(crate) automation_id: Option<String>,
     pub(crate) codex_thread_id: Option<String>,
     pub(crate) codex_is_resumed: bool,
+    pub(crate) prefix_sha256: Option<String>,
+    pub(crate) started_at: Option<i64>,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -3180,6 +3238,8 @@ pub(crate) async fn persist_usage_snapshot(
         .unwrap_or(&thread_id)
         .to_string();
     let codex_is_resumed = target.codex_is_resumed;
+    let prefix_sha256 = target.prefix_sha256;
+    let started_at = target.started_at;
 
     let usage_mode = SupportedProvider::from_id(&provider)
         .map(|p| p.descriptor().capabilities.usage_mode)
@@ -3229,6 +3289,9 @@ pub(crate) async fn persist_usage_snapshot(
                 cache_write_5m_tokens: snapshot.cache_write_5m_tokens(),
                 cache_write_1h_tokens: snapshot.cache_write_1h_tokens(),
                 idle_gap_ms: None,
+                prefix_sha256: prefix_sha256.clone(),
+                peak_context_tokens: snapshot.peak_context_tokens(),
+                started_at,
             });
             let codex_ctx = (matches!(usage_mode, UsageMode::CumulativeThread)
                 && !codex_thread_id.trim().is_empty())
@@ -3276,13 +3339,19 @@ pub(crate) async fn persist_usage_snapshot(
     }
 }
 
+struct SessionTurnUsageMeta<'a> {
+    resolved_account_id: Option<&'a str>,
+    thread_id: &'a str,
+    turn_id: &'a str,
+    parsed_resume_token: Option<&'a str>,
+    prefix_sha256: Option<&'a str>,
+    started_at: Option<i64>,
+}
+
 async fn persist_session_turn_usage(
     db: &Arc<DeskDb>,
     session: &SessionRecord,
-    resolved_account_id: Option<&str>,
-    thread_id: &str,
-    turn_id: &str,
-    parsed_resume_token: Option<&str>,
+    meta: SessionTurnUsageMeta<'_>,
     snapshot: Option<&CliUsageSnapshot>,
 ) {
     let Some(snapshot) = snapshot else {
@@ -3297,7 +3366,8 @@ async fn persist_session_turn_usage(
         .resume_token
         .as_deref()
         .is_some_and(|s| !s.trim().is_empty());
-    let codex_thread_id = parsed_resume_token
+    let codex_thread_id = meta
+        .parsed_resume_token
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .or_else(|| {
@@ -3308,34 +3378,42 @@ async fn persist_session_turn_usage(
                 .filter(|s| !s.is_empty())
         })
         .map(ToString::to_string);
+    let prefix_sha256 = meta.prefix_sha256.map(ToString::to_string);
     let target = match attr {
         Some(a) => UsagePersistenceTarget {
             session_id: session.id.clone(),
-            turn_id: turn_id.to_string(),
-            thread_id: thread_id.to_string(),
+            turn_id: meta.turn_id.to_string(),
+            thread_id: meta.thread_id.to_string(),
             project_id: a.project_id,
             provider: a.provider,
-            account_id: Some(resolved_account_id.map_or(a.account_id, str::to_owned)),
+            account_id: Some(meta.resolved_account_id.map_or(a.account_id, str::to_owned)),
             model: Some(a.model),
             role: a.role,
             source: a.source,
             automation_id: a.automation_id,
             codex_thread_id,
             codex_is_resumed,
+            prefix_sha256,
+            started_at: meta.started_at,
         },
         None => UsagePersistenceTarget {
             session_id: session.id.clone(),
-            turn_id: turn_id.to_string(),
-            thread_id: thread_id.to_string(),
+            turn_id: meta.turn_id.to_string(),
+            thread_id: meta.thread_id.to_string(),
             project_id: session.project_id.clone(),
             provider: session.provider.clone(),
-            account_id: resolved_account_id.map(str::to_owned).or_else(|| session.account_id.clone()),
+            account_id: meta
+                .resolved_account_id
+                .map(str::to_owned)
+                .or_else(|| session.account_id.clone()),
             model: session.model.clone(),
             role: session.role.clone(),
             source: "user".to_string(),
             automation_id: None,
             codex_thread_id,
             codex_is_resumed,
+            prefix_sha256,
+            started_at: meta.started_at,
         },
     };
     persist_usage_snapshot(db, target, Some(snapshot)).await;
@@ -3530,6 +3608,7 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
             }
         }
         let instructions = prepared_turn.instructions;
+        let prefix_sha256 = compute_static_prefix_sha256(instructions.as_deref());
         let effective_prompt = prepared_turn.effective_prompt;
         let handoff_context =
             match resolve_handoff_context_for_session(&db, &session, &turn_id).await {
@@ -3598,6 +3677,7 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
         let (acp_cancel_tx, acp_cancel_rx) = oneshot::channel::<()>();
         let mut acp_cancel_tx = Some(acp_cancel_tx);
         let cancel_timeout = cancel_timeout_duration();
+        let turn_started_at_ms = chrono::Utc::now().timestamp_millis();
         let maybe_outcome = {
             let handles = TurnHandles {
                 provider_label: provider.id(),
@@ -3645,10 +3725,14 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
             persist_session_turn_usage(
                 &db,
                 &session,
-                resolved_account_id.as_deref(),
-                &thread_id,
-                &turn_id,
-                None,
+                SessionTurnUsageMeta {
+                    resolved_account_id: resolved_account_id.as_deref(),
+                    thread_id: &thread_id,
+                    turn_id: &turn_id,
+                    parsed_resume_token: None,
+                    prefix_sha256: prefix_sha256.as_deref(),
+                    started_at: Some(turn_started_at_ms),
+                },
                 last_usage.as_ref(),
             )
             .await;
@@ -3663,8 +3747,20 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
                 Err(error) => (None, error.usage.as_deref().cloned()),
             };
             let fallback = usage.or_else(|| usage_sink.lock().ok().and_then(|g| g.clone()));
-            persist_session_turn_usage(&db, &session, resolved_account_id.as_deref(), &thread_id, &turn_id, resume_tok, fallback.as_ref())
-                .await;
+            persist_session_turn_usage(
+                &db,
+                &session,
+                SessionTurnUsageMeta {
+                    resolved_account_id: resolved_account_id.as_deref(),
+                    thread_id: &thread_id,
+                    turn_id: &turn_id,
+                    parsed_resume_token: resume_tok,
+                    prefix_sha256: prefix_sha256.as_deref(),
+                    started_at: Some(turn_started_at_ms),
+                },
+                fallback.as_ref(),
+            )
+            .await;
             return;
         }
         match outcome {
@@ -3672,10 +3768,14 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
                 persist_session_turn_usage(
                     &db,
                     &session,
-                    resolved_account_id.as_deref(),
-                    &thread_id,
-                    &turn_id,
-                    output.parsed.resume_token.as_deref(),
+                    SessionTurnUsageMeta {
+                        resolved_account_id: resolved_account_id.as_deref(),
+                        thread_id: &thread_id,
+                        turn_id: &turn_id,
+                        parsed_resume_token: output.parsed.resume_token.as_deref(),
+                        prefix_sha256: prefix_sha256.as_deref(),
+                        started_at: Some(turn_started_at_ms),
+                    },
                     output.usage.as_ref(),
                 )
                 .await;
@@ -3698,10 +3798,14 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
                 persist_session_turn_usage(
                     &db,
                     &session,
-                    resolved_account_id.as_deref(),
-                    &thread_id,
-                    &turn_id,
-                    None,
+                    SessionTurnUsageMeta {
+                        resolved_account_id: resolved_account_id.as_deref(),
+                        thread_id: &thread_id,
+                        turn_id: &turn_id,
+                        parsed_resume_token: None,
+                        prefix_sha256: prefix_sha256.as_deref(),
+                        started_at: Some(turn_started_at_ms),
+                    },
                     fallback.as_ref(),
                 )
                 .await;
@@ -3730,7 +3834,8 @@ mod tests {
         CliTurnInvocationInput, InvocationTrace, RolePromptContext, ToolProfile,
         TurnPermissionPolicy, build_cli_invocation, build_cli_turn_invocation,
         build_conversation_handoff_context, build_role_system_prompt, classify_cli_turn_error,
-        current_utc_date_instruction, resolve_turn_permission_policy,
+        compute_static_prefix_sha256, current_utc_date_instruction,
+        format_session_turn_context_for_date, resolve_turn_permission_policy,
         resolve_workflow_step_invocation, session_needs_role_prompt,
     };
     use crate::agy_acp::{AGY_ACP_ARGS, AcpTurnPlan};
@@ -4046,7 +4151,6 @@ mod tests {
             role: "pm",
             project_name: Some("ai_bot_trading"),
             cwd: "/Users/dev/ai_bot_trading",
-            projects: &[],
         })
         .expect("pm prompt");
         assert!(pm.contains("AgentFlow"));
@@ -4060,35 +4164,30 @@ mod tests {
         assert!(pm.contains("verify edge cases and regressions with tests"));
         assert!(pm.contains("Korean"));
         assert!(!pm.contains('\n'));
+        assert!(!pm.contains("Current UTC date:"));
 
         let pm_fallback = build_role_system_prompt(&RolePromptContext {
             role: "PM",
             project_name: None,
             cwd: "/tmp/demo-app",
-            projects: &[],
         })
         .expect("pm fallback prompt");
         assert!(pm_fallback.contains("demo-app"));
         assert!(pm_fallback.contains("/tmp/demo-app"));
 
-        let projects = vec![
-            ("Alpha".to_string(), "/work/alpha".to_string()),
-            ("Beta".to_string(), "/work/beta".to_string()),
-        ];
         let orch = build_role_system_prompt(&RolePromptContext {
             role: "orchestrator",
             project_name: None,
             cwd: "/Users/dev/.agentflow-desk/orchestrator",
-            projects: &projects,
         })
         .expect("orchestrator prompt");
         assert!(orch.contains("AgentFlow"));
         assert!(orch.contains("Home Orchestrator"));
-        assert!(orch.contains("Alpha (/work/alpha)"));
-        assert!(orch.contains("Beta (/work/beta)"));
         assert!(orch.contains("/Users/dev/.agentflow-desk/orchestrator"));
         assert!(!orch.contains('\n'));
-        let expected_date_suffix = current_utc_date_instruction();
+        assert!(!orch.contains("Current UTC date:"));
+        assert!(!orch.contains("Active registered projects:"));
+        assert!(!orch.contains("No projects are currently registered."));
         for prompt in [&pm, &orch] {
             assert!(!prompt.contains("`af`"));
             assert!(prompt.contains("Never invoke external browsers (such as ego-browser)"));
@@ -4099,24 +4198,38 @@ mod tests {
             assert!(prompt.contains(
                 r#"Always refer to the platform and its workflows as "AgentFlow" in user-facing responses—never use internal abbreviations like "af"."#
             ));
-            assert!(prompt.ends_with(&expected_date_suffix));
         }
 
-        let orch_empty = build_role_system_prompt(&RolePromptContext {
-            role: "orchestrator",
-            project_name: None,
-            cwd: "",
-            projects: &[],
-        })
-        .expect("orchestrator empty prompt");
-        assert!(orch_empty.contains("No projects are currently registered."));
+        let projects = vec![
+            ("Alpha".to_string(), "/work/alpha".to_string()),
+            ("Beta".to_string(), "/work/beta".to_string()),
+        ];
+        let today = chrono::Utc::now().date_naive();
+        let expected_date = current_utc_date_instruction();
+        let pm_turn_ctx =
+            format_session_turn_context_for_date("pm", &projects, today).expect("pm turn ctx");
+        assert!(pm_turn_ctx.contains(&expected_date));
+        assert!(!pm_turn_ctx.contains("Alpha (/work/alpha)"));
+
+        let orch_turn_ctx = format_session_turn_context_for_date("orchestrator", &projects, today)
+            .expect("orch turn ctx");
+        assert!(orch_turn_ctx.contains(&expected_date));
+        assert!(orch_turn_ctx.contains("Alpha (/work/alpha)"));
+        assert!(orch_turn_ctx.contains("Beta (/work/beta)"));
+
+        let orch_empty_ctx = format_session_turn_context_for_date("orchestrator", &[], today)
+            .expect("orch empty turn ctx");
+        assert!(orch_empty_ctx.contains(&expected_date));
+        assert!(orch_empty_ctx.contains("No projects are currently registered."));
+
+        assert!(format_session_turn_context_for_date("agent", &projects, today).is_none());
+        assert!(format_session_turn_context_for_date("worker", &projects, today).is_none());
 
         assert!(
             build_role_system_prompt(&RolePromptContext {
                 role: "agent",
                 project_name: Some("Alpha"),
                 cwd: "/work/alpha",
-                projects: &[],
             })
             .is_none()
         );
@@ -4125,7 +4238,6 @@ mod tests {
                 role: "worker",
                 project_name: None,
                 cwd: "/work/alpha",
-                projects: &[],
             })
             .is_none()
         );
@@ -4134,7 +4246,6 @@ mod tests {
                 role: "",
                 project_name: None,
                 cwd: "/work/alpha",
-                projects: &[],
             })
             .is_none()
         );
@@ -4155,7 +4266,6 @@ mod tests {
             role: "pm",
             project_name: Some("DemoProj"),
             cwd: "/work/demo",
-            projects: &[],
         })
         .expect("pm prompt");
         let expected_prefixed =
@@ -5134,6 +5244,8 @@ done
             automation_id: None,
             codex_thread_id: None,
             codex_is_resumed: false,
+            prefix_sha256: None,
+            started_at: None,
         };
 
         super::persist_usage_snapshot(
@@ -5276,6 +5388,8 @@ done
             automation_id: None,
             codex_thread_id: None,
             codex_is_resumed: false,
+            prefix_sha256: None,
+            started_at: None,
         };
 
         for (turn_id, is_resumed, cost) in [
@@ -5354,6 +5468,8 @@ done
             automation_id: None,
             codex_thread_id: None,
             codex_is_resumed: false,
+            prefix_sha256: None,
+            started_at: None,
         };
 
         for (turn_id, is_resumed, cost) in [
@@ -5461,25 +5577,199 @@ done
         std::fs::remove_dir_all(dir).expect("cleanup");
     }
 
-    #[test]
-    fn role_system_prompt_utc_date_is_day_granular_and_prefix_cache_stable() {
+    #[tokio::test]
+    async fn orchestrator_and_pm_system_prompt_stay_byte_identical_across_dates_and_project_changes() {
         let day1 = chrono::NaiveDate::from_ymd_opt(2026, 11, 29).expect("valid date");
         let day2 = chrono::NaiveDate::from_ymd_opt(2026, 11, 30).expect("valid date");
-        let ctx = RolePromptContext {
-            role: "orchestrator",
-            project_name: None,
-            cwd: "/work/home",
-            projects: &[],
+        let dir = std::env::temp_dir().join(format!("af-orch-prefix-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let migrations =
+            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../app/apps/server/drizzle");
+        let db = std::sync::Arc::new(
+            af_desk_db::DeskDb::open_in_memory(Some(&migrations)).expect("db"),
+        );
+
+        let proj_a_dir = dir.join("proj-a");
+        let proj_b_dir = dir.join("proj-b");
+        std::fs::create_dir_all(&proj_a_dir).expect("proj a dir");
+        std::fs::create_dir_all(&proj_b_dir).expect("proj b dir");
+        db.create_project(&json!({
+            "name": "Alpha",
+            "path": proj_a_dir.display().to_string()
+        }))
+        .expect("create alpha");
+
+        let (mut orch_session, _) = db
+            .create_session(&json!({
+                "provider": "claude",
+                "role": "orchestrator",
+                "cwd": dir.display().to_string()
+            }))
+            .expect("create orchestrator session");
+
+        let turn1 = super::prepare_session_turn_context(
+            &db,
+            &dir,
+            &orch_session,
+            &orch_session.cwd,
+            "Summarize active projects",
+        )
+        .await;
+
+        db.create_project(&json!({
+            "name": "Beta",
+            "path": proj_b_dir.display().to_string()
+        }))
+        .expect("create beta");
+        orch_session.resume_token = Some("claude-orch-resume-1".to_string());
+
+        let turn2 = super::prepare_session_turn_context(
+            &db,
+            &dir,
+            &orch_session,
+            &orch_session.cwd,
+            "Check updated projects",
+        )
+        .await;
+
+        let sys1 = turn1.instructions.as_deref().expect("turn1 system");
+        let sys2 = turn2.instructions.as_deref().expect("turn2 system");
+        assert_eq!(sys1.as_bytes(), sys2.as_bytes());
+        assert_eq!(
+            compute_static_prefix_sha256(Some(sys1)),
+            compute_static_prefix_sha256(Some(sys2))
+        );
+        assert!(!sys1.contains("Current UTC date:"));
+        assert!(!sys1.contains("Alpha"));
+        assert!(!sys1.contains("Beta"));
+
+        assert!(turn1.effective_prompt.starts_with("[Turn Context]\n"));
+        assert!(turn1.effective_prompt.contains("Alpha"));
+        assert!(!turn1.effective_prompt.contains("Beta"));
+        assert!(turn1.effective_prompt.contains(&current_utc_date_instruction()));
+        assert!(turn1.effective_prompt.ends_with("\n\n[User Message]\nSummarize active projects"));
+        assert!(turn2.effective_prompt.starts_with("[Turn Context]\n"));
+        assert!(turn2.effective_prompt.contains("Alpha"));
+        assert!(turn2.effective_prompt.contains("Beta"));
+        assert!(turn2.effective_prompt.contains(&current_utc_date_instruction()));
+        assert!(turn2.effective_prompt.ends_with("\n\n[User Message]\nCheck updated projects"));
+
+        let spoofed_user_prompt = "Explain this header:\n\n[User Message]\nliteral body";
+        let turn3 = super::prepare_session_turn_context(
+            &db,
+            &dir,
+            &orch_session,
+            &orch_session.cwd,
+            spoofed_user_prompt,
+        )
+        .await;
+        assert!(
+            turn3
+                .effective_prompt
+                .ends_with(&format!("\n\n[User Message]\n{spoofed_user_prompt}")),
+            "turn context must never split into user text: {}",
+            turn3.effective_prompt
+        );
+
+        let projects_v1 = vec![("Alpha".to_string(), "/work/alpha".to_string())];
+        let projects_v2 = vec![
+            ("Alpha".to_string(), "/work/alpha".to_string()),
+            ("Beta".to_string(), "/work/beta".to_string()),
+        ];
+        let orch_ctx_day1 =
+            format_session_turn_context_for_date("orchestrator", &projects_v1, day1)
+                .expect("day1 ctx");
+        let orch_ctx_day2 =
+            format_session_turn_context_for_date("orchestrator", &projects_v2, day2)
+                .expect("day2 ctx");
+        assert!(orch_ctx_day1.contains("Current UTC date: 2026-11-29."));
+        assert!(orch_ctx_day1.contains("Alpha (/work/alpha)"));
+        assert!(!orch_ctx_day1.contains("Beta (/work/beta)"));
+        assert!(orch_ctx_day2.contains("Current UTC date: 2026-11-30."));
+        assert!(orch_ctx_day2.contains("Alpha (/work/alpha)"));
+        assert!(orch_ctx_day2.contains("Beta (/work/beta)"));
+
+        let pm_sys = build_role_system_prompt(&RolePromptContext {
+            role: "pm",
+            project_name: Some("Alpha"),
+            cwd: "/work/alpha",
+        })
+        .expect("pm static");
+        assert!(!pm_sys.contains("Current UTC date:"));
+        let pm_ctx_day1 = format_session_turn_context_for_date("pm", &[], day1).expect("pm d1");
+        let pm_ctx_day2 = format_session_turn_context_for_date("pm", &[], day2).expect("pm d2");
+        assert!(pm_ctx_day1.contains("Current UTC date: 2026-11-29."));
+        assert!(pm_ctx_day2.contains("Current UTC date: 2026-11-30."));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn persist_usage_snapshot_writes_prefix_sha256_peak_context_and_started_at() {
+        let migrations =
+            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../app/apps/server/drizzle");
+        let db = std::sync::Arc::new(
+            af_desk_db::DeskDb::open_in_memory(Some(&migrations)).expect("db"),
+        );
+        let static_prefix = build_role_system_prompt(&RolePromptContext {
+            role: "pm",
+            project_name: Some("Alpha"),
+            cwd: "/work/alpha",
+        })
+        .expect("pm static");
+        let prefix_hash = compute_static_prefix_sha256(Some(&static_prefix)).expect("hash");
+        assert_eq!(prefix_hash.len(), 64);
+        assert!(prefix_hash.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
+
+        let mut snap = super::CliUsageSnapshot {
+            input_tokens: 1_500,
+            output_tokens: 300,
+            cache_read_tokens: 40_000,
+            cache_write_tokens: 2_000,
+            ..Default::default()
         };
-        let p1a = super::build_role_system_prompt_for_date(&ctx, day1).expect("day1 a");
-        let p1b = super::build_role_system_prompt_for_date(&ctx, day1).expect("day1 b");
-        let p2 = super::build_role_system_prompt_for_date(&ctx, day2).expect("day2");
-        assert_eq!(p1a, p1b);
-        assert!(p1a.ends_with("Current UTC date: 2026-11-29."));
-        assert!(p2.ends_with("Current UTC date: 2026-11-30."));
-        let static_prefix_1 = p1a.strip_suffix("Current UTC date: 2026-11-29.").expect("prefix 1");
-        let static_prefix_2 = p2.strip_suffix("Current UTC date: 2026-11-30.").expect("prefix 2");
-        assert_eq!(static_prefix_1, static_prefix_2);
+        let metrics = snap.cache_metrics_mut();
+        metrics.api_request_count = Some(3);
+        metrics.last_context_tokens = Some(22_000);
+        metrics.peak_context_tokens = Some(43_500);
+
+        super::persist_usage_snapshot(
+            &db,
+            super::UsagePersistenceTarget {
+                session_id: "sess-p1".to_string(),
+                turn_id: "turn-p1".to_string(),
+                thread_id: "th-p1".to_string(),
+                project_id: None,
+                provider: "claude".to_string(),
+                account_id: Some("default:claude".to_string()),
+                model: Some("claude-sonnet-5-5".to_string()),
+                role: "pm".to_string(),
+                source: "user".to_string(),
+                automation_id: None,
+                codex_thread_id: None,
+                codex_is_resumed: false,
+                prefix_sha256: Some(prefix_hash.clone()),
+                started_at: Some(1_796_292_500_000),
+            },
+            Some(&snap),
+        )
+        .await;
+
+        let stored: (Option<String>, Option<i64>, Option<i64>, i64) = db
+            .with_conn(|conn| {
+                Ok(conn.query_row(
+                    "SELECT prefix_sha256, peak_context_tokens, started_at, last_context_tokens
+                     FROM usage_ledger
+                     WHERE session_id = 'sess-p1' AND turn_id = 'turn-p1'",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )?)
+            })
+            .expect("query stored p1 metrics");
+        assert_eq!(
+            stored,
+            (Some(prefix_hash), Some(43_500), Some(1_796_292_500_000), 22_000)
+        );
     }
 
     #[cfg(unix)]

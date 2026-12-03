@@ -34,6 +34,9 @@ pub struct RecordTurnUsageInput {
     pub cache_write_5m_tokens: Option<i64>,
     pub cache_write_1h_tokens: Option<i64>,
     pub idle_gap_ms: Option<i64>,
+    pub prefix_sha256: Option<String>,
+    pub peak_context_tokens: Option<i64>,
+    pub started_at: Option<i64>,
 }
 
 #[derive(Debug, Clone)]
@@ -498,6 +501,10 @@ fn record_turn_usage_on_conn(
         &ts,
         input.idle_gap_ms,
     )?;
+    let prefix_sha256 =
+        non_empty_trimmed(input.prefix_sha256.as_deref()).map(|s| s.to_ascii_lowercase());
+    let peak_context_tokens = input.peak_context_tokens.filter(|&v| v >= 0);
+    let started_at = input.started_at.filter(|&ms| ms >= 0);
 
     conn.execute(
         "INSERT INTO usage_ledger (
@@ -506,8 +513,9 @@ fn record_turn_usage_on_conn(
             input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens,
             reported_cost_usd, ts, updated_at,
             turn_kind, api_request_count, last_context_tokens,
-            cache_write_5m_tokens, cache_write_1h_tokens, idle_gap_ms
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?17, ?18, ?19, ?20, ?21, ?22, ?23)
+            cache_write_5m_tokens, cache_write_1h_tokens, idle_gap_ms,
+            prefix_sha256, peak_context_tokens, started_at
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26)
         ON CONFLICT(session_id, turn_id) DO UPDATE SET
             thread_id = excluded.thread_id,
             project_id = excluded.project_id,
@@ -529,7 +537,10 @@ fn record_turn_usage_on_conn(
             last_context_tokens = excluded.last_context_tokens,
             cache_write_5m_tokens = excluded.cache_write_5m_tokens,
             cache_write_1h_tokens = excluded.cache_write_1h_tokens,
-            idle_gap_ms = COALESCE(excluded.idle_gap_ms, usage_ledger.idle_gap_ms)",
+            idle_gap_ms = COALESCE(excluded.idle_gap_ms, usage_ledger.idle_gap_ms),
+            prefix_sha256 = COALESCE(excluded.prefix_sha256, usage_ledger.prefix_sha256),
+            peak_context_tokens = COALESCE(excluded.peak_context_tokens, usage_ledger.peak_context_tokens),
+            started_at = COALESCE(excluded.started_at, usage_ledger.started_at)",
         params![
             session_id,
             turn_id,
@@ -554,6 +565,9 @@ fn record_turn_usage_on_conn(
             cache_write_5m_tokens,
             cache_write_1h_tokens,
             idle_gap_ms,
+            prefix_sha256,
+            peak_context_tokens,
+            started_at,
         ],
     )?;
     Ok(())
