@@ -3,15 +3,20 @@ package com.agentflow.mobile
 import com.agentflow.mobile.core.model.ChatModelOption
 import com.agentflow.mobile.core.model.BotChatRole
 import com.agentflow.mobile.core.model.CardState
+import com.agentflow.mobile.core.model.DeskRealtimeEvent
 import com.agentflow.mobile.core.model.ProjectSessionDetail
 import com.agentflow.mobile.core.model.ProjectSessionMessage
 import com.agentflow.mobile.core.model.ProjectSessionSummary
+import com.agentflow.mobile.domain.repository.DeskRealtimeRepository
 import com.agentflow.mobile.domain.repository.ProjectSessionRepository
 import com.agentflow.mobile.viewmodel.ProjectSessionViewModel
 import kotlinx.collections.immutable.toImmutableList
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.resetMain
@@ -335,5 +340,565 @@ class ProjectSessionViewModelTest {
 
         vm.closeSession()
         runCurrent()
+    }
+
+    @Test
+    fun agentTurnProgressHeartbeatsDoNotStarveActivePollingAndDisplaysCompletedReply() = runTest(testDispatcher) {
+        val realtimeFlow = MutableSharedFlow<DeskRealtimeEvent>(extraBufferCapacity = 32)
+        val realtimeRepo = object : DeskRealtimeRepository {
+            override fun observeEvents(): Flow<DeskRealtimeEvent> = realtimeFlow
+        }
+        var currentStatus = "running"
+        val messages = mutableListOf(
+            ProjectSessionMessage("655d8bfc-167d-4bac-b6ac-bb60026b6307", BotChatRole.USER, "아"),
+        )
+        var loadCount = 0
+        val repo = object : ProjectSessionRepository {
+            override suspend fun loadSession(sessionId: String): Result<ProjectSessionDetail> {
+                loadCount += 1
+                return Result.success(
+                    ProjectSessionDetail(
+                        session = ProjectSessionSummary(
+                            sessionId = sessionId,
+                            projectId = "299774561c21",
+                            title = "하잉",
+                            status = currentStatus,
+                        ),
+                        messages = messages.toImmutableList(),
+                    ),
+                )
+            }
+
+            override suspend fun sendMessage(sessionId: String, text: String, selection: ChatModelOption?): Result<String> =
+                Result.success("running")
+        }
+
+        val vm = ProjectSessionViewModel(repo, realtimeRepo)
+        try {
+            vm.openSession("ff9e4068-5639-4b2b-91d9-12c9cad17a65", projectName = "agentflow-desk")
+            runCurrent()
+            assertEquals(1, loadCount)
+
+            currentStatus = "idle"
+            messages += ProjectSessionMessage(
+                "4628b85a-1c3d-417e-a422-902c72c2bdf2",
+                BotChatRole.ASSISTANT,
+                "**아니요, 아직 완료가 아니에요.**",
+            )
+
+            repeat(4) { tick ->
+                advanceTimeBy(1_000L)
+                runCurrent()
+                realtimeFlow.tryEmit(
+                    DeskRealtimeEvent.AgentTurnProgress(
+                        sessionId = "ff9e4068-5639-4b2b-91d9-12c9cad17a65",
+                        turnId = "72e5c2a4-f419-496c-8d53-ae80babd4c03",
+                        label = "명령 실행 중…",
+                        phase = "tool",
+                        heartbeat = true,
+                        hasOutput = false,
+                        timestampEpochMs = 1_000L * (tick + 1),
+                    ),
+                )
+                runCurrent()
+            }
+
+            assertTrue(loadCount >= 2)
+            assertEquals(2, vm.state.value.messages.size)
+            assertEquals("4628b85a-1c3d-417e-a422-902c72c2bdf2", vm.state.value.messages.last().messageId)
+            assertNull(vm.state.value.liveProgressLabel)
+        } finally {
+            vm.closeSession("ff9e4068-5639-4b2b-91d9-12c9cad17a65")
+            runCurrent()
+        }
+    }
+
+    @Test
+    fun wsReconnectedReloadsSessionAndDisplaysCompletedReplyImmediately() = runTest(testDispatcher) {
+        val realtimeFlow = MutableSharedFlow<DeskRealtimeEvent>(extraBufferCapacity = 16)
+        val realtimeRepo = object : DeskRealtimeRepository {
+            override fun observeEvents(): Flow<DeskRealtimeEvent> = realtimeFlow
+        }
+        var currentStatus = "running"
+        val messages = mutableListOf(
+            ProjectSessionMessage("655d8bfc-167d-4bac-b6ac-bb60026b6307", BotChatRole.USER, "아"),
+        )
+        val repo = object : ProjectSessionRepository {
+            override suspend fun loadSession(sessionId: String): Result<ProjectSessionDetail> = Result.success(
+                ProjectSessionDetail(
+                    session = ProjectSessionSummary(
+                        sessionId = sessionId,
+                        projectId = "299774561c21",
+                        title = "하잉",
+                        status = currentStatus,
+                    ),
+                    messages = messages.toImmutableList(),
+                ),
+            )
+
+            override suspend fun sendMessage(sessionId: String, text: String, selection: ChatModelOption?): Result<String> =
+                Result.success("running")
+        }
+
+        val vm = ProjectSessionViewModel(repo, realtimeRepo)
+        try {
+            vm.openSession("ff9e4068-5639-4b2b-91d9-12c9cad17a65")
+            runCurrent()
+            assertEquals(1, vm.state.value.messages.size)
+
+            currentStatus = "idle"
+            messages += ProjectSessionMessage(
+                "4628b85a-1c3d-417e-a422-902c72c2bdf2",
+                BotChatRole.ASSISTANT,
+                "완료된 답변",
+            )
+            realtimeFlow.tryEmit(DeskRealtimeEvent.Reconnected(reason = "ws_reconnected", timestampEpochMs = 2_000L))
+            runCurrent()
+
+            assertEquals(2, vm.state.value.messages.size)
+            assertEquals("완료된 답변", vm.state.value.messages.last().content)
+            assertFalse(vm.state.value.session?.isActiveTurn == true)
+        } finally {
+            vm.closeSession()
+            runCurrent()
+        }
+    }
+
+    @Test
+    fun staleInFlightPollDoesNotOverwriteNewerAgentTurnTerminalLoad() = runTest(testDispatcher) {
+        val realtimeFlow = MutableSharedFlow<DeskRealtimeEvent>(extraBufferCapacity = 16)
+        val realtimeRepo = object : DeskRealtimeRepository {
+            override fun observeEvents(): Flow<DeskRealtimeEvent> = realtimeFlow
+        }
+        val stalePollGate = CompletableDeferred<Result<ProjectSessionDetail>>()
+        val userOnly = listOf(
+            ProjectSessionMessage("655d8bfc-167d-4bac-b6ac-bb60026b6307", BotChatRole.USER, "아"),
+        ).toImmutableList()
+        val withReply = listOf(
+            ProjectSessionMessage("655d8bfc-167d-4bac-b6ac-bb60026b6307", BotChatRole.USER, "아"),
+            ProjectSessionMessage("4628b85a-1c3d-417e-a422-902c72c2bdf2", BotChatRole.ASSISTANT, "최신 답변"),
+        ).toImmutableList()
+        var callIndex = 0
+        val repo = object : ProjectSessionRepository {
+            override suspend fun loadSession(sessionId: String): Result<ProjectSessionDetail> {
+                callIndex += 1
+                return when (callIndex) {
+                    1 -> Result.success(
+                        ProjectSessionDetail(
+                            session = ProjectSessionSummary(sessionId, "299774561c21", "하잉", "running"),
+                            messages = userOnly,
+                        ),
+                    )
+                    2 -> stalePollGate.await()
+                    else -> Result.success(
+                        ProjectSessionDetail(
+                            session = ProjectSessionSummary(sessionId, "299774561c21", "하잉", "idle"),
+                            messages = withReply,
+                        ),
+                    )
+                }
+            }
+
+            override suspend fun sendMessage(sessionId: String, text: String, selection: ChatModelOption?): Result<String> =
+                Result.success("running")
+        }
+
+        val vm = ProjectSessionViewModel(repo, realtimeRepo)
+        try {
+            vm.openSession("ff9e4068-5639-4b2b-91d9-12c9cad17a65")
+            runCurrent()
+            assertEquals(1, callIndex)
+
+            advanceTimeBy(2_000L)
+            runCurrent()
+            assertEquals(2, callIndex)
+
+            realtimeFlow.tryEmit(
+                DeskRealtimeEvent.AgentTurnTerminal(
+                    sessionId = "ff9e4068-5639-4b2b-91d9-12c9cad17a65",
+                    turnId = "72e5c2a4-f419-496c-8d53-ae80babd4c03",
+                    status = "completed",
+                    timestampEpochMs = 3_000L,
+                ),
+            )
+            runCurrent()
+            assertEquals(2, vm.state.value.messages.size)
+            assertFalse(vm.state.value.session?.isActiveTurn == true)
+
+            stalePollGate.complete(
+                Result.success(
+                    ProjectSessionDetail(
+                        session = ProjectSessionSummary("ff9e4068-5639-4b2b-91d9-12c9cad17a65", "299774561c21", "하잉", "running"),
+                        messages = userOnly,
+                    ),
+                ),
+            )
+            runCurrent()
+
+            assertEquals(2, vm.state.value.messages.size)
+            assertEquals("최신 답변", vm.state.value.messages.last().content)
+            assertFalse(vm.state.value.session?.isActiveTurn == true)
+        } finally {
+            vm.closeSession()
+            runCurrent()
+        }
+    }
+
+    @Test
+    fun lateAgentTurnProgressForCompletedTurnDoesNotResurrectStaleSpinner() = runTest(testDispatcher) {
+        val realtimeFlow = MutableSharedFlow<DeskRealtimeEvent>(extraBufferCapacity = 16)
+        val realtimeRepo = object : DeskRealtimeRepository {
+            override fun observeEvents(): Flow<DeskRealtimeEvent> = realtimeFlow
+        }
+        val repo = object : ProjectSessionRepository {
+            override suspend fun loadSession(sessionId: String): Result<ProjectSessionDetail> = Result.success(
+                ProjectSessionDetail(
+                    session = ProjectSessionSummary(sessionId, "299774561c21", "하잉", "idle"),
+                    messages = listOf(
+                        ProjectSessionMessage("655d8bfc", BotChatRole.USER, "아"),
+                        ProjectSessionMessage("4628b85a", BotChatRole.ASSISTANT, "완료"),
+                    ).toImmutableList(),
+                ),
+            )
+
+            override suspend fun sendMessage(sessionId: String, text: String, selection: ChatModelOption?): Result<String> =
+                Result.success("running")
+        }
+
+        val vm = ProjectSessionViewModel(repo, realtimeRepo)
+        try {
+            vm.openSession("ff9e4068-5639-4b2b-91d9-12c9cad17a65")
+            runCurrent()
+
+            realtimeFlow.tryEmit(
+                DeskRealtimeEvent.AgentTurnTerminal(
+                    sessionId = "ff9e4068-5639-4b2b-91d9-12c9cad17a65",
+                    turnId = "turn-completed-1",
+                    status = "completed",
+                    timestampEpochMs = 2_000L,
+                ),
+            )
+            runCurrent()
+
+            realtimeFlow.tryEmit(
+                DeskRealtimeEvent.AgentTurnProgress(
+                    sessionId = "ff9e4068-5639-4b2b-91d9-12c9cad17a65",
+                    turnId = "turn-completed-1",
+                    label = "명령 실행 중…",
+                    phase = "tool",
+                    heartbeat = true,
+                    hasOutput = false,
+                    timestampEpochMs = 2_500L,
+                ),
+            )
+            runCurrent()
+
+            assertNull(vm.state.value.liveProgressLabel)
+        } finally {
+            vm.closeSession()
+            runCurrent()
+        }
+    }
+
+    @Test
+    fun cancelledSupersededLoadDoesNotFlashErrorAndSameSessionKeepsLoadedStatus() = runTest(testDispatcher) {
+        val firstGate = CompletableDeferred<Result<ProjectSessionDetail>>()
+        var calls = 0
+        val repo = object : ProjectSessionRepository {
+            override suspend fun loadSession(sessionId: String): Result<ProjectSessionDetail> {
+                calls += 1
+                return if (calls == 1) {
+                    try {
+                        firstGate.await()
+                    } catch (e: CancellationException) {
+                        Result.failure(e)
+                    }
+                } else {
+                    Result.success(
+                        ProjectSessionDetail(
+                            session = ProjectSessionSummary(sessionId, "299774561c21", "하잉", "idle"),
+                            messages = listOf(
+                                ProjectSessionMessage("4628b85a", BotChatRole.ASSISTANT, "완료"),
+                            ).toImmutableList(),
+                        ),
+                    )
+                }
+            }
+
+            override suspend fun sendMessage(sessionId: String, text: String, selection: ChatModelOption?): Result<String> =
+                Result.success("running")
+        }
+
+        val vm = ProjectSessionViewModel(repo)
+        try {
+            vm.openSession("ff9e4068")
+            runCurrent()
+            vm.refresh()
+            runCurrent()
+
+            assertNull(vm.state.value.errorMessage)
+            assertEquals("idle", vm.state.value.session?.status)
+
+            vm.openSession(
+                sessionId = "ff9e4068",
+                cachedSession = ProjectSessionSummary("ff9e4068", "299774561c21", "하잉", "running"),
+            )
+            assertEquals("idle", vm.state.value.session?.status)
+        } finally {
+            vm.closeSession()
+            runCurrent()
+        }
+    }
+
+    @Test
+    fun foregroundReturnPollBackoffSessionUpdatedAndInterruptWorkReliably() = runTest(testDispatcher) {
+        val realtimeFlow = MutableSharedFlow<DeskRealtimeEvent>(extraBufferCapacity = 16)
+        val realtimeRepo = object : DeskRealtimeRepository {
+            override fun observeEvents(): Flow<DeskRealtimeEvent> = realtimeFlow
+        }
+        var shouldFail = false
+        var currentStatus = "running"
+        val messages = mutableListOf(ProjectSessionMessage("m1", BotChatRole.USER, "아"))
+        var loadCalls = 0
+        var interruptCalls = 0
+        val repo = object : ProjectSessionRepository {
+            override suspend fun loadSession(sessionId: String): Result<ProjectSessionDetail> {
+                loadCalls += 1
+                if (shouldFail) return Result.failure(IllegalStateException("tailscale transient"))
+                return Result.success(
+                    ProjectSessionDetail(
+                        session = ProjectSessionSummary(sessionId, "299774561c21", "하잉", currentStatus),
+                        messages = messages.toImmutableList(),
+                    ),
+                )
+            }
+
+            override suspend fun sendMessage(sessionId: String, text: String, selection: ChatModelOption?): Result<String> =
+                Result.success("running")
+
+            override suspend fun interruptSession(sessionId: String): Result<String> {
+                interruptCalls += 1
+                currentStatus = "interrupted"
+                return Result.success("interrupted")
+            }
+        }
+
+        val vm = ProjectSessionViewModel(repo, realtimeRepo)
+        try {
+            vm.openSession("ff9e4068")
+            runCurrent()
+            assertEquals(1, loadCalls)
+
+            shouldFail = true
+            advanceTimeBy(2_000L)
+            runCurrent()
+            assertEquals(2, loadCalls)
+            assertNull(vm.state.value.errorMessage)
+
+            advanceTimeBy(2_000L)
+            runCurrent()
+            assertEquals(2, loadCalls)
+
+            shouldFail = false
+            advanceTimeBy(2_000L)
+            runCurrent()
+            assertEquals(3, loadCalls)
+
+            vm.setVisible("ff9e4068", false)
+            runCurrent()
+            messages += ProjectSessionMessage("4628b85a", BotChatRole.ASSISTANT, "포그라운드 복귀 답변")
+            currentStatus = "idle"
+            vm.setVisible("ff9e4068", true)
+            runCurrent()
+            assertEquals(2, vm.state.value.messages.size)
+            assertEquals("포그라운드 복귀 답변", vm.state.value.messages.last().content)
+
+            currentStatus = "running"
+            realtimeFlow.tryEmit(
+                DeskRealtimeEvent.SessionUpdated(
+                    sessionId = "ff9e4068",
+                    status = "running",
+                    timestampEpochMs = 9_000L,
+                ),
+            )
+            runCurrent()
+            assertTrue(vm.state.value.session?.isActiveTurn == true)
+
+            vm.interruptTurn()
+            runCurrent()
+            assertEquals(1, interruptCalls)
+            assertEquals("interrupted", vm.state.value.session?.status)
+            assertFalse(vm.state.value.isInterrupting)
+        } finally {
+            vm.closeSession()
+            runCurrent()
+        }
+    }
+
+    @Test
+    fun stalePreSendIdlePollDoesNotPoisonNewTurnProgressAndInterruptSuppressesLateProgress() = runTest(testDispatcher) {
+        val realtimeFlow = MutableSharedFlow<DeskRealtimeEvent>(extraBufferCapacity = 16)
+        val realtimeRepo = object : DeskRealtimeRepository {
+            override fun observeEvents(): Flow<DeskRealtimeEvent> = realtimeFlow
+        }
+        val staleIdlePollGate = CompletableDeferred<Result<ProjectSessionDetail>>()
+        val sendGate = CompletableDeferred<Result<String>>()
+        var loadCall = 0
+        val repo = object : ProjectSessionRepository {
+            override suspend fun loadSession(sessionId: String): Result<ProjectSessionDetail> {
+                loadCall += 1
+                return when (loadCall) {
+                    1 -> Result.success(
+                        ProjectSessionDetail(
+                            session = ProjectSessionSummary(sessionId, "299774561c21", "하잉", "idle"),
+                            messages = listOf(ProjectSessionMessage("m1", BotChatRole.USER, "이전")).toImmutableList(),
+                        ),
+                    )
+                    2 -> staleIdlePollGate.await()
+                    else -> Result.success(
+                        ProjectSessionDetail(
+                            session = ProjectSessionSummary(sessionId, "299774561c21", "하잉", "running"),
+                            messages = listOf(
+                                ProjectSessionMessage("m1", BotChatRole.USER, "이전"),
+                                ProjectSessionMessage("m2", BotChatRole.USER, "아"),
+                            ).toImmutableList(),
+                        ),
+                    )
+                }
+            }
+
+            override suspend fun sendMessage(sessionId: String, text: String, selection: ChatModelOption?): Result<String> =
+                sendGate.await()
+
+            override suspend fun interruptSession(sessionId: String): Result<String> = Result.success("interrupted")
+        }
+
+        val vm = ProjectSessionViewModel(repo, realtimeRepo)
+        try {
+            vm.openSession("ff9e4068")
+            runCurrent()
+            assertEquals(1, loadCall)
+
+            advanceTimeBy(5_000L)
+            runCurrent()
+            assertEquals(2, loadCall)
+
+            vm.editInput("아")
+            vm.sendMessage()
+            runCurrent()
+
+            realtimeFlow.tryEmit(
+                DeskRealtimeEvent.AgentTurnProgress(
+                    sessionId = "ff9e4068",
+                    turnId = "turn-new-2",
+                    label = "명령 실행 중…",
+                    phase = "tool",
+                    heartbeat = false,
+                    hasOutput = false,
+                    timestampEpochMs = 6_000L,
+                ),
+            )
+            runCurrent()
+            assertEquals("명령 실행 중…", vm.state.value.liveProgressLabel)
+
+            staleIdlePollGate.complete(
+                Result.success(
+                    ProjectSessionDetail(
+                        session = ProjectSessionSummary("ff9e4068", "299774561c21", "하잉", "idle"),
+                        messages = listOf(ProjectSessionMessage("m1", BotChatRole.USER, "이전")).toImmutableList(),
+                    ),
+                ),
+            )
+            runCurrent()
+
+            assertEquals("명령 실행 중…", vm.state.value.liveProgressLabel)
+
+            realtimeFlow.tryEmit(
+                DeskRealtimeEvent.AgentTurnProgress(
+                    sessionId = "ff9e4068",
+                    turnId = "turn-new-2",
+                    label = "응답 정리 중…",
+                    phase = "model",
+                    heartbeat = true,
+                    hasOutput = true,
+                    timestampEpochMs = 6_500L,
+                ),
+            )
+            runCurrent()
+            assertEquals("응답 정리 중…", vm.state.value.liveProgressLabel)
+
+            sendGate.complete(Result.success("running"))
+            runCurrent()
+
+            vm.interruptTurn()
+            runCurrent()
+            assertNull(vm.state.value.liveProgressLabel)
+
+            realtimeFlow.tryEmit(
+                DeskRealtimeEvent.AgentTurnProgress(
+                    sessionId = "ff9e4068",
+                    turnId = "turn-new-2",
+                    label = "명령 실행 중…",
+                    phase = "tool",
+                    heartbeat = true,
+                    hasOutput = false,
+                    timestampEpochMs = 7_000L,
+                ),
+            )
+            runCurrent()
+            assertNull(vm.state.value.liveProgressLabel)
+        } finally {
+            vm.closeSession()
+            runCurrent()
+        }
+    }
+
+    @Test
+    fun persistentPollFailuresSurfaceErrorAtThresholdAndClearOnRecovery() = runTest(testDispatcher) {
+        var shouldFail = false
+        val repo = object : ProjectSessionRepository {
+            override suspend fun loadSession(sessionId: String): Result<ProjectSessionDetail> =
+                if (shouldFail) {
+                    Result.failure(IllegalStateException("연결이 끊겼습니다"))
+                } else {
+                    Result.success(
+                        ProjectSessionDetail(
+                            session = ProjectSessionSummary(sessionId, "299774561c21", "하잉", "running"),
+                            messages = listOf(ProjectSessionMessage("m1", BotChatRole.USER, "아")).toImmutableList(),
+                        ),
+                    )
+                }
+
+            override suspend fun sendMessage(sessionId: String, text: String, selection: ChatModelOption?): Result<String> =
+                Result.success("running")
+        }
+
+        val vm = ProjectSessionViewModel(repo)
+        try {
+            vm.openSession("ff9e4068")
+            runCurrent()
+            assertNull(vm.state.value.errorMessage)
+
+            shouldFail = true
+            advanceTimeBy(2_000L)
+            runCurrent()
+            assertNull(vm.state.value.errorMessage)
+
+            advanceTimeBy(4_000L)
+            runCurrent()
+            assertNull(vm.state.value.errorMessage)
+
+            advanceTimeBy(8_000L)
+            runCurrent()
+            assertEquals("연결이 끊겼습니다", vm.state.value.errorMessage)
+
+            shouldFail = false
+            advanceTimeBy(15_000L)
+            runCurrent()
+            assertNull(vm.state.value.errorMessage)
+        } finally {
+            vm.closeSession()
+            runCurrent()
+        }
     }
 }

@@ -854,15 +854,34 @@ object DeskMappers {
     fun mapSessionDetail(dto: SessionDetailResponseDto, fallbackSessionId: String): ProjectSessionDetail {
         val sessionDto = dto.session ?: SessionDto(id = fallbackSessionId)
         val session = mapProjectSession(sessionDto)
+        val seenIds = mutableSetOf<String>()
         val messages = dto.items
-            .sortedBy { it.position }
-            .mapNotNull(::mapSessionItem)
+            .sortedWith(
+                compareBy<SessionItemDto>(
+                    { it.position },
+                    { parseInstantMs(it.createdAt) ?: parseInstantMs(it.updatedAt) ?: Long.MAX_VALUE },
+                    { it.turnId },
+                ),
+            )
+            .mapIndexedNotNull { index, item ->
+                mapSessionItem(item)?.let { mapped ->
+                    val uniqueId = if (seenIds.add(mapped.messageId)) {
+                        mapped.messageId
+                    } else {
+                        "${mapped.messageId}#$index"
+                    }
+                    if (uniqueId == mapped.messageId) mapped else mapped.copy(messageId = uniqueId)
+                }
+            }
             .toImmutableList()
         return ProjectSessionDetail(
             session = session,
             messages = messages,
         )
     }
+
+    private fun JsonElement?.primitiveContentOrNull(): String? =
+        (this as? JsonPrimitive)?.takeIf { it !is JsonNull }?.contentOrNull
 
     private fun extractAttachmentSummary(attachmentsElement: JsonElement?): String? {
         val attachments = attachmentsElement as? JsonArray ?: return null
@@ -871,26 +890,26 @@ object DeskMappers {
             when (entry) {
                 is JsonObject -> {
                     val direct = firstNonBlank(
-                        entry["name"]?.jsonPrimitive?.contentOrNull,
-                        entry["filename"]?.jsonPrimitive?.contentOrNull,
-                        entry["fileName"]?.jsonPrimitive?.contentOrNull,
-                        entry["title"]?.jsonPrimitive?.contentOrNull,
+                        entry["name"].primitiveContentOrNull(),
+                        entry["filename"].primitiveContentOrNull(),
+                        entry["fileName"].primitiveContentOrNull(),
+                        entry["title"].primitiveContentOrNull(),
                     ).trim()
                     if (direct.isNotEmpty()) {
                         direct
                     } else {
-                        val pathLabel = entry["path"]?.jsonPrimitive?.contentOrNull?.trim()
+                        val pathLabel = entry["path"].primitiveContentOrNull()?.trim()
                             ?.trimEnd('/')
                             ?.substringAfterLast('/')
                             ?.takeIf { it.isNotEmpty() }
                         firstNonBlank(
                             pathLabel,
-                            entry["url"]?.jsonPrimitive?.contentOrNull,
-                            entry["kind"]?.jsonPrimitive?.contentOrNull,
+                            entry["url"].primitiveContentOrNull(),
+                            entry["kind"].primitiveContentOrNull(),
                         ).trim().takeIf { it.isNotEmpty() }
                     }
                 }
-                else -> entry.jsonPrimitive.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+                else -> entry.primitiveContentOrNull()?.trim()?.takeIf { it.isNotEmpty() }
             }
         }
         return when {
@@ -913,16 +932,16 @@ object DeskMappers {
 
     private fun mapSessionItem(entry: SessionItemDto): ProjectSessionMessage? {
         val obj = entry.item as? JsonObject ?: return null
-        val kind = obj["kind"]?.jsonPrimitive?.contentOrNull?.trim()?.lowercase().orEmpty()
-        val id = obj["id"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
+        val kind = obj["kind"].primitiveContentOrNull()?.trim()?.lowercase().orEmpty()
+        val id = obj["id"].primitiveContentOrNull()?.takeIf { it.isNotBlank() }
             ?: "${entry.turnId}-${entry.position}"
         val createdAtEpochMs = parseInstantMs(entry.createdAt) ?: parseInstantMs(entry.updatedAt) ?: 0L
         return when (kind) {
             "user_message" -> {
                 val inputObj = obj["input"] as? JsonObject
                 val text = firstNonBlank(
-                    inputObj?.get("text")?.jsonPrimitive?.contentOrNull,
-                    obj["text"]?.jsonPrimitive?.contentOrNull,
+                    inputObj?.get("text").primitiveContentOrNull(),
+                    obj["text"].primitiveContentOrNull(),
                 )
                 val content = formatSessionMessageContent(
                     text = text,
@@ -936,11 +955,12 @@ object DeskMappers {
                 )
             }
             "assistant_message", "agent_message" -> {
-                val text = firstNonBlank(
-                    obj["text"]?.jsonPrimitive?.contentOrNull,
-                    obj["content"]?.jsonPrimitive?.contentOrNull,
-                )
                 val outputObj = obj["output"] as? JsonObject
+                val text = firstNonBlank(
+                    obj["text"].primitiveContentOrNull(),
+                    obj["content"].primitiveContentOrNull(),
+                    outputObj?.get("text").primitiveContentOrNull(),
+                )
                 val content = formatSessionMessageContent(
                     text = text,
                     attachmentsElement = obj["attachments"] ?: outputObj?.get("attachments"),
@@ -955,8 +975,9 @@ object DeskMappers {
             "error" -> {
                 val errObj = obj["error"] as? JsonObject
                 val text = firstNonBlank(
-                    errObj?.get("message")?.jsonPrimitive?.contentOrNull,
-                    obj["text"]?.jsonPrimitive?.contentOrNull,
+                    errObj?.get("message").primitiveContentOrNull(),
+                    obj["error"].primitiveContentOrNull(),
+                    obj["text"].primitiveContentOrNull(),
                 ).trim()
                 if (text.isEmpty()) null else ProjectSessionMessage(
                     messageId = id,

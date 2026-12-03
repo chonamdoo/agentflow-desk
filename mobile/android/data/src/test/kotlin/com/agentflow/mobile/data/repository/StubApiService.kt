@@ -126,6 +126,7 @@ open class StubApiService : AgentFlowApiService {
     override suspend fun getQaEvidence(runId: String): Response<QaEvidenceListDto> = unused()
     override suspend fun getSessionDetail(sessionId: String): Response<SessionDetailResponseDto> = unused()
     override suspend fun sendSessionMessage(sessionId: String, request: SendMessageRequestDto): Response<SendMessageResponseDto> = unused()
+    override suspend fun interruptSession(sessionId: String, body: EmptyJsonBodyDto): Response<SendMessageResponseDto> = unused()
     override suspend fun getOrchestratorSession(): Response<OrchestratorSessionResponseDto> = unused()
     override suspend fun sendOrchestratorMessage(request: SendMessageRequestDto): Response<SendMessageResponseDto> = unused()
     override suspend fun getUsageReport(from: String, to: String): Response<UsageReportDto> = unused()

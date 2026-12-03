@@ -318,6 +318,19 @@ sealed interface DeskRealtimeEvent {
     ) : DeskRealtimeEvent
 
     @Immutable
+    data class SessionUpdated(
+        val sessionId: String,
+        val status: String? = null,
+        override val timestampEpochMs: Long,
+    ) : DeskRealtimeEvent {
+        val isActiveTurn: Boolean
+            get() = ProjectSessionSummary.isActiveTurnStatus(status)
+
+        val isTerminal: Boolean
+            get() = status != null && !isActiveTurn
+    }
+
+    @Immutable
     data class BotChatProgress(
         val botId: String,
         val conversationId: String,

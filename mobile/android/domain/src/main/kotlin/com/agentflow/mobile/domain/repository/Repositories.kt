@@ -235,6 +235,8 @@ interface ProjectSessionRepository {
         selection: ChatModelOption? = null,
         attachments: List<com.agentflow.mobile.core.model.ChatAttachmentDraft>,
     ): Result<String> = sendMessage(sessionId, text, selection)
+    suspend fun interruptSession(sessionId: String): Result<String> =
+        Result.failure(UnsupportedOperationException("중단 기능을 지원하지 않습니다"))
 }
 
 interface NotificationReadStore {

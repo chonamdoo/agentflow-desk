@@ -763,7 +763,14 @@ data class ProjectSessionSummary(
     val linkedCardState: CardState? = null,
 ) {
     val isActiveTurn: Boolean
-        get() = status.trim().lowercase() in setOf("running", "starting", "queued")
+        get() = isActiveTurnStatus(status)
+
+    companion object {
+        private val ACTIVE_TURN_STATUSES = setOf("running", "starting", "queued")
+
+        fun isActiveTurnStatus(raw: String?): Boolean =
+            raw?.trim()?.lowercase() in ACTIVE_TURN_STATUSES
+    }
 
     val statusLabelKo: String
         get() = when (status.trim().lowercase()) {
