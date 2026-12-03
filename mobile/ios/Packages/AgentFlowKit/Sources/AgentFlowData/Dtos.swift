@@ -910,10 +910,10 @@ extension DtoMapper {
             .first(where: { !$0.isEmpty })
         let resolvedDays = dto.daysOfWeek ?? dto.meta?.daysOfWeek ?? []
         let resolvedDom = dto.dayOfMonth ?? dto.meta?.dayOfMonth
-        let resolvedDeepDrill = (dto.deepDrill == true)
-            || (dto.meta?.deepDrill == true)
-            || (dto.meta?.executionMode?.lowercased() == "rewrite_and_execute")
-            || (dto.botExecutionMode?.lowercased() == "rewrite_and_execute")
+        let resolvedDeepDrill = dto.deepDrill
+            ?? dto.meta?.deepDrill
+            ?? dto.meta?.executionMode.map { $0.lowercased() == "rewrite_and_execute" }
+            ?? (dto.botExecutionMode?.lowercased() == "rewrite_and_execute")
         return BotRoutineSummary(
             routineId: dto.routineId,
             botId: dto.botId ?? fallbackBotId,

@@ -247,10 +247,10 @@ object DeskMappers {
             ?: dto.meta?.scheduleKind?.takeIf { it.isNotBlank() }
         val resolvedDays = (dto.daysOfWeek ?: dto.meta?.daysOfWeek).orEmpty().toImmutableList()
         val resolvedDayOfMonth = dto.dayOfMonth ?: dto.meta?.dayOfMonth
-        val resolvedDeepDrill = (dto.deepDrill == true) ||
-            (dto.meta?.deepDrill == true) ||
-            dto.meta?.executionMode.equals("rewrite_and_execute", ignoreCase = true) ||
-            dto.botExecutionMode.equals("rewrite_and_execute", ignoreCase = true)
+        val resolvedDeepDrill = dto.deepDrill
+            ?: dto.meta?.deepDrill
+            ?: dto.meta?.executionMode?.equals("rewrite_and_execute", ignoreCase = true)
+            ?: dto.botExecutionMode.equals("rewrite_and_execute", ignoreCase = true)
         return BotRoutineSummary(
             routineId = dto.routineId,
             botId = resolvedBotId,

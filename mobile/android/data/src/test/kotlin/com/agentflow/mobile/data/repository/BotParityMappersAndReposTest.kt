@@ -503,5 +503,17 @@ class BotParityMappersAndReposTest {
 
         ops.deleteRoutine("bot-1", created.routineId).getOrThrow()
         assertEquals(created.routineId, deletedId)
+
+        val explicitOff = DeskMappers.mapBotRoutine(
+            BotRoutineDto(
+                routineId = "bot-1:rt-off",
+                botId = "bot-1",
+                title = "단일 패스 루틴",
+                deepDrill = false,
+                botExecutionMode = "rewrite_and_execute",
+            ),
+            "bot-1",
+        )
+        assertFalse(explicitOff.deepDrill)
     }
 }

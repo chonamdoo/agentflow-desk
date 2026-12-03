@@ -648,6 +648,15 @@ final class BotParityTests: XCTestCase {
                       "scheduleSummary": "매일 22:00",
                       "deepDrill": true,
                       "paused": false
+                    },
+                    {
+                      "routineId": "bot-1:rt-explicit-off",
+                      "botId": "bot-1",
+                      "botName": "딥 드릴 봇",
+                      "title": "단일 패스 점검",
+                      "deepDrill": false,
+                      "botExecutionMode": "rewrite_and_execute",
+                      "paused": false
                     }
                   ],
                   "upcoming": [
@@ -713,8 +722,9 @@ final class BotParityTests: XCTestCase {
         }
 
         let cal = try await repo.fetchScheduleCalendar(tzOffsetMinutes: 540)
-        XCTAssertEqual(cal.routines.count, 1)
+        XCTAssertEqual(cal.routines.count, 2)
         XCTAssertEqual(cal.routines.first?.deepDrill, true)
+        XCTAssertEqual(cal.routines.last?.deepDrill, false)
         XCTAssertEqual(cal.upcoming.count, 1)
 
         let parsed = try await repo.parseNaturalLanguageSchedule(text: "매일 밤 10시 딥드릴로 업스트림 기능 비교 분석", tzOffsetMinutes: 540)
