@@ -726,6 +726,7 @@ pub fn try_build_cli_turn_invocation(
         isolation: IsolationScope::Session,
         account_env: &account_env,
         routing: None,
+        readonly_mcp: None,
     });
     Ok(match transport {
         TurnTransport::OneShotCli { spawn, .. } => CliInvocation {
@@ -3573,6 +3574,7 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
                 isolation: IsolationScope::Session,
                 account_env: &runtime_account_env,
                 routing: None,
+                readonly_mcp: None,
             })
             .with_trace(&trace);
 
@@ -4535,6 +4537,7 @@ printf '%s\\n' '{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\
                 isolation: crate::providers::IsolationScope::Session,
                 account_env: &empty_env,
                 routing: None,
+                readonly_mcp: None,
             },
         );
         let signals = Arc::new(Mutex::new(Vec::new()));
@@ -4617,6 +4620,7 @@ printf '%s\\n' '{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\
                 isolation: crate::providers::IsolationScope::Session,
                 account_env: &empty_env,
                 routing: None,
+                readonly_mcp: None,
             },
         );
         let ticks = std::sync::Arc::new(AtomicUsize::new(0));
@@ -4744,6 +4748,7 @@ done
                 isolation: crate::providers::IsolationScope::Session,
                 account_env: &account_env,
                 routing: None,
+                readonly_mcp: None,
             },
         );
         let signals = Arc::new(Mutex::new(Vec::new()));
@@ -4848,6 +4853,7 @@ done
                 isolation: crate::providers::IsolationScope::Session,
                 account_env: &empty_env,
                 routing: None,
+                readonly_mcp: None,
             },
         );
         let err = match crate::providers::drivers::run_turn(
@@ -4896,6 +4902,7 @@ done
                 isolation: crate::providers::IsolationScope::Session,
                 account_env: &empty_env,
                 routing: None,
+                readonly_mcp: None,
             },
         );
         assert!(transport.is_acp(), "agy launch must always construct an ACP plan");
@@ -5518,6 +5525,7 @@ exit 0\n",
                 isolation: crate::providers::IsolationScope::Session,
                 account_env: &empty_env,
                 routing: None,
+                readonly_mcp: None,
             },
         );
         let output = tokio::time::timeout(
@@ -6386,6 +6394,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
                 isolation: crate::providers::IsolationScope::Session,
                 account_env: &empty_env,
                 routing: None,
+                readonly_mcp: None,
             },
         );
         assert!(
@@ -6409,6 +6418,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
                 isolation: crate::providers::IsolationScope::Session,
                 account_env: &empty_env,
                 routing: None,
+                readonly_mcp: None,
             },
         );
         assert!(

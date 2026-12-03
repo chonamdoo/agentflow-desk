@@ -7,12 +7,12 @@ pub mod drivers;
 
 use std::collections::BTreeMap;
 use std::future::Future;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use af_desk_db::SessionRecord;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::agy_acp::{AGY_ACP_ARGS, AcpTurnPlan};
 use crate::agy_routing::RoutingToolset;
@@ -122,6 +122,7 @@ pub struct TurnExecutionEvidence {
     pub permission_requests: u64,
     pub output_text_bytes: u64,
     pub usage: CliUsageSnapshot,
+    pub readonly_mcp_calls: Vec<crate::readonly_brief_mcp::ReadOnlyMcpCallRecord>,
 }
 
 impl TurnExecutionEvidence {
@@ -142,6 +143,17 @@ impl TurnExecutionEvidence {
             && self.usage.cache_read_tokens == 0
             && self.usage.cache_write_tokens == 0
             && self.usage.reasoning_tokens == 0
+    }
+
+    pub fn absorb_readonly_mcp_audit(
+        &mut self,
+        records: &[crate::readonly_brief_mcp::ReadOnlyMcpCallRecord],
+    ) {
+        self.readonly_mcp_calls.extend(records.iter().cloned());
+    }
+
+    pub fn subtool_calls_server(&self) -> usize {
+        self.readonly_mcp_calls.len()
     }
 
     pub fn absorb_usage(&mut self, snapshot: &CliUsageSnapshot) {
@@ -690,6 +702,38 @@ pub struct AccountRuntimeEnv {
     pub env_remove: Vec<String>,
 }
 
+/// Opt-in P1 experimental Codex Code Mode feature flag (disabled by default).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CodexCodeModeExperiment {
+    CodeMode,
+    CodeModeOnly,
+}
+
+/// Per-turn read-only loopback MCP server attachment (`afdesk_ro`) for bot turns.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReadOnlyMcpAttachment {
+    pub url: String,
+    pub token: String,
+    pub server_name: String,
+    pub allowed_tool_names: Vec<String>,
+    pub mcp_config_path: Option<PathBuf>,
+    pub codex_code_mode: Option<CodexCodeModeExperiment>,
+}
+
+impl ReadOnlyMcpAttachment {
+    /// Returns the ACP `mcpServers` entry object for AGY sessions.
+    pub fn acp_server_entry(&self) -> Value {
+        json!({
+            "type": "http",
+            "name": self.server_name,
+            "url": self.url,
+            "headers": [
+                { "name": "Authorization", "value": format!("Bearer {}", self.token) }
+            ],
+        })
+    }
+}
+
 /// Normalized turn launch request accepted by `TurnLauncher`.
 pub struct TurnRequest<'a> {
     pub prompt: &'a str,
@@ -702,6 +746,7 @@ pub struct TurnRequest<'a> {
     pub isolation: IsolationScope,
     pub account_env: &'a AccountRuntimeEnv,
     pub routing: Option<RoutingToolset>,
+    pub readonly_mcp: Option<ReadOnlyMcpAttachment>,
 }
 
 /// Concrete arguments and environment overrides for spawning a provider child process.

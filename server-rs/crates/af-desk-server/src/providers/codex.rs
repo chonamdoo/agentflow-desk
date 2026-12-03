@@ -16,13 +16,14 @@ use crate::providers::drivers::{
     non_empty_trimmed,
 };
 use crate::providers::{
-    AccountEnvSpec, ApiKeyEnv, BotRouting, Capabilities, CliSyncSpec, ConfigRootSpec,
-    DiscoveryContext, InstallHint, InstructionChannel, InstructionPolicy, IsolationScope,
-    LoginVerification, ModelDiscoverer, ModelPolicy, ModelRefreshPolicy, PermissionMapping,
-    ProcessSpec, ProfileDirEnv, ProviderAdapter, ProviderDescriptor, QuotaProbe,
+    AccountEnvSpec, ApiKeyEnv, BotRouting, Capabilities, CliSyncSpec, CodexCodeModeExperiment,
+    ConfigRootSpec, DiscoveryContext, InstallHint, InstructionChannel, InstructionPolicy,
+    IsolationScope, LoginVerification, ModelDiscoverer, ModelPolicy, ModelRefreshPolicy,
+    PermissionMapping, ProcessSpec, ProfileDirEnv, ProviderAdapter, ProviderDescriptor, QuotaProbe,
     QuotaRefreshPolicy, ResolvedPermission, SetupProbe, SetupSpec, StartupTimeout, StreamDialect,
     SupportedProvider, TurnLauncher, TurnRequest, TurnSpec, TurnTransport, UsageMode,
 };
+use crate::readonly_brief_mcp::READONLY_BRIEF_TOKEN_ENV_VAR;
 use crate::session_runner::{
     CliRateLimitWindow, CliUsageSnapshot, ParsedCliOutput, ToolProfile, TurnPermissionPolicy,
     extract_codex_item_tool_event, extract_preformatted_activity_events, parse_generic_rate_limits,
@@ -282,14 +283,51 @@ impl TurnLauncher for CodexAdapter {
             self.permission_plan(request.permission)
                 .into_args(clean_resume.is_some()),
         );
+        let mut env = request.account_env.env.clone();
         match request.isolation {
             IsolationScope::Session => {}
             IsolationScope::Bot => {
-                args.extend(
-                    CODEX_BOT_ISOLATION_ARGS
-                        .iter()
-                        .map(|arg| (*arg).to_string()),
-                );
+                let mut trailing_separator = false;
+                for arg in CODEX_BOT_ISOLATION_ARGS {
+                    if *arg == "--" {
+                        trailing_separator = true;
+                    } else {
+                        args.push((*arg).to_string());
+                    }
+                }
+                if let Some(ro) = &request.readonly_mcp {
+                    env.insert(READONLY_BRIEF_TOKEN_ENV_VAR.to_string(), ro.token.clone());
+                    let quoted_url =
+                        serde_json::to_string(&ro.url).unwrap_or_else(|_| "\"\"".to_string());
+                    args.push("-c".to_string());
+                    args.push(format!("mcp_servers.{}.url={quoted_url}", ro.server_name));
+                    args.push("-c".to_string());
+                    args.push(format!(
+                        "mcp_servers.{}.bearer_token_env_var=\"{READONLY_BRIEF_TOKEN_ENV_VAR}\"",
+                        ro.server_name
+                    ));
+                    let tools_toml = serde_json::to_string(&ro.allowed_tool_names)
+                        .unwrap_or_else(|_| "[]".to_string());
+                    args.push("-c".to_string());
+                    args.push(format!(
+                        "mcp_servers.{}.enabled_tools={tools_toml}",
+                        ro.server_name
+                    ));
+                    match ro.codex_code_mode {
+                        None => {}
+                        Some(CodexCodeModeExperiment::CodeMode) => {
+                            args.push("--enable".to_string());
+                            args.push("code_mode".to_string());
+                        }
+                        Some(CodexCodeModeExperiment::CodeModeOnly) => {
+                            args.push("--enable".to_string());
+                            args.push("code_mode_only".to_string());
+                        }
+                    }
+                }
+                if trailing_separator {
+                    args.push("--".to_string());
+                }
             }
         }
         args.push(frame_prompt(
@@ -301,7 +339,7 @@ impl TurnLauncher for CodexAdapter {
         TurnTransport::OneShotCli {
             spawn: ProcessSpec {
                 args,
-                env: request.account_env.env.clone(),
+                env,
                 env_remove: request.account_env.env_remove.clone(),
             },
             dialect: StreamDialect::CodexJsonl,

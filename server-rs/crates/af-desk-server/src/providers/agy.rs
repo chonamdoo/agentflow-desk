@@ -167,6 +167,9 @@ impl TurnLauncher for AgyAdapter {
             tool_profile: perm.profile,
             permission_policy: perm.policy,
             routing: request.routing.clone(),
+            readonly_mcp: matches!(request.isolation, IsolationScope::Bot)
+                .then(|| request.readonly_mcp.clone().map(Box::new))
+                .flatten(),
         };
 
         let mut env = request.account_env.env.clone();

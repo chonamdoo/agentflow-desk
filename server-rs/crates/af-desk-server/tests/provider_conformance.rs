@@ -413,6 +413,7 @@ async fn every_provider_injects_default_and_project_instructions() {
             isolation: IsolationScope::Session,
             account_env: &env,
             routing: None,
+            readonly_mcp: None,
         });
         assert_instructions_delivered(provider, &first, false, DEFAULT_AGENTFLOW_INSTRUCTIONS_MD.trim());
         assert_instructions_delivered(provider, &first, false, proj_rule);
@@ -428,6 +429,7 @@ async fn every_provider_injects_default_and_project_instructions() {
             isolation: IsolationScope::Session,
             account_env: &env,
             routing: None,
+            readonly_mcp: None,
         });
         assert_instructions_delivered(provider, &resume, true, proj_rule);
     }
@@ -691,6 +693,7 @@ fn permission_matrix_matches_adr_0012_option1() {
                 isolation: IsolationScope::Session,
                 account_env: &env,
                 routing: None,
+                readonly_mcp: None,
             });
             assert_provider_permission_flags(
                 provider,
@@ -714,6 +717,7 @@ fn permission_matrix_matches_adr_0012_option1() {
             isolation: IsolationScope::Bot,
             account_env: &env,
             routing: None,
+            readonly_mcp: None,
         });
         assert_provider_permission_flags(
             provider,
@@ -745,6 +749,7 @@ fn permission_matrix_matches_adr_0012_option1() {
             isolation: IsolationScope::Bot,
             account_env: &env,
             routing: None,
+            readonly_mcp: None,
         });
         assert_provider_permission_flags(
             provider,
@@ -800,6 +805,7 @@ fn unattended_non_full_never_prompts() {
                 isolation: IsolationScope::Session,
                 account_env: &env,
                 routing: None,
+                readonly_mcp: None,
             });
             let spec = transport.spawn_spec();
             match provider {

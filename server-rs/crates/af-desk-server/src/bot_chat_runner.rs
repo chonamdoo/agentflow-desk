@@ -793,10 +793,21 @@ pub enum BotChatOrigin {
     },
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 struct BotTurnModelOverride {
     selection: Option<ChatTurnModel>,
     effort: Option<String>,
+    readonly_mcp_budget: crate::readonly_brief_mcp::TurnReadOnlyCallBudget,
+}
+
+impl Default for BotTurnModelOverride {
+    fn default() -> Self {
+        Self {
+            selection: None,
+            effort: None,
+            readonly_mcp_budget: crate::readonly_brief_mcp::TurnReadOnlyCallBudget::default_budget(),
+        }
+    }
 }
 
 pub struct BotChatTurn {
@@ -814,6 +825,7 @@ pub struct BotChatTurn {
     trace: InvocationTrace,
     origin: BotChatOrigin,
     ticket: Option<TurnTicket>,
+    readonly_mcp_budget: crate::readonly_brief_mcp::TurnReadOnlyCallBudget,
 }
 
 impl BotChatTurn {
@@ -836,6 +848,13 @@ impl BotChatTurn {
         self.ticket.as_ref()
     }
 
+    /// Returns all ground-truth `afdesk_ro` tool calls observed across every pass of this turn.
+    pub fn readonly_mcp_audit_snapshot(
+        &self,
+    ) -> Vec<crate::readonly_brief_mcp::ReadOnlyMcpCallRecord> {
+        self.readonly_mcp_budget.audit_snapshot()
+    }
+
     fn clone_for_subagent(&self) -> Self {
         Self {
             model_selection: self.model_selection.clone(),
@@ -852,6 +871,7 @@ impl BotChatTurn {
             trace: self.trace.clone(),
             origin: self.origin.clone(),
             ticket: None,
+            readonly_mcp_budget: self.readonly_mcp_budget.clone(),
         }
     }
 }
@@ -946,6 +966,7 @@ pub fn prepare_bot_chat_turn_with_registry(
         trace,
         origin,
         ticket: Some(ticket),
+        readonly_mcp_budget: crate::readonly_brief_mcp::TurnReadOnlyCallBudget::default_budget(),
     };
     Ok((result, Some(turn)))
 }
@@ -1625,6 +1646,7 @@ struct PendingTurnUsageState {
 
 struct BotCliTurn {
     db: Arc<DeskDb>,
+    bot_id: String,
     cli: ProviderCli,
     provider: String,
     account_id: Option<String>,
@@ -1642,6 +1664,7 @@ struct BotCliTurn {
     usage_attribution: BotUsageAttribution,
     subagent_pending: Option<SubagentPendingRegistry>,
     pending_usage: std::sync::Mutex<Option<PendingTurnUsageState>>,
+    readonly_mcp_budget: crate::readonly_brief_mcp::TurnReadOnlyCallBudget,
 }
 
 impl Drop for BotCliTurn {
@@ -1699,6 +1722,7 @@ pub fn try_build_bot_pass_invocation(
             isolation: IsolationScope::Bot,
             account_env: &account_env,
             routing: None,
+            readonly_mcp: None,
         });
         return Ok(match transport {
             TurnTransport::OneShotCli { spawn, .. } => CliInvocation {
@@ -1975,6 +1999,7 @@ struct BotCliSpec<'a> {
     skill_events: Vec<Value>,
     trace: InvocationTrace,
     usage_attribution: BotUsageAttribution,
+    readonly_mcp_budget: crate::readonly_brief_mcp::TurnReadOnlyCallBudget,
 }
 
 impl BotCliTurn {
@@ -2029,8 +2054,10 @@ impl BotCliTurn {
         };
         let project_dir = (spec.cwd != runtime.data_dir.as_path()).then_some(spec.cwd);
         let shared_instructions = EffectiveInstructions::load(&runtime.data_dir, project_dir);
+        let bot_id = spec.bot["botId"].as_str().unwrap_or_default().to_string();
         Ok(Self {
             db: Arc::clone(&runtime.db),
+            bot_id,
             cli,
             provider: spec.provider,
             account_id: spec.account_id,
@@ -2048,6 +2075,7 @@ impl BotCliTurn {
             usage_attribution: spec.usage_attribution,
             subagent_pending: None,
             pending_usage: std::sync::Mutex::new(None),
+            readonly_mcp_budget: spec.readonly_mcp_budget,
         })
     }
 
@@ -2064,6 +2092,7 @@ impl BotCliTurn {
         let bot_id_for_db = bot_id.clone();
         let selection = model_override.selection;
         let effort_override = model_override.effort;
+        let readonly_mcp_budget = model_override.readonly_mcp_budget;
         let explicit_subscription = selection.is_some();
         let (provider, model, account_id, effort, instructions, skill_events) =
             run_db(&runtime.db, move |db| {
@@ -2110,6 +2139,7 @@ impl BotCliTurn {
                 skill_events,
                 trace,
                 usage_attribution,
+                readonly_mcp_budget,
             },
         )
         .await
@@ -2143,6 +2173,7 @@ impl BotCliTurn {
             BotTurnModelOverride {
                 selection: turn.model_selection.clone(),
                 effort: turn.effort_override.clone(),
+                readonly_mcp_budget: turn.readonly_mcp_budget.clone(),
             },
         )
         .await
@@ -2163,6 +2194,7 @@ impl BotCliTurn {
             BotTurnModelOverride {
                 selection: turn.model_selection.clone(),
                 effort: turn.effort_override.clone(),
+                readonly_mcp_budget: turn.readonly_mcp_budget.clone(),
             },
         )
         .await
@@ -2298,57 +2330,71 @@ impl BotCliTurn {
                 }
             }
         }
-        let exec_transport = if let Ok(provider) = SupportedProvider::from_id(&self.provider) {
-            let transport = provider
-                .launch(&TurnRequest {
-                    prompt: pass.prompt,
-                    resume_token: pass.resume_token,
-                    model: self.model.as_deref(),
-                    effort: self.effort.as_deref(),
-                    instructions: instructions.as_ref(),
-                    handoff_context: self.context.as_deref(),
-                    permission: ResolvedPermission::for_bot(tool_profile),
-                    isolation: IsolationScope::Bot,
-                    account_env: &account_env,
-                    routing,
-                })
-                .with_trace(&self.trace);
-            BotPassTransport::Official(transport)
-        } else if let Some(legacy) = LegacySubagentHarness::from_id(&self.provider) {
-            let mut spawn = legacy_readonly_subagent_invocation(
-                legacy,
-                pass.prompt,
-                None,
-                self.model.as_deref(),
-                instructions.as_deref(),
-                self.context.as_deref(),
-                tool_profile,
-            );
-            spawn.env.extend(account_env.env);
-            spawn.env_remove.extend(account_env.env_remove);
-            spawn.env.insert(
-                "AFDESK_INVOCATION_ID".to_string(),
-                self.trace.invocation_id.clone(),
-            );
-            if let Some(parent_id) = self.trace.parent_invocation_id.as_deref() {
-                spawn.env.insert(
-                    "AFDESK_PARENT_INVOCATION_ID".to_string(),
-                    parent_id.to_string(),
+        let (exec_transport, readonly_mcp_session) =
+            if let Ok(provider) = SupportedProvider::from_id(&self.provider) {
+                let session =
+                    crate::readonly_brief_mcp::maybe_start_readonly_brief_mcp_for_bot_with_budget(
+                        Arc::clone(&self.db),
+                        cancel_ctx.runtime.data_dir.clone(),
+                        &self.bot_id,
+                        provider,
+                        Some(self.readonly_mcp_budget.clone()),
+                    )
+                    .await;
+                let transport = provider
+                    .launch(&TurnRequest {
+                        prompt: pass.prompt,
+                        resume_token: pass.resume_token,
+                        model: self.model.as_deref(),
+                        effort: self.effort.as_deref(),
+                        instructions: instructions.as_ref(),
+                        handoff_context: self.context.as_deref(),
+                        permission: ResolvedPermission::for_bot(tool_profile),
+                        isolation: IsolationScope::Bot,
+                        account_env: &account_env,
+                        routing,
+                        readonly_mcp: session.as_ref().map(|item| item.attachment.clone()),
+                    })
+                    .with_trace(&self.trace);
+                (BotPassTransport::Official(transport), session)
+            } else if let Some(legacy) = LegacySubagentHarness::from_id(&self.provider) {
+                let mut spawn = legacy_readonly_subagent_invocation(
+                    legacy,
+                    pass.prompt,
+                    None,
+                    self.model.as_deref(),
+                    instructions.as_deref(),
+                    self.context.as_deref(),
+                    tool_profile,
                 );
-            }
-            BotPassTransport::LegacyOneShot {
-                spawn,
-                harness: legacy,
-            }
-        } else {
-            return Err((
-                CliTurnError::new(
-                    "unsupported_provider",
-                    format!("지원하지 않는 프로바이더입니다: {}", self.provider),
-                ),
-                snapshot_evidence(&evidence_sink),
-            ));
-        };
+                spawn.env.extend(account_env.env);
+                spawn.env_remove.extend(account_env.env_remove);
+                spawn.env.insert(
+                    "AFDESK_INVOCATION_ID".to_string(),
+                    self.trace.invocation_id.clone(),
+                );
+                if let Some(parent_id) = self.trace.parent_invocation_id.as_deref() {
+                    spawn.env.insert(
+                        "AFDESK_PARENT_INVOCATION_ID".to_string(),
+                        parent_id.to_string(),
+                    );
+                }
+                (
+                    BotPassTransport::LegacyOneShot {
+                        spawn,
+                        harness: legacy,
+                    },
+                    None,
+                )
+            } else {
+                return Err((
+                    CliTurnError::new(
+                        "unsupported_provider",
+                        format!("지원하지 않는 프로바이더입니다: {}", self.provider),
+                    ),
+                    snapshot_evidence(&evidence_sink),
+                ));
+            };
         if let Err(err) = check_bots_active(
             cancel_ctx.runtime,
             cancel_ctx.estop_epoch,
@@ -2448,6 +2494,9 @@ impl BotCliTurn {
                 result = &mut cli_fut => BotPassOutcome::Finished(result),
             }
         };
+        if let Some(session) = readonly_mcp_session {
+            session.server.close_and_record_evidence(&evidence_sink);
+        }
         if let Ok(mut guard) = self.pending_usage.lock() {
             *guard = None;
         }
@@ -2719,7 +2768,10 @@ async fn run_delegated_bot_turn(
         None,
         trace.clone(),
         &BotChatOrigin::Direct,
-        BotTurnModelOverride::default(),
+        BotTurnModelOverride {
+            readonly_mcp_budget: host_turn.readonly_mcp_budget.clone(),
+            ..BotTurnModelOverride::default()
+        },
     )
     .await?;
     let mut delegated_events = Vec::new();
@@ -3830,6 +3882,7 @@ async fn resolve_cli_for_slot(
             skill_events: shared.skill_events,
             trace,
             usage_attribution,
+            readonly_mcp_budget: turn.readonly_mcp_budget.clone(),
         },
     )
     .await
@@ -5171,6 +5224,14 @@ pub(crate) async fn execute_bot_turn_with_semaphore(
             ticket.mark_terminal_committed();
         }
     }
+    let readonly_audit = turn.readonly_mcp_audit_snapshot();
+    crate::readonly_brief_mcp::persist_readonly_brief_turn_audit(
+        &runtime.data_dir,
+        "bot_chat",
+        turn.base_turn_id(),
+        turn.bot_id(),
+        &readonly_audit,
+    );
     if let Some(ticket) = turn.ticket.as_ref() {
         ticket.release_queue_slot();
     }
@@ -6001,6 +6062,7 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
             trace: InvocationTrace::root(),
             origin: BotChatOrigin::Direct,
             ticket: None,
+            readonly_mcp_budget: crate::readonly_brief_mcp::TurnReadOnlyCallBudget::default_budget(),
         };
         let target = find_direct_delegation_target(
             &turn,

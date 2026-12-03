@@ -1102,6 +1102,7 @@ struct RoomCliRunParams<'a> {
     phase: &'a str,
     label: &'a str,
     estop_epoch: i64,
+    readonly_mcp_budget: &'a crate::readonly_brief_mcp::TurnReadOnlyCallBudget,
 }
 
 async fn persist_room_pass_usage(
@@ -1191,6 +1192,15 @@ async fn run_room_cli_pass(
         env: params.agy_env.cloned().unwrap_or_default(),
         env_remove: Vec::new(),
     };
+    let readonly_mcp_session =
+        crate::readonly_brief_mcp::maybe_start_readonly_brief_mcp_for_bot_with_budget(
+            Arc::clone(&params.runtime.db),
+            params.runtime.data_dir.clone(),
+            params.bot_id,
+            params.provider,
+            Some(params.readonly_mcp_budget.clone()),
+        )
+        .await;
     let transport = params.provider.launch(&TurnRequest {
         prompt: params.prompt,
         resume_token: None,
@@ -1202,6 +1212,9 @@ async fn run_room_cli_pass(
         isolation: IsolationScope::Bot,
         account_env: &account_env,
         routing: params.routing.cloned(),
+        readonly_mcp: readonly_mcp_session
+            .as_ref()
+            .map(|session| session.attachment.clone()),
     });
     let is_acp = transport.is_acp();
     let provider_id = params.provider.id();
@@ -1293,6 +1306,9 @@ async fn run_room_cli_pass(
             output = &mut cli_fut => RoomPassOutcome::Finished(Box::new(output)),
         }
     };
+    if let Some(session) = readonly_mcp_session {
+        session.server.close();
+    }
 
     match pass_outcome {
         RoomPassOutcome::Cancelled => {
@@ -1496,22 +1512,77 @@ async fn execute_single_room_bot_cli(
     );
     let shared_instructions =
         EffectiveInstructions::load(&runtime.data_dir, project_dir.as_deref());
+    let readonly_mcp_budget =
+        crate::readonly_brief_mcp::TurnReadOnlyCallBudget::default_budget();
+    let room_turn_id = format!("room:{}:{}:hop{}", snapshot.room_id, run_id, hop_number);
+    let outcome = async {
+        if !is_deep_drill_bot(bot) {
+            let role_prompt = build_room_role_prompt(&RoomRolePromptParams {
+                bot,
+                instructions: instructions.as_deref(),
+                shared_instructions: None,
+                snapshot,
+                active_members,
+                bots_by_id,
+                mode_contract,
+                tools_guidance,
+            });
+            let turn_instructions = TurnInstructions::compose(Some(role_prompt), shared_instructions);
+            let prompt_with_budget = append_room_hop_budget_notice(turn_prompt, remaining_hops);
+            let label = format!("{display_name} 응답 생성 중…");
+            return match run_room_cli_pass(
+                &RoomCliRunParams {
+                    runtime,
+                    snapshot,
+                    run_id,
+                    cli: &cli,
+                    provider,
+                    account_id: account_id.as_deref(),
+                    model: model.as_deref(),
+                    agy_env: agy_env.as_ref(),
+                    bot_id: &bot_id,
+                    display_name: &display_name,
+                    prompt: &prompt_with_budget,
+                    instructions: &turn_instructions,
+                    transcript_context: transcript_context.as_deref(),
+                    tool_profile,
+                    routing: routing.as_ref(),
+                    hop_number,
+                    effective_max_hops,
+                    phase: "running",
+                    label: &label,
+                    estop_epoch,
+                    readonly_mcp_budget: &readonly_mcp_budget,
+                },
+                cancel_rx,
+            )
+            .await
+            {
+                TurnExecutionResult::Succeeded(mut out) => {
+                    let mut combined_events = skill_events;
+                    merge_activity_events(&mut combined_events, &out.tool_events);
+                    out.tool_events = combined_events;
+                    TurnExecutionResult::Succeeded(out)
+                }
+                other => other,
+            };
+        }
 
-    if !is_deep_drill_bot(bot) {
-        let role_prompt = build_room_role_prompt(&RoomRolePromptParams {
-            bot,
-            instructions: instructions.as_deref(),
-            shared_instructions: None,
-            snapshot,
-            active_members,
-            bots_by_id,
-            mode_contract,
-            tools_guidance,
-        });
-        let turn_instructions = TurnInstructions::compose(Some(role_prompt), shared_instructions);
-        let prompt_with_budget = append_room_hop_budget_notice(turn_prompt, remaining_hops);
-        let label = format!("{display_name} 응답 생성 중…");
-        return match run_room_cli_pass(
+        let role = bot["role"].as_str().unwrap_or("assistant");
+        let identity = build_bot_identity_prompt(&display_name, role);
+        let pass1_instructions = instructions
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let pass1_turn_instructions = TurnInstructions::compose(
+            Some(build_deep_drill_pass1_role_prompt(
+                &identity,
+                pass1_instructions,
+            )),
+            shared_instructions.clone(),
+        );
+        let pass1_label = bot_progress_label(&display_name, "pass1");
+        let pass1_output = match run_room_cli_pass(
             &RoomCliRunParams {
                 runtime,
                 snapshot,
@@ -1523,16 +1594,84 @@ async fn execute_single_room_bot_cli(
                 agy_env: agy_env.as_ref(),
                 bot_id: &bot_id,
                 display_name: &display_name,
-                prompt: &prompt_with_budget,
-                instructions: &turn_instructions,
+                prompt: turn_prompt,
+                instructions: &pass1_turn_instructions,
+                transcript_context: transcript_context.as_deref(),
+                tool_profile: ToolProfile::NoTools,
+                routing: None,
+                hop_number,
+                effective_max_hops,
+                phase: "pass1",
+                label: &pass1_label,
+                estop_epoch,
+                readonly_mcp_budget: &readonly_mcp_budget,
+            },
+            cancel_rx,
+        )
+        .await
+        {
+            TurnExecutionResult::Succeeded(out) => out,
+            other => return other,
+        };
+
+        if cancel_rx.try_recv().is_ok() {
+            return TurnExecutionResult::Cancelled;
+        }
+        if let Err(stop) = check_room_run_allowed(
+            runtime,
+            &snapshot.room_id,
+            snapshot.active_chain_id.as_deref(),
+            &bot_id,
+            estop_epoch,
+        )
+        .await
+        {
+            return TurnExecutionResult::Stopped(stop);
+        }
+
+        let extracted = strip_rewritten_prompt_tags(&extract_rewritten_prompt(&pass1_output.raw_text));
+        let pass2_prompt = if extracted.is_empty() {
+            turn_prompt.to_string()
+        } else {
+            redact_room_response(&extracted)
+        };
+        let pass2_role_prompt = build_room_role_prompt(&RoomRolePromptParams {
+            bot,
+            instructions: None,
+            shared_instructions: None,
+            snapshot,
+            active_members,
+            bots_by_id,
+            mode_contract,
+            tools_guidance,
+        });
+        let pass2_turn_instructions =
+            TurnInstructions::compose(Some(pass2_role_prompt), shared_instructions);
+        let pass2_prompt_with_budget = append_room_hop_budget_notice(&pass2_prompt, remaining_hops);
+        let pass2_label = bot_progress_label(&display_name, "pass2");
+        match run_room_cli_pass(
+            &RoomCliRunParams {
+                runtime,
+                snapshot,
+                run_id,
+                cli: &cli,
+                provider,
+                account_id: account_id.as_deref(),
+                model: model.as_deref(),
+                agy_env: agy_env.as_ref(),
+                bot_id: &bot_id,
+                display_name: &display_name,
+                prompt: &pass2_prompt_with_budget,
+                instructions: &pass2_turn_instructions,
                 transcript_context: transcript_context.as_deref(),
                 tool_profile,
                 routing: routing.as_ref(),
                 hop_number,
                 effective_max_hops,
-                phase: "running",
-                label: &label,
+                phase: "pass2",
+                label: &pass2_label,
                 estop_epoch,
+                readonly_mcp_budget: &readonly_mcp_budget,
             },
             cancel_rx,
         )
@@ -1540,140 +1679,34 @@ async fn execute_single_room_bot_cli(
         {
             TurnExecutionResult::Succeeded(mut out) => {
                 let mut combined_events = skill_events;
+                merge_activity_events(&mut combined_events, &pass1_output.tool_events);
                 merge_activity_events(&mut combined_events, &out.tool_events);
                 out.tool_events = combined_events;
+                out.tokens_used = out.tokens_used.saturating_add(pass1_output.tokens_used);
+                if SupportedProvider::from_id(&out.provider)
+                    .is_ok_and(|p| p.descriptor().capabilities.bot_routing != BotRouting::DeskMcpTools)
+                {
+                    out.raw_text = strip_rewritten_prompt_tags(&out.raw_text);
+                }
                 TurnExecutionResult::Succeeded(out)
             }
-            other => other,
-        };
-    }
-
-    let role = bot["role"].as_str().unwrap_or("assistant");
-    let identity = build_bot_identity_prompt(&display_name, role);
-    let pass1_instructions = instructions
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    let pass1_turn_instructions = TurnInstructions::compose(
-        Some(build_deep_drill_pass1_role_prompt(
-            &identity,
-            pass1_instructions,
-        )),
-        shared_instructions.clone(),
-    );
-    let pass1_label = bot_progress_label(&display_name, "pass1");
-    let pass1_output = match run_room_cli_pass(
-        &RoomCliRunParams {
-            runtime,
-            snapshot,
-            run_id,
-            cli: &cli,
-            provider,
-            account_id: account_id.as_deref(),
-            model: model.as_deref(),
-            agy_env: agy_env.as_ref(),
-            bot_id: &bot_id,
-            display_name: &display_name,
-            prompt: turn_prompt,
-            instructions: &pass1_turn_instructions,
-            transcript_context: transcript_context.as_deref(),
-            tool_profile: ToolProfile::NoTools,
-            routing: None,
-            hop_number,
-            effective_max_hops,
-            phase: "pass1",
-            label: &pass1_label,
-            estop_epoch,
-        },
-        cancel_rx,
-    )
-    .await
-    {
-        TurnExecutionResult::Succeeded(out) => out,
-        other => return other,
-    };
-
-    if cancel_rx.try_recv().is_ok() {
-        return TurnExecutionResult::Cancelled;
-    }
-    if let Err(stop) = check_room_run_allowed(
-        runtime,
-        &snapshot.room_id,
-        snapshot.active_chain_id.as_deref(),
-        &bot_id,
-        estop_epoch,
-    )
-    .await
-    {
-        return TurnExecutionResult::Stopped(stop);
-    }
-
-    let extracted = strip_rewritten_prompt_tags(&extract_rewritten_prompt(&pass1_output.raw_text));
-    let pass2_prompt = if extracted.is_empty() {
-        turn_prompt.to_string()
-    } else {
-        redact_room_response(&extracted)
-    };
-    let pass2_role_prompt = build_room_role_prompt(&RoomRolePromptParams {
-        bot,
-        instructions: None,
-        shared_instructions: None,
-        snapshot,
-        active_members,
-        bots_by_id,
-        mode_contract,
-        tools_guidance,
-    });
-    let pass2_turn_instructions =
-        TurnInstructions::compose(Some(pass2_role_prompt), shared_instructions);
-    let pass2_prompt_with_budget = append_room_hop_budget_notice(&pass2_prompt, remaining_hops);
-    let pass2_label = bot_progress_label(&display_name, "pass2");
-    match run_room_cli_pass(
-        &RoomCliRunParams {
-            runtime,
-            snapshot,
-            run_id,
-            cli: &cli,
-            provider,
-            account_id: account_id.as_deref(),
-            model: model.as_deref(),
-            agy_env: agy_env.as_ref(),
-            bot_id: &bot_id,
-            display_name: &display_name,
-            prompt: &pass2_prompt_with_budget,
-            instructions: &pass2_turn_instructions,
-            transcript_context: transcript_context.as_deref(),
-            tool_profile,
-            routing: routing.as_ref(),
-            hop_number,
-            effective_max_hops,
-            phase: "pass2",
-            label: &pass2_label,
-            estop_epoch,
-        },
-        cancel_rx,
-    )
-    .await
-    {
-        TurnExecutionResult::Succeeded(mut out) => {
-            let mut combined_events = skill_events;
-            merge_activity_events(&mut combined_events, &pass1_output.tool_events);
-            merge_activity_events(&mut combined_events, &out.tool_events);
-            out.tool_events = combined_events;
-            out.tokens_used = out.tokens_used.saturating_add(pass1_output.tokens_used);
-            if SupportedProvider::from_id(&out.provider)
-                .is_ok_and(|p| p.descriptor().capabilities.bot_routing != BotRouting::DeskMcpTools)
-            {
-                out.raw_text = strip_rewritten_prompt_tags(&out.raw_text);
+            TurnExecutionResult::Failed(mut fail) => {
+                fail.tokens_used = fail.tokens_used.saturating_add(pass1_output.tokens_used);
+                TurnExecutionResult::Failed(fail)
             }
-            TurnExecutionResult::Succeeded(out)
+            other => other,
         }
-        TurnExecutionResult::Failed(mut fail) => {
-            fail.tokens_used = fail.tokens_used.saturating_add(pass1_output.tokens_used);
-            TurnExecutionResult::Failed(fail)
-        }
-        other => other,
     }
+    .await;
+    let readonly_audit = readonly_mcp_budget.audit_snapshot();
+    crate::readonly_brief_mcp::persist_readonly_brief_turn_audit(
+        &runtime.data_dir,
+        "room",
+        &room_turn_id,
+        &bot_id,
+        &readonly_audit,
+    );
+    outcome
 }
 
 fn db_err_to_cli(err: DbError) -> CliTurnError {

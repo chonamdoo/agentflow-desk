@@ -225,6 +225,40 @@ impl TurnLauncher for ClaudeAdapter {
                         .iter()
                         .map(|arg| (*arg).to_string()),
                 );
+                if let Some(ro) = &request.readonly_mcp
+                    && let Some(config_path) = &ro.mcp_config_path
+                {
+                    args.push("--mcp-config".to_string());
+                    args.push(config_path.display().to_string());
+                    let mcp_tools: Vec<String> = ro
+                        .allowed_tool_names
+                        .iter()
+                        .map(|tool| format!("mcp__{}__{tool}", ro.server_name))
+                        .collect();
+                    if !mcp_tools.is_empty() {
+                        let joined = mcp_tools.join(",");
+                        if let Some(idx) = args.iter().position(|arg| arg == "--allowedTools")
+                            && idx + 1 < args.len()
+                        {
+                            if args[idx + 1].is_empty() {
+                                args[idx + 1] = joined;
+                            } else {
+                                args[idx + 1].push(',');
+                                args[idx + 1].push_str(&joined);
+                            }
+                        } else {
+                            args.push("--allowedTools".to_string());
+                            args.push(joined);
+                        }
+                    }
+                    let has_mode = args.iter().any(|arg| {
+                        arg == "--permission-mode" || arg.starts_with("--permission-mode=")
+                    });
+                    if !has_mode {
+                        args.push("--permission-mode".to_string());
+                        args.push("dontAsk".to_string());
+                    }
+                }
             }
         }
 

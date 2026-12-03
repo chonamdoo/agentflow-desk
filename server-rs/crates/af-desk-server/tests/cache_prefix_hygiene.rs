@@ -47,6 +47,7 @@ fn claude_launch_args(prompt: &str, instructions: &TurnInstructions, resume: Opt
         isolation: IsolationScope::Bot,
         account_env: &env,
         routing: None,
+        readonly_mcp: None,
     });
     match transport {
         TurnTransport::OneShotCli { spawn, .. } => spawn.args,
