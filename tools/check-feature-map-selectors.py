@@ -143,7 +143,15 @@ def is_http_dispatch_file(rel: str) -> bool:
     if rel in ("routes_wave0.rs", "skills_sync.rs", "qa_browser/routes.rs"):
         return True
     return rel.startswith(
-        ("routes_batch1/", "routes_batch2/", "routes_batch3/", "routes_batch4/")
+        (
+            "routes_batch1/",
+            "routes_batch2/",
+            "routes_batch3/",
+            "routes_batch4/",
+            "features/read_api/",
+            "features/af_cli/",
+            "features/realtime/",
+        )
     )
 
 
@@ -183,7 +191,15 @@ def collect_api_routes(repo_root: Path) -> set[str]:
                     found.add("/api/qa/" + "/".join(segs))
             continue
 
-        if rel.startswith(("routes_batch1/", "routes_batch2/", "routes_batch3/")):
+        if rel.startswith(
+            (
+                "routes_batch1/",
+                "routes_batch2/",
+                "routes_batch3/",
+                "features/read_api/",
+                "features/af_cli/",
+            )
+        ):
             for sub in BATCH_PATH_EQ_RE.findall(prod):
                 route = normalize_api_subpath(sub)
                 if route is not None:

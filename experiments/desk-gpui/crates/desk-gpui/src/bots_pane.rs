@@ -56,7 +56,7 @@ use crate::model_picker::{
     normalize_selection, render_model_picker_anchored_overlay, render_model_picker_fallback_overlay,
     render_model_picker_popover, render_model_picker_trigger,
 };
-use crate::qa_state::{
+use crate::features::qa::state::{
     OverallQaVerdict, QaSessionCapability, attempt_reason_code, blocked_reason_info,
     can_approve_qa_request, can_discard_qa, compute_qa_overall_verdict,
     latest_attempt_for_platform,

@@ -1,7 +1,7 @@
-pub mod mcp_endpoint;
-pub mod runner_hub;
-pub mod sse_streams;
-pub mod ws_hub;
+pub use crate::features::realtime::mcp_endpoint;
+pub use crate::features::realtime::runner_hub;
+pub use crate::features::realtime::sse_streams;
+pub use crate::features::realtime::ws_hub;
 
 use std::future::Future;
 use std::path::Path;

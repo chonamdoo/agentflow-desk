@@ -19,8 +19,8 @@ use gpui::{
 
 use crate::composer::{ComposerBuffer, CursorBlink};
 use crate::icons::{IconName, icon_svg};
-use crate::qa_browser_backend::BrowserUpdate;
-use crate::qa_browser_panel::{BrowserRequestHandler, QaBrowserPanel};
+use crate::features::qa::browser_backend::BrowserUpdate;
+use crate::features::qa::browser_panel::{BrowserRequestHandler, QaBrowserPanel};
 use crate::theme::{
     MONO_FONT_FAMILY, ThemeMode, ThemePalette, danger_pill_colors, panel_border,
     primary_action_style, radius, type_scale,

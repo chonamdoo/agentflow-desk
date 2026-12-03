@@ -1,9 +1,9 @@
-pub mod inbox_search;
-pub mod projects;
-pub mod sessions;
-pub mod snapshot;
-pub mod system_fs;
-pub mod usage;
+pub use crate::features::read_api::inbox_search;
+pub use crate::features::read_api::projects;
+pub use crate::features::read_api::sessions;
+pub use crate::features::read_api::snapshot;
+pub use crate::features::read_api::system_fs;
+pub use crate::features::read_api::usage;
 
 use std::collections::BTreeMap;
 use std::fs;

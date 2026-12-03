@@ -15,7 +15,7 @@ use crate::bot_avatars::{
 };
 use crate::composer::{ComposerBuffer, CursorBlink};
 use crate::icons::{IconName, icon_svg};
-use crate::qa_state::OverallQaVerdict;
+use crate::features::qa::state::OverallQaVerdict;
 use crate::theme::{
     StatusBadgeSpec, StatusTone, ThemeMode, ThemePalette, badge_for_card_state,
     badge_for_session_status, danger_pill_colors, kbd_chip, radius,
