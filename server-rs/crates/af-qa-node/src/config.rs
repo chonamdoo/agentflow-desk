@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
-use url::Url;
+use url::{Host, Url};
 use uuid::Uuid;
 
 #[cfg(unix)]
@@ -100,7 +100,24 @@ pub fn default_journal_dir(config_path: &Path) -> PathBuf {
         .join("journal")
 }
 
+fn is_loopback_host(host: &Host<&str>) -> bool {
+    match host {
+        Host::Ipv4(v4) => v4.is_loopback(),
+        Host::Ipv6(v6) => v6.is_loopback(),
+        Host::Domain(dom) => dom.trim_end_matches('.').eq_ignore_ascii_case("localhost"),
+    }
+}
+
+pub fn contains_forbidden_control_chars(raw: &str) -> bool {
+    raw.bytes().any(|b| matches!(b, b'\r' | b'\n' | b'\0'))
+}
+
 pub fn validate_desk_url(raw: &str) -> Result<String, ConfigError> {
+    if contains_forbidden_control_chars(raw) {
+        return Err(ConfigError::InvalidUrl(
+            "url must not contain control characters".to_string(),
+        ));
+    }
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err(ConfigError::InvalidUrl("url must not be empty".to_string()));
@@ -111,8 +128,14 @@ pub fn validate_desk_url(raw: &str) -> Result<String, ConfigError> {
             "only http and https schemes are supported".to_string(),
         ));
     }
-    if parsed.host_str().is_none() {
+    let Some(host) = parsed.host() else {
         return Err(ConfigError::InvalidUrl("url missing host".to_string()));
+    };
+    if parsed.scheme() == "http" && !is_loopback_host(&host) {
+        return Err(ConfigError::InvalidUrl(
+            "plaintext http:// is only allowed for loopback hosts; use https:// for remote hosts"
+                .to_string(),
+        ));
     }
     if !parsed.username().is_empty() || parsed.password().is_some() {
         return Err(ConfigError::InvalidUrl(
@@ -124,6 +147,11 @@ pub fn validate_desk_url(raw: &str) -> Result<String, ConfigError> {
 }
 
 pub fn validate_node_id(raw: &str) -> Result<String, ConfigError> {
+    if contains_forbidden_control_chars(raw) {
+        return Err(ConfigError::InvalidNodeId(
+            "node id contains control characters".to_string(),
+        ));
+    }
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.len() > 64 {
         return Err(ConfigError::InvalidNodeId(
@@ -181,18 +209,21 @@ pub fn sanitize_secret_text(text: &str, secrets: &[&str]) -> String {
 pub fn save_config_atomic(path: &Path, config: &NodeConfig) -> Result<(), ConfigError> {
     validate_desk_url(&config.url)?;
     validate_node_id(&config.node_id)?;
-    if config.bearer_token.trim().is_empty() {
+    if config.bearer_token.trim().is_empty()
+        || contains_forbidden_control_chars(&config.bearer_token)
+    {
         return Err(ConfigError::InvalidConfig(
-            "bearer token must not be empty".to_string(),
+            "bearer token is empty or contains invalid characters".to_string(),
         ));
     }
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
+    let parent_existed = parent.exists();
     fs::create_dir_all(parent).map_err(|err| ConfigError::Io(err.to_string()))?;
     #[cfg(unix)]
-    {
+    if !parent_existed {
         let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
     }
 
@@ -250,9 +281,11 @@ pub fn load_config(path: &Path) -> Result<NodeConfig, ConfigError> {
     })?;
     validate_desk_url(&parsed.url)?;
     validate_node_id(&parsed.node_id)?;
-    if parsed.bearer_token.trim().is_empty() {
+    if parsed.bearer_token.trim().is_empty()
+        || contains_forbidden_control_chars(&parsed.bearer_token)
+    {
         return Err(ConfigError::InvalidConfig(
-            "config missing bearer token".to_string(),
+            "config bearer token is missing or invalid".to_string(),
         ));
     }
     Ok(parsed)

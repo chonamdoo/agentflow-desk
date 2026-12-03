@@ -8,16 +8,21 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use af_qa_node::client::{ClaimedJob, ClientError, QaNodeClient};
-use af_qa_node::config::{NodeConfig, load_config, save_config_atomic};
+use af_qa_node::client::{
+    ClaimedJob, ClientError, QaNodeClient, ReportAttemptRequest, build_curl_config,
+    validate_content_type,
+};
+use af_qa_node::config::{NodeConfig, load_config, save_config_atomic, validate_desk_url};
 use af_qa_node::executor::{
     AppQaCliExecutor, ExecutionHandle, ExecutionOutput, ProducedArtifact, QaExecutor, QaJobContext,
-    QaVerdict, is_process_group_alive, map_closed_world_verdict, parse_app_qa_summary_v2,
+    QaVerdict, capture_process_identity, is_process_group_alive, map_closed_world_verdict,
+    parse_app_qa_summary_v2, validate_suite_id,
 };
 use af_qa_node::journal::{JobJournal, JournalEntry, JournalState};
 use af_qa_node::probe::{
-    DeviceProbeResult, FakeDeviceProbe, HygieneFinding, HygieneReport, ProbedDevice,
-    is_ssh_private_key_filename, parse_adb_devices_output, parse_simctl_booted_json,
+    DeviceProbe, DeviceProbeResult, FakeDeviceProbe, HygieneFinding, HygieneReport, ProbedDevice,
+    SystemDeviceProbe, check_ssh_dir_private_key_names, is_ssh_private_key_filename,
+    parse_adb_devices_output, parse_simctl_booted_json,
 };
 use af_qa_node::runner::{
     ArtifactUploadFailure, QaNodeRunner, RunOnceOutcome, RunOptions, RunnerError, run_status,
@@ -77,6 +82,13 @@ enum ArtifactMode {
     WrongDigest,
 }
 
+#[derive(Debug, Clone)]
+enum HeartbeatMode {
+    Ok,
+    CancelRequested,
+    StaleLease409,
+}
+
 struct MockDeskState {
     requests: Vec<RecordedRequest>,
     expected_pair_code: String,
@@ -84,7 +96,8 @@ struct MockDeskState {
     issued_session_id: String,
     pair_fail_status: Option<StatusCode>,
     claimed_jobs: VecDeque<ClaimedJob>,
-    cancel_on_heartbeat: bool,
+    heartbeat_mode: HeartbeatMode,
+    fail_cancel_ack_409: bool,
     artifact_mode: ArtifactMode,
     observed_pgid_alive_on_report: Option<(u32, bool)>,
     watch_pgid_on_report: Option<u32>,
@@ -99,7 +112,8 @@ impl MockDeskState {
             issued_session_id: "sess-qa-01".to_string(),
             pair_fail_status: None,
             claimed_jobs: VecDeque::new(),
-            cancel_on_heartbeat: false,
+            heartbeat_mode: HeartbeatMode::Ok,
+            fail_cancel_ack_409: false,
             artifact_mode: ArtifactMode::Ok,
             observed_pgid_alive_on_report: None,
             watch_pgid_on_report: None,
@@ -248,17 +262,49 @@ async fn handle_mock_request(
                 }),
             )
         } else if method == "POST" && path.ends_with("/heartbeat") {
-            (
-                StatusCode::OK,
-                json!({
-                    "ok": true,
-                    "state": "running",
-                    "cancelRequested": st.cancel_on_heartbeat,
-                    "leaseExpiresInMs": 60000
-                }),
-            )
+            match st.heartbeat_mode {
+                HeartbeatMode::Ok => (
+                    StatusCode::OK,
+                    json!({
+                        "ok": true,
+                        "state": "running",
+                        "cancelRequested": false,
+                        "leaseExpiresInMs": 60000
+                    }),
+                ),
+                HeartbeatMode::CancelRequested => (
+                    StatusCode::OK,
+                    json!({
+                        "ok": true,
+                        "state": "running",
+                        "cancelRequested": true,
+                        "leaseExpiresInMs": 60000
+                    }),
+                ),
+                HeartbeatMode::StaleLease409 => (
+                    StatusCode::CONFLICT,
+                    json!({
+                        "error": {
+                            "code": "stale_lease",
+                            "message": "Lease is invalid or expired"
+                        }
+                    }),
+                ),
+            }
         } else if method == "POST" && path.ends_with("/cancel-ack") {
-            (StatusCode::OK, json!({ "ok": true, "state": "cancelled" }))
+            if st.fail_cancel_ack_409 {
+                (
+                    StatusCode::CONFLICT,
+                    json!({
+                        "error": {
+                            "code": "stale_lease",
+                            "message": "Lease already cleared on cancel"
+                        }
+                    }),
+                )
+            } else {
+                (StatusCode::OK, json!({ "ok": true, "state": "cancelled" }))
+            }
         } else if method == "POST" && path.ends_with("/release") {
             (StatusCode::OK, json!({ "ok": true, "state": "queued" }))
         } else if method == "PUT" && path.contains("/artifacts/") {
@@ -400,7 +446,12 @@ impl QaExecutor for CountingExecutor {
     fn start(&self, _job: QaJobContext) -> ExecutionHandle {
         self.calls.fetch_add(1, Ordering::SeqCst);
         let out = self.output.clone();
-        ExecutionHandle::new(None, || Box::pin(async {}), Box::pin(async move { out }))
+        ExecutionHandle::new(
+            None,
+            None,
+            || Box::pin(async {}),
+            Box::pin(async move { out }),
+        )
     }
 }
 
@@ -627,6 +678,10 @@ async fn run_once_happy_path_sends_lease_id_and_verifies_artifacts_sha256() {
         paths[2],
         ("POST", "/api/qa-node/jobs/req-happy-1/android/1/started")
     );
+    assert_eq!(
+        st.requests[0].json()["simulators"][0]["udidOrAvd"],
+        "emulator-5554"
+    );
 
     let hb_count = st
         .requests
@@ -673,6 +728,7 @@ async fn run_once_happy_path_sends_lease_id_and_verifies_artifacts_sha256() {
             assert_eq!(body["appQaRunId"], "dq-req-happy-1-android-1");
             assert_eq!(body["tests"][0]["id"], "smoke.login");
             assert_eq!(body["tests"][0]["status"], "PASS");
+            assert!(body["resultSha256"].as_str().is_some());
         }
     }
     assert!(summary_put_ok, "summary.json artifact must be uploaded");
@@ -692,7 +748,7 @@ async fn server_cancel_during_heartbeat_kills_child_process_group_and_sends_canc
         let mut st = state.lock().expect("lock");
         st.claimed_jobs
             .push_back(make_claimed_job("req-cancel-1", "lease-cancel-77"));
-        st.cancel_on_heartbeat = true;
+        st.heartbeat_mode = HeartbeatMode::CancelRequested;
     }
     let (base_url, srv) = spawn_mock_desk(Arc::clone(&state)).await;
 
@@ -756,8 +812,88 @@ async fn server_cancel_during_heartbeat_kills_child_process_group_and_sends_canc
     let _ = fs::remove_dir_all(&root);
 }
 
+#[tokio::test]
+async fn real_server_cancel_409_stale_lease_aborts_kills_child_closes_journal_without_report() {
+    let root = temp_dir("stale409");
+    let secret_token = "cds_stale_409_token_1234";
+    let state = Arc::new(Mutex::new(MockDeskState::new(secret_token)));
+    {
+        let mut st = state.lock().expect("lock");
+        st.claimed_jobs
+            .push_back(make_claimed_job("req-stale-1", "lease-stale-409"));
+        st.heartbeat_mode = HeartbeatMode::StaleLease409;
+        st.fail_cancel_ack_409 = true;
+    }
+    let (base_url, srv) = spawn_mock_desk(Arc::clone(&state)).await;
+
+    let pid_file = root.join("child.pid");
+    let slow_script = root.join("slow-app-qa.sh");
+    let script = format!(
+        "#!/bin/sh\necho $$ > \"{}\"\nsleep 30 &\nwait\n",
+        pid_file.display()
+    );
+    write_executable_script(&slow_script, &script);
+
+    let cfg_path = root.join("config.json");
+    let cfg = make_config(&base_url, secret_token);
+    let mut opts = RunOptions::from_config_path(&cfg_path);
+    let jdir = opts.journal_dir.clone();
+    opts.once = true;
+    opts.heartbeat_interval = Duration::from_millis(60);
+
+    let runner = QaNodeRunner::new(
+        cfg,
+        Arc::new(make_android_probe()),
+        Arc::new(AppQaCliExecutor::new(&slow_script)),
+        opts,
+    )
+    .expect("create runner");
+
+    let outcome = tokio::time::timeout(Duration::from_secs(5), runner.run_once())
+        .await
+        .expect("409 stale_lease abort must complete promptly")
+        .expect("run_once must return Cancelled even when cancel-ack 409s");
+    assert_eq!(
+        outcome,
+        RunOnceOutcome::Cancelled {
+            request_id: "req-stale-1".to_string(),
+            platform: "android".to_string(),
+            attempt: 1,
+            lease_id: "lease-stale-409".to_string(),
+        }
+    );
+
+    if let Ok(pid_raw) = fs::read_to_string(&pid_file)
+        && let Ok(pgid) = pid_raw.trim().parse::<u32>()
+    {
+        assert!(
+            !is_process_group_alive(pgid),
+            "aborted child process group {pgid} must be dead"
+        );
+    }
+
+    let entries = JobJournal::new(jdir).list_entries().expect("list journal");
+    assert_eq!(entries.len(), 1);
+    assert_eq!(
+        entries[0].state,
+        JournalState::Completed {
+            lease_id: "lease-stale-409".to_string(),
+            outcome: "cancelled".to_string(),
+        }
+    );
+
+    let st = state.lock().expect("lock");
+    assert!(
+        !st.requests.iter().any(|r| r.path.ends_with("/report")),
+        "409 stale_lease cancel must never post report"
+    );
+
+    srv.abort();
+    let _ = fs::remove_dir_all(&root);
+}
+
 #[test]
-fn closed_world_verdict_mapping_rejects_malformed_and_non_pass_summaries() {
+fn closed_world_verdict_mapping_never_fabricates_binding_or_required_test_ids() {
     assert_eq!(map_closed_world_verdict("PASS"), QaVerdict::Pass);
     assert_eq!(map_closed_world_verdict("FAIL"), QaVerdict::Fail);
     assert_eq!(map_closed_world_verdict("SKIPPED"), QaVerdict::Blocked);
@@ -788,6 +924,18 @@ fn closed_world_verdict_mapping_rejects_malformed_and_non_pass_summaries() {
     let malformed = parse_app_qa_summary_v2("{not valid json", &job);
     assert_eq!(malformed.verdict, QaVerdict::Blocked);
     assert_eq!(malformed.code.as_deref(), Some("report_parse_error"));
+    assert!(malformed.built_commit_sha.is_none());
+    assert!(malformed.app_qa_run_id.is_none());
+
+    let missing_schema = parse_app_qa_summary_v2(
+        r#"{"qaStatus":"PASS","builtCommitSha":"deadbeef","artifactSha256":"a","installedSha256":"a","tests":[{"id":"t1","qaStatus":"PASS"}]}"#,
+        &job,
+    );
+    assert_eq!(missing_schema.verdict, QaVerdict::Blocked);
+    assert_eq!(
+        missing_schema.code.as_deref(),
+        Some("unsupported_summary_schema")
+    );
 
     let bad_schema = parse_app_qa_summary_v2(
         r#"{"$schema":"app-qa/summary/v1","qaStatus":"PASS","tests":[{"id":"t1","qaStatus":"PASS"}]}"#,
@@ -799,35 +947,82 @@ fn closed_world_verdict_mapping_rejects_malformed_and_non_pass_summaries() {
         Some("unsupported_summary_schema")
     );
 
+    let missing_binding = parse_app_qa_summary_v2(
+        r#"{"$schema":"app-qa/summary/v2","qaStatus":"PASS","tests":[{"id":"t1","qaStatus":"PASS"}]}"#,
+        &job,
+    );
+    assert_eq!(missing_binding.verdict, QaVerdict::Blocked);
+    assert_eq!(missing_binding.code.as_deref(), Some("binding_mismatch"));
+    assert!(missing_binding.built_commit_sha.is_none());
+    assert!(missing_binding.checkout_sha.is_none());
+    assert!(missing_binding.app_qa_run_id.is_none());
+
+    let fail_missing_binding = parse_app_qa_summary_v2(
+        r#"{"$schema":"app-qa/summary/v2","qaStatus":"FAIL","tests":[{"id":"t1","qaStatus":"FAIL"}]}"#,
+        &job,
+    );
+    assert_eq!(fail_missing_binding.verdict, QaVerdict::Blocked);
+    assert_eq!(
+        fail_missing_binding.code.as_deref(),
+        Some("binding_mismatch")
+    );
+
+    let sha = "a".repeat(64);
     let empty_tests = parse_app_qa_summary_v2(
-        r#"{"$schema":"app-qa/summary/v2","qaStatus":"PASS","tests":[]}"#,
+        &format!(
+            r#"{{"$schema":"app-qa/summary/v2","qaStatus":"PASS","builtCommitSha":"deadbeef","artifactSha256":"{sha}","installedSha256":"{sha}","tests":[]}}"#
+        ),
         &job,
     );
     assert_eq!(empty_tests.verdict, QaVerdict::Blocked);
 
     let flaky_test = parse_app_qa_summary_v2(
-        r#"{"$schema":"app-qa/summary/v2","qaStatus":"PASS","tests":[{"id":"t1","qaStatus":"FLAKY"}]}"#,
+        &format!(
+            r#"{{"$schema":"app-qa/summary/v2","qaStatus":"PASS","builtCommitSha":"deadbeef","artifactSha256":"{sha}","installedSha256":"{sha}","tests":[{{"id":"t1","qaStatus":"FLAKY"}}]}}"#
+        ),
         &job,
     );
     assert_eq!(flaky_test.verdict, QaVerdict::Blocked);
 
     let missing_required = parse_app_qa_summary_v2(
-        r#"{"$schema":"app-qa/summary/v2","qaStatus":"PASS","tests":[{"id":"other","qaStatus":"PASS"}]}"#,
+        &format!(
+            r#"{{"$schema":"app-qa/summary/v2","qaStatus":"PASS","builtCommitSha":"deadbeef","artifactSha256":"{sha}","installedSha256":"{sha}","tests":[{{"id":"other","qaStatus":"PASS"}}]}}"#
+        ),
         &job,
     );
     assert_eq!(missing_required.verdict, QaVerdict::Blocked);
 
-    let fail_test = parse_app_qa_summary_v2(
-        r#"{"$schema":"app-qa/summary/v2","qaStatus":"PASS","tests":[{"id":"t1","qaStatus":"FAIL"}]}"#,
+    let mut job_no_req = job.clone();
+    job_no_req.required_test_ids.clear();
+    let no_req_ids = parse_app_qa_summary_v2(
+        &format!(
+            r#"{{"$schema":"app-qa/summary/v2","runId":"dq-req-v1-android-1","qaStatus":"PASS","builtCommitSha":"deadbeef","artifactSha256":"{sha}","installedSha256":"{sha}","tests":[{{"id":"t1","qaStatus":"PASS"}}]}}"#
+        ),
+        &job_no_req,
+    );
+    assert_eq!(no_req_ids.verdict, QaVerdict::Blocked);
+    assert_eq!(no_req_ids.code.as_deref(), Some("required_missing"));
+    assert!(no_req_ids.required_test_ids.is_empty());
+
+    let fail_with_binding = parse_app_qa_summary_v2(
+        &format!(
+            r#"{{"$schema":"app-qa/summary/v2","runId":"dq-req-v1-android-1","qaStatus":"PASS","builtCommitSha":"deadbeef","artifactSha256":"{sha}","installedSha256":"{sha}","tests":[{{"id":"t1","qaStatus":"FAIL"}}]}}"#
+        ),
         &job,
     );
-    assert_eq!(fail_test.verdict, QaVerdict::Fail);
+    assert_eq!(fail_with_binding.verdict, QaVerdict::Fail);
 
     let valid_pass = parse_app_qa_summary_v2(
-        r#"{"$schema":"app-qa/summary/v2","qaStatus":"PASS","tests":[{"id":"t1","qaStatus":"PASS"}]}"#,
+        &format!(
+            r#"{{"$schema":"app-qa/summary/v2","runId":"dq-req-v1-android-1","qaStatus":"PASS","builtCommitSha":"deadbeef","checkoutSha":"deadbeef","artifactSha256":"{sha}","installedSha256":"{sha}","tests":[{{"id":"t1","qaStatus":"PASS"}}]}}"#
+        ),
         &job,
     );
     assert_eq!(valid_pass.verdict, QaVerdict::Pass);
+    assert_eq!(
+        valid_pass.app_qa_run_id.as_deref(),
+        Some("dq-req-v1-android-1")
+    );
 
     let _ = fs::remove_dir_all(&root);
 }
@@ -873,9 +1068,9 @@ async fn artifact_507_409_and_digest_mismatch_report_structured_error_without_si
                 code: None,
                 built_commit_sha: Some("abc123456789".to_string()),
                 checkout_sha: Some("abc123456789".to_string()),
-                artifact_sha256: None,
-                installed_sha256: None,
-                app_qa_run_id: "dq-req-art-err-android-1".to_string(),
+                artifact_sha256: Some("a".repeat(64)),
+                installed_sha256: Some("a".repeat(64)),
+                app_qa_run_id: Some("dq-req-art-err-android-1".to_string()),
                 device_id: Some("emulator-5554".to_string()),
                 device_name: Some("Pixel_8".to_string()),
                 os_version: Some("14".to_string()),
@@ -989,7 +1184,7 @@ async fn hygiene_finding_prevents_register_and_claim() {
             checkout_sha: None,
             artifact_sha256: None,
             installed_sha256: None,
-            app_qa_run_id: "dq-req-hyg-1-android-1".to_string(),
+            app_qa_run_id: None,
             device_id: None,
             device_name: None,
             os_version: None,
@@ -1026,7 +1221,7 @@ async fn hygiene_finding_prevents_register_and_claim() {
 }
 
 #[tokio::test]
-async fn journal_blocks_duplicate_or_unwritable_exec_and_reaps_stale_pgid_before_report() {
+async fn journal_blocks_duplicate_or_unwritable_exec_and_reaps_verified_pgid_only() {
     let root = temp_dir("journal");
     let secret_token = "cds_journal_token_222";
     let state = Arc::new(Mutex::new(MockDeskState::new(secret_token)));
@@ -1061,7 +1256,7 @@ async fn journal_blocks_duplicate_or_unwritable_exec_and_reaps_stale_pgid_before
             checkout_sha: None,
             artifact_sha256: None,
             installed_sha256: None,
-            app_qa_run_id: "dq-req-dup-1-android-1".to_string(),
+            app_qa_run_id: None,
             device_id: None,
             device_name: None,
             os_version: None,
@@ -1124,6 +1319,7 @@ async fn journal_blocks_duplicate_or_unwritable_exec_and_reaps_stale_pgid_before
             .process_group(0);
         let mut child = cmd.spawn().expect("spawn sleep child");
         let pgid = child.id();
+        let identity = capture_process_identity(pgid).expect("capture child process identity");
         let reaper = std::thread::spawn(move || {
             let _ = child.wait();
         });
@@ -1140,7 +1336,7 @@ async fn journal_blocks_duplicate_or_unwritable_exec_and_reaps_stale_pgid_before
             updated_at: "2026-12-03T00:00:01.000Z".to_string(),
             state: JournalState::Started {
                 lease_id: "lease-crash-1".to_string(),
-                pgid: Some(pgid),
+                process: Some(identity),
             },
         };
         rec_journal
@@ -1150,9 +1346,13 @@ async fn journal_blocks_duplicate_or_unwritable_exec_and_reaps_stale_pgid_before
         state.lock().expect("lock").watch_pgid_on_report = Some(pgid);
         let mut rec_opts = RunOptions::from_config_path(&cfg_path);
         rec_opts.journal_dir = rec_dir;
-        let rec_runner =
-            QaNodeRunner::new(cfg, Arc::new(make_android_probe()), fake_exec, rec_opts)
-                .expect("rec runner");
+        let rec_runner = QaNodeRunner::new(
+            cfg.clone(),
+            Arc::new(make_android_probe()),
+            Arc::clone(&fake_exec) as Arc<dyn QaExecutor>,
+            rec_opts,
+        )
+        .expect("rec runner");
         let recovered = rec_runner
             .recover_stale_journals()
             .await
@@ -1160,23 +1360,477 @@ async fn journal_blocks_duplicate_or_unwritable_exec_and_reaps_stale_pgid_before
         let _ = reaper.join();
         assert_eq!(recovered, 1);
 
-        let st = state.lock().expect("lock");
-        assert_eq!(
-            st.observed_pgid_alive_on_report,
-            Some((pgid, false)),
-            "stale child pgid must be reaped BEFORE sending BLOCKED report"
+        {
+            let st = state.lock().expect("lock");
+            assert_eq!(
+                st.observed_pgid_alive_on_report,
+                Some((pgid, false)),
+                "verified stale child pgid must be reaped BEFORE sending BLOCKED report"
+            );
+            let crash_report = st
+                .requests
+                .iter()
+                .find(|r| r.path == "/api/qa-node/jobs/req-crash-1/android/1/report")
+                .expect("crash report must be posted");
+            assert_eq!(crash_report.json()["leaseId"], "lease-crash-1");
+            assert_eq!(crash_report.json()["verdict"], "BLOCKED");
+            assert_eq!(crash_report.json()["code"], "interrupted");
+        }
+
+        let mut bystander_cmd = StdCommand::new("/bin/sleep");
+        bystander_cmd
+            .arg("30")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .process_group(0);
+        let mut bystander = bystander_cmd.spawn().expect("spawn bystander sleep");
+        let bystander_pgid = bystander.id();
+        let mut mismatched_ident =
+            capture_process_identity(bystander_pgid).expect("capture bystander identity");
+        mismatched_ident.lstart = "Thu Jan  1 00:00:00 1970".to_string();
+
+        let reuse_dir = root.join("reuse-journal");
+        let reuse_journal = JobJournal::new(reuse_dir.clone());
+        let reused_entry = JournalEntry {
+            request_id: "req-reuse-1".to_string(),
+            platform: "android".to_string(),
+            attempt: 1,
+            app_qa_run_id: "dq-req-reuse-1-android-1".to_string(),
+            reserved_at: "2026-12-03T00:00:00.000Z".to_string(),
+            updated_at: "2026-12-03T00:00:01.000Z".to_string(),
+            state: JournalState::Started {
+                lease_id: "lease-reuse-1".to_string(),
+                process: Some(mismatched_ident),
+            },
+        };
+        reuse_journal
+            .reserve_exclusive(&reused_entry)
+            .expect("write reused journal");
+
+        state.lock().expect("lock").watch_pgid_on_report = None;
+        let mut reuse_opts = RunOptions::from_config_path(&cfg_path);
+        reuse_opts.journal_dir = reuse_dir;
+        let reuse_runner =
+            QaNodeRunner::new(cfg, Arc::new(make_android_probe()), fake_exec, reuse_opts)
+                .expect("reuse runner");
+        let recovered_reuse = reuse_runner
+            .recover_stale_journals()
+            .await
+            .expect("recover reused pgid");
+        assert_eq!(recovered_reuse, 1);
+        assert!(
+            is_process_group_alive(bystander_pgid),
+            "PID-reused bystander process must NOT be signaled"
         );
-        let crash_report = st
-            .requests
-            .iter()
-            .find(|r| r.path == "/api/qa-node/jobs/req-crash-1/android/1/report")
-            .expect("crash report must be posted");
-        assert_eq!(crash_report.json()["leaseId"], "lease-crash-1");
-        assert_eq!(crash_report.json()["verdict"], "BLOCKED");
-        assert_eq!(crash_report.json()["code"], "interrupted");
+        let _ = bystander.kill();
+        let _ = bystander.wait();
     }
 
     srv.abort();
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn journal_reporting_replays_pass_verdict_and_reserved_recovery_releases_lease() {
+    let root = temp_dir("replay");
+    let secret_token = "cds_replay_token_333";
+    let state = Arc::new(Mutex::new(MockDeskState::new(secret_token)));
+    let (base_url, srv) = spawn_mock_desk(Arc::clone(&state)).await;
+
+    let cfg_path = root.join("config.json");
+    let opts = RunOptions::from_config_path(&cfg_path);
+    let journal = JobJournal::new(opts.journal_dir.clone());
+
+    let pass_report = ReportAttemptRequest {
+        lease_id: "lease-replay-1".to_string(),
+        node_id: "mac-qa-01".to_string(),
+        verdict: "PASS".to_string(),
+        code: None,
+        reason_code: None,
+        built_commit_sha: Some("abc1234".to_string()),
+        checkout_sha: Some("abc1234".to_string()),
+        artifact_sha256: Some("b".repeat(64)),
+        installed_sha256: Some("b".repeat(64)),
+        app_qa_run_id: Some("dq-req-replay-1-android-1".to_string()),
+        device_id: Some("emulator-5554".to_string()),
+        device_name: Some("Pixel_8".to_string()),
+        os_version: Some("14".to_string()),
+        required_test_ids: vec!["smoke.1".to_string()],
+        tests: Vec::new(),
+        failed_step: None,
+        result_sha256: Some("c".repeat(64)),
+    };
+    let reporting_entry = JournalEntry {
+        request_id: "req-replay-1".to_string(),
+        platform: "android".to_string(),
+        attempt: 1,
+        app_qa_run_id: "dq-req-replay-1-android-1".to_string(),
+        reserved_at: "2026-12-03T00:00:00.000Z".to_string(),
+        updated_at: "2026-12-03T00:00:02.000Z".to_string(),
+        state: JournalState::Reporting {
+            lease_id: "lease-replay-1".to_string(),
+            body: Box::new(pass_report),
+            result_sha256: "c".repeat(64),
+        },
+    };
+    journal
+        .reserve_exclusive(&reporting_entry)
+        .expect("seed reporting entry");
+
+    let reserved_entry = JournalEntry::new_reserved(
+        "req-res-1".to_string(),
+        "android".to_string(),
+        1,
+        "dq-req-res-1-android-1".to_string(),
+        "lease-res-1".to_string(),
+    );
+    journal
+        .reserve_exclusive(&reserved_entry)
+        .expect("seed reserved entry");
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let fake_exec = Arc::new(CountingExecutor {
+        calls,
+        output: ExecutionOutput {
+            verdict: QaVerdict::Blocked,
+            code: None,
+            built_commit_sha: None,
+            checkout_sha: None,
+            artifact_sha256: None,
+            installed_sha256: None,
+            app_qa_run_id: None,
+            device_id: None,
+            device_name: None,
+            os_version: None,
+            required_test_ids: Vec::new(),
+            tests: Vec::new(),
+            failed_step: None,
+            artifacts: Vec::new(),
+        },
+    });
+
+    let cfg = make_config(&base_url, secret_token);
+    let runner = QaNodeRunner::new(cfg, Arc::new(make_android_probe()), fake_exec, opts)
+        .expect("create runner");
+    let recovered = runner
+        .recover_stale_journals()
+        .await
+        .expect("recover reporting + reserved");
+    assert_eq!(recovered, 2);
+
+    let st = state.lock().expect("lock");
+    let replayed = st
+        .requests
+        .iter()
+        .find(|r| r.path == "/api/qa-node/jobs/req-replay-1/android/1/report")
+        .expect("replayed report must be sent");
+    assert_eq!(replayed.json()["verdict"], "PASS");
+    assert_eq!(replayed.json()["leaseId"], "lease-replay-1");
+
+    let released = st
+        .requests
+        .iter()
+        .find(|r| r.path == "/api/qa-node/jobs/req-res-1/android/1/release")
+        .expect("reserved journal must release lease on recovery");
+    assert_eq!(released.json()["leaseId"], "lease-res-1");
+
+    srv.abort();
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn curl_config_rejects_crlf_nul_and_invalid_content_type() {
+    let tmp = temp_dir("curlcfg");
+    let resp = tmp.join("resp.bin");
+
+    assert!(
+        build_curl_config(
+            "https://desk.example.ts.net/api/health",
+            "GET",
+            30,
+            &resp,
+            Some("cds_valid_token"),
+            Some("application/json"),
+            None,
+        )
+        .is_ok()
+    );
+
+    assert!(
+        build_curl_config(
+            "https://desk.example.ts.net/api/health",
+            "GET",
+            30,
+            &resp,
+            Some("cds_bad\nurl = https://evil.example"),
+            None,
+            None,
+        )
+        .is_err()
+    );
+    assert!(
+        build_curl_config(
+            "https://desk.example.ts.net/api/health",
+            "PUT",
+            30,
+            &resp,
+            Some("cds_valid"),
+            Some("image/png\r\nurl = https://evil.example"),
+            None,
+        )
+        .is_err()
+    );
+    assert!(validate_content_type("image/png\nX-Inject: 1").is_err());
+    assert!(validate_content_type("image/png; charset=utf-8").is_err());
+    assert_eq!(
+        validate_content_type("Image/PNG").expect("valid ct"),
+        "image/png"
+    );
+
+    let shot_path = tmp.join("shot.png");
+    fs::write(&shot_path, VALID_PNG).expect("write shot");
+    let sha = "a".repeat(64);
+    let summary = format!(
+        r#"{{"$schema":"app-qa/summary/v2","runId":"dq-r-android-1","qaStatus":"PASS","builtCommitSha":"abc","artifactSha256":"{sha}","installedSha256":"{sha}","tests":[{{"id":"t1","qaStatus":"PASS"}}],"artifacts":[{{"relPath":"shot.png","path":"shot.png","contentType":"image/png\nurl = https://evil.example"}}]}}"#
+    );
+    let job = QaJobContext {
+        request_id: "r".to_string(),
+        project_id: "p".to_string(),
+        af_run: "run".to_string(),
+        platform: "android".to_string(),
+        attempt: 1,
+        lease_id: "l".to_string(),
+        commit_sha: "abc".to_string(),
+        suite_id: "smoke".to_string(),
+        suite_version: "v1".to_string(),
+        app_qa_run_id: "dq-r-android-1".to_string(),
+        device_id: "dev".to_string(),
+        device_name: "dev".to_string(),
+        os_version: None,
+        required_test_ids: vec!["t1".to_string()],
+        result_json_path: tmp.join("summary.json"),
+    };
+    let parsed = parse_app_qa_summary_v2(&summary, &job);
+    let shot = parsed
+        .artifacts
+        .iter()
+        .find(|a| a.rel_path == "shot.png")
+        .expect("shot artifact");
+    assert_eq!(shot.content_type, "image/png");
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn executor_allowlist_env_and_suite_id_validation() {
+    assert!(validate_suite_id("smoke").is_ok());
+    assert!(validate_suite_id("ios.v2_suite-1").is_ok());
+    assert!(validate_suite_id("-evil").is_err());
+    assert!(validate_suite_id("--flag").is_err());
+    assert!(validate_suite_id("../escape").is_err());
+    assert!(validate_suite_id("").is_err());
+
+    let root = temp_dir("envallow");
+    let env_dump = root.join("child-env.txt");
+    let script_path = root.join("dump-env.sh");
+    let script = format!("#!/bin/sh\nenv > \"{}\"\n", env_dump.display());
+    write_executable_script(&script_path, &script);
+
+    let bad_job = QaJobContext {
+        request_id: "req-env".to_string(),
+        project_id: "p".to_string(),
+        af_run: "run".to_string(),
+        platform: "android".to_string(),
+        attempt: 1,
+        lease_id: "lease".to_string(),
+        commit_sha: "abc".to_string(),
+        suite_id: "--inject-flag".to_string(),
+        suite_version: "v1".to_string(),
+        app_qa_run_id: "dq-req-env-android-1".to_string(),
+        device_id: "emu".to_string(),
+        device_name: "Pixel".to_string(),
+        os_version: None,
+        required_test_ids: vec!["t1".to_string()],
+        result_json_path: root.join("summary.json"),
+    };
+    let exec = AppQaCliExecutor::new(&script_path);
+    let bad_out = exec.start(bad_job).result.await;
+    assert_eq!(bad_out.verdict, QaVerdict::Blocked);
+    assert_eq!(bad_out.code.as_deref(), Some("invalid_suite_id"));
+    assert!(!env_dump.exists(), "invalid suite_id must not spawn child");
+
+    let good_job = QaJobContext {
+        request_id: "req-env".to_string(),
+        project_id: "p".to_string(),
+        af_run: "run".to_string(),
+        platform: "android".to_string(),
+        attempt: 1,
+        lease_id: "lease".to_string(),
+        commit_sha: "abc".to_string(),
+        suite_id: "smoke".to_string(),
+        suite_version: "v1".to_string(),
+        app_qa_run_id: "dq-req-env-android-1".to_string(),
+        device_id: "emu".to_string(),
+        device_name: "Pixel".to_string(),
+        os_version: None,
+        required_test_ids: vec!["t1".to_string()],
+        result_json_path: root.join("summary.json"),
+    };
+    let _ = exec.start(good_job).result.await;
+    let dumped = fs::read_to_string(&env_dump).expect("read child env");
+    for line in dumped.lines() {
+        let Some((k, _)) = line.split_once('=') else {
+            continue;
+        };
+        assert!(
+            matches!(
+                k,
+                "PATH"
+                    | "HOME"
+                    | "LANG"
+                    | "TMPDIR"
+                    | "DEVELOPER_DIR"
+                    | "ANDROID_HOME"
+                    | "ANDROID_SDK_ROOT"
+                    | "JAVA_HOME"
+                    | "PWD"
+                    | "SHLVL"
+                    | "_"
+            ),
+            "unexpected non-allowlisted env var leaked to app-qa child: {k}"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn loopback_only_http_validation_and_zero_devices_idle_without_claim() {
+    assert!(validate_desk_url("http://127.0.0.1:4317").is_ok());
+    assert!(validate_desk_url("http://localhost:4317").is_ok());
+    assert!(validate_desk_url("http://[::1]:4317").is_ok());
+    assert!(validate_desk_url("https://desk.example.ts.net").is_ok());
+    assert!(validate_desk_url("http://192.168.1.50:4317").is_err());
+    assert!(validate_desk_url("http://desk.example.ts.net").is_err());
+
+    let root = temp_dir("zerodev");
+    let secret_token = "cds_zerodev_token_444";
+    let state = Arc::new(Mutex::new(MockDeskState::new(secret_token)));
+    state
+        .lock()
+        .expect("lock")
+        .claimed_jobs
+        .push_back(make_claimed_job("req-no-dev", "lease-no-dev"));
+    let (base_url, srv) = spawn_mock_desk(Arc::clone(&state)).await;
+
+    let empty_probe = FakeDeviceProbe::with_devices(DeviceProbeResult::default());
+    let calls = Arc::new(AtomicUsize::new(0));
+    let fake_exec = Arc::new(CountingExecutor {
+        calls: Arc::clone(&calls),
+        output: ExecutionOutput {
+            verdict: QaVerdict::Blocked,
+            code: None,
+            built_commit_sha: None,
+            checkout_sha: None,
+            artifact_sha256: None,
+            installed_sha256: None,
+            app_qa_run_id: None,
+            device_id: None,
+            device_name: None,
+            os_version: None,
+            required_test_ids: Vec::new(),
+            tests: Vec::new(),
+            failed_step: None,
+            artifacts: Vec::new(),
+        },
+    });
+
+    let cfg = make_config(&base_url, secret_token);
+    let opts = RunOptions::from_config_path(&root.join("config.json"));
+    let runner = QaNodeRunner::new(cfg, Arc::new(empty_probe), fake_exec, opts).expect("runner");
+    let outcome = runner.run_once().await.expect("run_once");
+    assert_eq!(outcome, RunOnceOutcome::Idle);
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+    let st = state.lock().expect("lock");
+    assert!(
+        !st.requests.iter().any(|r| r.path == "/api/qa-node/claim"),
+        "runner must not claim jobs when 0 matching devices are available"
+    );
+
+    srv.abort();
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn system_probe_timeout_symlink_and_codesign_fail_closed() {
+    let root = temp_dir("sysprobe");
+    let ssh_dir = root.join("ssh");
+    fs::create_dir_all(&ssh_dir).expect("mkdir ssh");
+    let target_file = root.join("external-key");
+    fs::write(&target_file, b"placeholder").expect("write target");
+
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&target_file, ssh_dir.join("id_ed25519"))
+            .expect("create symlink");
+        let finding = check_ssh_dir_private_key_names(&ssh_dir);
+        assert!(
+            finding.is_some(),
+            "symlinked ssh private key must be detected by name"
+        );
+    }
+
+    let slow_security = root.join("slow-security.sh");
+    write_executable_script(&slow_security, "#!/bin/sh\nsleep 5\n");
+    let missing_bin = root.join("does-not-exist-bin");
+    let probe_timeout = SystemDeviceProbe {
+        ssh_dir_override: Some(root.join("empty-ssh")),
+        probe_timeout: Duration::from_millis(80),
+        adb_bin: slow_security.clone(),
+        xcrun_bin: missing_bin.clone(),
+        ssh_add_bin: missing_bin.clone(),
+        security_bin: slow_security,
+        gh_bin: missing_bin.clone(),
+    };
+
+    let dev_res = tokio::time::timeout(Duration::from_secs(2), probe_timeout.probe_devices())
+        .await
+        .expect("device probe must respect timeout");
+    assert!(dev_res.warnings.iter().any(|w| w.contains("timed out")));
+
+    let hyg_res = tokio::time::timeout(Duration::from_secs(2), probe_timeout.probe_hygiene())
+        .await
+        .expect("hygiene probe must respect timeout");
+    assert!(!hyg_res.clean);
+    assert!(
+        hyg_res
+            .findings
+            .iter()
+            .any(|f| f.check == "codesigning_identity")
+    );
+
+    let fail_security = root.join("fail-security.sh");
+    write_executable_script(&fail_security, "#!/bin/sh\nexit 1\n");
+    let probe_fail_closed = SystemDeviceProbe {
+        ssh_dir_override: Some(root.join("empty-ssh")),
+        probe_timeout: Duration::from_secs(2),
+        adb_bin: missing_bin.clone(),
+        xcrun_bin: missing_bin.clone(),
+        ssh_add_bin: missing_bin.clone(),
+        security_bin: fail_security,
+        gh_bin: missing_bin,
+    };
+    let hyg_fail = probe_fail_closed.probe_hygiene().await;
+    assert!(!hyg_fail.clean);
+    assert!(
+        hyg_fail
+            .findings
+            .iter()
+            .any(|f| f.check == "codesigning_identity")
+    );
+
     let _ = fs::remove_dir_all(&root);
 }
 

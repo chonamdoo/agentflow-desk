@@ -7,8 +7,8 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::client::{
-    ClaimJobRequest, ClaimedJob, ClientError, HealthResponse, PairExchangeRequest, QaNodeClient,
-    RegisterNodeRequest, ReportAttemptRequest,
+    ClaimJobRequest, ClaimedJob, ClientError, HealthResponse, LeaseActionResponse,
+    PairExchangeRequest, QaNodeClient, RegisterNodeRequest, ReportAttemptRequest,
 };
 use crate::config::{
     ConfigError, NodeConfig, PublicNodeConfig, default_journal_dir, load_config,
@@ -16,7 +16,7 @@ use crate::config::{
 };
 use crate::executor::{
     ExecutionOutput, QaExecutor, QaJobContext, QaVerdict, format_app_qa_run_id,
-    reap_process_group_async,
+    reap_verified_process_group_async,
 };
 use crate::journal::{JobJournal, JournalEntry, JournalError, JournalState};
 use crate::probe::{DeviceProbe, DeviceProbeResult, HygieneFinding, HygieneReport};
@@ -24,6 +24,8 @@ use crate::probe::{DeviceProbe, DeviceProbeResult, HygieneFinding, HygieneReport
 pub const DEFAULT_POLL_MS: u64 = 2_000;
 pub const DEFAULT_HEARTBEAT_MS: u64 = 5_000;
 pub const DEFAULT_LEASE_TTL_MS: u64 = 60_000;
+const STARTED_RETRY_ATTEMPTS: usize = 3;
+const STARTED_RETRY_BACKOFF: Duration = Duration::from_millis(100);
 
 #[derive(Debug, Error)]
 pub enum RunnerError {
@@ -33,6 +35,8 @@ pub enum RunnerError {
     Client(#[from] ClientError),
     #[error(transparent)]
     Journal(#[from] JournalError),
+    #[error("account hygiene preflight failed with {0} finding(s)")]
+    HygieneBlocked(usize),
 }
 
 #[derive(Debug, Clone)]
@@ -209,8 +213,8 @@ pub async fn run_status(
     config_path: &Path,
     probe: &dyn DeviceProbe,
 ) -> Result<StatusReport, RunnerError> {
-    let devices = probe.probe_devices();
-    let hygiene = probe.probe_hygiene();
+    let devices = probe.probe_devices().await;
+    let hygiene = probe.probe_hygiene().await;
     let loaded = match load_config(config_path) {
         Ok(cfg) => Some(cfg),
         Err(ConfigError::NotFound(_)) => None,
@@ -282,34 +286,67 @@ impl QaNodeRunner {
         let entries = self.journal.list_entries()?;
         let mut recovered = 0usize;
         for entry in entries {
-            if let JournalState::Started { lease_id, pgid } = entry.state.clone() {
-                if let Some(group_id) = pgid {
-                    reap_process_group_async(group_id, Duration::from_millis(400)).await;
+            match entry.state.clone() {
+                JournalState::Reserved { lease_id } => {
+                    let _ = self
+                        .client
+                        .release(
+                            &entry.request_id,
+                            &entry.platform,
+                            entry.attempt,
+                            &lease_id,
+                            &self.config.node_id,
+                        )
+                        .await;
+                    let completed = entry.with_completed(lease_id, "released_on_recovery");
+                    self.journal.update_atomic(&completed)?;
+                    recovered += 1;
                 }
-                let report = ReportAttemptRequest {
-                    lease_id: lease_id.clone(),
-                    node_id: self.config.node_id.clone(),
-                    verdict: QaVerdict::Blocked.as_str().to_string(),
-                    code: Some("interrupted".to_string()),
-                    built_commit_sha: None,
-                    checkout_sha: None,
-                    artifact_sha256: None,
-                    installed_sha256: None,
-                    app_qa_run_id: Some(entry.app_qa_run_id.clone()),
-                    device_id: None,
-                    device_name: None,
-                    os_version: None,
-                    required_test_ids: Vec::new(),
-                    tests: Vec::new(),
-                    failed_step: Some("recovered_interrupted_attempt".to_string()),
-                };
-                let _ = self
-                    .client
-                    .report(&entry.request_id, &entry.platform, entry.attempt, &report)
-                    .await;
-                let completed = entry.with_completed(lease_id, "interrupted");
-                self.journal.update_atomic(&completed)?;
-                recovered += 1;
+                JournalState::Starting { lease_id } => {
+                    let report = build_interrupted_report(&lease_id, &self.config.node_id);
+                    let _ = self
+                        .client
+                        .report(&entry.request_id, &entry.platform, entry.attempt, &report)
+                        .await;
+                    let completed = entry.with_completed(lease_id, "interrupted");
+                    self.journal.update_atomic(&completed)?;
+                    recovered += 1;
+                }
+                JournalState::Started { lease_id, process } => {
+                    if let Some(ref ident) = process {
+                        let _ =
+                            reap_verified_process_group_async(ident, Duration::from_millis(400))
+                                .await;
+                    }
+                    let report = build_interrupted_report(&lease_id, &self.config.node_id);
+                    let _ = self
+                        .client
+                        .report(&entry.request_id, &entry.platform, entry.attempt, &report)
+                        .await;
+                    let completed = entry.with_completed(lease_id, "interrupted");
+                    self.journal.update_atomic(&completed)?;
+                    recovered += 1;
+                }
+                JournalState::Reporting { lease_id, body, .. } => {
+                    match self
+                        .client
+                        .report(&entry.request_id, &entry.platform, entry.attempt, &body)
+                        .await
+                    {
+                        Ok(_) => {
+                            let completed = entry.with_completed(lease_id, "reported");
+                            self.journal.update_atomic(&completed)?;
+                            recovered += 1;
+                        }
+                        Err(err) if is_terminal_report_conflict(&err) => {
+                            let completed = entry.with_completed(lease_id, "report_terminal");
+                            self.journal.update_atomic(&completed)?;
+                            recovered += 1;
+                        }
+                        Err(_) => {}
+                    }
+                }
+                JournalState::Completed { .. } => {}
             }
         }
         Ok(recovered)
@@ -317,7 +354,7 @@ impl QaNodeRunner {
 
     pub async fn run_once(&self) -> Result<RunOnceOutcome, RunnerError> {
         if self.options.enforce_hygiene {
-            let hygiene = self.probe.probe_hygiene();
+            let hygiene = self.probe.probe_hygiene().await;
             if !hygiene.clean {
                 return Ok(RunOnceOutcome::HygieneBlocked {
                     findings: hygiene.findings,
@@ -327,7 +364,7 @@ impl QaNodeRunner {
 
         let _ = self.recover_stale_journals().await?;
 
-        let probe_result = self.probe.probe_devices();
+        let probe_result = self.probe.probe_devices().await;
         let effective_platforms = self.resolve_effective_platforms(&probe_result);
 
         let reg_req = RegisterNodeRequest {
@@ -338,6 +375,10 @@ impl QaNodeRunner {
             simulators: probe_result.all_devices(),
         };
         let _ = self.client.register(&reg_req).await?;
+
+        if effective_platforms.is_empty() {
+            return Ok(RunOnceOutcome::Idle);
+        }
 
         let claim_req = ClaimJobRequest {
             node_id: self.config.node_id.clone(),
@@ -355,13 +396,16 @@ impl QaNodeRunner {
     pub async fn run_loop(&self) -> Result<(), RunnerError> {
         loop {
             let outcome = self.run_once().await?;
-            if let RunOnceOutcome::HygieneBlocked { .. } = outcome {
-                return Ok(());
+            if let RunOnceOutcome::HygieneBlocked { findings } = outcome {
+                return Err(RunnerError::HygieneBlocked(findings.len()));
             }
             if self.options.once {
                 return Ok(());
             }
-            if matches!(outcome, RunOnceOutcome::Idle) {
+            if matches!(
+                outcome,
+                RunOnceOutcome::Idle | RunOnceOutcome::SkippedAlreadyReserved { .. }
+            ) {
                 tokio::select! {
                     _ = tokio::time::sleep(self.options.poll_interval) => {}
                     _ = tokio::signal::ctrl_c() => return Ok(()),
@@ -372,24 +416,50 @@ impl QaNodeRunner {
 
     fn resolve_effective_platforms(&self, probe_result: &DeviceProbeResult) -> Vec<String> {
         let probed = probe_result.available_platforms();
+        if probed.is_empty() {
+            return Vec::new();
+        }
         if self.config.platforms.is_empty() {
             return probed;
         }
-        if probed.is_empty() {
-            return self.config.platforms.clone();
-        }
-        let intersected: Vec<String> = self
-            .config
+        self.config
             .platforms
             .iter()
             .filter(|p| probed.contains(p))
             .cloned()
-            .collect();
-        if intersected.is_empty() {
-            self.config.platforms.clone()
-        } else {
-            intersected
+            .collect()
+    }
+
+    async fn send_started_with_retry(
+        &self,
+        job: &ClaimedJob,
+    ) -> Result<LeaseActionResponse, ClientError> {
+        let mut last_err = None;
+        for attempt_idx in 0..STARTED_RETRY_ATTEMPTS {
+            match self
+                .client
+                .started(
+                    &job.request_id,
+                    &job.platform,
+                    job.attempt,
+                    &job.lease_id,
+                    &self.config.node_id,
+                    self.options.lease_ttl_ms,
+                )
+                .await
+            {
+                Ok(resp) => return Ok(resp),
+                Err(err)
+                    if is_transient_error(&err) && attempt_idx + 1 < STARTED_RETRY_ATTEMPTS =>
+                {
+                    last_err = Some(err);
+                    tokio::time::sleep(STARTED_RETRY_BACKOFF).await;
+                }
+                Err(err) => return Err(err),
+            }
         }
+        Err(last_err
+            .unwrap_or_else(|| ClientError::Transport("started failed after retries".to_string())))
     }
 
     async fn execute_claimed_job(
@@ -440,24 +510,21 @@ impl QaNodeRunner {
             }
         }
 
-        let start_resp = match self
-            .client
-            .started(
-                &job.request_id,
-                &job.platform,
-                job.attempt,
-                &job.lease_id,
-                &self.config.node_id,
-                self.options.lease_ttl_ms,
-            )
-            .await
-        {
+        let start_resp = match self.send_started_with_retry(&job).await {
             Ok(resp) => resp,
-            Err(ClientError::HttpStatus {
-                status: 409, code, ..
-            }) if code == "attempt_cancelled" => {
+            Err(err) if is_lease_abort_error(&err) => {
+                let _ = self
+                    .client
+                    .cancel_ack(
+                        &job.request_id,
+                        &job.platform,
+                        job.attempt,
+                        &job.lease_id,
+                        &self.config.node_id,
+                    )
+                    .await;
                 let completed = reserved_entry.with_completed(job.lease_id.clone(), "cancelled");
-                let _ = self.journal.update_atomic(&completed);
+                self.journal.update_atomic(&completed)?;
                 return Ok(RunOnceOutcome::Cancelled {
                     request_id: job.request_id,
                     platform: job.platform,
@@ -485,7 +552,7 @@ impl QaNodeRunner {
                 )
                 .await;
             let completed = reserved_entry.with_completed(job.lease_id.clone(), "cancelled");
-            let _ = self.journal.update_atomic(&completed);
+            self.journal.update_atomic(&completed)?;
             return Ok(RunOnceOutcome::Cancelled {
                 request_id: job.request_id,
                 platform: job.platform,
@@ -493,6 +560,9 @@ impl QaNodeRunner {
                 lease_id: job.lease_id,
             });
         }
+
+        let starting_entry = reserved_entry.with_starting(job.lease_id.clone());
+        self.journal.update_atomic(&starting_entry)?;
 
         let selected_device = probe_result.first_device_for(&job.platform);
         let run_dir = self.options.work_dir.join(&app_qa_run_id);
@@ -516,7 +586,8 @@ impl QaNodeRunner {
         };
 
         let mut handle = self.executor.start(job_ctx);
-        let started_entry = reserved_entry.with_started(job.lease_id.clone(), handle.pgid);
+        let started_entry =
+            starting_entry.with_started(job.lease_id.clone(), handle.process_identity.clone());
         self.journal.update_atomic(&started_entry)?;
 
         let mut hb_interval = tokio::time::interval(self.options.heartbeat_interval);
@@ -545,7 +616,7 @@ impl QaNodeRunner {
                                 job.attempt,
                                 &job.lease_id,
                                 &self.config.node_id,
-                            ).await?;
+                            ).await;
                             let completed = started_entry.with_completed(job.lease_id.clone(), "cancelled");
                             self.journal.update_atomic(&completed)?;
                             return Ok(RunOnceOutcome::Cancelled {
@@ -555,7 +626,7 @@ impl QaNodeRunner {
                                 lease_id: job.lease_id,
                             });
                         }
-                        Err(ClientError::HttpStatus { status: 409, ref code, .. }) if code == "attempt_cancelled" => {
+                        Err(ref err) if is_lease_abort_error(err) => {
                             handle.cancel().await;
                             let _ = self.client.cancel_ack(
                                 &job.request_id,
@@ -598,31 +669,43 @@ impl QaNodeRunner {
                 }
                 Err(err) => {
                     let failure = classify_artifact_error(&artifact.rel_path, &err);
-                    let blocked_report = ReportAttemptRequest {
+                    let mut blocked_report = ReportAttemptRequest {
                         lease_id: job.lease_id.clone(),
                         node_id: self.config.node_id.clone(),
                         verdict: QaVerdict::Blocked.as_str().to_string(),
                         code: Some(failure.code.clone()),
+                        reason_code: Some(failure.code.clone()),
                         built_commit_sha: exec_output.built_commit_sha.clone(),
                         checkout_sha: exec_output.checkout_sha.clone(),
                         artifact_sha256: exec_output.artifact_sha256.clone(),
                         installed_sha256: exec_output.installed_sha256.clone(),
-                        app_qa_run_id: Some(exec_output.app_qa_run_id.clone()),
+                        app_qa_run_id: exec_output.app_qa_run_id.clone(),
                         device_id: exec_output.device_id.clone(),
                         device_name: exec_output.device_name.clone(),
                         os_version: exec_output.os_version.clone(),
                         required_test_ids: exec_output.required_test_ids.clone(),
                         tests: exec_output.tests.clone(),
                         failed_step: Some(format!("artifact_upload:{}", failure.artifact_id)),
+                        result_sha256: None,
                     };
+                    let result_sha = compute_report_sha256(&blocked_report);
+                    blocked_report.result_sha256 = Some(result_sha.clone());
+                    let reporting_entry = started_entry.with_reporting(
+                        job.lease_id.clone(),
+                        blocked_report.clone(),
+                        result_sha,
+                    );
+                    self.journal.update_atomic(&reporting_entry)?;
                     let reported_blocked = self
                         .client
                         .report(&job.request_id, &job.platform, job.attempt, &blocked_report)
                         .await
                         .is_ok();
-                    let completed = started_entry
-                        .with_completed(job.lease_id.clone(), "artifact_upload_failed");
-                    self.journal.update_atomic(&completed)?;
+                    if reported_blocked {
+                        let completed = reporting_entry
+                            .with_completed(job.lease_id.clone(), "artifact_upload_failed");
+                        self.journal.update_atomic(&completed)?;
+                    }
                     return Ok(RunOnceOutcome::ArtifactUploadFailed {
                         request_id: job.request_id,
                         platform: job.platform,
@@ -635,39 +718,119 @@ impl QaNodeRunner {
             }
         }
 
-        let report_req = ReportAttemptRequest {
+        let mut report_req = ReportAttemptRequest {
             lease_id: job.lease_id.clone(),
             node_id: self.config.node_id.clone(),
             verdict: exec_output.verdict.as_str().to_string(),
             code: exec_output.code.clone(),
+            reason_code: exec_output.code.clone(),
             built_commit_sha: exec_output.built_commit_sha.clone(),
             checkout_sha: exec_output.checkout_sha.clone(),
             artifact_sha256: exec_output.artifact_sha256.clone(),
             installed_sha256: exec_output.installed_sha256.clone(),
-            app_qa_run_id: Some(exec_output.app_qa_run_id.clone()),
+            app_qa_run_id: exec_output.app_qa_run_id.clone(),
             device_id: exec_output.device_id.clone(),
             device_name: exec_output.device_name.clone(),
             os_version: exec_output.os_version.clone(),
             required_test_ids: exec_output.required_test_ids.clone(),
             tests: exec_output.tests.clone(),
             failed_step: exec_output.failed_step.clone(),
+            result_sha256: None,
         };
-        let _ = self
+        let result_sha = compute_report_sha256(&report_req);
+        report_req.result_sha256 = Some(result_sha.clone());
+        let reporting_entry =
+            started_entry.with_reporting(job.lease_id.clone(), report_req.clone(), result_sha);
+        self.journal.update_atomic(&reporting_entry)?;
+
+        match self
             .client
             .report(&job.request_id, &job.platform, job.attempt, &report_req)
-            .await?;
+            .await
+        {
+            Ok(_) => {
+                let completed = reporting_entry.with_completed(job.lease_id.clone(), "reported");
+                self.journal.update_atomic(&completed)?;
+                Ok(RunOnceOutcome::Reported {
+                    request_id: job.request_id,
+                    platform: job.platform,
+                    attempt: job.attempt,
+                    lease_id: job.lease_id,
+                    verdict: exec_output.verdict.as_str().to_string(),
+                    artifacts_uploaded: uploaded_count,
+                })
+            }
+            Err(err) if is_terminal_report_conflict(&err) => {
+                let completed =
+                    reporting_entry.with_completed(job.lease_id.clone(), "report_terminal");
+                self.journal.update_atomic(&completed)?;
+                Ok(RunOnceOutcome::Cancelled {
+                    request_id: job.request_id,
+                    platform: job.platform,
+                    attempt: job.attempt,
+                    lease_id: job.lease_id,
+                })
+            }
+            Err(err) => Err(RunnerError::Client(err)),
+        }
+    }
+}
 
-        let completed = started_entry.with_completed(job.lease_id.clone(), "reported");
-        self.journal.update_atomic(&completed)?;
+fn build_interrupted_report(lease_id: &str, node_id: &str) -> ReportAttemptRequest {
+    let mut req = ReportAttemptRequest {
+        lease_id: lease_id.to_string(),
+        node_id: node_id.to_string(),
+        verdict: QaVerdict::Blocked.as_str().to_string(),
+        code: Some("interrupted".to_string()),
+        reason_code: Some("interrupted".to_string()),
+        built_commit_sha: None,
+        checkout_sha: None,
+        artifact_sha256: None,
+        installed_sha256: None,
+        app_qa_run_id: None,
+        device_id: None,
+        device_name: None,
+        os_version: None,
+        required_test_ids: Vec::new(),
+        tests: Vec::new(),
+        failed_step: Some("recovered_interrupted_attempt".to_string()),
+        result_sha256: None,
+    };
+    req.result_sha256 = Some(compute_report_sha256(&req));
+    req
+}
 
-        Ok(RunOnceOutcome::Reported {
-            request_id: job.request_id,
-            platform: job.platform,
-            attempt: job.attempt,
-            lease_id: job.lease_id,
-            verdict: exec_output.verdict.as_str().to_string(),
-            artifacts_uploaded: uploaded_count,
-        })
+fn compute_report_sha256(req: &ReportAttemptRequest) -> String {
+    let bytes = serde_json::to_vec(req).unwrap_or_default();
+    af_redact::sha256_hex(&bytes)
+}
+
+fn is_lease_abort_error(err: &ClientError) -> bool {
+    match err {
+        ClientError::HttpStatus {
+            status: 409, code, ..
+        } => matches!(code.as_str(), "stale_lease" | "attempt_cancelled"),
+        ClientError::Unauthorized { .. } | ClientError::Forbidden { .. } => true,
+        _ => false,
+    }
+}
+
+fn is_terminal_report_conflict(err: &ClientError) -> bool {
+    matches!(
+        err,
+        ClientError::HttpStatus { status: 409, code, .. }
+            if matches!(
+                code.as_str(),
+                "attempt_cancelled" | "stale_lease" | "result_conflict"
+            )
+    )
+}
+
+fn is_transient_error(err: &ClientError) -> bool {
+    match err {
+        ClientError::Transport(_) => true,
+        ClientError::HttpStatus { status, .. } => *status >= 500 || *status == 429,
+        _ => false,
     }
 }
 

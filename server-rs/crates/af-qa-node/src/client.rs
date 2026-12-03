@@ -1,4 +1,7 @@
 use std::fmt;
+use std::fs::OpenOptions;
+use std::io::Write;
+use std::path::Path;
 use std::process::Stdio;
 use std::time::Duration;
 
@@ -15,8 +18,11 @@ use tokio::net::TcpStream;
 use tokio::process::Command;
 use url::Url;
 
-use crate::config::{sanitize_secret_text, validate_desk_url};
+use crate::config::{contains_forbidden_control_chars, sanitize_secret_text, validate_desk_url};
 use crate::probe::ProbedDevice;
+
+#[cfg(unix)]
+use std::os::unix::fs::OpenOptionsExt;
 
 const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -248,6 +254,8 @@ pub struct ReportAttemptRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub code: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason_code: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub built_commit_sha: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub checkout_sha: Option<String>,
@@ -269,6 +277,50 @@ pub struct ReportAttemptRequest {
     pub tests: Vec<ReportedTestResult>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub failed_step: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub result_sha256: Option<String>,
+}
+
+pub fn validate_no_control_crlf(field: &str, value: &str) -> Result<(), ClientError> {
+    if contains_forbidden_control_chars(value) || value.bytes().any(|b| b.is_ascii_control()) {
+        return Err(ClientError::InvalidParameter(format!(
+            "{field} contains forbidden control characters"
+        )));
+    }
+    Ok(())
+}
+
+pub fn validate_content_type(raw: &str) -> Result<String, ClientError> {
+    validate_no_control_crlf("contentType", raw)?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 128 {
+        return Err(ClientError::InvalidParameter(
+            "invalid content type length".to_string(),
+        ));
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let Some((major, minor)) = lower.split_once('/') else {
+        return Err(ClientError::InvalidParameter(
+            "content type missing slash".to_string(),
+        ));
+    };
+    if major.is_empty()
+        || minor.is_empty()
+        || minor.contains('/')
+        || !lower.bytes().all(|b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'+' | b'/' | b'-')
+        })
+    {
+        return Err(ClientError::InvalidParameter(
+            "content type contains invalid characters".to_string(),
+        ));
+    }
+    Ok(lower)
+}
+
+pub fn format_curl_cfg_value(field: &str, value: &str) -> Result<String, ClientError> {
+    validate_no_control_crlf(field, value)?;
+    Ok(value.replace('\\', "\\\\").replace('"', "\\\""))
 }
 
 #[derive(Clone)]
@@ -295,6 +347,9 @@ impl QaNodeClient {
     pub fn new(base_url: &str, bearer_token: Option<String>) -> Result<Self, ClientError> {
         let normalized =
             validate_desk_url(base_url).map_err(|err| ClientError::InvalidUrl(err.to_string()))?;
+        if let Some(ref tok) = bearer_token {
+            validate_no_control_crlf("bearerToken", tok)?;
+        }
         Ok(Self {
             base_url: normalized,
             bearer_token,
@@ -324,6 +379,7 @@ impl QaNodeClient {
         &self,
         req: &PairExchangeRequest,
     ) -> Result<PairExchangeResponse, ClientError> {
+        validate_no_control_crlf("code", &req.code)?;
         let body = serde_json::to_vec(req)
             .map_err(|err| ClientError::InvalidParameter(err.to_string()))?;
         let secrets = [req.code.as_str()];
@@ -346,9 +402,12 @@ impl QaNodeClient {
                 parsed.scope
             )));
         }
-        if parsed.session_token.trim().is_empty() || parsed.session_id.trim().is_empty() {
+        if parsed.session_token.trim().is_empty()
+            || parsed.session_id.trim().is_empty()
+            || contains_forbidden_control_chars(&parsed.session_token)
+        {
             return Err(ClientError::InvalidResponse(
-                "pair exchange response missing session credentials".to_string(),
+                "pair exchange response missing or invalid session credentials".to_string(),
             ));
         }
         Ok(parsed)
@@ -512,6 +571,7 @@ impl QaNodeClient {
         validate_url_segment("requestId", request_id)?;
         validate_url_segment("platform", platform)?;
         validate_url_segment("relPath", rel_path)?;
+        let safe_ct = validate_content_type(content_type)?;
         if attempt < 1 {
             return Err(ClientError::InvalidParameter(
                 "attempt must be >= 1".to_string(),
@@ -521,7 +581,7 @@ impl QaNodeClient {
         let path =
             format!("/api/qa-node/jobs/{request_id}/{platform}/{attempt}/artifacts/{rel_path}");
         let (status, raw) = self
-            .send_raw("PUT", &path, Some(content_type), bytes, &[])
+            .send_raw("PUT", &path, Some(&safe_ct), bytes, &[])
             .await?;
         if status == StatusCode::INSUFFICIENT_STORAGE {
             let (code, message) = extract_error_fields(&raw, "insufficient_disk_space");
@@ -724,44 +784,38 @@ impl QaNodeClient {
         let resp_tmp = tmp_dir.join(format!("af-qa-node-resp-{}.bin", uuid::Uuid::new_v4()));
 
         let write_body = if !body.is_empty() {
-            tokio::fs::write(&body_tmp, &body).await.map_err(|err| {
+            write_private_tmp(&body_tmp, &body).map_err(|err| {
                 ClientError::Transport(self.redact_error(&err.to_string(), extra_secrets))
             })?;
             true
         } else {
             false
         };
+        write_private_tmp(&resp_tmp, &[]).map_err(|err| {
+            let _ = std::fs::remove_file(&body_tmp);
+            ClientError::Transport(self.redact_error(&err.to_string(), extra_secrets))
+        })?;
 
-        let mut cfg = format!(
-            "url = \"{}\"\nrequest = \"{method}\"\nmax-time = {}\noutput = \"{}\"\nwrite-out = \"%{{http_code}}\"\nsilent\nshow-error\n",
-            escape_curl_cfg(parsed.as_str()),
+        let cfg = build_curl_config(
+            parsed.as_str(),
+            method,
             self.timeout.as_secs().max(1),
-            escape_curl_cfg(&resp_tmp.to_string_lossy()),
-        );
-        if let Some(ref tok) = self.bearer_token {
-            cfg.push_str(&format!(
-                "header = \"Authorization: Bearer {}\"\n",
-                escape_curl_cfg(tok)
-            ));
-        }
-        if let Some(ct) = content_type {
-            cfg.push_str(&format!(
-                "header = \"Content-Type: {}\"\n",
-                escape_curl_cfg(ct)
-            ));
-        }
-        if write_body {
-            cfg.push_str(&format!(
-                "data-binary = \"@{}\"\n",
-                escape_curl_cfg(&body_tmp.to_string_lossy())
-            ));
-        }
+            &resp_tmp,
+            self.bearer_token.as_deref(),
+            content_type,
+            if write_body { Some(&body_tmp) } else { None },
+        )
+        .inspect_err(|_| {
+            let _ = std::fs::remove_file(&body_tmp);
+            let _ = std::fs::remove_file(&resp_tmp);
+        })?;
 
         let mut child = Command::new("/usr/bin/curl")
             .args(["-q", "-K", "-"])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
+            .kill_on_drop(true)
             .spawn()
             .map_err(|err| {
                 let _ = std::fs::remove_file(&body_tmp);
@@ -810,8 +864,47 @@ impl QaNodeClient {
     }
 }
 
-fn escape_curl_cfg(raw: &str) -> String {
-    raw.replace('\\', "\\\\").replace('"', "\\\"")
+pub fn build_curl_config(
+    url: &str,
+    method: &str,
+    max_time_secs: u64,
+    resp_path: &Path,
+    bearer_token: Option<&str>,
+    content_type: Option<&str>,
+    body_path: Option<&Path>,
+) -> Result<String, ClientError> {
+    let safe_url = format_curl_cfg_value("url", url)?;
+    let safe_method = format_curl_cfg_value("method", method)?;
+    let safe_resp = format_curl_cfg_value("output", &resp_path.to_string_lossy())?;
+    let mut cfg = format!(
+        "url = \"{safe_url}\"\nrequest = \"{safe_method}\"\nmax-time = {max_time_secs}\noutput = \"{safe_resp}\"\nwrite-out = \"%{{http_code}}\"\nsilent\nshow-error\n"
+    );
+    if let Some(tok) = bearer_token {
+        let safe_tok = format_curl_cfg_value("bearerToken", tok)?;
+        cfg.push_str(&format!("header = \"Authorization: Bearer {safe_tok}\"\n"));
+    }
+    if let Some(ct) = content_type {
+        let valid_ct = validate_content_type(ct)?;
+        let safe_ct = format_curl_cfg_value("contentType", &valid_ct)?;
+        cfg.push_str(&format!("header = \"Content-Type: {safe_ct}\"\n"));
+    }
+    if let Some(bp) = body_path {
+        let safe_body = format_curl_cfg_value("bodyPath", &bp.to_string_lossy())?;
+        cfg.push_str(&format!("data-binary = \"@{safe_body}\"\n"));
+    }
+    Ok(cfg)
+}
+
+fn write_private_tmp(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        opts.mode(0o600);
+    }
+    let mut f = opts.open(path)?;
+    f.write_all(data)?;
+    Ok(())
 }
 
 fn require_non_empty(field: &str, value: &str) -> Result<(), ClientError> {
@@ -820,7 +913,7 @@ fn require_non_empty(field: &str, value: &str) -> Result<(), ClientError> {
             "{field} must not be empty"
         )));
     }
-    Ok(())
+    validate_no_control_crlf(field, value)
 }
 
 fn validate_url_segment(field: &str, value: &str) -> Result<(), ClientError> {

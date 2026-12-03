@@ -10,19 +10,22 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::process::Command;
 
-use crate::client::ReportedTestResult;
+use crate::client::{ReportedTestResult, validate_content_type};
+use crate::journal::ProcessIdentity;
 
 const PGID_POLL_INTERVAL: Duration = Duration::from_millis(25);
 const CANCEL_REAP_GRACE: Duration = Duration::from_millis(400);
 const CANCEL_EXIT_WAIT: Duration = Duration::from_millis(1000);
 
-const STRIPPED_ENV_PREFIXES: &[&str] = &[
-    "ANTHROPIC_",
-    "OPENAI_",
-    "GEMINI_",
-    "GOOGLE_API_",
-    "JEV_",
-    "AF_PUBLISH_GIT_",
+const ALLOWED_CHILD_ENV_VARS: &[&str] = &[
+    "PATH",
+    "HOME",
+    "LANG",
+    "TMPDIR",
+    "DEVELOPER_DIR",
+    "ANDROID_HOME",
+    "ANDROID_SDK_ROOT",
+    "JAVA_HOME",
 ];
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -49,6 +52,20 @@ pub fn map_closed_world_verdict(raw: &str) -> QaVerdict {
         "FAIL" => QaVerdict::Fail,
         _ => QaVerdict::Blocked,
     }
+}
+
+pub fn validate_suite_id(raw: &str) -> Result<(), String> {
+    if raw.is_empty()
+        || raw.len() > 128
+        || raw.starts_with('-')
+        || raw.contains("..")
+        || !raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return Err(format!("invalid suite_id: {raw}"));
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone)]
@@ -85,7 +102,7 @@ pub struct ExecutionOutput {
     pub checkout_sha: Option<String>,
     pub artifact_sha256: Option<String>,
     pub installed_sha256: Option<String>,
-    pub app_qa_run_id: String,
+    pub app_qa_run_id: Option<String>,
     pub device_id: Option<String>,
     pub device_name: Option<String>,
     pub os_version: Option<String>,
@@ -100,6 +117,7 @@ pub type ResultFuture = Pin<Box<dyn Future<Output = ExecutionOutput> + Send>>;
 
 pub struct ExecutionHandle {
     pub pgid: Option<u32>,
+    pub process_identity: Option<ProcessIdentity>,
     cancel_fn: Option<Box<dyn FnOnce() -> CancelFuture + Send>>,
     pub result: ResultFuture,
 }
@@ -107,11 +125,13 @@ pub struct ExecutionHandle {
 impl ExecutionHandle {
     pub fn new(
         pgid: Option<u32>,
+        process_identity: Option<ProcessIdentity>,
         cancel_fn: impl FnOnce() -> CancelFuture + Send + 'static,
         result: ResultFuture,
     ) -> Self {
         Self {
             pgid,
+            process_identity,
             cancel_fn: Some(Box::new(cancel_fn)),
             result,
         }
@@ -128,7 +148,8 @@ pub trait QaExecutor: Send + Sync {
     fn start(&self, job: QaJobContext) -> ExecutionHandle;
 }
 
-pub fn build_app_qa_run_args(job: &QaJobContext) -> Vec<String> {
+pub fn build_app_qa_run_args(job: &QaJobContext) -> Result<Vec<String>, String> {
+    validate_suite_id(&job.suite_id)?;
     let mut args = vec![
         "run".to_string(),
         job.suite_id.clone(),
@@ -144,7 +165,7 @@ pub fn build_app_qa_run_args(job: &QaJobContext) -> Vec<String> {
         args.push("--device".to_string());
         args.push(format!("{}:{device_id}", job.platform));
     }
-    args
+    Ok(args)
 }
 
 pub fn format_app_qa_run_id(request_id: &str, platform: &str, attempt: i64) -> String {
@@ -232,14 +253,22 @@ pub fn parse_app_qa_summary_v2(raw_text: &str, job: &QaJobContext) -> ExecutionO
         }
     };
 
-    if let Some(ref schema) = parsed.schema
-        && schema.trim() != "app-qa/summary/v2"
-    {
-        return blocked_output(
-            job,
-            "unsupported_summary_schema",
-            Some(format!("unsupported schema: {}", schema.trim())),
-        );
+    match parsed.schema.as_deref().map(str::trim) {
+        Some("app-qa/summary/v2") => {}
+        Some(other) => {
+            return blocked_output(
+                job,
+                "unsupported_summary_schema",
+                Some(format!("unsupported schema: {other}")),
+            );
+        }
+        None => {
+            return blocked_output(
+                job,
+                "unsupported_summary_schema",
+                Some("missing $schema field".to_string()),
+            );
+        }
     }
 
     let raw_tests = parsed.tests.unwrap_or_default();
@@ -331,13 +360,34 @@ pub fn parse_app_qa_summary_v2(raw_text: &str, job: &QaJobContext) -> ExecutionO
         }
     }
 
-    let verdict = if has_fail {
+    let built_commit_sha = parsed.built_commit_sha.and_then(|s| non_empty_opt(&s));
+    let checkout_sha = parsed.checkout_sha.and_then(|s| non_empty_opt(&s));
+    let artifact_sha256 = parsed.artifact_sha256.and_then(|s| non_empty_opt(&s));
+    let installed_sha256 = parsed.installed_sha256.and_then(|s| non_empty_opt(&s));
+    let app_qa_run_id = parsed.run_id.and_then(|s| non_empty_opt(&s));
+
+    let mut verdict = if has_fail {
         QaVerdict::Fail
     } else if has_blocked {
         QaVerdict::Blocked
     } else {
         QaVerdict::Pass
     };
+
+    let mut override_code: Option<String> = None;
+    let mut override_failed_step: Option<String> = None;
+
+    if matches!(verdict, QaVerdict::Pass | QaVerdict::Fail)
+        && (built_commit_sha.is_none() || artifact_sha256.is_none() || installed_sha256.is_none())
+    {
+        verdict = QaVerdict::Blocked;
+        override_code = Some("binding_mismatch".to_string());
+        override_failed_step = Some("missing_binding_evidence".to_string());
+    } else if verdict == QaVerdict::Pass && job.required_test_ids.is_empty() {
+        verdict = QaVerdict::Blocked;
+        override_code = Some("required_missing".to_string());
+        override_failed_step = Some("required_test_ids_missing".to_string());
+    }
 
     let matched_device = parsed.devices.as_ref().and_then(|devs| {
         devs.iter()
@@ -358,14 +408,12 @@ pub fn parse_app_qa_summary_v2(raw_text: &str, job: &QaJobContext) -> ExecutionO
         .or_else(|| non_empty_opt(&job.device_name));
     let os_version = parsed.os_version.or_else(|| job.os_version.clone());
 
-    let failed_step = parsed
-        .failed_step
-        .filter(|s| !s.trim().is_empty())
+    let failed_step = override_failed_step
+        .or_else(|| parsed.failed_step.filter(|s| !s.trim().is_empty()))
         .or_else(|| find_first_failed_step(&raw_tests));
 
-    let code = parsed
-        .code
-        .filter(|s| !s.trim().is_empty())
+    let code = override_code
+        .or_else(|| parsed.code.filter(|s| !s.trim().is_empty()))
         .or(first_test_code)
         .or_else(|| {
             if verdict == QaVerdict::Blocked && tests.is_empty() {
@@ -426,9 +474,7 @@ pub fn parse_app_qa_summary_v2(raw_text: &str, job: &QaJobContext) -> ExecutionO
                 let content_type = item
                     .content_type
                     .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(ToString::to_string)
+                    .and_then(|ct| validate_content_type(ct).ok())
                     .unwrap_or_else(|| infer_content_type(rel_name).to_string());
                 artifacts.push(ProducedArtifact {
                     rel_path: rel_name.to_string(),
@@ -439,31 +485,18 @@ pub fn parse_app_qa_summary_v2(raw_text: &str, job: &QaJobContext) -> ExecutionO
         }
     }
 
-    let required_test_ids = if !job.required_test_ids.is_empty() {
-        job.required_test_ids.clone()
-    } else {
-        tests.iter().map(|t| t.id.clone()).collect()
-    };
-
     ExecutionOutput {
         verdict,
         code,
-        built_commit_sha: parsed
-            .built_commit_sha
-            .or_else(|| non_empty_opt(&job.commit_sha)),
-        checkout_sha: parsed
-            .checkout_sha
-            .or_else(|| non_empty_opt(&job.commit_sha)),
-        artifact_sha256: parsed.artifact_sha256,
-        installed_sha256: parsed.installed_sha256,
-        app_qa_run_id: parsed
-            .run_id
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| job.app_qa_run_id.clone()),
+        built_commit_sha,
+        checkout_sha,
+        artifact_sha256,
+        installed_sha256,
+        app_qa_run_id,
         device_id,
         device_name,
         os_version,
-        required_test_ids,
+        required_test_ids: job.required_test_ids.clone(),
         tests,
         failed_step,
         artifacts,
@@ -532,11 +565,11 @@ fn blocked_output(job: &QaJobContext, code: &str, failed_step: Option<String>) -
     ExecutionOutput {
         verdict: QaVerdict::Blocked,
         code: Some(code.to_string()),
-        built_commit_sha: non_empty_opt(&job.commit_sha),
-        checkout_sha: non_empty_opt(&job.commit_sha),
+        built_commit_sha: None,
+        checkout_sha: None,
         artifact_sha256: None,
         installed_sha256: None,
-        app_qa_run_id: job.app_qa_run_id.clone(),
+        app_qa_run_id: None,
         device_id: non_empty_opt(&job.device_id),
         device_name: non_empty_opt(&job.device_name),
         os_version: job.os_version.clone(),
@@ -598,6 +631,105 @@ pub fn infer_content_type(filename: &str) -> &'static str {
 
 pub fn is_safe_child_pgid(pgid: u32) -> bool {
     pgid > 1 && pgid <= i32::MAX as u32 && pgid != std::process::id()
+}
+
+#[cfg(unix)]
+pub fn current_boot_id() -> Option<String> {
+    if let Ok(raw) = fs::read_to_string("/proc/sys/kernel/random/boot_id") {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
+    for sysctl_bin in ["/usr/sbin/sysctl", "/sbin/sysctl", "sysctl"] {
+        if let Ok(out) = std::process::Command::new(sysctl_bin)
+            .args(["-n", "kern.boottime"])
+            .env("LC_ALL", "C")
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            && out.status.success()
+        {
+            let val = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if !val.is_empty() {
+                return Some(val);
+            }
+        }
+    }
+    None
+}
+
+#[cfg(not(unix))]
+pub fn current_boot_id() -> Option<String> {
+    None
+}
+
+#[cfg(unix)]
+pub fn capture_process_identity(pgid: u32) -> Option<ProcessIdentity> {
+    if !is_safe_child_pgid(pgid) {
+        return None;
+    }
+    let boot_id = current_boot_id()?;
+    let pid_arg = pgid.to_string();
+    for ps_bin in ["/bin/ps", "/usr/bin/ps", "ps"] {
+        let Ok(out) = std::process::Command::new(ps_bin)
+            .args(["-p", pid_arg.as_str(), "-o", "lstart="])
+            .env("LC_ALL", "C")
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+        else {
+            continue;
+        };
+        if !out.status.success() {
+            return None;
+        }
+        let lstart = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if lstart.is_empty() {
+            return None;
+        }
+        let Ok(comm_out) = std::process::Command::new(ps_bin)
+            .args(["-p", pid_arg.as_str(), "-o", "comm="])
+            .env("LC_ALL", "C")
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+        else {
+            return None;
+        };
+        if !comm_out.status.success() {
+            return None;
+        }
+        let exe = String::from_utf8_lossy(&comm_out.stdout).trim().to_string();
+        if exe.is_empty() {
+            return None;
+        }
+        return Some(ProcessIdentity {
+            pgid,
+            lstart,
+            exe,
+            boot_id,
+        });
+    }
+    None
+}
+
+#[cfg(not(unix))]
+pub fn capture_process_identity(_pgid: u32) -> Option<ProcessIdentity> {
+    None
+}
+
+pub fn verify_process_identity(expected: &ProcessIdentity) -> bool {
+    if !is_safe_child_pgid(expected.pgid) {
+        return false;
+    }
+    let Some(live) = capture_process_identity(expected.pgid) else {
+        return false;
+    };
+    live.pgid == expected.pgid
+        && live.boot_id == expected.boot_id
+        && live.lstart == expected.lstart
+        && live.exe == expected.exe
 }
 
 #[cfg(unix)]
@@ -665,28 +797,40 @@ pub fn is_process_group_alive(_pgid: u32) -> bool {
 }
 
 #[cfg(unix)]
-pub async fn reap_process_group_async(pgid: u32, grace: Duration) {
-    if !is_safe_child_pgid(pgid) || !is_process_group_alive(pgid) {
-        return;
+pub async fn reap_verified_process_group_async(
+    identity: &ProcessIdentity,
+    grace: Duration,
+) -> bool {
+    if !verify_process_identity(identity) {
+        return false;
     }
+    let pgid = identity.pgid;
     let _ = signal_process_group(pgid, "TERM");
     let deadline = tokio::time::Instant::now() + grace;
     while is_process_group_alive(pgid) {
         let now = tokio::time::Instant::now();
         if now >= deadline {
-            let _ = signal_process_group(pgid, "KILL");
+            if verify_process_identity(identity) {
+                let _ = signal_process_group(pgid, "KILL");
+            }
             let kill_deadline = tokio::time::Instant::now() + Duration::from_millis(250);
             while is_process_group_alive(pgid) && tokio::time::Instant::now() < kill_deadline {
                 tokio::time::sleep(PGID_POLL_INTERVAL).await;
             }
-            return;
+            return true;
         }
         tokio::time::sleep(PGID_POLL_INTERVAL.min(deadline - now)).await;
     }
+    true
 }
 
 #[cfg(not(unix))]
-pub async fn reap_process_group_async(_pgid: u32, _grace: Duration) {}
+pub async fn reap_verified_process_group_async(
+    _identity: &ProcessIdentity,
+    _grace: Duration,
+) -> bool {
+    false
+}
 
 #[derive(Debug, Clone)]
 pub struct AppQaCliExecutor {
@@ -716,26 +860,35 @@ impl Default for AppQaCliExecutor {
 
 impl QaExecutor for AppQaCliExecutor {
     fn start(&self, job: QaJobContext) -> ExecutionHandle {
-        let args = build_app_qa_run_args(&job);
+        let args = match build_app_qa_run_args(&job) {
+            Ok(a) => a,
+            Err(msg) => {
+                let out = blocked_output(&job, "invalid_suite_id", Some(msg));
+                return ExecutionHandle::new(
+                    None,
+                    None,
+                    || Box::pin(async {}),
+                    Box::pin(async move { out }),
+                );
+            }
+        };
         if let Some(parent) = job.result_json_path.parent() {
             let _ = fs::create_dir_all(parent);
         }
 
         let mut cmd = Command::new(&self.app_qa_bin);
         cmd.args(&args)
+            .env_clear()
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
+        for key in ALLOWED_CHILD_ENV_VARS {
+            if let Ok(val) = std::env::var(key) {
+                cmd.env(key, val);
+            }
+        }
         if let Some(ref cwd) = self.cwd {
             cmd.current_dir(cwd);
-        }
-        for (key, _) in std::env::vars() {
-            if STRIPPED_ENV_PREFIXES
-                .iter()
-                .any(|prefix| key.starts_with(prefix))
-            {
-                cmd.env_remove(&key);
-            }
         }
         #[cfg(unix)]
         {
@@ -749,6 +902,7 @@ impl QaExecutor for AppQaCliExecutor {
                 let out = blocked_output(&job, "app_qa_spawn_error", Some(msg));
                 return ExecutionHandle::new(
                     None,
+                    None,
                     || Box::pin(async {}),
                     Box::pin(async move { out }),
                 );
@@ -756,6 +910,7 @@ impl QaExecutor for AppQaCliExecutor {
         };
 
         let pgid = child.id();
+        let process_identity = pgid.and_then(capture_process_identity);
         let (cancel_tx, mut cancel_rx) = tokio::sync::oneshot::channel::<()>();
         let (cancel_done_tx, cancel_done_rx) = tokio::sync::oneshot::channel::<()>();
         let (result_tx, result_rx) = tokio::sync::oneshot::channel::<ExecutionOutput>();
@@ -766,11 +921,13 @@ impl QaExecutor for AppQaCliExecutor {
             let status = tokio::select! {
                 res = child.wait() => res.ok(),
                 _ = &mut cancel_rx => {
+                    #[cfg(unix)]
                     if let Some(group_id) = pgid {
                         let _ = signal_process_group(group_id, "TERM");
                     }
                     let waited = tokio::time::timeout(CANCEL_REAP_GRACE, child.wait()).await;
                     if waited.is_err() || pgid.is_some_and(is_process_group_alive) {
+                        #[cfg(unix)]
                         if let Some(group_id) = pgid {
                             let _ = signal_process_group(group_id, "KILL");
                         }
@@ -790,6 +947,12 @@ impl QaExecutor for AppQaCliExecutor {
                     return;
                 }
             };
+            #[cfg(unix)]
+            if let Some(group_id) = pgid
+                && is_process_group_alive(group_id)
+            {
+                let _ = signal_process_group(group_id, "TERM");
+            }
             let output = if !job_for_task.result_json_path.exists() {
                 let step = match status {
                     Some(st) => format!("app_qa_result_json_missing (exit: {st})"),
@@ -831,6 +994,6 @@ impl QaExecutor for AppQaCliExecutor {
             }
         });
 
-        ExecutionHandle::new(pgid, cancel_fn, result_fut)
+        ExecutionHandle::new(pgid, process_identity, cancel_fn, result_fut)
     }
 }

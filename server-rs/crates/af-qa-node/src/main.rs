@@ -403,6 +403,7 @@ async fn cmd_run(args: &[String]) -> u8 {
 fn runner_error_exit_code(err: &RunnerError) -> u8 {
     match err {
         RunnerError::Config(_) => 2,
+        RunnerError::HygieneBlocked(_) => 3,
         RunnerError::Journal(_) => 5,
         RunnerError::Client(ClientError::Unauthorized { .. } | ClientError::Forbidden { .. }) => 4,
         RunnerError::Client(ClientError::Transport(_)) => 75,

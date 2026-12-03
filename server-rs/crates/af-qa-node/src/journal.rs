@@ -7,6 +7,8 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use uuid::Uuid;
 
+use crate::client::ReportAttemptRequest;
+
 #[cfg(unix)]
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 
@@ -23,11 +25,36 @@ pub enum JournalError {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ProcessIdentity {
+    pub pgid: u32,
+    pub lstart: String,
+    pub exe: String,
+    pub boot_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum JournalState {
-    Reserved { lease_id: String },
-    Started { lease_id: String, pgid: Option<u32> },
-    Completed { lease_id: String, outcome: String },
+    Reserved {
+        lease_id: String,
+    },
+    Starting {
+        lease_id: String,
+    },
+    Started {
+        lease_id: String,
+        process: Option<ProcessIdentity>,
+    },
+    Reporting {
+        lease_id: String,
+        body: Box<ReportAttemptRequest>,
+        result_sha256: String,
+    },
+    Completed {
+        lease_id: String,
+        outcome: String,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -63,7 +90,7 @@ impl JournalEntry {
         }
     }
 
-    pub fn with_started(&self, lease_id: String, pgid: Option<u32>) -> Self {
+    pub fn with_starting(&self, lease_id: String) -> Self {
         Self {
             request_id: self.request_id.clone(),
             platform: self.platform.clone(),
@@ -71,7 +98,40 @@ impl JournalEntry {
             app_qa_run_id: self.app_qa_run_id.clone(),
             reserved_at: self.reserved_at.clone(),
             updated_at: now_iso(),
-            state: JournalState::Started { lease_id, pgid },
+            state: JournalState::Starting { lease_id },
+        }
+    }
+
+    pub fn with_started(&self, lease_id: String, process: Option<ProcessIdentity>) -> Self {
+        Self {
+            request_id: self.request_id.clone(),
+            platform: self.platform.clone(),
+            attempt: self.attempt,
+            app_qa_run_id: self.app_qa_run_id.clone(),
+            reserved_at: self.reserved_at.clone(),
+            updated_at: now_iso(),
+            state: JournalState::Started { lease_id, process },
+        }
+    }
+
+    pub fn with_reporting(
+        &self,
+        lease_id: String,
+        body: ReportAttemptRequest,
+        result_sha256: String,
+    ) -> Self {
+        Self {
+            request_id: self.request_id.clone(),
+            platform: self.platform.clone(),
+            attempt: self.attempt,
+            app_qa_run_id: self.app_qa_run_id.clone(),
+            reserved_at: self.reserved_at.clone(),
+            updated_at: now_iso(),
+            state: JournalState::Reporting {
+                lease_id,
+                body: Box::new(body),
+                result_sha256,
+            },
         }
     }
 
@@ -123,9 +183,10 @@ impl JobJournal {
 
     pub fn reserve_exclusive(&self, entry: &JournalEntry) -> Result<PathBuf, JournalError> {
         let path = self.entry_path(&entry.request_id, &entry.platform, entry.attempt)?;
+        let dir_existed = self.dir.exists();
         fs::create_dir_all(&self.dir).map_err(|err| JournalError::Io(err.to_string()))?;
         #[cfg(unix)]
-        {
+        if !dir_existed {
             let _ = fs::set_permissions(&self.dir, fs::Permissions::from_mode(0o700));
         }
 
