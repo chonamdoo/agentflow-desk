@@ -179,13 +179,33 @@ def find_attr_end(clean: str, hash_pos: int) -> Optional[int]:
     return None
 
 
+def split_top_level_paren_commas(text: str) -> List[str]:
+    parts: List[str] = []
+    depth = 0
+    start = 0
+    for idx, ch in enumerate(text):
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            if depth == 0:
+                return []
+            depth -= 1
+        elif ch == "," and depth == 0:
+            parts.append(text[start:idx])
+            start = idx + 1
+    if depth != 0:
+        return []
+    parts.append(text[start:])
+    return parts
+
+
 def is_cfg_test_attr(attr_text: str) -> bool:
     compact = WS_RE.sub("", attr_text)
     if compact == "#[cfg(test)]":
         return True
     if compact.startswith("#[cfg(all(") and compact.endswith("))]"):
         inner = compact[len("#[cfg(all("):-3]
-        parts = [p.strip() for p in inner.split(",")]
+        parts = [p.strip() for p in split_top_level_paren_commas(inner)]
         return "test" in parts
     return False
 

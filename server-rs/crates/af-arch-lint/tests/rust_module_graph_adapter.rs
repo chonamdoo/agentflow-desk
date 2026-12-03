@@ -388,7 +388,12 @@ fn use_regex_does_not_match_cause_or_pause_and_resolves_relative_child_mods_and_
             "    af_cli::invoke_af();\n",
             "    b1::run_db();\n",
             "}\n",
-            "#[cfg(all(test, unix))]\n",
+            "#[cfg(all(unix, not(any(windows, test, miri))))]\n",
+            "pub mod prod_unix {\n",
+            "    use af_redact::redact;\n",
+            "    pub fn run() { redact(); }\n",
+            "}\n",
+            "#[cfg(all(test, not(windows)))]\n",
             "mod unix_tests {\n",
             "    use af_gamma::never_included;\n",
             "    fn t() { never_included(); }\n",
@@ -440,12 +445,16 @@ fn use_regex_does_not_match_cause_or_pause_and_resolves_relative_child_mods_and_
         "af_desk_server::routes_batch2".to_string(),
         "af_desk_server::routes_batch1".to_string(),
     )));
+    assert!(edge_pairs.contains(&(
+        "af_desk_server::routes_batch2".to_string(),
+        "af_redact".to_string(),
+    )));
     assert!(edge_pairs.contains(&("af_desk_server".to_string(), "af_redact".to_string(),)));
     assert!(
         !edge_pairs
             .iter()
             .any(|(_, to)| to == "af_gamma" || to.starts_with("af_gamma::")),
-        "#[cfg(all(test, unix))] must not emit af_gamma edges: {edge_pairs:?}"
+        "#[cfg(all(test, not(windows)))] must not emit af_gamma edges: {edge_pairs:?}"
     );
 
     let _ = fs::remove_dir_all(&dir);

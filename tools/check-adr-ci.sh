@@ -170,8 +170,11 @@ cargo run --quiet --manifest-path "$REPO_ROOT/server-rs/Cargo.toml" -p af-arch-l
 echo "[stage 10/10] skill-eval-loop offline deterministic self-tests"
 if [ -d "$REPO_ROOT/tools/skill-eval-loop/tests" ]; then
   python3 -I -B -m unittest discover -s "$REPO_ROOT/tools/skill-eval-loop/tests" -v
+elif [ "$STRICT_MODE" -eq 1 ]; then
+  echo "check-adr-ci.sh: Stage 10 failed (tools/skill-eval-loop/tests missing under CI=true/--strict)" >&2
+  exit 1
 else
-  echo "[stage 10/10] SKIPPED: tools/skill-eval-loop/tests not present"
+  echo "[stage 10/10] SKIPPED (local only): tools/skill-eval-loop/tests not present (CI=true/--strict fails closed)"
 fi
 
 if [ "$STAGE7_SKIPPED" -eq 1 ]; then
