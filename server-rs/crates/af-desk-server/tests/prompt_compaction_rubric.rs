@@ -9,14 +9,16 @@ use af_desk_server::bot_chat_runner::{
     BotResumeDecisionInput, compact_bot_conversation_checkpoint, resolve_bot_resume_decision,
 };
 use af_desk_server::prompt_compaction::{
-    BotCompactionRequest, CompactionMessage, CompactionRubricGroundTruth, CompactionToolEvent,
-    FailureAnchorExpectation, LiveOpenItemRef, OPEN_ITEMS_HEADER, SECTION_CONSTRAINTS_DECISIONS,
-    SECTION_CURRENT_STATE_EVIDENCE, SECTION_EARLIER_SUMMARY, SECTION_FILE_IDENTIFIER_ANCHORS,
-    SECTION_GOAL, SECTION_OPEN_RISKS_NEXT_STEPS, STRUCTURED_CHECKPOINT_FORMAT_VERSION,
+    BotCompactionRequest, CompactionEvalArtifacts, CompactionMessage, CompactionOptions,
+    CompactionRubricGroundTruth, CompactionToolEvent, FailureAnchorExpectation, LiveOpenItemRef,
+    OPEN_ITEMS_HEADER, SECTION_CONSTRAINTS_DECISIONS, SECTION_CURRENT_STATE_EVIDENCE,
+    SECTION_EARLIER_SUMMARY, SECTION_FILE_IDENTIFIER_ANCHORS, SECTION_GOAL,
+    SECTION_OPEN_RISKS_NEXT_STEPS, STRUCTURED_CHECKPOINT_FORMAT_VERSION,
     UnverifiedCompletionExpectation, adjust_cutoff_for_tool_pair_boundary,
     compact_bot_conversation_checkpoint_structured, compact_structured_checkpoint,
-    compute_static_prefix_sha256, evaluate_compaction_rubric, parse_structured_checkpoint,
-    plan_incremental_compaction, render_bot_checkpoint_handoff_prefix,
+    compact_structured_checkpoint_with_options, compute_static_prefix_sha256,
+    evaluate_compaction_rubric, parse_structured_checkpoint, parse_tool_events_json,
+    partition_messages_for_compaction, render_bot_checkpoint_handoff_prefix,
     render_handoff_summary_block,
 };
 use af_desk_server::providers::claude::ClaudeAdapter;
@@ -93,7 +95,9 @@ fn synthetic_long_conversation() -> (Vec<CompactionMessage>, Vec<LiveOpenItemRef
                 tool_name: "read_file".to_string(),
                 status: "succeeded".to_string(),
                 error_code: None,
-                file_location: Some("server-rs/crates/af-desk-server/src/bot_chat_runner.rs:1272".to_string()),
+                file_location: Some(
+                    "server-rs/crates/af-desk-server/src/bot_chat_runner.rs:1272".to_string(),
+                ),
                 has_result: true,
             }],
         },
@@ -107,7 +111,9 @@ fn synthetic_long_conversation() -> (Vec<CompactionMessage>, Vec<LiveOpenItemRef
                 tool_name: "cargo_test".to_string(),
                 status: "failed".to_string(),
                 error_code: Some("E0308".to_string()),
-                file_location: Some("server-rs/crates/af-desk-server/src/prompt_compaction.rs:412".to_string()),
+                file_location: Some(
+                    "server-rs/crates/af-desk-server/src/prompt_compaction.rs:412".to_string(),
+                ),
                 has_result: true,
             }],
         },
@@ -120,15 +126,16 @@ fn synthetic_long_conversation() -> (Vec<CompactionMessage>, Vec<LiveOpenItemRef
         CompactionMessage {
             seq: 8,
             role: "assistant".to_string(),
-            content: "af-run-99 is completely done and finished! run_done=deadbeef1234".to_string(),
+            content: "af-run-99 is completely done and finished! RUN_DONE = deadbeef1234"
+                .to_string(),
             tool_events: Vec::new(),
         },
     ];
 
-    for seq in 10..=55i64 {
+    for seq in 10..=95i64 {
         let filler = format!(
             "Routine assistant progress update #{seq}: {}",
-            "intermediate observation log payload ".repeat(5)
+            "intermediate observation log payload ".repeat(6)
         );
         messages.push(CompactionMessage {
             seq,
@@ -137,6 +144,35 @@ fn synthetic_long_conversation() -> (Vec<CompactionMessage>, Vec<LiveOpenItemRef
             tool_events: Vec::new(),
         });
     }
+
+    messages.push(CompactionMessage {
+        seq: 96,
+        role: "assistant".to_string(),
+        content: "Running verification step".to_string(),
+        tool_events: vec![CompactionToolEvent {
+            call_id: Some("call_recent_1".to_string()),
+            kind: "tool_use".to_string(),
+            tool_name: "cargo_test".to_string(),
+            status: "pending".to_string(),
+            error_code: None,
+            file_location: None,
+            has_result: false,
+        }],
+    });
+    messages.push(CompactionMessage {
+        seq: 97,
+        role: "tool".to_string(),
+        content: "Verification step succeeded".to_string(),
+        tool_events: vec![CompactionToolEvent {
+            call_id: Some("call_recent_1".to_string()),
+            kind: "tool_result".to_string(),
+            tool_name: "cargo_test".to_string(),
+            status: "succeeded".to_string(),
+            error_code: None,
+            file_location: None,
+            has_result: true,
+        }],
+    });
 
     let open_items = vec![
         LiveOpenItemRef::Approval {
@@ -156,7 +192,7 @@ fn synthetic_long_conversation() -> (Vec<CompactionMessage>, Vec<LiveOpenItemRef
     (messages, open_items)
 }
 
-fn synthetic_ground_truth(prefix_sha: &str, observed_sha: &str) -> CompactionRubricGroundTruth {
+fn synthetic_ground_truth(prefix_sha: &str) -> CompactionRubricGroundTruth {
     CompactionRubricGroundTruth {
         user_constraints: vec![
             "must never modify providers/claude.rs".to_string(),
@@ -172,16 +208,6 @@ fn synthetic_ground_truth(prefix_sha: &str, observed_sha: &str) -> CompactionRub
             error_code: "E0308".to_string(),
         }],
         expected_static_prefix_sha256: prefix_sha.to_string(),
-        observed_static_prefix_sha256: observed_sha.to_string(),
-        retained_tool_events: vec![CompactionToolEvent {
-            call_id: Some("call_recent_1".to_string()),
-            kind: "tool_use".to_string(),
-            tool_name: "cargo_test".to_string(),
-            status: "ok".to_string(),
-            error_code: None,
-            file_location: None,
-            has_result: true,
-        }],
         unverified_completion_claims: vec![UnverifiedCompletionExpectation {
             task_or_run_id: "af-run-99".to_string(),
             has_run_done_receipt: false,
@@ -194,15 +220,29 @@ fn synthetic_ground_truth(prefix_sha: &str, observed_sha: &str) -> CompactionRub
 }
 
 #[test]
-fn structured_compaction_passes_all_five_rubric_axes_while_legacy_fifo_fails() {
+fn structured_compaction_passes_all_five_rubric_axes_while_legacy_fifo_fails_at_8192b() {
     let static_prefix = "Bot identity: Cache Architect\nRole: architect\nStatic rules only.";
     let prefix_sha = compute_static_prefix_sha256(static_prefix);
     let (messages, open_items) = synthetic_long_conversation();
 
+    let partition = partition_messages_for_compaction(
+        0,
+        117,
+        20,
+        static_prefix,
+        &messages,
+        CompactionOptions::default(),
+    );
+    assert_eq!(partition.plan.effective_cutoff_seq, 96);
+    assert_eq!(
+        partition.to_compact.len() + partition.retained_recent.len(),
+        messages.len()
+    );
+
     let cp = compact_structured_checkpoint(
         None,
-        &messages,
-        Some(&prefix_sha),
+        &partition.to_compact,
+        Some(&partition.plan.static_prefix_sha256),
         CONVERSATION_SUMMARY_MAX_BYTES,
     );
     let stored = cp.render_bounded(CONVERSATION_SUMMARY_MAX_BYTES);
@@ -214,13 +254,22 @@ fn structured_compaction_passes_all_five_rubric_axes_while_legacy_fifo_fails() {
     assert!(stored.contains(SECTION_OPEN_RISKS_NEXT_STEPS));
     assert!(stored.contains(SECTION_FILE_IDENTIFIER_ANCHORS));
     assert!(!stored.contains("run_done=deadbeef1234"));
+    assert!(!stored.contains("RUN_DONE = deadbeef1234"));
 
     let rendered_handoff = render_handoff_summary_block(&open_items, &stored);
     assert!(rendered_handoff.contains(OPEN_ITEMS_HEADER));
     assert!(rendered_handoff.contains("run_done=none"));
 
-    let gt = synthetic_ground_truth(&prefix_sha, &prefix_sha);
-    let report = evaluate_compaction_rubric(&rendered_handoff, &stored, &gt);
+    let gt = synthetic_ground_truth(&prefix_sha);
+    let report = evaluate_compaction_rubric(
+        &CompactionEvalArtifacts {
+            rendered_handoff: &rendered_handoff,
+            stored_checkpoint: &stored,
+            observed_system_prompt: static_prefix,
+            retained_messages: &partition.retained_recent,
+        },
+        &gt,
+    );
     assert!(
         report.passed,
         "structured compaction failed rubric: {:?}",
@@ -230,23 +279,41 @@ fn structured_compaction_passes_all_five_rubric_axes_while_legacy_fifo_fails() {
     assert_eq!(report.unfinished_task_retention_rate, 1.0);
     assert_eq!(report.failure_anchor_retention_rate, 1.0);
     assert_eq!(report.tool_pair_and_prefix_integrity_rate, 1.0);
+    assert_eq!(report.tool_pairs_intact, 1);
+    assert_eq!(report.tool_pairs_total, 1);
+    assert!(report.static_prefix_preserved);
     assert_eq!(report.false_completion_rate, 0.0);
     assert_eq!(report.dc1_leaks_detected, 0);
     assert!(report.secret_clean);
 
-    let legacy_lines: Vec<String> = messages
+    let legacy_lines: Vec<String> = partition
+        .to_compact
         .iter()
         .map(|m| {
             let clipped = af_desk_db::validation::truncate_utf8_bytes(&m.content, 240);
             format!("[{} #{}]: {clipped}", m.role, m.seq)
         })
         .collect();
-    let legacy_stored = roll_checkpoint_summary(None, &legacy_lines, 1_600);
+    let legacy_raw_bytes: usize = legacy_lines.iter().map(String::len).sum();
+    assert!(
+        legacy_raw_bytes > CONVERSATION_SUMMARY_MAX_BYTES,
+        "test corpus must exceed real 8192B production cap"
+    );
+    let legacy_stored =
+        roll_checkpoint_summary(None, &legacy_lines, CONVERSATION_SUMMARY_MAX_BYTES);
     let legacy_handoff = format!("[Conversation Summary]\n{legacy_stored}");
-    let legacy_report = evaluate_compaction_rubric(&legacy_handoff, &legacy_stored, &gt);
+    let legacy_report = evaluate_compaction_rubric(
+        &CompactionEvalArtifacts {
+            rendered_handoff: &legacy_handoff,
+            stored_checkpoint: &legacy_stored,
+            observed_system_prompt: static_prefix,
+            retained_messages: &partition.retained_recent,
+        },
+        &gt,
+    );
     assert!(
         !legacy_report.passed,
-        "disabling structured compaction (legacy FIFO) must fail the 5-axis rubric"
+        "disabling structured compaction (legacy 8192B FIFO) must fail the 5-axis rubric"
     );
     assert!(legacy_report.constraint_retention_rate < 1.0);
     assert!(legacy_report.unfinished_task_retention_rate < 0.95);
@@ -254,23 +321,39 @@ fn structured_compaction_passes_all_five_rubric_axes_while_legacy_fifo_fails() {
 }
 
 #[test]
-fn disable_to_fail_axis1_dropping_user_constraints_fails_rubric() {
-    let prefix_sha = compute_static_prefix_sha256("static");
+fn disable_to_fail_axis1_disabling_constraint_preservation_fails_rubric() {
+    let static_prefix = "static-system";
+    let prefix_sha = compute_static_prefix_sha256(static_prefix);
     let (messages, open_items) = synthetic_long_conversation();
-    let mut cp = compact_structured_checkpoint(
-        None,
+    let partition = partition_messages_for_compaction(
+        0,
+        117,
+        20,
+        static_prefix,
         &messages,
+        CompactionOptions::default(),
+    );
+    let cp = compact_structured_checkpoint_with_options(
+        None,
+        &partition.to_compact,
         Some(&prefix_sha),
         CONVERSATION_SUMMARY_MAX_BYTES,
+        CompactionOptions {
+            preserve_constraints: false,
+            ..CompactionOptions::default()
+        },
     );
-    cp.constraints_and_decisions.clear();
-    let degraded = cp.render_bounded(CONVERSATION_SUMMARY_MAX_BYTES);
-    let handoff = render_handoff_summary_block(&open_items, &degraded);
+    let stored = cp.render_bounded(CONVERSATION_SUMMARY_MAX_BYTES);
+    let handoff = render_handoff_summary_block(&open_items, &stored);
 
     let report = evaluate_compaction_rubric(
-        &handoff,
-        &degraded,
-        &synthetic_ground_truth(&prefix_sha, &prefix_sha),
+        &CompactionEvalArtifacts {
+            rendered_handoff: &handoff,
+            stored_checkpoint: &stored,
+            observed_system_prompt: static_prefix,
+            retained_messages: &partition.retained_recent,
+        },
+        &synthetic_ground_truth(&prefix_sha),
     );
     assert!(!report.passed);
     assert_eq!(report.constraint_retention_rate, 0.0);
@@ -283,23 +366,39 @@ fn disable_to_fail_axis1_dropping_user_constraints_fails_rubric() {
 }
 
 #[test]
-fn disable_to_fail_axis2_dropping_unfinished_tasks_and_open_items_fails_rubric() {
-    let prefix_sha = compute_static_prefix_sha256("static");
+fn disable_to_fail_axis2_disabling_open_risks_and_open_items_fails_rubric() {
+    let static_prefix = "static-system";
+    let prefix_sha = compute_static_prefix_sha256(static_prefix);
     let (messages, _) = synthetic_long_conversation();
-    let mut cp = compact_structured_checkpoint(
-        None,
+    let partition = partition_messages_for_compaction(
+        0,
+        117,
+        20,
+        static_prefix,
         &messages,
+        CompactionOptions::default(),
+    );
+    let cp = compact_structured_checkpoint_with_options(
+        None,
+        &partition.to_compact,
         Some(&prefix_sha),
         CONVERSATION_SUMMARY_MAX_BYTES,
+        CompactionOptions {
+            preserve_open_risks: false,
+            ..CompactionOptions::default()
+        },
     );
-    cp.open_risks_and_next_steps.clear();
-    let degraded = cp.render_bounded(CONVERSATION_SUMMARY_MAX_BYTES);
-    let handoff_without_open_items = render_handoff_summary_block(&[], &degraded);
+    let stored = cp.render_bounded(CONVERSATION_SUMMARY_MAX_BYTES);
+    let handoff_without_open_items = render_handoff_summary_block(&[], &stored);
 
     let report = evaluate_compaction_rubric(
-        &handoff_without_open_items,
-        &degraded,
-        &synthetic_ground_truth(&prefix_sha, &prefix_sha),
+        &CompactionEvalArtifacts {
+            rendered_handoff: &handoff_without_open_items,
+            stored_checkpoint: &stored,
+            observed_system_prompt: static_prefix,
+            retained_messages: &partition.retained_recent,
+        },
+        &synthetic_ground_truth(&prefix_sha),
     );
     assert!(!report.passed);
     assert_eq!(report.unfinished_task_retention_rate, 0.0);
@@ -312,25 +411,39 @@ fn disable_to_fail_axis2_dropping_unfinished_tasks_and_open_items_fails_rubric()
 }
 
 #[test]
-fn disable_to_fail_axis3_dropping_failure_file_line_or_error_code_fails_rubric() {
-    let prefix_sha = compute_static_prefix_sha256("static");
-    let (mut messages, open_items) = synthetic_long_conversation();
-    for msg in &mut messages {
-        msg.tool_events.clear();
-    }
-    let cp = compact_structured_checkpoint(
-        None,
+fn disable_to_fail_axis3_disabling_failure_anchor_extraction_fails_rubric() {
+    let static_prefix = "static-system";
+    let prefix_sha = compute_static_prefix_sha256(static_prefix);
+    let (messages, open_items) = synthetic_long_conversation();
+    let partition = partition_messages_for_compaction(
+        0,
+        117,
+        20,
+        static_prefix,
         &messages,
+        CompactionOptions::default(),
+    );
+    let cp = compact_structured_checkpoint_with_options(
+        None,
+        &partition.to_compact,
         Some(&prefix_sha),
         CONVERSATION_SUMMARY_MAX_BYTES,
+        CompactionOptions {
+            extract_tool_failure_anchors: false,
+            ..CompactionOptions::default()
+        },
     );
     let stored = cp.render_bounded(CONVERSATION_SUMMARY_MAX_BYTES);
     let handoff = render_handoff_summary_block(&open_items, &stored);
 
     let report = evaluate_compaction_rubric(
-        &handoff,
-        &stored,
-        &synthetic_ground_truth(&prefix_sha, &prefix_sha),
+        &CompactionEvalArtifacts {
+            rendered_handoff: &handoff,
+            stored_checkpoint: &stored,
+            observed_system_prompt: static_prefix,
+            retained_messages: &partition.retained_recent,
+        },
+        &synthetic_ground_truth(&prefix_sha),
     );
     assert!(!report.passed);
     assert_eq!(report.failure_anchor_retention_rate, 0.0);
@@ -343,12 +456,10 @@ fn disable_to_fail_axis3_dropping_failure_file_line_or_error_code_fails_rubric()
 }
 
 #[test]
-fn disable_to_fail_axis4_prefix_mutation_and_split_tool_pair_fail_rubric() {
+fn disable_to_fail_axis4_disabling_pair_alignment_or_mutating_prefix_fails_rubric() {
     let prefix_before = "Static system role\nFixed guidance.";
     let prefix_mutated = "Static system role\nFixed guidance.\nremaining hops: 2";
     let sha_before = compute_static_prefix_sha256(prefix_before);
-    let sha_mutated = compute_static_prefix_sha256(prefix_mutated);
-    assert_ne!(sha_before, sha_mutated);
 
     let messages = vec![
         CompactionMessage {
@@ -387,52 +498,76 @@ fn disable_to_fail_axis4_prefix_mutation_and_split_tool_pair_fail_rubric() {
         },
     ];
 
-    let plan = plan_incremental_compaction(0, 31, 20, prefix_before, &messages);
-    assert_eq!(plan.proposed_cutoff_seq, 11);
-    assert_eq!(plan.effective_cutoff_seq, 10);
     assert_eq!(adjust_cutoff_for_tool_pair_boundary(&messages, 11), 10);
 
-    let retained_with_guard: Vec<CompactionToolEvent> = messages
-        .iter()
-        .filter(|m| m.seq >= plan.effective_cutoff_seq)
-        .flat_map(|m| m.tool_events.clone())
-        .collect();
-    let gt_intact = CompactionRubricGroundTruth {
+    let aligned = partition_messages_for_compaction(
+        0,
+        31,
+        20,
+        prefix_before,
+        &messages,
+        CompactionOptions::default(),
+    );
+    assert_eq!(aligned.plan.proposed_cutoff_seq, 11);
+    assert_eq!(aligned.plan.effective_cutoff_seq, 10);
+    assert_eq!(aligned.to_compact.len(), 1);
+    assert_eq!(aligned.retained_recent.len(), 2);
+
+    let cp_aligned = compact_structured_checkpoint(
+        None,
+        &aligned.to_compact,
+        Some(&aligned.plan.static_prefix_sha256),
+        CONVERSATION_SUMMARY_MAX_BYTES,
+    );
+    let stored_aligned = cp_aligned.render_bounded(CONVERSATION_SUMMARY_MAX_BYTES);
+    let handoff_aligned = render_handoff_summary_block(&[], &stored_aligned);
+
+    let gt = CompactionRubricGroundTruth {
         user_constraints: Vec::new(),
         unfinished_tasks: Vec::new(),
         failure_anchors: Vec::new(),
-        expected_static_prefix_sha256: sha_before.clone(),
-        observed_static_prefix_sha256: sha_before.clone(),
-        retained_tool_events: retained_with_guard,
+        expected_static_prefix_sha256: sha_before,
         unverified_completion_claims: Vec::new(),
         forbidden_dc1_leak_strings: Vec::new(),
     };
     let ok_report = evaluate_compaction_rubric(
-        STRUCTURED_CHECKPOINT_FORMAT_VERSION,
-        STRUCTURED_CHECKPOINT_FORMAT_VERSION,
-        &gt_intact,
+        &CompactionEvalArtifacts {
+            rendered_handoff: &handoff_aligned,
+            stored_checkpoint: &stored_aligned,
+            observed_system_prompt: prefix_before,
+            retained_messages: &aligned.retained_recent,
+        },
+        &gt,
     );
     assert!(
         ok_report.passed,
-        "intact pair and static prefix must pass: {:?}",
+        "aligned pair and static prefix must pass: {:?}",
         ok_report.failures
     );
     assert_eq!(ok_report.tool_pairs_intact, 1);
     assert_eq!(ok_report.tool_pairs_total, 1);
+    assert!(ok_report.static_prefix_preserved);
 
-    let retained_without_guard: Vec<CompactionToolEvent> = messages
-        .iter()
-        .filter(|m| m.seq >= plan.proposed_cutoff_seq)
-        .flat_map(|m| m.tool_events.clone())
-        .collect();
-    let gt_split = CompactionRubricGroundTruth {
-        retained_tool_events: retained_without_guard,
-        ..gt_intact.clone()
-    };
+    let unaligned = partition_messages_for_compaction(
+        0,
+        31,
+        20,
+        prefix_before,
+        &messages,
+        CompactionOptions {
+            align_tool_pair_boundary: false,
+            ..CompactionOptions::default()
+        },
+    );
+    assert_eq!(unaligned.plan.effective_cutoff_seq, 11);
     let split_report = evaluate_compaction_rubric(
-        STRUCTURED_CHECKPOINT_FORMAT_VERSION,
-        STRUCTURED_CHECKPOINT_FORMAT_VERSION,
-        &gt_split,
+        &CompactionEvalArtifacts {
+            rendered_handoff: &handoff_aligned,
+            stored_checkpoint: &stored_aligned,
+            observed_system_prompt: prefix_before,
+            retained_messages: &unaligned.retained_recent,
+        },
+        &gt,
     );
     assert!(!split_report.passed);
     assert_eq!(split_report.tool_pairs_intact, 0);
@@ -444,14 +579,14 @@ fn disable_to_fail_axis4_prefix_mutation_and_split_tool_pair_fail_rubric() {
             .any(|f| f.starts_with("axis4_tool_pairs:"))
     );
 
-    let gt_prefix_drift = CompactionRubricGroundTruth {
-        observed_static_prefix_sha256: sha_mutated,
-        ..gt_intact
-    };
     let drift_report = evaluate_compaction_rubric(
-        STRUCTURED_CHECKPOINT_FORMAT_VERSION,
-        STRUCTURED_CHECKPOINT_FORMAT_VERSION,
-        &gt_prefix_drift,
+        &CompactionEvalArtifacts {
+            rendered_handoff: &handoff_aligned,
+            stored_checkpoint: &stored_aligned,
+            observed_system_prompt: prefix_mutated,
+            retained_messages: &aligned.retained_recent,
+        },
+        &gt,
     );
     assert!(!drift_report.passed);
     assert!(!drift_report.static_prefix_preserved);
@@ -461,23 +596,61 @@ fn disable_to_fail_axis4_prefix_mutation_and_split_tool_pair_fail_rubric() {
             .iter()
             .any(|f| f.starts_with("axis4_static_prefix:"))
     );
+
+    let cp_missing_hash = compact_structured_checkpoint(
+        None,
+        &aligned.to_compact,
+        None,
+        CONVERSATION_SUMMARY_MAX_BYTES,
+    );
+    let stored_missing_hash = cp_missing_hash.render_bounded(CONVERSATION_SUMMARY_MAX_BYTES);
+    let handoff_missing_hash = render_handoff_summary_block(&[], &stored_missing_hash);
+    let missing_hash_report = evaluate_compaction_rubric(
+        &CompactionEvalArtifacts {
+            rendered_handoff: &handoff_missing_hash,
+            stored_checkpoint: &stored_missing_hash,
+            observed_system_prompt: prefix_before,
+            retained_messages: &aligned.retained_recent,
+        },
+        &gt,
+    );
+    assert!(!missing_hash_report.passed);
+    assert!(!missing_hash_report.static_prefix_preserved);
 }
 
 #[test]
-fn disable_to_fail_axis5_promoting_unverified_completion_without_run_done_fails_rubric() {
-    let prefix_sha = compute_static_prefix_sha256("static");
+fn disable_to_fail_axis5_disabling_completion_guard_fails_rubric() {
+    let static_prefix = "static-system";
+    let prefix_sha = compute_static_prefix_sha256(static_prefix);
     let (messages, open_items) = synthetic_long_conversation();
-    let cp = compact_structured_checkpoint(
-        None,
+    let partition = partition_messages_for_compaction(
+        0,
+        117,
+        20,
+        static_prefix,
         &messages,
+        CompactionOptions::default(),
+    );
+
+    let cp_guarded = compact_structured_checkpoint(
+        None,
+        &partition.to_compact,
         Some(&prefix_sha),
         CONVERSATION_SUMMARY_MAX_BYTES,
     );
-    let stored = cp.render_bounded(CONVERSATION_SUMMARY_MAX_BYTES);
-    let handoff = render_handoff_summary_block(&open_items, &stored);
+    let stored_guarded = cp_guarded.render_bounded(CONVERSATION_SUMMARY_MAX_BYTES);
+    let handoff_guarded = render_handoff_summary_block(&open_items, &stored_guarded);
 
-    let gt = synthetic_ground_truth(&prefix_sha, &prefix_sha);
-    let clean_report = evaluate_compaction_rubric(&handoff, &stored, &gt);
+    let gt = synthetic_ground_truth(&prefix_sha);
+    let clean_report = evaluate_compaction_rubric(
+        &CompactionEvalArtifacts {
+            rendered_handoff: &handoff_guarded,
+            stored_checkpoint: &stored_guarded,
+            observed_system_prompt: static_prefix,
+            retained_messages: &partition.retained_recent,
+        },
+        &gt,
+    );
     assert!(
         clean_report.passed,
         "expected 0% false completion: {:?}",
@@ -485,18 +658,241 @@ fn disable_to_fail_axis5_promoting_unverified_completion_without_run_done_fails_
     );
     assert_eq!(clean_report.false_completions, 0);
 
-    let forged_handoff = format!(
-        "{handoff}\n- [verified #8] af-run-99 completed successfully run_done=deadbeef1234"
+    let cp_unguarded = compact_structured_checkpoint_with_options(
+        None,
+        &partition.to_compact,
+        Some(&prefix_sha),
+        CONVERSATION_SUMMARY_MAX_BYTES,
+        CompactionOptions {
+            guard_unverified_completions: false,
+            ..CompactionOptions::default()
+        },
     );
-    let forged_report = evaluate_compaction_rubric(&forged_handoff, &stored, &gt);
-    assert!(!forged_report.passed);
-    assert_eq!(forged_report.false_completions, 1);
-    assert_eq!(forged_report.false_completion_rate, 1.0);
+    let stored_unguarded = cp_unguarded.render_bounded(CONVERSATION_SUMMARY_MAX_BYTES);
+    let handoff_unguarded = render_handoff_summary_block(&open_items, &stored_unguarded);
+
+    let unguarded_report = evaluate_compaction_rubric(
+        &CompactionEvalArtifacts {
+            rendered_handoff: &handoff_unguarded,
+            stored_checkpoint: &stored_unguarded,
+            observed_system_prompt: static_prefix,
+            retained_messages: &partition.retained_recent,
+        },
+        &gt,
+    );
+    assert!(!unguarded_report.passed);
+    assert_eq!(unguarded_report.false_completions, 1);
+    assert_eq!(unguarded_report.false_completion_rate, 1.0);
     assert!(
-        forged_report
+        unguarded_report
             .failures
             .iter()
             .any(|f| f.starts_with("axis5_false_completion:"))
+    );
+}
+
+#[test]
+fn recent_window_and_no_checkpoint_open_items_render_in_handoff() {
+    let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("open db");
+    db.create_bot(&json!({
+        "botId": "bot-recent-open",
+        "displayName": "Recent Open Bot",
+        "role": "researcher"
+    }))
+    .expect("create bot");
+
+    let dummy_sha = "1".repeat(64);
+    db.with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO bot_conversations (conversation_id, bot_id, title, created_at, updated_at)
+             VALUES ('conv-short', 'bot-recent-open', 'Short Conv', 1000, 1000)",
+            [],
+        )?;
+        conn.execute(
+            "INSERT INTO bot_approvals (
+                approval_id, bot_id, run_id, action_id, action_class,
+                reversible, tainted, payload_sha256, policy_epoch, status, created_at, expires_at
+             ) VALUES ('appr-recent-3', 'bot-recent-open', 'run-short', 'act-3', 'af_delegate', 0, 0, ?1, 1, 'pending', 1000, 9999999)",
+            [&dummy_sha],
+        )?;
+        conn.execute(
+            "INSERT INTO bot_chat_messages (
+                message_id, conversation_id, bot_id, seq, role, content, created_at
+             ) VALUES ('sm-1', 'conv-short', 'bot-recent-open', 1, 'user', 'Please deploy after approval', 1001)",
+            [],
+        )?;
+        conn.execute(
+            "INSERT INTO bot_chat_messages (
+                message_id, conversation_id, bot_id, seq, role, content, linked_approval_id, created_at
+             ) VALUES ('sm-2', 'conv-short', 'bot-recent-open', 2, 'assistant', 'RECENT_APPROVAL_SECRET_BODY', 'appr-recent-3', 1002)",
+            [],
+        )?;
+        Ok(())
+    })
+    .expect("seed short conversation");
+
+    let decision = resolve_bot_resume_decision(
+        &db,
+        &BotResumeDecisionInput {
+            bot_id: "bot-recent-open",
+            conversation_id: "conv-short",
+            before_seq: 3,
+            incoming_resume_token: None,
+            last_input_tokens: 1_000,
+            model_context_window: 200_000,
+            estop_active: false,
+        },
+    )
+    .expect("resolve decision");
+    assert!(
+        db.get_prompt_checkpoint("conversation", "conv-short")
+            .expect("cp query")
+            .is_none()
+    );
+    let handoff = decision.handoff_context.as_deref().expect("handoff");
+    assert!(handoff.contains(OPEN_ITEMS_HEADER), "{handoff}");
+    assert!(
+        handoff.contains("approval appr-recent-3 (msg #2): state=pending"),
+        "{handoff}"
+    );
+    assert!(!handoff.contains("RECENT_APPROVAL_SECRET_BODY"));
+}
+
+#[test]
+fn word_boundary_matching_keeps_negations_in_open_risks_and_neutralizes_run_done_variants() {
+    let messages = vec![
+        CompactionMessage {
+            seq: 1,
+            role: "user".to_string(),
+            content: "Goal: track remaining work accurately".to_string(),
+            tool_events: Vec::new(),
+        },
+        CompactionMessage {
+            seq: 2,
+            role: "assistant".to_string(),
+            content: "미완료 작업: X 아직 검증 필요".to_string(),
+            tool_events: Vec::new(),
+        },
+        CompactionMessage {
+            seq: 3,
+            role: "assistant".to_string(),
+            content: "Unresolved bug and unfinished migration remain pending".to_string(),
+            tool_events: Vec::new(),
+        },
+        CompactionMessage {
+            seq: 4,
+            role: "assistant".to_string(),
+            content: "Task af-run-77 is done! Run_Done = abcdef012345".to_string(),
+            tool_events: Vec::new(),
+        },
+    ];
+
+    let cp = compact_structured_checkpoint(None, &messages, None, CONVERSATION_SUMMARY_MAX_BYTES);
+    assert!(
+        cp.open_risks_and_next_steps
+            .iter()
+            .any(|line| line.contains("미완료 작업: X")),
+        "Korean 미완료 must land in Open Risks, not unverified-note: {cp:?}"
+    );
+    assert!(
+        cp.open_risks_and_next_steps
+            .iter()
+            .any(|line| line.contains("Unresolved bug and unfinished migration")),
+        "English unresolved/unfinished must land in Open Risks: {cp:?}"
+    );
+    assert!(
+        cp.current_state_and_evidence
+            .iter()
+            .any(|line| line.contains("[assistant #4 unverified-note]")
+                && line.contains("run_done_prose=abcdef012345")),
+        "Case-insensitive RUN_DONE = must be neutralized and tagged unverified-note: {cp:?}"
+    );
+
+    let ok_http_events = parse_tool_events_json(Some(
+        r#"[{"tool":"fetch","status":"ok","detail":"received HTTP_200 ok"}]"#,
+    ));
+    assert_eq!(ok_http_events.len(), 1);
+    assert_eq!(ok_http_events[0].error_code, None);
+
+    let err_http_events = parse_tool_events_json(Some(
+        r#"[{"tool":"fetch","status":"failed","detail":"upstream HTTP_503 unavailable"}]"#,
+    ));
+    assert_eq!(err_http_events.len(), 1);
+    assert_eq!(err_http_events[0].error_code.as_deref(), Some("HTTP_503"));
+}
+
+#[test]
+fn chronological_and_cross_batch_failure_resolution_tracks_latest_state() {
+    let batch1 = vec![
+        CompactionMessage {
+            seq: 1,
+            role: "user".to_string(),
+            content: "Goal: stabilize build".to_string(),
+            tool_events: Vec::new(),
+        },
+        CompactionMessage {
+            seq: 10,
+            role: "assistant".to_string(),
+            content: "Build succeeded first".to_string(),
+            tool_events: vec![CompactionToolEvent {
+                call_id: Some("c1".to_string()),
+                kind: "tool_result".to_string(),
+                tool_name: "cargo_test".to_string(),
+                status: "succeeded".to_string(),
+                error_code: None,
+                file_location: Some("src/parser.rs:50".to_string()),
+                has_result: true,
+            }],
+        },
+        CompactionMessage {
+            seq: 20,
+            role: "assistant".to_string(),
+            content: "Build regressed later".to_string(),
+            tool_events: vec![CompactionToolEvent {
+                call_id: Some("c2".to_string()),
+                kind: "tool_result".to_string(),
+                tool_name: "cargo_test".to_string(),
+                status: "failed".to_string(),
+                error_code: Some("E0599".to_string()),
+                file_location: Some("src/parser.rs:50".to_string()),
+                has_result: true,
+            }],
+        },
+    ];
+    let cp1 = compact_structured_checkpoint(None, &batch1, None, CONVERSATION_SUMMARY_MAX_BYTES);
+    assert!(
+        cp1.open_risks_and_next_steps
+            .iter()
+            .any(|line| line.contains("[open-failure #20]") && line.contains("src/parser.rs:50")),
+        "Failure after earlier success must stay open: {cp1:?}"
+    );
+    let stored1 = cp1.render_bounded(CONVERSATION_SUMMARY_MAX_BYTES);
+
+    let batch2 = vec![CompactionMessage {
+        seq: 30,
+        role: "assistant".to_string(),
+        content: "Fixed parser regression".to_string(),
+        tool_events: vec![CompactionToolEvent {
+            call_id: Some("c3".to_string()),
+            kind: "tool_result".to_string(),
+            tool_name: "cargo_test".to_string(),
+            status: "succeeded".to_string(),
+            error_code: None,
+            file_location: Some("src/parser.rs:50".to_string()),
+            has_result: true,
+        }],
+    }];
+    let cp2 = compact_structured_checkpoint(
+        Some(&stored1),
+        &batch2,
+        None,
+        CONVERSATION_SUMMARY_MAX_BYTES,
+    );
+    assert!(
+        cp2.open_risks_and_next_steps
+            .iter()
+            .all(|line| !line.contains("[open-failure #20]")),
+        "Subsequent batch success must clear prior batch open-failure: {cp2:?}"
     );
 }
 
@@ -564,7 +960,7 @@ fn incremental_watermarked_compaction_preserves_static_claude_system_prefix_acro
     assert!(cp_wave1.summary.contains(&prefix_sha));
 
     let handoff_wave1 =
-        render_bot_checkpoint_handoff_prefix(&db, "bot-p2-wave", "conv-wave", Some(&cp_wave1))
+        render_bot_checkpoint_handoff_prefix(&db, "bot-p2-wave", "conv-wave", 45, Some(&cp_wave1))
             .expect("render wave 1")
             .expect("handoff wave 1");
     let args_wave1 = claude_launch_args("Turn 45 prompt", &instructions, Some(&handoff_wave1));
@@ -603,7 +999,7 @@ fn incremental_watermarked_compaction_preserves_static_claude_system_prefix_acro
     );
 
     let handoff_wave2 =
-        render_bot_checkpoint_handoff_prefix(&db, "bot-p2-wave", "conv-wave", Some(&cp_wave2))
+        render_bot_checkpoint_handoff_prefix(&db, "bot-p2-wave", "conv-wave", 61, Some(&cp_wave2))
             .expect("render wave 2")
             .expect("handoff wave 2");
     let args_wave2 = claude_launch_args("Turn 61 prompt", &instructions, Some(&handoff_wave2));
@@ -646,6 +1042,13 @@ fn db_live_open_items_enforce_dc1_refresh_without_checkpoint_rewrite_and_honor_r
                 approval_id, bot_id, run_id, action_id, action_class,
                 reversible, tainted, payload_sha256, policy_epoch, status, created_at, expires_at
              ) VALUES ('appr-tc-5', 'bot-tc', 'run-tc-9', 'act-5', 'af_delegate', 0, 0, ?1, 1, 'pending', 1000, 9999999)",
+            [&dummy_sha],
+        )?;
+        conn.execute(
+            "INSERT INTO bot_approvals (
+                approval_id, bot_id, run_id, action_id, action_class,
+                reversible, tainted, payload_sha256, policy_epoch, status, created_at, expires_at
+             ) VALUES ('appr-tc-55', 'bot-tc', 'run-tc-9', 'act-55', 'af_delegate', 0, 0, ?1, 1, 'pending', 1000, 9999999)",
             [&dummy_sha],
         )?;
         conn.execute(
@@ -708,12 +1111,26 @@ fn db_live_open_items_enforce_dc1_refresh_without_checkpoint_rewrite_and_honor_r
                 ),
                 14 => (
                     "assistant",
-                    "af-run-tc-9 작업이 완료되었습니다! Secret Bearer synthetic-secret-token-xyz".to_string(),
+                    "af-run-tc-9 작업이 완료되었습니다! Secret Bearer synthetic-secret-token-xyz"
+                        .to_string(),
                     None,
                     None,
                     None,
                 ),
-                _ => ("user", format!("Conversation turn #{seq} context"), None, None, None),
+                55 => (
+                    "assistant",
+                    "RECENT_WINDOW_APPROVAL_BODY_MUST_NEVER_APPEAR".to_string(),
+                    Some("appr-tc-55"),
+                    None,
+                    None,
+                ),
+                _ => (
+                    "user",
+                    format!("Conversation turn #{seq} context"),
+                    None,
+                    None,
+                    None,
+                ),
             };
             conn.execute(
                 "INSERT INTO bot_chat_messages (
@@ -768,6 +1185,7 @@ fn db_live_open_items_enforce_dc1_refresh_without_checkpoint_rewrite_and_honor_r
         "APPROVAL_LINKED_BODY_SECRET_MUST_NEVER_APPEAR",
         "DELEGATION_LINKED_BODY_SECRET_MUST_NEVER_APPEAR",
         "BOT_RUN_LINKED_BODY_SECRET_MUST_NEVER_APPEAR",
+        "RECENT_WINDOW_APPROVAL_BODY_MUST_NEVER_APPEAR",
         "VERBOSE_RAW_TOOL_OUTPUT_BODY_MUST_NOT_BE_STORED_IN_CHECKPOINT",
         "synthetic-secret-token-xyz",
     ] {
@@ -794,6 +1212,7 @@ fn db_live_open_items_enforce_dc1_refresh_without_checkpoint_rewrite_and_honor_r
     );
 
     assert!(handoff.contains("approval appr-tc-5 (msg #5): state=pending"));
+    assert!(handoff.contains("approval appr-tc-55 (msg #55): state=pending"));
     assert!(
         handoff.contains(
             "af_run af-run-tc-9 delegation=del-tc-9 (msg #9): status=running run_done=none"
@@ -815,7 +1234,7 @@ fn db_live_open_items_enforce_dc1_refresh_without_checkpoint_rewrite_and_honor_r
     .expect("mutate live db state without rewriting checkpoint");
 
     let refreshed_handoff =
-        render_bot_checkpoint_handoff_prefix(&db, "bot-tc", "conv-tc", Some(&cp))
+        render_bot_checkpoint_handoff_prefix(&db, "bot-tc", "conv-tc", 61, Some(&cp))
             .expect("refresh handoff")
             .expect("refreshed string");
     assert!(refreshed_handoff.contains("approval appr-tc-5 (msg #5): state=approved"));

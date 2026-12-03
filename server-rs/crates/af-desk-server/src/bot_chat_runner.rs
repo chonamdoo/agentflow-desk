@@ -1328,6 +1328,7 @@ fn build_bot_handoff_context(
         db,
         bot_id,
         conversation_id,
+        before_seq,
         checkpoint.as_ref(),
     )?;
     Ok(match (summary_prefix, handoff) {

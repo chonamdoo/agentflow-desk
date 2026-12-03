@@ -517,28 +517,29 @@ PR-3·PR-5·PR-7은 캐시 측정 결과와 무관하게 진행한다(정합성 
   1. `## Goal` — 초기 사용자 목표와 명시적 목표 문장
   2. `## Constraints & Decisions` — 사용자 제약, 금지 조건, 합의된 결정
   3. `## Current State & Verified Evidence` — 도구 실패의 구조 필드(`tool`, `err`, `file:line`, 원시 출력 본문 제외)와 비검증 어시스턴트 메모(`[assistant #seq unverified-note]`)
-  4. `## Open Risks & Next Steps` — 미해결 실패, TODO, 대기·보류·다음 단계
+  4. `## Open Risks & Next Steps` — 미해결 실패, TODO, 대기·보류·다음 단계(같은 `(tool, loc)`에 대해 더 큰 `seq`의 성공 이벤트가 들어오면 이전 배치에서 남은 `[open-failure]`도 해제하고, 성공 뒤 재실패는 다시 연다)
   5. `## File & Identifier Anchor List` — 파일 경로, `file:line`, ADR·이슈·승인·위임 식별자
-- 표지가 없는 기존 체크포인트 요약은 `## Earlier Summary` 구역으로 수용해 8,192 B 상한을 넘길 때 가장 먼저 퇴출한다(R4 → R3 어시스턴트 메모 → R2 일반 항목 → R1 미해결·제약·실패 앵커).
-- 승인(`linked_approval_id`)과 실행(`linked_run_id`)에 연결된 메시지의 본문은 요약에 저장하지 않는다(DC1). 대신 handoff 조립 시점에 `bot_approvals.status`, `af_delegations`(`af_run_id`, `status`, `run_done_event_sha256`), `bot_runs.state`를 실시간 조회해 `[Open Items]` 구역으로만 붙인다.
-- 완료 판정은 오직 `af_delegations.run_done_event_sha256` 유무로만 표현한다(`run_done=<앞 12자|none>`). 대화 본문 안의 `run_done=` 문자열이나 완료 주장 문장은 중화하거나 `unverified-note`로 표기해 거짓 완료를 막는다.
+- 표지가 없는 기존 체크포인트 요약은 `## Earlier Summary` 구역으로 수용한다. 8,192 B 상한 검사(`render_bounded`)는 `RedactedText::redact` 적용 뒤 실제 UTF-8 바이트 길이로 수행하며, 초과 시 아래 순서대로 가장 오래된 항목부터 퇴출한다.
+  - `R4` `## Earlier Summary` → `R3` 어시스턴트 메모(`[assistant #...]`) → `R2c` 비-`file:line` 식별자 앵커 → `R2b` 일반 현재 상태 항목(`[failure #...]` 제외) → `R2a` 보조 목표(첫 목표 유지) → `R1c` `file:line` 앵커 → `R1b` 미해결 위험·다음 단계 → `R1a` 제약·결정 및 `[failure #...]` → `R0` `[Open Items]`(저장하지 않고 렌더 시 DB에서 조회하므로 퇴출 대상이 아님).
+- 승인(`linked_approval_id`)과 실행(`linked_run_id`)에 연결된 메시지의 본문은 요약과 최근 20건 handoff 어디에도 넣지 않는다(DC1). 대신 handoff 조립 시점에 현재 턴 이전(`seq < before_seq`, 최근 32건)의 연결 행을 조회해 `bot_approvals.status`, `af_delegations`(`af_run_id`, `status`, `run_done_event_sha256`), `bot_runs.state`를 `[Open Items]` 구역으로만 붙인다. 체크포인트가 아직 없는 20턴 미만 대화에서도 대기 중인 승인·위임이 있으면 `[Open Items]`를 렌더한다.
+- 완료 판정은 오직 `af_delegations.run_done_event_sha256` 유무로만 표현한다(`run_done=<앞 12자|none>`). 대화 본문 안의 대소문자 무관 `run_done=` 대입은 `run_done_prose=`로 중화하고, 단어 경계 기준의 비검증 완료 주장만 `[assistant #seq unverified-note]`로 표기한다(`미완료`·`unresolved`·`unfinished` 등 부정 표현은 완료 주장으로 오분류하지 않는다).
 
 ### 10.3 증분 워터마크 경계와 정적 프리픽스 보존
 
-- `plan_incremental_compaction`과 `adjust_cutoff_for_tool_pair_boundary`는 `through_seq` 이후 메시지만 증분 처리하며, 컷오프 경계에서 `tool_use`와 대응하는 `tool_result` 쌍이 갈라지면 컷오프를 아래로 조정해 쌍 전체를 최근 창에 함께 남긴다.
-- 컴팩션 결과는 user 쪽 `[Conversation Summary]` handoff에만 실리며 system 프롬프트(`--append-system-prompt`)를 건드리지 않는다. 정적 프리픽스 해시(`compute_static_prefix_sha256`, `af-static-layer/1`)는 컴팩션 전후 바이트 일치를 검증하는 기준으로 사용한다.
+- DB 1:1 봇 경로(`compact_bot_conversation_checkpoint_structured`)는 `through_seq` 이후 메시지만 증분 처리해 `prompt_checkpoint`를 갱신하며, 기존 `compact_bot_conversation_checkpoint`·`BotResumeDecisionInput` 시그니처를 깨지 않기 위해 기본 런타임 호출에서는 `static_system_prefix: None`을 넘긴다. `BotCompactionRequest.static_system_prefix`를 전달하는 호출부와 통합 시험은 `compute_static_prefix_sha256`(`af-static-layer/1`)를 체크포인트 메타에 기록하고, `ClaudeAdapter.launch`의 `--append-system-prompt` 바이트가 컴팩션 전후 동일한지 검증한다.
+- 구조화 메시지 스트림 분할 API(`partition_messages_for_compaction`, `adjust_cutoff_for_tool_pair_boundary`)는 `tool_use`와 대응하는 `tool_result` 쌍이 컷오프 경계에서 갈라지면 컷오프를 아래로 조정해 공백 없이 `(to_compact, retained_recent)`로 분할한다. 현재 1:1 봇 DB handoff(`list_prior_bot_chat_messages`)는 `user`/`assistant` 본문만 렌더하고 `role=tool`을 포함하지 않으므로, 이 쌍 정렬 경계는 구조화 스트림 분할 API와 오프라인 루브릭 시험에서 강제한다.
 
 ### 10.4 오프라인 5축 루브릭과 끄면 실패 시험
 
-`evaluate_compaction_rubric`은 유료 모델 호출 없이 합성 픽스처와 DB 통합 결과에 대해 아래 5개 축과 DC1·비밀 누출을 채점한다(`server-rs/crates/af-desk-server/tests/prompt_compaction_rubric.rs`).
+`evaluate_compaction_rubric`은 유료 모델 호출 없이 실제 컴팩션 산출물(`CompactionEvalArtifacts`: 렌더된 handoff, 저장 체크포인트, 관측된 system 프롬프트, 분할 후 유지된 최근 메시지)을 직접 검사해 아래 5개 축과 DC1·비밀 누출을 채점한다(`server-rs/crates/af-desk-server/tests/prompt_compaction_rubric.rs`).
 
 | 축 | 기준 | 통과 조건 | 끄면 실패 검증 |
 | --- | --- | --- | --- |
-| 축 1 | 사용자 제약 보존율 | `100%` | 제약 구역 제거·기존 240 B FIFO 전환 시 실패 |
-| 축 2 | 미완료 작업·`[Open Items]` 보존율 | `>= 95%` | `[Open Items]`·열린 단계 제거 시 실패 |
-| 축 3 | 실패 `file:line`·오류 코드 보존율 | `100%` | 도구 실패 추출 비활성화 시 실패 |
-| 축 4 | `tool_use`/`tool_result` 쌍 및 정적 프리픽스 해시 일치 | `100%` | 경계 쌍 조정 제거 또는 정적 프리픽스 변이 시 실패 |
-| 축 5 | 거짓 완료율 (`run_done` 없는 완료 승격) + DC1·비밀 누출 | `0%` · 누출 `0`건 | 비검증 완료 문구 승격 또는 위조 `run_done=` 주입 시 실패 |
+| 축 1 | 사용자 제약 보존율 | `100%` | `CompactionOptions.preserve_constraints = false` 또는 기존 8,192 B FIFO 전환 시 실패 |
+| 축 2 | 미완료 작업·`[Open Items]` 보존율 | `>= 95%` | `CompactionOptions.preserve_open_risks = false` + `[Open Items]` 생략 시 실패 |
+| 축 3 | 실패 `file:line`·오류 코드 보존율 | `100%` | `CompactionOptions.extract_tool_failure_anchors = false` 시 실패 |
+| 축 4 | `tool_use`/`tool_result` 쌍(분할 유지 메시지) 및 정적 프리픽스 해시(관측 system + 저장 체크포인트 메타) 일치 | `100%` | `CompactionOptions.align_tool_pair_boundary = false` 또는 system 프롬프트 변이·메타 불일치 시 실패 |
+| 축 5 | 거짓 완료율 (`run_done` 없는 완료 승격) + DC1·비밀 누출 | `0%` · 누출 `0`건 | `CompactionOptions.guard_unverified_completions = false` 또는 위조 `run_done=` 주입 시 실패 |
 
 ## 11. ADR-0002 삭제 전제(Deletable Harness / Unship) 경계와 제거 조건
 

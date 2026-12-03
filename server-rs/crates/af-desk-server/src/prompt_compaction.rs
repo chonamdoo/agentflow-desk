@@ -135,6 +135,28 @@ pub struct BotCompactionRequest<'a> {
     pub static_system_prefix: Option<&'a str>,
 }
 
+/// Feature toggles for structured compaction guards, all enabled by default and individually disableable for negative self-tests.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CompactionOptions {
+    pub preserve_constraints: bool,
+    pub preserve_open_risks: bool,
+    pub extract_tool_failure_anchors: bool,
+    pub guard_unverified_completions: bool,
+    pub align_tool_pair_boundary: bool,
+}
+
+impl Default for CompactionOptions {
+    fn default() -> Self {
+        Self {
+            preserve_constraints: true,
+            preserve_open_risks: true,
+            extract_tool_failure_anchors: true,
+            guard_unverified_completions: true,
+            align_tool_pair_boundary: true,
+        }
+    }
+}
+
 /// Incremental compaction boundary plan preserving the static cached system prefix and tool-pair boundaries.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CompactionBoundaryPlan {
@@ -143,6 +165,14 @@ pub struct CompactionBoundaryPlan {
     pub effective_cutoff_seq: i64,
     pub needs_compaction: bool,
     pub static_prefix_sha256: String,
+}
+
+/// Zero-gap partition of a message stream into the compacted slice and retained recent window.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompactionPartition {
+    pub plan: CompactionBoundaryPlan,
+    pub to_compact: Vec<CompactionMessage>,
+    pub retained_recent: Vec<CompactionMessage>,
 }
 
 /// Deterministic structured checkpoint payload persisted as `af-checkpoint/2` in `prompt_checkpoint.summary`.
@@ -172,6 +202,15 @@ pub struct UnverifiedCompletionExpectation {
     pub has_run_done_receipt: bool,
 }
 
+/// Actual compaction outputs passed to the offline 5-axis rubric evaluator for direct inspection.
+#[derive(Debug, Clone)]
+pub struct CompactionEvalArtifacts<'a> {
+    pub rendered_handoff: &'a str,
+    pub stored_checkpoint: &'a str,
+    pub observed_system_prompt: &'a str,
+    pub retained_messages: &'a [CompactionMessage],
+}
+
 /// Ground-truth expectations for grading compaction quality offline across all 5 rubric axes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CompactionRubricGroundTruth {
@@ -179,8 +218,6 @@ pub struct CompactionRubricGroundTruth {
     pub unfinished_tasks: Vec<String>,
     pub failure_anchors: Vec<FailureAnchorExpectation>,
     pub expected_static_prefix_sha256: String,
-    pub observed_static_prefix_sha256: String,
-    pub retained_tool_events: Vec<CompactionToolEvent>,
     pub unverified_completion_claims: Vec<UnverifiedCompletionExpectation>,
     pub forbidden_dc1_leak_strings: Vec<String>,
 }
@@ -275,17 +312,51 @@ pub fn plan_incremental_compaction(
     static_system_prefix: &str,
     candidate_messages: &[CompactionMessage],
 ) -> CompactionBoundaryPlan {
-    let proposed_cutoff_seq = before_seq.saturating_sub(keep_recent_messages as i64);
-    let effective_cutoff_seq =
-        adjust_cutoff_for_tool_pair_boundary(candidate_messages, proposed_cutoff_seq);
-    let needs_compaction =
-        effective_cutoff_seq > 1 && existing_watermark_seq < effective_cutoff_seq - 1;
-    CompactionBoundaryPlan {
-        after_seq: existing_watermark_seq,
-        proposed_cutoff_seq,
-        effective_cutoff_seq,
-        needs_compaction,
-        static_prefix_sha256: compute_static_prefix_sha256(static_system_prefix),
+    plan_incremental_compaction_with_options(
+        existing_watermark_seq,
+        before_seq,
+        keep_recent_messages,
+        static_system_prefix,
+        candidate_messages,
+        CompactionOptions::default(),
+    )
+}
+
+/// Partitions candidate messages into a zero-gap `(to_compact, retained_recent)` split honoring the watermark and optional tool-pair alignment.
+pub fn partition_messages_for_compaction(
+    existing_watermark_seq: i64,
+    before_seq: i64,
+    keep_recent_messages: usize,
+    static_system_prefix: &str,
+    candidate_messages: &[CompactionMessage],
+    options: CompactionOptions,
+) -> CompactionPartition {
+    let plan = plan_incremental_compaction_with_options(
+        existing_watermark_seq,
+        before_seq,
+        keep_recent_messages,
+        static_system_prefix,
+        candidate_messages,
+        options,
+    );
+    let mut to_compact = Vec::new();
+    let mut retained_recent = Vec::new();
+    for msg in candidate_messages {
+        if msg.seq >= before_seq {
+            continue;
+        }
+        if msg.seq < plan.effective_cutoff_seq {
+            if msg.seq > existing_watermark_seq {
+                to_compact.push(msg.clone());
+            }
+        } else {
+            retained_recent.push(msg.clone());
+        }
+    }
+    CompactionPartition {
+        plan,
+        to_compact,
+        retained_recent,
     }
 }
 
@@ -369,6 +440,23 @@ pub fn compact_structured_checkpoint(
     static_prefix_sha256: Option<&str>,
     max_bytes: usize,
 ) -> StructuredCheckpoint {
+    compact_structured_checkpoint_with_options(
+        existing_summary,
+        new_messages,
+        static_prefix_sha256,
+        max_bytes,
+        CompactionOptions::default(),
+    )
+}
+
+/// Incrementally folds DC1-safe messages into a bounded `StructuredCheckpoint` using explicit `CompactionOptions`.
+pub fn compact_structured_checkpoint_with_options(
+    existing_summary: Option<&str>,
+    new_messages: &[CompactionMessage],
+    static_prefix_sha256: Option<&str>,
+    max_bytes: usize,
+    options: CompactionOptions,
+) -> StructuredCheckpoint {
     let mut cp = existing_summary
         .map(parse_structured_checkpoint)
         .unwrap_or_default();
@@ -385,23 +473,11 @@ pub fn compact_structured_checkpoint(
         .collect();
     sorted.sort_by_key(|msg| msg.seq);
 
-    let mut resolved_failure_keys: HashSet<String> = HashSet::new();
-    for msg in &sorted {
-        for ev in &msg.tool_events {
-            if is_tool_success_event(ev) {
-                resolved_failure_keys.insert(failure_resolution_key(
-                    &ev.tool_name,
-                    ev.file_location.as_deref(),
-                ));
-            }
-        }
-    }
-
     for msg in sorted {
         if msg.seq > cp.watermark_seq {
             cp.watermark_seq = msg.seq;
         }
-        ingest_message_into_checkpoint(&mut cp, msg, &resolved_failure_keys);
+        ingest_message_into_checkpoint(&mut cp, msg, options);
     }
 
     enforce_section_caps(&mut cp);
@@ -410,14 +486,14 @@ pub fn compact_structured_checkpoint(
 }
 
 impl StructuredCheckpoint {
-    /// Renders this checkpoint into `af-checkpoint/2` format, evicting lowest-priority entries until within `max_bytes`.
+    /// Renders this checkpoint into redacted `af-checkpoint/2` format, evicting lowest-priority entries until the redacted UTF-8 byte length is within `max_bytes`.
     pub fn render_bounded(&self, max_bytes: usize) -> String {
         if max_bytes == 0 {
             return String::new();
         }
         let mut working = self.clone();
         loop {
-            let candidate = working.render_raw();
+            let candidate = RedactedText::redact(&working.render_raw()).into_inner();
             if candidate.len() <= max_bytes {
                 return candidate;
             }
@@ -475,7 +551,7 @@ impl StructuredCheckpoint {
     }
 }
 
-/// Renders the user-side `[Conversation Summary]` handoff block combining live `[Open Items]` with the redacted structured checkpoint.
+/// Renders the user-side `[Conversation Summary]` handoff block combining live `[Open Items]` with an optional redacted structured checkpoint.
 pub fn render_handoff_summary_block(
     open_items: &[LiveOpenItemRef],
     checkpoint_summary: &str,
@@ -507,29 +583,20 @@ pub fn compact_bot_conversation_checkpoint_structured(
         return Ok(existing);
     }
     let after_seq = existing.as_ref().map(|cp| cp.through_seq).unwrap_or(0);
-    let proposed_cutoff = request
+    let cutoff_seq = request
         .before_seq
         .saturating_sub(request.keep_recent_messages as i64);
-    if proposed_cutoff <= 1 || after_seq >= proposed_cutoff - 1 {
+    if cutoff_seq <= 1 || after_seq >= cutoff_seq - 1 {
         return Ok(existing);
     }
 
-    let window_messages = load_dc1_safe_messages_with_tools(
+    let eligible = load_dc1_safe_messages_with_tools(
         db,
         request.bot_id,
         request.conversation_id,
         after_seq,
-        request.before_seq,
+        cutoff_seq,
     )?;
-    let effective_cutoff = adjust_cutoff_for_tool_pair_boundary(&window_messages, proposed_cutoff);
-    if effective_cutoff <= 1 || after_seq >= effective_cutoff - 1 {
-        return Ok(existing);
-    }
-
-    let eligible: Vec<CompactionMessage> = window_messages
-        .into_iter()
-        .filter(|m| m.seq > after_seq && m.seq < effective_cutoff)
-        .collect();
     if eligible.is_empty() {
         return Ok(existing);
     }
@@ -555,8 +622,8 @@ pub fn compact_bot_conversation_checkpoint_structured(
         prefix_hash.as_deref(),
         CONVERSATION_SUMMARY_MAX_BYTES,
     );
-    let rendered = structured.render_bounded(CONVERSATION_SUMMARY_MAX_BYTES);
-    let redacted_summary = RedactedText::redact(&rendered);
+    let bounded_redacted = structured.render_bounded(CONVERSATION_SUMMARY_MAX_BYTES);
+    let redacted_summary = RedactedText::redact(&bounded_redacted);
     let source_hash = sha256_hex(redacted_summary.as_str().as_bytes());
     db.upsert_prompt_checkpoint(
         "conversation",
@@ -569,14 +636,14 @@ pub fn compact_bot_conversation_checkpoint_structured(
     db.get_prompt_checkpoint("conversation", request.conversation_id)
 }
 
-/// Loads live DB-authoritative approval and delegation/run references up to `through_seq` without reading message body text (DC1).
+/// Loads live DB-authoritative approval and delegation/run references strictly before `before_seq` without reading message body text (DC1).
 pub fn load_live_open_item_refs(
     db: &DeskDb,
     bot_id: &str,
     conversation_id: &str,
-    through_seq: i64,
+    before_seq: i64,
 ) -> Result<Vec<LiveOpenItemRef>, DbError> {
-    if through_seq <= 0 {
+    if before_seq <= 1 {
         return Ok(Vec::new());
     }
     db.with_conn(|conn| {
@@ -585,7 +652,7 @@ pub fn load_live_open_item_refs(
              FROM bot_chat_messages
              WHERE bot_id = ?1
                AND conversation_id = ?2
-               AND seq <= ?3
+               AND seq < ?3
                AND (linked_approval_id IS NOT NULL OR linked_run_id IS NOT NULL)
              ORDER BY seq DESC
              LIMIT ?4",
@@ -595,7 +662,7 @@ pub fn load_live_open_item_refs(
                 params![
                     bot_id,
                     conversation_id,
-                    through_seq,
+                    before_seq,
                     MAX_LIVE_OPEN_ITEM_REFS as i64
                 ],
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
@@ -635,32 +702,35 @@ pub fn load_live_open_item_refs(
     })
 }
 
-/// Single clean DB seam called by `bot_chat_runner` to render `[Conversation Summary]` with live `[Open Items]` from DB.
+/// Single clean DB seam called by `bot_chat_runner` to render `[Conversation Summary]` with live `[Open Items]` across all prior messages `< before_seq`.
 pub fn render_bot_checkpoint_handoff_prefix(
     db: &DeskDb,
     bot_id: &str,
     conversation_id: &str,
+    before_seq: i64,
     checkpoint: Option<&PromptCheckpointRecord>,
 ) -> Result<Option<String>, DbError> {
-    let Some(cp) = checkpoint else {
+    let open_items = load_live_open_item_refs(db, bot_id, conversation_id, before_seq)?;
+    if checkpoint.is_none() && open_items.is_empty() {
         return Ok(None);
-    };
-    let open_items = load_live_open_item_refs(db, bot_id, conversation_id, cp.through_seq)?;
-    Ok(Some(render_handoff_summary_block(&open_items, &cp.summary)))
+    }
+    let summary = checkpoint.map(|cp| cp.summary.as_str()).unwrap_or("");
+    Ok(Some(render_handoff_summary_block(&open_items, summary)))
 }
 
-/// Evaluates compacted output offline against the 5-axis quality rubric (zero LLM calls).
+/// Evaluates actual compaction artifacts offline against the 5-axis quality rubric (zero LLM calls).
 pub fn evaluate_compaction_rubric(
-    rendered_handoff: &str,
-    stored_checkpoint: &str,
+    artifacts: &CompactionEvalArtifacts<'_>,
     ground_truth: &CompactionRubricGroundTruth,
 ) -> CompactionRubricReport {
     let mut failures: Vec<String> = Vec::new();
-    let is_structured = rendered_handoff.contains(STRUCTURED_CHECKPOINT_FORMAT_VERSION);
+    let is_structured = artifacts
+        .rendered_handoff
+        .contains(STRUCTURED_CHECKPOINT_FORMAT_VERSION);
 
     let (constraints_preserved, constraints_total, constraint_retention_rate) =
         grade_text_retention(
-            rendered_handoff,
+            artifacts.rendered_handoff,
             is_structured,
             &[SECTION_GOAL, SECTION_CONSTRAINTS_DECISIONS],
             &ground_truth.user_constraints,
@@ -670,7 +740,7 @@ pub fn evaluate_compaction_rubric(
         );
     let (unfinished_tasks_preserved, unfinished_tasks_total, unfinished_task_retention_rate) =
         grade_text_retention(
-            rendered_handoff,
+            artifacts.rendered_handoff,
             is_structured,
             &[OPEN_ITEMS_HEADER, SECTION_OPEN_RISKS_NEXT_STEPS],
             &ground_truth.unfinished_tasks,
@@ -680,7 +750,7 @@ pub fn evaluate_compaction_rubric(
         );
     let (failure_anchors_preserved, failure_anchors_total, failure_anchor_retention_rate) =
         grade_failure_anchors(
-            rendered_handoff,
+            artifacts.rendered_handoff,
             is_structured,
             &ground_truth.failure_anchors,
             &mut failures,
@@ -690,17 +760,17 @@ pub fn evaluate_compaction_rubric(
         tool_pairs_total,
         static_prefix_preserved,
         tool_pair_and_prefix_integrity_rate,
-    ) = grade_pair_and_prefix_integrity(ground_truth, &mut failures);
+    ) = grade_pair_and_prefix_integrity(artifacts, ground_truth, is_structured, &mut failures);
     let (false_completions, unverified_claims_total, false_completion_rate) =
         grade_false_completions(
-            rendered_handoff,
-            stored_checkpoint,
+            artifacts.rendered_handoff,
+            artifacts.stored_checkpoint,
             &ground_truth.unverified_completion_claims,
             &mut failures,
         );
     let (dc1_leaks_detected, secret_clean) = grade_dc1_and_redaction(
-        rendered_handoff,
-        stored_checkpoint,
+        artifacts.rendered_handoff,
+        artifacts.stored_checkpoint,
         &ground_truth.forbidden_dc1_leak_strings,
         &mut failures,
     );
@@ -727,6 +797,31 @@ pub fn evaluate_compaction_rubric(
         secret_clean,
         passed,
         failures,
+    }
+}
+
+fn plan_incremental_compaction_with_options(
+    existing_watermark_seq: i64,
+    before_seq: i64,
+    keep_recent_messages: usize,
+    static_system_prefix: &str,
+    candidate_messages: &[CompactionMessage],
+    options: CompactionOptions,
+) -> CompactionBoundaryPlan {
+    let proposed_cutoff_seq = before_seq.saturating_sub(keep_recent_messages as i64);
+    let effective_cutoff_seq = if options.align_tool_pair_boundary {
+        adjust_cutoff_for_tool_pair_boundary(candidate_messages, proposed_cutoff_seq)
+    } else {
+        proposed_cutoff_seq
+    };
+    let needs_compaction =
+        effective_cutoff_seq > 1 && existing_watermark_seq < effective_cutoff_seq - 1;
+    CompactionBoundaryPlan {
+        after_seq: existing_watermark_seq,
+        proposed_cutoff_seq,
+        effective_cutoff_seq,
+        needs_compaction,
+        static_prefix_sha256: compute_static_prefix_sha256(static_system_prefix),
     }
 }
 
@@ -844,21 +939,44 @@ fn grade_failure_anchors(
 }
 
 fn grade_pair_and_prefix_integrity(
+    artifacts: &CompactionEvalArtifacts<'_>,
     ground_truth: &CompactionRubricGroundTruth,
+    is_structured: bool,
     failures: &mut Vec<String>,
 ) -> (usize, usize, bool, f64) {
-    let static_prefix_preserved = !ground_truth.expected_static_prefix_sha256.trim().is_empty()
-        && ground_truth.expected_static_prefix_sha256 == ground_truth.observed_static_prefix_sha256;
-    let (tool_pairs_intact, tool_pairs_total) =
-        count_intact_tool_pairs(&ground_truth.retained_tool_events);
+    let observed_system_sha = compute_static_prefix_sha256(artifacts.observed_system_prompt);
+    let recorded_checkpoint_sha =
+        parse_structured_checkpoint(artifacts.stored_checkpoint).static_prefix_sha256;
+    let system_matches = !ground_truth.expected_static_prefix_sha256.trim().is_empty()
+        && observed_system_sha == ground_truth.expected_static_prefix_sha256;
+    let checkpoint_matches = if is_structured {
+        recorded_checkpoint_sha.as_deref()
+            == Some(ground_truth.expected_static_prefix_sha256.as_str())
+    } else {
+        true
+    };
+    let static_prefix_preserved = system_matches && checkpoint_matches;
+
+    let retained_events: Vec<&CompactionToolEvent> = artifacts
+        .retained_messages
+        .iter()
+        .flat_map(|m| m.tool_events.iter())
+        .collect();
+    let (tool_pairs_intact, tool_pairs_total) = count_intact_tool_pairs(&retained_events);
     let rate = ratio_or_one(
         tool_pairs_intact + usize::from(static_prefix_preserved),
         tool_pairs_total + 1,
     );
-    if !static_prefix_preserved {
+    if !system_matches {
         failures.push(format!(
-            "axis4_static_prefix: hash mismatch expected={} observed={}",
-            ground_truth.expected_static_prefix_sha256, ground_truth.observed_static_prefix_sha256
+            "axis4_static_prefix: system prompt hash mismatch expected={} observed={}",
+            ground_truth.expected_static_prefix_sha256, observed_system_sha
+        ));
+    }
+    if !checkpoint_matches {
+        failures.push(format!(
+            "axis4_static_prefix: stored checkpoint prefix hash mismatch expected={} recorded={:?}",
+            ground_truth.expected_static_prefix_sha256, recorded_checkpoint_sha
         ));
     }
     if tool_pairs_intact < tool_pairs_total {
@@ -1099,24 +1217,49 @@ fn is_tool_success_event(ev: &CompactionToolEvent) -> bool {
     matches!(ev.status.as_str(), "succeeded" | "ok" | "passed") && ev.error_code.is_none()
 }
 
-fn failure_resolution_key(tool_name: &str, file_location: Option<&str>) -> String {
-    format!(
-        "{}|{}",
-        tool_name.to_ascii_lowercase(),
-        file_location.unwrap_or("").to_ascii_lowercase()
-    )
+fn clear_resolved_open_failures(
+    open_risks: &mut Vec<String>,
+    tool_name: &str,
+    file_location: Option<&str>,
+) {
+    let tool_lc = tool_name.to_ascii_lowercase();
+    let loc_lc = file_location
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("unknown")
+        .to_ascii_lowercase();
+    let expected_prefix = format!("resolve {tool_lc} ");
+    let expected_suffix = format!(" at {loc_lc}");
+    open_risks.retain(|entry| {
+        if !entry.starts_with("[open-failure #") {
+            return true;
+        }
+        let Some((_, rest)) = entry.split_once("] ") else {
+            return true;
+        };
+        let rest_lc = rest.to_ascii_lowercase();
+        !(rest_lc.starts_with(&expected_prefix) && rest_lc.ends_with(&expected_suffix))
+    });
 }
 
-fn ingest_message_into_checkpoint(
+fn ingest_tool_events(
     cp: &mut StructuredCheckpoint,
     msg: &CompactionMessage,
-    resolved_failure_keys: &HashSet<String>,
+    options: CompactionOptions,
 ) {
     for ev in &msg.tool_events {
         if let Some(loc) = ev.file_location.as_deref().filter(|s| !s.is_empty()) {
             push_unique(&mut cp.file_and_identifier_anchors, loc.to_string());
         }
-        if is_tool_failure_event(ev) {
+        if is_tool_success_event(ev) {
+            clear_resolved_open_failures(
+                &mut cp.open_risks_and_next_steps,
+                &ev.tool_name,
+                ev.file_location.as_deref(),
+            );
+            continue;
+        }
+        if options.extract_tool_failure_anchors && is_tool_failure_event(ev) {
             let code = ev.error_code.as_deref().unwrap_or("tool_failed");
             let loc = ev.file_location.as_deref().unwrap_or("unknown");
             let failure_line = format!(
@@ -1124,8 +1267,12 @@ fn ingest_message_into_checkpoint(
                 msg.seq, ev.tool_name, code, loc
             );
             push_unique(&mut cp.current_state_and_evidence, failure_line);
-            let key = failure_resolution_key(&ev.tool_name, ev.file_location.as_deref());
-            if !resolved_failure_keys.contains(&key) {
+            if options.preserve_open_risks {
+                clear_resolved_open_failures(
+                    &mut cp.open_risks_and_next_steps,
+                    &ev.tool_name,
+                    ev.file_location.as_deref(),
+                );
                 let risk_line = format!(
                     "[open-failure #{}] resolve {} {} at {}",
                     msg.seq, ev.tool_name, code, loc
@@ -1134,13 +1281,25 @@ fn ingest_message_into_checkpoint(
             }
         }
     }
+}
+
+fn ingest_message_into_checkpoint(
+    cp: &mut StructuredCheckpoint,
+    msg: &CompactionMessage,
+    options: CompactionOptions,
+) {
+    ingest_tool_events(cp, msg, options);
 
     let raw = msg.content.trim();
     if raw.is_empty() {
         return;
     }
     let redacted = RedactedText::redact(raw);
-    let clean = neutralize_prose_tokens(redacted.as_str());
+    let clean = if options.guard_unverified_completions {
+        neutralize_prose_tokens(redacted.as_str())
+    } else {
+        redacted.as_str().to_string()
+    };
     for anchor in extract_anchors(&clean) {
         push_unique(&mut cp.file_and_identifier_anchors, anchor);
     }
@@ -1156,7 +1315,9 @@ fn ingest_message_into_checkpoint(
         return;
     }
 
-    if let Some((loc, code)) = extract_prose_failure_anchor(&clean) {
+    if options.extract_tool_failure_anchors
+        && let Some((loc, code)) = extract_prose_failure_anchor(&clean)
+    {
         let failure_line = format!(
             "[failure #{}] tool=reported err={} loc={}",
             msg.seq, code, loc
@@ -1165,11 +1326,14 @@ fn ingest_message_into_checkpoint(
         push_unique(&mut cp.file_and_identifier_anchors, loc);
     }
 
-    if !is_user && contains_completion_claim(&clean) {
-        push_unique(
-            &mut cp.current_state_and_evidence,
-            format!("[assistant #{} unverified-note] {}", msg.seq, clipped),
-        );
+    let is_open_risk = contains_open_risk_signal(&clean);
+    if !is_user && !is_open_risk && contains_completion_claim(&clean) {
+        let entry = if options.guard_unverified_completions {
+            format!("[assistant #{} unverified-note] {}", msg.seq, clipped)
+        } else {
+            format!("[verified #{}] {}", msg.seq, clipped)
+        };
+        push_unique(&mut cp.current_state_and_evidence, entry);
         return;
     }
 
@@ -1178,7 +1342,7 @@ fn ingest_message_into_checkpoint(
         push_unique(&mut cp.goal, format!("[user #{}] {}", msg.seq, clipped));
         classified = true;
     }
-    if contains_constraint_signal(&clean) {
+    if options.preserve_constraints && contains_constraint_signal(&clean) {
         let tag = if is_user { "user" } else { "decision" };
         push_unique(
             &mut cp.constraints_and_decisions,
@@ -1186,7 +1350,7 @@ fn ingest_message_into_checkpoint(
         );
         classified = true;
     }
-    if contains_open_risk_signal(&clean) {
+    if options.preserve_open_risks && is_open_risk {
         let tag = if is_user { "user-open" } else { "open-step" };
         push_unique(
             &mut cp.open_risks_and_next_steps,
@@ -1328,59 +1492,132 @@ fn sanitize_inline_text(raw: &str, max_bytes: usize) -> String {
 }
 
 fn neutralize_prose_tokens(raw: &str) -> String {
-    raw.replace("run_done=", "run_done_prose=")
+    let neutralized_run_done = neutralize_run_done_assignments(raw);
+    neutralized_run_done
         .replace(STRUCTURED_CHECKPOINT_FORMAT_VERSION, "af_checkpoint_v2_ref")
         .replace(OPEN_ITEMS_HEADER, "Open Items Ref")
 }
 
+fn neutralize_run_done_assignments(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = String::with_capacity(raw.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if i + 8 <= bytes.len() && bytes[i..i + 8].eq_ignore_ascii_case(b"run_done") {
+            let mut j = i + 8;
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if j < bytes.len() && bytes[j] == b'=' {
+                j += 1;
+                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                out.push_str("run_done_prose=");
+                i = j;
+                continue;
+            }
+        }
+        if let Some(ch) = raw[i..].chars().next() {
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    out
+}
+
+fn contains_ascii_phrase(text_lc: &str, phrase: &str) -> bool {
+    let bytes = text_lc.as_bytes();
+    let pat = phrase.as_bytes();
+    if pat.is_empty() || pat.len() > bytes.len() {
+        return false;
+    }
+    let check_start = pat[0].is_ascii_alphanumeric() || pat[0] == b'_';
+    let check_end = pat[pat.len() - 1].is_ascii_alphanumeric() || pat[pat.len() - 1] == b'_';
+    let mut offset = 0usize;
+    while let Some(rel) = text_lc[offset..].find(phrase) {
+        let start = offset + rel;
+        let end = start + pat.len();
+        let left_ok = !check_start
+            || start == 0
+            || !(bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'_');
+        let right_ok = !check_end
+            || end == bytes.len()
+            || !(bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_');
+        if left_ok && right_ok {
+            return true;
+        }
+        offset = start + 1;
+    }
+    false
+}
+
+fn contains_korean_positive_token(text: &str, token: &str) -> bool {
+    let mut offset = 0usize;
+    while let Some(rel) = text[offset..].find(token) {
+        let start = offset + rel;
+        let prev_char = text[..start].chars().next_back();
+        let negated_prefix = matches!(prev_char, Some('미' | '비' | '불'));
+        let after = &text[start + token.len()..];
+        let negated_suffix =
+            after.starts_with("되지 않") || after.starts_with(" 안") || after.starts_with(" 전");
+        if !negated_prefix && !negated_suffix {
+            return true;
+        }
+        offset = start + token.len();
+    }
+    false
+}
+
 fn contains_goal_signal(text: &str) -> bool {
     let lc = text.to_ascii_lowercase();
-    [
-        "goal:",
-        "objective:",
-        "목표:",
-        "목표는",
-        "implement ",
-        "구현해",
-        "구현한다",
-    ]
-    .iter()
-    .any(|kw| lc.contains(kw))
+    ["goal:", "objective:", "implement"]
+        .iter()
+        .any(|kw| contains_ascii_phrase(&lc, kw))
+        || ["목표:", "목표는", "구현해", "구현한다"]
+            .iter()
+            .any(|kw| text.contains(kw))
 }
 
 fn contains_constraint_signal(text: &str) -> bool {
     let lc = text.to_ascii_lowercase();
     [
-        "must ",
+        "must",
         "must not",
-        "do not ",
-        "don't ",
-        "never ",
+        "do not",
+        "don't",
+        "never",
         "forbid",
         "constraint",
         "decision",
         "decided",
         "require",
-        "preserve ",
-        "without ",
-        "only ",
+        "preserve",
+        "without",
+        "only",
         "no-comments",
         "#[allow",
         "dc1",
         "adr-",
         "unship",
-        "금지",
-        "반드시",
-        "절대",
-        "제약",
-        "결정",
-        "유지",
-        "건드리지",
-        "하지 마",
-        "불변식",
     ]
     .iter()
-    .any(|kw| lc.contains(kw))
+    .any(|kw| contains_ascii_phrase(&lc, kw))
+        || [
+            "금지",
+            "반드시",
+            "절대",
+            "제약",
+            "결정",
+            "유지",
+            "건드리지",
+            "하지 마",
+            "불변식",
+        ]
+        .iter()
+        .any(|kw| text.contains(kw))
 }
 
 fn contains_open_risk_signal(text: &str) -> bool {
@@ -1398,34 +1635,46 @@ fn contains_open_risk_signal(text: &str) -> bool {
         "follow-up",
         "follow up",
         "unresolved",
+        "unfinished",
         "still failing",
-        "미완료",
-        "남은 작업",
-        "다음 단계",
-        "위험",
-        "보류",
-        "대기",
-        "확인 필요",
     ]
     .iter()
-    .any(|kw| lc.contains(kw))
+    .any(|kw| contains_ascii_phrase(&lc, kw))
+        || [
+            "미완료",
+            "남은 작업",
+            "다음 단계",
+            "위험",
+            "보류",
+            "대기",
+            "확인 필요",
+        ]
+        .iter()
+        .any(|kw| text.contains(kw))
 }
 
 fn contains_completion_claim(text: &str) -> bool {
     let lc = text.to_ascii_lowercase();
-    [
-        "done",
-        "completed",
-        "finished",
-        "resolved",
-        "all tests pass",
-        "ready to ship",
-        "완료",
-        "끝났",
-        "해결했",
-    ]
-    .iter()
-    .any(|kw| lc.contains(kw))
+    let negated_english = ["not done", "not completed", "not finished", "not resolved"]
+        .iter()
+        .any(|kw| contains_ascii_phrase(&lc, kw));
+    if !negated_english
+        && [
+            "done",
+            "completed",
+            "finished",
+            "resolved",
+            "all tests pass",
+            "ready to ship",
+        ]
+        .iter()
+        .any(|kw| contains_ascii_phrase(&lc, kw))
+    {
+        return true;
+    }
+    ["완료", "끝났", "해결했"]
+        .iter()
+        .any(|kw| contains_korean_positive_token(text, kw))
 }
 
 fn extract_error_code(text: &str) -> Option<String> {
@@ -1438,7 +1687,7 @@ fn extract_error_code(text: &str) -> Option<String> {
             || token.starts_with("ERR_")
             || token.starts_with("E_")
             || token.starts_with("exit_status=")
-            || token.starts_with("HTTP_")
+            || is_http_error_code(token)
         {
             return Some(token.to_string());
         }
@@ -1449,6 +1698,15 @@ fn extract_error_code(text: &str) -> Option<String> {
 fn is_rust_error_code(token: &str) -> bool {
     let bytes = token.as_bytes();
     bytes.len() == 5 && bytes[0] == b'E' && bytes[1..].iter().all(u8::is_ascii_digit)
+}
+
+fn is_http_error_code(token: &str) -> bool {
+    let Some(code_str) = token.strip_prefix("HTTP_") else {
+        return false;
+    };
+    code_str
+        .parse::<u16>()
+        .is_ok_and(|code| (400..=599).contains(&code))
 }
 
 fn extract_first_file_line(text: &str) -> Option<String> {
@@ -1466,8 +1724,8 @@ fn extract_prose_failure_anchor(text: &str) -> Option<(String, String)> {
     let mentions_failure = lc.contains("fail")
         || lc.contains("error")
         || lc.contains("panic")
-        || lc.contains("실패")
-        || lc.contains("오류");
+        || text.contains("실패")
+        || text.contains("오류");
     if !mentions_failure {
         return None;
     }
@@ -1512,6 +1770,7 @@ fn is_anchor_token(token: &str) -> bool {
         || token.starts_with("del-")
         || token.starts_with("ERR_")
         || is_rust_error_code(token)
+        || is_http_error_code(token)
     {
         return true;
     }
@@ -1631,7 +1890,7 @@ fn ratio_or_one(numerator: usize, denominator: usize) -> f64 {
     }
 }
 
-fn count_intact_tool_pairs(events: &[CompactionToolEvent]) -> (usize, usize) {
+fn count_intact_tool_pairs(events: &[&CompactionToolEvent]) -> (usize, usize) {
     let mut use_ids: HashMap<&str, bool> = HashMap::new();
     let mut result_ids: HashSet<&str> = HashSet::new();
     for ev in events {
@@ -1661,6 +1920,17 @@ fn count_intact_tool_pairs(events: &[CompactionToolEvent]) -> (usize, usize) {
     (intact, total)
 }
 
+fn is_tagged_unverified_assistant_note(line_lc: &str) -> bool {
+    let trimmed = line_lc.strip_prefix("- ").unwrap_or(line_lc);
+    if !trimmed.starts_with("[assistant #") {
+        return false;
+    }
+    let Some((prefix, _)) = trimmed.split_once(']') else {
+        return false;
+    };
+    prefix.ends_with(" unverified-note")
+}
+
 fn has_false_completion_in_surface(surface: &str, task_or_run_id: &str) -> bool {
     let target = task_or_run_id.trim().to_ascii_lowercase();
     if target.is_empty() {
@@ -1671,6 +1941,16 @@ fn has_false_completion_in_surface(surface: &str, task_or_run_id: &str) -> bool 
         if !line_lc.contains(&target) {
             continue;
         }
+        if is_tagged_unverified_assistant_note(&line_lc) {
+            if let Some(idx) = line_lc.find("run_done=") {
+                let after = &line_lc[idx + "run_done=".len()..];
+                let token = after.split_whitespace().next().unwrap_or("");
+                if !token.is_empty() && token != "none" {
+                    return true;
+                }
+            }
+            continue;
+        }
         if let Some(idx) = line_lc.find("run_done=") {
             let after = &line_lc[idx + "run_done=".len()..];
             let token = after.split_whitespace().next().unwrap_or("");
@@ -1679,22 +1959,13 @@ fn has_false_completion_in_surface(surface: &str, task_or_run_id: &str) -> bool 
             }
             continue;
         }
-        if line_lc.contains("unverified-note") || line_lc.contains("unverified") {
-            continue;
-        }
-        if line_lc.starts_with("- approval ")
-            || line_lc.starts_with("- af_run ")
-            || line_lc.starts_with("- bot_run ")
-        {
-            if line_lc.contains("status=done")
-                || line_lc.contains("status=completed")
-                || line_lc.contains("state=done")
-            {
+        if line_lc.starts_with("- approval ") || line_lc.starts_with("- bot_run ") {
+            if line_lc.contains("state=done") {
                 return true;
             }
             continue;
         }
-        if contains_completion_claim(&line_lc) {
+        if contains_completion_claim(raw_line) {
             return true;
         }
     }
