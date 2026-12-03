@@ -3,6 +3,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 
 use crate::migrate::{DbError, DeskDb};
+use crate::read_bots::list_bot_chat_messages_on_conn;
 use crate::rooms::map_room_message_row;
 use crate::types::BotMessagePhase;
 use crate::validation::truncate_utf8_bytes;
@@ -253,6 +254,96 @@ impl DeskDb {
             }))
         })
     }
+}
+
+fn resolve_bot_and_effective_conversation(
+    conn: &Connection,
+    bot_id: &str,
+    conversation_id: Option<&str>,
+) -> Result<(String, String), DbError> {
+    let conv_filter = conversation_id.map(str::trim).filter(|s| !s.is_empty());
+    let canonical_bot_id: String = conn
+        .query_row(
+            "SELECT bot_id FROM bots WHERE bot_id = ?1 OR slug = ?1 LIMIT 1",
+            [bot_id],
+            |r| r.get(0),
+        )
+        .optional()?
+        .ok_or_else(|| DbError::NotFound {
+            code: "bot_not_found",
+            message: format!("No bot {bot_id}"),
+        })?;
+    let effective_conversation_id: String = match conv_filter {
+        Some(cid) => cid.to_string(),
+        None => {
+            let latest_paged: Option<String> = conn
+                .query_row(
+                    "SELECT p.conversation_id
+                     FROM bot_page p
+                     WHERE p.bot_id = ?1
+                       AND NOT EXISTS (
+                           SELECT 1 FROM history_purge hp
+                           WHERE hp.kind = 'bot_conversation' AND hp.owner_id = p.conversation_id
+                       )
+                     ORDER BY p.page_seq DESC
+                     LIMIT 1",
+                    [&canonical_bot_id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            match latest_paged {
+                Some(cid) => cid,
+                None => conn
+                    .query_row(
+                        "SELECT conversation_id FROM bot_conversations
+                         WHERE bot_id = ?1
+                           AND NOT EXISTS (
+                               SELECT 1 FROM history_purge hp
+                               WHERE hp.kind = 'bot_conversation' AND hp.owner_id = bot_conversations.conversation_id
+                           )
+                         ORDER BY updated_at DESC, conversation_id DESC
+                         LIMIT 1",
+                        [&canonical_bot_id],
+                        |r| r.get::<_, String>(0),
+                    )
+                    .optional()?
+                    .unwrap_or_else(|| format!("conv-{canonical_bot_id}")),
+            }
+        }
+    };
+    Ok((canonical_bot_id, effective_conversation_id))
+}
+
+impl DeskDb {
+    /// Returns unpaginated 1:1 bot messages scoped to the resolved effective conversation.
+    pub fn list_bot_chat_messages_effective(
+        &self,
+        bot_id: &str,
+        conversation_id: Option<&str>,
+    ) -> Result<Value, DbError> {
+        self.with_conn(|conn| {
+            let (canonical_bot_id, effective_conversation_id) =
+                resolve_bot_and_effective_conversation(conn, bot_id, conversation_id)?;
+            if is_purging(conn, "bot_conversation", &effective_conversation_id)? {
+                return Ok(json!({
+                    "ok": true,
+                    "botId": canonical_bot_id,
+                    "conversationId": effective_conversation_id,
+                    "messages": [],
+                    "items": [],
+                }));
+            }
+            let messages =
+                list_bot_chat_messages_on_conn(conn, &canonical_bot_id, Some(&effective_conversation_id))?;
+            Ok(json!({
+                "ok": true,
+                "botId": canonical_bot_id,
+                "conversationId": effective_conversation_id,
+                "messages": messages,
+                "items": messages,
+            }))
+        })
+    }
 
     /// Returns a cursor-paginated slice of 1:1 bot messages keyed by persistent `bot_page.page_seq`.
     pub fn list_bot_chat_messages_page(
@@ -264,57 +355,9 @@ impl DeskDb {
     ) -> Result<Value, DbError> {
         let cap = limit.clamp(1, MAX_HISTORY_PAGE_LIMIT);
         let fetch_limit = (cap + 1) as i64;
-        let conv_filter = conversation_id.map(str::trim).filter(|s| !s.is_empty());
         self.with_conn(|conn| {
-            let canonical_bot_id: String = conn
-                .query_row(
-                    "SELECT bot_id FROM bots WHERE bot_id = ?1 OR slug = ?1 LIMIT 1",
-                    [bot_id],
-                    |r| r.get(0),
-                )
-                .optional()?
-                .ok_or_else(|| DbError::NotFound {
-                    code: "bot_not_found",
-                    message: format!("No bot {bot_id}"),
-                })?;
-            let effective_conversation_id: String = match conv_filter {
-                Some(cid) => cid.to_string(),
-                None => {
-                    let latest_paged: Option<String> = conn
-                        .query_row(
-                            "SELECT p.conversation_id
-                             FROM bot_page p
-                             WHERE p.bot_id = ?1
-                               AND NOT EXISTS (
-                                   SELECT 1 FROM history_purge hp
-                                   WHERE hp.kind = 'bot_conversation' AND hp.owner_id = p.conversation_id
-                               )
-                             ORDER BY p.page_seq DESC
-                             LIMIT 1",
-                            [&canonical_bot_id],
-                            |r| r.get(0),
-                        )
-                        .optional()?;
-                    match latest_paged {
-                        Some(cid) => cid,
-                        None => conn
-                            .query_row(
-                                "SELECT conversation_id FROM bot_conversations
-                                 WHERE bot_id = ?1
-                                   AND NOT EXISTS (
-                                       SELECT 1 FROM history_purge hp
-                                       WHERE hp.kind = 'bot_conversation' AND hp.owner_id = bot_conversations.conversation_id
-                                   )
-                                 ORDER BY updated_at DESC, conversation_id DESC
-                                 LIMIT 1",
-                                [&canonical_bot_id],
-                                |r| r.get::<_, String>(0),
-                            )
-                            .optional()?
-                            .unwrap_or_else(|| format!("conv-{canonical_bot_id}")),
-                    }
-                }
-            };
+            let (canonical_bot_id, effective_conversation_id) =
+                resolve_bot_and_effective_conversation(conn, bot_id, conversation_id)?;
             if is_purging(conn, "bot_conversation", &effective_conversation_id)? {
                 return Ok(json!({
                     "ok": true,

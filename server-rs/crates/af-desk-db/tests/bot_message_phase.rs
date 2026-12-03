@@ -430,8 +430,24 @@ fn a07_a08_host_controlled_turn_sets_done_and_paged_history_always_returns_effec
             tool_events: &[],
         })
         .expect("persist host turn");
+    assert_eq!(host_resp["userMessage"]["conversationId"], "conv-custom-88");
+    assert_eq!(host_resp["userMessage"]["botId"], "bot-conv-eff");
+    assert!(host_resp["userMessage"]["createdAt"].as_i64().unwrap_or(0) > 0);
+    assert_eq!(host_resp["userMessage"]["contentRevision"], 0);
     assert_eq!(host_resp["userMessage"]["phase"], "done");
     assert_eq!(host_resp["userMessage"]["isFinal"], true);
+    assert_eq!(
+        host_resp["assistantMessage"]["conversationId"],
+        "conv-custom-88"
+    );
+    assert_eq!(host_resp["assistantMessage"]["botId"], "bot-conv-eff");
+    assert!(
+        host_resp["assistantMessage"]["createdAt"]
+            .as_i64()
+            .unwrap_or(0)
+            > 0
+    );
+    assert_eq!(host_resp["assistantMessage"]["contentRevision"], 0);
     assert_eq!(host_resp["assistantMessage"]["phase"], "done");
     assert_eq!(host_resp["assistantMessage"]["isFinal"], true);
 
@@ -475,8 +491,27 @@ fn a07_a08_host_controlled_turn_sets_done_and_paged_history_always_returns_effec
         .lookup_bot_chat_turn_duplicate("bot-conv-eff", "cmid-host-88")
         .expect("dup lookup")
         .expect("found dup");
+    assert_eq!(
+        dup_lookup["userMessage"]["conversationId"],
+        "conv-custom-88"
+    );
+    assert_eq!(dup_lookup["userMessage"]["botId"], "bot-conv-eff");
+    assert!(dup_lookup["userMessage"]["createdAt"].as_i64().unwrap_or(0) > 0);
+    assert_eq!(dup_lookup["userMessage"]["contentRevision"], 0);
     assert_eq!(dup_lookup["userMessage"]["phase"], "done");
     assert_eq!(dup_lookup["userMessage"]["isFinal"], true);
+    assert_eq!(
+        dup_lookup["assistantMessage"]["conversationId"],
+        "conv-custom-88"
+    );
+    assert_eq!(dup_lookup["assistantMessage"]["botId"], "bot-conv-eff");
+    assert!(
+        dup_lookup["assistantMessage"]["createdAt"]
+            .as_i64()
+            .unwrap_or(0)
+            > 0
+    );
+    assert_eq!(dup_lookup["assistantMessage"]["contentRevision"], 0);
     assert_eq!(dup_lookup["assistantMessage"]["phase"], "done");
     assert_eq!(dup_lookup["assistantMessage"]["isFinal"], true);
 }

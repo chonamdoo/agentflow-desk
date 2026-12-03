@@ -2622,24 +2622,15 @@ async fn handle_bot_subroute(
                     Err(err) => db_error_response(err, &b1),
                 });
             }
-            let conv_resp = conv_id.clone();
             let bid = bot_id.clone();
             let res = run_db(ctx.db, move |db| {
-                let bot = db.get_bot(&bid)?;
-                let id = bot["botId"].as_str().unwrap_or(&bid);
-                db.list_bot_chat_messages(id, conv_id.as_deref())
+                db.list_bot_chat_messages_effective(&bid, conv_id.as_deref())
             })
             .await;
             return Some(match res {
-                Ok(messages) => json_response_opts(
+                Ok(payload) => json_response_opts(
                     StatusCode::OK,
-                    &json!({
-                        "ok": true,
-                        "botId": bot_id,
-                        "conversationId": conv_resp,
-                        "messages": messages,
-                        "items": messages
-                    }),
+                    &payload,
                     ctx.csp_host,
                     ctx.skip_csp,
                 ),

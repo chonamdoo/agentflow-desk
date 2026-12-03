@@ -3287,79 +3287,11 @@ impl DeskDb {
                         message: format!("Conversation {conv_id} is queued for purge"),
                     });
                 }
-                if let Some(cmid) = client_msg_id.as_deref() {
-                    let dup: Option<(String, String, i64, String)> = tx
-                        .query_row(
-                            "SELECT message_id, conversation_id, seq, content FROM bot_chat_messages \
-                             WHERE bot_id = ?1 AND client_message_id = ?2 LIMIT 1",
-                            params![bid, cmid],
-                            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-                        )
-                        .optional()?;
-                    if let Some((mid, stored_conv, user_seq, stored_content)) = dup {
-                        let stored_purging: bool = tx.query_row(
-                            "SELECT EXISTS(SELECT 1 FROM history_purge WHERE kind = 'bot_conversation' AND owner_id = ?1)",
-                            [&stored_conv],
-                            |r| r.get(0),
-                        )?;
-                        if stored_purging {
-                            return Err(DbError::NotFound {
-                                code: "conversation_not_found",
-                                message: format!("Conversation {stored_conv} is queued for purge"),
-                            });
-                        }
-                        let stored_reply: Option<(String, i64, String, Option<String>, String)> = tx
-                            .query_row(
-                                "SELECT message_id, seq, content, tool_events_json, phase FROM bot_chat_messages \
-                                 WHERE conversation_id = ?1 AND seq > ?2 AND role = 'assistant' \
-                                 ORDER BY seq ASC LIMIT 1",
-                                params![stored_conv, user_seq],
-                                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
-                            )
-                            .optional()?;
-                        let (reply_id, reply_seq, reply_content, tool_events, reply_phase) = match stored_reply {
-                            Some((id, seq, content, ev_raw, phase_raw)) => {
-                                let evs = ev_raw
-                                    .as_deref()
-                                    .and_then(|s| serde_json::from_str::<Vec<Value>>(s).ok())
-                                    .unwrap_or_default();
-                                let phase = BotMessagePhase::parse(&phase_raw)
-                                    .unwrap_or(BotMessagePhase::Done);
-                                (id, seq, content, evs, phase)
-                            }
-                            None => (
-                                format!("{mid}-reply"),
-                                user_seq + 1,
-                                String::new(),
-                                Vec::new(),
-                                BotMessagePhase::Done,
-                            ),
-                        };
-                        return Ok(json!({
-                            "ok": true,
-                            "conversationId": stored_conv,
-                            "duplicate": true,
-                            "userMessage": {
-                                "messageId": mid,
-                                "role": "user",
-                                "content": stored_content,
-                                "seq": user_seq,
-                                "phase": BotMessagePhase::Done.as_str(),
-                                "isFinal": BotMessagePhase::Done.is_final()
-                            },
-                            "assistantMessage": {
-                                "messageId": reply_id,
-                                "role": "assistant",
-                                "content": reply_content,
-                                "seq": reply_seq,
-                                "phase": reply_phase.as_str(),
-                                "isFinal": reply_phase.is_final(),
-                                "toolEvents": tool_events
-                            },
-                            "toolEvents": tool_events,
-                            "pendingApprovals": []
-                        }));
-                    }
+                if let Some(cmid) = client_msg_id.as_deref()
+                    && let Some(dup_payload) =
+                        load_duplicate_bot_chat_turn_on_conn(tx, &bid, cmid, true)?
+                {
+                    return Ok(dup_payload);
                 }
                 let changed = tx.execute(
                     "INSERT INTO bot_conversations (conversation_id, bot_id, title, created_at, updated_at) \
@@ -3419,29 +3351,25 @@ impl DeskDb {
                     "bot.chat.message",
                     &json!({ "botId": bid, "conversationId": conv_id, "messageId": user_mid }),
                 )?;
-                Ok(json!({
-                    "ok": true,
-                    "conversationId": conv_id,
-                    "duplicate": false,
-                    "userMessage": {
-                        "messageId": user_mid,
-                        "role": "user",
-                        "content": content,
-                        "seq": next_seq,
-                        "phase": BotMessagePhase::Done.as_str(),
-                        "isFinal": BotMessagePhase::Done.is_final()
-                    },
-                    "assistantMessage": {
-                        "messageId": assistant_mid,
-                        "role": "assistant",
-                        "content": reply,
-                        "seq": next_seq + 1,
-                        "phase": BotMessagePhase::Pending.as_str(),
-                        "isFinal": BotMessagePhase::Pending.is_final(),
-                        "toolEvents": initial_tool_events
-                    },
-                    "pendingApprovals": [],
-                    "toolEvents": initial_tool_events
+                Ok(build_bot_chat_turn_payload(BotChatTurnPayloadSpec {
+                    bot_id: &bid,
+                    conversation_id: &conv_id,
+                    duplicate: false,
+                    user_message_id: &user_mid,
+                    user_content: &content,
+                    user_seq: next_seq,
+                    user_client_message_id: client_msg_id.as_deref(),
+                    user_created_at: now,
+                    user_content_revision: 0,
+                    assistant: Some(BotChatAssistantPayload {
+                        message_id: &assistant_mid,
+                        content: &reply,
+                        seq: next_seq + 1,
+                        created_at: now,
+                        content_revision: 0,
+                        phase: BotMessagePhase::Pending,
+                    }),
+                    tool_events: &initial_tool_events,
                 }))
             })
         })
@@ -6987,67 +6915,7 @@ impl DeskDb {
             .unwrap_or(bot_id)
             .to_string();
         self.with_conn(|conn| {
-            let dup: Option<(String, String, i64, String)> = conn
-                .query_row(
-                    "SELECT message_id, conversation_id, seq, content FROM bot_chat_messages \
-                     WHERE bot_id = ?1 AND client_message_id = ?2 LIMIT 1",
-                    params![bid, client_message_id],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-                )
-                .optional()?;
-            let Some((mid, stored_conv, user_seq, stored_content)) = dup else {
-                return Ok(None);
-            };
-            let stored_reply: Option<(String, i64, String, Option<String>, String)> = conn
-                .query_row(
-                    "SELECT message_id, seq, content, tool_events_json, phase FROM bot_chat_messages \
-                     WHERE conversation_id = ?1 AND seq > ?2 AND role = 'assistant' \
-                     ORDER BY seq ASC LIMIT 1",
-                    params![stored_conv, user_seq],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
-                )
-                .optional()?;
-            let (reply_id, reply_seq, reply_content, tool_events, reply_phase) = match stored_reply {
-                Some((id, seq, content, ev_raw, phase_raw)) => {
-                    let evs = ev_raw
-                        .as_deref()
-                        .and_then(|s| serde_json::from_str::<Vec<Value>>(s).ok())
-                        .unwrap_or_default();
-                    let phase =
-                        BotMessagePhase::parse(&phase_raw).unwrap_or(BotMessagePhase::Done);
-                    (id, seq, content, evs, phase)
-                }
-                None => (
-                    format!("{mid}-reply"),
-                    user_seq + 1,
-                    String::new(),
-                    Vec::new(),
-                    BotMessagePhase::Done,
-                ),
-            };
-            Ok(Some(json!({
-                "ok": true,
-                "conversationId": stored_conv,
-                "duplicate": true,
-                "userMessage": {
-                    "messageId": mid,
-                    "role": "user",
-                    "content": stored_content,
-                    "seq": user_seq,
-                    "phase": BotMessagePhase::Done.as_str(),
-                    "isFinal": BotMessagePhase::Done.is_final()
-                },
-                "assistantMessage": {
-                    "messageId": reply_id,
-                    "role": "assistant",
-                    "content": reply_content,
-                    "seq": reply_seq,
-                    "phase": reply_phase.as_str(),
-                    "isFinal": reply_phase.is_final(),
-                    "toolEvents": tool_events
-                },
-                "pendingApprovals": []
-            })))
+            load_duplicate_bot_chat_turn_on_conn(conn, &bid, client_message_id, false)
         })
     }
 
@@ -7090,79 +6958,11 @@ impl DeskDb {
                         message: format!("Conversation {conversation_id} is queued for purge"),
                     });
                 }
-                if let Some(cmid) = client_message_id {
-                    let dup: Option<(String, String, i64, String)> = tx
-                        .query_row(
-                            "SELECT message_id, conversation_id, seq, content FROM bot_chat_messages \
-                             WHERE bot_id = ?1 AND client_message_id = ?2 LIMIT 1",
-                            params![bid, cmid],
-                            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-                        )
-                        .optional()?;
-                    if let Some((mid, stored_conv, user_seq, stored_content)) = dup {
-                        let stored_purging: bool = tx.query_row(
-                            "SELECT EXISTS(SELECT 1 FROM history_purge WHERE kind = 'bot_conversation' AND owner_id = ?1)",
-                            [&stored_conv],
-                            |r| r.get(0),
-                        )?;
-                        if stored_purging {
-                            return Err(DbError::NotFound {
-                                code: "conversation_not_found",
-                                message: format!("Conversation {stored_conv} is queued for purge"),
-                            });
-                        }
-                        let stored_reply: Option<(String, i64, String, Option<String>, String)> = tx
-                            .query_row(
-                                "SELECT message_id, seq, content, tool_events_json, phase FROM bot_chat_messages \
-                                 WHERE conversation_id = ?1 AND seq > ?2 AND role = 'assistant' \
-                                 ORDER BY seq ASC LIMIT 1",
-                                params![stored_conv, user_seq],
-                                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
-                            )
-                            .optional()?;
-                        let (reply_id, reply_seq, reply_content, stored_evs, reply_phase) = match stored_reply {
-                            Some((id, seq, content, ev_raw, phase_raw)) => {
-                                let evs = ev_raw
-                                    .as_deref()
-                                    .and_then(|s| serde_json::from_str::<Vec<Value>>(s).ok())
-                                    .unwrap_or_default();
-                                let phase = BotMessagePhase::parse(&phase_raw)
-                                    .unwrap_or(BotMessagePhase::Done);
-                                (id, seq, content, evs, phase)
-                            }
-                            None => (
-                                format!("{mid}-reply"),
-                                user_seq + 1,
-                                String::new(),
-                                Vec::new(),
-                                BotMessagePhase::Done,
-                            ),
-                        };
-                        return Ok(json!({
-                            "ok": true,
-                            "conversationId": stored_conv,
-                            "duplicate": true,
-                            "userMessage": {
-                                "messageId": mid,
-                                "role": "user",
-                                "content": stored_content,
-                                "seq": user_seq,
-                                "phase": BotMessagePhase::Done.as_str(),
-                                "isFinal": BotMessagePhase::Done.is_final()
-                            },
-                            "assistantMessage": {
-                                "messageId": reply_id,
-                                "role": "assistant",
-                                "content": reply_content,
-                                "seq": reply_seq,
-                                "phase": reply_phase.as_str(),
-                                "isFinal": reply_phase.is_final(),
-                                "toolEvents": stored_evs
-                            },
-                            "toolEvents": stored_evs,
-                            "pendingApprovals": []
-                        }));
-                    }
+                if let Some(cmid) = client_message_id
+                    && let Some(dup_payload) =
+                        load_duplicate_bot_chat_turn_on_conn(tx, &bid, cmid, true)?
+                {
+                    return Ok(dup_payload);
                 }
                 tx.execute(
                     "INSERT INTO bot_conversations (conversation_id, bot_id, title, created_at, updated_at) \
@@ -7211,33 +7011,226 @@ impl DeskDb {
                     "bot.chat.message",
                     &json!({ "botId": bid, "conversationId": conversation_id, "messageId": user_mid }),
                 )?;
-                Ok(json!({
-                    "ok": true,
-                    "conversationId": conversation_id,
-                    "duplicate": false,
-                    "userMessage": {
-                        "messageId": user_mid,
-                        "role": "user",
-                        "content": user_content,
-                        "seq": next_seq,
-                        "phase": BotMessagePhase::Done.as_str(),
-                        "isFinal": BotMessagePhase::Done.is_final()
-                    },
-                    "assistantMessage": {
-                        "messageId": assistant_mid,
-                        "role": "assistant",
-                        "content": assistant_content,
-                        "seq": next_seq + 1,
-                        "phase": BotMessagePhase::Done.as_str(),
-                        "isFinal": BotMessagePhase::Done.is_final(),
-                        "toolEvents": tool_events
-                    },
-                    "toolEvents": tool_events,
-                    "pendingApprovals": []
+                Ok(build_bot_chat_turn_payload(BotChatTurnPayloadSpec {
+                    bot_id: &bid,
+                    conversation_id,
+                    duplicate: false,
+                    user_message_id: &user_mid,
+                    user_content,
+                    user_seq: next_seq,
+                    user_client_message_id: client_message_id,
+                    user_created_at: now,
+                    user_content_revision: 0,
+                    assistant: Some(BotChatAssistantPayload {
+                        message_id: &assistant_mid,
+                        content: assistant_content,
+                        seq: next_seq + 1,
+                        created_at: now,
+                        content_revision: 0,
+                        phase: BotMessagePhase::Done,
+                    }),
+                    tool_events,
                 }))
             })
         })
     }
+}
+
+struct BotChatAssistantPayload<'a> {
+    message_id: &'a str,
+    content: &'a str,
+    seq: i64,
+    created_at: i64,
+    content_revision: i64,
+    phase: BotMessagePhase,
+}
+
+struct BotChatTurnPayloadSpec<'a> {
+    bot_id: &'a str,
+    conversation_id: &'a str,
+    duplicate: bool,
+    user_message_id: &'a str,
+    user_content: &'a str,
+    user_seq: i64,
+    user_client_message_id: Option<&'a str>,
+    user_created_at: i64,
+    user_content_revision: i64,
+    assistant: Option<BotChatAssistantPayload<'a>>,
+    tool_events: &'a [Value],
+}
+
+fn build_bot_chat_turn_payload(spec: BotChatTurnPayloadSpec<'_>) -> Value {
+    let assistant_json = match spec.assistant {
+        Some(assistant) => json!({
+            "messageId": assistant.message_id,
+            "conversationId": spec.conversation_id,
+            "botId": spec.bot_id,
+            "role": "assistant",
+            "content": assistant.content,
+            "seq": assistant.seq,
+            "createdAt": assistant.created_at,
+            "contentRevision": assistant.content_revision,
+            "phase": assistant.phase.as_str(),
+            "isFinal": assistant.phase.is_final(),
+            "toolEvents": spec.tool_events
+        }),
+        None => Value::Null,
+    };
+    json!({
+        "ok": true,
+        "botId": spec.bot_id,
+        "conversationId": spec.conversation_id,
+        "duplicate": spec.duplicate,
+        "userMessage": {
+            "messageId": spec.user_message_id,
+            "conversationId": spec.conversation_id,
+            "botId": spec.bot_id,
+            "role": "user",
+            "content": spec.user_content,
+            "seq": spec.user_seq,
+            "clientMessageId": spec.user_client_message_id,
+            "createdAt": spec.user_created_at,
+            "contentRevision": spec.user_content_revision,
+            "phase": BotMessagePhase::Done.as_str(),
+            "isFinal": BotMessagePhase::Done.is_final()
+        },
+        "assistantMessage": assistant_json,
+        "toolEvents": spec.tool_events,
+        "pendingApprovals": []
+    })
+}
+
+struct StoredDuplicateUserRow {
+    message_id: String,
+    conversation_id: String,
+    seq: i64,
+    content: String,
+    created_at: i64,
+    content_revision: i64,
+}
+
+struct StoredDuplicateAssistantRow {
+    message_id: String,
+    seq: i64,
+    content: String,
+    tool_events_json: Option<String>,
+    phase: String,
+    created_at: i64,
+    content_revision: i64,
+}
+
+fn load_duplicate_bot_chat_turn_on_conn(
+    conn: &Connection,
+    bot_id: &str,
+    client_message_id: &str,
+    reject_purging: bool,
+) -> Result<Option<Value>, DbError> {
+    let dup: Option<StoredDuplicateUserRow> = conn
+        .query_row(
+            "SELECT message_id, conversation_id, seq, content, created_at, content_revision \
+             FROM bot_chat_messages \
+             WHERE bot_id = ?1 AND client_message_id = ?2 LIMIT 1",
+            params![bot_id, client_message_id],
+            |r| {
+                Ok(StoredDuplicateUserRow {
+                    message_id: r.get(0)?,
+                    conversation_id: r.get(1)?,
+                    seq: r.get(2)?,
+                    content: r.get(3)?,
+                    created_at: r.get(4)?,
+                    content_revision: r.get(5)?,
+                })
+            },
+        )
+        .optional()?;
+    let Some(user_row) = dup else {
+        return Ok(None);
+    };
+    if reject_purging {
+        let stored_purging: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM history_purge WHERE kind = 'bot_conversation' AND owner_id = ?1)",
+            [&user_row.conversation_id],
+            |r| r.get(0),
+        )?;
+        if stored_purging {
+            return Err(DbError::NotFound {
+                code: "conversation_not_found",
+                message: format!(
+                    "Conversation {} is queued for purge",
+                    user_row.conversation_id
+                ),
+            });
+        }
+    }
+    let stored_reply: Option<StoredDuplicateAssistantRow> = conn
+        .query_row(
+            "SELECT message_id, seq, content, tool_events_json, phase, created_at, content_revision \
+             FROM bot_chat_messages \
+             WHERE conversation_id = ?1 AND seq > ?2 AND role = 'assistant' \
+             ORDER BY seq ASC LIMIT 1",
+            params![user_row.conversation_id, user_row.seq],
+            |r| {
+                Ok(StoredDuplicateAssistantRow {
+                    message_id: r.get(0)?,
+                    seq: r.get(1)?,
+                    content: r.get(2)?,
+                    tool_events_json: r.get(3)?,
+                    phase: r.get(4)?,
+                    created_at: r.get(5)?,
+                    content_revision: r.get(6)?,
+                })
+            },
+        )
+        .optional()?;
+    let (assistant_owned, tool_events) = match stored_reply {
+        Some(row) => {
+            let evs = match row.tool_events_json.as_deref() {
+                Some(raw) => serde_json::from_str::<Vec<Value>>(raw)?,
+                None => Vec::new(),
+            };
+            let phase = BotMessagePhase::parse(&row.phase).ok_or_else(|| {
+                DbError::Io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("corrupt stored bot message phase: {}", row.phase),
+                ))
+            })?;
+            (
+                Some((
+                    row.message_id,
+                    row.content,
+                    row.seq,
+                    row.created_at,
+                    row.content_revision,
+                    phase,
+                )),
+                evs,
+            )
+        }
+        None => (None, Vec::new()),
+    };
+    let assistant = assistant_owned.as_ref().map(
+        |(message_id, content, seq, created_at, content_revision, phase)| BotChatAssistantPayload {
+            message_id,
+            content,
+            seq: *seq,
+            created_at: *created_at,
+            content_revision: *content_revision,
+            phase: *phase,
+        },
+    );
+    Ok(Some(build_bot_chat_turn_payload(BotChatTurnPayloadSpec {
+        bot_id,
+        conversation_id: &user_row.conversation_id,
+        duplicate: true,
+        user_message_id: &user_row.message_id,
+        user_content: &user_row.content,
+        user_seq: user_row.seq,
+        user_client_message_id: Some(client_message_id),
+        user_created_at: user_row.created_at,
+        user_content_revision: user_row.content_revision,
+        assistant,
+        tool_events: &tool_events,
+    })))
 }
 
 struct EnsureToolStepSpec<'a> {
