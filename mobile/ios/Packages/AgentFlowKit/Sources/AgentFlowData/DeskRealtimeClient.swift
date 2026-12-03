@@ -126,10 +126,16 @@ public enum DeskRealtimeFrameParser {
             return []
         }
 
-        var progressEvents: [DeskSessionEvent] = []
-        var terminalEvents: [DeskSessionEvent] = []
+        enum RawSessionSignal {
+            case progress(DeskSessionEvent)
+            case explicitTerminal(DeskSessionEvent)
+            case sessionNonActiveTerminal
+            case resyncSignal
+        }
+
+        var signals: [RawSessionSignal] = []
+        var hasExplicitTerminal = false
         var hasNonActiveSessionUpdate = false
-        var hasResyncSignal = false
 
         for envelope in envelopes {
             switch envelope.type {
@@ -140,11 +146,13 @@ public enum DeskRealtimeFrameParser {
                 }
                 let trimmedLabel = payload.label.trimmingCharacters(in: .whitespacesAndNewlines)
                 let trimmedTurnId = payload.turnId.trimmingCharacters(in: .whitespacesAndNewlines)
-                progressEvents.append(
+                signals.append(
                     .progress(
-                        sessionId: sessionId,
-                        turnId: trimmedTurnId.isEmpty ? nil : trimmedTurnId,
-                        label: trimmedLabel.isEmpty ? nil : trimmedLabel
+                        .progress(
+                            sessionId: sessionId,
+                            turnId: trimmedTurnId.isEmpty ? nil : trimmedTurnId,
+                            label: trimmedLabel.isEmpty ? nil : trimmedLabel
+                        )
                     )
                 )
             case "agent.turn.completed", "agent.turn.failed", "agent.turn.cancelled":
@@ -155,10 +163,13 @@ public enum DeskRealtimeFrameParser {
                 let rawTurnId = obj["turnId"]?.stringValue
                     ?? obj["turn"]?.objectValue?["id"]?.stringValue
                 let trimmedTurnId = rawTurnId?.trimmingCharacters(in: .whitespacesAndNewlines)
-                terminalEvents.append(
-                    .terminal(
-                        sessionId: sessionId,
-                        turnId: trimmedTurnId?.isEmpty == false ? trimmedTurnId : nil
+                hasExplicitTerminal = true
+                signals.append(
+                    .explicitTerminal(
+                        .terminal(
+                            sessionId: sessionId,
+                            turnId: trimmedTurnId?.isEmpty == false ? trimmedTurnId : nil
+                        )
                     )
                 )
             case "session.updated":
@@ -166,33 +177,40 @@ public enum DeskRealtimeFrameParser {
                       sessionObj["id"]?.stringValue == sessionId else {
                     continue
                 }
-                let rawStatus = (sessionObj["status"]?.stringValue ?? "")
-                    .trimmingCharacters(in: .whitespacesAndNewlines)
-                    .lowercased()
-                let isActive = rawStatus == "running" || rawStatus == "starting" || rawStatus == "queued"
-                if isActive {
-                    hasResyncSignal = true
+                if ProjectSessionSummary.isActiveTurnStatus(sessionObj["status"]?.stringValue) {
+                    signals.append(.resyncSignal)
                 } else {
                     hasNonActiveSessionUpdate = true
+                    signals.append(.sessionNonActiveTerminal)
                 }
             case "agent.item.completed":
                 guard envelope.payload?.objectValue?["sessionId"]?.stringValue == sessionId else { continue }
-                hasResyncSignal = true
+                signals.append(.resyncSignal)
             default:
                 continue
             }
         }
 
-        if !terminalEvents.isEmpty {
-            return progressEvents + terminalEvents
+        var output: [DeskSessionEvent] = []
+        var emittedFallbackTerminal = false
+        var emittedResync = false
+        for signal in signals {
+            switch signal {
+            case .progress(let event), .explicitTerminal(let event):
+                output.append(event)
+            case .sessionNonActiveTerminal:
+                if !hasExplicitTerminal && !emittedFallbackTerminal {
+                    emittedFallbackTerminal = true
+                    output.append(.terminal(sessionId: sessionId, turnId: nil))
+                }
+            case .resyncSignal:
+                if !hasExplicitTerminal && !hasNonActiveSessionUpdate && !emittedResync {
+                    emittedResync = true
+                    output.append(.resync(sessionId: sessionId))
+                }
+            }
         }
-        if hasNonActiveSessionUpdate {
-            return progressEvents + [.terminal(sessionId: sessionId, turnId: nil)]
-        }
-        if hasResyncSignal {
-            return progressEvents + [.resync(sessionId: sessionId)]
-        }
-        return progressEvents
+        return output
     }
 
     private static func decodeAgUiEnvelope(

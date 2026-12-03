@@ -205,7 +205,7 @@ public struct ProjectSessionView: View {
         case .terminal(_, let turnId):
             store.send(.realtimeTerminal(turnId: turnId))
         case .resync:
-            store.send(.forceRefresh)
+            store.send(.realtimeResync)
         }
     }
 

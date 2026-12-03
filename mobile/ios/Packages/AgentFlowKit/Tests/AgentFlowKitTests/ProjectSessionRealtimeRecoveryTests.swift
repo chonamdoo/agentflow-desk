@@ -250,6 +250,72 @@ final class ProjectSessionRealtimeRecoveryTests: XCTestCase {
 
         let parsedBlocks = MarkdownBlockParser.parse(reply.content)
         XCTAssertEqual(parsedBlocks.count, 3)
+
+        let tieBreakJson = """
+        {
+          "session": { "id": "\(sessionId)", "status": "idle" },
+          "items": [
+            {
+              "sessionId": "\(sessionId)",
+              "turnId": "t-same",
+              "position": 5,
+              "item": { "id": "b-same-ts", "kind": "assistant_message", "output": { "text": "output fallback" } },
+              "createdAt": "2026-12-03T11:49:41.000000+00:00"
+            },
+            {
+              "sessionId": "\(sessionId)",
+              "turnId": "t-same",
+              "position": 5,
+              "item": { "id": "a-same-ts", "kind": "assistant_message", "text": "same ts earlier id" },
+              "createdAt": "2026-12-03T11:49:41.000000+00:00"
+            },
+            {
+              "sessionId": "\(sessionId)",
+              "turnId": "t-same",
+              "position": 5,
+              "item": { "id": "c-earlier-ts", "kind": "user_message", "input": { "text": "earlier ts" } },
+              "createdAt": "2026-12-03T11:49:40.000000+00:00"
+            }
+          ]
+        }
+        """
+        let tieDto = try JSONDecoder().decode(SessionDetailResponseDTO.self, from: Data(tieBreakJson.utf8))
+        let tieDetail = DtoMapper.mapSessionDetail(tieDto, fallbackSessionId: sessionId)
+        XCTAssertEqual(tieDetail.messages.map(\.id), ["c-earlier-ts", "a-same-ts", "b-same-ts"])
+        XCTAssertEqual(tieDetail.messages[2].content, "output fallback")
+    }
+
+    func testParseSessionEventsPreservesEnvelopeOrderWhenTerminalPrecedesNextTurnProgress() {
+        let frame = """
+        {"type":"events","events":[
+          {"seq":930,"type":"agent.turn.completed","payload":{"sessionId":"\(sessionId)","turnId":"turn-A","turn":{"id":"turn-A","sessionId":"\(sessionId)","status":"completed"}},"ts":3000},
+          {"seq":931,"type":"agent.turn.progress","payload":{"sessionId":"\(sessionId)","turnId":"turn-B","label":"새 턴 실행 중...","phase":"executing"},"ts":3001}
+        ]}
+        """
+        let events = DeskRealtimeFrameParser.parseSessionEvents(from: Data(frame.utf8), sessionId: sessionId)
+        XCTAssertEqual(events, [
+            .terminal(sessionId: sessionId, turnId: "turn-A"),
+            .progress(sessionId: sessionId, turnId: "turn-B", label: "새 턴 실행 중...")
+        ])
+
+        let reducer = ProjectSessionReducer()
+        var state = reducer.reduce(
+            state: ProjectSessionState(),
+            intent: .open(sessionId: sessionId, projectName: "desk", cachedSession: nil)
+        ).state
+        for event in events {
+            switch event {
+            case .terminal(_, let tid):
+                state = reducer.reduce(state: state, intent: .realtimeTerminal(turnId: tid)).state
+            case .progress(_, let tid, let label):
+                state = reducer.reduce(state: state, intent: .realtimeProgress(turnId: tid, label: label)).state
+            case .resync:
+                state = reducer.reduce(state: state, intent: .realtimeResync).state
+            }
+        }
+        XCTAssertTrue(state.livenessGuard.isTurnTerminal("turn-A"))
+        XCTAssertEqual(state.liveProgressLabel, "새 턴 실행 중...")
+        XCTAssertTrue(state.isTurnInFlight)
     }
 
     func testStreamSessionEventsYieldsResyncOnReconnectRetentionGapAndParsesTurnEvents() async throws {
@@ -484,10 +550,14 @@ final class ProjectSessionRealtimeRecoveryTests: XCTestCase {
         ProjectSessionView.handleScenePhaseChange(from: .background, to: .active, store: store)
         XCTAssertEqual(store.state.loadGeneration, 2)
 
-        let deadline = Date().addingTimeInterval(2.0)
-        while store.state.isFetching && Date() < deadline {
-            try await Task.sleep(for: .milliseconds(10))
+        func waitUntilIdle() async throws {
+            let deadline = Date().addingTimeInterval(2.0)
+            while store.state.isFetching && Date() < deadline {
+                try await Task.sleep(for: .milliseconds(10))
+            }
         }
+
+        try await waitUntilIdle()
 
         XCTAssertFalse(store.state.isFetching)
         XCTAssertNil(store.state.errorMessage)
@@ -495,12 +565,85 @@ final class ProjectSessionRealtimeRecoveryTests: XCTestCase {
         XCTAssertEqual(store.state.messages.last?.id, assistantItemId)
         XCTAssertEqual(cancellations.count, 1)
 
+        ProjectSessionView.handleScenePhaseChange(from: .inactive, to: .active, store: store)
+        XCTAssertEqual(store.state.loadGeneration, 3)
+        try await waitUntilIdle()
+
         store.send(.open(sessionId: sessionId, projectName: "agentflow-desk", cachedSession: runningSession))
         XCTAssertEqual(store.state.session?.status, "idle")
         XCTAssertFalse(store.state.isTurnInFlight)
+        try await waitUntilIdle()
 
         ProjectSessionView.handleRealtimeEvent(.resync(sessionId: sessionId), store: store)
-        XCTAssertEqual(store.state.loadGeneration, 4)
+        XCTAssertEqual(store.state.loadGeneration, 5)
+        try await waitUntilIdle()
+        XCTAssertFalse(store.state.isFetching)
+    }
+
+    func testOpenRunningCachedSessionPreservesServerUserTimestampForElapsedClock() {
+        let reducer = ProjectSessionReducer()
+        let runningSession = ProjectSessionSummary(
+            id: sessionId,
+            projectId: "299774561c21",
+            title: "하잉",
+            status: "running",
+            role: "pm"
+        )
+        let opened = reducer.reduce(
+            state: ProjectSessionState(),
+            intent: .open(sessionId: sessionId, projectName: "agentflow-desk", cachedSession: runningSession)
+        )
+        XCTAssertNil(opened.state.turnStartedAt)
+
+        let threeMinutesAgo = Date().addingTimeInterval(-180)
+        let loaded = reducer.reduce(
+            state: opened.state,
+            intent: .loaded(
+                ProjectSessionDetail(
+                    session: runningSession,
+                    messages: [ProjectSessionMessage(id: "u-32", role: .user, content: "아", createdAt: threeMinutesAgo)]
+                ),
+                generation: 1
+            )
+        )
+        XCTAssertEqual(loaded.state.turnStartedAt, threeMinutesAgo)
+    }
+
+    func testRealtimeResyncCoalescesWhileFetchingAndDispatchesOneFollowUp() {
+        let reducer = ProjectSessionReducer()
+        let idleSession = ProjectSessionSummary(id: sessionId, projectId: "p", title: "하잉", status: "idle")
+        let opened = reducer.reduce(
+            state: ProjectSessionState(),
+            intent: .open(sessionId: sessionId, projectName: "desk", cachedSession: idleSession)
+        )
+        XCTAssertTrue(opened.state.isFetching)
+        XCTAssertEqual(opened.state.loadGeneration, 1)
+
+        let resync1 = reducer.reduce(state: opened.state, intent: .realtimeResync)
+        XCTAssertTrue(resync1.effects.isEmpty)
+        XCTAssertTrue(resync1.state.hasPendingResync)
+        XCTAssertEqual(resync1.state.loadGeneration, 1)
+
+        let resync2 = reducer.reduce(state: resync1.state, intent: .realtimeResync)
+        XCTAssertTrue(resync2.effects.isEmpty)
+        XCTAssertTrue(resync2.state.hasPendingResync)
+        XCTAssertEqual(resync2.state.loadGeneration, 1)
+
+        let loaded1 = reducer.reduce(
+            state: resync2.state,
+            intent: .loaded(ProjectSessionDetail(session: idleSession, messages: []), generation: 1)
+        )
+        XCTAssertFalse(loaded1.state.hasPendingResync)
+        XCTAssertTrue(loaded1.state.isFetching)
+        XCTAssertEqual(loaded1.state.loadGeneration, 2)
+        XCTAssertEqual(loaded1.effects, [.fetchSession(sessionId: sessionId, generation: 2)])
+
+        let loaded2 = reducer.reduce(
+            state: loaded1.state,
+            intent: .loaded(ProjectSessionDetail(session: idleSession, messages: []), generation: 2)
+        )
+        XCTAssertFalse(loaded2.state.isFetching)
+        XCTAssertTrue(loaded2.effects.isEmpty)
     }
 
     @MainActor
@@ -510,13 +653,6 @@ final class ProjectSessionRealtimeRecoveryTests: XCTestCase {
             projectId: "299774561c21",
             title: "하잉",
             status: "idle",
-            role: "pm"
-        )
-        let completedSession = ProjectSessionSummary(
-            id: sessionId,
-            projectId: "299774561c21",
-            title: "하잉",
-            status: "completed",
             role: "pm"
         )
 
@@ -533,12 +669,20 @@ final class ProjectSessionRealtimeRecoveryTests: XCTestCase {
                 if probe.fetchCount == 1 {
                     dispatch(.loaded(ProjectSessionDetail(session: idleSession, messages: []), generation: generation))
                 } else if probe.fetchCount == 2 {
-                    dispatch(.loadFailed("transient", generation: generation))
+                    dispatch(
+                        .loaded(
+                            ProjectSessionDetail(
+                                session: idleSession,
+                                messages: [ProjectSessionMessage(id: "u-32", role: .user, content: "아")]
+                            ),
+                            generation: generation
+                        )
+                    )
                 } else {
                     dispatch(
                         .loaded(
                             ProjectSessionDetail(
-                                session: completedSession,
+                                session: idleSession,
                                 messages: [
                                     ProjectSessionMessage(id: "u-32", role: .user, content: "아"),
                                     ProjectSessionMessage(id: self.assistantItemId, role: .assistant, content: "완료")
@@ -556,6 +700,7 @@ final class ProjectSessionRealtimeRecoveryTests: XCTestCase {
         store.send(.open(sessionId: sessionId, projectName: "agentflow-desk", cachedSession: idleSession))
         store.send(.updateComposer("아"))
         store.send(.sendMessage)
+        XCTAssertEqual(probe.fetchCount, 2)
         XCTAssertTrue(store.state.isAwaitingReply)
         XCTAssertTrue(store.state.isTurnInFlight)
         XCTAssertNotNil(store.state.turnStartedAt)
@@ -582,6 +727,42 @@ final class ProjectSessionRealtimeRecoveryTests: XCTestCase {
         XCTAssertNil(store.state.liveProgressLabel)
         XCTAssertNil(store.state.turnStartedAt)
         XCTAssertEqual(store.state.messages.last?.id, assistantItemId)
+
+        let reducer = ProjectSessionReducer()
+        var graceState = reducer.reduce(
+            state: ProjectSessionState(),
+            intent: .open(sessionId: sessionId, projectName: "desk", cachedSession: idleSession)
+        ).state
+        graceState = reducer.reduce(
+            state: graceState,
+            intent: .loaded(ProjectSessionDetail(session: idleSession, messages: []), generation: 1)
+        ).state
+        graceState = reducer.reduce(state: graceState, intent: .updateComposer("ping")).state
+        graceState = reducer.reduce(state: graceState, intent: .sendMessage).state
+        graceState = reducer.reduce(
+            state: graceState,
+            intent: .messageSent(sessionId: sessionId, sentText: "ping", sendToken: 1)
+        ).state
+        let idleWithoutReply = ProjectSessionDetail(
+            session: idleSession,
+            messages: [ProjectSessionMessage(id: "u-only", role: .user, content: "ping")]
+        )
+        for pollIndex in 1...ProjectSessionState.maxAwaitingReplyIdlePolls {
+            if !graceState.isFetching {
+                graceState = reducer.reduce(state: graceState, intent: .refresh).state
+            }
+            graceState = reducer.reduce(
+                state: graceState,
+                intent: .loaded(idleWithoutReply, generation: graceState.loadGeneration)
+            ).state
+            if pollIndex < ProjectSessionState.maxAwaitingReplyIdlePolls {
+                XCTAssertTrue(graceState.isAwaitingReply)
+            } else {
+                XCTAssertFalse(graceState.isAwaitingReply)
+                XCTAssertFalse(graceState.isTurnInFlight)
+                XCTAssertNil(graceState.turnStartedAt)
+            }
+        }
     }
 
     func testChatScrollFollowSnapToLatestReengagesAfterScrollingUp() {

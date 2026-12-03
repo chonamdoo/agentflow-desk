@@ -1109,10 +1109,7 @@ public struct OrchestratorState: Sendable, Equatable {
     }
 
     public var isActiveTurn: Bool {
-        guard let normalized = sessionStatus?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() else {
-            return false
-        }
-        return normalized == "running" || normalized == "starting" || normalized == "queued"
+        ProjectSessionSummary.isActiveTurnStatus(sessionStatus)
     }
 
     public var showsThinkingIndicator: Bool {
@@ -1371,6 +1368,8 @@ public struct ProjectsReducer: MviReducer {
 }
 
 public struct ProjectSessionState: Sendable, Equatable {
+    public static let maxAwaitingReplyIdlePolls = 4
+
     public var sessionId: String
     public var projectName: String
     public var session: ProjectSessionSummary?
@@ -1380,9 +1379,12 @@ public struct ProjectSessionState: Sendable, Equatable {
     public var attachments: [ChatAttachmentDraft]
     public var isLoading: Bool
     public var isFetching: Bool
+    public var hasPendingResync: Bool
     public var loadGeneration: Int
     public var isSending: Bool
     public var isAwaitingReply: Bool
+    public var awaitingReplyBaselineCount: Int?
+    public var awaitingReplyIdlePolls: Int
     public var sendingAttachmentCount: Int
     public var liveProgressLabel: String?
     public var turnStartedAt: Date?
@@ -1400,9 +1402,12 @@ public struct ProjectSessionState: Sendable, Equatable {
         attachments: [ChatAttachmentDraft] = [],
         isLoading: Bool = false,
         isFetching: Bool = false,
+        hasPendingResync: Bool = false,
         loadGeneration: Int = 0,
         isSending: Bool = false,
         isAwaitingReply: Bool = false,
+        awaitingReplyBaselineCount: Int? = nil,
+        awaitingReplyIdlePolls: Int = 0,
         sendingAttachmentCount: Int = 0,
         liveProgressLabel: String? = nil,
         turnStartedAt: Date? = nil,
@@ -1419,9 +1424,12 @@ public struct ProjectSessionState: Sendable, Equatable {
         self.attachments = attachments
         self.isLoading = isLoading
         self.isFetching = isFetching
+        self.hasPendingResync = hasPendingResync
         self.loadGeneration = loadGeneration
         self.isSending = isSending
         self.isAwaitingReply = isAwaitingReply
+        self.awaitingReplyBaselineCount = awaitingReplyBaselineCount
+        self.awaitingReplyIdlePolls = awaitingReplyIdlePolls
         self.sendingAttachmentCount = sendingAttachmentCount
         self.liveProgressLabel = liveProgressLabel
         self.turnStartedAt = turnStartedAt
@@ -1442,6 +1450,7 @@ public enum ProjectSessionIntent: Sendable, Equatable {
     case open(sessionId: String, projectName: String, cachedSession: ProjectSessionSummary?)
     case refresh
     case forceRefresh
+    case realtimeResync
     case loaded(ProjectSessionDetail, generation: Int)
     case loadFailed(String, generation: Int)
     case selectModel(ComposerModel?)
@@ -1512,14 +1521,17 @@ public struct ProjectSessionReducer: MviReducer {
                 next.activeSendToken = nil
                 next.isSending = false
                 next.isAwaitingReply = false
+                next.awaitingReplyBaselineCount = nil
+                next.awaitingReplyIdlePolls = 0
                 next.sendingAttachmentCount = 0
                 next.liveProgressLabel = nil
-                next.turnStartedAt = cachedSession?.isActiveTurn == true ? Date() : nil
+                next.turnStartedAt = nil
                 next.livenessGuard = ProgressLivenessGuard()
             } else {
                 if !projectName.isEmpty { next.projectName = projectName }
                 if next.session == nil, let cachedSession { next.session = cachedSession }
             }
+            next.hasPendingResync = false
             next.loadGeneration += 1
             next.isFetching = true
             next.isLoading = next.messages.isEmpty
@@ -1528,6 +1540,7 @@ public struct ProjectSessionReducer: MviReducer {
 
         case .refresh:
             guard !next.sessionId.isEmpty, !next.isFetching else { return ReduceResult(state: next) }
+            next.hasPendingResync = false
             next.loadGeneration += 1
             next.isFetching = true
             next.errorMessage = nil
@@ -1535,6 +1548,19 @@ public struct ProjectSessionReducer: MviReducer {
 
         case .forceRefresh:
             guard !next.sessionId.isEmpty else { return ReduceResult(state: next) }
+            next.hasPendingResync = false
+            next.loadGeneration += 1
+            next.isFetching = true
+            next.errorMessage = nil
+            return ReduceResult(state: next, effects: [.fetchSession(sessionId: next.sessionId, generation: next.loadGeneration)])
+
+        case .realtimeResync:
+            guard !next.sessionId.isEmpty else { return ReduceResult(state: next) }
+            if next.isFetching {
+                next.hasPendingResync = true
+                return ReduceResult(state: next)
+            }
+            next.hasPendingResync = false
             next.loadGeneration += 1
             next.isFetching = true
             next.errorMessage = nil
@@ -1547,7 +1573,6 @@ public struct ProjectSessionReducer: MviReducer {
             }
             next.isFetching = false
             next.isLoading = false
-            next.isAwaitingReply = false
             next.errorMessage = nil
             let sameAfRun = next.session?.afRun != nil && next.session?.afRun == detail.session.afRun
             let resolvedCardState: CardState?
@@ -1563,13 +1588,37 @@ public struct ProjectSessionReducer: MviReducer {
                 : detail.session.withLinkedCardState(resolvedCardState)
             next.messages = detail.messages
             if next.session?.isActiveTurn == true {
+                next.isAwaitingReply = false
+                next.awaitingReplyBaselineCount = nil
+                next.awaitingReplyIdlePolls = 0
                 if next.turnStartedAt == nil {
                     let latestUserDate = detail.messages.last?.role == .user ? detail.messages.last?.createdAt : nil
                     next.turnStartedAt = latestUserDate ?? Date()
                 }
+            } else if next.isAwaitingReply {
+                let baseline = next.awaitingReplyBaselineCount ?? 0
+                let hasNewNonUserReply = detail.messages.count > baseline
+                    && (detail.messages.last?.role != .user || detail.messages.last?.isError == true)
+                let reachedGraceLimit = (next.awaitingReplyIdlePolls + 1) >= ProjectSessionState.maxAwaitingReplyIdlePolls
+                if detail.session.isTerminalStatus || hasNewNonUserReply || reachedGraceLimit {
+                    next.isAwaitingReply = false
+                    next.awaitingReplyBaselineCount = nil
+                    next.awaitingReplyIdlePolls = 0
+                    next.liveProgressLabel = nil
+                    next.turnStartedAt = nil
+                } else {
+                    next.awaitingReplyIdlePolls += 1
+                    next.liveProgressLabel = nil
+                }
             } else {
                 next.liveProgressLabel = nil
                 next.turnStartedAt = nil
+            }
+            if next.hasPendingResync, !next.sessionId.isEmpty {
+                next.hasPendingResync = false
+                next.loadGeneration += 1
+                next.isFetching = true
+                return ReduceResult(state: next, effects: [.fetchSession(sessionId: next.sessionId, generation: next.loadGeneration)])
             }
             return ReduceResult(state: next)
 
@@ -1580,6 +1629,12 @@ public struct ProjectSessionReducer: MviReducer {
             next.isFetching = false
             next.isLoading = false
             next.errorMessage = message
+            if next.hasPendingResync, !next.sessionId.isEmpty {
+                next.hasPendingResync = false
+                next.loadGeneration += 1
+                next.isFetching = true
+                return ReduceResult(state: next, effects: [.fetchSession(sessionId: next.sessionId, generation: next.loadGeneration)])
+            }
             return ReduceResult(state: next)
 
         case .selectModel(let model):
@@ -1622,8 +1677,11 @@ public struct ProjectSessionReducer: MviReducer {
             next.activeSendToken = nil
             next.isSending = false
             next.isAwaitingReply = true
+            next.awaitingReplyBaselineCount = next.messages.count
+            next.awaitingReplyIdlePolls = 0
             next.turnStartedAt = Date()
             next.liveProgressLabel = nil
+            next.hasPendingResync = false
             next.sendingAttachmentCount = 0
             next.errorMessage = nil
             if next.composerText.trimmingCharacters(in: .whitespacesAndNewlines) == sentText {
@@ -1664,7 +1722,10 @@ public struct ProjectSessionReducer: MviReducer {
             }
             next.liveProgressLabel = nil
             next.isAwaitingReply = false
+            next.awaitingReplyBaselineCount = nil
+            next.awaitingReplyIdlePolls = 0
             next.turnStartedAt = nil
+            next.hasPendingResync = false
             guard !next.sessionId.isEmpty else { return ReduceResult(state: next) }
             next.loadGeneration += 1
             next.isFetching = true

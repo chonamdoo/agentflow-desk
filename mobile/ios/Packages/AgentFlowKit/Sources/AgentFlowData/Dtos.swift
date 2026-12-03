@@ -1612,7 +1612,10 @@ extension DtoMapper {
                 if lp != rp { return lp < rp }
                 let ld = lhs.createdAt?.date ?? lhs.updatedAt?.date ?? .distantPast
                 let rd = rhs.createdAt?.date ?? rhs.updatedAt?.date ?? .distantPast
-                return ld < rd
+                if ld != rd { return ld < rd }
+                let lid = lhs.item?.objectValue?["id"]?.stringValue ?? "\(lhs.turnId ?? "")-\(lp)"
+                let rid = rhs.item?.objectValue?["id"]?.stringValue ?? "\(rhs.turnId ?? "")-\(rp)"
+                return lid < rid
             }
             .compactMap(mapSessionItem)
         return ProjectSessionDetail(session: session, messages: messages)
