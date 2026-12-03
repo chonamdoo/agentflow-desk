@@ -1,7 +1,6 @@
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet};
 
-use crate::error::{ExecError, ExecResult};
+use crate::error::{self, ExecError, ExecResult};
 use crate::json::{self, JsonRef, JsonValue};
 
 pub const MAX_SHIM_REPORT_BYTES: usize = 4 * 1024 * 1024;
@@ -30,26 +29,40 @@ fn days_in_month(year: i64, month: u32) -> u32 {
     }
 }
 
+fn parse_ascii_u32(bytes: &[u8]) -> Option<u32> {
+    let mut val = 0u32;
+    for &b in bytes {
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        val = val * 10 + u32::from(b - b'0');
+    }
+    Some(val)
+}
+
 pub fn parse_day_number(raw: &str) -> ExecResult<i64> {
     let bytes = raw.as_bytes();
     if bytes.len() != 10 || bytes[4] != b'-' || bytes[7] != b'-' {
-        return Err(invalid_report(format!(
-            "invalid date '{raw}', expected YYYY-MM-DD"
-        )));
+        return Err(invalid_report(error::concat_parts(&[
+            "invalid date '",
+            raw,
+            "', expected YYYY-MM-DD",
+        ])));
     }
-    let year: i64 = raw[0..4]
-        .parse()
-        .map_err(|_| invalid_report(format!("invalid year in '{raw}'")))?;
-    let month: u32 = raw[5..7]
-        .parse()
-        .map_err(|_| invalid_report(format!("invalid month in '{raw}'")))?;
-    let day: u32 = raw[8..10]
-        .parse()
-        .map_err(|_| invalid_report(format!("invalid day in '{raw}'")))?;
+    let year =
+        i64::from(parse_ascii_u32(&bytes[0..4]).ok_or_else(|| {
+            invalid_report(error::concat_parts(&["invalid year in '", raw, "'"]))
+        })?);
+    let month = parse_ascii_u32(&bytes[5..7])
+        .ok_or_else(|| invalid_report(error::concat_parts(&["invalid month in '", raw, "'"])))?;
+    let day = parse_ascii_u32(&bytes[8..10])
+        .ok_or_else(|| invalid_report(error::concat_parts(&["invalid day in '", raw, "'"])))?;
     if !(1..=12).contains(&month) || day == 0 || day > days_in_month(year, month) {
-        return Err(invalid_report(format!(
-            "out-of-range calendar date '{raw}'"
-        )));
+        return Err(invalid_report(error::concat_parts(&[
+            "out-of-range calendar date '",
+            raw,
+            "'",
+        ])));
     }
     let y = year - i64::from(month <= 2);
     let era = if y >= 0 { y } else { y - 399 } / 400;
@@ -101,7 +114,7 @@ fn parse_bucket_complete(obj: &[(Cow<'_, str>, JsonRef<'_>)]) -> ExecResult<bool
 struct ShimReportData<'a> {
     candidates: Vec<&'a str>,
     insufficient_exposure: Vec<&'a str>,
-    unknown_shims: BTreeSet<&'a str>,
+    unknown_shims: Vec<&'a str>,
 }
 
 fn compute_shim_report_data<'a>(
@@ -132,7 +145,7 @@ fn compute_shim_report_data<'a>(
         _ => return Err(invalid_report("missing 'rows' array")),
     };
 
-    let mut registry: BTreeMap<&'a str, (&'a str, &'a str)> = BTreeMap::new();
+    let mut registry: Vec<(&'a str, &'a str, &'a str)> = Vec::with_capacity(registry_arr.len());
     for item in registry_arr {
         let entry = item
             .as_object()
@@ -148,15 +161,21 @@ fn compute_shim_report_data<'a>(
             .and_then(JsonRef::as_str)
             .filter(|s| is_valid_category(s))
             .ok_or_else(|| invalid_report("registry entry invalid category"))?;
-        if registry.insert(shim_id, (capability, category)).is_some() {
-            return Err(invalid_report(format!(
-                "duplicate registry shim_id '{shim_id}'"
-            )));
+        registry.push((shim_id, capability, category));
+    }
+    json::sort_by(&mut registry, |a, b| a.0.cmp(b.0));
+    for pair in registry.windows(2) {
+        if pair[0].0 == pair[1].0 {
+            return Err(invalid_report(error::concat_parts(&[
+                "duplicate registry shim_id '",
+                pair[0].0,
+                "'",
+            ])));
         }
     }
 
-    let mut buckets_by_shim: BTreeMap<&'a str, Vec<(i64, BucketEntry)>> = BTreeMap::new();
-    let mut unknown_shims = BTreeSet::new();
+    let mut buckets_by_shim: Vec<Vec<(i64, BucketEntry)>> = vec![Vec::new(); registry.len()];
+    let mut unknown_shims: Vec<&'a str> = Vec::new();
 
     for item in rows_arr {
         let row = item
@@ -197,17 +216,24 @@ fn compute_shim_report_data<'a>(
             ));
         }
 
-        if let Some(&(reg_cap, reg_cat)) = registry.get(shim_id) {
+        if let Ok(reg_idx) = registry.binary_search_by(|entry| entry.0.cmp(shim_id)) {
+            let (_, reg_cap, reg_cat) = registry[reg_idx];
             if reg_cap != capability || reg_cat != category {
-                return Err(invalid_report(format!(
-                    "row for '{shim_id}' disagrees with registry capability/category"
-                )));
+                return Err(invalid_report(error::concat_parts(&[
+                    "row for '",
+                    shim_id,
+                    "' disagrees with registry capability/category",
+                ])));
             }
-            let shim_buckets = buckets_by_shim.entry(shim_id).or_default();
+            let shim_buckets = &mut buckets_by_shim[reg_idx];
             if shim_buckets.iter().any(|(d, _)| *d == bucket_day) {
-                return Err(invalid_report(format!(
-                    "duplicate row for ({shim_id}, {bucket_day_str})"
-                )));
+                return Err(invalid_report(error::concat_parts(&[
+                    "duplicate row for (",
+                    shim_id,
+                    ", ",
+                    bucket_day_str,
+                    ")",
+                ])));
             }
             shim_buckets.push((
                 bucket_day,
@@ -218,28 +244,33 @@ fn compute_shim_report_data<'a>(
                 },
             ));
         } else {
-            unknown_shims.insert(shim_id);
+            unknown_shims.push(shim_id);
         }
     }
+
+    json::sort_by(&mut unknown_shims, |a, b| a.cmp(b));
+    unknown_shims.dedup();
 
     let mut candidates = Vec::new();
     let mut insufficient_exposure = Vec::new();
 
-    for &shim_id in registry.keys() {
-        let shim_buckets = buckets_by_shim.get(shim_id);
+    for (reg_idx, &(shim_id, _, _)) in registry.iter().enumerate() {
+        let shim_buckets = &buckets_by_shim[reg_idx];
         let find_day = |day: i64| -> Option<BucketEntry> {
-            shim_buckets.and_then(|list| list.iter().find(|(d, _)| *d == day).map(|(_, b)| *b))
+            shim_buckets
+                .iter()
+                .find(|(d, _)| *d == day)
+                .map(|(_, b)| *b)
         };
-        let fired_in_window = shim_buckets.is_some_and(|list| {
-            list.iter()
-                .any(|(d, b)| *d >= today_day - zero_days && *d <= today_day && b.firings > 0)
-        });
+        let fired_in_window = shim_buckets
+            .iter()
+            .any(|(d, b)| *d >= today_day - zero_days && *d <= today_day && b.firings > 0);
         if fired_in_window {
             continue;
         }
 
         let qualifies_window = |start: i64, end: i64| -> bool {
-            if shim_buckets.is_none() {
+            if shim_buckets.is_empty() {
                 return false;
             }
             (start..=end).all(|day| {
@@ -273,13 +304,17 @@ fn compute_shim_report_data<'a>(
 
 fn validate_report_inputs(zero_days: i64, raw_json: &str) -> ExecResult<()> {
     if !(1..=MAX_ZERO_DAYS).contains(&zero_days) {
-        return Err(ExecError::invalid_args(format!(
-            "--zero-days must be between 1 and {MAX_ZERO_DAYS}"
+        return Err(ExecError::invalid_args(error::msg_with_u64(
+            "--zero-days must be between 1 and ",
+            MAX_ZERO_DAYS as u64,
+            "",
         )));
     }
     if raw_json.len() > MAX_SHIM_REPORT_BYTES {
-        return Err(invalid_report(format!(
-            "shim-report input exceeds {MAX_SHIM_REPORT_BYTES} bytes"
+        return Err(invalid_report(error::msg_with_u64(
+            "shim-report input exceeds ",
+            MAX_SHIM_REPORT_BYTES as u64,
+            " bytes",
         )));
     }
     Ok(())
@@ -307,15 +342,10 @@ pub fn compute_shim_report_write_json(
     write_arr(&data.candidates, out);
     out.push_str(r#","insufficient_exposure":"#);
     write_arr(&data.insufficient_exposure, out);
-    out.push_str(r#","ok":true,"unknown_shims":["#);
-    for (i, item) in data.unknown_shims.iter().enumerate() {
-        if i > 0 {
-            out.push(',');
-        }
-        json::write_escaped_string(item, out);
-    }
-    out.push_str(r#"],"window_days":"#);
-    out.push_str(&zero_days.to_string());
+    out.push_str(r#","ok":true,"unknown_shims":"#);
+    write_arr(&data.unknown_shims, out);
+    out.push_str(r#","window_days":"#);
+    error::push_i64(out, zero_days);
     out.push('}');
     Ok(())
 }

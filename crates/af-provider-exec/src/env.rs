@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
 
-use crate::error::{ExecError, ExecResult};
+use crate::error::{self, ExecError, ExecResult};
 use crate::json::{self, JsonValue};
 
 const MAX_ENV_JSON_BYTES: usize = 4 * 1024 * 1024;
@@ -132,6 +132,132 @@ fn is_allowed_exact_ci(key: &str) -> bool {
     matches_any_ci(candidates, key)
 }
 
+fn contains_ci_slice(list: &[String], key: &str) -> bool {
+    !list.is_empty() && list.iter().any(|item| item.eq_ignore_ascii_case(key))
+}
+
+fn is_allowed_ci_slices(key: &str, allow: &[String], strip: &[String]) -> bool {
+    if !is_valid_env_key(key) {
+        return false;
+    }
+    if contains_ci_slice(strip, key) {
+        return false;
+    }
+    let first = key.as_bytes()[0].to_ascii_uppercase();
+    if matches!(first, b'A' | b'C' | b'D' | b'E')
+        && (starts_with_ci(key, b"CODEDEN_")
+            || starts_with_ci(key, b"AF_TEST_")
+            || BLOCKED_EXACT.iter().any(|b| b.eq_ignore_ascii_case(key)))
+    {
+        return false;
+    }
+    if contains_ci_slice(allow, key) {
+        return true;
+    }
+    if is_secret_env_key(key) {
+        return false;
+    }
+    if matches!(first, b'L' | b'X' | b'A')
+        && ALLOWED_IDENT_PREFIXES
+            .iter()
+            .any(|prefix| matches_ident_prefix(key, prefix))
+    {
+        return true;
+    }
+    is_allowed_exact_ci(key)
+}
+
+pub fn sanitize_json_str_into(
+    raw: &str,
+    allow: &[String],
+    strip: &[String],
+    out: &mut String,
+) -> ExecResult<()> {
+    let parsed = json::parse_borrowed(raw)?;
+    let entries = parsed
+        .as_object()
+        .ok_or_else(|| ExecError::new("invalid_env_json", "env input must be a json object", 2))?;
+    let mut pairs: Vec<(&str, &str, usize)> = Vec::with_capacity(entries.len());
+    for (idx, (key, value)) in entries.iter().enumerate() {
+        let key_str = key.as_ref();
+        if !is_valid_env_key(key_str) {
+            return Err(ExecError::new(
+                "invalid_env_json",
+                error::concat_parts(&[
+                    "invalid env key '",
+                    key_str,
+                    "': must be non-empty without '=' or NUL",
+                ]),
+                2,
+            ));
+        }
+        let string_value = value.as_str().ok_or_else(|| {
+            ExecError::new(
+                "invalid_env_json",
+                error::concat_parts(&["env value for '", key_str, "' must be a string"]),
+                2,
+            )
+        })?;
+        if !is_valid_env_value(string_value) {
+            return Err(ExecError::new(
+                "invalid_env_json",
+                error::concat_parts(&["env value for '", key_str, "' must not contain NUL"]),
+                2,
+            ));
+        }
+        pairs.push((key_str, string_value, idx));
+    }
+    json::sort_by(&mut pairs, |a, b| a.0.cmp(b.0).then_with(|| a.2.cmp(&b.2)));
+    out.push('{');
+    let mut first = true;
+    for pos in 0..pairs.len() {
+        let (key, value, _) = pairs[pos];
+        if pos + 1 < pairs.len() && pairs[pos + 1].0 == key {
+            continue;
+        }
+        if !is_allowed_ci_slices(key, allow, strip) {
+            continue;
+        }
+        if !first {
+            out.push(',');
+        }
+        first = false;
+        json::write_escaped_string(key, out);
+        out.push(':');
+        json::write_escaped_string(value, out);
+    }
+    out.push('}');
+    Ok(())
+}
+
+pub fn sanitize_os_env_into(allow: &[String], strip: &[String], out: &mut String) {
+    let mut pairs: Vec<(String, String)> = Vec::new();
+    for (raw_key, raw_value) in std::env::vars_os() {
+        let (Ok(key), Ok(value)) = (raw_key.into_string(), raw_value.into_string()) else {
+            continue;
+        };
+        if is_valid_env_kv(&key, &value) && is_allowed_ci_slices(&key, allow, strip) {
+            pairs.push((key, value));
+        }
+    }
+    json::sort_by(&mut pairs, |a, b| a.0.cmp(&b.0));
+    out.push('{');
+    let mut first = true;
+    for pos in 0..pairs.len() {
+        if pos + 1 < pairs.len() && pairs[pos + 1].0 == pairs[pos].0 {
+            continue;
+        }
+        if !first {
+            out.push(',');
+        }
+        first = false;
+        json::write_escaped_string(&pairs[pos].0, out);
+        out.push(':');
+        json::write_escaped_string(&pairs[pos].1, out);
+    }
+    out.push('}');
+}
+
 fn contains_ci(set: &BTreeSet<String>, key: &str) -> bool {
     !set.is_empty() && set.iter().any(|item| item.eq_ignore_ascii_case(key))
 }
@@ -239,34 +365,39 @@ pub fn collect_sanitized_os_env() -> BTreeMap<String, String> {
 }
 
 pub fn parse_env_json(raw: &str) -> ExecResult<BTreeMap<String, String>> {
-    let parsed = json::parse(raw)?;
+    let parsed = json::parse_borrowed(raw)?;
     let entries = parsed
         .as_object()
         .ok_or_else(|| ExecError::new("invalid_env_json", "env input must be a json object", 2))?;
     let mut map = BTreeMap::new();
     for (key, value) in entries {
-        if !is_valid_env_key(key) {
+        let key_str = key.as_ref();
+        if !is_valid_env_key(key_str) {
             return Err(ExecError::new(
                 "invalid_env_json",
-                format!("invalid env key '{key}': must be non-empty without '=' or NUL"),
+                error::concat_parts(&[
+                    "invalid env key '",
+                    key_str,
+                    "': must be non-empty without '=' or NUL",
+                ]),
                 2,
             ));
         }
         let string_value = value.as_str().ok_or_else(|| {
             ExecError::new(
                 "invalid_env_json",
-                format!("env value for '{key}' must be a string"),
+                error::concat_parts(&["env value for '", key_str, "' must be a string"]),
                 2,
             )
         })?;
         if !is_valid_env_value(string_value) {
             return Err(ExecError::new(
                 "invalid_env_json",
-                format!("env value for '{key}' must not contain NUL"),
+                error::concat_parts(&["env value for '", key_str, "' must not contain NUL"]),
                 2,
             ));
         }
-        map.insert(key.clone(), string_value.to_string());
+        map.insert(key_str.to_string(), string_value.to_string());
     }
     Ok(map)
 }
@@ -279,28 +410,28 @@ pub fn read_bounded_utf8_with_limit<R: Read>(
     let mut bytes = Vec::new();
     let mut chunk = [0u8; 8192];
     loop {
-        let count = reader
-            .read(&mut chunk)
-            .map_err(|err| ExecError::io(format!("failed reading {label} from stdin: {err}")))?;
+        let count = reader.read(&mut chunk).map_err(|err| {
+            ExecError::io(error::io_err_msg(
+                "failed reading ",
+                &error::concat_parts(&[label, " from stdin"]),
+                &err,
+            ))
+        })?;
         if count == 0 {
             break;
         }
         if bytes.len() + count > max_bytes {
-            return Err(ExecError::new(
-                "input_too_large",
-                format!("{label} exceeds {max_bytes} bytes"),
-                2,
-            ));
+            let mut msg = String::with_capacity(label.len() + 36);
+            msg.push_str(label);
+            msg.push_str(" exceeds ");
+            error::push_u64(&mut msg, max_bytes as u64);
+            msg.push_str(" bytes");
+            return Err(ExecError::new("input_too_large", msg, 2));
         }
         bytes.extend_from_slice(&chunk[..count]);
     }
-    String::from_utf8(bytes).map_err(|err| {
-        ExecError::new(
-            "invalid_utf8",
-            format!("stdin is not valid utf-8: {err}"),
-            2,
-        )
-    })
+    String::from_utf8(bytes)
+        .map_err(|_| ExecError::new("invalid_utf8", "stdin is not valid utf-8", 2))
 }
 
 pub fn read_bounded_utf8<R: Read>(reader: R) -> ExecResult<String> {
@@ -441,5 +572,22 @@ mod tests {
             to_json_object(&sanitized).to_json_string(),
             r#"{"HOME":"/u","PATH":"/bin"}"#
         );
+    }
+
+    #[test]
+    fn sanitize_json_str_into_matches_owned_path_and_duplicate_keys() {
+        let raw = r#"{"PATH":"/first","HOME":"/u","PATH":"/second","CUSTOM_OK":"1","MY_TOKEN":"x","AF_TEST_NO":"y"}"#;
+        let allow_vec = vec!["custom_ok".to_string()];
+        let strip_vec = vec!["home".to_string()];
+        let allow_set: BTreeSet<String> = allow_vec.iter().cloned().collect();
+        let strip_set: BTreeSet<String> = strip_vec.iter().cloned().collect();
+
+        let owned_map = parse_env_json(raw).expect("parse owned");
+        let expected = sanitize_to_json_string(&owned_map, &allow_set, &strip_set);
+
+        let mut streamed = String::new();
+        sanitize_json_str_into(raw, &allow_vec, &strip_vec, &mut streamed).expect("streamed");
+        assert_eq!(streamed, expected);
+        assert_eq!(streamed, r#"{"CUSTOM_OK":"1","PATH":"/second"}"#);
     }
 }

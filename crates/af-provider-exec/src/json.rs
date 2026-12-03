@@ -1,9 +1,76 @@
 use std::borrow::Cow;
+use std::cmp::Ordering;
 use std::collections::BTreeMap;
 
-use crate::error::{ExecError, ExecResult};
+use crate::error::{self, ExecError, ExecResult};
 
 const MAX_JSON_DEPTH: usize = 128;
+
+pub(crate) fn sort_by<T, F>(slice: &mut [T], mut cmp: F)
+where
+    F: FnMut(&T, &T) -> Ordering,
+{
+    let len = slice.len();
+    if len <= 1 {
+        return;
+    }
+    let mut sorted = true;
+    for i in 1..len {
+        if cmp(&slice[i - 1], &slice[i]) == Ordering::Greater {
+            sorted = false;
+            break;
+        }
+    }
+    if sorted {
+        return;
+    }
+    if len <= 24 {
+        for i in 1..len {
+            let mut j = i;
+            while j > 0 && cmp(&slice[j - 1], &slice[j]) == Ordering::Greater {
+                slice.swap(j - 1, j);
+                j -= 1;
+            }
+        }
+        return;
+    }
+    let mut start = len / 2;
+    while start > 0 {
+        start -= 1;
+        sift_down(slice, start, len, &mut cmp);
+    }
+    let mut end = len;
+    while end > 1 {
+        end -= 1;
+        slice.swap(0, end);
+        sift_down(slice, 0, end, &mut cmp);
+    }
+}
+
+fn sift_down<T, F>(slice: &mut [T], mut root: usize, end: usize, cmp: &mut F)
+where
+    F: FnMut(&T, &T) -> Ordering,
+{
+    loop {
+        let left = root * 2 + 1;
+        if left >= end {
+            break;
+        }
+        let mut swap_idx = root;
+        if cmp(&slice[swap_idx], &slice[left]) == Ordering::Less {
+            swap_idx = left;
+        }
+        let right = left + 1;
+        if right < end && cmp(&slice[swap_idx], &slice[right]) == Ordering::Less {
+            swap_idx = right;
+        }
+        if swap_idx == root {
+            break;
+        }
+        slice.swap(root, swap_idx);
+        root = swap_idx;
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum JsonRef<'a> {
@@ -107,7 +174,7 @@ impl<'a> JsonRef<'a> {
                         heap.extend(0..len);
                         &mut heap
                     };
-                    indices.sort_unstable_by(|&a, &b| {
+                    sort_by(indices, |&a, &b| {
                         entries[a].0.cmp(&entries[b].0).then_with(|| a.cmp(&b))
                     });
                     let mut wrote = false;
@@ -183,11 +250,11 @@ pub enum JsonValue {
 
 impl JsonValue {
     pub fn u64(value: u64) -> Self {
-        Self::Number(value.to_string())
+        Self::Number(error::u64_to_string(value))
     }
 
     pub fn usize(value: usize) -> Self {
-        Self::Number(value.to_string())
+        Self::Number(error::u64_to_string(value as u64))
     }
 
     pub fn f64(value: f64) -> Self {
@@ -411,7 +478,11 @@ pub fn parse_borrowed(input: &str) -> ExecResult<JsonRef<'_>> {
     if parser.pos != parser.bytes.len() {
         return Err(ExecError::new(
             "invalid_json",
-            format!("unexpected trailing character at byte {}", parser.pos),
+            error::msg_with_u64(
+                "unexpected trailing character at byte ",
+                parser.pos as u64,
+                "",
+            ),
             2,
         ));
     }
@@ -473,11 +544,16 @@ impl<'a> Parser<'a> {
             b'[' => self.parse_array(depth + 1),
             b'{' => self.parse_object(depth + 1),
             b'-' | b'0'..=b'9' => self.parse_number(),
-            _ => Err(ExecError::new(
-                "invalid_json",
-                format!("unexpected byte 0x{byte:02x} at offset {}", self.pos),
-                2,
-            )),
+            _ => {
+                let hex = b"0123456789abcdef";
+                let mut msg = String::with_capacity(48);
+                msg.push_str("unexpected byte 0x");
+                msg.push(hex[(byte >> 4) as usize] as char);
+                msg.push(hex[(byte & 0x0f) as usize] as char);
+                msg.push_str(" at offset ");
+                error::push_u64(&mut msg, self.pos as u64);
+                Err(ExecError::new("invalid_json", msg, 2))
+            }
         }
     }
 
@@ -485,7 +561,7 @@ impl<'a> Parser<'a> {
         if self.bytes.get(self.pos..self.pos + expected.len()) != Some(expected) {
             return Err(ExecError::new(
                 "invalid_json",
-                format!("invalid literal at byte {}", self.pos),
+                error::msg_with_u64("invalid literal at byte ", self.pos as u64, ""),
                 2,
             ));
         }
@@ -516,7 +592,7 @@ impl<'a> Parser<'a> {
                 _ => {
                     return Err(ExecError::new(
                         "invalid_json",
-                        format!("expected ',' or ']' at byte {}", self.pos),
+                        error::msg_with_u64("expected ',' or ']' at byte ", self.pos as u64, ""),
                         2,
                     ));
                 }
@@ -537,7 +613,7 @@ impl<'a> Parser<'a> {
             if self.peek() != Some(b'"') {
                 return Err(ExecError::new(
                     "invalid_json",
-                    format!("expected object key string at byte {}", self.pos),
+                    error::msg_with_u64("expected object key string at byte ", self.pos as u64, ""),
                     2,
                 ));
             }
@@ -546,7 +622,7 @@ impl<'a> Parser<'a> {
             if self.peek() != Some(b':') {
                 return Err(ExecError::new(
                     "invalid_json",
-                    format!("expected ':' after key at byte {}", self.pos),
+                    error::msg_with_u64("expected ':' after key at byte ", self.pos as u64, ""),
                     2,
                 ));
             }
@@ -565,7 +641,7 @@ impl<'a> Parser<'a> {
                 _ => {
                     return Err(ExecError::new(
                         "invalid_json",
-                        format!("expected ',' or '}}' at byte {}", self.pos),
+                        error::msg_with_u64("expected ',' or '}' at byte ", self.pos as u64, ""),
                         2,
                     ));
                 }
@@ -594,7 +670,11 @@ impl<'a> Parser<'a> {
             if byte < 0x20 {
                 return Err(ExecError::new(
                     "invalid_json",
-                    format!("unescaped control character at byte {}", self.pos),
+                    error::msg_with_u64(
+                        "unescaped control character at byte ",
+                        self.pos as u64,
+                        "",
+                    ),
                     2,
                 ));
             }
@@ -670,7 +750,11 @@ impl<'a> Parser<'a> {
             _ => {
                 return Err(ExecError::new(
                     "invalid_json",
-                    format!("invalid escape character at byte {}", self.pos - 1),
+                    error::msg_with_u64(
+                        "invalid escape character at byte ",
+                        (self.pos - 1) as u64,
+                        "",
+                    ),
                     2,
                 ));
             }
@@ -721,7 +805,7 @@ impl<'a> Parser<'a> {
             _ => {
                 return Err(ExecError::new(
                     "invalid_json",
-                    format!("invalid number at byte {start}"),
+                    error::msg_with_u64("invalid number at byte ", start as u64, ""),
                     2,
                 ));
             }
@@ -731,7 +815,7 @@ impl<'a> Parser<'a> {
             if !matches!(self.peek(), Some(b'0'..=b'9')) {
                 return Err(ExecError::new(
                     "invalid_json",
-                    format!("invalid fractional number at byte {start}"),
+                    error::msg_with_u64("invalid fractional number at byte ", start as u64, ""),
                     2,
                 ));
             }
@@ -747,7 +831,7 @@ impl<'a> Parser<'a> {
             if !matches!(self.peek(), Some(b'0'..=b'9')) {
                 return Err(ExecError::new(
                     "invalid_json",
-                    format!("invalid exponent in number at byte {start}"),
+                    error::msg_with_u64("invalid exponent in number at byte ", start as u64, ""),
                     2,
                 ));
             }
@@ -810,5 +894,30 @@ mod tests {
             "]".repeat(MAX_JSON_DEPTH + 1)
         );
         assert!(parse(&over_limit).is_err());
+    }
+
+    #[test]
+    fn sort_by_handles_small_and_large_heapsort_inputs() {
+        let mut empty: Vec<u32> = Vec::new();
+        sort_by(&mut empty, u32::cmp);
+        assert!(empty.is_empty());
+
+        let mut small = vec![5u32, 1, 4, 1, 3, 2];
+        sort_by(&mut small, u32::cmp);
+        assert_eq!(small, vec![1, 1, 2, 3, 4, 5]);
+
+        let mut large: Vec<u32> = (0u32..64).rev().collect();
+        large.extend([17, 0, 63, 17, 32]);
+        let mut expected = large.clone();
+        expected.sort_unstable();
+        sort_by(&mut large, u32::cmp);
+        assert_eq!(large, expected);
+
+        let raw_obj = r#"{"k9":9,"k1":1,"k8":8,"k2":2,"k7":7,"k3":3,"k6":6,"k4":4,"k5":5,"k1":10}"#;
+        let borrowed = parse_borrowed(raw_obj).expect("borrowed");
+        let mut streamed = String::new();
+        borrowed.write_sorted_to(&mut streamed);
+        let owned = parse(raw_obj).expect("owned").to_json_string();
+        assert_eq!(streamed, owned);
     }
 }

@@ -1,5 +1,5 @@
-use crate::error::{ExecError, ExecResult};
-use crate::json::{self, JsonRef, JsonValue};
+use crate::error::{self, ExecError, ExecResult};
+use crate::json::{self, JsonValue};
 use crate::sha256;
 
 pub const MAX_REDACT_INPUT_BYTES: usize = 1024 * 1024;
@@ -21,23 +21,35 @@ pub fn redact_mcp_target_write_json(raw: &str, out: &mut String) -> ExecResult<(
             2,
         )
     })?;
-    let bytes_val = json::obj_get(obj, "bytes")
-        .and_then(JsonRef::as_u64)
-        .filter(|&b| b <= MAX_SAFE_JSON_INTEGER);
-    let capability = json::obj_get(obj, "capability").and_then(JsonRef::as_str);
-    let code = json::obj_get(obj, "code").and_then(JsonRef::as_str);
-    let event = json::obj_get(obj, "event").and_then(JsonRef::as_str);
-    let status_class = json::obj_get(obj, "status_class").and_then(JsonRef::as_str);
+    let mut bytes_val: Option<u64> = None;
+    let mut capability: Option<&str> = None;
+    let mut code: Option<&str> = None;
+    let mut event: Option<&str> = None;
+    let mut status_class: Option<&str> = None;
+    let mut url: Option<&str> = None;
+    let mut raw_target_ref: Option<&str> = None;
+    for (k, v) in obj {
+        match k.as_ref() {
+            "bytes" => {
+                bytes_val = v.as_u64().filter(|&b| b <= MAX_SAFE_JSON_INTEGER);
+            }
+            "capability" => capability = v.as_str(),
+            "code" => code = v.as_str(),
+            "event" => event = v.as_str(),
+            "status_class" => status_class = v.as_str(),
+            "url" => url = v.as_str(),
+            "target_ref" => raw_target_ref = v.as_str(),
+            _ => {}
+        }
+    }
 
     let mut hex_buf = [0u8; 64];
-    let target_ref: Option<&str> = match json::obj_get(obj, "url").and_then(JsonRef::as_str) {
-        Some(url) if !url.is_empty() => {
-            sha256::digest_hex_into(url.as_bytes(), &mut hex_buf);
+    let target_ref: Option<&str> = match url {
+        Some(url_str) if !url_str.is_empty() => {
+            sha256::digest_hex_into(url_str.as_bytes(), &mut hex_buf);
             std::str::from_utf8(&hex_buf[..16]).ok()
         }
-        _ => json::obj_get(obj, "target_ref")
-            .and_then(JsonRef::as_str)
-            .filter(|s| is_hex_16(s)),
+        _ => raw_target_ref.filter(|s| is_hex_16(s)),
     };
 
     out.push('{');
@@ -51,7 +63,7 @@ pub fn redact_mcp_target_write_json(raw: &str, out: &mut String) -> ExecResult<(
     if let Some(b) = bytes_val {
         push_comma(out);
         out.push_str(r#""bytes":"#);
-        out.push_str(&b.to_string());
+        error::push_u64(out, b);
     }
     for (k, v) in [
         ("capability", capability),

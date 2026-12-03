@@ -1,7 +1,7 @@
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
-use crate::error::{ExecError, ExecResult};
+use crate::error::{self, ExecError, ExecResult};
 use crate::json::{self, JsonRef, JsonValue};
 use crate::lock;
 
@@ -31,15 +31,27 @@ fn is_valid_subscription_source(source: &str) -> bool {
     )
 }
 
-fn validate_extension_ref<'a>(root: &[(Cow<'a, str>, JsonRef<'a>)]) -> ExecResult<JsonValue> {
+struct ValidatedExtension<'a, 'b> {
+    id: &'b str,
+    capability: &'b str,
+    entry: &'b str,
+    shims: Vec<&'b str>,
+    metadata: Option<&'b JsonRef<'a>>,
+}
+
+fn validate_extension_parts<'a, 'b>(
+    root: &'b [(Cow<'a, str>, JsonRef<'a>)],
+) -> ExecResult<ValidatedExtension<'a, 'b>> {
     for (key, _) in root {
         if !matches!(
             key.as_ref(),
             "schema" | "id" | "capability" | "entry" | "shims" | "metadata" | "trust"
         ) {
-            return Err(invalid_envelope(format!(
-                "unexpected extension envelope key '{key}'"
-            )));
+            return Err(invalid_envelope(error::concat_parts(&[
+                "unexpected extension envelope key '",
+                key.as_ref(),
+                "'",
+            ])));
         }
     }
 
@@ -48,9 +60,11 @@ fn validate_extension_ref<'a>(root: &[(Cow<'a, str>, JsonRef<'a>)]) -> ExecResul
             .as_str()
             .ok_or_else(|| invalid_envelope("extension 'trust' must be a string"))?;
         if trust != "trusted" {
-            return Err(unsupported(format!(
-                "extension envelope trust '{trust}' is unsupported"
-            )));
+            return Err(unsupported(error::concat_parts(&[
+                "extension envelope trust '",
+                trust,
+                "' is unsupported",
+            ])));
         }
     }
 
@@ -60,8 +74,10 @@ fn validate_extension_ref<'a>(root: &[(Cow<'a, str>, JsonRef<'a>)]) -> ExecResul
         .as_u64()
         .ok_or_else(|| invalid_envelope("extension 'schema' must be an integer"))?;
     if schema != 1 {
-        return Err(unsupported(format!(
-            "unsupported extension schema '{schema}', expected 1"
+        return Err(unsupported(error::msg_with_u64(
+            "unsupported extension schema '",
+            schema,
+            "', expected 1",
         )));
     }
 
@@ -69,8 +85,13 @@ fn validate_extension_ref<'a>(root: &[(Cow<'a, str>, JsonRef<'a>)]) -> ExecResul
         .and_then(JsonRef::as_str)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| invalid_envelope("extension envelope missing non-empty string 'id'"))?;
-    let expected_cap = expected_capability_for_extension(id)
-        .ok_or_else(|| unsupported(format!("unsupported extension id '{id}'")))?;
+    let expected_cap = expected_capability_for_extension(id).ok_or_else(|| {
+        unsupported(error::concat_parts(&[
+            "unsupported extension id '",
+            id,
+            "'",
+        ]))
+    })?;
 
     let capability = json::obj_get(root, "capability")
         .and_then(JsonRef::as_str)
@@ -79,9 +100,15 @@ fn validate_extension_ref<'a>(root: &[(Cow<'a, str>, JsonRef<'a>)]) -> ExecResul
             invalid_envelope("extension envelope missing non-empty string 'capability'")
         })?;
     if capability != expected_cap {
-        return Err(unsupported(format!(
-            "extension '{id}' capability '{capability}' does not match '{expected_cap}'"
-        )));
+        return Err(unsupported(error::concat_parts(&[
+            "extension '",
+            id,
+            "' capability '",
+            capability,
+            "' does not match '",
+            expected_cap,
+            "'",
+        ])));
     }
 
     let entry = json::obj_get(root, "entry")
@@ -92,12 +119,14 @@ fn validate_extension_ref<'a>(root: &[(Cow<'a, str>, JsonRef<'a>)]) -> ExecResul
         || lock::has_control_chars(entry)
         || entry.starts_with('/')
         || entry.contains('\\')
-        || entry.contains("://")
+        || entry.as_bytes().windows(3).any(|w| w == b"://")
         || entry.split('/').any(|seg| seg == "..")
     {
-        return Err(invalid_envelope(format!(
-            "invalid extension entry path '{entry}'"
-        )));
+        return Err(invalid_envelope(error::concat_parts(&[
+            "invalid extension entry path '",
+            entry,
+            "'",
+        ])));
     }
 
     let shims_val = json::obj_get(root, "shims")
@@ -108,22 +137,25 @@ fn validate_extension_ref<'a>(root: &[(Cow<'a, str>, JsonRef<'a>)]) -> ExecResul
     if shims_arr.is_empty() {
         return Err(invalid_envelope("extension 'shims' must not be empty"));
     }
-    let mut shims_out = Vec::with_capacity(shims_arr.len());
-    let mut seen_shims = BTreeSet::new();
+    let mut shims: Vec<&'b str> = Vec::with_capacity(shims_arr.len());
     for item in shims_arr {
         let shim_id = item
             .as_str()
             .filter(|s| !s.is_empty() && !lock::has_control_chars(s))
             .ok_or_else(|| invalid_envelope("extension shim id must be a non-empty string"))?;
-        if !seen_shims.insert(shim_id) {
-            return Err(invalid_envelope(format!("duplicate shim id '{shim_id}'")));
+        if shims.contains(&shim_id) {
+            return Err(invalid_envelope(error::concat_parts(&[
+                "duplicate shim id '",
+                shim_id,
+                "'",
+            ])));
         }
-        shims_out.push(JsonValue::string(shim_id));
+        shims.push(shim_id);
     }
 
     let metadata = match json::obj_get(root, "metadata") {
-        None => JsonValue::Object(BTreeMap::new()),
-        Some(val) if val.is_object() => val.clone().into_owned(),
+        None => None,
+        Some(val) if val.is_object() => Some(val),
         Some(_) => {
             return Err(invalid_envelope(
                 "extension 'metadata' must be a json object",
@@ -131,16 +163,81 @@ fn validate_extension_ref<'a>(root: &[(Cow<'a, str>, JsonRef<'a>)]) -> ExecResul
         }
     };
 
+    Ok(ValidatedExtension {
+        id,
+        capability,
+        entry,
+        shims,
+        metadata,
+    })
+}
+
+fn validate_extension_ref<'a>(root: &[(Cow<'a, str>, JsonRef<'a>)]) -> ExecResult<JsonValue> {
+    let ext = validate_extension_parts(root)?;
+    let shims_out = ext.shims.into_iter().map(JsonValue::string).collect();
+    let metadata = match ext.metadata {
+        Some(val) => val.clone().into_owned(),
+        None => JsonValue::Object(BTreeMap::new()),
+    };
     let mut out = BTreeMap::new();
     out.insert("ok".to_string(), JsonValue::Bool(true));
     out.insert("kind".to_string(), JsonValue::string("extension"));
     out.insert("schema".to_string(), JsonValue::u64(1));
-    out.insert("id".to_string(), JsonValue::string(id));
-    out.insert("capability".to_string(), JsonValue::string(capability));
-    out.insert("entry".to_string(), JsonValue::string(entry));
+    out.insert("id".to_string(), JsonValue::string(ext.id));
+    out.insert("capability".to_string(), JsonValue::string(ext.capability));
+    out.insert("entry".to_string(), JsonValue::string(ext.entry));
     out.insert("shims".to_string(), JsonValue::Array(shims_out));
     out.insert("metadata".to_string(), metadata);
     Ok(JsonValue::Object(out))
+}
+
+pub fn validate_envelope_write_json(
+    kind: &str,
+    raw_json: &str,
+    out: &mut String,
+) -> ExecResult<()> {
+    if !matches!(kind, "extension" | "subscription") {
+        return Err(unsupported(error::concat_parts(&[
+            "unsupported envelope kind '",
+            kind,
+            "'",
+        ])));
+    }
+    if kind == "subscription" {
+        return validate_subscription_write_json(raw_json, out);
+    }
+    if raw_json.len() > MAX_ENVELOPE_BYTES {
+        return Err(invalid_envelope(error::msg_with_u64(
+            "envelope exceeds ",
+            MAX_ENVELOPE_BYTES as u64,
+            " bytes",
+        )));
+    }
+    let parsed = json::parse_borrowed(raw_json).map_err(|err| invalid_envelope(err.message))?;
+    let root = parsed
+        .as_object()
+        .ok_or_else(|| invalid_envelope("envelope must be a json object"))?;
+    let ext = validate_extension_parts(root)?;
+    out.push_str(r#"{"capability":"#);
+    json::write_escaped_string(ext.capability, out);
+    out.push_str(r#","entry":"#);
+    json::write_escaped_string(ext.entry, out);
+    out.push_str(r#","id":"#);
+    json::write_escaped_string(ext.id, out);
+    out.push_str(r#","kind":"extension","metadata":"#);
+    match ext.metadata {
+        Some(meta) => meta.write_sorted_to(out),
+        None => out.push_str("{}"),
+    }
+    out.push_str(r#","ok":true,"schema":1,"shims":["#);
+    for (idx, shim) in ext.shims.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        json::write_escaped_string(shim, out);
+    }
+    out.push_str("]}");
+    Ok(())
 }
 
 fn validate_subscription_ref<'a>(
@@ -151,9 +248,11 @@ fn validate_subscription_ref<'a>(
         .filter(|s| !s.is_empty())
         .ok_or_else(|| invalid_envelope("subscription envelope missing string 'source'"))?;
     if !is_valid_subscription_source(source_raw) {
-        return Err(unsupported(format!(
-            "unsupported subscription source '{source_raw}'"
-        )));
+        return Err(unsupported(error::concat_parts(&[
+            "unsupported subscription source '",
+            source_raw,
+            "'",
+        ])));
     }
     let source = match source_raw {
         "webhook" => "webhook",
@@ -172,9 +271,11 @@ fn validate_subscription_ref<'a>(
         "trusted" => "trusted",
         "untrusted" => "untrusted",
         _ => {
-            return Err(invalid_envelope(format!(
-                "invalid subscription trust '{trust_raw}'"
-            )));
+            return Err(invalid_envelope(error::concat_parts(&[
+                "invalid subscription trust '",
+                trust_raw,
+                "'",
+            ])));
         }
     };
     if source == "email" && trust == "trusted" {
@@ -234,8 +335,10 @@ fn validate_subscription_ref<'a>(
 
 pub fn validate_subscription_write_json(raw_json: &str, out: &mut String) -> ExecResult<()> {
     if raw_json.len() > MAX_ENVELOPE_BYTES {
-        return Err(invalid_envelope(format!(
-            "envelope exceeds {MAX_ENVELOPE_BYTES} bytes"
+        return Err(invalid_envelope(error::msg_with_u64(
+            "envelope exceeds ",
+            MAX_ENVELOPE_BYTES as u64,
+            " bytes",
         )));
     }
     let parsed = json::parse_borrowed(raw_json).map_err(|err| invalid_envelope(err.message))?;
@@ -257,11 +360,17 @@ pub fn validate_subscription_write_json(raw_json: &str, out: &mut String) -> Exe
 
 pub fn validate_envelope_str(kind: &str, raw_json: &str) -> ExecResult<JsonValue> {
     if !matches!(kind, "extension" | "subscription") {
-        return Err(unsupported(format!("unsupported envelope kind '{kind}'")));
+        return Err(unsupported(error::concat_parts(&[
+            "unsupported envelope kind '",
+            kind,
+            "'",
+        ])));
     }
     if raw_json.len() > MAX_ENVELOPE_BYTES {
-        return Err(invalid_envelope(format!(
-            "envelope exceeds {MAX_ENVELOPE_BYTES} bytes"
+        return Err(invalid_envelope(error::msg_with_u64(
+            "envelope exceeds ",
+            MAX_ENVELOPE_BYTES as u64,
+            " bytes",
         )));
     }
     let parsed = json::parse_borrowed(raw_json).map_err(|err| invalid_envelope(err.message))?;
@@ -281,7 +390,11 @@ pub fn validate_envelope_str(kind: &str, raw_json: &str) -> ExecResult<JsonValue
             out.insert("authority_ceiling".to_string(), JsonValue::u64(ceiling));
             Ok(JsonValue::Object(out))
         }
-        _ => Err(unsupported(format!("unsupported envelope kind '{kind}'"))),
+        _ => Err(unsupported(error::concat_parts(&[
+            "unsupported envelope kind '",
+            kind,
+            "'",
+        ]))),
     }
 }
 
@@ -303,9 +416,13 @@ pub fn step_subscription(
             "cannot settle subscription that is already closed",
             2,
         )),
-        _ => Err(invalid_envelope(format!(
-            "invalid subscription state '{state}' or event '{event}'"
-        ))),
+        _ => Err(invalid_envelope(error::concat_parts(&[
+            "invalid subscription state '",
+            state,
+            "' or event '",
+            event,
+            "'",
+        ]))),
     }
 }
 
@@ -313,8 +430,10 @@ fn parse_subscription_step_fields(
     raw_json: &str,
 ) -> ExecResult<(&'static str, &'static str, &'static str)> {
     if raw_json.len() > MAX_ENVELOPE_BYTES {
-        return Err(invalid_envelope(format!(
-            "subscription step input exceeds {MAX_ENVELOPE_BYTES} bytes"
+        return Err(invalid_envelope(error::msg_with_u64(
+            "subscription step input exceeds ",
+            MAX_ENVELOPE_BYTES as u64,
+            " bytes",
         )));
     }
     let parsed = json::parse_borrowed(raw_json).map_err(|err| invalid_envelope(err.message))?;
@@ -328,14 +447,18 @@ fn parse_subscription_step_fields(
         .and_then(JsonRef::as_str)
         .ok_or_else(|| invalid_envelope("subscription step missing string 'event'"))?;
     if !matches!(state, "open" | "closing" | "closed") {
-        return Err(invalid_envelope(format!(
-            "invalid subscription state '{state}'"
-        )));
+        return Err(invalid_envelope(error::concat_parts(&[
+            "invalid subscription state '",
+            state,
+            "'",
+        ])));
     }
     if !matches!(event, "push" | "abort" | "handler_settled") {
-        return Err(invalid_envelope(format!(
-            "invalid subscription event '{event}'"
-        )));
+        return Err(invalid_envelope(error::concat_parts(&[
+            "invalid subscription event '",
+            event,
+            "'",
+        ])));
     }
     step_subscription(state, event)
 }
@@ -527,5 +650,30 @@ mod tests {
                 .code,
             "invalid_transition"
         );
+    }
+
+    #[test]
+    fn validate_envelope_write_json_matches_owned_output() {
+        for (kind, payload) in [
+            (
+                "extension",
+                r#"{"schema":1,"id":"ext-mcp-tasks","capability":"io.modelcontextprotocol/tasks","entry":"./index.mjs","shims":["mcp\u005ftasks_polyfill"],"metadata":{"z":2,"a":1}}"#,
+            ),
+            (
+                "extension",
+                r#"{"schema":1,"id":"ext-mcp-files","capability":"io.modelcontextprotocol/files","entry":"./index.mjs","shims":["mcp_files_polyfill"]}"#,
+            ),
+            (
+                "subscription",
+                r#"{"source":"schedule","trust":"trusted","taint":0,"authority_ceiling":2}"#,
+            ),
+        ] {
+            let expected = validate_envelope_str(kind, payload)
+                .expect("owned ok")
+                .to_json_string();
+            let mut streamed = String::new();
+            validate_envelope_write_json(kind, payload, &mut streamed).expect("streamed ok");
+            assert_eq!(streamed, expected);
+        }
     }
 }

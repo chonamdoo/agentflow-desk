@@ -192,10 +192,10 @@ pub fn parse_ipv6_bytes(raw: &str) -> Option<[u8; 16]> {
         return None;
     }
     let mut words = [0u16; 8];
-    if let Some(dc_pos) = stripped.find("::") {
+    if let Some(dc_pos) = stripped.as_bytes().windows(2).position(|w| w == b"::") {
         let left_str = &stripped[..dc_pos];
         let right_str = &stripped[dc_pos + 2..];
-        if right_str.contains("::") {
+        if right_str.as_bytes().windows(2).any(|w| w == b"::") {
             return None;
         }
         let mut left = [0u16; 8];

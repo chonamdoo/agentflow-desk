@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
-use crate::error::{ExecError, ExecResult};
-use crate::json::JsonValue;
+use crate::error::{self, ExecError, ExecResult};
+use crate::json::{self, JsonValue};
 use crate::scope::{self, ProviderTier};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -100,23 +100,56 @@ const HARNESS_TABLE: &[HarnessEntry] = &[
 ];
 
 pub fn resolve_harness(name: &str) -> ExecResult<HarnessEntry> {
-    let normalized = name.trim().to_ascii_lowercase();
-    if normalized.is_empty() {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
         return Err(ExecError::invalid_args("harness name must not be empty"));
     }
 
     for entry in HARNESS_TABLE {
-        if entry.aliases.contains(&normalized.as_str()) {
+        if entry
+            .aliases
+            .iter()
+            .any(|alias| alias.eq_ignore_ascii_case(trimmed))
+        {
             return Ok(*entry);
         }
     }
 
     Err(ExecError::new(
         "unknown_harness",
-        format!("unknown harness or provider '{name}'"),
+        error::concat_parts(&["unknown harness or provider '", name, "'"]),
         2,
     )
     .with_detail("input", JsonValue::string(name)))
+}
+
+pub fn write_resolution_json(input: &str, entry: &HarnessEntry, out: &mut String) {
+    out.push_str(r#"{"aliases":["#);
+    for (index, alias) in entry.aliases.iter().enumerate() {
+        if index > 0 {
+            out.push(',');
+        }
+        json::write_escaped_string(alias, out);
+    }
+    out.push_str(r#"],"harness":""#);
+    out.push_str(entry.harness);
+    out.push_str(r#"","input":"#);
+    json::write_escaped_string(input, out);
+    out.push_str(r#","kind":""#);
+    out.push_str(entry.kind);
+    out.push_str(r#"","ok":true,"provider_id":"#);
+    match entry.provider_id {
+        Some(id) => json::write_escaped_string(id, out),
+        None => out.push_str("null"),
+    }
+    out.push_str(r#","spawnable":"#);
+    out.push_str(if entry.spawnable { "true" } else { "false" });
+    out.push_str(r#","tier":"#);
+    match entry.tier() {
+        Some(tier) => json::write_escaped_string(tier.as_str(), out),
+        None => out.push_str("null"),
+    }
+    out.push('}');
 }
 
 pub fn format_resolution(input: &str, entry: &HarnessEntry) -> JsonValue {
