@@ -12,8 +12,9 @@ const PH_PROV_OK: i32 = 5;
 const PH_PROV_FAIL: i32 = 6;
 const PH_PROV_SNF: i32 = 7;
 const PH_CANCELLED: i32 = 8;
-const PH_DONE: i32 = 9;
-const PH_FAILED: i32 = 10;
+const PH_STALE_COMMIT: i32 = 9;
+const PH_DONE: i32 = 10;
+const PH_FAILED: i32 = 11;
 
 const SESS_DIRTY: i32 = -1;
 
@@ -95,6 +96,7 @@ struct Cfg {
     binding_checked: bool,
     retry_requires_zero_evidence: bool,
     retry_once: bool,
+    estop_blocks_preclear: bool,
     estop_blocks_spawn: bool,
 }
 
@@ -108,6 +110,7 @@ impl Default for Cfg {
             binding_checked: true,
             retry_requires_zero_evidence: true,
             retry_once: true,
+            estop_blocks_preclear: true,
             estop_blocks_spawn: true,
         }
     }
@@ -189,6 +192,10 @@ fn is_terminal(phase: i32) -> bool {
     phase == PH_DONE || phase == PH_FAILED
 }
 
+fn has_released_queue_ticket(phase: i32) -> bool {
+    is_terminal(phase) || phase == PH_STALE_COMMIT
+}
+
 fn push_order(order: i32, turn: usize) -> i32 {
     match (order, turn) {
         (0, 0) => 1,
@@ -212,12 +219,12 @@ fn is_queue_head(s: &State, turn: usize) -> bool {
         if enq == 1 || enq == 3 {
             true
         } else {
-            is_terminal(s[I_PHASE_1])
+            has_released_queue_ticket(s[I_PHASE_1])
         }
     } else if enq == 2 || enq == 4 {
         true
     } else {
-        is_terminal(s[I_PHASE_0])
+        has_released_queue_ticket(s[I_PHASE_0])
     }
 }
 
@@ -364,7 +371,7 @@ fn emit_turn_queued_steps(s: &State, c: &Cfg, turn: usize, out: &mut Vec<Step<St
         return;
     }
 
-    if s[I_ESTOP] == 1 && c.estop_blocks_spawn {
+    if s[I_ESTOP] == 1 && c.estop_blocks_preclear {
         let mut failed = *s;
         failed[phase_idx(turn)] = PH_FAILED;
         clear_turn_runtime(&mut failed, turn);
@@ -506,6 +513,7 @@ fn emit_turn_running_steps(s: &State, turn: usize, out: &mut Vec<Step<State>>) {
     let ph = s[phase_idx(turn)];
     let ltok = s[lease_tok_idx(turn)];
     let tbind = s[turn_bind_idx(turn)];
+    let rreq = s[resume_req_idx(turn)];
     let next_gen = out_gen(turn);
 
     if ph == PH_SPAWNED {
@@ -551,19 +559,21 @@ fn emit_turn_running_steps(s: &State, turn: usize, out: &mut Vec<Step<State>>) {
         Outcome::State(fail),
     );
 
-    let mut snf = *s;
-    snf[phase_idx(turn)] = PH_PROV_SNF;
-    if ltok != 0 {
-        snf[sess_ver_idx(ltok)] = SESS_DIRTY;
+    if rreq == 1 {
+        let mut snf = *s;
+        snf[phase_idx(turn)] = PH_PROV_SNF;
+        if ltok != 0 {
+            snf[sess_ver_idx(ltok)] = SESS_DIRTY;
+        }
+        snf[sess_ver_idx(next_gen)] = SESS_DIRTY;
+        snf[sess_bind_idx(next_gen)] = tbind;
+        push_step(
+            out,
+            format!("env:SessionNotFound({turn})"),
+            StepKind::Env,
+            Outcome::State(snf),
+        );
     }
-    snf[sess_ver_idx(next_gen)] = SESS_DIRTY;
-    snf[sess_bind_idx(next_gen)] = tbind;
-    push_step(
-        out,
-        format!("env:SessionNotFound({turn})"),
-        StepKind::Env,
-        Outcome::State(snf),
-    );
 
     let mut cancel = *s;
     cancel[phase_idx(turn)] = PH_CANCELLED;
@@ -602,6 +612,18 @@ fn emit_turn_prov_ok_steps(s: &State, c: &Cfg, turn: usize, out: &mut Vec<Step<S
         format!("env:Drop({turn},before_done_commit)"),
         StepKind::Env,
         Outcome::State(dropped),
+    );
+
+    let mut stale = *s;
+    stale[phase_idx(turn)] = PH_STALE_COMMIT;
+    stale[lease_tok_idx(turn)] = 0;
+    stale[had_effect_idx(turn)] = 0;
+    stale[resume_req_idx(turn)] = 0;
+    push_step(
+        out,
+        format!("env:TicketReleasedBeforeCommit({turn})"),
+        StepKind::Env,
+        Outcome::State(stale),
     );
 
     let mut db_fail = *s;
@@ -654,6 +676,48 @@ fn emit_turn_prov_ok_steps(s: &State, c: &Cfg, turn: usize, out: &mut Vec<Step<S
         format!("prog:CommitDoneNoToken({turn})"),
         StepKind::Prog,
         Outcome::State(done_empty),
+    );
+}
+
+fn emit_turn_stale_commit_steps(s: &State, c: &Cfg, turn: usize, out: &mut Vec<Step<State>>) {
+    let mut dropped = *s;
+    dropped[phase_idx(turn)] = PH_FAILED;
+    clear_turn_runtime(&mut dropped, turn);
+    push_step(
+        out,
+        format!("env:Drop({turn},stale_abandoned)"),
+        StepKind::Env,
+        Outcome::State(dropped),
+    );
+
+    if s[I_ESTOP] == 1 {
+        let mut failed = *s;
+        failed[phase_idx(turn)] = PH_FAILED;
+        maybe_rotate_on_non_done(&mut failed, s, c, turn);
+        clear_turn_runtime(&mut failed, turn);
+        push_step(
+            out,
+            format!("prog:CommitFailed({turn},estop_blocks_stale_done)"),
+            StepKind::Prog,
+            Outcome::State(failed),
+        );
+        return;
+    }
+
+    let epoch_ok = !c.epoch_guard || s[lease_epoch_idx(turn)] == s[I_DB_EPOCH];
+    let mut stale_done = *s;
+    stale_done[I_HIST_VER] = s[I_HIST_VER] + 1;
+    stale_done[phase_idx(turn)] = PH_DONE;
+    if epoch_ok {
+        stale_done[I_DB_TOK] = out_gen(turn);
+        stale_done[I_DB_BIND] = s[turn_bind_idx(turn)];
+    }
+    clear_turn_runtime(&mut stale_done, turn);
+    push_step(
+        out,
+        format!("prog:StaleCommitDoneRotate({turn})"),
+        StepKind::Prog,
+        Outcome::State(stale_done),
     );
 }
 
@@ -716,6 +780,7 @@ fn emit_turn_snf_steps(s: &State, c: &Cfg, turn: usize, out: &mut Vec<Step<State
         let mut retried = *s;
         retried[phase_idx(turn)] = PH_SPAWNED;
         retried[lease_tok_idx(turn)] = 0;
+        retried[resume_req_idx(turn)] = i32::from(!c.retry_once);
         retried[had_effect_idx(turn)] = 0;
         retried[attempt_idx(turn)] = att + 1;
         push_step(
@@ -762,6 +827,7 @@ fn trans(s: &State, c: &Cfg) -> Vec<Step<State>> {
             PH_LEASED => emit_turn_leased_steps(s, c, turn, &mut out),
             PH_SPAWNED | PH_SIDE_EFFECT => emit_turn_running_steps(s, turn, &mut out),
             PH_PROV_OK => emit_turn_prov_ok_steps(s, c, turn, &mut out),
+            PH_STALE_COMMIT => emit_turn_stale_commit_steps(s, c, turn, &mut out),
             PH_PROV_FAIL | PH_CANCELLED => {
                 let mut failed = *s;
                 failed[phase_idx(turn)] = PH_FAILED;
@@ -861,10 +927,9 @@ fn main() -> ExitCode {
         (
             Cfg {
                 epoch_guard: false,
-                gate_serializes: false,
                 ..Cfg::default()
             },
-            "mut_no_epoch_guard_and_no_gate",
+            "mut_no_epoch_guard",
             &["V4"],
         ),
         (
@@ -980,7 +1045,6 @@ mod tests {
             (
                 Cfg {
                     epoch_guard: false,
-                    gate_serializes: false,
                     ..Cfg::default()
                 },
                 &["V4"],
@@ -1038,61 +1102,28 @@ mod tests {
     }
 
     #[test]
-    fn stale_epoch_commit_is_blocked_by_epoch_guard() {
-        let mut overlapping = INIT;
-        overlapping[I_DB_TOK] = 0;
-        overlapping[I_DB_EPOCH] = 3;
-        overlapping[I_ENQ_ORDER] = 3;
-        overlapping[I_SPAWN_ORDER] = 3;
-        overlapping[I_PHASE_0] = PH_PROV_OK;
-        overlapping[I_LEASE_EPOCH_0] = 2;
-        overlapping[I_TURN_BIND_0] = 0;
-        overlapping[I_PHASE_1] = PH_SPAWNED;
-        overlapping[I_LEASE_EPOCH_1] = 3;
-        overlapping[I_TURN_BIND_1] = 0;
-
-        let guarded = Cfg::default();
-        let guarded_steps = trans(&overlapping, &guarded);
-        let guarded_commit = guarded_steps
-            .into_iter()
-            .find(|st| st.label == "prog:CommitDoneRotate(0)")
-            .expect("commit step must exist");
-        match guarded_commit.target {
-            Outcome::State(next) => assert_eq!(next[I_DB_TOK], 0),
-            _ => panic!("expected state transition"),
-        }
-
-        let unguarded = Cfg {
+    fn disabling_epoch_guard_and_gate_together_also_triggers_v4() {
+        let res = run_explore(&Cfg {
             epoch_guard: false,
+            gate_serializes: false,
             ..Cfg::default()
-        };
-        let unguarded_steps = trans(&overlapping, &unguarded);
-        let unguarded_commit = unguarded_steps
+        });
+        let got: BTreeSet<String> = found(&res)
             .into_iter()
-            .find(|st| st.label == "prog:CommitDoneRotate(0)")
-            .expect("commit step must exist");
-        match unguarded_commit.target {
-            Outcome::State(next) => {
-                assert_ne!(next[I_DB_TOK], 0);
-                let check_steps = trans(&next, &unguarded);
-                assert!(check_steps.iter().any(|st| matches!(
-                    st.target,
-                    Outcome::Viol(msg) if msg.starts_with("V4 ")
-                )));
-            }
-            _ => panic!("expected state transition"),
-        }
+            .map(|n| n.split('(').next().unwrap_or("").to_string())
+            .collect();
+        assert!(got.contains("V4"), "expected V4, got {got:?}");
     }
 
     #[test]
-    fn estop_before_preclear_preserves_db_token_and_epoch() {
+    fn estop_before_preclear_guard_prevents_clearing_db_token() {
         let mut queued_estop = INIT;
         queued_estop[I_ESTOP] = 1;
         queued_estop[I_ENQ_ORDER] = 1;
         queued_estop[I_PHASE_0] = PH_QUEUED;
 
-        let steps = trans(&queued_estop, &Cfg::default());
-        let fail_step = steps
+        let guarded_steps = trans(&queued_estop, &Cfg::default());
+        let fail_step = guarded_steps
             .into_iter()
             .find(|st| st.label == "prog:CommitFailed(0,estop_before_preclear)")
             .expect("estop failure step must exist");
@@ -1101,6 +1132,76 @@ mod tests {
                 assert_eq!(next[I_DB_TOK], 1);
                 assert_eq!(next[I_DB_EPOCH], 1);
                 assert_eq!(next[I_PHASE_0], PH_FAILED);
+            }
+            _ => panic!("expected state transition"),
+        }
+
+        let unguarded_steps = trans(
+            &queued_estop,
+            &Cfg {
+                estop_blocks_preclear: false,
+                ..Cfg::default()
+            },
+        );
+        let preclear_step = unguarded_steps
+            .into_iter()
+            .find(|st| st.label == "prog:PreClear(0,tok=1)")
+            .expect("unguarded preclear step must exist");
+        match preclear_step.target {
+            Outcome::State(next) => {
+                assert_eq!(next[I_DB_TOK], 0);
+                assert_eq!(next[I_DB_EPOCH], 2);
+                assert_eq!(next[I_PHASE_0], PH_LEASED);
+            }
+            _ => panic!("expected state transition"),
+        }
+    }
+
+    #[test]
+    fn non_resume_turn_never_emits_session_not_found_and_retry_clears_resume_req() {
+        let mut fresh_spawned = INIT;
+        fresh_spawned[I_DB_TOK] = 0;
+        fresh_spawned[I_DB_EPOCH] = 2;
+        fresh_spawned[I_ENQ_ORDER] = 1;
+        fresh_spawned[I_SPAWN_ORDER] = 1;
+        fresh_spawned[I_PHASE_0] = PH_SPAWNED;
+        fresh_spawned[I_LEASE_TOK_0] = 0;
+        fresh_spawned[I_RESUME_REQ_0] = 0;
+
+        let fresh_steps = trans(&fresh_spawned, &Cfg::default());
+        assert!(
+            !fresh_steps
+                .iter()
+                .any(|st| st.label.starts_with("env:SessionNotFound")),
+            "non-resume turn must not emit SessionNotFound"
+        );
+
+        let mut snf_state = INIT;
+        snf_state[I_DB_TOK] = 0;
+        snf_state[I_DB_EPOCH] = 2;
+        snf_state[I_ENQ_ORDER] = 1;
+        snf_state[I_SPAWN_ORDER] = 1;
+        snf_state[I_PHASE_0] = PH_PROV_SNF;
+        snf_state[I_LEASE_TOK_0] = 1;
+        snf_state[I_RESUME_REQ_0] = 1;
+
+        let retry_steps = trans(&snf_state, &Cfg::default());
+        let retry = retry_steps
+            .into_iter()
+            .find(|st| st.label == "prog:Retry(0,attempt=1)")
+            .expect("retry step must exist");
+        match retry.target {
+            Outcome::State(next) => {
+                assert_eq!(next[I_LEASE_TOK_0], 0);
+                assert_eq!(next[I_RESUME_REQ_0], 0);
+                assert_eq!(next[I_ATTEMPT_0], 1);
+                let after_retry = trans(&next, &Cfg::default());
+                assert!(
+                    !after_retry
+                        .iter()
+                        .any(|st| st.label.starts_with("env:SessionNotFound")),
+                    "retried fresh turn must not emit SessionNotFound"
+                );
             }
             _ => panic!("expected state transition"),
         }
