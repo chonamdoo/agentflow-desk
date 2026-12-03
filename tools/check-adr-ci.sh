@@ -174,7 +174,7 @@ if [ -n "$ZERO_PY_FILES" ]; then
   printf '%s\n' "$ZERO_PY_FILES" >&2
   exit 1
 fi
-cargo test --manifest-path "$REPO_ROOT/server-rs/Cargo.toml" -p af-desk-tools
+cargo test --locked --manifest-path "$REPO_ROOT/server-rs/Cargo.toml" -p af-desk-tools
 
 if [ "$STAGE7_SKIPPED" -eq 1 ]; then
   echo "PASS (local): 9/10 stages ran; Stage 7 skipped (${STAGE7_SKIP_REASON}; CI=true fails closed)"

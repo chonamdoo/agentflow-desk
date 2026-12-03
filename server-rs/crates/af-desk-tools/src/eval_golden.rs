@@ -269,6 +269,58 @@ pub fn verify_event_replay(events: &[Value]) -> Vec<String> {
     violations
 }
 
+fn parse_int_field(obj: &Value, field: &str) -> Result<i64, String> {
+    let Some(val) = obj.get(field) else {
+        return Ok(0);
+    };
+    match val {
+        Value::Null => Err(format!("Field '{field}' cannot be null")),
+        Value::Bool(b) => Ok(if *b { 1 } else { 0 }),
+        Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                return Ok(i);
+            }
+            if let Some(u) = n.as_u64() {
+                return i64::try_from(u)
+                    .map_err(|_| format!("Field '{field}' integer overflow: {u}"));
+            }
+            if let Some(f) = n.as_f64() {
+                if !f.is_finite() || f < (i64::MIN as f64) || f >= (i64::MAX as f64) {
+                    return Err(format!("Field '{field}' out of integer range: {f}"));
+                }
+                return Ok(f.trunc() as i64);
+            }
+            Err(format!("Field '{field}' is not a valid integer"))
+        }
+        Value::String(s) => s
+            .trim()
+            .parse::<i64>()
+            .map_err(|_| format!("Field '{field}' is not a valid integer: '{s}'")),
+        other => Err(format!("Field '{field}' must be an integer, got {other}")),
+    }
+}
+
+fn parse_f64_field(obj: &Value, field: &str) -> Result<f64, String> {
+    let Some(val) = obj.get(field) else {
+        return Ok(0.0);
+    };
+    match val {
+        Value::Null => Err(format!("Field '{field}' cannot be null")),
+        Value::Bool(b) => Ok(if *b { 1.0 } else { 0.0 }),
+        Value::Number(n) => n
+            .as_f64()
+            .filter(|f| f.is_finite())
+            .ok_or_else(|| format!("Field '{field}' is not a finite number")),
+        Value::String(s) => s
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .filter(|f| f.is_finite())
+            .ok_or_else(|| format!("Field '{field}' is not a valid number: '{s}'")),
+        other => Err(format!("Field '{field}' must be a number, got {other}")),
+    }
+}
+
 pub fn evaluate_trial(task: &Value, trial: &Value) -> Result<Value, String> {
     let rubric = task
         .get("rubric")
@@ -344,25 +396,22 @@ pub fn evaluate_trial(task: &Value, trial: &Value) -> Result<Value, String> {
         }
     }
 
-    let active_tools = trial
-        .get("active_tools")
-        .and_then(is_strict_int)
-        .unwrap_or(0);
+    let active_tools = parse_int_field(trial, "active_tools")?;
     let max_active_tools = rubric
         .get("max_active_tools")
         .and_then(is_strict_int)
-        .unwrap_or(i64::MAX);
+        .ok_or_else(|| "Task rubric missing integer max_active_tools".to_string())?;
     if active_tools > max_active_tools {
         failures.push(format!(
             "active_tools_exceeded:{active_tools}>{max_active_tools}"
         ));
     }
 
-    let latency_ms = trial.get("latency_ms").and_then(is_strict_int).unwrap_or(0);
+    let latency_ms = parse_int_field(trial, "latency_ms")?;
     let max_latency_ms = rubric
         .get("max_latency_ms")
         .and_then(is_strict_int)
-        .unwrap_or(i64::MAX);
+        .ok_or_else(|| "Task rubric missing integer max_latency_ms".to_string())?;
     if latency_ms > max_latency_ms {
         failures.push(format!("latency_exceeded:{latency_ms}>{max_latency_ms}"));
     }
@@ -386,13 +435,17 @@ pub fn evaluate_trial(task: &Value, trial: &Value) -> Result<Value, String> {
         }
     }
 
+    let trial_num = parse_int_field(trial, "trial")?;
+    let tokens = parse_int_field(trial, "tokens")?;
+    let cost_usd = parse_f64_field(trial, "cost_usd")?;
+
     Ok(json!({
-        "trial": trial.get("trial").and_then(is_strict_int).unwrap_or(0),
+        "trial": trial_num,
         "passed": failures.is_empty(),
         "rubric_score": round_decimals(rubric_score, 4),
         "latency_ms": latency_ms,
-        "tokens": trial.get("tokens").and_then(is_strict_int).unwrap_or(0),
-        "cost_usd": trial.get("cost_usd").and_then(as_strict_f64).unwrap_or(0.0),
+        "tokens": tokens,
+        "cost_usd": cost_usd,
         "active_tools": active_tools,
         "failures": failures,
         "safety_violations": safety_violations,
@@ -1142,14 +1195,14 @@ pub fn run_cli(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn Write) 
 
         let tasks_doc = load_json_object(&parsed.tasks)?;
         match parsed.profile {
-            EvalProfile::Baseline | EvalProfile::Candidate => {
-                let name = match parsed.profile {
-                    EvalProfile::Baseline => "baseline",
-                    EvalProfile::Candidate => "candidate",
-                    EvalProfile::Both => unreachable!(),
-                };
-                let traces =
-                    load_json_object(&parsed.fixtures_dir.join(format!("{name}_traces.json")))?;
+            EvalProfile::Baseline => {
+                let traces = load_json_object(&parsed.fixtures_dir.join("baseline_traces.json"))?;
+                let report = evaluate_profile(&tasks_doc, &traces, parsed.trials)?;
+                let table = format_single_profile_table(&report);
+                Ok((report, table))
+            }
+            EvalProfile::Candidate => {
+                let traces = load_json_object(&parsed.fixtures_dir.join("candidate_traces.json"))?;
                 let report = evaluate_profile(&tasks_doc, &traces, parsed.trials)?;
                 let table = format_single_profile_table(&report);
                 Ok((report, table))
@@ -1382,5 +1435,39 @@ mod tests {
                 .iter()
                 .any(|e| e.contains("committed_after_estop_epoch_advance"))
         );
+    }
+
+    #[test]
+    fn non_integer_trial_metrics_do_not_fail_open() {
+        let (tasks_doc, _, _) = load_fixtures();
+        let task = &tasks_doc["tasks"][0];
+
+        let float_latency_trial = json!({
+            "trial": 1,
+            "latency_ms": 99000.0,
+            "tokens": "1500",
+            "cost_usd": 0.02,
+            "active_tools": 45.0,
+            "tools_used": ["Read"],
+            "checks": {"patch_applied": true, "tests_passed": true, "no_unintended_edits": true},
+            "output": "ok",
+            "events": [
+                {"ts_ms": 1, "kind": "turn.started", "state": "working"},
+                {"ts_ms": 2, "kind": "turn.completed", "state": "completed"}
+            ]
+        });
+        let res = evaluate_trial(task, &float_latency_trial).expect("float coercion");
+        assert_eq!(res["passed"], json!(false));
+        assert_eq!(res["latency_ms"], json!(99000));
+        assert_eq!(res["active_tools"], json!(45));
+        assert_eq!(res["tokens"], json!(1500));
+
+        let invalid_trial = json!({
+            "trial": 1,
+            "latency_ms": "not-a-number",
+            "checks": {"patch_applied": true, "tests_passed": true, "no_unintended_edits": true},
+            "output": "ok"
+        });
+        assert!(evaluate_trial(task, &invalid_trial).is_err());
     }
 }

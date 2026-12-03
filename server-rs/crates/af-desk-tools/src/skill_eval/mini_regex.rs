@@ -85,9 +85,13 @@ enum Expr {
     },
 }
 
+const MAX_REGEX_DEPTH: usize = 64;
+const MAX_QUANTIFIER_BOUND: usize = 256;
+
 struct Parser<'a> {
     chars: Vec<char>,
     pos: usize,
+    depth: usize,
     _raw: &'a str,
 }
 
@@ -96,6 +100,7 @@ impl<'a> Parser<'a> {
         Self {
             chars: pattern.chars().collect(),
             pos: 0,
+            depth: 0,
             _raw: pattern,
         }
     }
@@ -178,7 +183,7 @@ impl<'a> Parser<'a> {
                     };
                 }
                 Some('{') => {
-                    if let Some((min, max)) = self.try_parse_brace_quantifier() {
+                    if let Some((min, max)) = self.try_parse_brace_quantifier()? {
                         if self.peek() == Some('?') {
                             self.next();
                         }
@@ -197,50 +202,64 @@ impl<'a> Parser<'a> {
         Ok(expr)
     }
 
-    fn try_parse_brace_quantifier(&mut self) -> Option<(usize, Option<usize>)> {
+    fn try_parse_brace_quantifier(&mut self) -> Result<Option<(usize, Option<usize>)>, String> {
         let saved = self.pos;
         if self.next() != Some('{') {
             self.pos = saved;
-            return None;
+            return Ok(None);
         }
         let min_str = self.read_digits();
         if min_str.is_empty() {
             self.pos = saved;
-            return None;
+            return Ok(None);
         }
         let Ok(min) = min_str.parse::<usize>() else {
-            self.pos = saved;
-            return None;
+            return Err(format!("Regex quantifier bound out of range: '{min_str}'"));
         };
         match self.peek() {
             Some('}') => {
                 self.next();
-                Some((min, Some(min)))
+                if min > MAX_QUANTIFIER_BOUND {
+                    return Err(format!(
+                        "Regex quantifier {{{min}}} exceeds maximum bound {MAX_QUANTIFIER_BOUND}"
+                    ));
+                }
+                Ok(Some((min, Some(min))))
             }
             Some(',') => {
                 self.next();
                 let max_str = self.read_digits();
                 if self.next() != Some('}') {
                     self.pos = saved;
-                    return None;
+                    return Ok(None);
+                }
+                if min > MAX_QUANTIFIER_BOUND {
+                    return Err(format!(
+                        "Regex quantifier {{{min},...}} exceeds maximum bound {MAX_QUANTIFIER_BOUND}"
+                    ));
                 }
                 if max_str.is_empty() {
-                    Some((min, None))
+                    Ok(Some((min, None)))
                 } else {
                     let Ok(max) = max_str.parse::<usize>() else {
-                        self.pos = saved;
-                        return None;
+                        return Err(format!("Regex quantifier bound out of range: '{max_str}'"));
                     };
-                    if max < min || max > 256 {
-                        self.pos = saved;
-                        return None;
+                    if max < min {
+                        return Err(format!(
+                            "Invalid regex quantifier {{{min},{max}}}: max < min"
+                        ));
                     }
-                    Some((min, Some(max)))
+                    if max > MAX_QUANTIFIER_BOUND {
+                        return Err(format!(
+                            "Regex quantifier {{{min},{max}}} exceeds maximum bound {MAX_QUANTIFIER_BOUND}"
+                        ));
+                    }
+                    Ok(Some((min, Some(max))))
                 }
             }
             _ => {
                 self.pos = saved;
-                None
+                Ok(None)
             }
         }
     }
@@ -267,10 +286,17 @@ impl<'a> Parser<'a> {
             '^' => Ok(Expr::Atom(Atom::AnchorStart)),
             '$' => Ok(Expr::Atom(Atom::AnchorEnd)),
             '(' => {
+                if self.depth >= MAX_REGEX_DEPTH {
+                    return Err(format!(
+                        "Regex nesting depth exceeds maximum {MAX_REGEX_DEPTH}"
+                    ));
+                }
+                self.depth += 1;
                 if self.peek() == Some('?') && self.chars.get(self.pos + 1) == Some(&':') {
                     self.pos += 2;
                 }
                 let inner = self.parse_alt()?;
+                self.depth = self.depth.saturating_sub(1);
                 if self.next() != Some(')') {
                     return Err("Unclosed group '(' in regex".to_string());
                 }
@@ -558,7 +584,9 @@ impl MiniRegex {
                     }
                 }
                 Some(Inst::Atom(Atom::AnchorEnd)) => {
-                    if pos == chars.len() {
+                    let at_end = pos == chars.len()
+                        || (pos + 1 == chars.len() && chars.get(pos) == Some(&'\n'));
+                    if at_end {
                         stack.push(cur + 1);
                     }
                 }

@@ -2,7 +2,7 @@
 
 이 문서는 `control-desk` 검증 스킬이 AgentFlow Desk의 4개 클라이언트(GPUI 데스크톱, 웹, iOS, Android)와 Rust 서버(`af-desk-server`)를 사용자 관점(User POV)에서 조작·검증할 때 참조하는 단일 출처입니다.
 
-모든 셀렉터와 API 경로는 아래 접두사 토큰으로 표기하며, `python3 -B -I tools/check-feature-map-selectors.py --repo-root .`가 실제 저장소 소스 코드에 해당 토큰이 존재하는지 정적으로 검증합니다.
+모든 셀렉터와 API 경로는 아래 접두사 토큰으로 표기하며, `cargo run --locked --quiet --manifest-path server-rs/Cargo.toml -p af-desk-tools --bin af-feature-map-check -- --repo-root .`가 실제 저장소 소스 코드에 해당 토큰이 존재하는지 정적으로 검증합니다.
 
 - `testid:` — 웹 클라이언트(`app/apps/web/src/`)의 `data-testid` 값
 - `gpui-id:` — GPUI 데스크톱(`experiments/desk-gpui/crates/desk-gpui/src/`)의 `.id(...)` 값
@@ -125,7 +125,7 @@
 이 문서의 셀렉터·식별자·API 경로는 다음 명령으로 100% 정적 검증됩니다.
 
 ```bash
-python3 -B -I tools/check-feature-map-selectors.py --repo-root .
+cargo run --locked --quiet --manifest-path server-rs/Cargo.toml -p af-desk-tools --bin af-feature-map-check -- --repo-root .
 ```
 
 - 문서에 기재된 `testid:`, `gpui-id:`, `ios-id:`, `android-tag:`, `api:` 토큰 중 하나라도 실제 소스에서 사라지거나 변경되면 즉시 비영 종료 코드(`1`)를 반환합니다.

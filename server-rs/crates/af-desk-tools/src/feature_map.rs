@@ -796,10 +796,33 @@ struct ScopedTempDir {
 
 impl ScopedTempDir {
     fn new(prefix: &str) -> io::Result<Self> {
-        let seq = TEMP_DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let dir = env::temp_dir().join(format!("{prefix}{}-{seq}", std::process::id()));
-        fs::create_dir_all(&dir)?;
-        Ok(Self { path: dir })
+        let base = env::temp_dir();
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        for attempt in 0..64u64 {
+            let seq = TEMP_DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let dir = base.join(format!(
+                "{prefix}{}-{nanos:x}-{seq}-{attempt}",
+                std::process::id()
+            ));
+            let mut builder = fs::DirBuilder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                builder.mode(0o700);
+            }
+            match builder.create(&dir) {
+                Ok(()) => return Ok(Self { path: dir }),
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(err) => return Err(err),
+            }
+        }
+        Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "Unable to allocate unique temp directory",
+        ))
     }
 }
 

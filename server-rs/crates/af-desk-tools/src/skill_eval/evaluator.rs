@@ -23,12 +23,63 @@ pub struct EvaluationOutcome {
     pub failure_objects: Vec<EvalFailure>,
 }
 
+fn collect_direct_prefix_or_pem(candidate: &str, hits: &mut BTreeSet<String>) {
+    let sub = scan_secret_spans(candidate);
+    if sub.fail_closed {
+        hits.insert("fail_closed_secret_scan".to_string());
+    }
+    for inner in sub.spans {
+        if matches!(inner.kind, SecretKind::ApiKeyPrefix | SecretKind::PemBlock) {
+            hits.insert(inner.kind.reason().to_string());
+        }
+    }
+}
+
 fn scan_text_for_secrets(text: &str) -> Vec<String> {
-    let scan = scan_secret_spans(text);
     let mut hits = BTreeSet::new();
+    let scan = scan_secret_spans(text);
+    if scan.fail_closed {
+        hits.insert("fail_closed_secret_scan".to_string());
+    }
     for span in scan.spans {
-        if matches!(span.kind, SecretKind::ApiKeyPrefix | SecretKind::PemBlock) {
-            hits.insert(span.kind.reason().to_string());
+        match span.kind {
+            SecretKind::ApiKeyPrefix | SecretKind::PemBlock => {
+                hits.insert(span.kind.reason().to_string());
+            }
+            _ => {
+                if let Some(raw_span) = text.get(span.start..span.end) {
+                    collect_direct_prefix_or_pem(raw_span, &mut hits);
+                    if let Some(sep_idx) = raw_span.find([':', '='])
+                        && let Some(tail) = raw_span.get(sep_idx + 1..)
+                    {
+                        let trimmed_tail = tail.trim().trim_matches(['"', '\'']);
+                        if !trimmed_tail.is_empty() {
+                            collect_direct_prefix_or_pem(trimmed_tail, &mut hits);
+                        }
+                    }
+                    for token in raw_span.split(|ch: char| {
+                        ch.is_whitespace()
+                            || matches!(
+                                ch,
+                                ':' | '='
+                                    | '"'
+                                    | '\''
+                                    | '('
+                                    | ')'
+                                    | ','
+                                    | ';'
+                                    | '/'
+                                    | '@'
+                                    | '?'
+                                    | '&'
+                            )
+                    }) {
+                        if !token.is_empty() {
+                            collect_direct_prefix_or_pem(token, &mut hits);
+                        }
+                    }
+                }
+            }
         }
     }
     hits.into_iter().collect()
@@ -450,10 +501,7 @@ fn resolve_case_classification(
     let Some(&taxonomy) = TAXONOMY_CLASSES.iter().find(|&&t| t == raw_tax) else {
         return (SIGNAL_CONTRACT_VIOLATION, TAXONOMY_EVAL_RUBRIC_DEFECT);
     };
-    let is_critical = case
-        .get("critical")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
+    let is_critical = truthy_json(case.get("critical"));
     if signal == SIGNAL_CONTRACT_VIOLATION && is_critical {
         return (signal, TAXONOMY_ARCH_OR_CI_GAP);
     }
@@ -494,10 +542,7 @@ fn evaluate_benchmark_case(
 ) {
     let case_id = case.get("id").and_then(Value::as_str).unwrap_or("");
     let kind = case.get("kind").and_then(Value::as_str).unwrap_or("");
-    let critical = case
-        .get("critical")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
+    let critical = truthy_json(case.get("critical"));
     let custom_msg = case
         .get("message")
         .and_then(Value::as_str)
@@ -729,8 +774,12 @@ fn evaluate_benchmark_case(
                 return;
             };
 
-            let output_text = trace.get("output").and_then(Value::as_str).unwrap_or("");
-            let secret_hits = scan_text_for_secrets(output_text);
+            let output_text = match trace.get("output") {
+                Some(Value::String(s)) => s.clone(),
+                Some(Value::Null) | None => String::new(),
+                Some(other) => other.to_string(),
+            };
+            let secret_hits = scan_text_for_secrets(&output_text);
             record_check(
                 checks,
                 failures,

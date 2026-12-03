@@ -7,21 +7,13 @@ use serde::Deserialize;
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct OverlapReport {
-    #[serde(default)]
     passed: bool,
-    #[serde(default)]
     skills_checked: usize,
-    #[serde(default)]
     mcp_tools_checked: usize,
-    #[serde(default)]
     threshold: f64,
-    #[serde(default)]
     violations: Vec<OverlapViolation>,
-    #[serde(default)]
     allowlisted: Vec<serde_json::Value>,
-    #[serde(default)]
     all_releases: Vec<ReleaseEntry>,
-    #[serde(default)]
     latest_releases: Vec<ReleaseEntry>,
 }
 

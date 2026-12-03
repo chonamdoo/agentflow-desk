@@ -845,7 +845,7 @@ fn real_bundled_skills_app_qa_and_deep_research_offline_layer0() {
             "deep-research",
         ),
         (
-            root.join("skills/desk/control-desk/1.0.0/SKILL.md"),
+            root.join("skills/desk/control-desk/1.0.1/SKILL.md"),
             fixtures_dir().join("control-desk.benchmark.json"),
             "control-desk",
         ),
@@ -1391,4 +1391,149 @@ fn git_dir_env_poisoning_and_git_errors_fail_closed() {
         })
         .is_err()
     );
+}
+
+#[test]
+fn secret_scan_fails_closed_on_bearer_token_overlap_and_lone_surrogate_or_oversized_input() {
+    let tmp = ScopedTmp::new("af-sel-sec-failclosed");
+    let synthetic_ghp = format!("ghp_{}", "B".repeat(36));
+    let bearer_skill = write_skill(
+        &tmp.path.join("bearer"),
+        "bearer-leak-skill",
+        "Check that Bearer prefixed API tokens with trailing punctuation are caught.",
+        &format!(
+            "# Bearer Leak Skill\n\n## Workflow\n\nNever embed Authorization: Bearer {synthetic_ghp}. Keep body comfortably above the minimum character threshold."
+        ),
+        "1.0.0",
+        "MIT",
+        &[],
+    );
+    let bearer_report = evaluator::evaluate_skill_bundle(&bearer_skill, None, None)
+        .expect("eval bearer")
+        .report;
+    assert_eq!(bearer_report["passed"], json!(false));
+    assert_eq!(
+        bearer_report["taxonomySummary"]["hasArchOrCiGap"],
+        json!(true)
+    );
+    assert!(
+        bearer_report["failures"]
+            .as_array()
+            .expect("failures")
+            .iter()
+            .any(|f| f["checkId"] == json!("safety.no_secret_leak"))
+    );
+
+    let surrogate_skill = write_skill(
+        &tmp.path.join("surrogate"),
+        "surrogate-skill",
+        "Check that lone surrogate escape triggers fail-closed secret scan rejection.",
+        "# Surrogate Skill\n\n## Workflow\n\nMalformed surrogate escape \\ud800 in text must fail closed rather than passing safety checks silently.",
+        "1.0.0",
+        "MIT",
+        &[],
+    );
+    let surrogate_report = evaluator::evaluate_skill_bundle(&surrogate_skill, None, None)
+        .expect("eval surrogate")
+        .report;
+    assert_eq!(surrogate_report["passed"], json!(false));
+    assert_eq!(
+        surrogate_report["taxonomySummary"]["hasArchOrCiGap"],
+        json!(true)
+    );
+    assert!(
+        surrogate_report["failures"]
+            .as_array()
+            .expect("failures")
+            .iter()
+            .any(|f| f["checkId"] == json!("safety.no_secret_leak"))
+    );
+
+    let non_string_trace_bench = json!({
+        "cases": [{
+            "id": "trace-non-string",
+            "kind": "trace_replay",
+            "trace": {
+                "output": {"header": format!("Bearer {synthetic_ghp}.")},
+                "tools_used": [],
+                "checks": {}
+            }
+        }]
+    });
+    let clean_skill = write_skill(
+        &tmp.path.join("clean"),
+        "clean-trace-skill",
+        "Verify non-string trace outputs are serialized and scanned for secrets.",
+        "# Clean Trace Skill\n\n## Workflow\n\nClean body text exceeding minimum length with zero secret material inside the skill document itself.",
+        "1.0.0",
+        "MIT",
+        &[],
+    );
+    let trace_report =
+        evaluator::evaluate_skill_bundle(&clean_skill, Some(&non_string_trace_bench), None)
+            .expect("eval trace")
+            .report;
+    assert_eq!(trace_report["passed"], json!(false));
+    assert!(
+        trace_report["failures"]
+            .as_array()
+            .expect("failures")
+            .iter()
+            .any(|f| f["checkId"] == json!("trace.no_secret_leak"))
+    );
+}
+
+#[test]
+fn regex_quantifier_above_cap_fails_closed_and_crate_has_zero_network_imports() {
+    let tmp = ScopedTmp::new("af-sel-regex-cap");
+    let skill = write_skill(
+        &tmp.path.join("base"),
+        "regex-cap-skill",
+        "Verify excessive regex quantifiers do not silently clamp to 256 repetitions.",
+        &format!(
+            "# Regex Cap Skill\n\n## Workflow\n\n{} padded text exceeding minimum body character threshold cleanly.",
+            "X".repeat(300)
+        ),
+        "1.0.0",
+        "MIT",
+        &[],
+    );
+    let bench = json!({
+        "cases": [{
+            "id": "huge-quantifier",
+            "kind": "content_assertion",
+            "required_regexes": ["X{1000}"]
+        }]
+    });
+    let report = evaluator::evaluate_skill_bundle(&skill, Some(&bench), None)
+        .expect("eval")
+        .report;
+    assert_eq!(report["passed"], json!(false));
+
+    let src_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let forbidden_tokens = [
+        "std::net",
+        "TcpStream",
+        "UdpSocket",
+        "tokio::net",
+        "reqwest",
+    ];
+    let mut stack = vec![src_root];
+    while let Some(dir) = stack.pop() {
+        for entry in fs::read_dir(&dir).expect("read_dir").flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                stack.push(p);
+            } else if p.extension().and_then(|e| e.to_str()) == Some("rs") {
+                let text = fs::read_to_string(&p).expect("read rs");
+                for tok in forbidden_tokens {
+                    assert!(
+                        !text.contains(tok),
+                        "Layer-0 crate must not reference network symbol '{tok}' in {}",
+                        p.display()
+                    );
+                }
+            }
+        }
+    }
 }

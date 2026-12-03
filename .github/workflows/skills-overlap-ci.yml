@@ -81,9 +81,9 @@ jobs:
 
       - name: Run Clippy on af-skills-mcp, af-desk-tools, and dump-mcp-catalog
         run: |
-          cargo clippy --manifest-path server-rs/Cargo.toml -p af-skills-mcp --tests -- -D warnings
-          cargo clippy --manifest-path server-rs/Cargo.toml -p af-desk-tools --all-targets -- -D warnings
-          cargo clippy --manifest-path server-rs/Cargo.toml -p af-desk-server --bin dump-mcp-catalog -- -D warnings
+          cargo clippy --locked --manifest-path server-rs/Cargo.toml -p af-skills-mcp --tests -- -D warnings
+          cargo clippy --locked --manifest-path server-rs/Cargo.toml -p af-desk-tools --all-targets -- -D warnings
+          cargo clippy --locked --manifest-path server-rs/Cargo.toml -p af-desk-server --bin dump-mcp-catalog -- -D warnings
 
       - name: Run Skills & MCP Overlap CI Gate
         run: bash tools/check-skills-ci.sh --require-skillevaluator
