@@ -1,9 +1,12 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
 use af_desk_db::bot_policy::{ActionAmount, ActionClass, ActionTarget, TargetKind, ToolRoute};
+use af_desk_db::bot_skill_health::{
+    DEFAULT_HEALTH_WINDOW_DAYS, MAX_HEALTH_WINDOW_DAYS, MIN_HEALTH_WINDOW_DAYS,
+};
 use af_desk_db::history_paging::{parse_decimal_cursor, parse_history_page_limit};
 use af_desk_db::write::{new_uuid, now_millis, write_json_atomic};
 use af_desk_db::write_bots::{
@@ -1668,6 +1671,34 @@ async fn handle_room_card_commit(
     }
 }
 
+fn parse_health_summary_days(raw: Option<&str>) -> Result<u32, String> {
+    let Some(raw) = raw else {
+        return Ok(DEFAULT_HEALTH_WINDOW_DAYS);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("days must be an integer between 1 and 90".to_string());
+    }
+    let parsed = trimmed
+        .parse::<u32>()
+        .map_err(|_| "days must be an integer between 1 and 90".to_string())?;
+    if !(MIN_HEALTH_WINDOW_DAYS..=MAX_HEALTH_WINDOW_DAYS).contains(&parsed) {
+        return Err("days must be an integer between 1 and 90".to_string());
+    }
+    Ok(parsed)
+}
+
+fn load_reviewed_bundled_skill_ids() -> BTreeSet<String> {
+    match af_skill_bundle::registry::reviewed_releases() {
+        Ok(releases) => releases
+            .iter()
+            .filter(|release| !release.release.revoked)
+            .map(|release| release.id.clone())
+            .collect(),
+        Err(_) => BTreeSet::new(),
+    }
+}
+
 pub async fn handle(
     method: &Method,
     path: &str,
@@ -1733,6 +1764,33 @@ pub async fn handle(
     }
 
     match (method, sub) {
+        (&Method::GET, "/health-summary") => {
+            let days = match parse_health_summary_days(q.get("days").map(String::as_str)) {
+                Ok(days) => days,
+                Err(msg) => {
+                    return Some(ctx.err(StatusCode::BAD_REQUEST, "invalid_window_days", &msg));
+                }
+            };
+            let res = run_db(ctx.db, move |db| db.bot_skill_health_summary(days)).await;
+            return Some(match res {
+                Ok(mut report) => {
+                    let bundled = load_reviewed_bundled_skill_ids();
+                    report.bundled_skill_count = bundled.len();
+                    for skill in &mut report.skills {
+                        skill.bundled_present = bundled.contains(&skill.skill_id);
+                    }
+                    json_response_opts(StatusCode::OK, &report, ctx.csp_host, ctx.skip_csp)
+                }
+                Err(err) => db_error_response(err, &b1),
+            });
+        }
+        (_, "/health-summary") => {
+            return Some(ctx.err(
+                StatusCode::METHOD_NOT_ALLOWED,
+                "method_not_allowed",
+                "GET is required for /api/bots/health-summary",
+            ));
+        }
         (&Method::GET, "/status") => {
             let res = run_db(ctx.db, |db| {
                 let bots = db.list_bots()?;

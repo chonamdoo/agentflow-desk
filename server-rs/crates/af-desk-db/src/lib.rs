@@ -2,6 +2,7 @@
 
 pub mod bot_home_skills;
 pub mod bot_policy;
+pub mod bot_skill_health;
 pub mod bot_turn_context;
 pub mod doctor_probe;
 pub mod factory;
@@ -30,6 +31,12 @@ pub mod write_realtime;
 pub mod write_sessions;
 pub mod write_usage;
 
+pub use bot_skill_health::{
+    BOT_SKILL_HEALTH_SCHEMA_VERSION, BotHealthEntry, BotHealthStatus, BotSkillHealthSummary,
+    BotSkillHealthTotals, DEFAULT_HEALTH_WINDOW_DAYS, MAX_HEALTH_WINDOW_DAYS,
+    MIN_HEALTH_WINDOW_DAYS, SkillHealthEntry, clamp_health_window_days, classify_bot_health,
+    compute_cache_hit_ratio, load_bundled_skill_ids,
+};
 pub use doctor_probe::{DbProbeReport, DoctorStorageStats, DoctorTableCounts, probe_readonly};
 pub use factory::{
     FACTORY_AUTONOMY_MODES, is_factory_autonomy_mode, normalize_factory_autonomy_mode,
