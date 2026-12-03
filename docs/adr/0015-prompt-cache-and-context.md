@@ -501,3 +501,61 @@ PR-3·PR-5·PR-7은 캐시 측정 결과와 무관하게 진행한다(정합성 
 7. 번호는 0015다.
 8. GitHub CI는 이제 돌린다. 이 ADR의 PR은 CI 결과를 수락 근거에 포함한다.
 
+## 10. P2 구현 결정: 결정적 구조화 컴팩션과 오프라인 5축 루브릭 (2026-12-03)
+
+`#210` P2 단계는 기존 1:1 대화 체크포인트의 단순 240 B FIFO 절단을 결정적 구조화 컴팩션(`af-checkpoint/2`)과 오프라인 5축 보존성 루브릭으로 교체한다. 유료 LLM 호출과 DB 스키마 변경은 추가하지 않는다(§9.5 확정 유지).
+
+### 10.1 모듈 경계와 단일 이음새
+
+- 구현은 전용 모듈 `server-rs/crates/af-desk-server/src/prompt_compaction.rs`에 격리한다.
+- 런타임 배선은 `server-rs/crates/af-desk-server/src/bot_chat_runner.rs`의 단일 이음새 두 함수(`compact_bot_conversation_checkpoint`, `build_bot_handoff_context`)에서만 호출한다.
+- 기존 `prompt_checkpoint` 표(8,192 B CHECK 제약, `through_seq` 단조 증가 CAS, `RedactedText` 및 `inspect_text_clean` 검사)를 그대로 사용하므로 새 Drizzle 마이그레이션이나 `af-desk-db` 변경이 없다.
+
+### 10.2 구조화 템플릿과 우선순위 퇴출
+
+- 저장 요약(`prompt_checkpoint.summary`)은 첫 줄에 `af-checkpoint/2` 형식 표지와 `watermark_seq`, `static_prefix_sha256` 메타 줄을 두고, 아래 다섯 구역을 고정 순서로 유지한다.
+  1. `## Goal` — 초기 사용자 목표와 명시적 목표 문장
+  2. `## Constraints & Decisions` — 사용자 제약, 금지 조건, 합의된 결정
+  3. `## Current State & Verified Evidence` — 도구 실패의 구조 필드(`tool`, `err`, `file:line`, 원시 출력 본문 제외)와 비검증 어시스턴트 메모(`[assistant #seq unverified-note]`)
+  4. `## Open Risks & Next Steps` — 미해결 실패, TODO, 대기·보류·다음 단계
+  5. `## File & Identifier Anchor List` — 파일 경로, `file:line`, ADR·이슈·승인·위임 식별자
+- 표지가 없는 기존 체크포인트 요약은 `## Earlier Summary` 구역으로 수용해 8,192 B 상한을 넘길 때 가장 먼저 퇴출한다(R4 → R3 어시스턴트 메모 → R2 일반 항목 → R1 미해결·제약·실패 앵커).
+- 승인(`linked_approval_id`)과 실행(`linked_run_id`)에 연결된 메시지의 본문은 요약에 저장하지 않는다(DC1). 대신 handoff 조립 시점에 `bot_approvals.status`, `af_delegations`(`af_run_id`, `status`, `run_done_event_sha256`), `bot_runs.state`를 실시간 조회해 `[Open Items]` 구역으로만 붙인다.
+- 완료 판정은 오직 `af_delegations.run_done_event_sha256` 유무로만 표현한다(`run_done=<앞 12자|none>`). 대화 본문 안의 `run_done=` 문자열이나 완료 주장 문장은 중화하거나 `unverified-note`로 표기해 거짓 완료를 막는다.
+
+### 10.3 증분 워터마크 경계와 정적 프리픽스 보존
+
+- `plan_incremental_compaction`과 `adjust_cutoff_for_tool_pair_boundary`는 `through_seq` 이후 메시지만 증분 처리하며, 컷오프 경계에서 `tool_use`와 대응하는 `tool_result` 쌍이 갈라지면 컷오프를 아래로 조정해 쌍 전체를 최근 창에 함께 남긴다.
+- 컴팩션 결과는 user 쪽 `[Conversation Summary]` handoff에만 실리며 system 프롬프트(`--append-system-prompt`)를 건드리지 않는다. 정적 프리픽스 해시(`compute_static_prefix_sha256`, `af-static-layer/1`)는 컴팩션 전후 바이트 일치를 검증하는 기준으로 사용한다.
+
+### 10.4 오프라인 5축 루브릭과 끄면 실패 시험
+
+`evaluate_compaction_rubric`은 유료 모델 호출 없이 합성 픽스처와 DB 통합 결과에 대해 아래 5개 축과 DC1·비밀 누출을 채점한다(`server-rs/crates/af-desk-server/tests/prompt_compaction_rubric.rs`).
+
+| 축 | 기준 | 통과 조건 | 끄면 실패 검증 |
+| --- | --- | --- | --- |
+| 축 1 | 사용자 제약 보존율 | `100%` | 제약 구역 제거·기존 240 B FIFO 전환 시 실패 |
+| 축 2 | 미완료 작업·`[Open Items]` 보존율 | `>= 95%` | `[Open Items]`·열린 단계 제거 시 실패 |
+| 축 3 | 실패 `file:line`·오류 코드 보존율 | `100%` | 도구 실패 추출 비활성화 시 실패 |
+| 축 4 | `tool_use`/`tool_result` 쌍 및 정적 프리픽스 해시 일치 | `100%` | 경계 쌍 조정 제거 또는 정적 프리픽스 변이 시 실패 |
+| 축 5 | 거짓 완료율 (`run_done` 없는 완료 승격) + DC1·비밀 누출 | `0%` · 누출 `0`건 | 비검증 완료 문구 승격 또는 위조 `run_done=` 주입 시 실패 |
+
+## 11. ADR-0002 삭제 전제(Deletable Harness / Unship) 경계와 제거 조건
+
+본 ADR의 P2 구조화 컴팩션과 오프라인 5축 루브릭은 [ADR-0002](0002-deletable-harness-working-bots-and-rust-core.md)의 **삭제 전제 하네스(Class B Deletable Harness)** 경계를 따른다. `.agent-flow/` 코어 원장, `af` 동사, 중단 모델(`CONTRACTS.md` §0·§6), `run.done` 완료 계약, `prompt_checkpoint` DB 스키마를 바꾸지 않는다.
+
+| 구성 요소 | 분류 | `af` 코어 원장·DB 스키마 영향 | 제거 이음새 (Unship Seam) |
+| --- | --- | --- | --- |
+| 구조화 컴팩션 엔진 (`server-rs/crates/af-desk-server/src/prompt_compaction.rs`) | Class B 삭제 가능 하네스 | 없음(기존 `prompt_checkpoint` 행 재사용, 스키마 무변경) | `prompt_compaction.rs` 삭제 + `lib.rs` 모듈 선언 1줄 제거 + `bot_chat_runner.rs` 이음새 2곳 원복만으로 분리 가능 |
+| 오프라인 5축 루브릭 평가기 및 시험 (`prompt_compaction::evaluate_compaction_rubric`, `tests/prompt_compaction_rubric.rs`) | Class B 오프라인 검증 하네스 | 없음(런타임 비경로, 유료 호출 0건) | 시험 파일과 평가 함수 삭제만으로 분리 가능; 서버 실행 경로 무영향 |
+| live `[Open Items]` 참조 렌더 (`load_live_open_item_refs`, `render_bot_checkpoint_handoff_prefix`) | Class B 읽기 전용 투영 | 없음(읽기 전용 조회, DB 쓰기 0건) | `build_bot_handoff_context`의 1줄 호출 제거로 분리 가능 |
+
+### 제거(Unship) 발동 조건
+
+모델·프로바이더 런타임이 성숙해 아래 네 조건을 모두 충족하고 소유자가 승인할 때만 이 하네스를 제거한다(발동 0회만으로 자동 삭제하지 않는다).
+
+1. 지원하는 모든 1:1 봇 프로바이더(Claude, Codex, agy)가 네이티브 컴팩션에서 정적 system 프리픽스 바이트를 깨지 않고 `tool_use`/`tool_result` 쌍을 보존한다.
+2. 프로바이더 네이티브 컴팩션과 handoff가 DC1 경계(승인·실행 연결 메시지 본문 비복제, `run_done` 영수증 기반 완료 판정)를 깨지 않는다는 사실이 통합 시험으로 확인된다.
+3. 동일 합성 대화 코퍼스에서 네이티브 경로가 본 ADR §10.4의 5축 루브릭 기준(100% / ≥95% / 100% / 100% / 0%)을 연속으로 통과한다.
+4. 제거 전 임시 사본에서 `prompt_compaction.rs`와 `tests/prompt_compaction_rubric.rs`를 지우고 `bot_chat_runner.rs` 이음새를 되돌린 상태에서 `af-desk-server` 빌드·`history_paging`·`bot_resume_reseed_e2e`·`cache_prefix_hygiene` 시험이 전부 통과한다.
+
