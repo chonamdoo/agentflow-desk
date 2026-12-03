@@ -137,7 +137,7 @@ command = [".agent-flow/checks/rust-module-graph.sh"]
 timeout_sec = 30
 graph_policy = "layer_deny"
 from_modules = ["desk_gpui::theme", "desk_gpui::ui_components", "desk_gpui::ui_components::*"]
-deny_targets = ["desk_gpui::backend", "desk_gpui::server_host", "desk_gpui::remote_attach", "desk_gpui::chat_transport"]
+deny_targets = ["desk_gpui::backend", "desk_gpui::backend::*", "desk_gpui::server_host", "desk_gpui::server_host::*", "desk_gpui::remote_attach", "desk_gpui::remote_attach::*", "desk_gpui::chat_transport", "desk_gpui::chat_transport::*"]
 transitive = true
 origin = "issue-194"
 

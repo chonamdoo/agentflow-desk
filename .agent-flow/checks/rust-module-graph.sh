@@ -24,23 +24,24 @@ LEX_INTEREST_RE = re.compile(
     r"//|/\*|(?:(?<![A-Za-z0-9_])[bc])?r#*(?=\")|(?:(?<![A-Za-z0-9_])[bc])?\"|'"
 )
 USE_STMT_RE = re.compile(
-    r'(?:pub(?:\s*\([^)]*\))?\s+)?use\s+([^;]+);',
+    r'(?<![A-Za-z0-9_#.])(?<!::)(?:pub(?:\s*\([^)]*\))?\s+)?\buse\s+([^;]+);',
     re.DOTALL,
 )
 MOD_DECL_RE = re.compile(
-    r'\bmod\s+([A-Za-z_][A-Za-z0-9_]*)\s*;',
+    r'(?<![A-Za-z0-9_#.])(?<!::)(?:pub(?:\s*\([^)]*\))?\s+)?\bmod\s+([A-Za-z_][A-Za-z0-9_]*)\s*;',
 )
 INLINE_MOD_START_RE = re.compile(
-    r'(?:pub(?:\s*\([^)]*\))?\s+)?\bmod\s+([A-Za-z_][A-Za-z0-9_]*)\s*\{'
+    r'(?<![A-Za-z0-9_#.])(?<!::)(?:pub(?:\s*\([^)]*\))?\s+)?\bmod\s+([A-Za-z_][A-Za-z0-9_]*)\s*\{'
 )
 INLINE_PATH_RE = re.compile(
-    r'(?<![A-Za-z0-9_:])(?:::)?(crate|super|self|[a-z][a-z0-9_]*)(?:::[A-Za-z_][A-Za-z0-9_]*)+'
+    r'(?<![A-Za-z0-9_:])(::)?(crate|super|self|[a-z][a-z0-9_]*)(?:::[A-Za-z_][A-Za-z0-9_]*)+'
 )
 CFG_TEST_MOD_RE = re.compile(r"mod\s+[A-Za-z_][A-Za-z0-9_]*\s*")
 CFG_TEST_USE_RE = re.compile(r"use\b")
 CFG_TEST_FN_RE = re.compile(r"(?:async\s+|const\s+|unsafe\s+)*fn\b")
 WS_RE = re.compile(r"\s+")
 AS_KW_RE = re.compile(r"\bas\b")
+IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
 
 def is_ident_char(ch: str) -> bool:
@@ -179,7 +180,14 @@ def find_attr_end(clean: str, hash_pos: int) -> Optional[int]:
 
 
 def is_cfg_test_attr(attr_text: str) -> bool:
-    return WS_RE.sub("", attr_text) == "#[cfg(test)]"
+    compact = WS_RE.sub("", attr_text)
+    if compact == "#[cfg(test)]":
+        return True
+    if compact.startswith("#[cfg(all(") and compact.endswith("))]"):
+        inner = compact[len("#[cfg(all("):-3]
+        parts = [p.strip() for p in inner.split(",")]
+        return "test" in parts
+    return False
 
 
 def mask_span(chars: List[str], start: int, end: int) -> None:
@@ -331,11 +339,16 @@ def split_top_level_commas(text: str) -> List[str]:
     return parts
 
 
-def expand_use_tree(tree: str, prefix: List[str]) -> List[List[str]]:
+def expand_use_tree(
+    tree: str,
+    prefix: List[str],
+    is_abs: bool = False,
+) -> List[Tuple[List[str], bool, Optional[str]]]:
     s = tree.strip()
     if not s:
         return []
-    if s.startswith("::"):
+    if not prefix and s.startswith("::"):
+        is_abs = True
         s = s[2:].strip()
     brace_idx = s.find("{")
     if brace_idx != -1 and s.endswith("}"):
@@ -344,24 +357,39 @@ def expand_use_tree(tree: str, prefix: List[str]) -> List[List[str]]:
             head = head[:-2].strip()
         head_segs = [seg.strip() for seg in head.split("::") if seg.strip()] if head else []
         inner = s[brace_idx + 1:-1]
-        out: List[List[str]] = []
+        out: List[Tuple[List[str], bool, Optional[str]]] = []
         for item in split_top_level_commas(inner):
-            out.extend(expand_use_tree(item, prefix + head_segs))
+            out.extend(expand_use_tree(item, prefix + head_segs, is_abs))
         return out
+    alias: Optional[str] = None
     as_idx = AS_KW_RE.search(s)
     if as_idx is not None:
+        raw_alias = s[as_idx.end():].strip()
+        if IDENT_RE.match(raw_alias) and raw_alias != "_":
+            alias = raw_alias
         s = s[:as_idx.start()].strip()
     segs = [seg.strip() for seg in s.split("::") if seg.strip()]
     if not segs:
         return []
     if segs == ["self"]:
-        return [list(prefix)] if prefix else []
-    if segs[-1] == "*":
+        if not prefix:
+            return []
+        bound = alias if alias is not None else prefix[-1]
+        return [(list(prefix), is_abs, bound if IDENT_RE.match(bound) else None)]
+    is_glob = segs[-1] == "*"
+    if is_glob:
         segs = segs[:-1]
     full = prefix + segs
     if not full:
         return []
-    return [full]
+    if is_glob:
+        bound_name = None
+    elif alias is not None:
+        bound_name = alias
+    else:
+        cand = full[-1]
+        bound_name = cand if IDENT_RE.match(cand) else None
+    return [(full, is_abs, bound_name)]
 
 
 def build_line_starts(text: str) -> List[int]:
@@ -448,44 +476,90 @@ def module_segments_for_file(crate_ident: str, src_dir: Path, rs_file: Path) -> 
     return [crate_ident] + parts[:-1] + [stem]
 
 
-def resolve_target_node(
+def lookup_alias(
+    head: str,
+    eff_mod: List[str],
+    local_aliases: Dict[Tuple[str, ...], Dict[str, List[str]]],
+) -> Optional[List[str]]:
+    scope_aliases = local_aliases.get(tuple(eff_mod))
+    if scope_aliases is not None and head in scope_aliases:
+        return scope_aliases[head]
+    return None
+
+
+def resolve_path_segments(
     segs: List[str],
+    is_abs: bool,
     cur_mod: List[str],
     crate_ident: str,
     known_crates: Set[str],
     known_modules: Set[str],
-) -> Optional[str]:
+    declared_mods: Dict[Tuple[str, ...], Set[str]],
+    local_aliases: Dict[Tuple[str, ...], Dict[str, List[str]]],
+) -> Optional[List[str]]:
     if not segs:
         return None
     head = segs[0]
     if head == "crate":
-        resolved = [crate_ident] + segs[1:]
-    elif head == "self":
-        resolved = list(cur_mod) + segs[1:]
-    elif head == "super":
+        return [crate_ident] + segs[1:]
+    if head == "self":
+        return list(cur_mod) + segs[1:]
+    if head == "super":
         base = list(cur_mod)
         idx = 0
         while idx < len(segs) and segs[idx] == "super":
             if len(base) > 1:
                 base.pop()
             idx += 1
-        resolved = base + segs[idx:]
-    elif head in known_crates or head.startswith(WS_CRATE_PREFIXES):
-        resolved = list(segs)
-    else:
-        return None
+        return base + segs[idx:]
 
+    if not is_abs:
+        scope_key = tuple(cur_mod)
+        local_children = declared_mods.get(scope_key)
+        if (local_children is not None and head in local_children) or (
+            "::".join(cur_mod + [head]) in known_modules
+        ):
+            return list(cur_mod) + segs
+        aliased = lookup_alias(head, cur_mod, local_aliases)
+        if aliased is not None:
+            return list(aliased) + segs[1:]
+
+    if head in known_crates or head.startswith(WS_CRATE_PREFIXES):
+        return list(segs)
+    return None
+
+
+def resolve_target_node(
+    segs: List[str],
+    is_abs: bool,
+    cur_mod: List[str],
+    crate_ident: str,
+    known_crates: Set[str],
+    known_modules: Set[str],
+    declared_mods: Dict[Tuple[str, ...], Set[str]],
+    local_aliases: Dict[Tuple[str, ...], Dict[str, List[str]]],
+) -> Tuple[Optional[str], Optional[List[str]]]:
+    resolved = resolve_path_segments(
+        segs,
+        is_abs,
+        cur_mod,
+        crate_ident,
+        known_crates,
+        known_modules,
+        declared_mods,
+        local_aliases,
+    )
     if not resolved:
-        return None
+        return (None, None)
 
     for end in range(len(resolved), 0, -1):
         cand = "::".join(resolved[:end])
         if cand in known_modules:
-            return cand
+            return (cand, resolved)
 
     if resolved[0] in known_crates or resolved[0].startswith(WS_CRATE_PREFIXES):
-        return resolved[0]
-    return None
+        return (resolved[0], resolved)
+    return (None, resolved)
 
 
 def parse_cargo_dependencies(
@@ -510,6 +584,18 @@ def parse_cargo_dependencies(
         if sec is not None:
             sec_name = sec.group(1).strip()
             in_deps = sec_name == "dependencies" or sec_name.endswith(".dependencies")
+            table_dep: Optional[str] = None
+            if sec_name.startswith("dependencies."):
+                table_dep = sec_name[len("dependencies."):].split(".", 1)[0].strip()
+            elif ".dependencies." in sec_name:
+                table_dep = sec_name.split(".dependencies.", 1)[1].split(".", 1)[0].strip()
+            if table_dep:
+                dep_ident = normalize_crate_ident(table_dep.strip('"').strip("'"))
+                if dep_ident != crate_ident and (
+                    dep_ident in known_crates or dep_ident.startswith(WS_CRATE_PREFIXES)
+                ):
+                    nodes.add(dep_ident)
+                    edges.add((crate_ident, dep_ident, rel_file, idx))
             continue
         if not in_deps:
             continue
@@ -574,24 +660,36 @@ def build_graph(target_dir: Path, extra_roots: List[str]) -> Dict[str, object]:
         line_starts = build_line_starts(prod)
         inline_spans = find_inline_mod_spans(prod)
 
+        declared_mods: Dict[Tuple[str, ...], Set[str]] = {}
         for mod_match in MOD_DECL_RE.finditer(prod):
             child_name = mod_match.group(1)
             eff = effective_module_at(mod_segs, inline_spans, mod_match.start())
+            declared_mods.setdefault(tuple(eff), set()).add(child_name)
             nodes.add("::".join(eff + [child_name]))
+        for start_pos, _, mod_name in inline_spans:
+            parent_eff = effective_module_at(mod_segs, inline_spans, start_pos)
+            declared_mods.setdefault(tuple(parent_eff), set()).add(mod_name)
+            nodes.add("::".join(parent_eff + [mod_name]))
 
+        local_aliases: Dict[Tuple[str, ...], Dict[str, List[str]]] = {}
         masked_chars = list(prod)
         for use_match in USE_STMT_RE.finditer(prod):
             stmt_line = line_number_at(line_starts, use_match.start())
             eff = effective_module_at(mod_segs, inline_spans, use_match.start())
             tree_text = use_match.group(1)
-            for expanded in expand_use_tree(tree_text, []):
-                target = resolve_target_node(
+            for expanded, is_abs, bound_name in expand_use_tree(tree_text, []):
+                target, resolved = resolve_target_node(
                     expanded,
+                    is_abs,
                     eff,
                     crate_ident,
                     known_crates,
                     nodes,
+                    declared_mods,
+                    local_aliases,
                 )
+                if bound_name is not None and resolved is not None:
+                    local_aliases.setdefault(tuple(eff), {})[bound_name] = resolved
                 if target is not None and target != from_node:
                     nodes.add(target)
                     edges.add((from_node, target, rel_file, stmt_line))
@@ -599,15 +697,19 @@ def build_graph(target_dir: Path, extra_roots: List[str]) -> Dict[str, object]:
 
         non_use = "".join(masked_chars)
         for path_match in INLINE_PATH_RE.finditer(non_use):
-            raw_path = path_match.group(0).lstrip(":")
-            segs = [seg for seg in raw_path.split("::") if seg]
+            raw_path = path_match.group(0)
+            is_abs = raw_path.startswith("::")
+            segs = [seg for seg in raw_path.lstrip(":").split("::") if seg]
             eff = effective_module_at(mod_segs, inline_spans, path_match.start())
-            target = resolve_target_node(
+            target, _ = resolve_target_node(
                 segs,
+                is_abs,
                 eff,
                 crate_ident,
                 known_crates,
                 nodes,
+                declared_mods,
+                local_aliases,
             )
             if target is not None and target != from_node:
                 nodes.add(target)
