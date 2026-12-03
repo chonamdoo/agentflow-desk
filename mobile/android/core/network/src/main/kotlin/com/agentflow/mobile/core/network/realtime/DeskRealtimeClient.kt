@@ -125,12 +125,49 @@ object DeskRealtimeEventParser {
                 timestampEpochMs = timestampMs,
             )
 
-            "agent.turn.completed", "agent.turn.failed", "agent.turn.cancelled" -> DeskRealtimeEvent.AgentTurnTerminal(
-                sessionId = payload.optionalString("sessionId") ?: envelopeSessionId.orEmpty(),
-                turnId = payload.optionalString("turnId").orEmpty(),
-                status = type.substringAfterLast('.'),
-                timestampEpochMs = timestampMs,
-            )
+            "agent.turn.completed", "agent.turn.failed", "agent.turn.cancelled" -> {
+                val turnObj = payload["turn"] as? JsonObject
+                DeskRealtimeEvent.AgentTurnTerminal(
+                    sessionId = payload.optionalString("sessionId")
+                        ?: turnObj?.optionalString("sessionId")
+                        ?: envelopeSessionId.orEmpty(),
+                    turnId = payload.optionalString("turnId")
+                        ?: turnObj?.optionalString("id").orEmpty(),
+                    status = type.substringAfterLast('.'),
+                    timestampEpochMs = timestampMs,
+                )
+            }
+
+            "agent.item.completed" -> {
+                val itemObj = payload["item"] as? JsonObject
+                val kind = itemObj?.optionalString("kind")?.lowercase().orEmpty()
+                val sessionId = payload.optionalString("sessionId") ?: envelopeSessionId.orEmpty()
+                if (sessionId.isEmpty() || kind !in setOf("assistant_message", "agent_message", "user_message", "error")) {
+                    null
+                } else {
+                    DeskRealtimeEvent.SessionUpdated(
+                        sessionId = sessionId,
+                        status = null,
+                        timestampEpochMs = timestampMs,
+                    )
+                }
+            }
+
+            "session.updated" -> {
+                val sessionObj = payload["session"] as? JsonObject
+                val sessionId = sessionObj?.optionalString("id")
+                    ?: payload.optionalString("sessionId")
+                    ?: envelopeSessionId.orEmpty()
+                if (sessionId.isEmpty()) {
+                    null
+                } else {
+                    DeskRealtimeEvent.SessionUpdated(
+                        sessionId = sessionId,
+                        status = sessionObj?.optionalString("status") ?: payload.optionalString("status"),
+                        timestampEpochMs = timestampMs,
+                    )
+                }
+            }
 
             "bot.chat.progress" -> DeskRealtimeEvent.BotChatProgress(
                 botId = payload.optionalString("botId").orEmpty(),

@@ -269,6 +269,12 @@ interface AgentFlowApiService {
         @Body request: SendMessageRequestDto,
     ): Response<SendMessageResponseDto>
 
+    @POST("/api/sessions/{id}/interrupt")
+    suspend fun interruptSession(
+        @Path("id") sessionId: String,
+        @Body body: EmptyJsonBodyDto = EmptyJsonBodyDto(),
+    ): Response<SendMessageResponseDto>
+
     @GET("/api/orchestration/orchestrator")
     suspend fun getOrchestratorSession(): Response<OrchestratorSessionResponseDto>
 

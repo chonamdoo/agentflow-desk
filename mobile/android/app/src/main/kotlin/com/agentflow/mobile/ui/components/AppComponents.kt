@@ -88,6 +88,7 @@ fun ChatScreenList(
     modifier: Modifier = Modifier,
     spacing: Dp = 12.dp,
     bottomPadding: Dp = 24.dp,
+    scrollToLatestSignal: Int = 0,
     content: LazyListScope.() -> Unit,
 ) {
     val tokens = AgentFlowTokens.colors
@@ -108,6 +109,14 @@ fun ChatScreenList(
                 if (consumed.y < 0f || available.y < 0f) follow.onScrollTowardEnd(!state.canScrollForward)
                 return Offset.Zero
             }
+        }
+    }
+    LaunchedEffect(conversationKey, scrollToLatestSignal) {
+        if (scrollToLatestSignal <= 0) return@LaunchedEffect
+        follow.requestFollow()
+        val last = state.layoutInfo.totalItemsCount - 1
+        if (last >= 0) {
+            state.scrollToItem(last)
         }
     }
     LaunchedEffect(conversationKey, hasMessages, follow.followLatest) {

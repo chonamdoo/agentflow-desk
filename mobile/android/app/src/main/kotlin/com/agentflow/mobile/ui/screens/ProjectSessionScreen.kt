@@ -19,17 +19,12 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
-import androidx.lifecycle.Lifecycle
-import androidx.lifecycle.LifecycleEventObserver
-import androidx.lifecycle.compose.LocalLifecycleOwner
 import kotlinx.coroutines.delay
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -47,6 +42,7 @@ import com.agentflow.mobile.core.designsystem.components.NoticeBox
 import com.agentflow.mobile.core.designsystem.components.NoticeTone
 import com.agentflow.mobile.core.designsystem.components.PrimaryActionButton
 import com.agentflow.mobile.core.designsystem.components.ScreenTitle
+import com.agentflow.mobile.core.designsystem.components.SecondaryActionButton
 import com.agentflow.mobile.core.designsystem.components.StatusPill
 import com.agentflow.mobile.core.designsystem.components.innerTopHighlight
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
@@ -75,6 +71,7 @@ fun ProjectSessionScreen(
     onRemoveAttachment: (String) -> Unit = {},
     onAttachmentError: (String) -> Unit = {},
     onSendMessage: () -> Unit,
+    onInterrupt: () -> Unit = {},
     onLoadModels: suspend (String) -> Result<List<ChatModelOption>>,
     onSelectModel: (ChatModelOption?) -> Unit,
     onRetry: () -> Unit,
@@ -83,23 +80,6 @@ fun ProjectSessionScreen(
 ) {
     val tokens = AgentFlowTokens.colors
     val session = state.session
-    val lifecycleOwner = LocalLifecycleOwner.current
-    val currentOnRetry by rememberUpdatedState(onRetry)
-    DisposableEffect(lifecycleOwner, state.sessionId) {
-        var sawStop = false
-        val observer = LifecycleEventObserver { _, event ->
-            when (event) {
-                Lifecycle.Event.ON_STOP -> sawStop = true
-                Lifecycle.Event.ON_RESUME -> if (sawStop) {
-                    sawStop = false
-                    currentOnRetry()
-                }
-                else -> Unit
-            }
-        }
-        lifecycleOwner.lifecycle.addObserver(observer)
-        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
-    }
     val canSendRole = MobileScope.isMobileOwner(scope) &&
         !estopActive &&
         hostMode != HostMode.QUARANTINE &&
@@ -114,6 +94,7 @@ fun ProjectSessionScreen(
         ChatScreenList(
             conversationKey = state.sessionId,
             hasMessages = state.messages.isNotEmpty(),
+            scrollToLatestSignal = state.scrollToLatestSignal,
             modifier = Modifier.weight(1f),
         ) {
             item {
@@ -208,13 +189,20 @@ fun ProjectSessionScreen(
                 val isTurnActive = session?.isActiveTurn == true || !state.liveProgressLabel.isNullOrBlank()
                 if (isTurnActive) {
                     item(key = "active-turn-indicator") {
-                        var elapsedSeconds by remember(state.sessionId, state.messages.size) { mutableLongStateOf(0L) }
-                        LaunchedEffect(state.sessionId, state.messages.size, isTurnActive) {
+                        val fallbackStartMs = remember(state.sessionId, state.messages.size) {
+                            System.currentTimeMillis()
+                        }
+                        val turnStartMs = state.turnStartedAtEpochMs ?: fallbackStartMs
+                        var nowMs by remember(state.sessionId, turnStartMs) {
+                            mutableLongStateOf(System.currentTimeMillis())
+                        }
+                        LaunchedEffect(state.sessionId, turnStartMs, isTurnActive) {
                             while (true) {
+                                nowMs = System.currentTimeMillis()
                                 delay(1_000L)
-                                elapsedSeconds += 1L
                             }
                         }
+                        val elapsedSeconds = ((nowMs - turnStartMs) / 1_000L).coerceAtLeast(0L)
                         val baseLabel = state.liveProgressLabel?.takeIf { it.isNotBlank() } ?: "응답을 생성하고 있습니다…"
                         val elapsedText = when {
                             elapsedSeconds <= 0L -> ""
@@ -235,6 +223,14 @@ fun ProjectSessionScreen(
                                     text = "$baseLabel$elapsedText",
                                     style = MaterialTheme.typography.bodyMedium,
                                     color = tokens.fg2,
+                                )
+                            }
+                            if (canSendRole) {
+                                SecondaryActionButton(
+                                    label = if (state.isInterrupting) "중단 중…" else "실행 중단",
+                                    onClick = onInterrupt,
+                                    enabled = !state.isInterrupting,
+                                    modifier = Modifier.fillMaxWidth(),
                                 )
                             }
                         }

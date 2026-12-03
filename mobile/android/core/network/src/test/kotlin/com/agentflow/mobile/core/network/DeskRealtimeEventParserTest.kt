@@ -532,4 +532,73 @@ class DeskRealtimeEventParserTest {
             assertEquals("retention_gap", (collected[3] as DeskRealtimeEvent.Reconnected).reason)
         }
     }
+
+    @Test
+    fun parsesSessionUpdatedAgentItemCompletedAndNestedTurnIdOnAgentTurnCompleted() {
+        val raw = """
+            {
+              "type": "events",
+              "events": [
+                {
+                  "seq": 922,
+                  "sessionId": "ff9e4068-5639-4b2b-91d9-12c9cad17a65",
+                  "type": "agent.item.completed",
+                  "ts": "2026-12-03T11:49:41.265305Z",
+                  "payload": {
+                    "sessionId": "ff9e4068-5639-4b2b-91d9-12c9cad17a65",
+                    "item": {
+                      "id": "4628b85a-1c3d-417e-a422-902c72c2bdf2",
+                      "kind": "assistant_message",
+                      "status": "completed",
+                      "text": "완료",
+                      "fileEvidence": { "files": [], "truncated": false }
+                    }
+                  }
+                },
+                {
+                  "seq": 923,
+                  "sessionId": "ff9e4068-5639-4b2b-91d9-12c9cad17a65",
+                  "type": "agent.turn.completed",
+                  "ts": "2026-12-03T11:49:41.265342Z",
+                  "payload": {
+                    "sessionId": "ff9e4068-5639-4b2b-91d9-12c9cad17a65",
+                    "turn": {
+                      "id": "72e5c2a4-f419-496c-8d53-ae80babd4c03",
+                      "status": "completed"
+                    }
+                  }
+                },
+                {
+                  "seq": 924,
+                  "sessionId": "ff9e4068-5639-4b2b-91d9-12c9cad17a65",
+                  "type": "session.updated",
+                  "ts": "2026-12-03T11:49:41.265371Z",
+                  "payload": {
+                    "session": {
+                      "id": "ff9e4068-5639-4b2b-91d9-12c9cad17a65",
+                      "status": "idle"
+                    }
+                  }
+                }
+              ]
+            }
+        """.trimIndent()
+
+        val events = DeskRealtimeEventParser.parseFrame(raw, fallbackNowMs = 100L)
+        assertEquals(3, events.size)
+
+        val itemCompleted = events[0] as DeskRealtimeEvent.SessionUpdated
+        assertEquals("ff9e4068-5639-4b2b-91d9-12c9cad17a65", itemCompleted.sessionId)
+        assertEquals(null, itemCompleted.status)
+
+        val turnCompleted = events[1] as DeskRealtimeEvent.AgentTurnTerminal
+        assertEquals("ff9e4068-5639-4b2b-91d9-12c9cad17a65", turnCompleted.sessionId)
+        assertEquals("72e5c2a4-f419-496c-8d53-ae80babd4c03", turnCompleted.turnId)
+        assertEquals("completed", turnCompleted.status)
+
+        val sessionUpdated = events[2] as DeskRealtimeEvent.SessionUpdated
+        assertEquals("ff9e4068-5639-4b2b-91d9-12c9cad17a65", sessionUpdated.sessionId)
+        assertEquals("idle", sessionUpdated.status)
+        assertTrue(sessionUpdated.isTerminal)
+    }
 }

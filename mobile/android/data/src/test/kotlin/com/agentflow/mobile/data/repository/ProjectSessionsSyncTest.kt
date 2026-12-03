@@ -455,6 +455,119 @@ class ProjectSessionsSyncTest {
         assertEquals(CardState.PR_OPEN, mappedProjects.single().sessions.single().linkedCardState)
     }
 
+    @Test
+    fun mapsLivePosition32And33WithFileEvidenceAndSurvivesMalformedItemFields() = runTest {
+        val rawDetail = """
+            {
+              "session": {
+                "id": "ff9e4068-5639-4b2b-91d9-12c9cad17a65",
+                "projectId": "299774561c21",
+                "title": "하잉",
+                "status": "idle",
+                "role": "pm",
+                "provider": "claude",
+                "model": "claude-opus-5-5",
+                "updatedAt": "2026-12-03T11:49:41.265127+00:00"
+              },
+              "items": [
+                {
+                  "sessionId": "ff9e4068-5639-4b2b-91d9-12c9cad17a65",
+                  "threadId": "9b6e4b37-7d12-49cc-afab-f8a5046990ef",
+                  "turnId": "2da0367c-ec44-4913-9bfd-04f08a111df4",
+                  "position": 31,
+                  "item": {
+                    "id": "795ac61c-46d9-4c10-8350-7af7b6aaa9e1",
+                    "kind": "error",
+                    "status": "failed",
+                    "error": { "code": "turn_timeout", "message": "Turn timed out after 600s", "recoverable": true },
+                    "fileEvidence": { "files": [{ "action": "read", "path": "/tmp/a.tsx", "state": "read" }], "truncated": false }
+                  },
+                  "createdAt": "2026-12-02T09:09:30.645525+00:00"
+                },
+                {
+                  "sessionId": "ff9e4068-5639-4b2b-91d9-12c9cad17a65",
+                  "threadId": "9b6e4b37-7d12-49cc-afab-f8a5046990ef",
+                  "turnId": "malformed-turn",
+                  "position": 31,
+                  "item": {
+                    "id": "dup-id",
+                    "kind": "assistant_message",
+                    "text": { "unexpected": true },
+                    "content": [{ "type": "text", "text": "ignored-block" }]
+                  }
+                },
+                {
+                  "sessionId": "ff9e4068-5639-4b2b-91d9-12c9cad17a65",
+                  "threadId": "9b6e4b37-7d12-49cc-afab-f8a5046990ef",
+                  "turnId": "72e5c2a4-f419-496c-8d53-ae80babd4c03",
+                  "position": 32,
+                  "item": {
+                    "id": "655d8bfc-167d-4bac-b6ac-bb60026b6307",
+                    "input": { "attachments": [], "text": "아" },
+                    "kind": "user_message",
+                    "status": "completed"
+                  },
+                  "createdAt": "2026-12-03T11:48:08.529698+00:00"
+                },
+                {
+                  "sessionId": "ff9e4068-5639-4b2b-91d9-12c9cad17a65",
+                  "threadId": "9b6e4b37-7d12-49cc-afab-f8a5046990ef",
+                  "turnId": "72e5c2a4-f419-496c-8d53-ae80babd4c03",
+                  "position": 33,
+                  "item": {
+                    "fileEvidence": {
+                      "files": [
+                        { "action": "read", "patchTruncated": false, "path": "/repo/MarkdownText.swift", "state": "read" }
+                      ],
+                      "truncated": false
+                    },
+                    "id": "4628b85a-1c3d-417e-a422-902c72c2bdf2",
+                    "kind": "assistant_message",
+                    "status": "completed",
+                    "text": "**아니요, 아직 완료가 아니에요.**\n\n- **마크다운 표시:** 정상 반영"
+                  },
+                  "createdAt": "2026-12-03T11:49:41.265127+00:00"
+                }
+              ]
+            }
+        """.trimIndent()
+
+        val detailDto = json.decodeFromString(SessionDetailResponseDto.serializer(), rawDetail)
+        val detail = DeskMappers.mapSessionDetail(detailDto, "ff9e4068-5639-4b2b-91d9-12c9cad17a65")
+
+        assertEquals("idle", detail.session.status)
+        assertFalse(detail.session.isActiveTurn)
+        assertEquals(3, detail.messages.size)
+        assertEquals("Turn timed out after 600s", detail.messages[0].content)
+        assertTrue(detail.messages[0].isError)
+        assertEquals("아", detail.messages[1].content)
+        assertEquals(BotChatRole.USER, detail.messages[1].role)
+        assertEquals("4628b85a-1c3d-417e-a422-902c72c2bdf2", detail.messages[2].messageId)
+        assertEquals(BotChatRole.ASSISTANT, detail.messages[2].role)
+        assertTrue(detail.messages[2].content.startsWith("**아니요, 아직 완료가 아니에요.**"))
+    }
+
+    @Test
+    fun interruptSessionDispatchesForOwnerAndRefusesReadonly() = runTest {
+        var interruptedId: String? = null
+        val api = object : StubApiService() {
+            override suspend fun interruptSession(
+                sessionId: String,
+                body: com.agentflow.mobile.core.network.dto.EmptyJsonBodyDto,
+            ): Response<SendMessageResponseDto> {
+                interruptedId = sessionId
+                return Response.success(SendMessageResponseDto(status = "interrupted"))
+            }
+        }
+
+        val ownerRepo = ProjectSessionRepositoryImpl(FakeHostRepo("mobile:standard"), api)
+        assertEquals("interrupted", ownerRepo.interruptSession("ff9e4068").getOrThrow())
+        assertEquals("ff9e4068", interruptedId)
+
+        val readonlyRepo = ProjectSessionRepositoryImpl(FakeHostRepo("mobile:readonly"), api)
+        assertTrue(readonlyRepo.interruptSession("ff9e4068").isFailure)
+    }
+
     private class FakeHostRepo(scope: String) : HostConnectionRepository {
         private val profile = HostProfile(
             id = "pair-1",

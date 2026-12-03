@@ -171,7 +171,7 @@ class QuickInstructionRepositoryImpl @Inject constructor(
     private val api: AgentFlowApiService,
 ) : QuickInstructionRepository {
 
-    override suspend fun resolveSession(): Result<ProjectSessionSummary> = runCatching {
+    override suspend fun resolveSession(): Result<ProjectSessionSummary> = runSuspendCatching {
         hostRepository.requireHost()
         val response = api.getOrchestratorSession()
         if (response.code() == 401) throw UnauthorizedSessionException()
@@ -186,11 +186,11 @@ class QuickInstructionRepositoryImpl @Inject constructor(
         DeskMappers.mapProjectSession(sessionDto)
     }
 
-    override suspend fun loadSession(sessionId: String): Result<ProjectSessionDetail> = runCatching {
+    override suspend fun loadSession(sessionId: String): Result<ProjectSessionDetail> = runSuspendCatching {
         fetchSessionDetailWithSnapshot(hostRepository, api, sessionId)
     }
 
-    override suspend fun loadModels(sessionId: String): Result<List<ChatModelOption>> = runCatching {
+    override suspend fun loadModels(sessionId: String): Result<List<ChatModelOption>> = runSuspendCatching {
         hostRepository.requireHost()
         api.getSessionChatModels(sessionId).chatModels()
     }
@@ -199,7 +199,7 @@ class QuickInstructionRepositoryImpl @Inject constructor(
         sessionId: String?,
         text: String,
         selection: ChatModelOption?,
-    ): Result<HomeInstructionReceipt> = runCatching {
+    ): Result<HomeInstructionReceipt> = runSuspendCatching {
         val body = dispatchSessionTurn(hostRepository, text, selection) { request ->
             api.sendOrchestratorMessage(request)
         }
@@ -284,11 +284,11 @@ class ProjectSessionRepositoryImpl @Inject constructor(
     private val api: AgentFlowApiService,
 ) : ProjectSessionRepository {
 
-    override suspend fun loadSession(sessionId: String): Result<ProjectSessionDetail> = runCatching {
+    override suspend fun loadSession(sessionId: String): Result<ProjectSessionDetail> = runSuspendCatching {
         fetchSessionDetailWithSnapshot(hostRepository, api, sessionId)
     }
 
-    override suspend fun loadModels(sessionId: String) = runCatching {
+    override suspend fun loadModels(sessionId: String) = runSuspendCatching {
         hostRepository.requireHost()
         api.getSessionChatModels(sessionId).chatModels()
     }
@@ -304,11 +304,37 @@ class ProjectSessionRepositoryImpl @Inject constructor(
         text: String,
         selection: ChatModelOption?,
         attachments: List<com.agentflow.mobile.core.model.ChatAttachmentDraft>,
-    ): Result<String> = runCatching {
+    ): Result<String> = runSuspendCatching {
         dispatchSessionTurn(hostRepository, text, selection, attachments) { request ->
             api.sendSessionMessage(sessionId, request)
         }.status
     }
+
+    override suspend fun interruptSession(sessionId: String): Result<String> = runSuspendCatching {
+        val active = hostRepository.activeProfile.value ?: throw HostNotConnectedException()
+        if (!MobileScope.isMobileOwner(active.scope)) {
+            throw IllegalStateException("거부 — 보기만 권한에서는 실행을 중단할 수 없습니다")
+        }
+        val response = api.interruptSession(sessionId, EmptyJsonBodyDto())
+        if (response.code() == 401) throw UnauthorizedSessionException()
+        val body = response.body()
+        if (!response.isSuccessful || body == null) {
+            val err = parseApiError(response.errorBody()?.string())
+            throw IllegalStateException(
+                err?.message?.takeIf { it.isNotBlank() }
+                    ?: "실행을 중단하지 못했습니다 (HTTP ${response.code()})",
+            )
+        }
+        body.status
+    }
+}
+
+private inline fun <T> runSuspendCatching(block: () -> T): Result<T> = try {
+    Result.success(block())
+} catch (e: CancellationException) {
+    throw e
+} catch (e: Throwable) {
+    Result.failure(e)
 }
 
 private suspend fun fetchSessionDetailWithSnapshot(

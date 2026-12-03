@@ -532,6 +532,7 @@ fun AgentFlowAppShell(
                         onRemoveAttachment = projectSessionViewModel::removeAttachment,
                         onAttachmentError = projectSessionViewModel::reportAttachmentError,
                         onSendMessage = projectSessionViewModel::sendMessage,
+                        onInterrupt = projectSessionViewModel::interruptTurn,
                         onLoadModels = projectSessionViewModel::loadModels,
                         onSelectModel = projectSessionViewModel::selectModel,
                         onRetry = projectSessionViewModel::refresh,

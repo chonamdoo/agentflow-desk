@@ -1744,6 +1744,7 @@ class BriefingViewModel internal constructor(
     private var activeSendId: Long? = null
     private var preSendMessageCount: Int = 0
     private var lastSessionIsActiveTurn: Boolean = false
+    private var loadGeneration: Long = 0L
 
     init {
         viewModelScope.launch {
@@ -1764,6 +1765,17 @@ class BriefingViewModel internal constructor(
                         if (event.sessionId == sessionId) {
                             loadSessionInternal(sessionId, forcePoll = false)
                         }
+                    }
+                    is DeskRealtimeEvent.SessionUpdated -> {
+                        if (event.sessionId == sessionId) {
+                            loadSessionInternal(sessionId, forcePoll = event.isActiveTurn)
+                        }
+                    }
+                    is DeskRealtimeEvent.Reconnected -> {
+                        loadSessionInternal(
+                            sessionId,
+                            forcePoll = mutableState.value.isAwaitingReply || lastSessionIsActiveTurn,
+                        )
                     }
                     else -> Unit
                 }
@@ -1915,9 +1927,10 @@ class BriefingViewModel internal constructor(
             if (mutableState.value.messages.isEmpty()) {
                 mutableState.value = mutableState.value.copy(isLoading = true)
             }
+            val requestGeneration = ++loadGeneration
             quickInstruction.loadSession(sessionId)
                 .onSuccess { detail ->
-                    if (!isVisible || !isConnected) return@onSuccess
+                    if (requestGeneration != loadGeneration || !isVisible || !isConnected) return@onSuccess
                     val nextState = BriefingReducer.messagesLoaded(
                         mutableState.value,
                         detail,
@@ -1928,7 +1941,8 @@ class BriefingViewModel internal constructor(
                     ensurePolling(sessionId, forceActive = forcePoll && nextState.isAwaitingReply)
                 }
                 .onFailure { error ->
-                    if (!isVisible || !isConnected) return@onFailure
+                    if (error is kotlinx.coroutines.CancellationException) throw error
+                    if (requestGeneration != loadGeneration || !isVisible || !isConnected) return@onFailure
                     mutableState.value = mutableState.value.copy(
                         isLoading = false,
                         resultMessage = error.message ?: "홈 대화를 불러오지 못했습니다",
@@ -1943,7 +1957,7 @@ class BriefingViewModel internal constructor(
         if (!isVisible || !isConnected || mutableState.value.sessionId != sessionId) return
         val desiredActiveMode = forceActive || lastSessionIsActiveTurn || mutableState.value.isAwaitingReply
         if (pollJob?.isActive == true) {
-            if (!forceActive && pollJobIsActiveMode == desiredActiveMode) return
+            if (pollJobIsActiveMode == desiredActiveMode) return
             pollJob?.cancel()
         }
         pollJobIsActiveMode = desiredActiveMode
@@ -1954,8 +1968,9 @@ class BriefingViewModel internal constructor(
             try {
                 while (isActive && isVisible && isConnected && mutableState.value.sessionId == sessionId) {
                     val isTurnActive = expectActive || lastSessionIsActiveTurn || mutableState.value.isAwaitingReply
-                    pollJobIsActiveMode = isTurnActive
-                    val nextDelayMs = if (isTurnActive && activePolls < maxActivePolls) {
+                    val useActiveInterval = isTurnActive && activePolls < maxActivePolls
+                    pollJobIsActiveMode = useActiveInterval
+                    val nextDelayMs = if (useActiveInterval) {
                         activePolls += 1
                         activePollIntervalMs
                     } else {
@@ -1966,8 +1981,9 @@ class BriefingViewModel internal constructor(
                     }
                     delay(nextDelayMs)
                     if (!isActive || !isVisible || !isConnected || mutableState.value.sessionId != sessionId) break
+                    val requestGeneration = ++loadGeneration
                     val result = quickInstruction.loadSession(sessionId)
-                    if (!isVisible || !isConnected || mutableState.value.sessionId != sessionId) break
+                    if (requestGeneration != loadGeneration || !isVisible || !isConnected || mutableState.value.sessionId != sessionId) continue
                     result.onSuccess { detail ->
                         expectActive = false
                         val nextState = BriefingReducer.messagesLoaded(
@@ -1985,6 +2001,7 @@ class BriefingViewModel internal constructor(
             } finally {
                 if (pollJob === launchedJob) {
                     pollJob = null
+                    pollJobIsActiveMode = false
                 }
             }
         }
