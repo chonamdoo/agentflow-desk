@@ -63,8 +63,20 @@ export function CardFooter({ className, ...props }: React.ComponentProps<"div">)
   );
 }
 
-export function Well({ className, ...props }: React.ComponentProps<"div">) {
-  return <div data-slot="well" className={cn("well p-3", className)} {...props} />;
+export interface WellProps extends React.ComponentProps<"div"> {
+  tone?: DsStatusTone;
+}
+
+export function Well({ tone, className, style, ...props }: WellProps) {
+  return (
+    <div
+      data-slot="well"
+      data-tone={tone}
+      className={cn("well p-3", tone && "border-l-2 border-l-[var(--tone)] bg-s2", className)}
+      style={tone ? ({ "--tone": `var(--${tone})`, ...style } as React.CSSProperties) : style}
+      {...props}
+    />
+  );
 }
 
 export interface StatCardProps extends React.ComponentProps<"div"> {

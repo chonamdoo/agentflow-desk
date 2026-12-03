@@ -2,6 +2,7 @@ import { isBotEnvelope } from "@codeden/contracts";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, useNavigate } from "@tanstack/react-router";
 import {
+  Activity,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
@@ -362,6 +363,13 @@ export function Sidebar({
             data-testid="sidebar-workflows"
           />
           <span className="min-w-0 flex-1 truncate font-medium">작업 흐름</span>
+        </NavRow>
+        <NavRow href="/health-studio" link={{ to: "/health-studio" }}>
+          <Activity
+            className="size-4 shrink-0 text-muted-foreground"
+            data-testid="sidebar-health-studio"
+          />
+          <span className="min-w-0 flex-1 truncate font-medium">{t("nav.healthStudio")}</span>
         </NavRow>
       </nav>
 

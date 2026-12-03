@@ -23,6 +23,7 @@ mod failover_toast;
 mod features;
 mod genui_view;
 mod global_search_modal;
+mod health_studio;
 mod icons;
 #[allow(dead_code)]
 mod ime;
@@ -161,6 +162,7 @@ use crate::reports_pane::{
     format_tokens_compact, format_usd, format_ymd, local_today_civil, local_tz_offset_minutes,
 };
 use crate::routine_modal::{RoutineModal, RoutineModalPaste, RoutineSavePayload};
+use crate::health_studio::{HealthStudioCallbacks, HealthStudioPane};
 use crate::schedule_pane::{SchedulePane, SchedulePaneCallbacks};
 use crate::settings_pane::{SettingsPane, SettingsPaneCallbacks, SettingsPanePaste};
 use crate::setup_view::{
@@ -220,6 +222,7 @@ enum CenterMode {
     Bots,
     Connections,
     Schedule,
+    HealthStudio,
     Reports,
     Automations,
     FactoryIncidents,
@@ -1669,6 +1672,7 @@ struct DeskApp {
     workflow_target_project_slot: Arc<Mutex<Option<String>>>,
     schedule_default_bot_slot: Arc<Mutex<Option<String>>>,
     schedule_pane: Entity<SchedulePane>,
+    health_studio_pane: Entity<HealthStudioPane>,
     settings_pane: Entity<SettingsPane>,
     reports_pane: Entity<ReportsPane>,
     global_search_modal: Entity<GlobalSearchModal>,
@@ -1801,6 +1805,7 @@ impl DeskApp {
         let task_workflows_tx = backend.ui_tx.clone();
         let task_workflows_project_slot = workflow_target_project_slot.clone();
         let task_schedule_tx = backend.ui_tx.clone();
+        let task_health_studio_tx = backend.ui_tx.clone();
         let task_settings_tx = backend.ui_tx.clone();
         let task_web_tx = backend.ui_tx.clone();
         let task_theme_tx = backend.ui_tx.clone();
@@ -1808,7 +1813,7 @@ impl DeskApp {
         let task_room_tx = backend.ui_tx.clone();
         let task_create_room_tx = backend.ui_tx.clone();
         let task_pane = cx.new(|cx| {
-            TaskListPane::new(
+            let mut pane = TaskListPane::new(
                 cx,
                 SidebarCallbacks {
                     on_select_session: Arc::new(move |sid| {
@@ -1900,7 +1905,11 @@ impl DeskApp {
                         let _ = task_create_room_tx.try_send(BackendMsg::OpenCreateRoomModal);
                     }),
                 },
-            )
+            );
+            pane.set_on_select_health_studio(Arc::new(move || {
+                let _ = task_health_studio_tx.try_send(BackendMsg::SelectHealthStudio);
+            }));
+            pane
         });
 
         let session_slot: Arc<Mutex<Option<String>>> =
@@ -3015,6 +3024,26 @@ impl DeskApp {
         let backend_sched_run = backend.clone();
         let backend_sched_pause = backend.clone();
         let backend_sched_delete = backend.clone();
+        let backend_hs_refresh = backend.clone();
+        let backend_hs_create = backend.clone();
+        let backend_hs_decide = backend.clone();
+        let health_studio_pane = cx.new(|cx| {
+            HealthStudioPane::new(
+                ThemeMode::Dark,
+                HealthStudioCallbacks {
+                    on_refresh: Arc::new(move |days, request_gen| {
+                        backend_hs_refresh.fetch_health_studio(days, request_gen);
+                    }),
+                    on_create_repro_plan: Arc::new(move |req| {
+                        backend_hs_create.create_oncall_repro_plan(req);
+                    }),
+                    on_decide_repro_plan: Arc::new(move |plan_id, decision| {
+                        backend_hs_decide.decide_oncall_repro_plan(plan_id, decision);
+                    }),
+                },
+                cx,
+            )
+        });
         let sched_new_tx = backend.ui_tx.clone();
         let sched_open_bot_tx = backend.ui_tx.clone();
         let sched_open_auto_tx = backend.ui_tx.clone();
@@ -3309,6 +3338,7 @@ impl DeskApp {
             workflow_target_project_slot,
             schedule_default_bot_slot,
             schedule_pane,
+            health_studio_pane,
             settings_pane,
             reports_pane,
             global_search_modal,
@@ -3405,6 +3435,7 @@ impl DeskApp {
             CenterMode::Connections => app.connections_pane.read(cx).focus_handle.focus(window),
             CenterMode::AgentConfig => app.agent_config_pane.read(cx).focus_handle.focus(window),
             CenterMode::Schedule => app.schedule_pane.read(cx).focus_handle.focus(window),
+            CenterMode::HealthStudio => app.health_studio_pane.read(cx).focus_handle.focus(window),
             CenterMode::Reports => app.reports_pane.read(cx).focus_handle.focus(window),
             CenterMode::Automations => app.automations_pane.read(cx).focus_handle.focus(window),
             CenterMode::FactoryIncidents => app
@@ -5251,6 +5282,7 @@ impl DeskApp {
                         | CenterMode::Connections
                         | CenterMode::AgentConfig
                         | CenterMode::Schedule
+                        | CenterMode::HealthStudio
                         | CenterMode::Reports
                         | CenterMode::Settings
                 ) {
@@ -5395,6 +5427,37 @@ impl DeskApp {
                     pane.reload_current_range(cx);
                 });
                 self.sync_sidebar_selection(cx);
+                cx.notify();
+            }
+            BackendMsg::SelectHealthStudio => {
+                self.center_mode = CenterMode::HealthStudio;
+                let days = self.health_studio_pane.read(cx).window_days();
+                let request_gen = self
+                    .health_studio_pane
+                    .update(cx, |pane, cx| pane.begin_loading(cx));
+                self.backend.fetch_health_studio(days, request_gen);
+                self.sync_sidebar_selection(cx);
+                cx.notify();
+            }
+            BackendMsg::HealthStudioLoaded {
+                request_gen,
+                snapshot,
+            } => {
+                self.health_studio_pane.update(cx, |pane, cx| {
+                    pane.apply_snapshot(request_gen, snapshot, cx);
+                });
+                cx.notify();
+            }
+            BackendMsg::OncallReproPlanCreated(result) => {
+                self.health_studio_pane.update(cx, |pane, cx| {
+                    pane.apply_plan_created(result, cx);
+                });
+                cx.notify();
+            }
+            BackendMsg::OncallReproPlanDecided(result) => {
+                self.health_studio_pane.update(cx, |pane, cx| {
+                    pane.apply_plan_decided(result, cx);
+                });
                 cx.notify();
             }
             BackendMsg::ScheduleCalendarLoaded {
@@ -9901,6 +9964,7 @@ impl DeskApp {
             }
             CenterMode::Connections => SidebarSelection::Connections,
             CenterMode::Schedule | CenterMode::Automations => SidebarSelection::Schedule,
+            CenterMode::HealthStudio => SidebarSelection::HealthStudio,
             CenterMode::FactoryIncidents | CenterMode::StudiosThink => SidebarSelection::Home,
             CenterMode::Reports | CenterMode::AgentConfig | CenterMode::Settings => {
                 SidebarSelection::Settings
@@ -9958,6 +10022,14 @@ impl DeskApp {
                     pane.reload_current_range(cx);
                 });
                 self.schedule_pane.read(cx).focus_handle.focus(window);
+            }
+            CenterMode::HealthStudio => {
+                let days = self.health_studio_pane.read(cx).window_days();
+                let request_gen = self
+                    .health_studio_pane
+                    .update(cx, |pane, cx| pane.begin_loading(cx));
+                self.backend.fetch_health_studio(days, request_gen);
+                self.health_studio_pane.read(cx).focus_handle.focus(window);
             }
             CenterMode::Reports => {
                 self.reports_pane.update(cx, |pane, cx| {
@@ -10191,6 +10263,9 @@ impl DeskApp {
         });
         self.schedule_pane.update(cx, |p, cx| {
             p.set_theme(mode, cx);
+        });
+        self.health_studio_pane.update(cx, |p, cx| {
+            p.set_theme_mode(mode, cx);
         });
         self.factory_stop.update(cx, |control, cx| {
             control.theme_mode = mode;
@@ -13114,6 +13189,13 @@ impl DeskApp {
                 .h_full()
                 .overflow_hidden()
                 .child(self.schedule_pane.clone()),
+            CenterMode::HealthStudio => div()
+                .flex_1()
+                .min_w_0()
+                .min_h_0()
+                .h_full()
+                .overflow_hidden()
+                .child(self.health_studio_pane.clone()),
             CenterMode::Reports => div()
                 .flex_1()
                 .min_w_0()
@@ -13710,6 +13792,7 @@ fn resolve_context_label(
             .to_string(),
         CenterMode::Connections => "연결 · 채널".to_string(),
         CenterMode::Schedule => "일정".to_string(),
+        CenterMode::HealthStudio => "건강 스튜디오".to_string(),
         CenterMode::Reports => "사용량 · 리포트".to_string(),
         CenterMode::Automations => "자동화 관리".to_string(),
         CenterMode::FactoryIncidents => "팩토리 · 장애".to_string(),

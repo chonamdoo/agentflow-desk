@@ -1,0 +1,1583 @@
+use std::collections::{BTreeSet, HashMap};
+use std::fs;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex as StdMutex, OnceLock};
+
+use af_redact::{
+    inspect_text_clean, redact_sensitive_text_untruncated, redact_url_value, sha256_hex,
+    sha256_short_hex,
+};
+use bytes::Bytes;
+use chrono::Utc;
+use http::{Method, StatusCode};
+use http_body_util::Full;
+use hyper::Response;
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use tokio::sync::Mutex as AsyncMutex;
+use url::{Host, Url};
+use uuid::Uuid;
+
+use crate::boot_hold::boot_hold_response;
+use crate::config::HostMode;
+use crate::routes_batch1::parse_query_map;
+use crate::routes_wave0::{json_error_opts, json_response_opts};
+
+pub const ONCALL_REPRO_SCHEMA_VERSION: &str = "oncall-repro/1";
+pub const MAX_INCIDENT_TEXT_BYTES: usize = 32 * 1024;
+pub const MAX_REPRO_STEPS: usize = 12;
+pub const MAX_REPRO_RUNS_STORED: usize = 100;
+pub const CLASS_B_OFF_ENV: &str = "AFDESK_B_OFF";
+
+const DEFAULT_BASELINE_REF: &str = "HEAD~1";
+const DEFAULT_TARGET_REF: &str = "main";
+const MAX_GIT_REF_LEN: usize = 64;
+const MAX_TITLE_CHARS: usize = 200;
+const MAX_SUMMARY_CHARS: usize = 4_000;
+const MAX_REASON_CHARS: usize = 500;
+const MAX_SELECTORS: usize = 16;
+const MAX_ROUTES: usize = 12;
+const MAX_SIGNALS_PER_KIND: usize = 12;
+const ONCALL_SUBDIR: &str = "oncall-repro";
+const REPRO_RUNS_FILE: &str = "runs.json";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReproSurface {
+    Web,
+    Gpui,
+    Ios,
+    Android,
+    Api,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IncidentSeverity {
+    Critical,
+    High,
+    Medium,
+    Low,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReproApprovalStatus {
+    AwaitingOwnerApproval,
+    ApprovedForSandbox,
+    Rejected,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ParsedIncidentSignals {
+    pub http_statuses: Vec<u16>,
+    pub error_classes: Vec<String>,
+    pub routes: Vec<String>,
+    pub selectors: Vec<String>,
+    pub candidate_refs: Vec<String>,
+    pub feature_map_journeys: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReproStepSpec {
+    pub step_index: usize,
+    pub id: String,
+    pub title: String,
+    pub tool: String,
+    pub target_ref: Option<String>,
+    pub action_summary: String,
+    pub read_only: bool,
+    pub requires_approval: bool,
+    pub max_duration_sec: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReproEvidenceReceipt {
+    pub spec_sha256: String,
+    pub redaction_applied: bool,
+    pub redacted_field_count: usize,
+    pub paid_llm_calls: u32,
+    pub auto_mutate: bool,
+    pub not_af_run_done: bool,
+    pub verified_scope: Vec<String>,
+    pub unverified_scope: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OncallReproPlan {
+    pub schema_version: String,
+    pub plan_id: String,
+    pub created_at: String,
+    pub updated_at: String,
+    pub title: String,
+    pub incident_summary: String,
+    pub surface: ReproSurface,
+    pub severity: IncidentSeverity,
+    pub baseline_ref: String,
+    pub target_ref: String,
+    pub affected_route: Option<String>,
+    pub target_url: Option<String>,
+    pub execution_mode: String,
+    pub approval_status: ReproApprovalStatus,
+    pub decision_actor: Option<String>,
+    pub decision_reason: Option<String>,
+    pub decided_at: Option<String>,
+    pub signals: ParsedIncidentSignals,
+    pub steps: Vec<ReproStepSpec>,
+    pub evidence_receipt: ReproEvidenceReceipt,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OncallReproRunsResponse {
+    pub schema_version: String,
+    pub generated_at: String,
+    pub total: usize,
+    pub awaiting_approval: usize,
+    pub approved: usize,
+    pub rejected: usize,
+    pub runs: Vec<OncallReproPlan>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ReproPlanRequest {
+    title: Option<String>,
+    incident_summary: Option<String>,
+    error_log: Option<String>,
+    stack_trace: Option<String>,
+    surface: Option<ReproSurface>,
+    baseline_ref: Option<String>,
+    target_ref: Option<String>,
+    affected_route: Option<String>,
+    target_url: Option<String>,
+    selectors: Option<Vec<String>>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ReproDecisionRequest {
+    decision: String,
+    reason: Option<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PersistedReproStore {
+    schema_version: String,
+    runs: Vec<OncallReproPlan>,
+}
+
+#[derive(Debug)]
+struct OncallError {
+    status: StatusCode,
+    code: &'static str,
+    message: String,
+}
+
+impl OncallError {
+    fn bad_request(code: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::BAD_REQUEST,
+            code,
+            message: message.into(),
+        }
+    }
+
+    fn forbidden(code: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::FORBIDDEN,
+            code,
+            message: message.into(),
+        }
+    }
+
+    fn conflict(code: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::CONFLICT,
+            code,
+            message: message.into(),
+        }
+    }
+
+    fn not_found(code: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::NOT_FOUND,
+            code,
+            message: message.into(),
+        }
+    }
+
+    fn unprocessable(code: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::UNPROCESSABLE_ENTITY,
+            code,
+            message: message.into(),
+        }
+    }
+
+    fn internal(code: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::INTERNAL_SERVER_ERROR,
+            code,
+            message: message.into(),
+        }
+    }
+}
+
+pub struct OncallReproContext<'a> {
+    pub data_dir: &'a Path,
+    pub host_mode: HostMode,
+    pub actor: &'a str,
+    pub raw_query: Option<&'a str>,
+    pub body: &'a [u8],
+    pub csp_host: Option<&'a str>,
+    pub skip_csp: bool,
+    pub class_b_off: bool,
+}
+
+pub fn is_class_b_off_value(raw: Option<&str>) -> bool {
+    raw.map(|v| v.trim() == "1").unwrap_or(false)
+}
+
+pub fn is_oncall_repro_disabled() -> bool {
+    let val = std::env::var(CLASS_B_OFF_ENV).ok();
+    is_class_b_off_value(val.as_deref())
+}
+
+pub fn is_owner_approval_actor(actor: &str) -> bool {
+    actor.starts_with("desktop_owner:") || actor.starts_with("ssh_attach:")
+}
+
+fn dir_locks() -> &'static StdMutex<HashMap<PathBuf, Arc<AsyncMutex<()>>>> {
+    static LOCKS: OnceLock<StdMutex<HashMap<PathBuf, Arc<AsyncMutex<()>>>>> = OnceLock::new();
+    LOCKS.get_or_init(|| StdMutex::new(HashMap::new()))
+}
+
+fn lock_for_data_dir(data_dir: &Path) -> Arc<AsyncMutex<()>> {
+    let key = data_dir.to_path_buf();
+    let mut guard = dir_locks()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    Arc::clone(
+        guard
+            .entry(key)
+            .or_insert_with(|| Arc::new(AsyncMutex::new(()))),
+    )
+}
+
+pub async fn try_handle_oncall_repro(
+    method: &Method,
+    decoded_path: &str,
+    ctx: &OncallReproContext<'_>,
+) -> Option<Response<Full<Bytes>>> {
+    let rest = if decoded_path == "/api/oncall" {
+        ""
+    } else {
+        decoded_path.strip_prefix("/api/oncall/")?
+    };
+    let clean = rest.trim_end_matches('/');
+    if ctx.class_b_off {
+        return Some(json_error_opts(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "capability_unavailable",
+            "On-call auto-repro is disabled because AFDESK_B_OFF=1.",
+            ctx.csp_host,
+            ctx.skip_csp,
+        ));
+    }
+
+    let segments: Vec<&str> = clean.split('/').filter(|s| !s.is_empty()).collect();
+
+    match (method, segments.as_slice()) {
+        (&Method::POST, ["repro-plan"]) => {
+            if ctx.host_mode == HostMode::BootHold {
+                return Some(boot_hold_response(ctx.csp_host, ctx.skip_csp));
+            }
+            Some(handle_create_repro_plan(ctx).await)
+        }
+        (_, ["repro-plan"]) => Some(json_error_opts(
+            StatusCode::METHOD_NOT_ALLOWED,
+            "method_not_allowed",
+            "POST is required for /api/oncall/repro-plan",
+            ctx.csp_host,
+            ctx.skip_csp,
+        )),
+        (&Method::GET | &Method::HEAD, ["repro-runs"]) => Some(handle_list_repro_runs(ctx).await),
+        (_, ["repro-runs"]) => Some(json_error_opts(
+            StatusCode::METHOD_NOT_ALLOWED,
+            "method_not_allowed",
+            "GET is required for /api/oncall/repro-runs",
+            ctx.csp_host,
+            ctx.skip_csp,
+        )),
+        (&Method::POST, ["repro-runs", plan_id, "decision"]) => {
+            if ctx.host_mode == HostMode::BootHold {
+                return Some(boot_hold_response(ctx.csp_host, ctx.skip_csp));
+            }
+            Some(handle_decide_repro_run(plan_id, ctx).await)
+        }
+        (_, ["repro-runs", _, "decision"]) => Some(json_error_opts(
+            StatusCode::METHOD_NOT_ALLOWED,
+            "method_not_allowed",
+            "POST is required for /api/oncall/repro-runs/{planId}/decision",
+            ctx.csp_host,
+            ctx.skip_csp,
+        )),
+        _ => None,
+    }
+}
+
+fn error_response(err: OncallError, ctx: &OncallReproContext<'_>) -> Response<Full<Bytes>> {
+    json_error_opts(
+        err.status,
+        err.code,
+        &err.message,
+        ctx.csp_host,
+        ctx.skip_csp,
+    )
+}
+
+async fn handle_create_repro_plan(ctx: &OncallReproContext<'_>) -> Response<Full<Bytes>> {
+    if ctx.body.len() > MAX_INCIDENT_TEXT_BYTES {
+        return error_response(
+            OncallError::bad_request(
+                "payload_too_large",
+                format!("Incident payload exceeds {MAX_INCIDENT_TEXT_BYTES} bytes."),
+            ),
+            ctx,
+        );
+    }
+    let req: ReproPlanRequest = match serde_json::from_slice(ctx.body) {
+        Ok(parsed) => parsed,
+        Err(_) => {
+            return error_response(
+                OncallError::bad_request("invalid_json", "Request body must be valid JSON."),
+                ctx,
+            );
+        }
+    };
+
+    let plan = match build_repro_plan(req) {
+        Ok(plan) => plan,
+        Err(err) => return error_response(err, ctx),
+    };
+
+    if let Err(err) = verify_plan_clean_of_secrets(&plan) {
+        return error_response(err, ctx);
+    }
+
+    let lock = lock_for_data_dir(ctx.data_dir);
+    let _guard = lock.lock().await;
+    let data_dir = ctx.data_dir.to_path_buf();
+    let plan_to_store = plan.clone();
+    let persist_res =
+        tokio::task::spawn_blocking(move || persist_new_plan(&data_dir, plan_to_store))
+            .await
+            .map_err(|err| OncallError::internal("task_join_failed", err.to_string()))
+            .and_then(|inner| inner);
+
+    match persist_res {
+        Ok(()) => json_response_opts(
+            StatusCode::CREATED,
+            &json!({ "plan": plan }),
+            ctx.csp_host,
+            ctx.skip_csp,
+        ),
+        Err(err) => error_response(err, ctx),
+    }
+}
+
+async fn handle_list_repro_runs(ctx: &OncallReproContext<'_>) -> Response<Full<Bytes>> {
+    let q = parse_query_map(ctx.raw_query);
+    let limit = match parse_limit_param(q.get("limit").map(String::as_str), MAX_REPRO_RUNS_STORED) {
+        Ok(limit) => limit,
+        Err(err) => return error_response(err, ctx),
+    };
+
+    let lock = lock_for_data_dir(ctx.data_dir);
+    let _guard = lock.lock().await;
+    let data_dir = ctx.data_dir.to_path_buf();
+    let load_res = tokio::task::spawn_blocking(move || load_repro_runs(&data_dir))
+        .await
+        .map_err(|err| OncallError::internal("task_join_failed", err.to_string()))
+        .and_then(|inner| inner);
+
+    let mut runs = match load_res {
+        Ok(runs) => runs,
+        Err(err) => return error_response(err, ctx),
+    };
+
+    for plan in &mut runs {
+        sanitize_loaded_plan(plan);
+    }
+
+    let awaiting_approval = runs
+        .iter()
+        .filter(|r| r.approval_status == ReproApprovalStatus::AwaitingOwnerApproval)
+        .count();
+    let approved = runs
+        .iter()
+        .filter(|r| r.approval_status == ReproApprovalStatus::ApprovedForSandbox)
+        .count();
+    let rejected = runs
+        .iter()
+        .filter(|r| r.approval_status == ReproApprovalStatus::Rejected)
+        .count();
+    let total = runs.len();
+    let limited_runs = runs.into_iter().take(limit).collect();
+
+    let payload = OncallReproRunsResponse {
+        schema_version: ONCALL_REPRO_SCHEMA_VERSION.to_string(),
+        generated_at: Utc::now().to_rfc3339(),
+        total,
+        awaiting_approval,
+        approved,
+        rejected,
+        runs: limited_runs,
+    };
+
+    match serde_json::to_string(&payload) {
+        Ok(serialized) if inspect_text_clean(&serialized).is_ok() => {
+            json_response_opts(StatusCode::OK, &payload, ctx.csp_host, ctx.skip_csp)
+        }
+        _ => error_response(
+            OncallError::unprocessable(
+                "secret_redaction_failed",
+                "Refused to return repro runs containing unredacted secrets.",
+            ),
+            ctx,
+        ),
+    }
+}
+
+async fn handle_decide_repro_run(
+    plan_id: &str,
+    ctx: &OncallReproContext<'_>,
+) -> Response<Full<Bytes>> {
+    if !is_owner_approval_actor(ctx.actor) {
+        return error_response(
+            OncallError::forbidden(
+                "owner_approval_required",
+                "Only a desktop owner or ssh-attach session may approve or reject repro plans.",
+            ),
+            ctx,
+        );
+    }
+    if !is_valid_plan_id(plan_id) {
+        return error_response(
+            OncallError::bad_request("invalid_plan_id", "Invalid repro plan identifier."),
+            ctx,
+        );
+    }
+    if ctx.body.len() > MAX_INCIDENT_TEXT_BYTES {
+        return error_response(
+            OncallError::bad_request("payload_too_large", "Decision payload is too large."),
+            ctx,
+        );
+    }
+    let req: ReproDecisionRequest = match serde_json::from_slice(ctx.body) {
+        Ok(parsed) => parsed,
+        Err(_) => {
+            return error_response(
+                OncallError::bad_request("invalid_json", "Request body must be valid JSON."),
+                ctx,
+            );
+        }
+    };
+
+    let target_status = match req.decision.trim().to_ascii_lowercase().as_str() {
+        "approve" => ReproApprovalStatus::ApprovedForSandbox,
+        "reject" => ReproApprovalStatus::Rejected,
+        _ => {
+            return error_response(
+                OncallError::bad_request(
+                    "invalid_decision",
+                    "decision must be either 'approve' or 'reject'.",
+                ),
+                ctx,
+            );
+        }
+    };
+
+    let clean_reason = req
+        .reason
+        .map(|raw| redact_and_bound_text(&raw, MAX_REASON_CHARS).0)
+        .filter(|s| !s.is_empty());
+    let clean_actor = redact_and_bound_text(ctx.actor, 120).0;
+
+    let lock = lock_for_data_dir(ctx.data_dir);
+    let _guard = lock.lock().await;
+    let data_dir = ctx.data_dir.to_path_buf();
+    let owned_plan_id = plan_id.to_string();
+    let update_res = tokio::task::spawn_blocking(move || {
+        apply_plan_decision(
+            &data_dir,
+            &owned_plan_id,
+            target_status,
+            clean_actor,
+            clean_reason,
+        )
+    })
+    .await
+    .map_err(|err| OncallError::internal("task_join_failed", err.to_string()))
+    .and_then(|inner| inner);
+
+    match update_res {
+        Ok(updated) => json_response_opts(
+            StatusCode::OK,
+            &json!({ "plan": updated }),
+            ctx.csp_host,
+            ctx.skip_csp,
+        ),
+        Err(err) => error_response(err, ctx),
+    }
+}
+
+fn parse_limit_param(raw: Option<&str>, max_limit: usize) -> Result<usize, OncallError> {
+    let Some(val) = raw else {
+        return Ok(max_limit);
+    };
+    let trimmed = val.trim();
+    if trimmed.is_empty() {
+        return Err(OncallError::bad_request(
+            "invalid_limit",
+            "limit query parameter must be a positive integer.",
+        ));
+    }
+    let parsed = trimmed.parse::<usize>().map_err(|_| {
+        OncallError::bad_request(
+            "invalid_limit",
+            "limit query parameter must be a positive integer.",
+        )
+    })?;
+    if parsed == 0 || parsed > max_limit {
+        return Err(OncallError::bad_request(
+            "invalid_limit",
+            format!("limit must be between 1 and {max_limit}."),
+        ));
+    }
+    Ok(parsed)
+}
+
+fn is_valid_plan_id(plan_id: &str) -> bool {
+    !plan_id.is_empty()
+        && plan_id.len() <= 64
+        && plan_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
+pub fn validate_safe_git_ref(raw: &str) -> Result<String, &'static str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_GIT_REF_LEN {
+        return Err("git ref must be between 1 and 64 characters");
+    }
+    if trimmed.starts_with('-')
+        || trimmed.starts_with('/')
+        || trimmed.starts_with('.')
+        || trimmed.starts_with('^')
+        || trimmed.starts_with('~')
+        || trimmed.ends_with('/')
+        || trimmed.ends_with('.')
+        || trimmed.ends_with(".lock")
+        || trimmed.ends_with('~')
+        || trimmed.ends_with('^')
+        || trimmed.contains("..")
+        || trimmed.contains("//")
+        || trimmed.contains("@{")
+        || trimmed.contains('\\')
+        || trimmed.contains("~~")
+        || trimmed.contains("^^")
+    {
+        return Err("git ref contains forbidden syntax");
+    }
+    for component in trimmed.split('/') {
+        if component.is_empty() || component.starts_with('.') || component.ends_with(".lock") {
+            return Err("git ref contains invalid path component");
+        }
+    }
+    let valid_chars = trimmed
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'/' | b'~' | b'^'));
+    if !valid_chars {
+        return Err("git ref contains disallowed characters");
+    }
+    Ok(trimmed.to_string())
+}
+
+fn is_blocked_ssrf_ipv4(ip: Ipv4Addr) -> bool {
+    if ip.is_loopback() {
+        return false;
+    }
+    let [a, b, _, _] = ip.octets();
+    ip.is_private()
+        || ip.is_link_local()
+        || ip.is_unspecified()
+        || ip.is_broadcast()
+        || ip.is_multicast()
+        || (a == 100 && (64..=127).contains(&b))
+}
+
+fn is_blocked_ssrf_ipv6(ip: Ipv6Addr) -> bool {
+    if ip.is_loopback() {
+        return false;
+    }
+    if let Some(mapped) = ip.to_ipv4_mapped() {
+        return is_blocked_ssrf_ipv4(mapped);
+    }
+    let seg0 = ip.segments()[0];
+    ip.is_unspecified()
+        || ip.is_multicast()
+        || (seg0 & 0xfe00) == 0xfc00
+        || (seg0 & 0xffc0) == 0xfe80
+}
+
+fn is_blocked_ssrf_host(host: &Host<&str>) -> bool {
+    match host {
+        Host::Ipv4(v4) => is_blocked_ssrf_ipv4(*v4),
+        Host::Ipv6(v6) => is_blocked_ssrf_ipv6(*v6),
+        Host::Domain(domain) => {
+            let lower = domain.trim_end_matches('.').to_ascii_lowercase();
+            if lower == "localhost" {
+                return false;
+            }
+            if let Ok(ip) = lower.parse::<IpAddr>() {
+                return match ip {
+                    IpAddr::V4(v4) => is_blocked_ssrf_ipv4(v4),
+                    IpAddr::V6(v6) => is_blocked_ssrf_ipv6(v6),
+                };
+            }
+            lower == "metadata.google.internal"
+                || lower == "metadata.goog"
+                || lower.ends_with(".internal")
+                || lower.ends_with(".local")
+                || lower.ends_with(".localhost")
+        }
+    }
+}
+
+fn validate_and_redact_target_url(
+    raw: Option<String>,
+) -> Result<(Option<String>, bool), OncallError> {
+    let Some(raw_url) = raw.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) else {
+        return Ok((None, false));
+    };
+    let parsed = Url::parse(&raw_url).map_err(|_| {
+        OncallError::bad_request(
+            "invalid_target_url",
+            "targetUrl must be a valid http:// or https:// URL.",
+        )
+    })?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(OncallError::bad_request(
+            "invalid_target_url",
+            "Only http:// and https:// URLs are permitted for sandboxed repro plans.",
+        ));
+    }
+    let Some(host) = parsed.host() else {
+        return Err(OncallError::bad_request(
+            "invalid_target_url",
+            "targetUrl must include a valid host.",
+        ));
+    };
+    if is_blocked_ssrf_host(&host) {
+        return Err(OncallError::bad_request(
+            "invalid_target_url",
+            "Private, link-local, metadata, and internal hosts are not allowed in targetUrl.",
+        ));
+    }
+    let url_redacted = redact_url_value(&raw_url);
+    let fully_redacted = redact_sensitive_text_untruncated(&url_redacted);
+    let changed = fully_redacted != raw_url;
+    Ok((Some(truncate_chars(&fully_redacted, 512)), changed))
+}
+
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    text.chars().take(max_chars).collect()
+}
+
+fn redact_and_bound_text(raw: &str, max_chars: usize) -> (String, bool) {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return (String::new(), false);
+    }
+    let redacted = redact_sensitive_text_untruncated(trimmed);
+    let changed = redacted != trimmed;
+    (truncate_chars(&redacted, max_chars), changed)
+}
+
+fn sanitize_loaded_plan(plan: &mut OncallReproPlan) {
+    plan.title = redact_and_bound_text(&plan.title, MAX_TITLE_CHARS).0;
+    plan.incident_summary = redact_and_bound_text(&plan.incident_summary, MAX_SUMMARY_CHARS).0;
+    plan.affected_route = plan
+        .affected_route
+        .as_deref()
+        .map(|s| redact_and_bound_text(s, 256).0)
+        .filter(|s| !s.is_empty());
+    plan.target_url = plan
+        .target_url
+        .as_deref()
+        .map(|s| redact_and_bound_text(&redact_url_value(s), 512).0)
+        .filter(|s| !s.is_empty());
+    plan.decision_reason = plan
+        .decision_reason
+        .as_deref()
+        .map(|s| redact_and_bound_text(s, MAX_REASON_CHARS).0)
+        .filter(|s| !s.is_empty());
+    for step in &mut plan.steps {
+        step.title = redact_and_bound_text(&step.title, MAX_TITLE_CHARS).0;
+        step.action_summary = redact_and_bound_text(&step.action_summary, MAX_SUMMARY_CHARS).0;
+    }
+}
+
+fn build_repro_plan(req: ReproPlanRequest) -> Result<OncallReproPlan, OncallError> {
+    let mut redacted_field_count = 0usize;
+
+    let (title_clean, title_redacted) =
+        redact_and_bound_text(req.title.as_deref().unwrap_or(""), MAX_TITLE_CHARS);
+    if title_redacted {
+        redacted_field_count += 1;
+    }
+
+    let (summary_clean, summary_redacted) = redact_and_bound_text(
+        req.incident_summary.as_deref().unwrap_or(""),
+        MAX_SUMMARY_CHARS,
+    );
+    if summary_redacted {
+        redacted_field_count += 1;
+    }
+
+    let (error_log_clean, log_redacted) =
+        redact_and_bound_text(req.error_log.as_deref().unwrap_or(""), MAX_SUMMARY_CHARS);
+    if log_redacted {
+        redacted_field_count += 1;
+    }
+
+    let (stack_clean, stack_redacted) =
+        redact_and_bound_text(req.stack_trace.as_deref().unwrap_or(""), MAX_SUMMARY_CHARS);
+    if stack_redacted {
+        redacted_field_count += 1;
+    }
+
+    let (route_clean, route_redacted) =
+        redact_and_bound_text(req.affected_route.as_deref().unwrap_or(""), 256);
+    if route_redacted {
+        redacted_field_count += 1;
+    }
+    let affected_route = if route_clean.is_empty() {
+        None
+    } else {
+        Some(route_clean)
+    };
+
+    let (target_url, url_redacted) = validate_and_redact_target_url(req.target_url)?;
+    if url_redacted {
+        redacted_field_count += 1;
+    }
+
+    if title_clean.is_empty() && summary_clean.is_empty() && error_log_clean.is_empty() {
+        return Err(OncallError::bad_request(
+            "empty_incident",
+            "Provide at least one of title, incidentSummary, or errorLog.",
+        ));
+    }
+
+    let baseline_ref = validate_safe_git_ref(
+        req.baseline_ref
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(DEFAULT_BASELINE_REF),
+    )
+    .map_err(|msg| OncallError::bad_request("invalid_git_ref", format!("baselineRef: {msg}")))?;
+
+    let target_ref = validate_safe_git_ref(
+        req.target_ref
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(DEFAULT_TARGET_REF),
+    )
+    .map_err(|msg| OncallError::bad_request("invalid_git_ref", format!("targetRef: {msg}")))?;
+
+    let mut explicit_selectors = Vec::new();
+    if let Some(raw_selectors) = req.selectors {
+        for raw_sel in raw_selectors.into_iter().take(MAX_SELECTORS) {
+            let (clean_sel, sel_redacted) = redact_and_bound_text(&raw_sel, 160);
+            if sel_redacted {
+                redacted_field_count += 1;
+            }
+            if !clean_sel.is_empty() {
+                explicit_selectors.push(clean_sel);
+            }
+        }
+    }
+
+    let combined_text = [
+        title_clean.as_str(),
+        summary_clean.as_str(),
+        error_log_clean.as_str(),
+        stack_clean.as_str(),
+        affected_route.as_deref().unwrap_or(""),
+        target_url.as_deref().unwrap_or(""),
+    ]
+    .join("\n");
+
+    let signals =
+        parse_incident_signals(&combined_text, affected_route.as_deref(), &explicit_selectors);
+    let surface = req
+        .surface
+        .unwrap_or_else(|| infer_surface(&combined_text, &signals));
+    let severity = infer_severity(&combined_text, &signals);
+
+    let effective_title = if !title_clean.is_empty() {
+        title_clean
+    } else {
+        derive_title_from_summary(&summary_clean, &error_log_clean)
+    };
+    let effective_summary = if !summary_clean.is_empty() {
+        summary_clean
+    } else if !error_log_clean.is_empty() {
+        error_log_clean
+    } else {
+        effective_title.clone()
+    };
+
+    let steps = build_bounded_repro_steps(
+        surface,
+        &baseline_ref,
+        &target_ref,
+        affected_route.as_deref(),
+        target_url.as_deref(),
+        &signals,
+    );
+
+    let canonical_spec = json!({
+        "schemaVersion": ONCALL_REPRO_SCHEMA_VERSION,
+        "title": effective_title,
+        "incidentSummary": effective_summary,
+        "surface": surface,
+        "severity": severity,
+        "baselineRef": baseline_ref,
+        "targetRef": target_ref,
+        "affectedRoute": affected_route,
+        "targetUrl": target_url,
+        "signals": signals,
+        "steps": steps,
+    });
+    let canonical_bytes = serde_json::to_vec(&canonical_spec)
+        .map_err(|err| OncallError::internal("serialize_failed", err.to_string()))?;
+    let spec_sha256 = sha256_hex(&canonical_bytes);
+    let short_hash = sha256_short_hex(&canonical_bytes);
+    let unique_suffix = &Uuid::new_v4().simple().to_string()[..8];
+    let plan_id = format!("repro-{short_hash}-{unique_suffix}");
+    let now = Utc::now().to_rfc3339();
+
+    let evidence_receipt = ReproEvidenceReceipt {
+        spec_sha256,
+        redaction_applied: redacted_field_count > 0,
+        redacted_field_count,
+        paid_llm_calls: 0,
+        auto_mutate: false,
+        not_af_run_done: true,
+        verified_scope: vec![
+            "incident_parsed_deterministically".to_string(),
+            "secret_redaction_clean".to_string(),
+            "git_refs_validated".to_string(),
+            "readonly_plan_spec_generated".to_string(),
+        ],
+        unverified_scope: vec![
+            "live_sandbox_execution_not_run".to_string(),
+            "baseline_vs_target_diff_not_executed".to_string(),
+            "not_af_run_done_or_merge_approval".to_string(),
+        ],
+    };
+
+    Ok(OncallReproPlan {
+        schema_version: ONCALL_REPRO_SCHEMA_VERSION.to_string(),
+        plan_id,
+        created_at: now.clone(),
+        updated_at: now,
+        title: effective_title,
+        incident_summary: effective_summary,
+        surface,
+        severity,
+        baseline_ref,
+        target_ref,
+        affected_route,
+        target_url,
+        execution_mode: "read_only_sandbox".to_string(),
+        approval_status: ReproApprovalStatus::AwaitingOwnerApproval,
+        decision_actor: None,
+        decision_reason: None,
+        decided_at: None,
+        signals,
+        steps,
+        evidence_receipt,
+    })
+}
+
+fn derive_title_from_summary(summary: &str, error_log: &str) -> String {
+    let source = if !summary.is_empty() {
+        summary
+    } else {
+        error_log
+    };
+    let first_line = source.lines().next().unwrap_or("On-call incident").trim();
+    truncate_chars(first_line, 96)
+}
+
+fn strip_redaction_markers(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0usize;
+    while let Some(rel) = text[cursor..].find("[REDACTED") {
+        let start = cursor + rel;
+        out.push_str(&text[cursor..start]);
+        if let Some(close_rel) = text[start..].find(']') {
+            cursor = start + close_rel + 1;
+            out.push(' ');
+        } else {
+            out.push_str(&text[start..]);
+            return out;
+        }
+    }
+    out.push_str(&text[cursor..]);
+    out
+}
+
+pub fn parse_incident_signals(
+    text: &str,
+    explicit_route: Option<&str>,
+    explicit_selectors: &[String],
+) -> ParsedIncidentSignals {
+    let mut http_statuses = BTreeSet::new();
+    let mut error_classes = BTreeSet::new();
+    let mut routes = BTreeSet::new();
+    let mut selectors = BTreeSet::new();
+    let mut candidate_refs = BTreeSet::new();
+    let mut journeys = BTreeSet::new();
+
+    if let Some(route) = explicit_route.map(str::trim).filter(|s| s.starts_with('/')) {
+        routes.insert(route.to_string());
+    }
+    for sel in explicit_selectors {
+        selectors.insert(sel.clone());
+    }
+
+    let cleaned_for_scan = strip_redaction_markers(text);
+    let lower = cleaned_for_scan.to_ascii_lowercase();
+    for code in [
+        400u16, 401, 403, 404, 408, 409, 422, 429, 500, 502, 503, 504,
+    ] {
+        let token = code.to_string();
+        if contains_status_token(&lower, &token) {
+            http_statuses.insert(code);
+        }
+    }
+
+    let known_errors = [
+        ("typeerror", "TypeError"),
+        ("referenceerror", "ReferenceError"),
+        ("syntaxerror", "SyntaxError"),
+        ("timeouterror", "TimeoutError"),
+        ("assertionerror", "AssertionError"),
+        ("panic", "RustPanic"),
+        ("sqlite_busy", "SQLITE_BUSY"),
+        ("econnrefused", "ECONNREFUSED"),
+        ("cors", "CorsError"),
+        ("oom", "OutOfMemory"),
+        ("hydration", "HydrationMismatch"),
+        ("vertical crush", "VerticalCrush"),
+        ("overflow", "LayoutOverflow"),
+    ];
+    for (needle, label) in known_errors {
+        if lower.contains(needle) {
+            error_classes.insert(label.to_string());
+        }
+    }
+
+    for raw_token in cleaned_for_scan.split(|c: char| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                ',' | ';' | '"' | '\'' | '(' | ')' | '[' | ']' | '<' | '>' | '`'
+            )
+    }) {
+        let token = raw_token.trim_matches(|c: char| matches!(c, '.' | ':' | '!'));
+        if token.is_empty() {
+            continue;
+        }
+        if (token.starts_with("testid:")
+            || token.starts_with("gpui-id:")
+            || token.starts_with("ios-id:")
+            || token.starts_with("android-tag:")
+            || token.starts_with("api:"))
+            && selectors.len() < MAX_SELECTORS
+        {
+            selectors.insert(truncate_chars(token, 128));
+        }
+        if (token.starts_with("/api/")
+            || token.starts_with("/bots")
+            || token.starts_with("/inbox")
+            || token.starts_with("/projects")
+            || token.starts_with("/settings")
+            || token.starts_with("/incidents")
+            || token.starts_with("/health-studio"))
+            && routes.len() < MAX_ROUTES
+        {
+            let clean_route = token.split('?').next().unwrap_or(token);
+            routes.insert(truncate_chars(clean_route, 128));
+        }
+        if !token.starts_with("sha256:")
+            && is_commit_sha_token(token)
+            && candidate_refs.len() < MAX_SIGNALS_PER_KIND
+        {
+            candidate_refs.insert(token.to_string());
+        }
+    }
+
+    let journey_hints = [
+        ("bot", "bot_chat"),
+        ("봇", "bot_chat"),
+        ("room", "group_room"),
+        ("stop & send", "group_room"),
+        ("inbox", "approvals_estop"),
+        ("estop", "approvals_estop"),
+        ("approval", "approvals_estop"),
+        ("qa", "qa_pane"),
+        ("browser", "qa_pane"),
+        ("cdp", "qa_pane"),
+        ("tailscale", "settings_pairing"),
+        ("pair", "settings_pairing"),
+        ("qr", "settings_pairing"),
+        ("health-summary", "health_studio"),
+        ("hill-climb", "health_studio"),
+        ("project", "home_projects"),
+        ("session", "home_projects"),
+    ];
+    for (hint, journey) in journey_hints {
+        if lower.contains(hint) {
+            journeys.insert(journey.to_string());
+        }
+    }
+    if journeys.is_empty() {
+        journeys.insert("qa_pane".to_string());
+    }
+
+    ParsedIncidentSignals {
+        http_statuses: http_statuses
+            .into_iter()
+            .take(MAX_SIGNALS_PER_KIND)
+            .collect(),
+        error_classes: error_classes
+            .into_iter()
+            .take(MAX_SIGNALS_PER_KIND)
+            .collect(),
+        routes: routes.into_iter().take(MAX_ROUTES).collect(),
+        selectors: selectors.into_iter().take(MAX_SELECTORS).collect(),
+        candidate_refs: candidate_refs
+            .into_iter()
+            .take(MAX_SIGNALS_PER_KIND)
+            .collect(),
+        feature_map_journeys: journeys.into_iter().take(MAX_SIGNALS_PER_KIND).collect(),
+    }
+}
+
+fn floor_char_boundary_idx(s: &str, mut idx: usize) -> usize {
+    if idx >= s.len() {
+        return s.len();
+    }
+    while idx > 0 && !s.is_char_boundary(idx) {
+        idx -= 1;
+    }
+    idx
+}
+
+fn ceil_char_boundary_idx(s: &str, mut idx: usize) -> usize {
+    if idx >= s.len() {
+        return s.len();
+    }
+    while idx < s.len() && !s.is_char_boundary(idx) {
+        idx += 1;
+    }
+    idx
+}
+
+fn contains_status_token(lower_text: &str, code: &str) -> bool {
+    let bytes = lower_text.as_bytes();
+    let needle = code.as_bytes();
+    let mut start = 0usize;
+    while let Some(rel) = lower_text.get(start..).and_then(|slice| slice.find(code)) {
+        let pos = start + rel;
+        let end = pos + needle.len();
+        let before_ok = pos == 0 || !bytes[pos - 1].is_ascii_alphanumeric();
+        let after_ok = end == bytes.len() || !bytes[end].is_ascii_alphanumeric();
+        if before_ok && after_ok {
+            let ctx_start = floor_char_boundary_idx(lower_text, pos.saturating_sub(24));
+            let ctx_end = ceil_char_boundary_idx(lower_text, end.saturating_add(24));
+            if let Some(ctx) = lower_text.get(ctx_start..ctx_end)
+                && (ctx.contains("http")
+                    || ctx.contains("status")
+                    || ctx.contains("error")
+                    || ctx.contains("code")
+                    || ctx.contains("returned")
+                    || ctx.contains("got")
+                    || ctx.contains("오류")
+                    || ctx.contains("상태")
+                    || ctx.contains("응답"))
+            {
+                return true;
+            }
+        }
+        start = end;
+    }
+    false
+}
+
+fn is_commit_sha_token(token: &str) -> bool {
+    let len = token.len();
+    if !(7..=40).contains(&len) {
+        return false;
+    }
+    let all_hex = token
+        .bytes()
+        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+    let has_digit = token.bytes().any(|b| b.is_ascii_digit());
+    let has_alpha = token.bytes().any(|b| (b'a'..=b'f').contains(&b));
+    all_hex && has_digit && has_alpha
+}
+
+fn contains_whole_word(lower_text: &str, word: &str) -> bool {
+    let bytes = lower_text.as_bytes();
+    let needle = word.as_bytes();
+    let mut start = 0usize;
+    while let Some(rel) = lower_text.get(start..).and_then(|slice| slice.find(word)) {
+        let pos = start + rel;
+        let end = pos + needle.len();
+        let before_ok = pos == 0 || !bytes[pos - 1].is_ascii_alphanumeric();
+        let after_ok = end == bytes.len() || !bytes[end].is_ascii_alphanumeric();
+        if before_ok && after_ok {
+            return true;
+        }
+        start = end;
+    }
+    false
+}
+
+fn infer_surface(text: &str, signals: &ParsedIncidentSignals) -> ReproSurface {
+    if signals.selectors.iter().any(|s| s.starts_with("gpui-id:")) {
+        return ReproSurface::Gpui;
+    }
+    if signals.selectors.iter().any(|s| s.starts_with("ios-id:")) {
+        return ReproSurface::Ios;
+    }
+    if signals
+        .selectors
+        .iter()
+        .any(|s| s.starts_with("android-tag:"))
+    {
+        return ReproSurface::Android;
+    }
+    if signals.selectors.iter().any(|s| s.starts_with("testid:")) {
+        return ReproSurface::Web;
+    }
+    let cleaned = strip_redaction_markers(text);
+    let lower = cleaned.to_ascii_lowercase();
+    if contains_whole_word(&lower, "gpui") {
+        return ReproSurface::Gpui;
+    }
+    if contains_whole_word(&lower, "ios")
+        || contains_whole_word(&lower, "xcode")
+        || contains_whole_word(&lower, "simctl")
+    {
+        return ReproSurface::Ios;
+    }
+    if contains_whole_word(&lower, "android") || contains_whole_word(&lower, "adb") {
+        return ReproSurface::Android;
+    }
+    if signals.routes.iter().any(|r| r.starts_with("/api/"))
+        && !contains_whole_word(&lower, "browser")
+        && !contains_whole_word(&lower, "viewport")
+    {
+        return ReproSurface::Api;
+    }
+    ReproSurface::Web
+}
+
+fn infer_severity(text: &str, signals: &ParsedIncidentSignals) -> IncidentSeverity {
+    let lower = text.to_ascii_lowercase();
+    if lower.contains("sev0")
+        || lower.contains("sev1")
+        || lower.contains("critical")
+        || lower.contains("data loss")
+        || lower.contains("outage")
+        || signals
+            .error_classes
+            .iter()
+            .any(|e| e == "RustPanic" || e == "OutOfMemory")
+        || signals.http_statuses.iter().any(|&code| code >= 500)
+    {
+        return IncidentSeverity::Critical;
+    }
+    if lower.contains("sev2")
+        || lower.contains("regression")
+        || lower.contains("broken")
+        || lower.contains("crash")
+        || !signals.error_classes.is_empty()
+        || !signals.http_statuses.is_empty()
+    {
+        return IncidentSeverity::High;
+    }
+    if lower.contains("slow") || lower.contains("flaky") || lower.contains("layout") {
+        return IncidentSeverity::Medium;
+    }
+    IncidentSeverity::Low
+}
+
+fn journey_display_label(journey: &str) -> &'static str {
+    match journey {
+        "home_projects" => "홈·프로젝트",
+        "bot_chat" => "1:1 봇 대화",
+        "group_room" => "그룹 대화",
+        "approvals_estop" => "사람 승인·전체 정지",
+        "qa_pane" => "QA 화면",
+        "settings_pairing" => "설정·기기 연결",
+        "health_studio" => "건강 스튜디오",
+        _ => "일반 화면",
+    }
+}
+
+fn build_bounded_repro_steps(
+    surface: ReproSurface,
+    baseline_ref: &str,
+    target_ref: &str,
+    affected_route: Option<&str>,
+    target_url: Option<&str>,
+    signals: &ParsedIncidentSignals,
+) -> Vec<ReproStepSpec> {
+    let probe_target = affected_route
+        .or(target_url)
+        .or_else(|| signals.routes.first().map(String::as_str))
+        .unwrap_or("/");
+    let journey_label = signals
+        .feature_map_journeys
+        .iter()
+        .map(|j| journey_display_label(j))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let probe_tool = match surface {
+        ReproSurface::Web => "qa_browser",
+        ReproSurface::Gpui => "control_desk_gpui",
+        ReproSurface::Ios | ReproSurface::Android => "qa_mobile_readonly",
+        ReproSurface::Api => "http_readonly",
+    };
+
+    let mut steps = vec![
+        ReproStepSpec {
+            step_index: 1,
+            id: "desk_doctor_preflight".to_string(),
+            title: "사전 진단 게이트 확인".to_string(),
+            tool: "desk-doctor".to_string(),
+            target_ref: None,
+            action_summary: "격리된 임시 홈과 별도 포트에서 사전 진단을 실행해 서버와 실행 환경이 정상인지 확인합니다."
+                .to_string(),
+            read_only: true,
+            requires_approval: true,
+            max_duration_sec: 15,
+        },
+        ReproStepSpec {
+            step_index: 2,
+            id: "feature_map_selector_check".to_string(),
+            title: "화면 요소·경로 정합성 검증".to_string(),
+            tool: "feature-map".to_string(),
+            target_ref: Some(target_ref.to_string()),
+            action_summary: format!(
+                "관련 사용자 흐름({journey_label})의 대상 경로({probe_target})와 화면 식별자가 현재 코드와 일치하는지 확인합니다."
+            ),
+            read_only: true,
+            requires_approval: true,
+            max_duration_sec: 20,
+        },
+        ReproStepSpec {
+            step_index: 3,
+            id: "baseline_sandbox_probe".to_string(),
+            title: format!("기준 커밋({baseline_ref}) 읽기 전용 재현 확인"),
+            tool: probe_tool.to_string(),
+            target_ref: Some(baseline_ref.to_string()),
+            action_summary: format!(
+                "격리 환경에서 기준 커밋({baseline_ref})의 {probe_target} 경로를 읽기 전용으로 확인하고 화면과 진단 로그를 수집합니다."
+            ),
+            read_only: true,
+            requires_approval: true,
+            max_duration_sec: 60,
+        },
+        ReproStepSpec {
+            step_index: 4,
+            id: "target_sandbox_probe".to_string(),
+            title: format!("비교 대상({target_ref}) 읽기 전용 재현 확인"),
+            tool: probe_tool.to_string(),
+            target_ref: Some(target_ref.to_string()),
+            action_summary: format!(
+                "같은 입력과 화면 크기로 비교 대상({target_ref})의 {probe_target} 경로를 읽기 전용으로 재현하고 콘솔·응답 오류를 수집합니다."
+            ),
+            read_only: true,
+            requires_approval: true,
+            max_duration_sec: 60,
+        },
+        ReproStepSpec {
+            step_index: 5,
+            id: "baseline_vs_target_diff".to_string(),
+            title: "이전 커밋 대비 회귀 증거 비교".to_string(),
+            tool: "qa_diff_report".to_string(),
+            target_ref: Some(format!("{baseline_ref}..{target_ref}")),
+            action_summary: format!(
+                "{baseline_ref}와 {target_ref}의 화면·DOM·상태 코드를 비교해 회귀 여부를 정리합니다(시크릿 마스킹 필수)."
+            ),
+            read_only: true,
+            requires_approval: true,
+            max_duration_sec: 30,
+        },
+        ReproStepSpec {
+            step_index: 6,
+            id: "seal_evidence_receipt".to_string(),
+            title: "관찰 증거 리포트 정리".to_string(),
+            tool: "evidence-receipt".to_string(),
+            target_ref: None,
+            action_summary: "직접 확인한 범위와 아직 확인하지 못한 범위를 나누어 증거 리포트로 남깁니다(완료 판정이나 PR 머지 승인을 대신하지 않음)."
+                .to_string(),
+            read_only: true,
+            requires_approval: true,
+            max_duration_sec: 10,
+        },
+    ];
+
+    if !signals.selectors.is_empty() && steps.len() < MAX_REPRO_STEPS {
+        steps.insert(
+            4,
+            ReproStepSpec {
+                step_index: 5,
+                id: "selector_targeted_capture".to_string(),
+                title: "식별된 화면 요소 레이아웃·상태 점검".to_string(),
+                tool: probe_tool.to_string(),
+                target_ref: Some(target_ref.to_string()),
+                action_summary: format!(
+                    "장애 보고에서 추출한 화면 요소 {}개의 표시 상태, 잘림, 오버플로를 읽기 전용으로 측정합니다.",
+                    signals.selectors.len()
+                ),
+                read_only: true,
+                requires_approval: true,
+                max_duration_sec: 30,
+            },
+        );
+        for (idx, step) in steps.iter_mut().enumerate() {
+            step.step_index = idx + 1;
+        }
+    }
+
+    steps.truncate(MAX_REPRO_STEPS);
+    steps
+}
+
+fn verify_plan_clean_of_secrets(plan: &OncallReproPlan) -> Result<(), OncallError> {
+    let serialized = serde_json::to_string(plan)
+        .map_err(|err| OncallError::internal("serialize_failed", err.to_string()))?;
+    inspect_text_clean(&serialized).map_err(|_| {
+        OncallError::unprocessable(
+            "secret_redaction_failed",
+            "Refused to persist repro plan because unredacted secret material was detected.",
+        )
+    })
+}
+
+fn repro_store_path(data_dir: &Path) -> PathBuf {
+    data_dir.join(ONCALL_SUBDIR).join(REPRO_RUNS_FILE)
+}
+
+fn load_repro_runs(data_dir: &Path) -> Result<Vec<OncallReproPlan>, OncallError> {
+    let path = repro_store_path(data_dir);
+    if !path.exists() {
+        return Ok(Vec::new());
+    }
+    let raw = fs::read_to_string(&path).map_err(|err| {
+        OncallError::internal(
+            "repro_store_read_failed",
+            format!("Failed to read store: {err}"),
+        )
+    })?;
+    let store: PersistedReproStore = serde_json::from_str(&raw).map_err(|err| {
+        OncallError::internal(
+            "repro_store_corrupt",
+            format!("Corrupt on-call repro store: {err}"),
+        )
+    })?;
+    if store.schema_version != ONCALL_REPRO_SCHEMA_VERSION {
+        return Err(OncallError::internal(
+            "repro_store_schema_mismatch",
+            "Unsupported on-call repro store schema version.",
+        ));
+    }
+    Ok(store.runs)
+}
+
+fn save_repro_runs(data_dir: &Path, runs: &[OncallReproPlan]) -> Result<(), OncallError> {
+    let dir = data_dir.join(ONCALL_SUBDIR);
+    fs::create_dir_all(&dir).map_err(|err| {
+        OncallError::internal(
+            "repro_store_mkdir_failed",
+            format!("Failed to create dir: {err}"),
+        )
+    })?;
+    let store = PersistedReproStore {
+        schema_version: ONCALL_REPRO_SCHEMA_VERSION.to_string(),
+        runs: runs.to_vec(),
+    };
+    let encoded = serde_json::to_string_pretty(&store)
+        .map_err(|err| OncallError::internal("serialize_failed", err.to_string()))?;
+    inspect_text_clean(&encoded).map_err(|_| {
+        OncallError::unprocessable(
+            "secret_redaction_failed",
+            "Refused to write on-call repro store containing unredacted secrets.",
+        )
+    })?;
+    let target = repro_store_path(data_dir);
+    let tmp = dir.join(format!(".{REPRO_RUNS_FILE}.{}.tmp", Uuid::new_v4().simple()));
+    fs::write(&tmp, format!("{encoded}\n")).map_err(|err| {
+        OncallError::internal(
+            "repro_store_write_failed",
+            format!("Failed to write tmp: {err}"),
+        )
+    })?;
+    fs::rename(&tmp, &target).map_err(|err| {
+        let _ = fs::remove_file(&tmp);
+        OncallError::internal(
+            "repro_store_rename_failed",
+            format!("Failed to commit store: {err}"),
+        )
+    })
+}
+
+fn persist_new_plan(data_dir: &Path, plan: OncallReproPlan) -> Result<(), OncallError> {
+    let mut runs = load_repro_runs(data_dir)?;
+    for existing in &mut runs {
+        sanitize_loaded_plan(existing);
+    }
+    if runs.len() >= MAX_REPRO_RUNS_STORED {
+        if let Some(evict_idx) = runs
+            .iter()
+            .rposition(|r| r.approval_status != ReproApprovalStatus::AwaitingOwnerApproval)
+        {
+            runs.remove(evict_idx);
+        } else {
+            return Err(OncallError::conflict(
+                "repro_queue_full",
+                "Maximum number of pending approval repro plans reached; decide existing plans first.",
+            ));
+        }
+    }
+    runs.insert(0, plan);
+    save_repro_runs(data_dir, &runs)
+}
+
+fn apply_plan_decision(
+    data_dir: &Path,
+    plan_id: &str,
+    target_status: ReproApprovalStatus,
+    actor: String,
+    reason: Option<String>,
+) -> Result<OncallReproPlan, OncallError> {
+    let mut runs = load_repro_runs(data_dir)?;
+    for existing in &mut runs {
+        sanitize_loaded_plan(existing);
+    }
+    let Some(entry) = runs.iter_mut().find(|r| r.plan_id == plan_id) else {
+        return Err(OncallError::not_found(
+            "plan_not_found",
+            format!("Repro plan '{plan_id}' was not found."),
+        ));
+    };
+    if entry.approval_status != ReproApprovalStatus::AwaitingOwnerApproval {
+        return Err(OncallError::conflict(
+            "already_decided",
+            format!("Repro plan '{plan_id}' has already been decided."),
+        ));
+    }
+    let now = Utc::now().to_rfc3339();
+    entry.approval_status = target_status;
+    entry.decision_actor = if actor.is_empty() {
+        Some("desktop_owner:local".to_string())
+    } else {
+        Some(actor)
+    };
+    entry.decision_reason = reason;
+    entry.decided_at = Some(now.clone());
+    entry.updated_at = now;
+    let updated = entry.clone();
+    verify_plan_clean_of_secrets(&updated)?;
+    save_repro_runs(data_dir, &runs)?;
+    Ok(updated)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_safe_git_ref_rejects_shell_injection_and_check_ref_format_violations() {
+        assert!(validate_safe_git_ref("main").is_ok());
+        assert!(validate_safe_git_ref("HEAD~1").is_ok());
+        assert!(validate_safe_git_ref("feat/195-oncall_repro.v1").is_ok());
+        assert!(validate_safe_git_ref("--exec=rm").is_err());
+        assert!(validate_safe_git_ref("main..evil").is_err());
+        assert!(validate_safe_git_ref("main;echo hi").is_err());
+        assert!(validate_safe_git_ref("main$(whoami)").is_err());
+        assert!(validate_safe_git_ref("branch.lock").is_err());
+        assert!(validate_safe_git_ref("refs/.hidden").is_err());
+        assert!(validate_safe_git_ref("^HEAD").is_err());
+        assert!(validate_safe_git_ref("~1").is_err());
+        assert!(validate_safe_git_ref("").is_err());
+    }
+
+    #[test]
+    fn parse_incident_signals_handles_korean_utf8_boundaries_and_ignores_redaction_hashes() {
+        let text = "가나다라마바사아자 503 오류 발생 [REDACTED sha256:9adbc1234567] commit 3d4212576";
+        let signals = parse_incident_signals(text, Some("/bots"), &["testid:bots-page".to_string()]);
+        assert!(signals.http_statuses.contains(&503));
+        assert!(signals.candidate_refs.contains(&"3d4212576".to_string()));
+        assert!(!signals.candidate_refs.contains(&"9adbc1234567".to_string()));
+        assert_eq!(infer_surface(text, &signals), ReproSurface::Web);
+    }
+
+    #[test]
+    fn is_class_b_off_value_matches_exact_one_only() {
+        assert!(is_class_b_off_value(Some("1")));
+        assert!(is_class_b_off_value(Some(" 1 ")));
+        assert!(!is_class_b_off_value(Some("true")));
+        assert!(!is_class_b_off_value(Some("0")));
+        assert!(!is_class_b_off_value(None));
+    }
+
+    #[test]
+    fn ssrf_host_guard_blocks_metadata_and_private_networks_but_allows_loopback() {
+        assert!(
+            validate_and_redact_target_url(Some("http://127.0.0.1:4173/bots".to_string())).is_ok()
+        );
+        assert!(
+            validate_and_redact_target_url(Some("http://localhost:3000/bots".to_string())).is_ok()
+        );
+        assert!(
+            validate_and_redact_target_url(Some(
+                "http://169.254.169.254/latest/meta-data/".to_string()
+            ))
+            .is_err()
+        );
+        assert!(validate_and_redact_target_url(Some("http://10.0.0.1/admin".to_string())).is_err());
+        assert!(
+            validate_and_redact_target_url(Some("https://service.internal/bots".to_string()))
+                .is_err()
+        );
+    }
+}

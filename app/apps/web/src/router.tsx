@@ -21,6 +21,7 @@ import { UnauthorizedScreen } from "@/components/shell/unauthorized";
 import { isChunkLoadError } from "@/lib/chunk-error";
 import { AGENT_TABS, type AgentTab } from "@/routes/agent-tabs";
 import type { AutomationsTab } from "@/routes/automations";
+import type { HealthStudioTab } from "@/routes/health-studio";
 import type { ProjectTab } from "@/routes/project";
 import { useConnectionStore } from "@/stores/connection";
 
@@ -47,6 +48,10 @@ const FactoryViewPage = lazyRouteComponent(
   "FactoryViewPage",
 );
 const HomePage = lazyRouteComponent(() => import("@/routes/home"), "HomePage");
+const HealthStudioPage = lazyRouteComponent(
+  () => import("@/routes/health-studio"),
+  "HealthStudioPage",
+);
 const InboxPage = lazyRouteComponent(() => import("@/routes/inbox"), "InboxPage");
 const IncidentsPage = lazyRouteComponent(() => import("@/routes/incidents"), "IncidentsPage");
 const NewSessionPage = lazyRouteComponent(() => import("@/routes/new-session"), "NewSessionPage");
@@ -346,6 +351,19 @@ const botDetailRoute = createRoute({
   }),
 });
 
+const HEALTH_STUDIO_TABS: readonly HealthStudioTab[] = ["health", "repro", "hill-climb"];
+const healthStudioRoute = createRoute({
+  getParentRoute: () => shell,
+  path: "/health-studio",
+  validateSearch: (s: Record<string, unknown>): { tab?: HealthStudioTab } =>
+    HEALTH_STUDIO_TABS.includes(s.tab as HealthStudioTab) ? { tab: s.tab as HealthStudioTab } : {},
+  component: withPage(HealthStudioPage, function HealthStudio() {
+    const { tab } = healthStudioRoute.useSearch();
+    const resolvedTab: HealthStudioTab = tab ?? "health";
+    return <HealthStudioPage key={resolvedTab} initialTab={resolvedTab} />;
+  }),
+});
+
 const routeTree = rootRoute.addChildren([
   shell.addChildren([
     createRoute({ getParentRoute: () => shell, path: "/", component: HomePage }),
@@ -374,6 +392,7 @@ const routeTree = rootRoute.addChildren([
     agentsRoute,
     botsRoute,
     botDetailRoute,
+    healthStudioRoute,
     createRoute({ getParentRoute: () => shell, path: "/channels", component: ChannelsPage }),
     createRoute({
       getParentRoute: () => shell,

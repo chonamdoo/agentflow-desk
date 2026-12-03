@@ -1659,6 +1659,42 @@
       ]
     },
     {
+      "id": "oncall-repro",
+      "tier": "desk",
+      "releases": [
+        {
+          "version": "1.0.0",
+          "source": {
+            "path": "skills/desk/oncall-repro/1.0.0",
+            "baseCommit": "3d4212576647688a981e2a0031ef4d4b3522b409"
+          },
+          "files": [
+            {
+              "relPath": "SKILL.md",
+              "sha256": "af39663503799a32dd056942038b3a167b62190eca4e9ca480bded453b568759",
+              "bytes": 2897
+            }
+          ],
+          "tree": {
+            "algo": "desk-tree-v1",
+            "sha256": "4796f536d79e382569266944affaaa5d6a9f397bd7d5e1806cbf4f00d4e78c9b"
+          },
+          "body": {
+            "algo": "desk-body-v1",
+            "sha256": "c00dce2111b664e85022e3faf727a97611e79d4464831b9d9a298820a711a3f8",
+            "bytes": 2588
+          },
+          "toolPolicy": [],
+          "license": "MIT",
+          "provenance": {
+            "origin": "agentflow-desk",
+            "upstream": null
+          },
+          "revoked": false
+        }
+      ]
+    },
+    {
       "id": "plan-reviewer",
       "tier": "desk",
       "releases": [

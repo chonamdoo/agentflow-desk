@@ -1,5 +1,5 @@
 import { Link } from "@tanstack/react-router";
-import { CheckCircle2, Cpu, Home, PanelLeftOpen, Search } from "lucide-react";
+import { Activity, CheckCircle2, Cpu, Home, PanelLeftOpen, Search } from "lucide-react";
 import { Fragment, type ReactNode } from "react";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { useI18n } from "@/lib/i18n";
@@ -51,6 +51,7 @@ export function SidebarRail({ onExpand }: { onExpand?: () => void } = {}) {
   const homeActive = useIsActive("/");
   const inboxActive = useIsActive("/inbox");
   const botsActive = useIsActive("/bots", false);
+  const healthStudioActive = useIsActive("/health-studio", false);
   const inboxCount =
     data?.inbox.filter((i) => i.status === "open" && !NON_ACTIONABLE_INBOX_KINDS.has(i.kind))
       .length ?? 0;
@@ -95,6 +96,11 @@ export function SidebarRail({ onExpand }: { onExpand?: () => void } = {}) {
         <RailItem label={t("nav.bots")} active={botsActive}>
           <Link to="/bots" aria-label={t("nav.bots")}>
             <Cpu className="size-4" />
+          </Link>
+        </RailItem>
+        <RailItem label={t("nav.healthStudio")} active={healthStudioActive}>
+          <Link to="/health-studio" aria-label={t("nav.healthStudio")}>
+            <Activity className="size-4" />
           </Link>
         </RailItem>
       </div>

@@ -45,8 +45,12 @@ use crate::http1::{
     empty_boxed_response, empty_status_response, has_unsupported_transfer_encoding,
     is_valid_http_host, parse_content_length_header, payload_too_large_response, read_bounded_body,
 };
+use crate::hill_climb_runs::{HillClimbContext, try_handle_hill_climb_runs};
 use crate::lock::DeskServerLock;
 use crate::model_discovery::{ModelDiscoveryCache, ProvidersUpdatedNotifier};
+use crate::oncall_repro::{
+    OncallReproContext, is_oncall_repro_disabled, try_handle_oncall_repro,
+};
 use crate::proxy::{
     ForwardOutcome, ProxyForwardOpts, UpstreamTarget, WsTunnel, WsUpgradeOpts,
     forward_request_outcome, forward_websocket_upgrade, is_websocket_upgrade, not_found_response,
@@ -2701,6 +2705,49 @@ async fn dispatch_authenticated(
             attach_cookie(resp, set_cookie),
             parts.method == Method::HEAD,
         ));
+    }
+
+    if !proxy_only
+        && let Some(data_dir) = state.data_dir.as_ref()
+    {
+        if let Some(resp) = try_handle_hill_climb_runs(
+            &parts.method,
+            &decoded_path,
+            &HillClimbContext {
+                data_dir,
+                raw_query: parts.uri.query(),
+                csp_host: csp_host_ref,
+                skip_csp,
+            },
+        )
+        .await
+        {
+            return Ok(finalize_local_response(
+                attach_cookie(resp, set_cookie),
+                parts.method == Method::HEAD,
+            ));
+        }
+        if let Some(resp) = try_handle_oncall_repro(
+            &parts.method,
+            &decoded_path,
+            &OncallReproContext {
+                data_dir,
+                host_mode: state.host_state.current_mode(),
+                actor: &actor,
+                raw_query: parts.uri.query(),
+                body: &body_bytes,
+                csp_host: csp_host_ref,
+                skip_csp,
+                class_b_off: is_oncall_repro_disabled(),
+            },
+        )
+        .await
+        {
+            return Ok(finalize_local_response(
+                attach_cookie(resp, set_cookie),
+                parts.method == Method::HEAD,
+            ));
+        }
     }
 
     if !proxy_only && let (Some(db), Some(data_dir)) = (state.db.as_ref(), state.data_dir.as_ref())

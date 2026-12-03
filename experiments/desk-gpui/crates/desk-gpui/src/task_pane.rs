@@ -30,6 +30,7 @@ pub enum SidebarSelection {
     Confirm,
     Connections,
     Schedule,
+    HealthStudio,
     Project(String),
     Bot(String),
     Room(String),
@@ -494,6 +495,7 @@ pub struct TaskListPane {
     scroll_handle: UniformListScrollHandle,
     sidebar_scroll: ScrollHandle,
     callbacks: SidebarCallbacks,
+    on_select_health_studio: Option<NavClickHandler>,
     pub layout_probe: Option<crate::bots_pane::LayoutProbe>,
 }
 
@@ -530,8 +532,13 @@ impl TaskListPane {
             scroll_handle: UniformListScrollHandle::new(),
             sidebar_scroll: ScrollHandle::new(),
             callbacks,
+            on_select_health_studio: None,
             layout_probe: None,
         }
+    }
+
+    pub fn set_on_select_health_studio(&mut self, handler: NavClickHandler) {
+        self.on_select_health_studio = Some(handler);
     }
 
     fn handle_project_delete_click(&mut self, project_id: &str, cx: &mut Context<Self>) {
@@ -1519,12 +1526,14 @@ impl Render for TaskListPane {
         let confirm_active = self.active_selection == SidebarSelection::Confirm;
         let connections_active = self.active_selection == SidebarSelection::Connections;
         let schedule_active = self.active_selection == SidebarSelection::Schedule;
+        let health_studio_active = self.active_selection == SidebarSelection::HealthStudio;
         let confirm_count = self.confirm_count;
         let on_home = self.callbacks.on_select_home.clone();
         let on_confirm = self.callbacks.on_select_confirm.clone();
         let on_connections = self.callbacks.on_select_connections.clone();
         let on_open_workflows = self.callbacks.on_open_workflows.clone();
         let on_schedule = self.callbacks.on_select_schedule.clone();
+        let on_health_studio = self.on_select_health_studio.clone();
         let on_add_project = self.callbacks.on_add_project.clone();
         let on_add_bot = self.callbacks.on_add_bot.clone();
 
@@ -1585,6 +1594,17 @@ impl Render for TaskListPane {
                 palette,
                 move || on_schedule(),
             ))
+            .when_some(on_health_studio, |this, on_health| {
+                this.child(render_primary_sidebar_row(
+                    "sidebar-nav-health-studio",
+                    IconName::Sparkles,
+                    "건강 스튜디오",
+                    health_studio_active,
+                    None,
+                    palette,
+                    move || on_health(),
+                ))
+            })
             .child(
                 div()
                     .flex_shrink_0()
