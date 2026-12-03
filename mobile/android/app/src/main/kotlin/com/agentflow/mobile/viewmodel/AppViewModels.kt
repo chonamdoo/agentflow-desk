@@ -83,6 +83,7 @@ import com.agentflow.mobile.core.agui.AgUiStreamSignal
 import com.agentflow.mobile.core.agui.AgUiStreamState
 import com.agentflow.mobile.core.model.ApprovalDecision
 import com.agentflow.mobile.core.model.ApprovalScopeChoice
+import com.agentflow.mobile.core.model.BotChatRole
 import com.agentflow.mobile.core.model.BotMessagePhase
 import com.agentflow.mobile.core.model.BotSummary
 import com.agentflow.mobile.core.model.DeskRealtimeEvent
@@ -451,7 +452,10 @@ class BotLiveViewModel @Inject constructor(
     private var streamJob: Job? = null
     private var realtimeJob: Job? = null
     private var historyJob: Job? = null
+    private var historySyncJob: Job? = null
+    private var pendingReplyPollJob: Job? = null
     private var attachedRunId: String? = null
+    private var isThreadVisible: Boolean = true
     private var botGeneration = 0L
     private var loadHistoryGeneration = 0L
     private data class PendingReplyRefresh(
@@ -486,11 +490,13 @@ class BotLiveViewModel @Inject constructor(
         stagedHandoffDrafts.remove(botId.trim())
 
     fun attach(bot: BotSummary) {
+        isThreadVisible = true
         val current = mutableState.value
         val sameBot = current.bot?.botId == bot.botId
         val sameRun = attachedRunId == bot.activeRunId
         val streamStatus = current.streamState.connectionStatus
         val streamDisconnected = streamJob?.isActive != true ||
+            realtimeJob == null ||
             streamStatus == AgUiConnectionStatus.FAILED ||
             (current.isLiveAttached && streamStatus == AgUiConnectionStatus.IDLE)
         val stagedPrompt = consumeStagedHandoffDraft(bot.botId)
@@ -500,6 +506,7 @@ class BotLiveViewModel @Inject constructor(
             if (stagedPrompt != null && mutableComposerState.value.input.isBlank()) {
                 mutableComposerState.value = mutableComposerState.value.copy(input = stagedPrompt)
             }
+            syncPendingReplyPolling(bot.botId)
             return
         }
 
@@ -511,6 +518,10 @@ class BotLiveViewModel @Inject constructor(
             replyRefreshJob?.cancel()
             replyRefreshJob = null
             pendingReplies.clear()
+            historySyncJob?.cancel()
+            historySyncJob = null
+            pendingReplyPollJob?.cancel()
+            pendingReplyPollJob = null
             mutableState.value = BotLiveUiState(bot = bot, isLoadingHistory = true)
             mutableComposerState.value = BotChatComposerState(input = stagedPrompt.orEmpty())
             historyJob?.cancel()
@@ -543,6 +554,7 @@ class BotLiveViewModel @Inject constructor(
             if (stagedPrompt != null && mutableComposerState.value.input.isBlank()) {
                 mutableComposerState.value = mutableComposerState.value.copy(input = stagedPrompt)
             }
+            refreshHistory(bot.botId)
             viewModelScope.launch { loadDetailInternal(bot.botId) }
         }
         streamJob?.cancel()
@@ -570,6 +582,39 @@ class BotLiveViewModel @Inject constructor(
             deskRealtime.observeEvents().collect { event ->
                 handleRealtimeEvent(bot.botId, event)
             }
+        }
+    }
+
+    fun setVisible(botId: String, visible: Boolean) {
+        if (mutableState.value.bot?.botId != botId) return
+        if (!visible) {
+            isThreadVisible = false
+            pendingReplyPollJob?.cancel()
+            pendingReplyPollJob = null
+            streamJob?.cancel()
+            streamJob = null
+            realtimeJob?.cancel()
+            realtimeJob = null
+            return
+        }
+        val wasHidden = !isThreadVisible
+        isThreadVisible = true
+        if (wasHidden || streamJob?.isActive != true || realtimeJob == null) {
+            reconnectIfDisconnected()
+        } else if (historyJob?.isActive != true) {
+            refreshHistory(botId)
+        }
+        syncPendingReplyPolling(botId)
+    }
+
+    fun refreshHistory(botId: String) {
+        if (mutableState.value.bot?.botId != botId) return
+        val generation = botGeneration
+        val currentConvId = mutableState.value.conversationId?.trim()?.takeIf { it.isNotEmpty() }
+        historySyncJob?.cancel()
+        historySyncJob = viewModelScope.launch {
+            if (generation != botGeneration) return@launch
+            loadHistory(botId, currentConvId)
         }
     }
 
@@ -629,7 +674,7 @@ class BotLiveViewModel @Inject constructor(
         botId: String,
         conversationId: String? = null,
         pendingBatch: Map<String, PendingReplyRefresh> = emptyMap(),
-    ) {
+    ): Boolean {
         val generation = botGeneration
         val requestHistoryGeneration = ++loadHistoryGeneration
         val activeConvAtStart = mutableState.value.conversationId?.trim()?.takeIf { it.isNotEmpty() }
@@ -641,7 +686,8 @@ class BotLiveViewModel @Inject constructor(
         if (generation != botGeneration ||
             requestHistoryGeneration != loadHistoryGeneration ||
             mutableState.value.bot?.botId != botId
-        ) return
+        ) return false
+        var applied = false
         result.onSuccess { thread ->
             val targetConvId = resolveBotHistoryTarget(
                 activeBotId = mutableState.value.bot?.botId,
@@ -664,17 +710,16 @@ class BotLiveViewModel @Inject constructor(
                     val requested = pendingBatch[message.messageId] ?: continue
                     val targetRev = requested.contentRevision
                     val messageRev = message.contentRevision
-                    val resolvedRev = when {
-                        messageRev == null -> targetRev
-                        targetRev == null -> messageRev
-                        else -> maxOf(messageRev, targetRev)
+                    val reachedRevision = targetRev == null || (messageRev != null && messageRev >= targetRev)
+                    val reachedPhase = !requested.phase.isFinal || !message.phase.isActiveProgress
+                    if (reachedRevision && reachedPhase) {
+                        val recordedPhase = if (message.phase == BotMessagePhase.UNKNOWN) {
+                            requested.phase
+                        } else {
+                            message.phase
+                        }
+                        recordRefreshed(message.messageId, messageRev ?: targetRev, recordedPhase)
                     }
-                    val resolvedPhase = when {
-                        message.phase.isFinal -> message.phase
-                        requested.phase.isFinal -> requested.phase
-                        else -> message.phase
-                    }
-                    recordRefreshed(message.messageId, resolvedRev, resolvedPhase)
                 }
             }
             mutableState.value = BotLiveReducer.reduce(
@@ -686,12 +731,70 @@ class BotLiveViewModel @Inject constructor(
                     request = requestBinding,
                 ),
             ).state
+            applied = true
+            syncPendingReplyPolling(botId)
         }.onFailure { error ->
             mutableState.value = BotLiveReducer.reduce(
                 mutableState.value,
                 BotLiveUiIntent.HistoryFailed(error.message ?: "대화 기록을 불러오지 못했습니다"),
             ).state
         }
+        return applied
+    }
+
+    private fun hasPendingAssistantReply(state: BotLiveUiState): Boolean =
+        state.chatMessages.any { message ->
+            message.role == BotChatRole.ASSISTANT &&
+                (message.phase.isActiveProgress || (!message.phase.isFinal && message.isFinal == false))
+        }
+
+    private fun syncPendingReplyPolling(botId: String, forceStart: Boolean = false) {
+        if (!isThreadVisible || mutableState.value.bot?.botId != botId) {
+            pendingReplyPollJob?.cancel()
+            pendingReplyPollJob = null
+            return
+        }
+        if (!forceStart && !hasPendingAssistantReply(mutableState.value)) {
+            pendingReplyPollJob?.cancel()
+            pendingReplyPollJob = null
+            return
+        }
+        if (pendingReplyPollJob?.isActive == true) return
+        val generation = botGeneration
+        lateinit var launchedJob: Job
+        launchedJob = viewModelScope.launch {
+            var expectPending = forceStart
+            var polls = 0
+            try {
+                while (isActive &&
+                    isThreadVisible &&
+                    generation == botGeneration &&
+                    mutableState.value.bot?.botId == botId &&
+                    polls < MAX_ACTIVE_REPLY_POLLS
+                ) {
+                    if (!expectPending && !hasPendingAssistantReply(mutableState.value)) break
+                    delay(ACTIVE_REPLY_POLL_INTERVAL_MS)
+                    if (!isActive ||
+                        !isThreadVisible ||
+                        generation != botGeneration ||
+                        mutableState.value.bot?.botId != botId
+                    ) break
+                    if (!expectPending && !hasPendingAssistantReply(mutableState.value)) break
+                    polls += 1
+                    val currentConvId = mutableState.value.conversationId?.trim()?.takeIf { it.isNotEmpty() }
+                    val succeeded = loadHistory(botId, currentConvId)
+                    if (succeeded) {
+                        expectPending = false
+                        if (!hasPendingAssistantReply(mutableState.value)) break
+                    }
+                }
+            } finally {
+                if (pendingReplyPollJob === launchedJob) {
+                    pendingReplyPollJob = null
+                }
+            }
+        }
+        pendingReplyPollJob = launchedJob
     }
 
     private fun refreshReply(botId: String, event: DeskRealtimeEvent.BotChatMessageTerminal) {
@@ -720,16 +823,19 @@ class BotLiveViewModel @Inject constructor(
                 val batch = pendingReplies
                     .filterValues { it.conversationId == conversationId }
                     .toMap()
-                loadHistory(botId, conversationId, batch)
-                if (generation == botGeneration) {
-                    for ((id, requested) in batch) {
-                        val latestPending = pendingReplies[id]
-                        if (latestPending != null &&
-                            latestPending.contentRevision == requested.contentRevision &&
-                            latestPending.phase == requested.phase
-                        ) {
-                            pendingReplies.remove(id)
-                        }
+                val loaded = loadHistory(botId, conversationId, batch)
+                if (generation != botGeneration) break
+                if (!loaded) {
+                    syncPendingReplyPolling(botId, forceStart = true)
+                    break
+                }
+                for ((id, requested) in batch) {
+                    val latestPending = pendingReplies[id]
+                    if (latestPending != null &&
+                        latestPending.contentRevision == requested.contentRevision &&
+                        latestPending.phase == requested.phase
+                    ) {
+                        pendingReplies.remove(id)
                     }
                 }
             }
@@ -738,6 +844,10 @@ class BotLiveViewModel @Inject constructor(
 
     private fun handleRealtimeEvent(botId: String, event: DeskRealtimeEvent) {
         val intent = when (event) {
+            is DeskRealtimeEvent.Reconnected -> {
+                refreshHistory(botId)
+                return
+            }
             is DeskRealtimeEvent.BotChatProgress -> {
                 if (event.botId.isNotEmpty() && event.botId != botId) return
                 val eventConvId = event.conversationId.trim()
@@ -793,10 +903,17 @@ class BotLiveViewModel @Inject constructor(
     }
 
     fun reconnectIfDisconnected() {
-        val currentBot = mutableState.value.bot ?: return
-        val status = mutableState.value.streamState.connectionStatus
-        if (streamJob?.isActive != true || status == AgUiConnectionStatus.FAILED || status == AgUiConnectionStatus.IDLE) {
+        val current = mutableState.value
+        val currentBot = current.bot ?: return
+        val status = current.streamState.connectionStatus
+        val disconnected = streamJob?.isActive != true ||
+            realtimeJob == null ||
+            status == AgUiConnectionStatus.FAILED ||
+            (current.isLiveAttached && status == AgUiConnectionStatus.IDLE)
+        if (disconnected) {
             attach(currentBot)
+        } else {
+            refreshHistory(currentBot.botId)
         }
     }
 
@@ -854,6 +971,7 @@ class BotLiveViewModel @Inject constructor(
         if (mutableState.value.bot?.botId != botId) return
         val generation = botGeneration
         val conversationId = mutableState.value.conversationId
+        val sentAttachmentIds = composer.attachments.mapTo(mutableSetOf()) { it.id }
         mutableComposerState.value = BotChatComposerReducer.sending(composer)
         viewModelScope.launch {
             botChat.sendMessage(botId, trimmed, conversationId, composer.selectedModel, composer.attachments)
@@ -874,7 +992,14 @@ class BotLiveViewModel @Inject constructor(
                             appended = appended,
                         ),
                     ).state
-                    mutableComposerState.value = BotChatComposerReducer.sent(composer)
+                    mutableComposerState.value = BotChatComposerReducer.sent(
+                        state = mutableComposerState.value,
+                        sentInput = trimmed,
+                        sentAttachmentIds = sentAttachmentIds,
+                    )
+                    val assistantMessage = result.assistantMessage
+                    val expectsPendingReply = assistantMessage == null || !assistantMessage.phase.isFinal
+                    syncPendingReplyPolling(botId, forceStart = expectsPendingReply)
                     if (result.hasPendingApproval || !result.linkedRunId.isNullOrBlank()) {
                         submittedChannel.trySend(result.linkedRunId ?: "chat-update")
                     }
@@ -1069,6 +1194,8 @@ class BotLiveViewModel @Inject constructor(
                     botGeneration++
                     replyRefreshJob?.cancel()
                     historyJob?.cancel()
+                    historySyncJob?.cancel()
+                    pendingReplyPollJob?.cancel()
                     streamJob?.cancel()
                     realtimeJob?.cancel()
                     mutableState.value = BotLiveReducer.reduce(
@@ -1102,10 +1229,18 @@ class BotLiveViewModel @Inject constructor(
     }
 
     override fun onCleared() {
+        replyRefreshJob?.cancel()
         historyJob?.cancel()
+        historySyncJob?.cancel()
+        pendingReplyPollJob?.cancel()
         streamJob?.cancel()
         realtimeJob?.cancel()
         super.onCleared()
+    }
+
+    private companion object {
+        const val ACTIVE_REPLY_POLL_INTERVAL_MS = 2_500L
+        const val MAX_ACTIVE_REPLY_POLLS = 240
     }
 
     private object NoOpDeskRealtimeRepository : DeskRealtimeRepository {

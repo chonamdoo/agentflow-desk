@@ -597,4 +597,146 @@ class HostFeatureRepositoriesTest {
         val result = BotChatRepositoryImpl(FakeHostRepository(), api).loadMessages("bot-1")
         assertTrue(result.isFailure)
     }
+
+    @Test
+    fun sendBotMessageBackfillsTopLevelConversationIdWhenServerOmitsNestedConversationId() = runTest {
+        val json = NetworkModule.provideJson()
+        MockWebServer().use { server ->
+            val botId = "b01a7f01-0003-4000-8000-af0000000003"
+            val convId = "conv-$botId"
+            server.enqueue(
+                MockResponse().setResponseCode(201).setBody(
+                    """
+                    {
+                      "ok": true,
+                      "conversationId": "$convId",
+                      "duplicate": false,
+                      "userMessage": {
+                        "messageId": "msg-user-5",
+                        "role": "user",
+                        "content": "조사해",
+                        "seq": 5,
+                        "phase": "done",
+                        "isFinal": true
+                      },
+                      "assistantMessage": {
+                        "messageId": "msg-asst-6",
+                        "role": "assistant",
+                        "content": "생각 중...",
+                        "seq": 6,
+                        "phase": "pending",
+                        "isFinal": false,
+                        "toolEvents": []
+                      },
+                      "pendingApprovals": [],
+                      "toolEvents": []
+                    }
+                    """.trimIndent(),
+                ),
+            )
+            val registry = ActiveHostRegistry().apply { update(server.url("/").toString().trimEnd('/'), "test-token") }
+            val client = NetworkModule.provideOkHttpClient(DynamicHostInterceptor(registry))
+            val api = NetworkModule.provideApiService(NetworkModule.provideRetrofit(client, json))
+            val repo = BotChatRepositoryImpl(FakeHostRepository(), api)
+
+            val sent = repo.sendMessage(botId, "조사해").getOrThrow()
+            assertEquals(convId, sent.conversationId)
+            assertEquals(convId, sent.userMessage?.conversationId)
+            assertEquals(convId, sent.assistantMessage?.conversationId)
+            assertEquals("조사해", sent.userMessage?.content)
+            assertEquals("생각 중...", sent.assistantMessage?.content)
+            assertEquals(com.agentflow.mobile.core.model.BotMessagePhase.PENDING, sent.assistantMessage?.phase)
+            assertEquals(false, sent.assistantMessage?.isFinal)
+        }
+    }
+
+    @Test
+    fun loadBotMessagesDecodesServerPagePayloadAndBackfillsBlankRowConversationIdWithoutRewritingMismatch() = runTest {
+        val json = NetworkModule.provideJson()
+        MockWebServer().use { server ->
+            val botId = "b01a7f01-0003-4000-8000-af0000000003"
+            val convId = "conv-$botId"
+            server.enqueue(
+                MockResponse().setBody(
+                    """
+                    {
+                      "ok": true,
+                      "botId": "$botId",
+                      "conversationId": "$convId",
+                      "messages": [
+                        {
+                          "messageId": "msg-5",
+                          "conversationId": "$convId",
+                          "botId": "$botId",
+                          "seq": 5,
+                          "pageSeq": "5",
+                          "role": "user",
+                          "content": "조사해",
+                          "contentRevision": 1,
+                          "phase": "done",
+                          "isFinal": true,
+                          "clientMessageId": "mob-965cccbc",
+                          "linkedRunId": null,
+                          "linkedApprovalId": null,
+                          "linkedProjectId": null,
+                          "statusCode": null,
+                          "reasonCode": null,
+                          "toolEvents": [],
+                          "createdAt": 1764755066000,
+                          "toolOutputBlobId": null,
+                          "truncated": false
+                        },
+                        {
+                          "messageId": "msg-6",
+                          "conversationId": "",
+                          "botId": "$botId",
+                          "seq": 6,
+                          "pageSeq": "6",
+                          "role": "assistant",
+                          "content": "경쟁 레포 분석 완료",
+                          "contentRevision": 1,
+                          "phase": "done",
+                          "isFinal": true,
+                          "toolEvents": [{"kind":"tool","name":"web_search","detail":"repos"}],
+                          "createdAt": 1764755172000,
+                          "toolOutputBlobId": null,
+                          "truncated": false
+                        },
+                        {
+                          "messageId": "msg-other",
+                          "conversationId": "conv-other",
+                          "botId": "$botId",
+                          "seq": 7,
+                          "pageSeq": "7",
+                          "role": "assistant",
+                          "content": "다른 대화 메시지",
+                          "contentRevision": 1,
+                          "phase": "done",
+                          "isFinal": true,
+                          "toolEvents": [],
+                          "createdAt": 1764755180000
+                        }
+                      ],
+                      "items": [],
+                      "hasMore": false,
+                      "nextBeforeSeq": null
+                    }
+                    """.trimIndent(),
+                ),
+            )
+            val registry = ActiveHostRegistry().apply { update(server.url("/").toString().trimEnd('/'), "test-token") }
+            val client = NetworkModule.provideOkHttpClient(DynamicHostInterceptor(registry))
+            val api = NetworkModule.provideApiService(NetworkModule.provideRetrofit(client, json))
+            val repo = BotChatRepositoryImpl(FakeHostRepository(), api)
+
+            val thread = repo.loadMessages(botId).getOrThrow()
+            assertEquals(convId, thread.conversationId)
+            assertEquals(3, thread.messages.size)
+            assertEquals(convId, thread.messages[0].conversationId)
+            assertEquals(convId, thread.messages[1].conversationId)
+            assertEquals("conv-other", thread.messages[2].conversationId)
+            assertEquals(1, thread.messages[1].toolEvents.size)
+            assertEquals(com.agentflow.mobile.core.model.BotMessagePhase.DONE, thread.messages[1].phase)
+        }
+    }
 }

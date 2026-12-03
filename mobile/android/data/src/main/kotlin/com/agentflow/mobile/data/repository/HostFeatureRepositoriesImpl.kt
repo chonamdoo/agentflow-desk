@@ -224,9 +224,10 @@ class BotChatRepositoryImpl @Inject constructor(
                 val error = parseApiError(response.errorBody()?.string())
                 throw IllegalStateException(chatFailure(response.code(), error?.code, error?.message))
             }
+            val responseConversationId = body.conversationId?.trim()?.takeIf { it.isNotEmpty() }
             BotChatThread(
-                conversationId = body.conversationId?.trim()?.takeIf { it.isNotEmpty() },
-                messages = body.messages.map(::mapMessage),
+                conversationId = responseConversationId,
+                messages = body.messages.map { dto -> mapMessage(dto, responseConversationId) },
             )
         }
 
@@ -276,10 +277,13 @@ class BotChatRepositoryImpl @Inject constructor(
             val error = parseApiError(response.errorBody()?.string())
             throw IllegalStateException(chatFailure(response.code(), error?.code, error?.message))
         }
-        val userMsg = body.userMessage?.let(::mapMessage)
-        val assistantMsg = body.assistantMessage?.let(::mapMessage)
+        val resolvedConversationId = body.conversationId.trim()
+            .ifEmpty { conversationId?.trim().orEmpty() }
+            .takeIf { it.isNotEmpty() }
+        val userMsg = body.userMessage?.let { mapMessage(it, resolvedConversationId) }
+        val assistantMsg = body.assistantMessage?.let { mapMessage(it, resolvedConversationId) }
         BotChatSendResult(
-            conversationId = body.conversationId.ifBlank { conversationId },
+            conversationId = resolvedConversationId,
             userMessage = userMsg,
             assistantMessage = assistantMsg,
             linkedRunId = assistantMsg?.linkedRunId ?: userMsg?.linkedRunId,
@@ -321,7 +325,10 @@ class BotChatRepositoryImpl @Inject constructor(
         )
     }
 
-    private fun mapMessage(dto: BotChatMessageDto): BotChatMessage = DeskMappers.mapBotChatMessage(dto)
+    private fun mapMessage(
+        dto: BotChatMessageDto,
+        fallbackConversationId: String? = null,
+    ): BotChatMessage = DeskMappers.mapBotChatMessage(dto, fallbackConversationId)
 
     private fun chatFailure(httpCode: Int, code: String?, serverMessage: String?): String = when (code) {
         "mobile_scope_denied", "mobile_readonly", "mobile_forbidden" -> "거부 — 보기만 권한으로는 변경할 수 없습니다"

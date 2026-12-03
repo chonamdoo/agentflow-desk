@@ -738,14 +738,19 @@ fun AgentFlowAppShell(
                     LaunchedEffect(key.botId, connected) {
                         if (connected) qaViewModel.loadRequests()
                     }
-                    DisposableEffect(lifecycle, bot?.botId) {
+                    DisposableEffect(lifecycle, key.botId) {
                         val observer = LifecycleEventObserver { _, event ->
-                            if (event == Lifecycle.Event.ON_START) {
-                                botLiveViewModel.reconnectIfDisconnected()
+                            when (event) {
+                                Lifecycle.Event.ON_START -> botLiveViewModel.setVisible(key.botId, true)
+                                Lifecycle.Event.ON_STOP -> botLiveViewModel.setVisible(key.botId, false)
+                                else -> Unit
                             }
                         }
                         lifecycle.addObserver(observer)
-                        onDispose { lifecycle.removeObserver(observer) }
+                        onDispose {
+                            lifecycle.removeObserver(observer)
+                            botLiveViewModel.setVisible(key.botId, false)
+                        }
                     }
                     val finished = botLiveState.streamState.lastOutcome
                     LaunchedEffect(finished) {
