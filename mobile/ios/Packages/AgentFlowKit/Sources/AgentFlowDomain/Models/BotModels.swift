@@ -267,27 +267,43 @@ public struct BotChatSendResult: Sendable, Equatable, Hashable {
 
 public struct BotChatPollPolicy: Sendable, Equatable {
     public let activeIntervalSeconds: TimeInterval
+    public let idleIntervalSeconds: TimeInterval
     public let maxActivePolls: Int
 
     public init(
         activeIntervalSeconds: TimeInterval = 2,
+        idleIntervalSeconds: TimeInterval = 10,
         maxActivePolls: Int = 180
     ) {
         self.activeIntervalSeconds = activeIntervalSeconds
+        self.idleIntervalSeconds = idleIntervalSeconds
         self.maxActivePolls = maxActivePolls
     }
 
     public static let `default` = BotChatPollPolicy()
 
-    public static func hasInProgressAssistantMessage(in messages: [BotChatMessage]) -> Bool {
-        messages.contains { $0.role == .assistant && $0.phase.isInProgress }
+    public static func activeMessageIds(in messages: [BotChatMessage]) -> [String] {
+        messages
+            .filter { $0.role == .assistant && $0.phase.isInProgress }
+            .map(\.messageId)
+            .sorted()
     }
 
-    public func nextDelay(hasActiveTurn: Bool, activePolls: Int) -> TimeInterval? {
-        guard hasActiveTurn, activePolls < maxActivePolls else {
+    public static func hasInProgressAssistantMessage(in messages: [BotChatMessage]) -> Bool {
+        !activeMessageIds(in: messages).isEmpty
+    }
+
+    public func nextStep(
+        hasActiveTurn: Bool,
+        activePolls: Int
+    ) -> (delaySeconds: TimeInterval, nextActivePolls: Int)? {
+        guard hasActiveTurn else {
             return nil
         }
-        return activeIntervalSeconds
+        if activePolls < maxActivePolls {
+            return (activeIntervalSeconds, activePolls + 1)
+        }
+        return (idleIntervalSeconds, activePolls)
     }
 }
 

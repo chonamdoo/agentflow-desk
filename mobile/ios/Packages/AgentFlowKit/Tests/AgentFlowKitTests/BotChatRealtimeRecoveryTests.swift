@@ -89,6 +89,12 @@ private final class ControlledAgUiStreamClient: AgUiStreamingClient, @unchecked 
     private let lock = NSLock()
     private var continuation: AsyncStream<AgUiStreamOutput>.Continuation?
 
+    var isSubscribed: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return continuation != nil
+    }
+
     func stream(url: URL, bearerToken: String?) -> AsyncStream<AgUiStreamOutput> {
         AsyncStream { continuation in
             self.lock.lock()
@@ -117,6 +123,12 @@ private final class ControlledDeskProgressClient: DeskProgressStreamingClient, @
     private let lock = NSLock()
     private var continuation: AsyncStream<AgUiEvent>.Continuation?
 
+    var isSubscribed: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return continuation != nil
+    }
+
     func streamProgressEvents(botId: String, runId: String?) -> AsyncStream<AgUiEvent> {
         AsyncStream { continuation in
             self.lock.lock()
@@ -138,6 +150,60 @@ private final class ControlledDeskProgressClient: DeskProgressStreamingClient, @
         continuation = nil
         lock.unlock()
         active?.finish()
+    }
+}
+
+private final class ScriptedWebSocketConnection: DeskWebSocketConnection, @unchecked Sendable {
+    enum Step: Sendable {
+        case receive(String)
+        case fail(URLError.Code)
+    }
+
+    private let lock = NSLock()
+    private var steps: [Step]
+    private var sentTexts: [String] = []
+
+    init(steps: [Step]) {
+        self.steps = steps
+    }
+
+    func resume() {}
+
+    func receive() async throws -> URLSessionWebSocketTask.Message {
+        let next: Step? = {
+            lock.lock()
+            defer { lock.unlock() }
+            guard !steps.isEmpty else { return nil }
+            return steps.removeFirst()
+        }()
+        switch next {
+        case .receive(let text):
+            return .string(text)
+        case .fail(let code):
+            throw URLError(code)
+        case nil:
+            throw CancellationError()
+        }
+    }
+
+    func send(_ message: URLSessionWebSocketTask.Message) async throws {
+        if case .string(let text) = message {
+            recordSent(text)
+        }
+    }
+
+    private func recordSent(_ text: String) {
+        lock.withLock {
+            sentTexts.append(text)
+        }
+    }
+
+    func cancel(with closeCode: URLSessionWebSocketTask.CloseCode, reason: Data?) {}
+
+    func recordedSentTexts() -> [String] {
+        lock.lock()
+        defer { lock.unlock() }
+        return sentTexts
     }
 }
 
@@ -180,6 +246,22 @@ final class BotChatRealtimeRecoveryTests: XCTestCase {
             }
         }
         return data
+    }
+
+    @MainActor
+    private func waitUntil(
+        timeoutSeconds: TimeInterval = 2.0,
+        condition: @MainActor () -> Bool
+    ) async throws {
+        let deadline = Date().addingTimeInterval(timeoutSeconds)
+        while !condition() {
+            if Date() >= deadline {
+                XCTFail("Condition was not satisfied within \(timeoutSeconds)s")
+                return
+            }
+            await Task.yield()
+            try await Task.sleep(for: .milliseconds(5))
+        }
     }
 
     func testRealListBotChatMessagesPagePayloadDecodesOverlappingTurnsCleanly() throws {
@@ -297,7 +379,7 @@ final class BotChatRealtimeRecoveryTests: XCTestCase {
         XCTAssertFalse(BotChatPollPolicy.hasInProgressAssistantMessage(in: thread.messages))
     }
 
-    func testSendBotChatMessageSendsConversationIdAndBackfillsOmittedNestedIds() async throws {
+    func testSendBotChatMessageSendsConversationIdBackfillsOmittedIdsAndFailsClosedOnCorruptPayload() async throws {
         let botId = "b01a7f01-0003-4000-8000-af0000000003"
         let convId = "conv-b01a7f01-0003-4000-8000-af0000000003"
         let (repo, _) = try await makeRepository()
@@ -389,9 +471,42 @@ final class BotChatRealtimeRecoveryTests: XCTestCase {
             intent: .promptAccepted(botId: botId, result: mismatched)
         )
         XCTAssertTrue(reduced.state.chatMessagesByBotId[botId]?.isEmpty ?? true)
+
+        BotChatMockURLProtocol.configure { request in
+            let url = try XCTUnwrap(request.url)
+            let response = try XCTUnwrap(
+                HTTPURLResponse(url: url, statusCode: 201, httpVersion: nil, headerFields: ["Content-Type": "application/json"])
+            )
+            return (response, Data("{invalid-json".utf8))
+        }
+        do {
+            _ = try await repo.sendBotChatMessage(
+                botId: botId,
+                prompt: "broken",
+                conversationId: convId,
+                model: nil,
+                attachments: []
+            )
+            XCTFail("Expected decoding failure for malformed BotChatReceipt JSON")
+        } catch let error as DomainError {
+            guard case .networkFailure = error else {
+                return XCTFail("Expected .networkFailure, got \(error)")
+            }
+            let sendState = BotsReducer().reduce(
+                state: BotsState(selectedBotId: botId),
+                intent: .sendPrompt(botId: botId, prompt: "broken")
+            ).state
+            XCTAssertTrue(sendState.sendingPromptBotIds.contains(botId))
+            let failedState = BotsReducer().reduce(
+                state: sendState,
+                intent: .promptFailed(botId: botId, message: error.localizedDescription)
+            ).state
+            XCTAssertFalse(failedState.sendingPromptBotIds.contains(botId))
+            XCTAssertEqual(failedState.promptErrors[botId], error.localizedDescription)
+        }
     }
 
-    func testBotsReducerAppendsTwoOverlappingTurnsImmediatelyAndGuardsConversationSwitch() {
+    func testBotsReducerAppendsTwoOverlappingTurnsAndClearsFetchingOnFailureAndConversationSwitch() {
         let botId = "b01a7f01-0003-4000-8000-af0000000003"
         let convId = "conv-b01a7f01-0003-4000-8000-af0000000003"
         let reducer = BotsReducer()
@@ -434,7 +549,8 @@ final class BotChatRealtimeRecoveryTests: XCTestCase {
         state = accepted1.state
         XCTAssertEqual(state.chatConversationIdByBotId[botId], convId)
         XCTAssertEqual(state.chatMessagesByBotId[botId]?.map(\.messageId), ["m-5", "m-6"])
-        XCTAssertTrue(BotChatPollPolicy.hasInProgressAssistantMessage(in: state.chatMessagesByBotId[botId] ?? []))
+        XCTAssertTrue(state.fetchingChatBotIds.contains(botId))
+        XCTAssertEqual(BotChatPollPolicy.activeMessageIds(in: state.chatMessagesByBotId[botId] ?? []), ["m-6"])
 
         let send2 = reducer.reduce(state: state, intent: .sendPrompt(botId: botId, prompt: "너 스케줄 돌고 있어?"))
         state = send2.state
@@ -473,6 +589,37 @@ final class BotChatRealtimeRecoveryTests: XCTestCase {
         state = accepted2.state
         let genAfterTurn2 = state.chatLoadGenerationByBotId[botId]
         XCTAssertEqual(state.chatMessagesByBotId[botId]?.map(\.messageId), ["m-5", "m-6", "m-7", "m-8"])
+        XCTAssertEqual(BotChatPollPolicy.activeMessageIds(in: state.chatMessagesByBotId[botId] ?? []), ["m-6", "m-8"])
+
+        state = reducer.reduce(
+            state: state,
+            intent: .botMessagesFailed(
+                botId: botId,
+                requestedConversationId: convId,
+                generation: (genAfterTurn2 ?? 0) - 1,
+                message: "stale",
+                isNotFound: false
+            )
+        ).state
+        XCTAssertTrue(state.fetchingChatBotIds.contains(botId))
+
+        state = reducer.reduce(
+            state: state,
+            intent: .botMessagesFailed(
+                botId: botId,
+                requestedConversationId: convId,
+                generation: genAfterTurn2,
+                message: "HTTP 503",
+                isNotFound: false
+            )
+        ).state
+        XCTAssertFalse(state.fetchingChatBotIds.contains(botId))
+        XCTAssertEqual(state.chatMessagesErrorByBotId[botId], "HTTP 503")
+
+        let reloadAfterFail = reducer.reduce(state: state, intent: .loadBotMessages(botId: botId))
+        state = reloadAfterFail.state
+        let genAfterReload = state.chatLoadGenerationByBotId[botId]
+        XCTAssertTrue(state.fetchingChatBotIds.contains(botId))
 
         let m6Done = BotChatMessage(
             messageId: "m-6",
@@ -491,13 +638,13 @@ final class BotChatRealtimeRecoveryTests: XCTestCase {
             intent: .botMessagesLoaded(
                 botId: botId,
                 requestedConversationId: convId,
-                generation: genAfterTurn2,
+                generation: genAfterReload,
                 thread: BotChatThread(conversationId: convId, messages: [turn1Result.userMessage!, m6Done, turn2Result.userMessage!, m8Pending])
             )
         ).state
-        XCTAssertEqual(state.chatMessagesByBotId[botId]?.first(where: { $0.messageId == "m-6" })?.phase, .done)
-        XCTAssertEqual(state.chatMessagesByBotId[botId]?.first(where: { $0.messageId == "m-8" })?.phase, .pending)
-        XCTAssertTrue(BotChatPollPolicy.hasInProgressAssistantMessage(in: state.chatMessagesByBotId[botId] ?? []))
+        XCTAssertFalse(state.fetchingChatBotIds.contains(botId))
+        XCTAssertNil(state.chatMessagesErrorByBotId[botId])
+        XCTAssertEqual(BotChatPollPolicy.activeMessageIds(in: state.chatMessagesByBotId[botId] ?? []), ["m-8"])
 
         let m8Done = BotChatMessage(
             messageId: "m-8",
@@ -524,44 +671,118 @@ final class BotChatRealtimeRecoveryTests: XCTestCase {
         ).state
         XCTAssertFalse(BotChatPollPolicy.hasInProgressAssistantMessage(in: state.chatMessagesByBotId[botId] ?? []))
 
+        state = reducer.reduce(state: state, intent: .loadBotMessages(botId: botId)).state
+        XCTAssertTrue(state.fetchingChatBotIds.contains(botId))
         state = reducer.reduce(state: state, intent: .selectBotConversation(botId: botId, conversationId: "conv-other")).state
+        XCTAssertFalse(state.fetchingChatBotIds.contains(botId))
         state = reducer.reduce(state: state, intent: .promptAccepted(botId: botId, result: turn1Result)).state
         XCTAssertEqual(state.chatConversationIdByBotId[botId], "conv-other")
         XCTAssertTrue(state.chatMessagesByBotId[botId]?.isEmpty ?? false)
     }
 
-    func testDeskRealtimeReconnectStatePreservesLastSeenSeqAndHandlesResetAndResync() {
+    func testDeskRealtimeClientSubscribesFromLastSeenSeqOnReconnectAndYieldsResyncRequired() async throws {
+        let tokenStore = BotChatTestTokenStore()
+        let profileStore = RemoteProfileStore(tokenStore: tokenStore)
+        let profile = RemoteHostProfile(
+            id: "https://desk.tail.ts.net",
+            label: "Desk",
+            baseURL: try XCTUnwrap(URL(string: "https://desk.tail.ts.net"))
+        )
+        try await profileStore.saveProfile(profile, bearerToken: "cds_ws_tok")
+        _ = try await profileStore.selectProfile(id: profile.id)
+
+        let socket1 = ScriptedWebSocketConnection(steps: [
+            .receive(#"{"type":"hello","protocolVersion":1,"seq":898}"#),
+            .receive(#"{"type":"events","events":[{"seq":899,"type":"bot.chat.message","payload":{"botId":"b1","conversationId":"c1","messageId":"m-6","phase":"done","isFinal":true,"contentRevision":1},"ts":1000}]}"#),
+            .fail(.networkConnectionLost)
+        ])
+        let socket2 = ScriptedWebSocketConnection(steps: [
+            .receive(#"{"type":"hello","protocolVersion":1,"seq":902}"#),
+            .receive(#"{"type":"resync_required","reason":"retention_gap","requestedFromSeq":899,"minAvailableSeq":901,"headSeq":902}"#),
+            .receive(#"{"type":"events","events":[{"seq":902,"type":"bot.chat.message","payload":{"botId":"b1","conversationId":"c1","messageId":"m-8","phase":"done","isFinal":true,"contentRevision":1},"ts":2000}]}"#)
+        ])
+
+        final class SocketQueue: @unchecked Sendable {
+            private let lock = NSLock()
+            private var sockets: [ScriptedWebSocketConnection]
+            private var sleepDelays: [Double] = []
+
+            init(_ sockets: [ScriptedWebSocketConnection]) {
+                self.sockets = sockets
+            }
+
+            func nextSocket() -> ScriptedWebSocketConnection {
+                lock.lock()
+                defer { lock.unlock() }
+                if !sockets.isEmpty {
+                    return sockets.removeFirst()
+                }
+                return ScriptedWebSocketConnection(steps: [])
+            }
+
+            func recordSleep(_ delay: Double) {
+                lock.lock()
+                sleepDelays.append(delay)
+                lock.unlock()
+            }
+
+            func recordedSleeps() -> [Double] {
+                lock.lock()
+                defer { lock.unlock() }
+                return sleepDelays
+            }
+        }
+
+        let queue = SocketQueue([socket1, socket2])
+        let client = LiveDeskRoomRealtimeClient(
+            profileStore: profileStore,
+            webSocketFactory: { _ in queue.nextSocket() },
+            retrySleep: { delay in queue.recordSleep(delay) }
+        )
+
+        var received: [AgUiEvent] = []
+        for await event in client.streamProgressEvents(botId: "b1", runId: nil) {
+            received.append(event)
+            if received.count == 4 {
+                break
+            }
+        }
+
+        XCTAssertEqual(socket1.recordedSentTexts(), [#"{"type":"subscribe","fromSeq":898}"#])
+        XCTAssertEqual(socket2.recordedSentTexts(), [#"{"type":"subscribe","fromSeq":899}"#])
+        XCTAssertEqual(queue.recordedSleeps(), [0.75])
+        XCTAssertEqual(received.count, 4)
+
+        guard case .botChatMessage(let firstMsg, _) = received[0] else {
+            return XCTFail("Expected first event to be .botChatMessage")
+        }
+        XCTAssertEqual(firstMsg.messageId, "m-6")
+
+        guard case .custom(let reconnectName, _, _) = received[1] else {
+            return XCTFail("Expected second event to be reconnect resync")
+        }
+        XCTAssertEqual(reconnectName, "desk.realtime.resync")
+
+        guard case .custom(let gapResyncName, _, _) = received[2] else {
+            return XCTFail("Expected third event to be retention-gap resync")
+        }
+        XCTAssertEqual(gapResyncName, "desk.realtime.resync")
+
+        guard case .botChatMessage(let secondMsg, _) = received[3] else {
+            return XCTFail("Expected fourth event to be .botChatMessage")
+        }
+        XCTAssertEqual(secondMsg.messageId, "m-8")
+
         var cursor = DeskRealtimeReconnectState()
-        let first = cursor.handleHello(headSeq: 898)
-        XCTAssertEqual(first.subscribeFromSeq, 898)
-        XCTAssertFalse(first.shouldResync)
-        XCTAssertEqual(cursor.lastSeenSeq, 898)
-
-        let resync1 = cursor.recordFrame(maxEventSeq: 899, isResyncRequired: false)
-        XCTAssertFalse(resync1)
-        XCTAssertEqual(cursor.lastSeenSeq, 899)
-
+        _ = cursor.handleHello(headSeq: 898)
+        _ = cursor.recordFrame(maxEventSeq: 899, isResyncRequired: false)
         XCTAssertEqual(cursor.recordFailureDelaySeconds(), 0.75, accuracy: 0.001)
         XCTAssertEqual(cursor.recordFailureDelaySeconds(), 1.5, accuracy: 0.001)
         XCTAssertEqual(cursor.recordFailureDelaySeconds(), 3.0, accuracy: 0.001)
-
-        let reconnect = cursor.handleHello(headSeq: 902)
-        XCTAssertEqual(reconnect.subscribeFromSeq, 899)
-        XCTAssertTrue(reconnect.shouldResync)
-        XCTAssertEqual(cursor.consecutiveFailures, 0)
-
         let reset = cursor.handleHello(headSeq: 5)
         XCTAssertEqual(reset.subscribeFromSeq, 5)
         XCTAssertEqual(cursor.lastSeenSeq, 5)
         XCTAssertTrue(reset.shouldResync)
-
-        let eventsFrame = Data(#"{"type":"events","events":[{"seq":900,"type":"bot.chat.message","payload":{"botId":"b1","conversationId":"c1","messageId":"m-8","phase":"done"}}]}"#.utf8)
-        XCTAssertEqual(DeskRealtimeFrameParser.maxEventSequence(from: eventsFrame), 900)
-        XCTAssertFalse(DeskRealtimeFrameParser.isResyncRequired(from: eventsFrame))
-
-        let resyncFrame = Data(#"{"type":"resync_required","reason":"retention_gap","requestedFromSeq":10,"minAvailableSeq":50,"headSeq":900}"#.utf8)
-        XCTAssertTrue(DeskRealtimeFrameParser.isResyncRequired(from: resyncFrame))
-        XCTAssertNil(DeskRealtimeFrameParser.maxEventSequence(from: resyncFrame))
     }
 
     func testAgUiStreamClientSendsLastEventIdOnReconnectAndDecodesResyncRequired() async throws {
@@ -664,20 +885,18 @@ final class BotChatRealtimeRecoveryTests: XCTestCase {
         )
 
         viewModel.connect(botId: "b1", runId: nil)
-        try await Task.sleep(for: .milliseconds(30))
+        try await waitUntil { sseClient.isSubscribed && wsClient.isSubscribed }
 
         sseClient.emit(.status(.connected))
-        try await Task.sleep(for: .milliseconds(20))
+        try await waitUntil { viewModel.sessionState.connectionStatus == .connected }
         XCTAssertEqual(viewModel.sessionState.botChatRevision, 0)
 
         sseClient.emit(.status(.reconnecting(attempt: 1)))
         sseClient.emit(.status(.connected))
-        try await Task.sleep(for: .milliseconds(20))
-        XCTAssertEqual(viewModel.sessionState.botChatRevision, 1)
+        try await waitUntil { viewModel.sessionState.botChatRevision == 1 }
 
         wsClient.emit(.custom(name: "desk.realtime.resync", value: .object(["botId": .string("b1")]), timestamp: 0))
-        try await Task.sleep(for: .milliseconds(20))
-        XCTAssertEqual(viewModel.sessionState.botChatRevision, 2)
+        try await waitUntil { viewModel.sessionState.botChatRevision == 2 }
 
         viewModel.disconnect()
         sseClient.finish()
@@ -782,33 +1001,27 @@ final class BotChatRealtimeRecoveryTests: XCTestCase {
     }
 
     @MainActor
-    func testBotChatActiveTurnSyncLoopPollsUntilAllOverlappingMessagesReachFinalPhase() async {
-        let policy = BotChatPollPolicy(activeIntervalSeconds: 2, maxActivePolls: 3)
-        XCTAssertEqual(policy.nextDelay(hasActiveTurn: true, activePolls: 0), 2)
-        XCTAssertEqual(policy.nextDelay(hasActiveTurn: true, activePolls: 2), 2)
-        XCTAssertNil(policy.nextDelay(hasActiveTurn: true, activePolls: 3))
-        XCTAssertNil(policy.nextDelay(hasActiveTurn: false, activePolls: 0))
+    func testBotChatActiveTurnSyncLoopResetsFastBudgetPerTurnAndBacksOffInsteadOfStoppingEarly() async {
+        let policy = BotChatPollPolicy(activeIntervalSeconds: 2, idleIntervalSeconds: 10, maxActivePolls: 2)
+        XCTAssertEqual(policy.nextStep(hasActiveTurn: true, activePolls: 0)?.delaySeconds, 2)
+        XCTAssertEqual(policy.nextStep(hasActiveTurn: true, activePolls: 1)?.delaySeconds, 2)
+        XCTAssertEqual(policy.nextStep(hasActiveTurn: true, activePolls: 2)?.delaySeconds, 10)
+        XCTAssertNil(policy.nextStep(hasActiveTurn: false, activePolls: 0))
 
         var polls = 0
         var sleepDelays: [TimeInterval] = []
-        var m6Phase: BotMessagePhase = .pending
-        var m8Phase: BotMessagePhase = .pending
+        var activeIds = ["m-6", "m-8"]
 
         await BotLiveRunView.runActiveTurnSyncLoop(
-            policy: BotChatPollPolicy(activeIntervalSeconds: 2, maxActivePolls: 10),
-            hasActiveTurn: {
-                BotChatPollPolicy.hasInProgressAssistantMessage(in: [
-                    BotChatMessage(messageId: "m-6", conversationId: "c1", botId: "b1", seq: 6, role: .assistant, content: "", phase: m6Phase),
-                    BotChatMessage(messageId: "m-8", conversationId: "c1", botId: "b1", seq: 8, role: .assistant, content: "", phase: m8Phase)
-                ])
-            },
+            policy: policy,
+            activeMessageIds: { activeIds },
             isFetching: { false },
             onPoll: {
                 polls += 1
-                if polls == 1 {
-                    m6Phase = .done
-                } else if polls == 2 {
-                    m8Phase = .done
+                if polls == 3 {
+                    activeIds = ["m-8"]
+                } else if polls == 6 {
+                    activeIds = []
                 }
             },
             sleep: { seconds in
@@ -816,14 +1029,14 @@ final class BotChatRealtimeRecoveryTests: XCTestCase {
             }
         )
 
-        XCTAssertEqual(polls, 2)
-        XCTAssertEqual(sleepDelays, [2, 2])
+        XCTAssertEqual(polls, 6)
+        XCTAssertEqual(sleepDelays, [2, 2, 10, 2, 2, 10])
 
         var stuckFetchTicks = 0
         var stuckFetchPolls = 0
         await BotLiveRunView.runActiveTurnSyncLoop(
-            policy: BotChatPollPolicy(activeIntervalSeconds: 2, maxActivePolls: 3),
-            hasActiveTurn: { true },
+            policy: BotChatPollPolicy(activeIntervalSeconds: 2, idleIntervalSeconds: 10, maxActivePolls: 2),
+            activeMessageIds: { stuckFetchTicks < 3 ? ["m-6"] : [] },
             isFetching: { true },
             onPoll: { stuckFetchPolls += 1 },
             sleep: { _ in stuckFetchTicks += 1 }
@@ -832,33 +1045,67 @@ final class BotChatRealtimeRecoveryTests: XCTestCase {
         XCTAssertEqual(stuckFetchPolls, 0)
     }
 
-    @MainActor
-    func testBotLiveRunViewConstructsWithChatMessagesErrorAndPendingBubbles() {
-        let pending = BotChatMessage(
+    func testBotLiveRunViewPresentationHelpersSurfaceHistoryErrorsAndPendingFallback() {
+        XCTAssertNil(BotLiveRunView.historyErrorBanner(error: nil))
+        XCTAssertNil(BotLiveRunView.historyErrorBanner(error: "   "))
+        let banner = BotLiveRunView.historyErrorBanner(error: "HTTP 503")
+        XCTAssertEqual(banner?.title, "대화 기록을 불러오지 못했습니다")
+        XCTAssertEqual(banner?.detail, "HTTP 503")
+        XCTAssertEqual(banner?.retryTitle, "다시 불러오기")
+
+        let emptyPending = BotChatMessage(
             messageId: "m-6",
             conversationId: "c1",
             botId: "b1",
             seq: 6,
             role: .assistant,
-            content: "",
+            content: "   ",
             contentRevision: 0,
             phase: .pending,
             isFinal: false
         )
-        let view = BotLiveRunView(
+        XCTAssertEqual(BotLiveRunView.resolvedAssistantBody(for: emptyPending), "생각 중…")
+
+        let populatedPass1 = BotChatMessage(
+            messageId: "m-6",
+            conversationId: "c1",
             botId: "b1",
-            botName: "경쟁 레포 일일 감시",
-            runId: nil,
-            activeConversationId: "c1",
-            chatMessages: [pending],
-            chatMessagesError: "HTTP 500",
-            isFetchingChatMessages: false,
-            hasPendingApproval: false,
-            onSendPrompt: { _, _, _ in },
-            onSubmitForm: { _, _ in },
-            onOpenApproval: { _ in },
-            onOpenApprovals: {}
+            seq: 6,
+            role: .assistant,
+            content: "1단계 심화 프롬프트 재작성 중…",
+            contentRevision: 0,
+            phase: .pass1,
+            isFinal: false
         )
-        _ = view
+        XCTAssertEqual(BotLiveRunView.resolvedAssistantBody(for: populatedPass1), "1단계 심화 프롬프트 재작성 중…")
+
+        let sessionWithoutLive = AgUiSessionState(activeConversationId: "c1")
+        XCTAssertEqual(
+            BotLiveRunView.inProgressIndicatorLabel(for: populatedPass1, sessionState: sessionWithoutLive),
+            "응답 생성 중…"
+        )
+
+        let sessionWithLive = AgUiSessionState(
+            liveProgressLabel: "레포 릴리즈 조회 중…",
+            activeConversationId: "c1",
+            activeStreamMessageId: "m-6"
+        )
+        XCTAssertEqual(
+            BotLiveRunView.inProgressIndicatorLabel(for: populatedPass1, sessionState: sessionWithLive),
+            "레포 릴리즈 조회 중…"
+        )
+
+        let doneMessage = BotChatMessage(
+            messageId: "m-6",
+            conversationId: "c1",
+            botId: "b1",
+            seq: 6,
+            role: .assistant,
+            content: "완료 응답",
+            contentRevision: 1,
+            phase: .done,
+            isFinal: true
+        )
+        XCTAssertNil(BotLiveRunView.inProgressIndicatorLabel(for: doneMessage, sessionState: sessionWithLive))
     }
 }

@@ -523,7 +523,6 @@ public struct BotsReducer: MviReducer {
             let activeConv = BotMessageMergePolicy.normalizedId(next.chatConversationIdByBotId[botId])
             let generation = (next.chatLoadGenerationByBotId[botId] ?? 0) + 1
             next.chatLoadGenerationByBotId[botId] = generation
-            next.fetchingChatBotIds.insert(botId)
             return ReduceResult(
                 state: next,
                 effects: [.fetchBotMessages(botId: botId, conversationId: activeConv, generation: generation), .fetchBots]
@@ -844,6 +843,7 @@ public struct BotsReducer: MviReducer {
             let previous = BotMessageMergePolicy.normalizedId(next.chatConversationIdByBotId[botId])
             if normalized != previous {
                 next.chatLoadGenerationByBotId[botId, default: 0] += 1
+                next.fetchingChatBotIds.remove(botId)
                 next.chatConversationIdByBotId[botId] = normalized
                 next.chatMessagesByBotId[botId] = []
                 next.chatMessagesErrorByBotId[botId] = nil

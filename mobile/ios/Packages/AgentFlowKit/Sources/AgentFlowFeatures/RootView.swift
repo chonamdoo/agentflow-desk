@@ -305,8 +305,8 @@ public struct RootView: View {
                 chatMessages: stores.bots.state.chatMessagesByBotId[botId] ?? [],
                 chatMessagesError: stores.bots.state.chatMessagesErrorByBotId[botId],
                 isFetchingChatMessages: stores.bots.state.fetchingChatBotIds.contains(botId),
-                checkHasActiveChatTurn: {
-                    BotChatPollPolicy.hasInProgressAssistantMessage(
+                checkActiveChatMessageIds: {
+                    BotChatPollPolicy.activeMessageIds(
                         in: stores.bots.state.chatMessagesByBotId[botId] ?? []
                     )
                 },

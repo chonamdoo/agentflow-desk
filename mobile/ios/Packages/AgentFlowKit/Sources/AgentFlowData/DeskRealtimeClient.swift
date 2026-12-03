@@ -284,17 +284,64 @@ public struct DeskRealtimeReconnectState: Sendable, Equatable {
     }
 }
 
+protocol DeskWebSocketConnection: Sendable {
+    func resume()
+    func receive() async throws -> URLSessionWebSocketTask.Message
+    func send(_ message: URLSessionWebSocketTask.Message) async throws
+    func cancel(with closeCode: URLSessionWebSocketTask.CloseCode, reason: Data?)
+}
+
+private final class URLSessionDeskWebSocketConnection: DeskWebSocketConnection, @unchecked Sendable {
+    private let task: URLSessionWebSocketTask
+
+    init(_ task: URLSessionWebSocketTask) {
+        self.task = task
+    }
+
+    func resume() {
+        task.resume()
+    }
+
+    func receive() async throws -> URLSessionWebSocketTask.Message {
+        try await task.receive()
+    }
+
+    func send(_ message: URLSessionWebSocketTask.Message) async throws {
+        try await task.send(message)
+    }
+
+    func cancel(with closeCode: URLSessionWebSocketTask.CloseCode, reason: Data?) {
+        task.cancel(with: closeCode, reason: reason)
+    }
+}
+
 /// Connects to Desk `/ws` and yields live `DeskRoomEvent` and progress `AgUiEvent` updates.
 public final class LiveDeskRoomRealtimeClient: RoomRealtimeClient, DeskProgressStreamingClient, Sendable {
     private let profileStore: RemoteProfileStore
-    private let session: URLSession
+    private let webSocketFactory: @Sendable (URLRequest) -> any DeskWebSocketConnection
+    private let retrySleep: @Sendable (Double) async -> Void
 
     public init(
         profileStore: RemoteProfileStore,
         session: URLSession = URLSessionAgUiStreamClient.makeStreamSession()
     ) {
         self.profileStore = profileStore
-        self.session = session
+        self.webSocketFactory = { request in
+            URLSessionDeskWebSocketConnection(session.webSocketTask(with: request))
+        }
+        self.retrySleep = { delaySeconds in
+            try? await Task.sleep(nanoseconds: UInt64(delaySeconds * 1_000_000_000))
+        }
+    }
+
+    init(
+        profileStore: RemoteProfileStore,
+        webSocketFactory: @escaping @Sendable (URLRequest) -> any DeskWebSocketConnection,
+        retrySleep: @escaping @Sendable (Double) async -> Void = { _ in }
+    ) {
+        self.profileStore = profileStore
+        self.webSocketFactory = webSocketFactory
+        self.retrySleep = retrySleep
     }
 
     public static func webSocketURL(for profile: RemoteHostProfile) -> URL? {
@@ -409,7 +456,8 @@ public final class LiveDeskRoomRealtimeClient: RoomRealtimeClient, DeskProgressS
         decode: @escaping @Sendable (Data) -> [Element]
     ) -> AsyncStream<Element> {
         let profileStore = self.profileStore
-        let session = self.session
+        let webSocketFactory = self.webSocketFactory
+        let retrySleep = self.retrySleep
         return AsyncStream { continuation in
             let task = Task {
                 var reconnectState = DeskRealtimeReconnectState()
@@ -425,7 +473,7 @@ public final class LiveDeskRoomRealtimeClient: RoomRealtimeClient, DeskProgressS
                     if isSecure, let token = rawToken, !token.isEmpty {
                         request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
                     }
-                    let socket = session.webSocketTask(with: request)
+                    let socket = webSocketFactory(request)
                     socket.resume()
 
                     do {
@@ -468,7 +516,7 @@ public final class LiveDeskRoomRealtimeClient: RoomRealtimeClient, DeskProgressS
                     socket.cancel(with: .normalClosure, reason: nil)
                     if Task.isCancelled { break }
                     let delaySeconds = reconnectState.recordFailureDelaySeconds()
-                    try? await Task.sleep(nanoseconds: UInt64(delaySeconds * 1_000_000_000))
+                    await retrySleep(delaySeconds)
                 }
                 continuation.finish()
             }
