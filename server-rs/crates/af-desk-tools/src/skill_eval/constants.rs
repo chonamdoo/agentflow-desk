@@ -1,0 +1,52 @@
+pub const SCHEMA_VERSION: &str = "skill-eval-loop/1";
+pub const RECEIPT_SCHEMA_VERSION: &str = "skill-eval-layer2-receipt/1";
+pub const PROMOTE_TICKET_SCHEMA_VERSION: &str = "skill-eval-promote-rule/1";
+pub const LEDGER_SCHEMA_VERSION: &str = "skill-eval-rounds-ledger/1";
+
+pub const MAX_HILL_ROUNDS: usize = 3;
+
+pub const EXIT_OK: i32 = 0;
+pub const EXIT_FAILED: i32 = 1;
+pub const EXIT_USAGE_ERROR: i32 = 2;
+pub const EXIT_ESCALATE_STEP_BACK: i32 = 3;
+pub const EXIT_ARCH_OR_CI_GAP: i32 = 4;
+pub const EXIT_BENCHMARK_TAMPERED: i32 = 5;
+pub const EXIT_BUDGET_EXCEEDED: i32 = 6;
+
+pub const SIGNAL_TRIGGER_MISS: &str = "trigger_miss";
+pub const SIGNAL_CONTRACT_VIOLATION: &str = "contract_violation";
+pub const SIGNAL_SAFETY_OR_SECRET_LEAK: &str = "safety_or_secret_leak";
+pub const SIGNAL_OUTPUT_QUALITY_GAP: &str = "output_quality_gap";
+
+pub const FAILURE_SIGNALS: [&str; 4] = [
+    SIGNAL_TRIGGER_MISS,
+    SIGNAL_CONTRACT_VIOLATION,
+    SIGNAL_SAFETY_OR_SECRET_LEAK,
+    SIGNAL_OUTPUT_QUALITY_GAP,
+];
+
+pub const TAXONOMY_SKILL_CLARITY_GAP: &str = "skill_clarity_gap";
+pub const TAXONOMY_MISSING_REFERENCE: &str = "missing_reference";
+pub const TAXONOMY_EVAL_RUBRIC_DEFECT: &str = "eval_rubric_defect";
+pub const TAXONOMY_ARCH_OR_CI_GAP: &str = "arch_or_ci_gap";
+
+pub const TAXONOMY_CLASSES: [&str; 4] = [
+    TAXONOMY_SKILL_CLARITY_GAP,
+    TAXONOMY_MISSING_REFERENCE,
+    TAXONOMY_EVAL_RUBRIC_DEFECT,
+    TAXONOMY_ARCH_OR_CI_GAP,
+];
+
+pub const VERDICT_PASS: &str = "pass";
+pub const VERDICT_IMPROVED: &str = "improved";
+pub const VERDICT_DISCARDED: &str = "discarded";
+pub const VERDICT_ESCALATE_STEP_BACK: &str = "escalate_step_back";
+pub const VERDICT_BLOCKED_ARCH_GAP: &str = "blocked_arch_or_ci_gap";
+pub const VERDICT_BENCHMARK_TAMPERED: &str = "benchmark_tampered";
+pub const VERDICT_BUDGET_EXCEEDED: &str = "budget_exceeded";
+
+pub const MIN_DESCRIPTION_CHARS: usize = 24;
+pub const MAX_DESCRIPTION_CHARS: usize = 1024;
+pub const MIN_BODY_CHARS: usize = 120;
+pub const MAX_SKILL_MD_BYTES: usize = 32768;
+pub const MAX_SKILL_MD_LINES: usize = 600;

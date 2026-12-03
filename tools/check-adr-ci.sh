@@ -167,15 +167,14 @@ if [ "$ALLOW_POLICY_UPDATE" -eq 1 ]; then
 fi
 cargo run --quiet --manifest-path "$REPO_ROOT/server-rs/Cargo.toml" -p af-arch-lint --bin af-arch-lint -- "${ARCH_LINT_ARGS[@]}"
 
-echo "[stage 10/10] skill-eval-loop offline deterministic self-tests"
-if [ -d "$REPO_ROOT/tools/skill-eval-loop/tests" ]; then
-  python3 -I -B -m unittest discover -s "$REPO_ROOT/tools/skill-eval-loop/tests" -v
-elif [ "$STRICT_MODE" -eq 1 ]; then
-  echo "check-adr-ci.sh: Stage 10 failed (tools/skill-eval-loop/tests missing under CI=true/--strict)" >&2
+echo "[stage 10/10] af-desk-tools offline deterministic self-tests & zero-python gate"
+ZERO_PY_FILES="$(git -C "$REPO_ROOT" ls-files '*.py')"
+if [ -n "$ZERO_PY_FILES" ]; then
+  echo "check-adr-ci.sh: Stage 10 failed (tracked Python files found; ADR-0019 requires zero Python):" >&2
+  printf '%s\n' "$ZERO_PY_FILES" >&2
   exit 1
-else
-  echo "[stage 10/10] SKIPPED (local only): tools/skill-eval-loop/tests not present (CI=true/--strict fails closed)"
 fi
+cargo test --locked --manifest-path "$REPO_ROOT/server-rs/Cargo.toml" -p af-desk-tools
 
 if [ "$STAGE7_SKIPPED" -eq 1 ]; then
   echo "PASS (local): 9/10 stages ran; Stage 7 skipped (${STAGE7_SKIP_REASON}; CI=true fails closed)"

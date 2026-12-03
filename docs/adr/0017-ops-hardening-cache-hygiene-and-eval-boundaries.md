@@ -163,7 +163,7 @@ Claude Opus 5.5 (`high`)와 Gemini 4 Neon (`high`)의 `main @ 4dd916d2` 기준 �
   - 4라운드 실행은 어떤 플래그 조합으로도 불가능하다.
 - **검증 명령**:
   ```bash
-  python3 -I -m unittest discover -s tools/skill-eval-loop/tests -p 'test_*.py'
+  cargo test --locked --manifest-path server-rs/Cargo.toml -p af-desk-tools
   ```
 
 ### 3.6 D6 — `#192`, `#195`, `#171`, `#135` 범위 및 이연 경계
@@ -198,8 +198,8 @@ Claude Opus 5.5 (`high`)와 Gemini 4 Neon (`high`)의 `main @ 4dd916d2` 기준 �
 | --- | --- | --- | --- |
 | `desk-doctor` (`server-rs/crates/af-desk-server/src/bin/desk-doctor.rs`, `af-desk-db/src/doctor_probe.rs`) | 읽기 전용 진단 바이너리 | 없음(쓰기 0건) | 바이너리·`doctor_probe` 모듈과 테스트 제거만으로 분리 가능; 서버 런타임·DB 스키마 무영향 |
 | `af-qa-node` (`server-rs/crates/af-qa-node/**`) | 독립 Mac QA 노드 CLI 크레이트 | 없음(`af_cli` 비의존) | `server-rs/Cargo.toml` 멤버 목록과 크레이트 디렉터리 삭제만으로 제거 가능; 서버·원장 무영향 |
-| `tools/skill-eval-loop/**` | 오프라인 유계 스킬 평가 하네스 | 없음(오프라인 도구) | `tools/skill-eval-loop/` 및 `tools/check-adr-ci.sh` Stage 10 호출 삭제만으로 제거 가능 |
-| `control-desk` + Feature Map (`skills/desk/control-desk/`, `docs/qa/desk-feature-map.md`, `tools/check-feature-map-selectors.py`, `.github/workflows/feature-map-selectors-ci.yml`) | 사용자 관점 QA 스킬·정적 셀렉터 검증 | 없음(증거 전용) | 번들 디렉터리·`skills/skills.lock.json` 항목·체커 스크립트·워크플로 제거만으로 분리 가능 |
+| `server-rs/crates/af-desk-tools/` + `tools/skill-eval-loop/fixtures/` (`ADR-0019` 순수 Rust 이관) | 오프라인 유계 스킬 평가 하네스 | 없음(오프라인 도구) | `af-desk-tools` 크레이트·`tools/skill-eval-loop/fixtures/` 및 `tools/check-adr-ci.sh` Stage 10 호출 삭제만으로 제거 가능 |
+| `control-desk` + Feature Map (`skills/desk/control-desk/`, `docs/qa/desk-feature-map.md`, `af-feature-map-check`, `.github/workflows/feature-map-selectors-ci.yml`) | 사용자 관점 QA 스킬·정적 셀렉터 검증 | 없음(증거 전용) | 번들 디렉터리·`skills/skills.lock.json` 항목·체커 바이너리·워크플로 제거만으로 분리 가능 |
 | `.agent-flow/checks/rust-module-graph.sh` + `.agent-flow/arch-rules.toml` 규칙 | `ADR-0014` 외부 모듈 경계 어댑터 | 없음(정적 검사) | 어댑터 파일과 규칙 항목 제거로 분리 가능; `af-arch-lint` 언어 중립 코어는 무변경 유지 |
 | `bot_skill_health` (`af-desk-db/src/bot_skill_health.rs`, `GET /api/bots/health-summary`) | 읽기 전용 원장 집계 API | 없음(읽기 전용) | 모듈·단일 GET 핸들러·테스트 제거만으로 분리 가능; 기존 테이블 스키마·쓰기 경로 무영향 |
 | `#210` 캐시 계측·프리픽스 위생 (`usage_ledger` 6컬럼, `providers/claude.rs` 스텝 파싱) | 선택적 관측 컬럼·프롬프트 배치 | 없음(`usage_ledger` 보조 열) | 추가 컬럼은 `NULL`/기본값 허용이므로 집계 참조 제거만으로 하위 호환 유지 |

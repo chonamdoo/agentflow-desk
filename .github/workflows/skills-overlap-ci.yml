@@ -8,6 +8,7 @@ on:
       - "server-rs/Cargo.lock"
       - "server-rs/crates/af-skill-bundle/**"
       - "server-rs/crates/af-skills-mcp/**"
+      - "server-rs/crates/af-desk-tools/**"
       - "server-rs/crates/af-desk-server/src/features/realtime/mcp_endpoint.rs"
       - "server-rs/crates/af-desk-server/src/agy_routing.rs"
       - "server-rs/crates/af-desk-server/src/bin/dump-mcp-catalog.rs"
@@ -23,6 +24,7 @@ on:
       - "server-rs/Cargo.lock"
       - "server-rs/crates/af-skill-bundle/**"
       - "server-rs/crates/af-skills-mcp/**"
+      - "server-rs/crates/af-desk-tools/**"
       - "server-rs/crates/af-desk-server/src/features/realtime/mcp_endpoint.rs"
       - "server-rs/crates/af-desk-server/src/agy_routing.rs"
       - "server-rs/crates/af-desk-server/src/bin/dump-mcp-catalog.rs"
@@ -77,10 +79,11 @@ jobs:
           uv tool install --python 3.13 "skillevaluator==1.2.1"
           echo "${HOME}/.local/bin" >> "${GITHUB_PATH}"
 
-      - name: Run Clippy on af-skills-mcp and dump-mcp-catalog
+      - name: Run Clippy on af-skills-mcp, af-desk-tools, and dump-mcp-catalog
         run: |
-          cargo clippy --manifest-path server-rs/Cargo.toml -p af-skills-mcp --tests -- -D warnings
-          cargo clippy --manifest-path server-rs/Cargo.toml -p af-desk-server --bin dump-mcp-catalog -- -D warnings
+          cargo clippy --locked --manifest-path server-rs/Cargo.toml -p af-skills-mcp --tests -- -D warnings
+          cargo clippy --locked --manifest-path server-rs/Cargo.toml -p af-desk-tools --all-targets -- -D warnings
+          cargo clippy --locked --manifest-path server-rs/Cargo.toml -p af-desk-server --bin dump-mcp-catalog -- -D warnings
 
       - name: Run Skills & MCP Overlap CI Gate
         run: bash tools/check-skills-ci.sh --require-skillevaluator

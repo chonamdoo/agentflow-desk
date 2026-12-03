@@ -102,16 +102,27 @@ if [[ "${SKIP_CARGO_TESTS}" -eq 0 ]]; then
 fi
 cargo build --manifest-path "${CARGO_MANIFEST}" \
   -p af-skills-mcp --bin desk-skills \
-  -p af-desk-server --bin dump-mcp-catalog
+  -p af-desk-server --bin dump-mcp-catalog \
+  -p af-desk-tools --bin af-skills-ci-helper --bin af-feature-map-check
 
 DESK_SKILLS_BIN="${TARGET_DIR}/debug/desk-skills"
 DUMP_MCP_BIN="${TARGET_DIR}/debug/dump-mcp-catalog"
+SKILLS_CI_HELPER_BIN="${TARGET_DIR}/debug/af-skills-ci-helper"
+FEATURE_MAP_CHECK_BIN="${TARGET_DIR}/debug/af-feature-map-check"
 if [[ ! -x "${DESK_SKILLS_BIN}" ]]; then
   echo "ERROR: desk-skills binary not found at ${DESK_SKILLS_BIN}" >&2
   exit 1
 fi
 if [[ ! -x "${DUMP_MCP_BIN}" ]]; then
   echo "ERROR: dump-mcp-catalog binary not found at ${DUMP_MCP_BIN}" >&2
+  exit 1
+fi
+if [[ ! -x "${SKILLS_CI_HELPER_BIN}" ]]; then
+  echo "ERROR: af-skills-ci-helper binary not found at ${SKILLS_CI_HELPER_BIN}" >&2
+  exit 1
+fi
+if [[ ! -x "${FEATURE_MAP_CHECK_BIN}" ]]; then
+  echo "ERROR: af-feature-map-check binary not found at ${FEATURE_MAP_CHECK_BIN}" >&2
   exit 1
 fi
 
@@ -149,54 +160,20 @@ fi
 ALL_RELEASES_TSV="${TMP_DIR}/all-releases.tsv"
 LATEST_RELEASES_TSV="${TMP_DIR}/latest-releases.tsv"
 
-python3 - "${OVERLAP_REPORT_JSON}" "${SKILLS_ROOT}" "${ALL_RELEASES_TSV}" "${LATEST_RELEASES_TSV}" <<'PY'
-import json
-import pathlib
-import sys
-
-report = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
-skills_root = pathlib.Path(sys.argv[2])
-all_out = pathlib.Path(sys.argv[3])
-latest_out = pathlib.Path(sys.argv[4])
-
-status = "PASS" if report.get("passed") else "FAIL"
-print(
-    f"[{status}] Catalog overlap check "
-    f"(skills={report['skillsChecked']}, releases={len(report['allReleases'])}, "
-    f"mcp_tools={report['mcpToolsChecked']}, threshold={report['threshold']:.2f}, "
-    f"violations={len(report['violations'])}, allowlisted={len(report['allowlisted'])})"
-)
-
-for idx, item in enumerate(report.get("violations", []), start=1):
-    score_part = ""
-    if item.get("score") is not None:
-        score_part = f" (score={item['score']:.4f})"
-    shared = item.get("sharedTriggers") or []
-    shared_part = f" [shared: {', '.join(shared)}]" if shared else ""
-    print(
-        f"  {idx}. [{item['kind']}] {item['left']} <-> {item['right']}: "
-        f"{item['detail']}{score_part}{shared_part}"
-    )
-
-def write_tsv(entries, dest: pathlib.Path) -> None:
-    lines = []
-    for entry in entries:
-        release_dir = (skills_root / entry["sourcePath"]).parent
-        lines.append(f"{entry['id']}\t{entry['version']}\t{release_dir}")
-    dest.write_text("\n".join(lines) + ("\n" if lines else ""), encoding="utf-8")
-
-write_tsv(report.get("allReleases", []), all_out)
-write_tsv(report.get("latestReleases", []), latest_out)
-PY
+"${SKILLS_CI_HELPER_BIN}" format-overlap \
+  "${OVERLAP_REPORT_JSON}" \
+  "${SKILLS_ROOT}" \
+  "${ALL_RELEASES_TSV}" \
+  "${LATEST_RELEASES_TSV}"
 
 if [[ "${OVERLAP_EC}" -ne 0 ]]; then
   exit "${OVERLAP_EC}"
 fi
 
 echo "==> [2.5/4] Verifying Desk Feature Map selector and route integrity"
-python3 -B -I "${REPO_ROOT}/tools/check-feature-map-selectors.py" --repo-root "${REPO_ROOT}"
-python3 -B -I "${REPO_ROOT}/tools/check-feature-map-selectors.py" --repo-root "${REPO_ROOT}" --feature-map "skills/desk/control-desk/1.0.0/references/desk-feature-map.md"
-python3 -B -I "${REPO_ROOT}/tools/check-feature-map-selectors.py" --repo-root "${REPO_ROOT}" --self-test
+"${FEATURE_MAP_CHECK_BIN}" --repo-root "${REPO_ROOT}"
+"${FEATURE_MAP_CHECK_BIN}" --repo-root "${REPO_ROOT}" --feature-map "skills/desk/control-desk/1.0.1/references/desk-feature-map.md"
+"${FEATURE_MAP_CHECK_BIN}" --repo-root "${REPO_ROOT}" --self-test
 
 SKILLEVALUATOR_BIN=""
 if command -v skillevaluator >/dev/null 2>&1; then

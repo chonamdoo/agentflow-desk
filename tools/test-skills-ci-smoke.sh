@@ -11,6 +11,15 @@ cleanup() {
 }
 trap cleanup EXIT
 
+CARGO_MANIFEST="${REPO_ROOT}/server-rs/Cargo.toml"
+TARGET_DIR="${CARGO_TARGET_DIR:-${REPO_ROOT}/server-rs/target}"
+cargo build --quiet --manifest-path "${CARGO_MANIFEST}" -p af-desk-tools --bin af-skills-ci-helper
+SKILLS_CI_HELPER_BIN="${TARGET_DIR}/debug/af-skills-ci-helper"
+if [[ ! -x "${SKILLS_CI_HELPER_BIN}" ]]; then
+  echo "ERROR: af-skills-ci-helper binary not found at ${SKILLS_CI_HELPER_BIN}" >&2
+  exit 1
+fi
+
 STUB_BIN="${TMP_DIR}/stub-bin"
 STUB_LOG="${TMP_DIR}/skillevaluator-calls.log"
 mkdir -p "${STUB_BIN}"
@@ -20,28 +29,13 @@ cat > "${STUB_BIN}/skillevaluator" <<'EOF'
 set -euo pipefail
 
 LOG_FILE="${AF_SKILLEVALUATOR_STUB_LOG:?AF_SKILLEVALUATOR_STUB_LOG must be set}"
+HELPER_BIN="${AF_SKILLS_CI_HELPER_BIN:?AF_SKILLS_CI_HELPER_BIN must be set}"
 CMD="${1:-}"
 TARGET="${2:-}"
 
 versions=""
 if [[ -n "${TARGET}" && -d "${TARGET}" ]]; then
-  versions="$(python3 - "${TARGET}" <<'PY'
-import pathlib
-import re
-import sys
-
-root = pathlib.Path(sys.argv[1])
-found = []
-for md in sorted(root.rglob("SKILL.md")):
-    text = md.read_text(encoding="utf-8")
-    name_m = re.search(r'^name:\s*(\S+)', text, re.MULTILINE)
-    ver_m = re.search(r'^\s+version:\s*"([^"]+)"', text, re.MULTILINE)
-    name = name_m.group(1) if name_m else md.parent.name
-    ver = ver_m.group(1) if ver_m else "unknown"
-    found.append(f"{name}@{ver}")
-print(",".join(found))
-PY
-)"
+  versions="$("${HELPER_BIN}" list-skill-versions "${TARGET}")"
 fi
 
 echo "${CMD}|${versions}|$*" >> "${LOG_FILE}"
@@ -109,6 +103,7 @@ echo "==> [smoke 1/4] Clean multi-version fixture runs tier1 on ALL releases and
 OUT_1="${TMP_DIR}/smoke1.out"
 PATH="${STUB_BIN}:${PATH}" \
   AF_SKILLEVALUATOR_STUB_LOG="${STUB_LOG}" \
+  AF_SKILLS_CI_HELPER_BIN="${SKILLS_CI_HELPER_BIN}" \
   OPENAI_API_KEY="sk-dummy-must-never-trigger-tier2" \
   bash "${CI_SCRIPT}" --skills-root "${CLEAN_ROOT}/" --require-skillevaluator --skip-cargo-tests \
   | tee "${OUT_1}"
@@ -142,6 +137,7 @@ echo "==> [smoke 2/4] Opting in with --enable-tier2-embeddings stages ONLY highe
 : > "${STUB_LOG}"
 PATH="${STUB_BIN}:${PATH}" \
   AF_SKILLEVALUATOR_STUB_LOG="${STUB_LOG}" \
+  AF_SKILLS_CI_HELPER_BIN="${SKILLS_CI_HELPER_BIN}" \
   SKILL_EVAL_EMBEDDING_PROVIDER="openai-compatible" \
   SKILL_EVAL_EMBEDDING_BASE_URL="http://127.0.0.1:11434/v1" \
   bash "${CI_SCRIPT}" \
@@ -171,6 +167,7 @@ echo "==> [smoke 3/4] Duplicate/overlapping skill fixture must fail with exit 1"
 set +e
 PATH="${STUB_BIN}:${PATH}" \
   AF_SKILLEVALUATOR_STUB_LOG="${STUB_LOG}" \
+  AF_SKILLS_CI_HELPER_BIN="${SKILLS_CI_HELPER_BIN}" \
   bash "${CI_SCRIPT}" --skills-root "${DUP_ROOT}" --require-skillevaluator --skip-cargo-tests
 DUP_EC=$?
 set -e
@@ -200,6 +197,7 @@ echo "==> [smoke 4/4] Colliding MCP server tool fixture must fail with exit 1"
 set +e
 PATH="${STUB_BIN}:${PATH}" \
   AF_SKILLEVALUATOR_STUB_LOG="${STUB_LOG}" \
+  AF_SKILLS_CI_HELPER_BIN="${SKILLS_CI_HELPER_BIN}" \
   bash "${CI_SCRIPT}" --skills-root "${CLEAN_ROOT}" --mcp-catalog "${BAD_MCP}" --require-skillevaluator --skip-cargo-tests
 MCP_EC=$?
 set -e

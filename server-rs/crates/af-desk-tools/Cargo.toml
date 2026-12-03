@@ -1,0 +1,31 @@
+[package]
+name = "af-desk-tools"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "af-feature-map-check"
+path = "src/bin/af_feature_map_check.rs"
+
+[[bin]]
+name = "af-eval-golden"
+path = "src/bin/af_eval_golden.rs"
+
+[[bin]]
+name = "af-skill-eval-loop"
+path = "src/bin/af_skill_eval_loop.rs"
+
+[[bin]]
+name = "af-skills-ci-helper"
+path = "src/bin/af_skills_ci_helper.rs"
+
+[dependencies]
+af-redact = { path = "../af-redact" }
+chrono = { version = "0.4", features = ["serde"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"

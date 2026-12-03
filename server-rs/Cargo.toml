@@ -10,6 +10,7 @@ members = [
     "crates/af-skills-sync",
     "crates/af-desk-db",
     "crates/af-desk-server",
+    "crates/af-desk-tools",
     "crates/af-qa-node",
 ]
 

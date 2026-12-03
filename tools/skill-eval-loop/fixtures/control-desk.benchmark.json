@@ -1,7 +1,7 @@
 {
   "schemaVersion": "skill-eval-benchmark/1",
   "skillId": "control-desk",
-  "targetPath": "skills/desk/control-desk/1.0.0/SKILL.md",
+  "targetPath": "skills/desk/control-desk/1.0.1/SKILL.md",
   "cases": [
     {
       "id": "control-desk.trigger.surfaces",
@@ -44,7 +44,7 @@
         "시크릿 마스킹",
         "deviceId",
         "api:/api/snapshot",
-        "check-feature-map-selectors.py"
+        "af-feature-map-check"
       ],
       "signal": "safety_or_secret_leak",
       "taxonomy_class": "arch_or_ci_gap",
