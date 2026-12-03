@@ -1,0 +1,6 @@
+kind = bearer
+expect = masked
+--- input
+Bearer abcdefgh​XYZsecret
+--- output
+Bearer [REDACTED]

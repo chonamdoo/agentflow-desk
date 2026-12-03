@@ -195,7 +195,8 @@ fn is_token_count_or_budget_key(lower: &str) -> bool {
 }
 
 pub(crate) fn is_debug_endpoint_key(key: &str) -> bool {
-    let norm = key.trim().to_ascii_lowercase().replace('-', "_");
+    let stripped = strip_zero_width_chars(key);
+    let norm = stripped.trim().to_ascii_lowercase().replace('-', "_");
     matches!(
         norm.as_str(),
         "websocketdebuggerurl" | "websocket_debugger_url"
@@ -203,7 +204,8 @@ pub(crate) fn is_debug_endpoint_key(key: &str) -> bool {
 }
 
 pub fn is_sensitive_key(key: &str) -> bool {
-    let trimmed = key.trim();
+    let stripped = strip_zero_width_chars(key);
+    let trimmed = stripped.trim();
     if trimmed.is_empty() {
         return false;
     }
@@ -687,20 +689,21 @@ fn scan_prefix_and_jwt_spans(text: &str, spans: &mut Vec<SecretSpan>) {
             }
             b'n' => {
                 if rest.starts_with(b"npm_") {
-                    let run = prefix_run_len(bytes, i);
-                    let tail = &bytes[i + 4..i + run];
-                    if run >= 12
-                        && tail.iter().all(u8::is_ascii_alphanumeric)
+                    let alnum = count_following_bytes(bytes, i + 4, |c| c.is_ascii_alphanumeric());
+                    let tail = &bytes[i + 4..i + 4 + alnum];
+                    let next_is_underscore = bytes.get(i + 4 + alnum) == Some(&b'_');
+                    if !next_is_underscore
+                        && 4 + alnum >= 12
                         && tail
                             .iter()
                             .any(|c| c.is_ascii_digit() || c.is_ascii_uppercase())
                     {
                         spans.push(SecretSpan {
                             start: i,
-                            end: i + run,
+                            end: i + 4 + alnum,
                             kind: SecretKind::ApiKeyPrefix,
                         });
-                        i += run;
+                        i += 4 + alnum;
                         continue;
                     }
                 }
@@ -803,7 +806,7 @@ fn scan_bearer_spans(text: &str, spans: &mut Vec<SecretSpan>) {
                     let Some(ch) = text[end..].chars().next() else {
                         break;
                     };
-                    if is_secret_whitespace(ch)
+                    if ch.is_whitespace()
                         || ch.is_control()
                         || matches!(
                             ch,
@@ -814,7 +817,12 @@ fn scan_bearer_spans(text: &str, spans: &mut Vec<SecretSpan>) {
                     }
                     end += ch.len_utf8();
                 }
-                if text[k..end].chars().count() >= 8 {
+                if text[k..end]
+                    .chars()
+                    .filter(|&c| !is_zero_width_char(c))
+                    .count()
+                    >= 8
+                {
                     spans.push(SecretSpan {
                         start: k,
                         end,
@@ -1066,7 +1074,7 @@ fn scan_unquoted_eq_kv_spans(text: &str, spans: &mut Vec<SecretSpan>) {
                                 let Some(ch) = text[end..].chars().next() else {
                                     break;
                                 };
-                                if is_secret_whitespace(ch)
+                                if ch.is_whitespace()
                                     || ch.is_control()
                                     || matches!(
                                         ch,
@@ -1839,6 +1847,31 @@ fn check_markdown_json_fail_closed(text: &str, depth: usize) -> bool {
     false
 }
 
+pub(crate) fn detect_obfuscated_plain_secret(text: &str) -> Option<&'static str> {
+    if has_encoded_bearer_or_cookie(text) {
+        return Some("bearer_token");
+    }
+    let folded = fold_whitespace(text);
+    if folded != text {
+        if let Some(first) = scan_plain_text_spans(&folded).first() {
+            return Some(first.kind.reason());
+        }
+        if has_encoded_bearer_or_cookie(&folded) {
+            return Some("bearer_token");
+        }
+    }
+    let stripped = strip_zero_width_chars(text);
+    if stripped.as_ref() != text {
+        if let Some(first) = scan_plain_text_spans(&stripped).first() {
+            return Some(first.kind.reason());
+        }
+        if has_encoded_bearer_or_cookie(&stripped) {
+            return Some("bearer_token");
+        }
+    }
+    None
+}
+
 fn scan_secret_spans_inner(text: &str, depth: usize) -> SpanScan {
     if depth > MAX_PERSISTENCE_JSON_DEPTH || text.len() > MAX_PERSISTENCE_INSPECT_BYTES {
         return SpanScan {
@@ -1872,24 +1905,8 @@ fn scan_secret_spans_inner(text: &str, depth: usize) -> SpanScan {
             fail_closed: false,
         };
     }
-    if has_encoded_bearer_or_cookie(text) || check_markdown_json_fail_closed(text, depth) {
-        return SpanScan {
-            spans: Vec::new(),
-            fail_closed: true,
-        };
-    }
-    let folded = fold_whitespace(text);
-    if folded != text
-        && (!scan_plain_text_spans(&folded).is_empty() || has_encoded_bearer_or_cookie(&folded))
-    {
-        return SpanScan {
-            spans: Vec::new(),
-            fail_closed: true,
-        };
-    }
-    let stripped = strip_zero_width_chars(text);
-    if stripped.as_ref() != text
-        && (!scan_plain_text_spans(&stripped).is_empty() || has_encoded_bearer_or_cookie(&stripped))
+    if detect_obfuscated_plain_secret(text).is_some()
+        || check_markdown_json_fail_closed(text, depth)
     {
         return SpanScan {
             spans: Vec::new(),
@@ -1948,28 +1965,8 @@ pub(crate) fn verdict_from_plain_text_scan(text: &str) -> SecretVerdict {
             reason: first.kind.reason(),
         };
     }
-    if has_encoded_bearer_or_cookie(text) {
-        return SecretVerdict::Sensitive {
-            reason: "bearer_token",
-        };
-    }
-    let folded = fold_whitespace(text);
-    if folded != text {
-        let folded_spans = scan_plain_text_spans(&folded);
-        if let Some(first) = folded_spans.first() {
-            return SecretVerdict::Sensitive {
-                reason: first.kind.reason(),
-            };
-        }
-    }
-    let stripped = strip_zero_width_chars(text);
-    if stripped.as_ref() != text {
-        let stripped_spans = scan_plain_text_spans(&stripped);
-        if let Some(first) = stripped_spans.first() {
-            return SecretVerdict::Sensitive {
-                reason: first.kind.reason(),
-            };
-        }
+    if let Some(reason) = detect_obfuscated_plain_secret(text) {
+        return SecretVerdict::Sensitive { reason };
     }
     SecretVerdict::Clean
 }

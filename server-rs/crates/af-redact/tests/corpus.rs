@@ -367,11 +367,21 @@ fn unified_sensitive_key_table_covers_mcp_and_self_improvement_keys_without_id_f
 
 #[test]
 fn p1_parity_holds_for_unicode_whitespace_zwsp_splitting_and_benign_prose() {
-    for dirty in [
-        "password\u{00a0}=\u{00a0}hunter2",
-        "sk-\u{200b}abcdefghijklmnop1234",
-        "pass\u{200b}word=hunter2",
-        r#"{"key":"k_live_value_1"}"#,
+    for (dirty, leak) in [
+        ("password\u{00a0}=\u{00a0}hunter2", "hunter2"),
+        ("sk-\u{200b}abcdefghijklmnop1234", "abcdefghijklmnop1234"),
+        ("pass\u{200b}word=hunter2", "hunter2"),
+        (r#"{"key":"k_live_value_1"}"#, "k_live_value_1"),
+        ("{\"pass\u{200b}word\":\"hunter2\"}", "hunter2"),
+        (r#"{"pass\u200Bword":"hunter2"}"#, "hunter2"),
+        ("Bear\u{200b}er%20abcdefghijklmnop", "abcdefghijklmnop"),
+        ("api_key = abc\u{200b}XYZsecret", "XYZsecret"),
+        ("api_key: abc\u{200b}XYZsecret", "XYZsecret"),
+        ("Bearer abcdefgh\u{200b}XYZsecret", "XYZsecret"),
+        (
+            "file npm_1234567890abcdef1234567890abcdef1234.tgz done",
+            "1234567890abcdef",
+        ),
     ] {
         let scan = scan_secret_spans(dirty);
         let verdict = inspect_text_for_persistence(dirty);
@@ -384,15 +394,25 @@ fn p1_parity_holds_for_unicode_whitespace_zwsp_splitting_and_benign_prose() {
             SecretVerdict::Clean,
             "inspect_text_for_persistence missed '{dirty}'"
         );
+        if dirty.starts_with('{') {
+            assert_ne!(
+                inspect_json_for_persistence(dirty),
+                SecretVerdict::Clean,
+                "inspect_json_for_persistence missed '{dirty}'"
+            );
+        }
         let redacted = RedactedText::redact(dirty);
         assert!(inspect_text_clean(redacted.as_str()).is_ok());
-        assert!(!redacted.as_str().contains("hunter2"));
-        assert!(!redacted.as_str().contains("abcdefghijklmnop1234"));
-        assert!(!redacted.as_str().contains("k_live_value_1"));
+        assert!(
+            !redacted.as_str().contains(leak),
+            "RedactedText leaked '{leak}' in '{}'",
+            redacted.as_str()
+        );
         let preview = redact_sensitive_text_untruncated(dirty);
-        assert!(!preview.contains("hunter2"));
-        assert!(!preview.contains("abcdefghijklmnop1234"));
-        assert!(!preview.contains("k_live_value_1"));
+        assert!(
+            !preview.contains(leak),
+            "redact_sensitive_text_untruncated leaked '{leak}' in '{preview}'"
+        );
     }
 
     for benign in [

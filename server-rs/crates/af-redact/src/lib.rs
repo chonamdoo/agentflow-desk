@@ -124,7 +124,8 @@ pub fn is_sensitive_json_key(key: &str) -> bool {
     if is_sensitive_key(key) {
         return true;
     }
-    let lower = key.trim().to_ascii_lowercase();
+    let stripped = spans::strip_zero_width_chars(key);
+    let lower = stripped.trim().to_ascii_lowercase();
     lower == "value"
         || lower == "code"
         || lower == "id"
@@ -2054,21 +2055,7 @@ fn redact_plain_segments_with_style(
     let extra_spans = spans::scan_plain_text_spans(&remote_redacted);
     let masked = spans::apply_markers(&remote_redacted, &extra_spans, style);
     if !spans::scan_plain_text_spans(&masked).is_empty()
-        || spans::has_encoded_bearer_or_cookie(&masked)
-    {
-        return style.format(text);
-    }
-    let folded = spans::fold_whitespace(&masked);
-    if folded != masked
-        && (!spans::scan_plain_text_spans(&folded).is_empty()
-            || spans::has_encoded_bearer_or_cookie(&folded))
-    {
-        return style.format(text);
-    }
-    let stripped = spans::strip_zero_width_chars(&masked);
-    if stripped.as_ref() != masked
-        && (!spans::scan_plain_text_spans(&stripped).is_empty()
-            || spans::has_encoded_bearer_or_cookie(&stripped))
+        || spans::detect_obfuscated_plain_secret(&masked).is_some()
     {
         return style.format(text);
     }

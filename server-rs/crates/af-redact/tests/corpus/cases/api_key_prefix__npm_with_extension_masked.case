@@ -1,0 +1,6 @@
+kind = api_key_prefix
+expect = masked
+--- input
+file npm_1234567890abcdef1234567890abcdef1234.tgz done
+--- output
+file [REDACTED].tgz done

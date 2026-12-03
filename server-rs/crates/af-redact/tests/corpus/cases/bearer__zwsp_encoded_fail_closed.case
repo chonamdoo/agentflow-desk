@@ -1,0 +1,6 @@
+kind = bearer
+expect = whole
+--- input
+Bear​er%20abcdefghijklmnop
+--- output
+[REDACTED]

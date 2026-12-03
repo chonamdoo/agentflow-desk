@@ -1,0 +1,6 @@
+kind = sensitive_kv
+expect = masked
+--- input
+{"pass​word":"hunter2"}
+--- output
+{"pass​word":"[REDACTED]"}
