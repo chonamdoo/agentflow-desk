@@ -470,6 +470,19 @@ fn extract_claude_cache_creation_split(usage: &Value, flat_cache_write: i64) -> 
     (w5m, w1h, true)
 }
 
+fn is_claude_sidechain_event(val: &Value) -> bool {
+    if val.get("isSidechain").and_then(Value::as_bool) == Some(true) {
+        return true;
+    }
+    val.get("parent_tool_use_id")
+        .or_else(|| val.get("parentToolUseId"))
+        .is_some_and(|v| match v {
+            Value::Null => false,
+            Value::String(s) => !s.trim().is_empty(),
+            Value::Bool(_) | Value::Number(_) | Value::Array(_) | Value::Object(_) => true,
+        })
+}
+
 fn apply_claude_assistant_usage(val: &Value, snapshot: &mut CliUsageSnapshot) {
     if val.get("type").and_then(Value::as_str) != Some("assistant") {
         return;
@@ -515,17 +528,25 @@ fn apply_claude_assistant_usage(val: &Value, snapshot: &mut CliUsageSnapshot) {
     if inp + out + cr + effective_cw == 0 {
         return;
     }
+    let is_sidechain = is_claude_sidechain_event(val);
+    let msg_id = non_empty_trimmed(message.get("id"));
     let metrics = snapshot.cache_metrics_mut();
-    metrics.api_request_count = Some(metrics.api_request_count.unwrap_or(0) + 1);
+    let is_new_message = match msg_id {
+        Some(id) => metrics.seen_message_ids.insert(id),
+        None => true,
+    };
     let step_context = inp + cr + effective_cw;
-    if step_context > 0 {
+    if !is_sidechain && step_context > 0 {
         metrics.last_context_tokens = Some(step_context);
     }
-    if has_granular || effective_cw > 0 {
-        metrics.cache_write_5m_tokens =
-            Some(metrics.cache_write_5m_tokens.unwrap_or(0) + w5m);
-        metrics.cache_write_1h_tokens =
-            Some(metrics.cache_write_1h_tokens.unwrap_or(0) + w1h);
+    if is_new_message {
+        metrics.api_request_count = Some(metrics.api_request_count.unwrap_or(0) + 1);
+        if has_granular || effective_cw > 0 {
+            metrics.cache_write_5m_tokens =
+                Some(metrics.cache_write_5m_tokens.unwrap_or(0) + w5m);
+            metrics.cache_write_1h_tokens =
+                Some(metrics.cache_write_1h_tokens.unwrap_or(0) + w1h);
+        }
     }
 }
 

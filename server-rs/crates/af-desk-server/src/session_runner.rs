@@ -301,6 +301,7 @@ pub struct CliCacheMetrics {
     pub last_context_tokens: Option<i64>,
     pub cache_write_5m_tokens: Option<i64>,
     pub cache_write_1h_tokens: Option<i64>,
+    pub(crate) seen_message_ids: HashSet<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -2366,18 +2367,27 @@ pub async fn prepare_session_turn_context(
         resolve_session_project_metadata(db, data_dir, session.project_id.as_deref(), cwd).await
     };
 
-    let auto_injection = if let Some(dir) = workspace_dir.clone() {
+    let (static_auto_injection, auto_injection) = if let Some(dir) = workspace_dir.clone() {
         let data_dir_owned = data_dir.to_path_buf();
         let settings = read_settings_json(data_dir);
-        let policy = infer_session_auto_skills_policy(session, &settings, Some(prompt));
+        let turn_policy = infer_session_auto_skills_policy(session, &settings, Some(prompt));
+        let static_policy =
+            (inst_policy.channel == crate::providers::InstructionChannel::SystemPromptEveryTurn)
+                .then(|| infer_session_auto_skills_policy(session, &settings, None));
         tokio::task::spawn_blocking(move || {
-            resolve_workspace_auto_skills_injection(&data_dir_owned, &dir, &policy)
+            let turn_inj =
+                resolve_workspace_auto_skills_injection(&data_dir_owned, &dir, &turn_policy);
+            let static_inj = match static_policy {
+                Some(ref sp) if sp.task_kind == turn_policy.task_kind => turn_inj.clone(),
+                Some(ref sp) => resolve_workspace_auto_skills_injection(&data_dir_owned, &dir, sp),
+                None => None,
+            };
+            (static_inj, turn_inj)
         })
         .await
-        .ok()
-        .flatten()
+        .unwrap_or((None, None))
     } else {
-        None
+        (None, None)
     };
 
     let base_instructions = if inst_policy.channel.resolves_role_context(has_resume) {
@@ -2427,7 +2437,31 @@ pub async fn prepare_session_turn_context(
     let prior_fp = read_persisted_session_skill_fingerprint(data_dir, &session.id);
     let fingerprint_changed = prior_fp.as_deref() != Some(current_fp.as_str());
 
-    if !has_resume && inst_policy.channel.needs_role_prompt(has_resume) {
+    if inst_policy.channel == crate::providers::InstructionChannel::SystemPromptEveryTurn {
+        let pinned_instructions = match static_auto_injection.as_ref() {
+            Some(static_inj) => base_instructions.with_section(&static_inj.prompt_section),
+            None => base_instructions,
+        };
+        let static_fp = static_auto_injection
+            .as_ref()
+            .map(|s| skill_receipt_set_fingerprint(&s.loaded_receipt));
+        let turn_differs_from_static = static_fp.as_deref() != Some(current_fp.as_str());
+        let effective_prompt = if turn_differs_from_static {
+            format_resumed_turn_prompt_with_auto_skills(prompt, &injection)
+        } else if has_resume {
+            format_resumed_turn_skill_reminder(prompt, &injection)
+        } else {
+            prompt.to_string()
+        };
+        return PreparedSessionTurnContext {
+            instructions: pinned_instructions,
+            effective_prompt,
+            loaded_receipt: injection.loaded_receipt,
+            persist_loaded_receipt: fingerprint_changed,
+        };
+    }
+
+    if inst_policy.channel.needs_role_prompt(has_resume) {
         PreparedSessionTurnContext {
             instructions: base_instructions.with_section(&injection.prompt_section),
             effective_prompt: prompt.to_string(),

@@ -2558,11 +2558,9 @@ fn resolve_turn_cost_details(
     let cw_1h = input.cache_write_1h_tokens.max(0);
     let cw_total = input.cache_write_tokens.max(0);
     let cw_5m = if cw_1h > 0 {
-        if input.cache_write_5m_tokens > 0 {
-            input.cache_write_5m_tokens
-        } else {
-            cw_total.saturating_sub(cw_1h)
-        }
+        cw_total
+            .saturating_sub(cw_1h)
+            .max(input.cache_write_5m_tokens.max(0))
     } else {
         cw_total
     };

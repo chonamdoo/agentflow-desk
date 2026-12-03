@@ -209,6 +209,18 @@ async fn resumed_claude_session_keeps_append_system_prompt_byte_identical_when_t
     )
     .await;
 
+    let inv1 = build_cli_turn_invocation(&CliTurnInvocationInput {
+        provider: "claude",
+        prompt: &turn1.effective_prompt,
+        resume_token: None,
+        model: Some("claude-sonnet-5-5"),
+        effort: None,
+        agy_env: None,
+        role_prompt: turn1.instructions.as_deref(),
+        handoff_context: None,
+        tool_profile: ToolProfile::WriteWorker,
+        permission_policy: TurnPermissionPolicy::WorkspaceAutoEdit,
+    });
     let inv2 = build_cli_turn_invocation(&CliTurnInvocationInput {
         provider: "claude",
         prompt: &turn2_coding.effective_prompt,
@@ -234,15 +246,19 @@ async fn resumed_claude_session_keeps_append_system_prompt_byte_identical_when_t
         permission_policy: TurnPermissionPolicy::WorkspaceAutoEdit,
     });
 
+    let sys1 = cli_flag_value(&inv1.args, "--append-system-prompt").expect("sys1");
     let sys2 = cli_flag_value(&inv2.args, "--append-system-prompt").expect("sys2");
     let sys3 = cli_flag_value(&inv3.args, "--append-system-prompt").expect("sys3");
+    assert_eq!(sys1.as_bytes(), sys2.as_bytes());
     assert_eq!(sys2.as_bytes(), sys3.as_bytes());
-    assert!(!sys2.contains(AUTO_SKILLS_SECTION_HEADER));
-    assert!(!sys3.contains(AUTO_SKILLS_SECTION_HEADER));
+    assert!(sys1.contains(AUTO_SKILLS_SECTION_HEADER));
+    assert!(sys2.contains(AUTO_SKILLS_SECTION_HEADER));
+    assert!(!sys3.contains("Task kind: code_review"));
 
     let prompt2 = cli_flag_value(&inv2.args, "-p").expect("prompt2");
     let prompt3 = cli_flag_value(&inv3.args, "-p").expect("prompt3");
     assert!(prompt2.contains(AUTO_SKILLS_REMINDER_HEADER), "{prompt2}");
+    assert!(!prompt2.contains(AUTO_SKILLS_SECTION_HEADER), "{prompt2}");
     assert!(prompt3.contains(AUTO_SKILLS_SECTION_HEADER), "{prompt3}");
     assert!(prompt3.contains("code-review"), "{prompt3}");
 
@@ -402,4 +418,120 @@ fn claude_multistep_stream_json_extracts_last_context_count_and_ephemeral_tiers(
     assert_eq!(flat_snap.last_context_tokens(), Some(14_700));
     assert_eq!(flat_snap.cache_write_5m_tokens(), Some(4_200));
     assert_eq!(flat_snap.cache_write_1h_tokens(), Some(0));
+}
+
+#[test]
+fn claude_assistant_usage_deduplicates_message_ids_and_excludes_sidechains_from_last_context() {
+    let stdout = [
+        json!({
+            "type": "assistant",
+            "parent_tool_use_id": null,
+            "message": {
+                "id": "msg_main_1",
+                "model": "claude-sonnet-5-5",
+                "usage": {
+                    "input_tokens": 1_000,
+                    "output_tokens": 200,
+                    "cache_read_input_tokens": 28_000,
+                    "cache_creation_input_tokens": 2_000,
+                    "cache_creation": {
+                        "ephemeral_5m_input_tokens": 500,
+                        "ephemeral_1h_input_tokens": 1_500
+                    }
+                }
+            }
+        }),
+        json!({
+            "type": "assistant",
+            "parent_tool_use_id": null,
+            "message": {
+                "id": "msg_main_1",
+                "model": "claude-sonnet-5-5",
+                "usage": {
+                    "input_tokens": 1_000,
+                    "output_tokens": 200,
+                    "cache_read_input_tokens": 28_000,
+                    "cache_creation_input_tokens": 2_000,
+                    "cache_creation": {
+                        "ephemeral_5m_input_tokens": 500,
+                        "ephemeral_1h_input_tokens": 1_500
+                    }
+                }
+            }
+        }),
+        json!({
+            "type": "assistant",
+            "parent_tool_use_id": "toolu_subagent_1",
+            "message": {
+                "id": "msg_sub_1",
+                "model": "claude-sonnet-5-5",
+                "usage": {
+                    "input_tokens": 500,
+                    "output_tokens": 100,
+                    "cache_read_input_tokens": 7_000,
+                    "cache_creation_input_tokens": 500,
+                    "cache_creation": {
+                        "ephemeral_5m_input_tokens": 500,
+                        "ephemeral_1h_input_tokens": 0
+                    }
+                }
+            }
+        }),
+        json!({
+            "type": "assistant",
+            "parent_tool_use_id": null,
+            "message": {
+                "id": "msg_main_2",
+                "model": "claude-sonnet-5-5",
+                "usage": {
+                    "input_tokens": 1_200,
+                    "output_tokens": 300,
+                    "cache_read_input_tokens": 32_000,
+                    "cache_creation_input_tokens": 1_800,
+                    "cache_creation": {
+                        "ephemeral_5m_input_tokens": 800,
+                        "ephemeral_1h_input_tokens": 1_000
+                    }
+                }
+            }
+        }),
+        json!({
+            "type": "assistant",
+            "parent_tool_use_id": "toolu_subagent_2",
+            "message": {
+                "id": "msg_sub_2",
+                "model": "claude-sonnet-5-5",
+                "usage": {
+                    "input_tokens": 400,
+                    "output_tokens": 80,
+                    "cache_read_input_tokens": 5_000,
+                    "cache_creation_input_tokens": 600,
+                    "cache_creation": {
+                        "ephemeral_5m_input_tokens": 600,
+                        "ephemeral_1h_input_tokens": 0
+                    }
+                }
+            }
+        }),
+        json!({
+            "type": "result",
+            "result": "done",
+            "usage": {
+                "input_tokens": 3_100,
+                "output_tokens": 680,
+                "cache_read_input_tokens": 72_000,
+                "cache_creation_input_tokens": 4_900
+            }
+        }),
+    ]
+    .iter()
+    .map(serde_json::Value::to_string)
+    .collect::<Vec<_>>()
+    .join("\n");
+
+    let snap = extract_cli_usage_snapshot("claude", &stdout).expect("snapshot");
+    assert_eq!(snap.api_request_count(), Some(4));
+    assert_eq!(snap.last_context_tokens(), Some(35_000));
+    assert_eq!(snap.cache_write_5m_tokens(), Some(2_400));
+    assert_eq!(snap.cache_write_1h_tokens(), Some(2_500));
 }
