@@ -1,13 +1,15 @@
 ---
 status: accepted
 date: 2026-12-03
+revised: 2026-12-03 (ADR-0002 삭제 전제(Unship) 경계·트리거, MCP readOnly annotations 요건 및 라이브 CLI 실측 결과 반영)
 scope: agentflow-desk (server-rs/crates/af-desk-db, server-rs/crates/af-desk-server, experiments/pi-codemode-harness, experiments/code-mode-bench)
 issue: chonamdoo/agentflow-desk#211
+related: docs/adr/0002-deletable-harness-working-bots-and-rust-core.md
 ---
 
 # ADR-0016: PM 봇 공통 읽기 전용 브리핑 MCP(`afdesk_ro`)와 Codex·Pi Code Mode 실험 경계
 
-**결정 한 줄:** PM 봇의 프로젝트 브리핑(QA·미완료 작업·AF Core 실행 상태)은 기존 `/mcp`가 아니라 **턴 수명 로컬 루프백 읽기 전용 MCP 서버(`afdesk_ro`)**로 통합 제공한다. 프로바이더 연결·권한·데이터 원천·완료 증거는 **`1A / 2B / 3B / 4A`** 조합으로 고정한다. Code Mode는 기본 기능으로 넣지 않고 P1(Codex 네이티브 `--enable code_mode` 실험)과 P2(격리된 Pi RPC·QuickJS-WASI 하네스)에서 정확도·권한 통과 후 토큰·왕복·지연 이득을 실측해 선택 채택한다.
+**결정 한 줄:** PM 봇의 프로젝트 브리핑(QA·미완료 작업·AF Core 실행 상태)은 기존 `/mcp`가 아니라 **턴 수명 로컬 루프백 읽기 전용 MCP 서버(`afdesk_ro`)**로 통합 제공한다. 프로바이더 연결·권한·데이터 원천·완료 증거는 **`1A / 2B / 3B / 4A`** 조합으로 고정한다. Code Mode는 기본 기능으로 넣지 않고 P1(Codex 네이티브 `--enable code_mode` 실험)과 P2(격리된 Pi RPC·QuickJS-WASI 하네스)에서 정확도·권한 통과 후 토큰·왕복·지연 이득을 실측해 선택 채택한다. 본 ADR의 모든 실험 하네스·옵트인 플래그·전송 브리지는 [`ADR-0002`](./0002-deletable-harness-working-bots-and-rust-core.md)(삭제 가능한 하네스·Ship & Unship 적합성·Class A/B 경계)의 삭제 전제(Unship) 원칙을 따른다.
 
 ## 1. 배경과 확인된 사실
 
@@ -21,6 +23,7 @@ issue: chonamdoo/agentflow-desk#211
 | `af status --board`는 `desired`·`card_state`·`prs[].sha`만 반환하며 `.summary.verify`와 `run.done` 이벤트 SHA를 포함하지 않는다. `IMPLEMENTER-GUIDE.md` §3.8은 "`af` 호출을 이어 붙이는 서비스"를 금지한다. | `design/SPEC/CONTRACTS.md:249-271`, `design/SPEC/IMPLEMENTER-GUIDE.md` §3.8 |
 | `bot_deliverables` 테이블은 Drizzle 마이그레이션에 정의돼 있으나(컬럼 `receipt_state = 'SEALED'`, `type = 'af_run'`, `superseded_by IS NULL`), 기존 Rust `af-desk-db`에는 읽기 함수가 없었다. | `app/apps/server/drizzle/20261126121645_af_delegation_approvals_run_step/snapshot.json` |
 | 로컬 설치 `codex-cli 0.173.0`에서 `code_mode`와 `code_mode_only`는 `under development / false`이고 `code_mode_host`·`code_mode_interrupt`·`code_mode_host_output_truncation`은 `stable / true`다. | 로컬 실측 `codex --version`, `codex features list` (2026-12-03) |
+| 라이브 `codex-cli 0.173.0`은 `--sandbox read-only -c approval_policy="never"` 하에서 MCP `annotations`가 없는 `afdesk_ro` 도구를 6/6 실행(14/14 호출) 모두 `"MCP tool call requires approval, but approval policy is never"`로 클라이언트 측 거부했다. 표준 읽기 전용 `annotations`(`readOnlyHint: true`, `destructiveHint: false`, `idempotentHint: true`, `openWorldHint: false`)를 선언하면 샌드박스·승인 정책 완화 없이 6/6 실행이 통과한다. | 2026-12-03 라이브 CLI 벤치마크 실측 (`codex-cli 0.173.0` / `gpt-6.2-sol`) |
 | `earendil-works/pi`(`4fcd17e9`, MIT)의 `packages/codemode`는 Pi 에이전트 의존성이 없는 독립 QuickJS-WASI 패키지(`quickjs-wasi@3.6.2`)이며, `coding-agent`의 `toScriptValue`는 MCP 도구에 `outputSchema`가 선언된 경우에만 `structuredContent`를 구조화 객체로 스크립트에 넘긴다. | `earendil-works/pi` `packages/codemode/package.json`, `packages/coding-agent/src/extensions/codemode/execute.ts:514-520` |
 
 ## 2. 결정 사항
@@ -31,7 +34,7 @@ issue: chonamdoo/agentflow-desk#211
   - 32바이트 운영체제 난수 Bearer 토큰(상수 시간 비교), `Host`(`127.0.0.1:<port>`/`localhost:<port>`)·`Origin`(금지)·`POST`·`MCP-Protocol-Version` 검사, 본문 64 KiB 상한, 동시 연결 8개, 턴 상태(`Pending`/`Open`/`Closed`) 게이트, 턴당 6회 호출 상한.
   - `bot_id`는 모델 인자로 받지 않고 서버 턴 바인딩에서만 고정한다.
   - 서버가 모든 호출(`tool_name`, `project_id`, `outcome`, `duration_ms`, 출처별 상태)을 메모리 감사 로그에 기록해 벤치마크의 정본 하위 도구 호출 수(`subtool_calls_server`)로 쓴다.
-- 노출 도구는 4종으로 고정하며 모든 입력은 `additionalProperties: false`, 모든 도구는 `outputSchema` 선언 + `structuredContent` + 동일 JSON 텍스트 + `redact_mcp_output`을 반환한다:
+- 노출 도구는 4종으로 고정하며 모든 입력은 `additionalProperties: false`, 모든 도구 디스크립터(`tools/list`)는 표준 MCP 읽기 전용 `annotations` (`{ readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false }`)를 선언해 Codex `--sandbox read-only -c approval_policy="never"`가 정책 완화 없이 호출할 수 있게 한다. 모든 도구는 `outputSchema` 선언 + `structuredContent` + 동일 JSON 텍스트 + `redact_mcp_output`을 반환한다:
   1. `get_project_brief({ projectId })` (`schema: "afdesk.project-brief/1"`, 하위 3개 서버 리더를 모델 왕복 없이 1회 합산)
   2. `get_qa_status({ projectId })`
   3. `list_incomplete_items({ projectId, limit?: 1..20 })`
@@ -68,6 +71,32 @@ issue: chonamdoo/agentflow-desk#211
 - **Stage 2 진화 경로 (벤치마크 통과 후에만 선택 채택)**:
   - P1/P2 실측에서 정확도·권한 테스트를 먼저 통과하고 토큰·왕복·지연 이득이 확인되면, `@earendil-works/pi-codemode`(QuickJS-WASI, 64 MiB 메모리 상한, 15초 시간 상한, 턴 6회 호출 상한 공유, `globals` 없음, `storeWrites` 폐기)를 `afdesk_ro` 뒤의 `run_readonly_codemode` 도구로 연결한다(Stage 2a: 격리 Node 워커 사이드카 → 배포 단일화·등급 A cgroup v2 고정 시 Stage 2b: `crates/af-codemode` `wasmtime + quickjs-wasi`, `design/SPEC/notes/code-mode-research.md` 정합).
 
+### 2.4 삭제 전제(Unship) 경계 — ADR-0002 연결
+
+[`ADR-0002`](./0002-deletable-harness-working-bots-and-rust-core.md)(§2.2 소유권 경계, §2.3 Ship & Unship 적합성, §2.4 2-레인 품질 규율, §2.6 디렉터리 구조 = 결정론적 컨텍스트)에 따라 `#211`의 모든 구성 요소를 **지속 유지하는 Class A 읽기 계약**과 **언제든 깨끗하게 삭제·교체할 수 있는 실험/옵트인/전송 심(Class B · Lane 2)**으로 물리·계약 분리한다.
+
+| 구성 요소 | `ADR-0002` 계층 구분 | 삭제·교체 경계 | Unship 트리거 (삭제·철회 조건) |
+| --- | --- | --- | --- |
+| `experiments/pi-codemode-harness/` · `experiments/code-mode-bench/` | Lane 2 격리 실험 하네스 | Desk 런타임·빌드·DB·UI 코어 의존성 0개(`SupportedProvider`·`Cargo.toml`·`app/` 비연결, `AFDESK_EXPERIMENT_PI=1` 외부 게이트). 단일 `rm -rf`로 제거(교차 픽스처 스냅샷 시험 1건만 동반 정리) | 4-arm 벤치마크 의사결정 확정(승격 또는 기각), 정확도·권한 회귀 또는 `brief` 대비 ROI 음수 실측, 업스트림 CLI 네이티브 Code Mode 안정화로 비교군 불필요 |
+| Codex `CodexCodeModeExperiment` 옵트인 플래그 (`--enable code_mode` / `code_mode_only`) | Lane 2 옵트인 심 (기본 `None`) | `providers/mod.rs` enum·필드와 `providers/codex.rs` 인자 주입 분기 1곳에만 국소화. 기존 `--sandbox read-only`·`approval_policy="never"` 무변경으로 단일 소규모 diff로 제거 | 업스트림 `codex-cli`의 `code_mode` 기본 안정화·플래그 폐기/변경, P1 벤치마크 정확도·권한 실패 또는 ROI 음수, `under development` 변경에 따른 적합성 회귀 |
+| 선택적 Stage 2a/2b (`run_readonly_codemode`) | Class B / Lane 2 확장 도구 | `afdesk_ro` 단일 도구 심(`run_readonly_codemode`) 뒤에만 배치. 도구 등록 1종과 사이드카/크레이트만 제거하면 기존 4종 읽기 도구 무변경 유지 | 주력 프로바이더 CLI(`claude`/`codex`/`agy`)의 네이티브 MCP Code Mode 안정화, 실사용 `get_project_brief` 대비 ROI 음수 또는 유효 노출 하 연속 미사용(사람 승인 Unship), WASI 런타임 보안·자원·번들 예산 위반 |
+| P0 `afdesk_ro` 전송 브리지 vs `af-desk-db::project_brief_read` | 전송 브리지(교체 가능) / DB 읽기·`outputSchema`(Class A 코어) | `readonly_brief_mcp.rs` 루프백 HTTP 서버와 프로바이더별 `Option<ReadOnlyMcpAttachment>` 배선을 순수 읽기 쿼리(`project_brief_read.rs`)·`outputSchema`(`afdesk.project-brief/1`) 계약과 분리 | 지원 프로바이더 전체가 공통 표준 로컬 전송으로 수렴해 루프백 TCP·임시 `--mcp-config` 브리지가 불필요해진 시점, 상위 통합 읽기 전용 전송 계층으로 교체 시(코어 DB 쿼리·스키마 계약은 무변경 보존) |
+
+1. **실험 하네스 (`experiments/pi-codemode-harness/`, `experiments/code-mode-bench/`):**
+   - `ADR-0002` §2.6의 "디렉터리 구조 = 결정론적 컨텍스트"에 따라 실험 코드를 `experiments/` 아래에 물리 격리한다. `server-rs/crates/af-desk-server/src/`, `af-desk-db`, `app/`, `experiments/desk-gpui/`, `SupportedProvider` enum 어디에도 정적·런타임 의존성을 두지 않는다.
+   - 두 디렉터리는 `rm -rf experiments/pi-codemode-harness experiments/code-mode-bench` 한 번으로 Rust 서버·DB·UI를 수정하지 않고 제거할 수 있다(Pi 계약 스냅샷을 대조하는 `server-rs/crates/af-desk-server/tests/project_brief_mcp_e2e.rs`의 `shared_contract_snapshot_matches_live_rust_tools_and_output_schemas` 시험 1건만 함께 삭제).
+2. **Codex `CodexCodeModeExperiment` 옵트인 플래그:**
+   - `server-rs/crates/af-desk-server/src/providers/mod.rs`의 `CodexCodeModeExperiment`(`CodeMode` / `CodeModeOnly`)와 `ReadOnlyMcpAttachment::codex_code_mode`는 기본값 `None`인 순수 옵트인 경로이며, 실제 CLI 인자 주입은 `server-rs/crates/af-desk-server/src/providers/codex.rs`의 분기 1곳에 국한된다.
+   - 업스트림 `codex-cli`가 `code_mode`를 안정화해 기본 활성화하거나, 플래그 사양이 바뀌거나, P1 벤치마크 ROI가 음수이면 해당 enum·필드·분기만 단일 소규모 diff로 제거한다. 제거해도 P0 `afdesk_ro`와 기존 Codex 봇 격리 계약은 영향을 받지 않는다.
+3. **선택적 Stage 2a/2b (`run_readonly_codemode`):**
+   - 벤치마크 통과 후 채택하더라도 Desk 코어·DB·프로바이더 어댑터·UI가 QuickJS-WASI 런타임(Stage 2a Node 워커 사이드카 또는 Stage 2b `crates/af-codemode`)을 직접 참조하지 않고, 오직 `afdesk_ro`의 단일 도구 심(`run_readonly_codemode`) 뒤로만 연결한다.
+   - 업스트림 CLI가 네이티브 MCP Code Mode를 제공하거나 실측 ROI가 음수로 돌아서면 `run_readonly_codemode` 도구 등록과 실행 백엔드만 삭제하고, 4종 읽기 전용 도구(`get_project_brief`, `get_qa_status`, `list_incomplete_items`, `get_af_runs`)는 그대로 유지한다.
+4. **P0 `afdesk_ro` 전송 브리지 vs 순수 `af-desk-db::project_brief_read` 읽기 계약:**
+   - 영속적 자산(Class A 코어)은 `server-rs/crates/af-desk-db/src/project_brief_read.rs`의 순수 읽기 전용 쿼리(lease sweep 없음, `project.read` / `qa.read` 권한 경계, `bot_deliverables` `SEALED` 조회)와 `afdesk.project-brief/1` `outputSchema`·장애 도메인 분리(`qa` / `work` / `afCore`) 계약이다.
+   - `server-rs/crates/af-desk-server/src/readonly_brief_mcp.rs`의 턴 수명 루프백 HTTP MCP 서버와 프로바이더별 연결 어댑터(`claude` 0600 임시 `--mcp-config`, `codex` `-c mcp_servers.afdesk_ro.*`, `agy` ACP `mcpServers`)는 `Option<ReadOnlyMcpAttachment>` 경계 뒤에 격리된 교체 가능 전송 브리지다. 향후 공통 전송 계층으로 대체하거나 긴급 차단(`None`, fail-closed)할 때 순수 DB 읽기 계약과 `outputSchema`를 건드리지 않고 전송 브리지만 독립 교체·삭제한다.
+5. **Unship 실행 규율 (`ADR-0002` §2.3 · §3 승계):**
+   - 단순 호출 0회(트래픽 부재)만으로 자동 삭제하지 않고, 벤치마크·관측 증거(`subtool_calls_server`, `verifiedScope` / `unverifiedScope`)를 첨부해 **사람 승인 하에 Unship**한다. 삭제 후에는 코어 빌드·테스트 통과와 미지원 경로 fail-closed 동작을 확인한다.
+
 ## 3. 기각한 대안
 
 - **기존 `/mcp` 엔드포인트 재사용**: 쓰기 도구와 `HostInstallToken`이 섞여 있고 `outputSchema`가 없어 읽기 전용 경계가 약해진다.
@@ -82,3 +111,21 @@ issue: chonamdoo/agentflow-desk#211
 - 이슈 #210의 캐시 TTL·컴팩션 정책과 기존 `IsolationScope::Session` 보안 테스트는 건드리지 않는다.
 - 자동 회귀 테스트는 합성 픽스처와 가짜 `af`/프로바이더 바이너리만 사용해 유료 모델 호출 0회로 유지한다.
 - 실모델 4-arm 비교(`individual` / `brief` / `codex_codemode` / `pi_codemode`)는 정확도·권한 테스트 통과 후 사람이 소유자 환경에서 실행한다.
+- 각 `#211` 계층의 Unship은 `ADR-0002` §2.3·§2.5·§3에 따라 `verifiedScope` / `unverifiedScope` 실측 증거와 사람 승인을 거쳐 수행하며, 삭제 후 코어 빌드·테스트 및 fail-closed 불변식을 재검증한다.
+
+### 4.1 라이브 CLI 실측 결과 (2026-12-03, `ADR-0002` §2.5 `verifiedScope` / `unverifiedScope`)
+
+- **`verifiedScope` (14/14 실행, 루브릭 100% 5/5 통과, 샌드박스·승인 정책 완화 0건):**
+  - 대상 CLI·고정 모델: `claude 2.1.334` (`claude-sonnet-4-6`), `codex-cli 0.173.0` (`gpt-6.2-sol`, `afdesk_ro` 표준 읽기 전용 `annotations` 적용 기준), `agy 1.5.22` (`gemini-4-neon`, `--sandbox` + `plan` + `eagerMcpServers`).
+
+| 프로바이더 / 모델 | 캐시 | Arm (vs `individual`) | 모델 왕복 | 서버 호출 (`subtool_calls_server`) | 입력 토큰 Δ | 출력 토큰 Δ | 지연 Δ | 루브릭 |
+| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | --- |
+| `claude` / `claude-sonnet-4-6` | cold / warm | `brief` | `2 vs 2` / `2 vs 2` | `1 vs 3 (-67%)` / `1 vs 3 (-67%)` | `-812` / `-832` | `-126` / `-145` | `-3,771 ms` / `-4,778 ms` | `5/5` |
+| `codex` / `gpt-6.2-sol` | cold / warm | `brief` | `2 vs 2` / `2 vs 2` | `1 vs 3 (-67%)` / `1 vs 3 (-67%)` | `-1,402` / `-10,925` | `-39` / `-113` | `-176 ms` / `-759 ms` | `5/5` |
+| `codex` / `gpt-6.2-sol` | cold / warm | `codex_codemode` | `2 vs 2` / `2 vs 2` | `3 vs 3 (0%)` / `3 vs 3 (0%)` | `-787` / `-10,190` | `+5` / `-43` | `+84 ms` / `+128 ms` | `5/5` |
+| `agy` / `gemini-4-neon` | cold / warm | `brief` | `2 vs 2` / `2 vs 2` | `1 vs 3 (-67%)` / `1 vs 3 (-67%)` | `-779` / `-715` | `-436` / `+698` | `-5,928 ms` / `+655 ms` | `5/5` |
+
+- **실측 기반 기술 결정:**
+  - `brief`(`get_project_brief`)는 3개 프로바이더 전 쌍에서 서버 호출을 `3 → 1(-67%)`로 줄이고 입력 토큰을 일관되게 절감했으며 6개 `(provider, cache)` 쌍 중 5개에서 지연을 단축해 P0 기본 브리핑 도구로 확정한다.
+  - `codex_codemode`(`codex-cli 0.173.0`, `--enable code_mode` 및 `--enable code_mode --enable code_mode_only` 추가 프로브)는 중첩 JS Code Mode 호출을 **0회** 실행하고 3회 직접 병렬 `mcp_tool_call`로 폴백해 서버 호출·토큰·지연 모든 면에서 `brief`에 열위였다. 이에 따라 `CodexCodeModeExperiment`는 기본 꺼짐(`None`)을 유지한다.
+  - **`unverifiedScope`:** 로컬 환경에 `pi` 바이너리와 `ANTHROPIC_API_KEY`·`OPENAI_API_KEY`가 없어 `pi_codemode` 실모델 arm은 미실행 상태다(향후 소유자 환경에서 `pi` 설치·키 제공 후 측정).
