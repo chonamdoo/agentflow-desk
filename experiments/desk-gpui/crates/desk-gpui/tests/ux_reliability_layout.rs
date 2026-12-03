@@ -2107,10 +2107,48 @@ fn measure_wave2_virtualized_transcript_prepend_anchor_and_compact_card(
             .get("bot-10k")
             .cloned()
             .unwrap_or_default();
-        if paging_after_stale.next_before_seq.as_deref() != Some("1") {
+        if paging_after_stale.next_before_seq.as_deref() != Some("1")
+            || p.messages_by_bot
+                .get("bot-10k")
+                .is_some_and(|msgs| msgs.iter().any(|m| m.message_id == "m-stale-after-reset"))
+        {
             failures.push(format!(
-                "pr_a3_stale_gen_rejected: stale pre-reset response mutated paging state: {paging_after_stale:?}"
+                "pr_a3_stale_gen_rejected: stale pre-reset response leaked into messages or paging state: {paging_after_stale:?}"
             ));
+        }
+        p.apply_bot_messages_page(
+            "bot-10k",
+            crate::bots_pane::BotMessagesPageUpdate {
+                requested_at: std::time::Instant::now(),
+                request_generation: Some(gen_after_reset),
+                requested_conversation_id: Some("conv-bot-10k".to_string()),
+                response_conversation_id: Some("conv-bot-10k".to_string()),
+                before_seq: None,
+                messages: vec![crate::bots_pane::BotChatMessageView {
+                    message_id: "m-fresh-after-reset".to_string(),
+                    conversation_id: Some("conv-bot-10k".to_string()),
+                    role: "assistant".to_string(),
+                    content: "리셋 후 최신 응답".to_string(),
+                    page_seq: Some("10100".to_string()),
+                    content_revision: Some(1),
+                    phase: desk_protocol::BotMessagePhase::Done,
+                    is_final: Some(true),
+                    ..Default::default()
+                }],
+                has_more: true,
+                next_before_seq: Some("10100".to_string()),
+            },
+            cx,
+        );
+        if !p
+            .messages_by_bot
+            .get("bot-10k")
+            .is_some_and(|msgs| msgs.iter().any(|m| m.message_id == "m-fresh-after-reset"))
+        {
+            failures.push(
+                "pr_a3_fresh_gen_accepted: current-generation post-reset response was not applied"
+                    .to_string(),
+            );
         }
 
         let switched_bot = BotListItemView {
@@ -2171,6 +2209,9 @@ fn measure_wave2_virtualized_transcript_prepend_anchor_and_compact_card(
             || p.bot_paging_by_bot
                 .get("bot-10k")
                 .is_some_and(|pg| pg.next_before_seq.as_deref() == Some("20001"))
+            || p.messages_by_bot
+                .get("bot-10k")
+                .is_some_and(|msgs| msgs.iter().any(|m| m.message_id == "m-stale-old-conv"))
         {
             failures.push(
                 "pr_a3_stale_conv_rejected: stale old-conversation page mutated switched bot state"

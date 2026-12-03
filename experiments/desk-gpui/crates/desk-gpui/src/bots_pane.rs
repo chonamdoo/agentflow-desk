@@ -2070,7 +2070,7 @@ pub struct BotsPane {
     active_conversation_id_by_bot: HashMap<String, String>,
     bot_request_gen_by_bot: HashMap<String, u64>,
     runs_by_bot: HashMap<String, Vec<BotRunItemView>>,
-    messages_by_bot: HashMap<String, Vec<BotChatMessageView>>,
+    pub(crate) messages_by_bot: HashMap<String, Vec<BotChatMessageView>>,
     message_snapshot_at: HashMap<String, Instant>,
     chat_resynced_at: Option<Instant>,
     chat_done_at: HashMap<(String, String), Instant>,
