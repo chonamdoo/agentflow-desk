@@ -2622,21 +2622,30 @@ async fn handle_bot_subroute(
                     Err(err) => db_error_response(err, &b1),
                 });
             }
-            let conv_resp = conv_id.clone();
             let bid = bot_id.clone();
             let res = run_db(ctx.db, move |db| {
                 let bot = db.get_bot(&bid)?;
-                let id = bot["botId"].as_str().unwrap_or(&bid);
-                db.list_bot_chat_messages(id, conv_id.as_deref())
+                let canonical_id = bot["botId"].as_str().unwrap_or(&bid).to_string();
+                let messages = db.list_bot_chat_messages(&canonical_id, conv_id.as_deref())?;
+                let effective_conv = conv_id
+                    .or_else(|| {
+                        messages
+                            .last()
+                            .and_then(|m| m.get("conversationId"))
+                            .and_then(Value::as_str)
+                            .map(ToString::to_string)
+                    })
+                    .unwrap_or_else(|| format!("conv-{canonical_id}"));
+                Ok((canonical_id, effective_conv, messages))
             })
             .await;
             return Some(match res {
-                Ok(messages) => json_response_opts(
+                Ok((canonical_id, effective_conv, messages)) => json_response_opts(
                     StatusCode::OK,
                     &json!({
                         "ok": true,
-                        "botId": bot_id,
-                        "conversationId": conv_resp,
+                        "botId": canonical_id,
+                        "conversationId": effective_conv,
                         "messages": messages,
                         "items": messages
                     }),

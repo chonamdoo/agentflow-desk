@@ -12,6 +12,7 @@ use serde_json::{Value, json};
 use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::mpsc;
 
+use super::ws_hub::TerminalProgressGate;
 use crate::config::HostMode;
 use crate::http1::{BoxBody, BoxBodyError};
 use crate::routes_batch1::{Batch1Context, db_error_response, parse_query_map, run_db};
@@ -258,6 +259,7 @@ async fn drain_ag_ui_global_events(
     db: &Arc<DeskDb>,
     target_bot: &str,
     cursor: &mut AgUiCursor,
+    progress_gate: &mut TerminalProgressGate,
     up_to_seq: i64,
     check_retention: bool,
 ) -> Result<(), ()> {
@@ -289,6 +291,7 @@ async fn drain_ag_ui_global_events(
                 global_seq: ev.seq,
             };
             if event_matches_bot(&ev, target_bot) {
+                progress_gate.record_event(&ev.event_type, &ev.payload);
                 let id_str = format_ag_ui_cursor(next_cursor);
                 let frame = json!({
                     "type": "CUSTOM",
@@ -316,6 +319,7 @@ async fn drain_ag_ui_to_current_heads(
     db: &Arc<DeskDb>,
     target_bot: &str,
     cursor: &mut AgUiCursor,
+    progress_gate: &mut TerminalProgressGate,
     check_retention: bool,
 ) -> Result<(), ()> {
     let bid = target_bot.to_string();
@@ -327,7 +331,16 @@ async fn drain_ag_ui_to_current_heads(
         return Ok(());
     };
     drain_ag_ui_run_events(tx, db, target_bot, cursor, run_head).await?;
-    drain_ag_ui_global_events(tx, db, target_bot, cursor, global_head, check_retention).await
+    drain_ag_ui_global_events(
+        tx,
+        db,
+        target_bot,
+        cursor,
+        progress_gate,
+        global_head,
+        check_retention,
+    )
+    .await
 }
 
 async fn drain_computer_global_events(
@@ -410,6 +423,7 @@ pub async fn handle_ag_ui_stream(bot_id: &str, ctx: &Batch4HttpContext<'_>) -> B
         .to_string();
     let (once, initial_cursor) = parse_ag_ui_params(ctx);
     let mut events_rx = ctx.realtime.subscribe();
+    let mut ephemeral_rx = ctx.realtime.subscribe_ephemeral();
     let mut db_rx = ctx.realtime.db_notify_tx.subscribe();
 
     let bid_heads = target_bot.clone();
@@ -424,6 +438,7 @@ pub async fn handle_ag_ui_stream(bot_id: &str, ctx: &Batch4HttpContext<'_>) -> B
 
     tokio::spawn(async move {
         let mut cursor = initial_cursor;
+        let mut progress_gate = TerminalProgressGate::default();
         let snap = json!({
             "type": "STATE_SNAPSHOT",
             "snapshot": {
@@ -449,18 +464,33 @@ pub async fn handle_ag_ui_stream(bot_id: &str, ctx: &Batch4HttpContext<'_>) -> B
         {
             return;
         }
-        if drain_ag_ui_global_events(&tx, &db, &target_bot, &mut cursor, global_head, true)
-            .await
-            .is_err()
+        if drain_ag_ui_global_events(
+            &tx,
+            &db,
+            &target_bot,
+            &mut cursor,
+            &mut progress_gate,
+            global_head,
+            true,
+        )
+        .await
+        .is_err()
         {
             return;
         }
         if once {
             return;
         }
-        if drain_ag_ui_to_current_heads(&tx, &db, &target_bot, &mut cursor, false)
-            .await
-            .is_err()
+        if drain_ag_ui_to_current_heads(
+            &tx,
+            &db,
+            &target_bot,
+            &mut cursor,
+            &mut progress_gate,
+            false,
+        )
+        .await
+        .is_err()
         {
             return;
         }
@@ -481,7 +511,14 @@ pub async fn handle_ag_ui_stream(bot_id: &str, ctx: &Batch4HttpContext<'_>) -> B
                                 continue;
                             }
                             if ev.seq > cursor.global_seq + 1 {
-                                if drain_ag_ui_to_current_heads(&tx, &db, &target_bot, &mut cursor, true)
+                                if drain_ag_ui_to_current_heads(
+                                    &tx,
+                                    &db,
+                                    &target_bot,
+                                    &mut cursor,
+                                    &mut progress_gate,
+                                    true,
+                                )
                                     .await
                                     .is_err()
                                 {
@@ -494,6 +531,7 @@ pub async fn handle_ag_ui_stream(bot_id: &str, ctx: &Batch4HttpContext<'_>) -> B
                                 global_seq: ev.seq,
                             };
                             if ev.bot_id.as_deref() == Some(target_bot.as_str()) {
+                                progress_gate.record_event(&ev.event_type, &ev.payload);
                                 let id_str = format_ag_ui_cursor(next_cursor);
                                 let frame = json!({
                                     "type": "CUSTOM",
@@ -512,7 +550,55 @@ pub async fn handle_ag_ui_stream(bot_id: &str, ctx: &Batch4HttpContext<'_>) -> B
                             cursor.global_seq = ev.seq;
                         }
                         Err(RecvError::Lagged(_)) => {
-                            if drain_ag_ui_to_current_heads(&tx, &db, &target_bot, &mut cursor, true)
+                            if drain_ag_ui_to_current_heads(
+                                &tx,
+                                &db,
+                                &target_bot,
+                                &mut cursor,
+                                &mut progress_gate,
+                                true,
+                            )
+                                .await
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
+                        Err(RecvError::Closed) => break,
+                    }
+                }
+                ephemeral = ephemeral_rx.recv() => {
+                    match ephemeral {
+                        Ok(ev) => {
+                            if ev.bot_id.as_deref() != Some(target_bot.as_str()) {
+                                continue;
+                            }
+                            if progress_gate.should_drop_ephemeral(&ev.event_type, &ev.payload) {
+                                continue;
+                            }
+                            let frame = json!({
+                                "type": "CUSTOM",
+                                "name": ev.event_type,
+                                "seq": cursor.global_seq.max(0),
+                                "value": ev.payload
+                            });
+                            if tx
+                                .send(format_sse_event(None, Some("CUSTOM"), &frame))
+                                .await
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
+                        Err(RecvError::Lagged(_)) => {
+                            if drain_ag_ui_to_current_heads(
+                                &tx,
+                                &db,
+                                &target_bot,
+                                &mut cursor,
+                                &mut progress_gate,
+                                true,
+                            )
                                 .await
                                 .is_err()
                             {
@@ -525,7 +611,14 @@ pub async fn handle_ag_ui_stream(bot_id: &str, ctx: &Batch4HttpContext<'_>) -> B
                 notify = db_rx.recv() => {
                     match notify {
                         Ok(()) => {
-                            if drain_ag_ui_to_current_heads(&tx, &db, &target_bot, &mut cursor, false)
+                            if drain_ag_ui_to_current_heads(
+                                &tx,
+                                &db,
+                                &target_bot,
+                                &mut cursor,
+                                &mut progress_gate,
+                                false,
+                            )
                                 .await
                                 .is_err()
                             {
@@ -533,7 +626,14 @@ pub async fn handle_ag_ui_stream(bot_id: &str, ctx: &Batch4HttpContext<'_>) -> B
                             }
                         }
                         Err(RecvError::Lagged(_)) => {
-                            if drain_ag_ui_to_current_heads(&tx, &db, &target_bot, &mut cursor, true)
+                            if drain_ag_ui_to_current_heads(
+                                &tx,
+                                &db,
+                                &target_bot,
+                                &mut cursor,
+                                &mut progress_gate,
+                                true,
+                            )
                                 .await
                                 .is_err()
                             {
@@ -831,7 +931,23 @@ pub async fn handle_computer_stream(
 
 #[cfg(test)]
 mod tests {
-    use super::{AgUiCursor, format_ag_ui_cursor, format_global_cursor, parse_namespaced_cursor};
+    use std::path::PathBuf;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use af_desk_db::DeskDb;
+    use http::HeaderMap;
+    use http_body_util::BodyExt;
+    use serde_json::{Value, json};
+
+    use super::{
+        AgUiCursor, format_ag_ui_cursor, format_global_cursor, handle_ag_ui_stream,
+        parse_namespaced_cursor,
+    };
+    use crate::computer_use::ComputerUseManager;
+    use crate::routes_batch4::{
+        Batch4HttpContext, Batch4HttpOutcome, Batch4State, sync_db_events_and_notify,
+    };
 
     #[test]
     fn namespaced_cursors_keep_run_and_global_namespaces_isolated() {
@@ -854,5 +970,182 @@ mod tests {
         );
         assert_eq!(parse_namespaced_cursor("   "), None);
         assert_eq!(parse_namespaced_cursor("invalid"), None);
+    }
+
+    #[tokio::test]
+    async fn ag_ui_stream_forwards_bot_progress_isolates_other_bots_and_gates_terminal_messages() {
+        let migrations =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../app/apps/server/drizzle");
+        let db = Arc::new(DeskDb::open_in_memory(Some(&migrations)).expect("open in-memory db"));
+        db.create_bot(&json!({
+            "botId": "bot-sse-a",
+            "slug": "bot-sse-a",
+            "displayName": "Bot A",
+            "kind": "specialist",
+            "role": "tester"
+        }))
+        .expect("create bot A");
+        db.append_event(
+            None,
+            "bot.chat.message",
+            &json!({
+                "botId": "bot-sse-a",
+                "conversationId": "conv-a",
+                "messageId": "msg-done-1",
+                "phase": "done",
+                "isFinal": true,
+                "contentRevision": 1
+            }),
+        )
+        .expect("append terminal event");
+
+        let realtime = Arc::new(Batch4State::default());
+        let computer_use = Arc::new(ComputerUseManager::new());
+        let headers = HeaderMap::new();
+        let ctx = Batch4HttpContext {
+            db: &db,
+            realtime: &realtime,
+            computer_use: &computer_use,
+            install_token: "test",
+            version: "0.7.10",
+            csp_host: None,
+            skip_csp: false,
+            raw_query: None,
+            headers: &headers,
+            body: &[],
+        };
+        let Batch4HttpOutcome::Streaming(resp) = handle_ag_ui_stream("bot-sse-a", &ctx).await
+        else {
+            panic!("expected streaming SSE response");
+        };
+        let mut body = resp.into_body();
+        let mut collected = String::new();
+        while !collected.contains("msg-done-1") {
+            let frame = tokio::time::timeout(Duration::from_secs(2), body.frame())
+                .await
+                .expect("initial sse frame timeout")
+                .expect("initial sse stream")
+                .expect("initial sse ok");
+            collected
+                .push_str(std::str::from_utf8(frame.data_ref().expect("bytes")).expect("utf8"));
+        }
+        assert!(collected.contains("event: STATE_SNAPSHOT"));
+        assert!(collected.contains("msg-done-1"));
+
+        realtime.publish_ephemeral_event(
+            "bot.chat.progress",
+            Some("bot-sse-other".to_string()),
+            None,
+            json!({
+                "botId": "bot-sse-other",
+                "conversationId": "conv-other",
+                "messageId": "msg-other-1",
+                "phase": "single",
+                "label": "Other bot progress"
+            }),
+        );
+        realtime.publish_ephemeral_event(
+            "bot.chat.progress",
+            Some("bot-sse-a".to_string()),
+            None,
+            json!({
+                "botId": "bot-sse-a",
+                "conversationId": "conv-a",
+                "messageId": "msg-done-1",
+                "phase": "single",
+                "label": "Stale progress after done"
+            }),
+        );
+        realtime.publish_ephemeral_event(
+            "bot.chat.progress",
+            Some("bot-sse-a".to_string()),
+            None,
+            json!({
+                "botId": "bot-sse-a",
+                "conversationId": "conv-a",
+                "messageId": "msg-live-2",
+                "phase": "single",
+                "label": "Active progress"
+            }),
+        );
+
+        let live_frame = tokio::time::timeout(Duration::from_secs(2), body.frame())
+            .await
+            .expect("live progress timeout")
+            .expect("live progress stream")
+            .expect("live progress ok");
+        let live_text =
+            std::str::from_utf8(live_frame.data_ref().expect("live bytes")).expect("utf8");
+        assert!(live_text.contains("event: CUSTOM"));
+        assert!(!live_text.contains("id: "));
+        let data_line = live_text
+            .lines()
+            .find_map(|line| line.strip_prefix("data:"))
+            .expect("data line");
+        let parsed: Value = serde_json::from_str(data_line.trim()).expect("parse custom frame");
+        assert_eq!(parsed["type"], "CUSTOM");
+        assert_eq!(parsed["name"], "bot.chat.progress");
+        assert_eq!(parsed["value"]["messageId"], "msg-live-2");
+        assert_eq!(parsed["value"]["label"], "Active progress");
+
+        db.append_event(
+            None,
+            "bot.chat.message",
+            &json!({
+                "botId": "bot-sse-a",
+                "conversationId": "conv-a",
+                "messageId": "msg-live-2",
+                "phase": "done",
+                "isFinal": true,
+                "contentRevision": 1
+            }),
+        )
+        .expect("append second terminal event");
+        sync_db_events_and_notify(&db, &realtime).await;
+
+        let done_frame = tokio::time::timeout(Duration::from_secs(2), body.frame())
+            .await
+            .expect("done frame timeout")
+            .expect("done frame stream")
+            .expect("done frame ok");
+        let done_text =
+            std::str::from_utf8(done_frame.data_ref().expect("done bytes")).expect("utf8");
+        assert!(done_text.contains("id: "));
+        assert!(done_text.contains("msg-live-2"));
+
+        realtime.publish_ephemeral_event(
+            "bot.chat.progress",
+            Some("bot-sse-a".to_string()),
+            None,
+            json!({
+                "botId": "bot-sse-a",
+                "conversationId": "conv-a",
+                "messageId": "msg-live-2",
+                "phase": "single",
+                "label": "Late progress after live done"
+            }),
+        );
+        realtime.publish_ephemeral_event(
+            "bot.chat.progress",
+            Some("bot-sse-a".to_string()),
+            None,
+            json!({
+                "botId": "bot-sse-a",
+                "conversationId": "conv-a",
+                "messageId": "msg-live-3",
+                "phase": "single",
+                "label": "Third message progress"
+            }),
+        );
+
+        let third_frame = tokio::time::timeout(Duration::from_secs(2), body.frame())
+            .await
+            .expect("third progress timeout")
+            .expect("third progress stream")
+            .expect("third progress ok");
+        let third_text =
+            std::str::from_utf8(third_frame.data_ref().expect("third bytes")).expect("utf8");
+        assert!(third_text.contains("msg-live-3"));
+        assert!(!third_text.contains("msg-live-2"));
     }
 }

@@ -45,46 +45,48 @@ impl BoundedIdSet {
 }
 
 #[derive(Default)]
-struct TerminalProgressGate {
+pub(super) struct TerminalProgressGate {
     terminal_turns: BoundedIdSet,
     terminal_bot_messages: BoundedIdSet,
 }
 
 impl TerminalProgressGate {
-    fn record_persisted(&mut self, events: &[EventRecord]) {
-        for ev in events {
-            match ev.event_type.as_str() {
-                "agent.turn.completed" | "agent.turn.failed" | "agent.turn.cancelled" => {
-                    if let Some(turn_id) = ev
-                        .payload
-                        .get("turnId")
+    pub(super) fn record_event(&mut self, event_type: &str, payload: &Value) {
+        match event_type {
+            "agent.turn.completed" | "agent.turn.failed" | "agent.turn.cancelled" => {
+                if let Some(turn_id) = payload
+                    .get("turnId")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    self.terminal_turns.insert(turn_id.to_string());
+                }
+            }
+            "bot.chat.message" => {
+                let is_terminal = matches!(
+                    payload.get("phase").and_then(Value::as_str),
+                    Some("done" | "failed")
+                );
+                if is_terminal
+                    && let Some(msg_id) = payload
+                        .get("messageId")
                         .and_then(Value::as_str)
                         .filter(|s| !s.is_empty())
-                    {
-                        self.terminal_turns.insert(turn_id.to_string());
-                    }
+                {
+                    self.terminal_bot_messages.insert(msg_id.to_string());
                 }
-                "bot.chat.message" => {
-                    let is_terminal = matches!(
-                        ev.payload.get("phase").and_then(Value::as_str),
-                        Some("done" | "failed")
-                    );
-                    if is_terminal
-                        && let Some(msg_id) = ev
-                            .payload
-                            .get("messageId")
-                            .and_then(Value::as_str)
-                            .filter(|s| !s.is_empty())
-                    {
-                        self.terminal_bot_messages.insert(msg_id.to_string());
-                    }
-                }
-                _ => {}
             }
+            _ => {}
         }
     }
 
-    fn should_drop_ephemeral(&self, event_type: &str, payload: &Value) -> bool {
+    pub(super) fn record_persisted(&mut self, events: &[EventRecord]) {
+        for ev in events {
+            self.record_event(&ev.event_type, &ev.payload);
+        }
+    }
+
+    pub(super) fn should_drop_ephemeral(&self, event_type: &str, payload: &Value) -> bool {
         match event_type {
             "agent.turn.progress" => payload
                 .get("turnId")
