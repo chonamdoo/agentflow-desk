@@ -574,4 +574,51 @@ final class BotParityTests: XCTestCase {
         XCTAssertEqual(offAutomation.stateTone, .failed)
         XCTAssertEqual(onAutomation.stateTone, .done)
     }
+
+    func testFetchBotsFiltersArchivedAndRoutineMetaAndNestedPatchDecode() async throws {
+        let repo = try await makeRepo()
+
+        ParityMockURLProtocol.configure { request in
+            let url = try XCTUnwrap(request.url)
+            if url.path == "/api/bots" {
+                let json = """
+                {
+                  "bots": [
+                    { "botId": "bot-active", "slug": "qa-bot", "displayName": "QA 봇", "state": "active" },
+                    { "botId": "bot-deleted", "slug": "old-bot", "displayName": "삭제된 봇", "state": "archived" }
+                  ]
+                }
+                """
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data(json.utf8))
+            } else if url.path == "/api/bots/bot-active/routines/rt-meta" {
+                let json = """
+                {
+                  "routine": {
+                    "routineId": "rt-meta",
+                    "state": "paused",
+                    "paused": true,
+                    "watchDisabled": true,
+                    "meta": {
+                      "name": "매일 QA 점검",
+                      "scheduleExpr": "0 9 * * *",
+                      "scheduleKind": "cron",
+                      "timezone": "Asia/Seoul"
+                    }
+                  }
+                }
+                """
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data(json.utf8))
+            }
+            throw URLError(.badURL)
+        }
+
+        let bots = try await repo.fetchBots()
+        XCTAssertEqual(bots.map(\.id), ["bot-active"])
+
+        let routine = try await repo.toggleBotRoutine(botId: "bot-active", routineId: "rt-meta", paused: true)
+        XCTAssertEqual(routine.title, "매일 QA 점검")
+        XCTAssertEqual(routine.cron, "0 9 * * *")
+        XCTAssertEqual(routine.timezone, "Asia/Seoul")
+        XCTAssertTrue(routine.isPaused)
+    }
 }

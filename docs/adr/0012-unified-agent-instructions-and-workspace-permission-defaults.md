@@ -81,7 +81,7 @@ scope: agentflow-desk (server-rs/crates/af-desk-server, experiments/desk-gpui)
 | `ReadOnly` | `ToolProfile::ReadOnlyExplorer` (`orchestrator`, `explorer`, `researcher`, `readonly`, `read-only`), `plan_mode`, 또는 인간 `WriteWorker` 중 `autonomy == "read_only"` | 세션(`IsolationScope::Session`): `--tools Read,Grep,Glob` (로컬 읽기 전용만 허용); 봇·룸(`IsolationScope::Bot` + `ReadOnlyExplorer`): `--tools Read,Grep,Glob,WebSearch,WebFetch --allowedTools Read,Grep,Glob,WebSearch,WebFetch` | `--sandbox read-only` (재개 턴 `-c sandbox_mode="read-only"`) | `--sandbox` + `plan` 모드 + 읽기 전용 도구만 `allow_once` |
 | `UnattendedReject` | 무인 실행(`automation_run_id` 존재 또는 비-인간 `started_by`) 중 `autonomy != "full"` (`ToolProfile::NoTools`) | `--tools "" --permission-mode dontAsk` | `--sandbox read-only` (재개 `-c sandbox_mode="read-only"`) + `-c approval_policy="never"` | `--sandbox` + `plan` 모드 + 일반 권한 요청 즉시 `reject_once` (`interaction_*`는 `cancelled`) |
 | `Supervised` | 사람이 연 `WriteWorker` 중 `autonomy == "supervised"` | 자동 편집/우회 플래그 없음 (승인 프롬프트/수동 경로 유지) | 자동 편집/우회 플래그 없음 | `WriteWorker` 기본 가드(`interaction_*` 취소, `toolCallId` 부재 거절, 일반 요청 `allow_once`/`reject_once`) |
-| `WorkspaceAutoEdit` (옵션 1 기본) | 사람이 연 `WriteWorker` 중 `autonomy`가 `auto`·빈 값·기타 기본 | `--permission-mode acceptEdits` | `-c sandbox_mode="workspace-write" -c approval_policy="never"` | 워크스페이스 작업 허용 (`WriteWorker` 가드 유지) |
+| `WorkspaceAutoEdit` (옵션 1 기본) | 사람이 연 `WriteWorker` 중 `autonomy`가 `auto`·빈 값·기타 기본 | `--permission-mode auto` (헤드리스 `-p`에서도 워크스페이스 내 빌드·테스트·QA 명령 허용, 자동 모드 안전 경계 유지) | `-c sandbox_mode="workspace-write" -c approval_policy="never"` | 워크스페이스 작업 허용 (`WriteWorker` 가드 유지) |
 | `FullBypass` (원클릭 Dangerous) | `autonomy == "full"` (`WriteWorker`) | `--dangerously-skip-permissions` | `--dangerously-bypass-approvals-and-sandbox` | 전체 도구 허용 (비활성/세션 불일치/`cancelling`/잘못된 요청 가드 유지) |
 
 2. **보호 대상 격리 유지**
@@ -96,6 +96,7 @@ scope: agentflow-desk (server-rs/crates/af-desk-server, experiments/desk-gpui)
 - `ReadOnlyExplorer`와 무인 비-`full` 세션은 `WorkspaceAutoEdit`나 `FullBypass`로 승격되지 않는다.
 - `agy_acp.rs`의 비활성 턴·세션 불일치·취소 중 권한 요청 거절 가드는 어떤 권한 정책에서도 비활성화되지 않는다.
 - `FullBypass`는 명시적으로 `autonomy == "full"`이 지정된 경우에만 활성화된다.
+- **2026-12 개정 (Claude 헤드리스 `WorkspaceAutoEdit` 정합화):** Rust 원샷 헤드리스(`claude -p`) 경로는 레거시 TS SDK의 대화형 `canUseTool` 콜백이 없어 `--permission-mode acceptEdits`에서 모든 `Bash`(빌드·테스트·QA·`git`) 호출이 무조건 거부됐다. `WorkspaceAutoEdit`(`autonomy = "auto"`)의 Claude 매핑을 공식 분류기 기반 `--permission-mode auto`로 전환해 Codex(`workspace-write` + `approval_policy="never"`)와 워크스페이스 내 실행 동등성을 확보하고, CLI 버전·플랜·정책으로 `auto` 모드가 거부되면 1회 `--permission-mode acceptEdits`로 안전 폴백한다. `ReadOnly`·`UnattendedReject`·`Supervised`·`FullBypass` 및 봇·룸 격리 경계는 변경하지 않으며, 프로젝트 세션의 `cwd = "."`는 반드시 활성 `project.path`로 해석(실패 시 fail-closed 거절)해 서버 프로세스 디렉터리 실행을 원천 차단한다.
 
 ---
 

@@ -21,6 +21,31 @@ pub fn is_resume_poisoning_failure_code(error_code: Option<&str>) -> bool {
     )
 }
 
+/// Returns `true` when a stored session `cwd` is blank or the relative `"."` placeholder that should defer to the session's project path.
+pub fn is_placeholder_session_cwd(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    trimmed.is_empty() || trimmed == "."
+}
+
+/// Resolves the effective working directory for a session following `worktree_path -> explicit session cwd -> project path -> "."`.
+pub fn resolve_session_cwd_from_project(
+    worktree_path: Option<&str>,
+    session_cwd: &str,
+    project_path: Option<&str>,
+) -> String {
+    if let Some(wt) = worktree_path.map(str::trim).filter(|s| !s.is_empty()) {
+        return wt.to_string();
+    }
+    let trimmed_cwd = session_cwd.trim();
+    if !is_placeholder_session_cwd(trimmed_cwd) {
+        return trimmed_cwd.to_string();
+    }
+    if let Some(proj) = project_path.map(str::trim).filter(|s| !s.is_empty()) {
+        return proj.to_string();
+    }
+    ".".to_string()
+}
+
 /// Normalizes a session provider ID or alias (`claude-code` -> `claude`, `antigravity` -> `agy`) when valid.
 pub fn normalize_session_provider_id(raw: &str) -> Option<String> {
     let lower = raw.trim().to_ascii_lowercase();
@@ -585,11 +610,21 @@ pub(crate) fn create_session_on_conn(
         .and_then(Value::as_str)
         .unwrap_or("idle")
         .to_string();
-    let cwd = input
-        .get("cwd")
-        .and_then(Value::as_str)
-        .map(ToString::to_string)
-        .unwrap_or_else(|| ".".to_string());
+    let requested_cwd = input.get("cwd").and_then(Value::as_str).unwrap_or("");
+    let project_path = match (
+        is_placeholder_session_cwd(requested_cwd),
+        project_id.as_deref(),
+    ) {
+        (true, Some(pid)) => tx
+            .query_row(
+                "SELECT path FROM projects WHERE id = ?1 AND archived_at IS NULL",
+                params![pid],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?,
+        _ => None,
+    };
+    let cwd = resolve_session_cwd_from_project(None, requested_cwd, project_path.as_deref());
     let plan_mode = input
         .get("planMode")
         .and_then(Value::as_bool)
@@ -3104,6 +3139,75 @@ mod tests {
                 .and_then(|m| m.get("autonomyExplicit"))
                 .and_then(serde_json::Value::as_bool),
             Some(true)
+        );
+    }
+
+    #[test]
+    fn session_cwd_defaults_to_project_path_when_placeholder_and_preserves_explicit() {
+        let db = DeskDb::open_in_memory(Some(&migrations_dir())).unwrap();
+        let (proj, _) = db
+            .create_project(&json!({
+                "name": "cwd-proj",
+                "path": "/tmp/cwd-proj-root"
+            }))
+            .expect("create project");
+
+        let (omitted, _) = db
+            .create_session(&json!({
+                "projectId": proj.id,
+                "provider": "claude",
+                "role": "pm"
+            }))
+            .expect("omitted cwd");
+        assert_eq!(omitted.cwd, "/tmp/cwd-proj-root");
+
+        let (dot_cwd, _) = db
+            .create_session(&json!({
+                "projectId": proj.id,
+                "provider": "claude",
+                "role": "pm",
+                "cwd": "."
+            }))
+            .expect("dot cwd");
+        assert_eq!(dot_cwd.cwd, "/tmp/cwd-proj-root");
+
+        let (explicit, _) = db
+            .create_session(&json!({
+                "projectId": proj.id,
+                "provider": "claude",
+                "role": "pm",
+                "cwd": "/tmp/custom-workdir"
+            }))
+            .expect("explicit cwd");
+        assert_eq!(explicit.cwd, "/tmp/custom-workdir");
+
+        let (no_project, _) = db
+            .create_session(&json!({
+                "provider": "claude",
+                "role": "orchestrator"
+            }))
+            .expect("no project");
+        assert_eq!(no_project.cwd, ".");
+
+        assert_eq!(
+            super::resolve_session_cwd_from_project(
+                Some("/tmp/wt-path"),
+                ".",
+                Some("/tmp/cwd-proj-root"),
+            ),
+            "/tmp/wt-path"
+        );
+        assert_eq!(
+            super::resolve_session_cwd_from_project(None, ".", Some("/tmp/cwd-proj-root")),
+            "/tmp/cwd-proj-root"
+        );
+        assert_eq!(
+            super::resolve_session_cwd_from_project(
+                None,
+                "/tmp/explicit",
+                Some("/tmp/cwd-proj-root"),
+            ),
+            "/tmp/explicit"
         );
     }
 }

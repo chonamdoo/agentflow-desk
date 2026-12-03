@@ -63,7 +63,9 @@ class DeskSnapshotRepositoryImpl @Inject constructor(
                 .map { dto -> DeskMappers.mapApproval(dto, cardsById[dto.approvalId]) }
             val status = statusRes?.body()
             val estopActive = status?.estop ?: approvalsRes?.body()?.estop ?: false
-            val bots = botsRes?.body()?.bots.orEmpty().map { dto ->
+            val bots = botsRes?.body()?.bots.orEmpty()
+                .filterNot { it.state.equals("archived", ignoreCase = true) }
+                .map { dto ->
                 DeskMappers.mapBot(dto).let { bot ->
                     bot.copy(characterState = DeskMappers.mapCharacterState(bot.cardState, estopActive))
                 }

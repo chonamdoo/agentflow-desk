@@ -1108,10 +1108,22 @@ data class BotCapabilityDto(
 )
 
 @Serializable
+data class BotRoutineMetaDto(
+    val title: String? = null,
+    val name: String? = null,
+    val cron: String? = null,
+    val scheduleExpr: String? = null,
+    val scheduleMode: String? = null,
+    val scheduleKind: String? = null,
+    val timezone: String? = null,
+)
+
+@Serializable
 data class BotRoutineDto(
     val routineId: String,
     val triggerKind: String = "schedule",
     val state: String = "enabled",
+    val paused: Boolean? = null,
     val watchDisabled: Boolean = false,
     val consecutiveErrors: Int = 0,
     val lastTickResult: String? = null,
@@ -1124,6 +1136,7 @@ data class BotRoutineDto(
     val scheduleMode: String? = null,
     val nextRunAtMs: Long? = null,
     val workflowId: String? = null,
+    val meta: BotRoutineMetaDto? = null,
 )
 
 @Serializable
@@ -1152,6 +1165,7 @@ data class PatchBotRoutineRequestDto(
 
 @Serializable
 data class PatchBotRoutineResponseDto(
+    val routine: BotRoutineDto? = null,
     val routineId: String = "",
     val botId: String = "",
     val paused: Boolean = false,

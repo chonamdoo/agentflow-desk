@@ -182,7 +182,9 @@ class BotOperationsRepositoryImpl @Inject constructor(
                 mapMutationError(response.code(), err?.code, err?.message, "스케줄 상태를 변경하지 못했습니다"),
             )
         }
-        BotRoutineSummary(
+        body.routine?.let { routineDto ->
+            DeskMappers.mapBotRoutine(routineDto, botId)
+        } ?: BotRoutineSummary(
             routineId = body.routineId.ifBlank { routineId },
             botId = body.botId.ifBlank { botId },
             title = body.routineId.ifBlank { routineId },

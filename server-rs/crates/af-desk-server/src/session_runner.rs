@@ -8,8 +8,9 @@ use af_desk_db::validation::truncate_utf8_chars;
 use af_desk_db::write_usage::CodexCumulativeContext;
 use af_desk_db::{
     DbError, DeskDb, RecordRateLimitWindowInput, RecordTurnUsageInput, SessionLatestUsage,
-    SessionRecord, is_resume_poisoning_failure_code, normalize_autonomy_level,
-    normalize_provider_id, read_settings_json,
+    SessionRecord, is_placeholder_session_cwd, is_resume_poisoning_failure_code,
+    normalize_autonomy_level, normalize_provider_id, read_settings_json,
+    resolve_session_cwd_from_project,
 };
 use af_redact::redact_sensitive_text_untruncated;
 use af_skill_bundle::auto_resolve::{
@@ -2385,6 +2386,53 @@ pub(crate) async fn resolve_agy_env_for_session(
     .env
 }
 
+pub(crate) async fn resolve_effective_session_cwd(
+    db: &Arc<DeskDb>,
+    session: &SessionRecord,
+) -> Result<String, (&'static str, String)> {
+    let has_worktree = session
+        .worktree_path
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty());
+    if has_worktree || !is_placeholder_session_cwd(&session.cwd) {
+        return Ok(resolve_session_cwd_from_project(
+            session.worktree_path.as_deref(),
+            &session.cwd,
+            None,
+        ));
+    }
+    let Some(pid) = session
+        .project_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+    else {
+        return Ok(".".to_string());
+    };
+    let pid_lookup = pid.clone();
+    let project = run_db(db, move |d| d.get_project(&pid_lookup))
+        .await
+        .map_err(|_| {
+            (
+                "invalid_session_cwd",
+                format!("Cannot resolve workspace directory for project {pid}"),
+            )
+        })?;
+    if project.archived_at.is_some() || is_placeholder_session_cwd(&project.path) {
+        return Err((
+            "invalid_session_cwd",
+            format!("Project {pid} has no active workspace directory"),
+        ));
+    }
+    Ok(resolve_session_cwd_from_project(
+        session.worktree_path.as_deref(),
+        &session.cwd,
+        Some(&project.path),
+    ))
+}
+
 async fn resolve_session_project_metadata(
     db: &Arc<DeskDb>,
     data_dir: &Path,
@@ -2392,7 +2440,7 @@ async fn resolve_session_project_metadata(
     cwd: &str,
 ) -> (Option<String>, Option<PathBuf>) {
     let trimmed_cwd = cwd.trim();
-    let cwd_fallback = (!trimmed_cwd.is_empty() && Path::new(trimmed_cwd) != data_dir)
+    let cwd_fallback = (!is_placeholder_session_cwd(trimmed_cwd) && Path::new(trimmed_cwd) != data_dir)
         .then(|| PathBuf::from(trimmed_cwd));
     let Some(pid) = project_id
         .map(str::trim)
@@ -3291,7 +3339,11 @@ async fn run_session_bot_handoff(
     let thread_id = turn.thread_id.to_string();
     let turn_id = turn.turn_id.to_string();
     let parent_invocation_id = turn.invocation_id.to_string();
-    let cwd = PathBuf::from(&turn.session.cwd);
+    let cwd = PathBuf::from(
+        resolve_effective_session_cwd(&runtime.db, turn.session)
+            .await
+            .map_err(|(code, message)| CliTurnError::new(code, message))?,
+    );
     let body = json!({
         "content": task,
         "clientMessageId": format!("session-{}-{}", turn.session.id, turn.turn_id),
@@ -3880,13 +3932,19 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
             }
         };
 
-        let preferred_cwd = session
-            .worktree_path
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(session.cwd.as_str());
-        let cli = match ProviderCli::resolve(&state, provider, &data_dir, Path::new(preferred_cwd))
+        let preferred_cwd = match resolve_effective_session_cwd(&db, &session).await {
+            Ok(cwd) => cwd,
+            Err((code, message)) => {
+                let session_lock = state.session_lock(&session.id);
+                let _session_guard = session_lock.lock().await;
+                if !finish_active_turn_handle(&state, &session.id, &turn_id, &mut cancel_rx) {
+                    fail_turn_and_notify(&db, &realtime, &turn, code, &message, None, None).await;
+                    drain_next_queued_turn(&db, &state, &realtime, &data_dir, &session.id).await;
+                }
+                return;
+            }
+        };
+        let cli = match ProviderCli::resolve(&state, provider, &data_dir, Path::new(&preferred_cwd))
         {
             Ok(cli) => cli,
             Err(error) => {
@@ -4004,7 +4062,7 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
         };
 
         let prepared_turn =
-            prepare_session_turn_context(&db, &data_dir, &session, preferred_cwd, &prompt).await;
+            prepare_session_turn_context(&db, &data_dir, &session, &preferred_cwd, &prompt).await;
         if prepared_turn.persist_loaded_receipt && !prepared_turn.loaded_receipt.is_empty() {
             let receipt_dir = data_dir.clone();
             let receipt_sid = session.id.clone();
@@ -4097,7 +4155,7 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
         let mut acp_cancel_tx = Some(acp_cancel_tx);
         let cancel_timeout = cancel_timeout_duration();
         let turn_started_at_ms = chrono::Utc::now().timestamp_millis();
-        let maybe_outcome = {
+        let mut maybe_outcome = {
             let handles = TurnHandles {
                 provider_label: provider.id(),
                 heartbeat_interval,
@@ -4133,6 +4191,50 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
                 result = &mut cli_fut => Some(result),
             }
         };
+        if provider == SupportedProvider::Claude
+            && permission.policy() == TurnPermissionPolicy::WorkspaceAutoEdit
+            && let Some(Err(ref err)) = maybe_outcome
+            && crate::providers::claude::claude_rejected_auto_permission_mode("", &err.message)
+            && let Some(fallback_transport) =
+                crate::providers::claude::transport_with_claude_accept_edits_fallback(&transport)
+        {
+            let fallback_handles = TurnHandles {
+                provider_label: provider.id(),
+                heartbeat_interval,
+                usage_sink: Some(Arc::clone(&usage_sink)),
+                file_sink: Some(Arc::clone(&file_sink)),
+                activity_sink: Some(Arc::clone(&activity_sink)),
+                cancel_rx: None,
+            };
+            let activity_for_fallback = Arc::clone(&activity_sink);
+            let mut fallback_fut = std::pin::pin!(run_turn(
+                &cli,
+                &fallback_transport,
+                fallback_handles,
+                |signal| {
+                    let active_label = activity_for_fallback.lock().ok().and_then(|g| g.clone());
+                    emit_turn_progress(
+                        &realtime,
+                        &session.id,
+                        &turn_id,
+                        active_label
+                            .as_deref()
+                            .unwrap_or(NORMAL_TURN_PROGRESS_LABEL),
+                        Some("running"),
+                        signal,
+                        Some(&trace),
+                    );
+                }
+            ));
+            maybe_outcome = tokio::select! {
+                biased;
+                _ = &mut cancel_rx => {
+                    let _ = tokio::time::timeout(cancel_timeout, &mut fallback_fut).await;
+                    None
+                }
+                result = &mut fallback_fut => Some(result),
+            };
+        }
         let files = std::mem::take(&mut *file_sink.lock().expect("file evidence")).finish(false);
         let Some(outcome) = maybe_outcome else {
             drop(slot_guard);
@@ -7567,7 +7669,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
             claude_auto
                 .args
                 .windows(2)
-                .any(|w| w == ["--permission-mode", "acceptEdits"])
+                .any(|w| w == ["--permission-mode", "auto"])
         );
         assert!(
             !claude_auto
@@ -7876,7 +7978,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
             claude_default
                 .args
                 .windows(2)
-                .any(|w| w == ["--permission-mode", "acceptEdits"])
+                .any(|w| w == ["--permission-mode", "auto"])
         );
         let codex_default = build_cli_turn_invocation(&CliTurnInvocationInput {
             provider: "codex",

@@ -10,6 +10,7 @@ import com.agentflow.mobile.core.network.dto.BotCapabilityDto
 import com.agentflow.mobile.core.network.dto.BotDetailResponseDto
 import com.agentflow.mobile.core.network.dto.BotDto
 import com.agentflow.mobile.core.network.dto.BotRoutineDto
+import com.agentflow.mobile.core.network.dto.BotRoutineMetaDto
 import com.agentflow.mobile.core.network.dto.BotTemplateCategoryDto
 import com.agentflow.mobile.core.network.dto.BotTemplateListingDto
 import com.agentflow.mobile.core.network.dto.BotTemplatesResponseDto
@@ -311,5 +312,57 @@ class BotParityMappersAndReposTest {
 
         browser.resolveWall("bot-1", "finish", "run-1").getOrThrow()
         assertEquals("finish", lastWallAction)
+    }
+
+    @Test
+    fun routineMetaAliasesAndNestedPatchResponseAndArchivedBotFilterWork() = runTest {
+        val mapped = DeskMappers.mapBotRoutine(
+            BotRoutineDto(
+                routineId = "bot-1:uuid-1",
+                state = "enabled",
+                paused = true,
+                watchDisabled = false,
+                meta = BotRoutineMetaDto(
+                    name = "매일 QA 점검",
+                    scheduleExpr = "0 9 * * *",
+                    scheduleKind = "cron",
+                    timezone = "Asia/Seoul",
+                ),
+            ),
+            botId = "bot-1",
+        )
+        assertEquals("매일 QA 점검", mapped.title)
+        assertEquals("0 9 * * *", mapped.cron)
+        assertEquals("cron", mapped.scheduleMode)
+        assertEquals("Asia/Seoul", mapped.timezone)
+        assertTrue(mapped.paused)
+
+        val hostRepo = FakeHostRepository()
+        val api = object : StubApiService() {
+            override suspend fun patchBotRoutine(
+                botId: String,
+                routineId: String,
+                request: PatchBotRoutineRequestDto,
+            ): Response<PatchBotRoutineResponseDto> = Response.success(
+                PatchBotRoutineResponseDto(
+                    routine = BotRoutineDto(
+                        routineId = routineId,
+                        state = if (request.paused) "paused" else "enabled",
+                        paused = request.paused,
+                        watchDisabled = request.paused,
+                        meta = BotRoutineMetaDto(
+                            name = "매일 QA 점검",
+                            scheduleExpr = "0 9 * * *",
+                            scheduleKind = "cron",
+                        ),
+                    ),
+                ),
+            )
+        }
+        val ops = BotOperationsRepositoryImpl(hostRepo, api)
+        val toggled = ops.toggleRoutinePaused("bot-1", "bot-1:uuid-1", true).getOrThrow()
+        assertEquals("매일 QA 점검", toggled.title)
+        assertEquals("0 9 * * *", toggled.cron)
+        assertTrue(toggled.paused)
     }
 }
