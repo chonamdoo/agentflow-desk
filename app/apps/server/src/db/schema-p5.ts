@@ -306,6 +306,7 @@ export const botChatMessages = sqliteTable(
     role: text("role").notNull(),
     content: text("content").notNull(),
     contentRevision: integer("content_revision").notNull().default(0),
+    phase: text("phase").notNull().default("done"),
     clientMessageId: text("client_message_id"),
     linkedRunId: text("linked_run_id"),
     linkedApprovalId: text("linked_approval_id"),
@@ -322,6 +323,9 @@ export const botChatMessages = sqliteTable(
       .where(sql`${t.clientMessageId} IS NOT NULL`),
     index("idx_bot_chat_messages_bot_created").on(t.botId, t.createdAt),
     index("bot_chat_messages_bot_conv_seq_idx").on(t.botId, t.conversationId, t.seq),
+    index("idx_bot_chat_messages_open_phase")
+      .on(t.conversationId, t.seq)
+      .where(sql`${t.phase} NOT IN ('done', 'failed')`),
     check("bot_chat_messages_seq_chk", sql`${t.seq} >= 1`),
     check("bot_chat_messages_role_chk", sql`${t.role} IN ('user','assistant','system','tool')`),
     check(
