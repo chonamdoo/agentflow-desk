@@ -1,0 +1,723 @@
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use chrono::{SecondsFormat, Utc};
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+use crate::client::{
+    ClaimJobRequest, ClaimedJob, ClientError, HealthResponse, PairExchangeRequest, QaNodeClient,
+    RegisterNodeRequest, ReportAttemptRequest,
+};
+use crate::config::{
+    ConfigError, NodeConfig, PublicNodeConfig, default_journal_dir, load_config,
+    save_config_atomic, validate_desk_url, validate_node_id, validate_platforms,
+};
+use crate::executor::{
+    ExecutionOutput, QaExecutor, QaJobContext, QaVerdict, format_app_qa_run_id,
+    reap_process_group_async,
+};
+use crate::journal::{JobJournal, JournalEntry, JournalError, JournalState};
+use crate::probe::{DeviceProbe, DeviceProbeResult, HygieneFinding, HygieneReport};
+
+pub const DEFAULT_POLL_MS: u64 = 2_000;
+pub const DEFAULT_HEARTBEAT_MS: u64 = 5_000;
+pub const DEFAULT_LEASE_TTL_MS: u64 = 60_000;
+
+#[derive(Debug, Error)]
+pub enum RunnerError {
+    #[error(transparent)]
+    Config(#[from] ConfigError),
+    #[error(transparent)]
+    Client(#[from] ClientError),
+    #[error(transparent)]
+    Journal(#[from] JournalError),
+}
+
+#[derive(Debug, Clone)]
+pub struct PairParams {
+    pub url: String,
+    pub code: String,
+    pub node_id: String,
+    pub device_name: String,
+    pub config_path: PathBuf,
+    pub platforms: Vec<String>,
+    pub project_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PairOutcome {
+    pub ok: bool,
+    pub config_path: String,
+    pub config: PublicNodeConfig,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DeskHealthCheck {
+    pub reachable: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub health: Option<HealthResponse>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct StatusReport {
+    pub schema_version: String,
+    pub configured: bool,
+    pub config_path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub config: Option<PublicNodeConfig>,
+    pub devices: DeviceProbeResult,
+    pub hygiene: HygieneReport,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub desk_health: Option<DeskHealthCheck>,
+}
+
+#[derive(Debug, Clone)]
+pub struct RunOptions {
+    pub poll_interval: Duration,
+    pub heartbeat_interval: Duration,
+    pub lease_ttl_ms: u64,
+    pub once: bool,
+    pub enforce_hygiene: bool,
+    pub journal_dir: PathBuf,
+    pub work_dir: PathBuf,
+}
+
+impl RunOptions {
+    pub fn from_config_path(config_path: &Path) -> Self {
+        let journal_dir = default_journal_dir(config_path);
+        let work_dir = journal_dir
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join("runs");
+        Self {
+            poll_interval: Duration::from_millis(DEFAULT_POLL_MS),
+            heartbeat_interval: Duration::from_millis(DEFAULT_HEARTBEAT_MS),
+            lease_ttl_ms: DEFAULT_LEASE_TTL_MS,
+            once: false,
+            enforce_hygiene: true,
+            journal_dir,
+            work_dir,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ArtifactUploadFailure {
+    pub artifact_id: String,
+    pub status_code: u16,
+    pub code: String,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+pub enum RunOnceOutcome {
+    Idle,
+    HygieneBlocked {
+        findings: Vec<HygieneFinding>,
+    },
+    SkippedAlreadyReserved {
+        request_id: String,
+        platform: String,
+        attempt: i64,
+    },
+    Cancelled {
+        request_id: String,
+        platform: String,
+        attempt: i64,
+        lease_id: String,
+    },
+    Reported {
+        request_id: String,
+        platform: String,
+        attempt: i64,
+        lease_id: String,
+        verdict: String,
+        artifacts_uploaded: usize,
+    },
+    ArtifactUploadFailed {
+        request_id: String,
+        platform: String,
+        attempt: i64,
+        lease_id: String,
+        failure: ArtifactUploadFailure,
+        reported_blocked: bool,
+    },
+}
+
+pub async fn run_pair(params: PairParams) -> Result<PairOutcome, RunnerError> {
+    let url = validate_desk_url(&params.url)?;
+    let node_id = validate_node_id(&params.node_id)?;
+    let platforms = validate_platforms(&params.platforms)?;
+    if params.code.trim().is_empty() {
+        return Err(RunnerError::Config(ConfigError::InvalidConfig(
+            "pair code must not be empty".to_string(),
+        )));
+    }
+
+    let client = QaNodeClient::new(&url, None)?;
+    let exchange_req = PairExchangeRequest {
+        code: params.code.trim().to_string(),
+        scope: "qa:node".to_string(),
+        node_id: node_id.clone(),
+        device_name: params.device_name.clone(),
+        project_ids: params.project_ids.clone(),
+        platforms: platforms.clone(),
+    };
+    let exchanged = client.pair_exchange(&exchange_req).await?;
+
+    let effective_node_id = exchanged.node_id.unwrap_or(node_id);
+    let effective_platforms = if !exchanged.platforms.is_empty() {
+        exchanged.platforms
+    } else {
+        platforms
+    };
+    let effective_projects = if !exchanged.project_ids.is_empty() {
+        exchanged.project_ids
+    } else {
+        params.project_ids
+    };
+
+    let cfg = NodeConfig {
+        url,
+        node_id: effective_node_id,
+        session_id: exchanged.session_id,
+        bearer_token: exchanged.session_token,
+        device_name: params.device_name,
+        platforms: effective_platforms,
+        project_ids: effective_projects,
+        paired_at: Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true),
+    };
+    save_config_atomic(&params.config_path, &cfg)?;
+
+    Ok(PairOutcome {
+        ok: true,
+        config_path: params.config_path.display().to_string(),
+        config: cfg.to_public(),
+    })
+}
+
+pub async fn run_status(
+    config_path: &Path,
+    probe: &dyn DeviceProbe,
+) -> Result<StatusReport, RunnerError> {
+    let devices = probe.probe_devices();
+    let hygiene = probe.probe_hygiene();
+    let loaded = match load_config(config_path) {
+        Ok(cfg) => Some(cfg),
+        Err(ConfigError::NotFound(_)) => None,
+        Err(err) => return Err(RunnerError::Config(err)),
+    };
+
+    let (public_cfg, desk_health) = match loaded {
+        Some(cfg) => {
+            let pub_cfg = cfg.to_public();
+            let client = QaNodeClient::new(&cfg.url, Some(cfg.bearer_token))?
+                .with_timeout(Duration::from_secs(5));
+            let check = match client.health().await {
+                Ok(health) => DeskHealthCheck {
+                    reachable: true,
+                    health: Some(health),
+                    error: None,
+                },
+                Err(err) => DeskHealthCheck {
+                    reachable: false,
+                    health: None,
+                    error: Some(err.to_string()),
+                },
+            };
+            (Some(pub_cfg), Some(check))
+        }
+        None => (None, None),
+    };
+
+    Ok(StatusReport {
+        schema_version: "af-qa-node-status/1".to_string(),
+        configured: public_cfg.is_some(),
+        config_path: config_path.display().to_string(),
+        config: public_cfg,
+        devices,
+        hygiene,
+        desk_health,
+    })
+}
+
+pub struct QaNodeRunner {
+    config: NodeConfig,
+    client: QaNodeClient,
+    probe: Arc<dyn DeviceProbe>,
+    executor: Arc<dyn QaExecutor>,
+    journal: JobJournal,
+    options: RunOptions,
+}
+
+impl QaNodeRunner {
+    pub fn new(
+        config: NodeConfig,
+        probe: Arc<dyn DeviceProbe>,
+        executor: Arc<dyn QaExecutor>,
+        options: RunOptions,
+    ) -> Result<Self, RunnerError> {
+        let client = QaNodeClient::new(&config.url, Some(config.bearer_token.clone()))?;
+        let journal = JobJournal::new(options.journal_dir.clone());
+        Ok(Self {
+            config,
+            client,
+            probe,
+            executor,
+            journal,
+            options,
+        })
+    }
+
+    pub async fn recover_stale_journals(&self) -> Result<usize, RunnerError> {
+        let entries = self.journal.list_entries()?;
+        let mut recovered = 0usize;
+        for entry in entries {
+            if let JournalState::Started { lease_id, pgid } = entry.state.clone() {
+                if let Some(group_id) = pgid {
+                    reap_process_group_async(group_id, Duration::from_millis(400)).await;
+                }
+                let report = ReportAttemptRequest {
+                    lease_id: lease_id.clone(),
+                    node_id: self.config.node_id.clone(),
+                    verdict: QaVerdict::Blocked.as_str().to_string(),
+                    code: Some("interrupted".to_string()),
+                    built_commit_sha: None,
+                    checkout_sha: None,
+                    artifact_sha256: None,
+                    installed_sha256: None,
+                    app_qa_run_id: Some(entry.app_qa_run_id.clone()),
+                    device_id: None,
+                    device_name: None,
+                    os_version: None,
+                    required_test_ids: Vec::new(),
+                    tests: Vec::new(),
+                    failed_step: Some("recovered_interrupted_attempt".to_string()),
+                };
+                let _ = self
+                    .client
+                    .report(&entry.request_id, &entry.platform, entry.attempt, &report)
+                    .await;
+                let completed = entry.with_completed(lease_id, "interrupted");
+                self.journal.update_atomic(&completed)?;
+                recovered += 1;
+            }
+        }
+        Ok(recovered)
+    }
+
+    pub async fn run_once(&self) -> Result<RunOnceOutcome, RunnerError> {
+        if self.options.enforce_hygiene {
+            let hygiene = self.probe.probe_hygiene();
+            if !hygiene.clean {
+                return Ok(RunOnceOutcome::HygieneBlocked {
+                    findings: hygiene.findings,
+                });
+            }
+        }
+
+        let _ = self.recover_stale_journals().await?;
+
+        let probe_result = self.probe.probe_devices();
+        let effective_platforms = self.resolve_effective_platforms(&probe_result);
+
+        let reg_req = RegisterNodeRequest {
+            node_id: self.config.node_id.clone(),
+            label: self.config.device_name.clone(),
+            platforms: effective_platforms.clone(),
+            project_ids: self.config.project_ids.clone(),
+            simulators: probe_result.all_devices(),
+        };
+        let _ = self.client.register(&reg_req).await?;
+
+        let claim_req = ClaimJobRequest {
+            node_id: self.config.node_id.clone(),
+            platforms: effective_platforms,
+            project_ids: self.config.project_ids.clone(),
+            lease_ttl_ms: self.options.lease_ttl_ms,
+        };
+        let Some(job) = self.client.claim(&claim_req).await? else {
+            return Ok(RunOnceOutcome::Idle);
+        };
+
+        self.execute_claimed_job(job, &probe_result).await
+    }
+
+    pub async fn run_loop(&self) -> Result<(), RunnerError> {
+        loop {
+            let outcome = self.run_once().await?;
+            if let RunOnceOutcome::HygieneBlocked { .. } = outcome {
+                return Ok(());
+            }
+            if self.options.once {
+                return Ok(());
+            }
+            if matches!(outcome, RunOnceOutcome::Idle) {
+                tokio::select! {
+                    _ = tokio::time::sleep(self.options.poll_interval) => {}
+                    _ = tokio::signal::ctrl_c() => return Ok(()),
+                }
+            }
+        }
+    }
+
+    fn resolve_effective_platforms(&self, probe_result: &DeviceProbeResult) -> Vec<String> {
+        let probed = probe_result.available_platforms();
+        if self.config.platforms.is_empty() {
+            return probed;
+        }
+        if probed.is_empty() {
+            return self.config.platforms.clone();
+        }
+        let intersected: Vec<String> = self
+            .config
+            .platforms
+            .iter()
+            .filter(|p| probed.contains(p))
+            .cloned()
+            .collect();
+        if intersected.is_empty() {
+            self.config.platforms.clone()
+        } else {
+            intersected
+        }
+    }
+
+    async fn execute_claimed_job(
+        &self,
+        job: ClaimedJob,
+        probe_result: &DeviceProbeResult,
+    ) -> Result<RunOnceOutcome, RunnerError> {
+        let app_qa_run_id = format_app_qa_run_id(&job.request_id, &job.platform, job.attempt);
+        let reserved_entry = JournalEntry::new_reserved(
+            job.request_id.clone(),
+            job.platform.clone(),
+            job.attempt,
+            app_qa_run_id.clone(),
+            job.lease_id.clone(),
+        );
+
+        match self.journal.reserve_exclusive(&reserved_entry) {
+            Ok(_) => {}
+            Err(JournalError::AlreadyReserved) => {
+                let _ = self
+                    .client
+                    .release(
+                        &job.request_id,
+                        &job.platform,
+                        job.attempt,
+                        &job.lease_id,
+                        &self.config.node_id,
+                    )
+                    .await;
+                return Ok(RunOnceOutcome::SkippedAlreadyReserved {
+                    request_id: job.request_id,
+                    platform: job.platform,
+                    attempt: job.attempt,
+                });
+            }
+            Err(err) => {
+                let _ = self
+                    .client
+                    .release(
+                        &job.request_id,
+                        &job.platform,
+                        job.attempt,
+                        &job.lease_id,
+                        &self.config.node_id,
+                    )
+                    .await;
+                return Err(RunnerError::Journal(err));
+            }
+        }
+
+        let start_resp = match self
+            .client
+            .started(
+                &job.request_id,
+                &job.platform,
+                job.attempt,
+                &job.lease_id,
+                &self.config.node_id,
+                self.options.lease_ttl_ms,
+            )
+            .await
+        {
+            Ok(resp) => resp,
+            Err(ClientError::HttpStatus {
+                status: 409, code, ..
+            }) if code == "attempt_cancelled" => {
+                let completed = reserved_entry.with_completed(job.lease_id.clone(), "cancelled");
+                let _ = self.journal.update_atomic(&completed);
+                return Ok(RunOnceOutcome::Cancelled {
+                    request_id: job.request_id,
+                    platform: job.platform,
+                    attempt: job.attempt,
+                    lease_id: job.lease_id,
+                });
+            }
+            Err(err) => {
+                let completed =
+                    reserved_entry.with_completed(job.lease_id.clone(), "start_rejected");
+                let _ = self.journal.update_atomic(&completed);
+                return Err(RunnerError::Client(err));
+            }
+        };
+
+        if start_resp.should_cancel() {
+            let _ = self
+                .client
+                .cancel_ack(
+                    &job.request_id,
+                    &job.platform,
+                    job.attempt,
+                    &job.lease_id,
+                    &self.config.node_id,
+                )
+                .await;
+            let completed = reserved_entry.with_completed(job.lease_id.clone(), "cancelled");
+            let _ = self.journal.update_atomic(&completed);
+            return Ok(RunOnceOutcome::Cancelled {
+                request_id: job.request_id,
+                platform: job.platform,
+                attempt: job.attempt,
+                lease_id: job.lease_id,
+            });
+        }
+
+        let selected_device = probe_result.first_device_for(&job.platform);
+        let run_dir = self.options.work_dir.join(&app_qa_run_id);
+        let result_json_path = run_dir.join("summary.json");
+        let job_ctx = QaJobContext {
+            request_id: job.request_id.clone(),
+            project_id: job.project_id.clone(),
+            af_run: job.af_run.clone(),
+            platform: job.platform.clone(),
+            attempt: job.attempt,
+            lease_id: job.lease_id.clone(),
+            commit_sha: job.commit_sha.clone(),
+            suite_id: job.suite_id.clone(),
+            suite_version: job.suite_version.clone(),
+            app_qa_run_id: app_qa_run_id.clone(),
+            device_id: selected_device.map(|d| d.id.clone()).unwrap_or_default(),
+            device_name: selected_device.map(|d| d.name.clone()).unwrap_or_default(),
+            os_version: selected_device.and_then(|d| d.os_version.clone()),
+            required_test_ids: job.required_test_ids.clone(),
+            result_json_path,
+        };
+
+        let mut handle = self.executor.start(job_ctx);
+        let started_entry = reserved_entry.with_started(job.lease_id.clone(), handle.pgid);
+        self.journal.update_atomic(&started_entry)?;
+
+        let mut hb_interval = tokio::time::interval(self.options.heartbeat_interval);
+        hb_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        hb_interval.tick().await;
+
+        let exec_output: ExecutionOutput = loop {
+            tokio::select! {
+                output = &mut handle.result => {
+                    break output;
+                }
+                _ = hb_interval.tick() => {
+                    match self.client.heartbeat(
+                        &job.request_id,
+                        &job.platform,
+                        job.attempt,
+                        &job.lease_id,
+                        &self.config.node_id,
+                        self.options.lease_ttl_ms,
+                    ).await {
+                        Ok(hb) if hb.should_cancel() => {
+                            handle.cancel().await;
+                            let _ = self.client.cancel_ack(
+                                &job.request_id,
+                                &job.platform,
+                                job.attempt,
+                                &job.lease_id,
+                                &self.config.node_id,
+                            ).await?;
+                            let completed = started_entry.with_completed(job.lease_id.clone(), "cancelled");
+                            self.journal.update_atomic(&completed)?;
+                            return Ok(RunOnceOutcome::Cancelled {
+                                request_id: job.request_id,
+                                platform: job.platform,
+                                attempt: job.attempt,
+                                lease_id: job.lease_id,
+                            });
+                        }
+                        Err(ClientError::HttpStatus { status: 409, ref code, .. }) if code == "attempt_cancelled" => {
+                            handle.cancel().await;
+                            let _ = self.client.cancel_ack(
+                                &job.request_id,
+                                &job.platform,
+                                job.attempt,
+                                &job.lease_id,
+                                &self.config.node_id,
+                            ).await;
+                            let completed = started_entry.with_completed(job.lease_id.clone(), "cancelled");
+                            self.journal.update_atomic(&completed)?;
+                            return Ok(RunOnceOutcome::Cancelled {
+                                request_id: job.request_id,
+                                platform: job.platform,
+                                attempt: job.attempt,
+                                lease_id: job.lease_id,
+                            });
+                        }
+                        Ok(_) | Err(_) => {}
+                    }
+                }
+            }
+        };
+
+        let mut uploaded_count = 0usize;
+        for artifact in &exec_output.artifacts {
+            match self
+                .client
+                .upload_artifact(
+                    &job.request_id,
+                    &job.platform,
+                    job.attempt,
+                    &artifact.rel_path,
+                    &artifact.content_type,
+                    artifact.bytes.clone(),
+                )
+                .await
+            {
+                Ok(_) => {
+                    uploaded_count += 1;
+                }
+                Err(err) => {
+                    let failure = classify_artifact_error(&artifact.rel_path, &err);
+                    let blocked_report = ReportAttemptRequest {
+                        lease_id: job.lease_id.clone(),
+                        node_id: self.config.node_id.clone(),
+                        verdict: QaVerdict::Blocked.as_str().to_string(),
+                        code: Some(failure.code.clone()),
+                        built_commit_sha: exec_output.built_commit_sha.clone(),
+                        checkout_sha: exec_output.checkout_sha.clone(),
+                        artifact_sha256: exec_output.artifact_sha256.clone(),
+                        installed_sha256: exec_output.installed_sha256.clone(),
+                        app_qa_run_id: Some(exec_output.app_qa_run_id.clone()),
+                        device_id: exec_output.device_id.clone(),
+                        device_name: exec_output.device_name.clone(),
+                        os_version: exec_output.os_version.clone(),
+                        required_test_ids: exec_output.required_test_ids.clone(),
+                        tests: exec_output.tests.clone(),
+                        failed_step: Some(format!("artifact_upload:{}", failure.artifact_id)),
+                    };
+                    let reported_blocked = self
+                        .client
+                        .report(&job.request_id, &job.platform, job.attempt, &blocked_report)
+                        .await
+                        .is_ok();
+                    let completed = started_entry
+                        .with_completed(job.lease_id.clone(), "artifact_upload_failed");
+                    self.journal.update_atomic(&completed)?;
+                    return Ok(RunOnceOutcome::ArtifactUploadFailed {
+                        request_id: job.request_id,
+                        platform: job.platform,
+                        attempt: job.attempt,
+                        lease_id: job.lease_id,
+                        failure,
+                        reported_blocked,
+                    });
+                }
+            }
+        }
+
+        let report_req = ReportAttemptRequest {
+            lease_id: job.lease_id.clone(),
+            node_id: self.config.node_id.clone(),
+            verdict: exec_output.verdict.as_str().to_string(),
+            code: exec_output.code.clone(),
+            built_commit_sha: exec_output.built_commit_sha.clone(),
+            checkout_sha: exec_output.checkout_sha.clone(),
+            artifact_sha256: exec_output.artifact_sha256.clone(),
+            installed_sha256: exec_output.installed_sha256.clone(),
+            app_qa_run_id: Some(exec_output.app_qa_run_id.clone()),
+            device_id: exec_output.device_id.clone(),
+            device_name: exec_output.device_name.clone(),
+            os_version: exec_output.os_version.clone(),
+            required_test_ids: exec_output.required_test_ids.clone(),
+            tests: exec_output.tests.clone(),
+            failed_step: exec_output.failed_step.clone(),
+        };
+        let _ = self
+            .client
+            .report(&job.request_id, &job.platform, job.attempt, &report_req)
+            .await?;
+
+        let completed = started_entry.with_completed(job.lease_id.clone(), "reported");
+        self.journal.update_atomic(&completed)?;
+
+        Ok(RunOnceOutcome::Reported {
+            request_id: job.request_id,
+            platform: job.platform,
+            attempt: job.attempt,
+            lease_id: job.lease_id,
+            verdict: exec_output.verdict.as_str().to_string(),
+            artifacts_uploaded: uploaded_count,
+        })
+    }
+}
+
+fn classify_artifact_error(rel_path: &str, err: &ClientError) -> ArtifactUploadFailure {
+    match err {
+        ClientError::ArtifactStorageFull {
+            artifact_id,
+            code,
+            message,
+        } => ArtifactUploadFailure {
+            artifact_id: artifact_id.clone(),
+            status_code: 507,
+            code: code.clone(),
+            message: message.clone(),
+        },
+        ClientError::ArtifactConflict {
+            artifact_id,
+            code,
+            message,
+        } => ArtifactUploadFailure {
+            artifact_id: artifact_id.clone(),
+            status_code: 409,
+            code: code.clone(),
+            message: message.clone(),
+        },
+        ClientError::ArtifactDigestMismatch {
+            artifact_id,
+            expected,
+            actual,
+        } => ArtifactUploadFailure {
+            artifact_id: artifact_id.clone(),
+            status_code: 502,
+            code: "artifact_digest_mismatch".to_string(),
+            message: format!("sha256 mismatch: expected {expected}, got {actual}"),
+        },
+        ClientError::HttpStatus {
+            status,
+            code,
+            message,
+        } => ArtifactUploadFailure {
+            artifact_id: rel_path.to_string(),
+            status_code: *status,
+            code: code.clone(),
+            message: message.clone(),
+        },
+        other => ArtifactUploadFailure {
+            artifact_id: rel_path.to_string(),
+            status_code: 0,
+            code: "artifact_upload_error".to_string(),
+            message: other.to_string(),
+        },
+    }
+}

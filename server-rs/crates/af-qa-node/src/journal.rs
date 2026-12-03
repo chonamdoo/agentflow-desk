@@ -1,0 +1,244 @@
+use std::fs::{self, File, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+use chrono::{SecondsFormat, Utc};
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+use uuid::Uuid;
+
+#[cfg(unix)]
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+#[derive(Debug, Error)]
+pub enum JournalError {
+    #[error("invalid journal key segment: {0}")]
+    InvalidSegment(String),
+    #[error("attempt already has a durable journal entry")]
+    AlreadyReserved,
+    #[error("journal i/o error: {0}")]
+    Io(String),
+    #[error("journal parse error: {0}")]
+    Parse(String),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum JournalState {
+    Reserved { lease_id: String },
+    Started { lease_id: String, pgid: Option<u32> },
+    Completed { lease_id: String, outcome: String },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct JournalEntry {
+    pub request_id: String,
+    pub platform: String,
+    pub attempt: i64,
+    pub app_qa_run_id: String,
+    pub reserved_at: String,
+    pub updated_at: String,
+    #[serde(flatten)]
+    pub state: JournalState,
+}
+
+impl JournalEntry {
+    pub fn new_reserved(
+        request_id: String,
+        platform: String,
+        attempt: i64,
+        app_qa_run_id: String,
+        lease_id: String,
+    ) -> Self {
+        let now = now_iso();
+        Self {
+            request_id,
+            platform,
+            attempt,
+            app_qa_run_id,
+            reserved_at: now.clone(),
+            updated_at: now,
+            state: JournalState::Reserved { lease_id },
+        }
+    }
+
+    pub fn with_started(&self, lease_id: String, pgid: Option<u32>) -> Self {
+        Self {
+            request_id: self.request_id.clone(),
+            platform: self.platform.clone(),
+            attempt: self.attempt,
+            app_qa_run_id: self.app_qa_run_id.clone(),
+            reserved_at: self.reserved_at.clone(),
+            updated_at: now_iso(),
+            state: JournalState::Started { lease_id, pgid },
+        }
+    }
+
+    pub fn with_completed(&self, lease_id: String, outcome: impl Into<String>) -> Self {
+        Self {
+            request_id: self.request_id.clone(),
+            platform: self.platform.clone(),
+            attempt: self.attempt,
+            app_qa_run_id: self.app_qa_run_id.clone(),
+            reserved_at: self.reserved_at.clone(),
+            updated_at: now_iso(),
+            state: JournalState::Completed {
+                lease_id,
+                outcome: outcome.into(),
+            },
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct JobJournal {
+    dir: PathBuf,
+}
+
+impl JobJournal {
+    pub fn new(dir: PathBuf) -> Self {
+        Self { dir }
+    }
+
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    pub fn entry_path(
+        &self,
+        request_id: &str,
+        platform: &str,
+        attempt: i64,
+    ) -> Result<PathBuf, JournalError> {
+        validate_segment(request_id)?;
+        validate_segment(platform)?;
+        if attempt < 1 {
+            return Err(JournalError::InvalidSegment(attempt.to_string()));
+        }
+        Ok(self
+            .dir
+            .join(format!("{request_id}__{platform}__{attempt}.json")))
+    }
+
+    pub fn reserve_exclusive(&self, entry: &JournalEntry) -> Result<PathBuf, JournalError> {
+        let path = self.entry_path(&entry.request_id, &entry.platform, entry.attempt)?;
+        fs::create_dir_all(&self.dir).map_err(|err| JournalError::Io(err.to_string()))?;
+        #[cfg(unix)]
+        {
+            let _ = fs::set_permissions(&self.dir, fs::Permissions::from_mode(0o700));
+        }
+
+        let payload =
+            serde_json::to_vec_pretty(entry).map_err(|err| JournalError::Parse(err.to_string()))?;
+
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            opts.mode(0o600);
+        }
+
+        let mut file = match opts.open(&path) {
+            Ok(f) => f,
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                return Err(JournalError::AlreadyReserved);
+            }
+            Err(err) => return Err(JournalError::Io(err.to_string())),
+        };
+        if let Err(err) = file.write_all(&payload).and_then(|()| file.sync_all()) {
+            drop(file);
+            let _ = fs::remove_file(&path);
+            return Err(JournalError::Io(err.to_string()));
+        }
+        drop(file);
+        sync_dir_best_effort(&self.dir);
+        Ok(path)
+    }
+
+    pub fn update_atomic(&self, entry: &JournalEntry) -> Result<(), JournalError> {
+        let path = self.entry_path(&entry.request_id, &entry.platform, entry.attempt)?;
+        fs::create_dir_all(&self.dir).map_err(|err| JournalError::Io(err.to_string()))?;
+        let tmp_path = self.dir.join(format!(".tmp-journal-{}", Uuid::new_v4()));
+        let payload =
+            serde_json::to_vec_pretty(entry).map_err(|err| JournalError::Parse(err.to_string()))?;
+
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            opts.mode(0o600);
+        }
+
+        let mut file = opts
+            .open(&tmp_path)
+            .map_err(|err| JournalError::Io(err.to_string()))?;
+        if let Err(err) = file.write_all(&payload).and_then(|()| file.sync_all()) {
+            drop(file);
+            let _ = fs::remove_file(&tmp_path);
+            return Err(JournalError::Io(err.to_string()));
+        }
+        drop(file);
+
+        if let Err(err) = fs::rename(&tmp_path, &path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(JournalError::Io(err.to_string()));
+        }
+        #[cfg(unix)]
+        {
+            let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
+        }
+        sync_dir_best_effort(&self.dir);
+        Ok(())
+    }
+
+    pub fn list_entries(&self) -> Result<Vec<JournalEntry>, JournalError> {
+        let read_dir = match fs::read_dir(&self.dir) {
+            Ok(rd) => rd,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(err) => return Err(JournalError::Io(err.to_string())),
+        };
+        let mut entries = Vec::new();
+        for item in read_dir {
+            let item = item.map_err(|err| JournalError::Io(err.to_string()))?;
+            let name = item.file_name().to_string_lossy().into_owned();
+            if name.starts_with('.') || !name.ends_with(".json") {
+                continue;
+            }
+            let raw =
+                fs::read_to_string(item.path()).map_err(|err| JournalError::Io(err.to_string()))?;
+            let parsed: JournalEntry =
+                serde_json::from_str(&raw).map_err(|err| JournalError::Parse(err.to_string()))?;
+            entries.push(parsed);
+        }
+        entries.sort_by(|a, b| {
+            (&a.request_id, &a.platform, a.attempt).cmp(&(&b.request_id, &b.platform, b.attempt))
+        });
+        Ok(entries)
+    }
+}
+
+fn validate_segment(raw: &str) -> Result<(), JournalError> {
+    if raw.is_empty()
+        || raw.len() > 128
+        || raw.contains("..")
+        || raw.contains('/')
+        || raw.contains('\\')
+        || !raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    {
+        return Err(JournalError::InvalidSegment(raw.to_string()));
+    }
+    Ok(())
+}
+
+fn sync_dir_best_effort(dir: &Path) {
+    if let Ok(file) = File::open(dir) {
+        let _ = file.sync_all();
+    }
+}
+
+fn now_iso() -> String {
+    Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true)
+}

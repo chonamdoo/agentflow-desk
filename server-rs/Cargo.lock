@@ -63,6 +63,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "af-qa-node"
+version = "0.1.0"
+dependencies = [
+ "af-redact",
+ "bytes",
+ "chrono",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror",
+ "tokio",
+ "url",
+ "uuid",
+]
+
+[[package]]
 name = "af-redact"
 version = "0.1.0"
 dependencies = [

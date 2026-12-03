@@ -1,0 +1,836 @@
+use std::fs;
+use std::future::Future;
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::process::Stdio;
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use tokio::process::Command;
+
+use crate::client::ReportedTestResult;
+
+const PGID_POLL_INTERVAL: Duration = Duration::from_millis(25);
+const CANCEL_REAP_GRACE: Duration = Duration::from_millis(400);
+const CANCEL_EXIT_WAIT: Duration = Duration::from_millis(1000);
+
+const STRIPPED_ENV_PREFIXES: &[&str] = &[
+    "ANTHROPIC_",
+    "OPENAI_",
+    "GEMINI_",
+    "GOOGLE_API_",
+    "JEV_",
+    "AF_PUBLISH_GIT_",
+];
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "UPPERCASE")]
+pub enum QaVerdict {
+    Pass,
+    Fail,
+    Blocked,
+}
+
+impl QaVerdict {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Pass => "PASS",
+            Self::Fail => "FAIL",
+            Self::Blocked => "BLOCKED",
+        }
+    }
+}
+
+pub fn map_closed_world_verdict(raw: &str) -> QaVerdict {
+    match raw.trim().to_ascii_uppercase().as_str() {
+        "PASS" => QaVerdict::Pass,
+        "FAIL" => QaVerdict::Fail,
+        _ => QaVerdict::Blocked,
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct QaJobContext {
+    pub request_id: String,
+    pub project_id: String,
+    pub af_run: String,
+    pub platform: String,
+    pub attempt: i64,
+    pub lease_id: String,
+    pub commit_sha: String,
+    pub suite_id: String,
+    pub suite_version: String,
+    pub app_qa_run_id: String,
+    pub device_id: String,
+    pub device_name: String,
+    pub os_version: Option<String>,
+    pub required_test_ids: Vec<String>,
+    pub result_json_path: PathBuf,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProducedArtifact {
+    pub rel_path: String,
+    pub content_type: String,
+    pub bytes: Vec<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExecutionOutput {
+    pub verdict: QaVerdict,
+    pub code: Option<String>,
+    pub built_commit_sha: Option<String>,
+    pub checkout_sha: Option<String>,
+    pub artifact_sha256: Option<String>,
+    pub installed_sha256: Option<String>,
+    pub app_qa_run_id: String,
+    pub device_id: Option<String>,
+    pub device_name: Option<String>,
+    pub os_version: Option<String>,
+    pub required_test_ids: Vec<String>,
+    pub tests: Vec<ReportedTestResult>,
+    pub failed_step: Option<String>,
+    pub artifacts: Vec<ProducedArtifact>,
+}
+
+pub type CancelFuture = Pin<Box<dyn Future<Output = ()> + Send>>;
+pub type ResultFuture = Pin<Box<dyn Future<Output = ExecutionOutput> + Send>>;
+
+pub struct ExecutionHandle {
+    pub pgid: Option<u32>,
+    cancel_fn: Option<Box<dyn FnOnce() -> CancelFuture + Send>>,
+    pub result: ResultFuture,
+}
+
+impl ExecutionHandle {
+    pub fn new(
+        pgid: Option<u32>,
+        cancel_fn: impl FnOnce() -> CancelFuture + Send + 'static,
+        result: ResultFuture,
+    ) -> Self {
+        Self {
+            pgid,
+            cancel_fn: Some(Box::new(cancel_fn)),
+            result,
+        }
+    }
+
+    pub async fn cancel(&mut self) {
+        if let Some(cancel) = self.cancel_fn.take() {
+            cancel().await;
+        }
+    }
+}
+
+pub trait QaExecutor: Send + Sync {
+    fn start(&self, job: QaJobContext) -> ExecutionHandle;
+}
+
+pub fn build_app_qa_run_args(job: &QaJobContext) -> Vec<String> {
+    let mut args = vec![
+        "run".to_string(),
+        job.suite_id.clone(),
+        "--platform".to_string(),
+        job.platform.clone(),
+        "--run-id".to_string(),
+        job.app_qa_run_id.clone(),
+        "--result-json".to_string(),
+        job.result_json_path.to_string_lossy().into_owned(),
+    ];
+    let device_id = job.device_id.trim();
+    if !device_id.is_empty() {
+        args.push("--device".to_string());
+        args.push(format!("{}:{device_id}", job.platform));
+    }
+    args
+}
+
+pub fn format_app_qa_run_id(request_id: &str, platform: &str, attempt: i64) -> String {
+    format!("dq-{request_id}-{platform}-{attempt}")
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawAppQaStep {
+    name: Option<String>,
+    action: Option<String>,
+    verdict: Option<String>,
+    status: Option<String>,
+    reason: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawAppQaTestResult {
+    id: Option<String>,
+    device_id: Option<String>,
+    device_name: Option<String>,
+    verdict: Option<String>,
+    code: Option<String>,
+    qa_status: Option<String>,
+    status: Option<String>,
+    reason: Option<String>,
+    message: Option<String>,
+    duration_ms: Option<f64>,
+    steps: Option<Vec<RawAppQaStep>>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawAppQaDevice {
+    platform: Option<String>,
+    id: Option<String>,
+    name: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawAppQaArtifactRef {
+    rel_path: Option<String>,
+    artifact_id: Option<String>,
+    name: Option<String>,
+    path: Option<String>,
+    content_type: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawAppQaRunSummary {
+    #[serde(rename = "$schema")]
+    schema: Option<String>,
+    run_id: Option<String>,
+    status: Option<String>,
+    qa_status: Option<String>,
+    code: Option<String>,
+    built_commit_sha: Option<String>,
+    checkout_sha: Option<String>,
+    artifact_sha256: Option<String>,
+    installed_sha256: Option<String>,
+    device_id: Option<String>,
+    device_name: Option<String>,
+    os_version: Option<String>,
+    devices: Option<Vec<RawAppQaDevice>>,
+    counts: Option<serde_json::Map<String, Value>>,
+    qa_counts: Option<serde_json::Map<String, Value>>,
+    tests: Option<Vec<RawAppQaTestResult>>,
+    failed_step: Option<String>,
+    report_path: Option<String>,
+    artifacts: Option<Vec<RawAppQaArtifactRef>>,
+}
+
+pub fn parse_app_qa_summary_v2(raw_text: &str, job: &QaJobContext) -> ExecutionOutput {
+    let parsed: RawAppQaRunSummary = match serde_json::from_str(raw_text) {
+        Ok(v) => v,
+        Err(_) => {
+            return blocked_output(
+                job,
+                "report_parse_error",
+                Some("summary_json_parse".to_string()),
+            );
+        }
+    };
+
+    if let Some(ref schema) = parsed.schema
+        && schema.trim() != "app-qa/summary/v2"
+    {
+        return blocked_output(
+            job,
+            "unsupported_summary_schema",
+            Some(format!("unsupported schema: {}", schema.trim())),
+        );
+    }
+
+    let raw_tests = parsed.tests.unwrap_or_default();
+    let mut tests = Vec::new();
+    let mut has_fail = false;
+    let mut has_blocked = false;
+    let mut first_test_code: Option<String> = None;
+
+    for raw_test in &raw_tests {
+        let Some(id) = raw_test
+            .id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            has_blocked = true;
+            continue;
+        };
+        let raw_status = raw_test
+            .qa_status
+            .as_deref()
+            .or(raw_test.verdict.as_deref())
+            .or(raw_test.status.as_deref())
+            .unwrap_or("BLOCKED");
+        let mapped = map_closed_world_verdict(raw_status);
+        match mapped {
+            QaVerdict::Pass => {}
+            QaVerdict::Fail => has_fail = true,
+            QaVerdict::Blocked => has_blocked = true,
+        }
+        if first_test_code.is_none()
+            && let Some(c) = raw_test
+                .code
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        {
+            first_test_code = Some(c.to_string());
+        }
+        let message = raw_test.reason.clone().or_else(|| raw_test.message.clone());
+        let duration_ms = raw_test
+            .duration_ms
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .map(|v| v.round() as u64);
+        tests.push(ReportedTestResult {
+            id: id.to_string(),
+            status: mapped.as_str().to_string(),
+            message,
+            duration_ms,
+        });
+    }
+
+    if tests.is_empty() {
+        has_blocked = true;
+    }
+
+    if let Some(ref counts) = parsed.qa_counts {
+        inspect_counts_map(counts, &mut has_fail, &mut has_blocked);
+    }
+    if let Some(ref counts) = parsed.counts {
+        inspect_counts_map(counts, &mut has_fail, &mut has_blocked);
+    }
+
+    for req_id in &job.required_test_ids {
+        match tests.iter().find(|t| &t.id == req_id) {
+            Some(found) if found.status == "PASS" => {}
+            Some(found) if found.status == "FAIL" => has_fail = true,
+            _ => has_blocked = true,
+        }
+    }
+
+    let top_raw = parsed
+        .qa_status
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            parsed
+                .status
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        });
+    if let Some(top) = top_raw {
+        match map_closed_world_verdict(top) {
+            QaVerdict::Pass => {}
+            QaVerdict::Fail => has_fail = true,
+            QaVerdict::Blocked => has_blocked = true,
+        }
+    }
+
+    let verdict = if has_fail {
+        QaVerdict::Fail
+    } else if has_blocked {
+        QaVerdict::Blocked
+    } else {
+        QaVerdict::Pass
+    };
+
+    let matched_device = parsed.devices.as_ref().and_then(|devs| {
+        devs.iter()
+            .find(|d| d.platform.as_deref() == Some(job.platform.as_str()))
+            .or_else(|| devs.first())
+    });
+    let first_test = raw_tests.first();
+
+    let device_id = matched_device
+        .and_then(|d| d.id.clone())
+        .or_else(|| first_test.and_then(|t| t.device_id.clone()))
+        .or(parsed.device_id)
+        .or_else(|| non_empty_opt(&job.device_id));
+    let device_name = matched_device
+        .and_then(|d| d.name.clone())
+        .or_else(|| first_test.and_then(|t| t.device_name.clone()))
+        .or(parsed.device_name)
+        .or_else(|| non_empty_opt(&job.device_name));
+    let os_version = parsed.os_version.or_else(|| job.os_version.clone());
+
+    let failed_step = parsed
+        .failed_step
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| find_first_failed_step(&raw_tests));
+
+    let code = parsed
+        .code
+        .filter(|s| !s.trim().is_empty())
+        .or(first_test_code)
+        .or_else(|| {
+            if verdict == QaVerdict::Blocked && tests.is_empty() {
+                Some("empty_test_results".to_string())
+            } else {
+                None
+            }
+        });
+
+    let mut artifacts = vec![ProducedArtifact {
+        rel_path: "summary.json".to_string(),
+        content_type: "application/json".to_string(),
+        bytes: raw_text.as_bytes().to_vec(),
+    }];
+
+    let base_dir = job
+        .result_json_path
+        .parent()
+        .unwrap_or_else(|| Path::new("."));
+
+    if let Some(ref report_rel) = parsed.report_path
+        && let Some(bytes) = read_contained_artifact(base_dir, report_rel)
+    {
+        artifacts.push(ProducedArtifact {
+            rel_path: "report.html".to_string(),
+            content_type: "text/html".to_string(),
+            bytes,
+        });
+    }
+
+    if let Some(ref extra_refs) = parsed.artifacts {
+        for item in extra_refs {
+            let Some(raw_path) = item
+                .path
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            let rel_name = item
+                .rel_path
+                .as_deref()
+                .or(item.artifact_id.as_deref())
+                .or(item.name.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| Path::new(raw_path).file_name().and_then(|n| n.to_str()));
+            let Some(rel_name) = rel_name else {
+                continue;
+            };
+            if !is_safe_artifact_filename(rel_name)
+                || artifacts.iter().any(|a| a.rel_path == rel_name)
+            {
+                continue;
+            }
+            if let Some(bytes) = read_contained_artifact(base_dir, raw_path) {
+                let content_type = item
+                    .content_type
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string)
+                    .unwrap_or_else(|| infer_content_type(rel_name).to_string());
+                artifacts.push(ProducedArtifact {
+                    rel_path: rel_name.to_string(),
+                    content_type,
+                    bytes,
+                });
+            }
+        }
+    }
+
+    let required_test_ids = if !job.required_test_ids.is_empty() {
+        job.required_test_ids.clone()
+    } else {
+        tests.iter().map(|t| t.id.clone()).collect()
+    };
+
+    ExecutionOutput {
+        verdict,
+        code,
+        built_commit_sha: parsed
+            .built_commit_sha
+            .or_else(|| non_empty_opt(&job.commit_sha)),
+        checkout_sha: parsed
+            .checkout_sha
+            .or_else(|| non_empty_opt(&job.commit_sha)),
+        artifact_sha256: parsed.artifact_sha256,
+        installed_sha256: parsed.installed_sha256,
+        app_qa_run_id: parsed
+            .run_id
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| job.app_qa_run_id.clone()),
+        device_id,
+        device_name,
+        os_version,
+        required_test_ids,
+        tests,
+        failed_step,
+        artifacts,
+    }
+}
+
+fn inspect_counts_map(
+    counts: &serde_json::Map<String, Value>,
+    has_fail: &mut bool,
+    has_blocked: &mut bool,
+) {
+    for (k, v) in counts {
+        let n = v.as_u64().unwrap_or(0);
+        if n == 0 {
+            continue;
+        }
+        match k.trim().to_ascii_uppercase().as_str() {
+            "PASS" | "TOTAL" => {}
+            "FAIL" => *has_fail = true,
+            _ => *has_blocked = true,
+        }
+    }
+}
+
+fn find_first_failed_step(raw_tests: &[RawAppQaTestResult]) -> Option<String> {
+    for test in raw_tests {
+        let raw_status = test
+            .qa_status
+            .as_deref()
+            .or(test.verdict.as_deref())
+            .or(test.status.as_deref())
+            .unwrap_or("BLOCKED");
+        if map_closed_world_verdict(raw_status) == QaVerdict::Pass {
+            continue;
+        }
+        if let Some(ref steps) = test.steps {
+            for step in steps {
+                let st = step
+                    .verdict
+                    .as_deref()
+                    .or(step.status.as_deref())
+                    .unwrap_or("");
+                if !st.is_empty()
+                    && map_closed_world_verdict(st) != QaVerdict::Pass
+                    && let Some(label) = step
+                        .name
+                        .as_deref()
+                        .or(step.action.as_deref())
+                        .or(step.reason.as_deref())
+                {
+                    return Some(match test.id.as_deref() {
+                        Some(tid) => format!("{tid}: {label}"),
+                        None => label.to_string(),
+                    });
+                }
+            }
+        }
+        if let Some(ref tid) = test.id {
+            return Some(tid.clone());
+        }
+    }
+    None
+}
+
+fn blocked_output(job: &QaJobContext, code: &str, failed_step: Option<String>) -> ExecutionOutput {
+    ExecutionOutput {
+        verdict: QaVerdict::Blocked,
+        code: Some(code.to_string()),
+        built_commit_sha: non_empty_opt(&job.commit_sha),
+        checkout_sha: non_empty_opt(&job.commit_sha),
+        artifact_sha256: None,
+        installed_sha256: None,
+        app_qa_run_id: job.app_qa_run_id.clone(),
+        device_id: non_empty_opt(&job.device_id),
+        device_name: non_empty_opt(&job.device_name),
+        os_version: job.os_version.clone(),
+        required_test_ids: job.required_test_ids.clone(),
+        tests: Vec::new(),
+        failed_step,
+        artifacts: Vec::new(),
+    }
+}
+
+fn non_empty_opt(s: &str) -> Option<String> {
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+fn is_safe_artifact_filename(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 128
+        && !name.contains("..")
+        && !name.contains('/')
+        && !name.contains('\\')
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+fn read_contained_artifact(base_dir: &Path, raw_rel: &str) -> Option<Vec<u8>> {
+    let canonical_base = fs::canonicalize(base_dir).ok()?;
+    let candidate = base_dir.join(raw_rel);
+    let canonical_target = fs::canonicalize(candidate).ok()?;
+    if !canonical_target.starts_with(&canonical_base) || !canonical_target.is_file() {
+        return None;
+    }
+    fs::read(canonical_target).ok()
+}
+
+pub fn infer_content_type(filename: &str) -> &'static str {
+    let lower = filename.to_ascii_lowercase();
+    if lower.ends_with(".png") {
+        "image/png"
+    } else if lower.ends_with(".jpg") || lower.ends_with(".jpeg") {
+        "image/jpeg"
+    } else if lower.ends_with(".webp") {
+        "image/webp"
+    } else if lower.ends_with(".json") {
+        "application/json"
+    } else if lower.ends_with(".html") || lower.ends_with(".htm") {
+        "text/html"
+    } else if lower.ends_with(".txt") || lower.ends_with(".log") {
+        "text/plain"
+    } else {
+        "application/octet-stream"
+    }
+}
+
+pub fn is_safe_child_pgid(pgid: u32) -> bool {
+    pgid > 1 && pgid <= i32::MAX as u32 && pgid != std::process::id()
+}
+
+#[cfg(unix)]
+fn signal_process_group(pgid: u32, signal: &str) -> bool {
+    if !is_safe_child_pgid(pgid) {
+        return false;
+    }
+    let sig_arg = format!("-{signal}");
+    let target = format!("-{pgid}");
+    for kill_bin in ["/bin/kill", "/usr/bin/kill"] {
+        match std::process::Command::new(kill_bin)
+            .args([sig_arg.as_str(), "--", target.as_str()])
+            .env("LC_ALL", "C")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+        {
+            Ok(status) => return status.success(),
+            Err(err) => {
+                if err.kind() == ErrorKind::NotFound {
+                    continue;
+                }
+                return false;
+            }
+        }
+    }
+    false
+}
+
+#[cfg(unix)]
+pub fn is_process_group_alive(pgid: u32) -> bool {
+    if !is_safe_child_pgid(pgid) {
+        return false;
+    }
+    let target = format!("-{pgid}");
+    for kill_bin in ["/bin/kill", "/usr/bin/kill"] {
+        match std::process::Command::new(kill_bin)
+            .args(["-0", "--", target.as_str()])
+            .env("LC_ALL", "C")
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .output()
+        {
+            Ok(out) => {
+                if out.status.success() {
+                    return true;
+                }
+                let stderr = String::from_utf8_lossy(&out.stderr).to_ascii_lowercase();
+                return stderr.contains("operation not permitted") || stderr.contains("eperm");
+            }
+            Err(err) => {
+                if err.kind() == ErrorKind::NotFound {
+                    continue;
+                }
+                return false;
+            }
+        }
+    }
+    false
+}
+
+#[cfg(not(unix))]
+pub fn is_process_group_alive(_pgid: u32) -> bool {
+    false
+}
+
+#[cfg(unix)]
+pub async fn reap_process_group_async(pgid: u32, grace: Duration) {
+    if !is_safe_child_pgid(pgid) || !is_process_group_alive(pgid) {
+        return;
+    }
+    let _ = signal_process_group(pgid, "TERM");
+    let deadline = tokio::time::Instant::now() + grace;
+    while is_process_group_alive(pgid) {
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            let _ = signal_process_group(pgid, "KILL");
+            let kill_deadline = tokio::time::Instant::now() + Duration::from_millis(250);
+            while is_process_group_alive(pgid) && tokio::time::Instant::now() < kill_deadline {
+                tokio::time::sleep(PGID_POLL_INTERVAL).await;
+            }
+            return;
+        }
+        tokio::time::sleep(PGID_POLL_INTERVAL.min(deadline - now)).await;
+    }
+}
+
+#[cfg(not(unix))]
+pub async fn reap_process_group_async(_pgid: u32, _grace: Duration) {}
+
+#[derive(Debug, Clone)]
+pub struct AppQaCliExecutor {
+    pub app_qa_bin: PathBuf,
+    pub cwd: Option<PathBuf>,
+}
+
+impl AppQaCliExecutor {
+    pub fn new(app_qa_bin: impl Into<PathBuf>) -> Self {
+        Self {
+            app_qa_bin: app_qa_bin.into(),
+            cwd: None,
+        }
+    }
+
+    pub fn with_cwd(mut self, cwd: PathBuf) -> Self {
+        self.cwd = Some(cwd);
+        self
+    }
+}
+
+impl Default for AppQaCliExecutor {
+    fn default() -> Self {
+        Self::new("app-qa")
+    }
+}
+
+impl QaExecutor for AppQaCliExecutor {
+    fn start(&self, job: QaJobContext) -> ExecutionHandle {
+        let args = build_app_qa_run_args(&job);
+        if let Some(parent) = job.result_json_path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+
+        let mut cmd = Command::new(&self.app_qa_bin);
+        cmd.args(&args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        if let Some(ref cwd) = self.cwd {
+            cmd.current_dir(cwd);
+        }
+        for (key, _) in std::env::vars() {
+            if STRIPPED_ENV_PREFIXES
+                .iter()
+                .any(|prefix| key.starts_with(prefix))
+            {
+                cmd.env_remove(&key);
+            }
+        }
+        #[cfg(unix)]
+        {
+            cmd.process_group(0);
+        }
+
+        let child = match cmd.spawn() {
+            Ok(child) => child,
+            Err(err) => {
+                let msg = af_redact::redact_sensitive_text(&err.to_string());
+                let out = blocked_output(&job, "app_qa_spawn_error", Some(msg));
+                return ExecutionHandle::new(
+                    None,
+                    || Box::pin(async {}),
+                    Box::pin(async move { out }),
+                );
+            }
+        };
+
+        let pgid = child.id();
+        let (cancel_tx, mut cancel_rx) = tokio::sync::oneshot::channel::<()>();
+        let (cancel_done_tx, cancel_done_rx) = tokio::sync::oneshot::channel::<()>();
+        let (result_tx, result_rx) = tokio::sync::oneshot::channel::<ExecutionOutput>();
+        let job_for_task = job.clone();
+
+        tokio::spawn(async move {
+            let mut child = child;
+            let status = tokio::select! {
+                res = child.wait() => res.ok(),
+                _ = &mut cancel_rx => {
+                    if let Some(group_id) = pgid {
+                        let _ = signal_process_group(group_id, "TERM");
+                    }
+                    let waited = tokio::time::timeout(CANCEL_REAP_GRACE, child.wait()).await;
+                    if waited.is_err() || pgid.is_some_and(is_process_group_alive) {
+                        if let Some(group_id) = pgid {
+                            let _ = signal_process_group(group_id, "KILL");
+                        }
+                        let _ = child.start_kill();
+                        let _ = tokio::time::timeout(CANCEL_EXIT_WAIT, child.wait()).await;
+                        if let Some(group_id) = pgid {
+                            let kill_deadline =
+                                tokio::time::Instant::now() + Duration::from_millis(250);
+                            while is_process_group_alive(group_id)
+                                && tokio::time::Instant::now() < kill_deadline
+                            {
+                                tokio::time::sleep(PGID_POLL_INTERVAL).await;
+                            }
+                        }
+                    }
+                    let _ = cancel_done_tx.send(());
+                    return;
+                }
+            };
+            let output = if !job_for_task.result_json_path.exists() {
+                let step = match status {
+                    Some(st) => format!("app_qa_result_json_missing (exit: {st})"),
+                    None => "app_qa_result_json_missing".to_string(),
+                };
+                blocked_output(&job_for_task, "report_missing", Some(step))
+            } else {
+                match fs::read_to_string(&job_for_task.result_json_path) {
+                    Ok(raw) => parse_app_qa_summary_v2(&raw, &job_for_task),
+                    Err(_) => blocked_output(
+                        &job_for_task,
+                        "report_read_error",
+                        Some("failed to read summary json".to_string()),
+                    ),
+                }
+            };
+            let _ = result_tx.send(output);
+        });
+
+        let cancel_fn = move || -> CancelFuture {
+            Box::pin(async move {
+                let _ = cancel_tx.send(());
+                let _ = tokio::time::timeout(
+                    CANCEL_REAP_GRACE + CANCEL_EXIT_WAIT + Duration::from_millis(500),
+                    cancel_done_rx,
+                )
+                .await;
+            })
+        };
+
+        let result_fut: ResultFuture = Box::pin(async move {
+            match result_rx.await {
+                Ok(out) => out,
+                Err(_) => blocked_output(
+                    &job,
+                    "executor_aborted",
+                    Some("app_qa execution cancelled or aborted".to_string()),
+                ),
+            }
+        });
+
+        ExecutionHandle::new(pgid, cancel_fn, result_fut)
+    }
+}
