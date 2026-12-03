@@ -31,7 +31,9 @@ use crate::auth::{
     first_host_header, forbidden_network_response, has_upgrade_header,
     has_valid_cds_bearer_for_host, is_loopback_ip, joined_host_header, resolve_pathname,
 };
-use crate::body_limit::{ATTACHMENT_API_BODY_LIMIT_BYTES, resolve_api_body_limit};
+use crate::body_limit::{
+    ATTACHMENT_API_BODY_LIMIT_BYTES, is_qa_artifact_upload_route, resolve_api_body_limit,
+};
 use crate::boot_hold::{
     StartupPlan, StartupStep, boot_hold_response, is_boot_hold_blocked_start_path,
 };
@@ -2199,6 +2201,9 @@ async fn handle_http_request(
         ATTACHMENT_API_BODY_LIMIT_BYTES
     };
 
+    let is_qa_artifact_put = !auth_parts.proxy_only
+        && is_qa_artifact_upload_route(&parts.method, &auth_parts.resolved_path);
+
     let ignore_get_head_body_limit =
         matches!(parts.method, Method::GET | Method::HEAD) && !is_ws_upgrade;
     if !ignore_get_head_body_limit {
@@ -2211,7 +2216,11 @@ async fn handle_http_request(
         if cl_over {
             drain_early_body(&parts.headers, body).await;
             ctx.chunk_watch.prune_before(req_id + 1);
-            let err_resp = payload_too_large_response(max_body_bytes, csp_host, skip_csp);
+            let err_resp = if is_qa_artifact_put {
+                qa_artifact_too_large_response(max_body_bytes, csp_host, skip_csp)
+            } else {
+                payload_too_large_response(max_body_bytes, csp_host, skip_csp)
+            };
             if is_ws_upgrade {
                 return Ok(ws_rejected_response(err_resp, is_head));
             }
@@ -2369,6 +2378,13 @@ async fn handle_http_request(
             Ok(bytes) => bytes,
             Err(err_resp) => {
                 ctx.chunk_watch.prune_before(req_id + 1);
+                if is_qa_artifact_put && err_resp.status() == StatusCode::PAYLOAD_TOO_LARGE {
+                    return Ok(qa_artifact_too_large_response(
+                        max_body_bytes,
+                        csp_host,
+                        skip_csp,
+                    ));
+                }
                 return Ok(*err_resp);
             }
         }
@@ -2539,6 +2555,20 @@ async fn dispatch_and_apply_lifecycle(
         return Ok(with_close_header(resp));
     }
     Ok(resp)
+}
+
+fn qa_artifact_too_large_response(
+    max_bytes: usize,
+    csp_host: Option<&str>,
+    skip_csp: bool,
+) -> Response<BoxBody> {
+    boxed_response(json_error_opts(
+        StatusCode::INSUFFICIENT_STORAGE,
+        "artifact_too_large",
+        &format!("QA artifact exceeds maximum single-file size ({max_bytes} bytes)"),
+        csp_host,
+        skip_csp,
+    ))
 }
 
 fn is_boot_hold_blocked(

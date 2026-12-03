@@ -986,6 +986,32 @@ async fn qa_artifact_upload_enforces_disk_guard_atomic_idempotency_and_traversal
         .expect("race row must exist");
     assert_eq!(db_race_sha, winner_sha);
 
+    let oversized_len = (MAX_QA_ARTIFACT_BYTES as usize) + 1;
+    let mut oversized_body = vec![b'x'; oversized_len];
+    oversized_body[..VALID_PNG_A.len()].copy_from_slice(VALID_PNG_A);
+    let (st, oversized_resp) = send_raw_request(
+        port,
+        "PUT",
+        "/api/qa-node/jobs/req-art-1/android/1/artifacts/oversized.png",
+        Some(&token_qa),
+        None,
+        Some("image/png"),
+        oversized_body,
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::INSUFFICIENT_STORAGE,
+        "HTTP PUT >20 MiB must return 507 per CONTRACTS.md §27.6: {oversized_resp}"
+    );
+    assert_eq!(oversized_resp["error"]["code"], "artifact_too_large");
+    assert!(!art_dir.join("oversized.png").exists());
+    assert!(
+        db.get_qa_artifact_meta("req-art-1", "android", 1, "oversized.png")
+            .expect("oversized meta")
+            .is_none()
+    );
+
     assert_eq!(MAX_QA_ARTIFACT_BYTES, 20 * 1024 * 1024);
     assert_eq!(MAX_QA_JOB_ARTIFACTS_BYTES, 200 * 1024 * 1024);
     assert_eq!(MAX_QA_TOTAL_ARTIFACTS_BYTES, 5 * 1024 * 1024 * 1024);
