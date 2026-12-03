@@ -47,6 +47,7 @@ export interface OncallReproPanelProps {
   readonly data: OncallReproRunsResponse | null;
   readonly loading: boolean;
   readonly error: string | null;
+  readonly decisionError?: string | null;
   readonly submitting: boolean;
   readonly decidingPlanId: string | null;
   readonly onCreatePlan: (input: CreateReproPlanInput) => Promise<OncallReproPlan | null>;
@@ -61,6 +62,7 @@ export function OncallReproPanel({
   data,
   loading,
   error,
+  decisionError = null,
   submitting,
   decidingPlanId,
   onCreatePlan,
@@ -204,6 +206,16 @@ export function OncallReproPanel({
                       placeholder="승인·거절 사유 (선택)"
                       data-testid="oncall-repro-decision-reason"
                     />
+                    {decisionError && (
+                      <Well
+                        tone="failed"
+                        role="alert"
+                        className="px-3 py-2 text-xs text-fg"
+                        data-testid="oncall-repro-decision-error"
+                      >
+                        {decisionError}
+                      </Well>
+                    )}
                     <div className="flex flex-wrap items-center gap-2">
                       <Button
                         size="sm"

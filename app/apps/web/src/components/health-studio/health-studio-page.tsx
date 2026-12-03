@@ -39,7 +39,8 @@ export function HealthStudioPage({ initialTab = "health" }: HealthStudioPageProp
   const queryClient = useQueryClient();
   const [activeTab, setActiveTab] = useState<HealthStudioTab>(initialTab);
   const [windowDays, setWindowDays] = useState<HealthWindowDays>(DEFAULT_HEALTH_WINDOW_DAYS);
-  const [reproActionError, setReproActionError] = useState<string | null>(null);
+  const [reproCreateError, setReproCreateError] = useState<string | null>(null);
+  const [reproDecisionError, setReproDecisionError] = useState<string | null>(null);
   const [submittingPlan, setSubmittingPlan] = useState(false);
   const [decidingPlanId, setDecidingPlanId] = useState<string | null>(null);
 
@@ -62,7 +63,8 @@ export function HealthStudioPage({ initialTab = "health" }: HealthStudioPageProp
   });
 
   const handleRefreshAll = useCallback(async () => {
-    setReproActionError(null);
+    setReproCreateError(null);
+    setReproDecisionError(null);
     await Promise.allSettled([
       healthQuery.refetch(),
       reproQuery.refetch(),
@@ -73,13 +75,13 @@ export function HealthStudioPage({ initialTab = "health" }: HealthStudioPageProp
   const handleCreatePlan = useCallback(
     async (input: CreateReproPlanInput): Promise<OncallReproPlan | null> => {
       setSubmittingPlan(true);
-      setReproActionError(null);
+      setReproCreateError(null);
       try {
         const created = await createOncallReproPlan(input);
         await queryClient.invalidateQueries({ queryKey: REPRO_RUNS_KEY });
         return created;
       } catch (err) {
-        setReproActionError(errorMessage(err));
+        setReproCreateError(errorMessage(err));
         return null;
       } finally {
         setSubmittingPlan(false);
@@ -91,13 +93,13 @@ export function HealthStudioPage({ initialTab = "health" }: HealthStudioPageProp
   const handleDecidePlan = useCallback(
     async (planId: string, decision: "approve" | "reject", reason?: string): Promise<boolean> => {
       setDecidingPlanId(planId);
-      setReproActionError(null);
+      setReproDecisionError(null);
       try {
         await decideOncallReproRun(planId, decision, reason);
         await queryClient.invalidateQueries({ queryKey: REPRO_RUNS_KEY });
         return true;
       } catch (err) {
-        setReproActionError(errorMessage(err));
+        setReproDecisionError(errorMessage(err));
         return false;
       } finally {
         setDecidingPlanId(null);
@@ -209,7 +211,8 @@ export function HealthStudioPage({ initialTab = "health" }: HealthStudioPageProp
             <OncallReproPanel
               data={reproRuns}
               loading={reproQuery.isPending}
-              error={reproActionError ?? errorMessage(reproQuery.error)}
+              error={reproCreateError ?? errorMessage(reproQuery.error)}
+              decisionError={reproDecisionError}
               submitting={submittingPlan}
               decidingPlanId={decidingPlanId}
               onCreatePlan={handleCreatePlan}

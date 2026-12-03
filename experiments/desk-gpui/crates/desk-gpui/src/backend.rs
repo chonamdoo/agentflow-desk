@@ -202,7 +202,10 @@ pub enum BackendMsg {
     NavigateAutomations,
     SelectSchedule,
     SelectHealthStudio,
-    HealthStudioLoaded(desk_protocol::HealthStudioSnapshot),
+    HealthStudioLoaded {
+        request_gen: u64,
+        snapshot: desk_protocol::HealthStudioSnapshot,
+    },
     OncallReproPlanCreated(Result<desk_protocol::OncallReproPlanDto, String>),
     OncallReproPlanDecided(Result<desk_protocol::OncallReproPlanDto, String>),
     ScheduleCalendarLoaded {
@@ -4984,14 +4987,15 @@ impl BackendController {
         });
     }
 
-    pub fn fetch_health_studio(&self, days: u32) {
+    pub fn fetch_health_studio(&self, days: u32, request_gen: u64) {
         let Some(client) = self.client_slot.lock().ok().and_then(|g| g.clone()) else {
-            let _ = self.ui_tx.try_send(BackendMsg::HealthStudioLoaded(
-                desk_protocol::HealthStudioSnapshot {
+            let _ = self.ui_tx.try_send(BackendMsg::HealthStudioLoaded {
+                request_gen,
+                snapshot: desk_protocol::HealthStudioSnapshot {
                     health_error: Some("Desk 서버에 연결되지 않았습니다".to_string()),
                     ..Default::default()
                 },
-            ));
+            });
             return;
         };
         let tx = self.ui_tx.clone();
@@ -5009,7 +5013,12 @@ impl BackendController {
                 hill_climb_runs: hill_res.as_ref().ok().cloned(),
                 hill_climb_error: hill_res.err().map(|e| e.to_string()),
             };
-            let _ = tx.send(BackendMsg::HealthStudioLoaded(snapshot)).await;
+            let _ = tx
+                .send(BackendMsg::HealthStudioLoaded {
+                    request_gen,
+                    snapshot,
+                })
+                .await;
         });
     }
 

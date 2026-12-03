@@ -274,10 +274,16 @@ fn parse_hill_climb_run_value(path: &Path, val: &Value) -> Option<HillClimbRunSu
         .map(|s| redact_bound(s, 128))
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| {
-            path.file_stem()
+            let stem = path
+                .file_stem()
                 .and_then(|s| s.to_str())
-                .unwrap_or("unknown-skill")
-                .to_string()
+                .unwrap_or("unknown-skill");
+            let clean = redact_bound(stem, 128);
+            if clean.is_empty() {
+                "unknown-skill".to_string()
+            } else {
+                clean
+            }
         });
     let skill_version = incumbent
         .and_then(|m| m.get("skillVersion"))
@@ -306,22 +312,22 @@ fn parse_hill_climb_run_value(path: &Path, val: &Value) -> Option<HillClimbRunSu
     let max_rounds = obj
         .get("maxRounds")
         .and_then(Value::as_u64)
-        .map(|v| (v as u32).clamp(1, MAX_HILL_ROUNDS_CAP))
+        .map(|v| u32::try_from(v).unwrap_or(u32::MAX).clamp(1, MAX_HILL_ROUNDS_CAP))
         .unwrap_or(MAX_HILL_ROUNDS_CAP);
     let rounds_executed = obj
         .get("roundsExecuted")
         .and_then(Value::as_u64)
-        .map(|v| (v as u32).min(MAX_HILL_ROUNDS_CAP))
+        .map(|v| u32::try_from(v).unwrap_or(u32::MAX).min(MAX_HILL_ROUNDS_CAP))
         .unwrap_or(0);
     let cumulative_rounds_used = obj
         .get("cumulativeRoundsUsed")
         .and_then(Value::as_u64)
-        .map(|v| v as u32)
+        .map(|v| u32::try_from(v).unwrap_or(u32::MAX))
         .unwrap_or(rounds_executed);
     let paid_llm_calls = obj
         .get("paidLlmCalls")
         .and_then(Value::as_u64)
-        .map(|v| v as u32)
+        .map(|v| u32::try_from(v).unwrap_or(u32::MAX))
         .unwrap_or(0);
     let benchmark_sha256 = obj
         .get("benchmarkSha256")
@@ -361,8 +367,8 @@ fn parse_hill_climb_run_value(path: &Path, val: &Value) -> Option<HillClimbRunSu
                 .get("round")
                 .or_else(|| r.get("roundNumber"))
                 .and_then(Value::as_u64)
-                .map(|v| v as u32)
-                .unwrap_or((idx + 1) as u32);
+                .map(|v| u32::try_from(v).unwrap_or(u32::MAX))
+                .unwrap_or(u32::try_from(idx + 1).unwrap_or(u32::MAX));
             let candidate_label = r
                 .get("description")
                 .or_else(|| r.get("candidateLabel"))
@@ -465,7 +471,7 @@ fn append_ledger_only_summaries(val: &Value, summaries: &mut Vec<HillClimbRunSum
         let rounds_used = obj
             .get("roundsUsed")
             .and_then(Value::as_u64)
-            .map(|v| v as u32)
+            .map(|v| u32::try_from(v).unwrap_or(u32::MAX))
             .unwrap_or(0);
         let verdict = obj
             .get("lastVerdict")

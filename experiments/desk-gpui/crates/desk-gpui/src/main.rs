@@ -3033,8 +3033,8 @@ impl DeskApp {
             HealthStudioPane::new(
                 ThemeMode::Dark,
                 HealthStudioCallbacks {
-                    on_refresh: Arc::new(move |days| {
-                        backend_hs_refresh.fetch_health_studio(days);
+                    on_refresh: Arc::new(move |days, request_gen| {
+                        backend_hs_refresh.fetch_health_studio(days, request_gen);
                     }),
                     on_create_repro_plan: Arc::new(move |req| {
                         backend_hs_create.create_oncall_repro_plan(req);
@@ -5434,16 +5434,19 @@ impl DeskApp {
             BackendMsg::SelectHealthStudio => {
                 self.center_mode = CenterMode::HealthStudio;
                 let days = self.health_studio_pane.read(cx).window_days();
-                self.health_studio_pane.update(cx, |pane, cx| {
-                    pane.begin_loading(cx);
-                });
-                self.backend.fetch_health_studio(days);
+                let request_gen = self
+                    .health_studio_pane
+                    .update(cx, |pane, cx| pane.begin_loading(cx));
+                self.backend.fetch_health_studio(days, request_gen);
                 self.sync_sidebar_selection(cx);
                 cx.notify();
             }
-            BackendMsg::HealthStudioLoaded(snapshot) => {
+            BackendMsg::HealthStudioLoaded {
+                request_gen,
+                snapshot,
+            } => {
                 self.health_studio_pane.update(cx, |pane, cx| {
-                    pane.apply_snapshot(snapshot, cx);
+                    pane.apply_snapshot(request_gen, snapshot, cx);
                 });
                 cx.notify();
             }
@@ -10024,10 +10027,10 @@ impl DeskApp {
             }
             CenterMode::HealthStudio => {
                 let days = self.health_studio_pane.read(cx).window_days();
-                self.health_studio_pane.update(cx, |pane, cx| {
-                    pane.begin_loading(cx);
-                });
-                self.backend.fetch_health_studio(days);
+                let request_gen = self
+                    .health_studio_pane
+                    .update(cx, |pane, cx| pane.begin_loading(cx));
+                self.backend.fetch_health_studio(days, request_gen);
                 self.health_studio_pane.read(cx).focus_handle.focus(window);
             }
             CenterMode::Reports => {

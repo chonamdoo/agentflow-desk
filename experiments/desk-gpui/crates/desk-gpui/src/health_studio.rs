@@ -102,7 +102,7 @@ impl BotHealthFilter {
 }
 
 pub struct HealthStudioCallbacks {
-    pub on_refresh: Arc<dyn Fn(u32) + Send + Sync>,
+    pub on_refresh: Arc<dyn Fn(u32, u64) + Send + Sync>,
     pub on_create_repro_plan: Arc<dyn Fn(CreateOncallReproPlanRequest) + Send + Sync>,
     pub on_decide_repro_plan: Arc<dyn Fn(String, String) + Send + Sync>,
 }
@@ -115,7 +115,9 @@ pub struct HealthStudioPane {
     bot_filter: BotHealthFilter,
     repro_surface: ReproSurfaceDto,
     selected_plan_id: Option<String>,
-    diagnostics_expanded: bool,
+    repro_diagnostics_expanded: bool,
+    hill_climb_diagnostics_expanded: bool,
+    latest_request_gen: u64,
     loading: bool,
     submitting_plan: bool,
     deciding_plan_id: Option<String>,
@@ -193,6 +195,16 @@ pub fn hill_climb_verdict_badge(verdict: &str) -> (&'static str, &'static str, S
     }
 }
 
+pub fn surface_id(surface: ReproSurfaceDto) -> &'static str {
+    match surface {
+        ReproSurfaceDto::Web => "web",
+        ReproSurfaceDto::Gpui => "gpui",
+        ReproSurfaceDto::Api => "api",
+        ReproSurfaceDto::Ios => "ios",
+        ReproSurfaceDto::Android => "android",
+    }
+}
+
 pub fn surface_label_ko(surface: ReproSurfaceDto) -> &'static str {
     match surface {
         ReproSurfaceDto::Web => "웹",
@@ -204,22 +216,66 @@ pub fn surface_label_ko(surface: ReproSurfaceDto) -> &'static str {
 }
 
 pub fn translate_error_ko(raw: &str) -> String {
-    if raw.contains("capability_unavailable") {
-        return "현재 확장 기능이 비활성화되어 온콜 자동 재현을 사용할 수 없습니다.".to_string();
+    const CODE_MESSAGES: &[(&str, &str)] = &[
+        (
+            "capability_unavailable",
+            "현재 확장 기능이 비활성화되어 온콜 자동 재현을 사용할 수 없습니다.",
+        ),
+        (
+            "host_boot_hold",
+            "호스트가 대기 잠금 상태입니다. 잠금을 해제한 뒤 다시 시도해 주세요.",
+        ),
+        (
+            "owner_approval_required",
+            "데스크톱 소유자 세션에서만 재현 계획을 승인하거나 거절할 수 있습니다.",
+        ),
+        ("already_decided", "이미 승인 또는 거절 처리가 끝난 계획입니다."),
+        (
+            "repro_queue_full",
+            "승인 대기 중인 계획이 최대치에 도달했습니다. 기존 계획을 먼저 처리해 주세요.",
+        ),
+        (
+            "invalid_git_ref",
+            "Git 참조 형식이 올바르지 않습니다. 브랜치명·태그명·커밋 해시를 확인해 주세요.",
+        ),
+        (
+            "invalid_target_url",
+            "대상 URL은 안전한 http/https 주소(로컬·공개 호스트)만 허용됩니다.",
+        ),
+        (
+            "missing_title_or_summary",
+            "장애 제목과 요약 내용을 모두 입력해 주세요.",
+        ),
+        ("invalid_decision", "허용되지 않은 승인 결정 요청입니다."),
+        (
+            "invalid_json",
+            "요청 본문 형식을 해석하지 못했습니다. 입력값을 확인해 주세요.",
+        ),
+        ("invalid_query", "조회 조건이 올바르지 않습니다."),
+        ("plan_not_found", "해당 재현 계획을 찾을 수 없습니다."),
+        (
+            "payload_too_large",
+            "입력 크기가 허용 한도를 초과했습니다. 로그를 줄여 다시 시도해 주세요.",
+        ),
+        (
+            "secret_redaction_failed",
+            "민감 정보 보호 검사에 걸려 응답을 차단했습니다. 입력과 리포트를 확인해 주세요.",
+        ),
+    ];
+    for (code, message) in CODE_MESSAGES {
+        if raw.contains(code) {
+            return (*message).to_string();
+        }
     }
-    if raw.contains("host_boot_hold") {
-        return "호스트가 대기 잠금 상태입니다. 잠금을 해제한 뒤 다시 시도해 주세요.".to_string();
-    }
-    if raw.contains("owner_approval_required") {
-        return "데스크톱 소유자 세션에서만 재현 계획을 승인하거나 거절할 수 있습니다."
+    if raw.contains("http error 401") {
+        return "인증 세션이 유효하지 않습니다. 다시 로그인하거나 데스크톱 세션을 확인해 주세요."
             .to_string();
     }
-    if raw.contains("already_decided") {
-        return "이미 승인 또는 거절 처리가 끝난 계획입니다.".to_string();
+    if raw.contains("http error 403") {
+        return "현재 세션 권한으로는 이 작업을 수행할 수 없습니다.".to_string();
     }
-    if raw.contains("repro_queue_full") {
-        return "승인 대기 중인 계획이 최대치에 도달했습니다. 기존 계획을 먼저 처리해 주세요."
-            .to_string();
+    if raw.contains("http error 404") {
+        return "요청한 항목을 찾을 수 없습니다.".to_string();
     }
     "서버와 통신하지 못했습니다. 새로고침해 다시 시도해 주세요.".to_string()
 }
@@ -255,7 +311,9 @@ impl HealthStudioPane {
             bot_filter: BotHealthFilter::All,
             repro_surface: ReproSurfaceDto::Gpui,
             selected_plan_id: None,
-            diagnostics_expanded: false,
+            repro_diagnostics_expanded: false,
+            hill_climb_diagnostics_expanded: false,
+            latest_request_gen: 0,
             loading: false,
             submitting_plan: false,
             deciding_plan_id: None,
@@ -275,12 +333,22 @@ impl HealthStudioPane {
         self.window_days
     }
 
-    pub fn begin_loading(&mut self, cx: &mut Context<Self>) {
+    pub fn begin_loading(&mut self, cx: &mut Context<Self>) -> u64 {
+        self.latest_request_gen = self.latest_request_gen.wrapping_add(1);
         self.loading = true;
         cx.notify();
+        self.latest_request_gen
     }
 
-    pub fn apply_snapshot(&mut self, snapshot: HealthStudioSnapshot, cx: &mut Context<Self>) {
+    pub fn apply_snapshot(
+        &mut self,
+        request_gen: u64,
+        snapshot: HealthStudioSnapshot,
+        cx: &mut Context<Self>,
+    ) {
+        if request_gen != self.latest_request_gen {
+            return;
+        }
         self.loading = false;
         self.snapshot = snapshot;
         if let Some(repro) = &self.snapshot.repro_runs {
@@ -306,8 +374,9 @@ impl HealthStudioPane {
                 self.selected_plan_id = Some(plan.plan_id);
                 self.action_notice =
                     Some("읽기 전용 재현 계획이 생성되었습니다. 소유자 승인 대기 중입니다.".to_string());
+                let req_gen = self.begin_loading(cx);
                 let on_refresh = self.callbacks.on_refresh.clone();
-                on_refresh(self.window_days);
+                on_refresh(self.window_days, req_gen);
             }
             Err(err) => {
                 self.action_notice = Some(translate_error_ko(&err));
@@ -333,8 +402,9 @@ impl HealthStudioPane {
                     ReproApprovalStatusDto::AwaitingOwnerApproval => "상태가 갱신되었습니다.",
                 };
                 self.action_notice = Some(msg.to_string());
+                let req_gen = self.begin_loading(cx);
                 let on_refresh = self.callbacks.on_refresh.clone();
-                on_refresh(self.window_days);
+                on_refresh(self.window_days, req_gen);
             }
             Err(err) => {
                 self.action_notice = Some(translate_error_ko(&err));
@@ -639,10 +709,9 @@ impl HealthStudioPane {
                         MouseButton::Left,
                         cx.listener(move |this, _, _, cx| {
                             this.window_days = days;
-                            this.loading = true;
+                            let req_gen = this.begin_loading(cx);
                             let on_refresh = this.callbacks.on_refresh.clone();
-                            on_refresh(days);
-                            cx.notify();
+                            on_refresh(days, req_gen);
                         }),
                     )
                     .child(format!("{days}일")),
@@ -820,7 +889,12 @@ impl HealthStudioPane {
 
     fn render_repro_tab(&self, palette: &ThemePalette, cx: &mut Context<Self>) -> Div {
         let mut col = div().w_full().flex().flex_col().gap(px(14.0));
-        let disabled_b_off = is_oncall_repro_disabled();
+        let server_b_off = self
+            .snapshot
+            .repro_error
+            .as_deref()
+            .is_some_and(|e| e.contains("capability_unavailable"));
+        let disabled_b_off = server_b_off || is_oncall_repro_disabled();
 
         let (needs_fg, needs_bg, needs_border) = palette.badge_colors(StatusTone::Needs);
         col = col.child(
@@ -887,7 +961,7 @@ impl HealthStudioPane {
                 div()
                     .id(SharedString::from(format!(
                         "health-studio-surface-{}",
-                        surface_label_ko(surface)
+                        surface_id(surface)
                     )))
                     .flex_shrink_0()
                     .whitespace_nowrap()
@@ -1319,12 +1393,12 @@ impl HealthStudioPane {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
-                    this.diagnostics_expanded = !this.diagnostics_expanded;
+                    this.repro_diagnostics_expanded = !this.repro_diagnostics_expanded;
                     cx.notify();
                 }),
             )
             .child(icon_svg(
-                if self.diagnostics_expanded {
+                if self.repro_diagnostics_expanded {
                     IconName::ChevronDown
                 } else {
                     IconName::ChevronRight
@@ -1340,7 +1414,7 @@ impl HealthStudioPane {
             .flex_col()
             .gap(px(6.0))
             .child(diag_toggle);
-        if self.diagnostics_expanded {
+        if self.repro_diagnostics_expanded {
             diag_box = diag_box
                 .child(
                     div()
@@ -1523,7 +1597,7 @@ impl HealthStudioPane {
             );
         }
 
-        if self.diagnostics_expanded {
+        if self.hill_climb_diagnostics_expanded {
             card = card.child(
                 well_surface(palette)
                     .p(px(9.0))
@@ -1664,12 +1738,13 @@ impl HealthStudioPane {
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|this, _, _, cx| {
-                        this.diagnostics_expanded = !this.diagnostics_expanded;
+                        this.hill_climb_diagnostics_expanded =
+                            !this.hill_climb_diagnostics_expanded;
                         cx.notify();
                     }),
                 )
                 .child(icon_svg(
-                    if self.diagnostics_expanded {
+                    if self.hill_climb_diagnostics_expanded {
                         IconName::ChevronDown
                     } else {
                         IconName::ChevronRight
@@ -1757,10 +1832,9 @@ impl Render for HealthStudioPane {
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|this, _, _, cx| {
-                            this.loading = true;
+                            let req_gen = this.begin_loading(cx);
                             let on_refresh = this.callbacks.on_refresh.clone();
-                            on_refresh(this.window_days);
-                            cx.notify();
+                            on_refresh(this.window_days, req_gen);
                         }),
                     )
                     .child(icon_svg(IconName::Refresh, 13.0, rgb(palette.fg2).into()))
@@ -1947,6 +2021,28 @@ mod tests {
         let msg = translate_error_ko("owner_approval_required: desktop owner required");
         assert!(!msg.contains("owner_approval_required"));
         assert!(msg.contains("데스크톱 소유자"));
+
+        for (raw, expected_substr) in [
+            ("invalid_git_ref", "Git 참조"),
+            ("plan_not_found", "찾을 수 없습니다"),
+            ("secret_redaction_failed", "민감 정보 보호"),
+            ("payload_too_large", "입력 크기"),
+            ("http error 401: unauthorized", "인증 세션"),
+            ("http error 403: forbidden", "권한"),
+        ] {
+            let translated = translate_error_ko(raw);
+            assert!(
+                translated.contains(expected_substr),
+                "expected '{expected_substr}' in '{translated}' for '{raw}'"
+            );
+            assert!(!translated.contains(raw));
+        }
+
+        assert_eq!(surface_id(ReproSurfaceDto::Web), "web");
+        assert_eq!(surface_id(ReproSurfaceDto::Gpui), "gpui");
+        assert_eq!(surface_id(ReproSurfaceDto::Api), "api");
+        assert_eq!(surface_id(ReproSurfaceDto::Ios), "ios");
+        assert_eq!(surface_id(ReproSurfaceDto::Android), "android");
     }
 
     #[test]
