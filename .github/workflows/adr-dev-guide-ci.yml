@@ -47,10 +47,11 @@ jobs:
           node-version: "24"
 
       - name: Install app dependencies for boundary lints and provider twins
+        working-directory: app
         run: |
           corepack enable
-          pnpm --dir app install --frozen-lockfile
-          pnpm --dir app --filter @codeden/providers build
+          pnpm install --frozen-lockfile
+          pnpm --filter @codeden/providers build
 
       - name: Run 8-stage ADR Development Guide CI gate
         env:
