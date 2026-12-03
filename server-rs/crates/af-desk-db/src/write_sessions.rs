@@ -43,11 +43,7 @@ pub fn resolve_session_cwd_from_project(
     if let Some(proj) = project_path.map(str::trim).filter(|s| !s.is_empty()) {
         return proj.to_string();
     }
-    if trimmed_cwd.is_empty() {
-        ".".to_string()
-    } else {
-        trimmed_cwd.to_string()
-    }
+    ".".to_string()
 }
 
 /// Normalizes a session provider ID or alias (`claude-code` -> `claude`, `antigravity` -> `agy`) when valid.
@@ -621,7 +617,7 @@ pub(crate) fn create_session_on_conn(
     ) {
         (true, Some(pid)) => tx
             .query_row(
-                "SELECT path FROM projects WHERE id = ?1",
+                "SELECT path FROM projects WHERE id = ?1 AND archived_at IS NULL",
                 params![pid],
                 |r| r.get::<_, String>(0),
             )

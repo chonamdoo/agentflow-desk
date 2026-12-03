@@ -56,6 +56,73 @@ pub fn matches_claude_session_not_found_signature(
     })
 }
 
+/// Returns `true` when Claude CLI output indicates `--permission-mode auto` is unsupported or blocked by CLI version, plan, model, or org policy.
+pub fn claude_rejected_auto_permission_mode(stdout: &str, stderr: &str) -> bool {
+    let combined = format!("{stdout}\n{stderr}").to_ascii_lowercase();
+    let mentions_auto_mode = (combined.contains("permission-mode")
+        || combined.contains("permission mode")
+        || combined.contains("auto mode")
+        || combined.contains("auto-mode"))
+        && combined.contains("auto");
+    if !mentions_auto_mode {
+        return false;
+    }
+    [
+        "invalid choice",
+        "allowed choices",
+        "not supported",
+        "unsupported",
+        "not available",
+        "unavailable",
+        "cannot use auto",
+        "disabled by",
+        "not enabled",
+        "requires ",
+        "unknown option",
+    ]
+    .iter()
+    .any(|needle| combined.contains(needle))
+}
+
+/// Rewrites a one-shot Claude `TurnTransport` from `--permission-mode auto` to `--permission-mode acceptEdits` for single-retry fallback.
+pub fn transport_with_claude_accept_edits_fallback(
+    transport: &TurnTransport,
+) -> Option<TurnTransport> {
+    let TurnTransport::OneShotCli {
+        spawn,
+        dialect,
+        startup_timeout,
+    } = transport
+    else {
+        return None;
+    };
+    let mut args = spawn.args.clone();
+    let mut replaced = false;
+    let mut idx = 0;
+    while idx < args.len() {
+        if args[idx] == "--permission-mode" && idx + 1 < args.len() && args[idx + 1] == "auto" {
+            args[idx + 1] = "acceptEdits".to_string();
+            replaced = true;
+            idx += 2;
+        } else if args[idx] == "--permission-mode=auto" {
+            args[idx] = "--permission-mode=acceptEdits".to_string();
+            replaced = true;
+            idx += 1;
+        } else {
+            idx += 1;
+        }
+    }
+    replaced.then(|| TurnTransport::OneShotCli {
+        spawn: ProcessSpec {
+            args,
+            env: spawn.env.clone(),
+            env_remove: spawn.env_remove.clone(),
+        },
+        dialect: *dialect,
+        startup_timeout: *startup_timeout,
+    })
+}
+
 /// Adapter implementation for the `claude` (Claude Code) provider CLI.
 pub struct ClaudeAdapter;
 

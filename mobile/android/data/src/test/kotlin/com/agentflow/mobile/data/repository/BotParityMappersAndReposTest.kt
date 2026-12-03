@@ -10,6 +10,7 @@ import com.agentflow.mobile.core.network.dto.BotCapabilityDto
 import com.agentflow.mobile.core.network.dto.BotDetailResponseDto
 import com.agentflow.mobile.core.network.dto.BotDto
 import com.agentflow.mobile.core.network.dto.BotRoutineDto
+import com.agentflow.mobile.core.network.dto.BotRoutineMetaDto
 import com.agentflow.mobile.core.network.dto.BotTemplateCategoryDto
 import com.agentflow.mobile.core.network.dto.BotTemplateListingDto
 import com.agentflow.mobile.core.network.dto.BotTemplatesResponseDto
@@ -321,7 +322,7 @@ class BotParityMappersAndReposTest {
                 state = "enabled",
                 paused = true,
                 watchDisabled = false,
-                meta = com.agentflow.mobile.core.network.dto.BotRoutineMetaDto(
+                meta = BotRoutineMetaDto(
                     name = "매일 QA 점검",
                     scheduleExpr = "0 9 * * *",
                     scheduleKind = "cron",
@@ -349,7 +350,7 @@ class BotParityMappersAndReposTest {
                         state = if (request.paused) "paused" else "enabled",
                         paused = request.paused,
                         watchDisabled = request.paused,
-                        meta = com.agentflow.mobile.core.network.dto.BotRoutineMetaDto(
+                        meta = BotRoutineMetaDto(
                             name = "매일 QA 점검",
                             scheduleExpr = "0 9 * * *",
                             scheduleKind = "cron",

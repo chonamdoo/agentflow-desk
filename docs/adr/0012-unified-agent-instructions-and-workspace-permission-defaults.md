@@ -96,6 +96,7 @@ scope: agentflow-desk (server-rs/crates/af-desk-server, experiments/desk-gpui)
 - `ReadOnlyExplorer`와 무인 비-`full` 세션은 `WorkspaceAutoEdit`나 `FullBypass`로 승격되지 않는다.
 - `agy_acp.rs`의 비활성 턴·세션 불일치·취소 중 권한 요청 거절 가드는 어떤 권한 정책에서도 비활성화되지 않는다.
 - `FullBypass`는 명시적으로 `autonomy == "full"`이 지정된 경우에만 활성화된다.
+- **2026-12 개정 (Claude 헤드리스 `WorkspaceAutoEdit` 정합화):** Rust 원샷 헤드리스(`claude -p`) 경로는 레거시 TS SDK의 대화형 `canUseTool` 콜백이 없어 `--permission-mode acceptEdits`에서 모든 `Bash`(빌드·테스트·QA·`git`) 호출이 무조건 거부됐다. `WorkspaceAutoEdit`(`autonomy = "auto"`)의 Claude 매핑을 공식 분류기 기반 `--permission-mode auto`로 전환해 Codex(`workspace-write` + `approval_policy="never"`)와 워크스페이스 내 실행 동등성을 확보하고, CLI 버전·플랜·정책으로 `auto` 모드가 거부되면 1회 `--permission-mode acceptEdits`로 안전 폴백한다. `ReadOnly`·`UnattendedReject`·`Supervised`·`FullBypass` 및 봇·룸 격리 경계는 변경하지 않으며, 프로젝트 세션의 `cwd = "."`는 반드시 활성 `project.path`로 해석(실패 시 fail-closed 거절)해 서버 프로세스 디렉터리 실행을 원천 차단한다.
 
 ---
 

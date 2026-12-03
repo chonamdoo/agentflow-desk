@@ -2389,39 +2389,48 @@ pub(crate) async fn resolve_agy_env_for_session(
 pub(crate) async fn resolve_effective_session_cwd(
     db: &Arc<DeskDb>,
     session: &SessionRecord,
-) -> String {
+) -> Result<String, (&'static str, String)> {
     let has_worktree = session
         .worktree_path
         .as_deref()
         .map(str::trim)
         .is_some_and(|s| !s.is_empty());
     if has_worktree || !is_placeholder_session_cwd(&session.cwd) {
-        return resolve_session_cwd_from_project(
+        return Ok(resolve_session_cwd_from_project(
             session.worktree_path.as_deref(),
             &session.cwd,
             None,
-        );
+        ));
     }
-    let project_path = match session
+    let Some(pid) = session
         .project_id
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-    {
-        Some(pid) => {
-            let pid = pid.to_string();
-            run_db(db, move |d| d.get_project(&pid))
-                .await
-                .ok()
-                .map(|p| p.path)
-        }
-        None => None,
+        .map(ToString::to_string)
+    else {
+        return Ok(".".to_string());
     };
-    resolve_session_cwd_from_project(
+    let pid_lookup = pid.clone();
+    let project = run_db(db, move |d| d.get_project(&pid_lookup))
+        .await
+        .map_err(|_| {
+            (
+                "invalid_session_cwd",
+                format!("Cannot resolve workspace directory for project {pid}"),
+            )
+        })?;
+    if project.archived_at.is_some() || is_placeholder_session_cwd(&project.path) {
+        return Err((
+            "invalid_session_cwd",
+            format!("Project {pid} has no active workspace directory"),
+        ));
+    }
+    Ok(resolve_session_cwd_from_project(
         session.worktree_path.as_deref(),
         &session.cwd,
-        project_path.as_deref(),
-    )
+        Some(&project.path),
+    ))
 }
 
 async fn resolve_session_project_metadata(
@@ -2697,18 +2706,10 @@ pub async fn prepare_session_turn_context(
     let base_instructions = if inst_policy.channel.resolves_role_context(has_resume) {
         let (role_prompt, project_dir) = match role_lower.as_str() {
             "pm" => {
-                let prompt_cwd = if is_placeholder_session_cwd(cwd) {
-                    workspace_dir
-                        .as_deref()
-                        .and_then(|p| p.to_str())
-                        .unwrap_or(cwd)
-                } else {
-                    cwd
-                };
                 let role = build_role_system_prompt(&RolePromptContext {
                     role: "pm",
                     project_name: project_name.as_deref(),
-                    cwd: prompt_cwd,
+                    cwd,
                 });
                 (role, workspace_dir.clone())
             }
@@ -3338,7 +3339,11 @@ async fn run_session_bot_handoff(
     let thread_id = turn.thread_id.to_string();
     let turn_id = turn.turn_id.to_string();
     let parent_invocation_id = turn.invocation_id.to_string();
-    let cwd = PathBuf::from(resolve_effective_session_cwd(&runtime.db, turn.session).await);
+    let cwd = PathBuf::from(
+        resolve_effective_session_cwd(&runtime.db, turn.session)
+            .await
+            .map_err(|(code, message)| CliTurnError::new(code, message))?,
+    );
     let body = json!({
         "content": task,
         "clientMessageId": format!("session-{}-{}", turn.session.id, turn.turn_id),
@@ -3927,7 +3932,18 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
             }
         };
 
-        let preferred_cwd = resolve_effective_session_cwd(&db, &session).await;
+        let preferred_cwd = match resolve_effective_session_cwd(&db, &session).await {
+            Ok(cwd) => cwd,
+            Err((code, message)) => {
+                let session_lock = state.session_lock(&session.id);
+                let _session_guard = session_lock.lock().await;
+                if !finish_active_turn_handle(&state, &session.id, &turn_id, &mut cancel_rx) {
+                    fail_turn_and_notify(&db, &realtime, &turn, code, &message, None, None).await;
+                    drain_next_queued_turn(&db, &state, &realtime, &data_dir, &session.id).await;
+                }
+                return;
+            }
+        };
         let cli = match ProviderCli::resolve(&state, provider, &data_dir, Path::new(&preferred_cwd))
         {
             Ok(cli) => cli,
@@ -4139,7 +4155,7 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
         let mut acp_cancel_tx = Some(acp_cancel_tx);
         let cancel_timeout = cancel_timeout_duration();
         let turn_started_at_ms = chrono::Utc::now().timestamp_millis();
-        let maybe_outcome = {
+        let mut maybe_outcome = {
             let handles = TurnHandles {
                 provider_label: provider.id(),
                 heartbeat_interval,
@@ -4175,6 +4191,50 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
                 result = &mut cli_fut => Some(result),
             }
         };
+        if provider == SupportedProvider::Claude
+            && permission.policy() == TurnPermissionPolicy::WorkspaceAutoEdit
+            && let Some(Err(ref err)) = maybe_outcome
+            && crate::providers::claude::claude_rejected_auto_permission_mode("", &err.message)
+            && let Some(fallback_transport) =
+                crate::providers::claude::transport_with_claude_accept_edits_fallback(&transport)
+        {
+            let fallback_handles = TurnHandles {
+                provider_label: provider.id(),
+                heartbeat_interval,
+                usage_sink: Some(Arc::clone(&usage_sink)),
+                file_sink: Some(Arc::clone(&file_sink)),
+                activity_sink: Some(Arc::clone(&activity_sink)),
+                cancel_rx: None,
+            };
+            let activity_for_fallback = Arc::clone(&activity_sink);
+            let mut fallback_fut = std::pin::pin!(run_turn(
+                &cli,
+                &fallback_transport,
+                fallback_handles,
+                |signal| {
+                    let active_label = activity_for_fallback.lock().ok().and_then(|g| g.clone());
+                    emit_turn_progress(
+                        &realtime,
+                        &session.id,
+                        &turn_id,
+                        active_label
+                            .as_deref()
+                            .unwrap_or(NORMAL_TURN_PROGRESS_LABEL),
+                        Some("running"),
+                        signal,
+                        Some(&trace),
+                    );
+                }
+            ));
+            maybe_outcome = tokio::select! {
+                biased;
+                _ = &mut cancel_rx => {
+                    let _ = tokio::time::timeout(cancel_timeout, &mut fallback_fut).await;
+                    None
+                }
+                result = &mut fallback_fut => Some(result),
+            };
+        }
         let files = std::mem::take(&mut *file_sink.lock().expect("file evidence")).finish(false);
         let Some(outcome) = maybe_outcome else {
             drop(slot_guard);

@@ -1162,7 +1162,7 @@ printf '{"type":"result","subtype":"success","session_id":"cli-auto-cwd-1","resu
 
     db.with_conn(|conn| {
         conn.execute(
-            "UPDATE sessions SET cwd = '.', autonomy = 'supervised', start_meta = NULL WHERE id = ?1",
+            "UPDATE sessions SET cwd = '.', autonomy = 'auto', start_meta = NULL WHERE id = ?1",
             params![session.id],
         )?;
         Ok(())
@@ -1234,5 +1234,266 @@ printf '{"type":"result","subtype":"success","session_id":"cli-auto-cwd-1","resu
     assert!(
         files_json.contains("qa-marker.txt"),
         "session files API must list project.path for legacy cwd='.' session, got: {files_json}"
+    );
+}
+
+#[tokio::test]
+async fn explicit_supervised_session_omits_auto_permission_mode_flags() {
+    let script = r#"#!/bin/sh
+for arg in "$@"; do
+  printf 'ARG=%s\n' "$arg" >> "__CALLS_LOG__"
+done
+printf '{"type":"system","subtype":"init","session_id":"cli-sup-1"}\n'
+printf '{"type":"assistant","message":{"id":"msg_sup_1","content":[{"type":"text","text":"supervised ok"}],"usage":{"input_tokens":50,"output_tokens":20,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}}}\n'
+printf '{"type":"result","subtype":"success","session_id":"cli-sup-1","result":"supervised ok"}\n'
+"#;
+
+    let harness = TestHarness::start("explicit-supervised", script).await;
+    let db = harness.open_db();
+    let (project, _) = db
+        .create_project(&json!({
+            "name": "sup-proj",
+            "path": harness.repo_dir.display().to_string(),
+        }))
+        .expect("create project");
+    let (session, _) = db
+        .create_session(&json!({
+            "projectId": project.id,
+            "role": "pm",
+            "provider": "claude",
+            "autonomy": "supervised",
+            "cwd": harness.repo_dir.display().to_string(),
+        }))
+        .expect("create explicit supervised session");
+
+    let (status, _) = harness
+        .req(
+            Method::POST,
+            &format!("/api/sessions/{}/messages", session.id),
+            Some(json!({ "text": "check supervised boundary" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let detail = harness.wait_idle(&session.id, 1).await;
+    assert_eq!(detail["turns"][0]["status"].as_str(), Some("completed"));
+
+    let logged = fs::read_to_string(&harness.calls_log).expect("read calls log");
+    let args: Vec<&str> = logged
+        .lines()
+        .filter_map(|line| line.strip_prefix("ARG="))
+        .collect();
+    assert!(
+        !args.iter().any(|a| *a == "--permission-mode" || *a == "--dangerously-skip-permissions"),
+        "explicit supervised session must never receive --permission-mode or bypass flags: {args:?}"
+    );
+}
+
+#[tokio::test]
+async fn dot_cwd_session_with_missing_or_archived_project_fails_closed() {
+    let script = r#"#!/bin/sh
+echo "SHOULD_NOT_SPAWN" >> "__CALLS_LOG__"
+exit 0
+"#;
+    let harness = TestHarness::start("dot-cwd-fail-closed", script).await;
+    let db = harness.open_db();
+    let (project, _) = db
+        .create_project(&json!({
+            "name": "archived-proj",
+            "path": harness.repo_dir.display().to_string(),
+        }))
+        .expect("create project");
+    let (session, _) = db
+        .create_session(&json!({
+            "projectId": project.id,
+            "role": "pm",
+            "provider": "claude",
+            "cwd": ".",
+        }))
+        .expect("create session");
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE sessions SET cwd = '.' WHERE id = ?1",
+            params![session.id],
+        )?;
+        conn.execute(
+            "UPDATE projects SET archived_at = '2026-12-03T00:00:00Z' WHERE id = ?1",
+            params![project.id],
+        )?;
+        Ok(())
+    })
+    .expect("archive project and force dot cwd");
+
+    let (files_status, files_body) = harness
+        .req(
+            Method::GET,
+            &format!("/api/sessions/{}/files", session.id),
+            None,
+        )
+        .await;
+    assert_eq!(files_status, StatusCode::NOT_FOUND, "{files_body}");
+    assert_eq!(
+        files_body["error"]["code"].as_str(),
+        Some("invalid_session_cwd"),
+        "{files_body}"
+    );
+
+    let (post_status, _) = harness
+        .req(
+            Method::POST,
+            &format!("/api/sessions/{}/messages", session.id),
+            Some(json!({ "text": "must fail closed" })),
+        )
+        .await;
+    assert_eq!(post_status, StatusCode::OK);
+    let detail = harness.wait_idle(&session.id, 1).await;
+    assert_eq!(detail["turns"][0]["status"].as_str(), Some("failed"));
+    assert_eq!(
+        detail["turns"][0]["error"]["code"].as_str(),
+        Some("invalid_session_cwd"),
+        "{detail}"
+    );
+    assert!(
+        !harness.calls_log.exists(),
+        "fail-closed cwd must never spawn provider CLI in server directory"
+    );
+}
+
+#[tokio::test]
+async fn claude_auto_mode_rejection_falls_back_once_to_accept_edits() {
+    let script = r#"#!/bin/sh
+mode=""
+prev=""
+for arg in "$@"; do
+  if [ "$prev" = "--permission-mode" ]; then
+    mode="$arg"
+  fi
+  prev="$arg"
+done
+echo "MODE=$mode" >> "__CALLS_LOG__"
+if [ "$mode" = "auto" ]; then
+  echo "error: option '--permission-mode <mode>' argument 'auto' is invalid choice. Allowed choices are acceptEdits, bypassPermissions, dontAsk, plan." >&2
+  exit 1
+fi
+printf '{"type":"system","subtype":"init","session_id":"cli-fb-1"}\n'
+printf '{"type":"assistant","message":{"id":"msg_fb_1","content":[{"type":"text","text":"fallback acceptEdits ok"}],"usage":{"input_tokens":60,"output_tokens":20,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}}}\n'
+printf '{"type":"result","subtype":"success","session_id":"cli-fb-1","result":"fallback acceptEdits ok"}\n'
+"#;
+
+    let harness = TestHarness::start("claude-auto-fallback", script).await;
+    let db = harness.open_db();
+    let (project, _) = db
+        .create_project(&json!({
+            "name": "fb-proj",
+            "path": harness.repo_dir.display().to_string(),
+        }))
+        .expect("create project");
+    let (session, _) = db
+        .create_session(&json!({
+            "projectId": project.id,
+            "role": "pm",
+            "provider": "claude",
+            "cwd": harness.repo_dir.display().to_string(),
+        }))
+        .expect("create session");
+
+    let (status, _) = harness
+        .req(
+            Method::POST,
+            &format!("/api/sessions/{}/messages", session.id),
+            Some(json!({ "text": "test fallback" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let detail = harness.wait_idle(&session.id, 1).await;
+    assert_eq!(detail["turns"][0]["status"].as_str(), Some("completed"));
+
+    let logged = fs::read_to_string(&harness.calls_log).expect("read calls log");
+    let modes: Vec<&str> = logged
+        .lines()
+        .filter_map(|line| line.strip_prefix("MODE="))
+        .collect();
+    assert_eq!(
+        modes,
+        vec!["auto", "acceptEdits"],
+        "must try auto first then fall back once to acceptEdits"
+    );
+}
+
+#[tokio::test]
+async fn bot_routine_crud_exposes_canonical_fields_and_emits_realtime_events() {
+    let script = "#!/bin/sh\nexit 0\n";
+    let harness = TestHarness::start("routine-crud-sync", script).await;
+    let (bot_status, bot_body) = harness
+        .req(
+            Method::POST,
+            "/api/bots",
+            Some(json!({
+                "slug": "routine-test-bot",
+                "displayName": "루틴 테스트 봇",
+                "role": "스케줄 동기화 검증",
+                "provider": "claude"
+            })),
+        )
+        .await;
+    assert_eq!(bot_status, StatusCode::CREATED, "{bot_body}");
+    let bot_id = bot_body["bot"]["botId"].as_str().expect("botId").to_string();
+
+    let (create_status, created) = harness
+        .req(
+            Method::POST,
+            &format!("/api/bots/{bot_id}/routines"),
+            Some(json!({
+                "name": "매일 아침 QA",
+                "scheduleKind": "cron",
+                "scheduleExpr": "0 9 * * *",
+                "timezone": "Asia/Seoul",
+                "promptMd": "QA 점검",
+                "paused": false
+            })),
+        )
+        .await;
+    assert_eq!(create_status, StatusCode::CREATED, "{created}");
+    let routine_id = created["routineId"].as_str().expect("routineId").to_string();
+    assert_eq!(created["routine"]["title"].as_str(), Some("매일 아침 QA"));
+    assert_eq!(created["routine"]["cron"].as_str(), Some("0 9 * * *"));
+    assert_eq!(created["routine"]["scheduleMode"].as_str(), Some("cron"));
+
+    let (patch_status, patched) = harness
+        .req(
+            Method::PATCH,
+            &format!("/api/bots/{bot_id}/routines/{routine_id}"),
+            Some(json!({ "paused": true })),
+        )
+        .await;
+    assert_eq!(patch_status, StatusCode::OK, "{patched}");
+    assert_eq!(patched["routineId"].as_str(), Some(routine_id.as_str()));
+    assert_eq!(patched["botId"].as_str(), Some(bot_id.as_str()));
+    assert_eq!(patched["paused"].as_bool(), Some(true));
+    assert_eq!(patched["state"].as_str(), Some("paused"));
+    assert_eq!(patched["routine"]["title"].as_str(), Some("매일 아침 QA"));
+    assert_eq!(patched["routine"]["cron"].as_str(), Some("0 9 * * *"));
+
+    let (del_status, _) = harness
+        .req(
+            Method::DELETE,
+            &format!("/api/bots/{bot_id}/routines/{routine_id}"),
+            None,
+        )
+        .await;
+    assert_eq!(del_status, StatusCode::OK);
+
+    let db = harness.open_db();
+    let schedule_events: i64 = db
+        .with_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT COUNT(*) FROM events WHERE type = 'schedule.updated'",
+                [],
+                |r| r.get(0),
+            )?)
+        })
+        .expect("count schedule.updated events");
+    assert!(
+        schedule_events >= 3,
+        "routine create/patch/delete must append and broadcast schedule.updated events, got {schedule_events}"
     );
 }
