@@ -633,4 +633,83 @@ class BotLivePhaseAndFilterViewModelTest {
         runCurrent()
         assertEquals(2, loadCalls)
     }
+
+    @Test
+    fun fallbackPollingBacksOffSilentlyOnTransientFailureAndSendFailurePreservesConcurrentDraft() = runTest(mainDispatcher) {
+        val bot = sampleBot("bot-backoff")
+        val convId = "conv-backoff"
+        val signals = MutableSharedFlow<AgUiStreamSignal>(extraBufferCapacity = 32)
+        val events = MutableSharedFlow<DeskRealtimeEvent>(extraBufferCapacity = 32)
+        val sendFailureGate = CompletableDeferred<Result<BotChatSendResult>>()
+        val pendingReply = BotChatMessage(
+            messageId = "a-bo",
+            conversationId = convId,
+            seq = 2,
+            role = BotChatRole.ASSISTANT,
+            content = "생각 중...",
+            contentRevision = 0L,
+            phase = BotMessagePhase.PENDING,
+            isFinal = false,
+        )
+        val doneReply = pendingReply.copy(
+            content = "백오프 후 복구된 완료 응답",
+            contentRevision = 1L,
+            phase = BotMessagePhase.DONE,
+            isFinal = true,
+        )
+        var loadCalls = 0
+        val repo = object : BotChatRepository {
+            override suspend fun loadModels(botId: String) = Result.success(emptyList<ChatModelOption>())
+            override suspend fun loadMessages(botId: String, conversationId: String?): Result<BotChatThread> {
+                loadCalls++
+                return when (loadCalls) {
+                    1 -> Result.success(BotChatThread(conversationId = convId, messages = listOf(pendingReply)))
+                    2 -> Result.failure(IllegalStateException("일시적인 네트워크 끊김"))
+                    else -> Result.success(BotChatThread(conversationId = convId, messages = listOf(doneReply)))
+                }
+            }
+            override suspend fun sendMessage(
+                botId: String,
+                prompt: String,
+                conversationId: String?,
+                selection: ChatModelOption?,
+            ): Result<BotChatSendResult> = sendFailureGate.await()
+            override suspend fun loadMcpInstalls() = Result.success(emptyList<com.agentflow.mobile.core.model.McpInstallSummary>())
+            override suspend fun loadMcpPreview(projectId: String?, botId: String?) =
+                Result.success(emptyList<com.agentflow.mobile.core.model.McpPreviewServer>())
+            override suspend fun toggleBotMcpInstall(installId: String, botId: String, enabled: Boolean) =
+                Result.failure<com.agentflow.mobile.core.model.McpInstallSummary>(UnsupportedOperationException())
+        }
+
+        val vm = createViewModel(repo, signals, events)
+        vm.attach(bot)
+        runCurrent()
+        assertEquals(1, loadCalls)
+
+        advanceTimeBy(2_500L)
+        runCurrent()
+        assertEquals(2, loadCalls)
+        assertEquals(null, vm.state.value.historyError)
+
+        advanceTimeBy(2_500L)
+        runCurrent()
+        assertEquals(2, loadCalls)
+
+        advanceTimeBy(2_500L)
+        runCurrent()
+        assertEquals(3, loadCalls)
+        assertEquals(BotMessagePhase.DONE, vm.state.value.chatMessages.single().phase)
+        assertEquals("백오프 후 복구된 완료 응답", vm.state.value.chatMessages.single().content)
+
+        vm.editChatInput("실패할 메시지")
+        vm.sendChatMessage(bot.botId)
+        runCurrent()
+        vm.editChatInput("실패 중 새로 적은 초안")
+        runCurrent()
+        sendFailureGate.complete(Result.failure(IllegalStateException("전송 오류")))
+        runCurrent()
+        assertFalse(vm.composerState.value.isSending)
+        assertEquals("실패 중 새로 적은 초안", vm.composerState.value.input)
+        assertEquals("전송 오류", vm.composerState.value.errorMessage)
+    }
 }

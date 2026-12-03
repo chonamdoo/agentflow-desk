@@ -350,6 +350,7 @@ class DeskRealtimeClient(
         val hasCompletedHandshake = AtomicBoolean(false)
         while (currentCoroutineContext().isActive) {
             val closedSignal = Channel<Unit>(Channel.CONFLATED)
+            val socketClosed = AtomicBoolean(false)
             val requestBuilder = Request.Builder().url(wsUrl)
             if (!bearerToken.isNullOrBlank()) {
                 requestBuilder.header("Authorization", "Bearer $bearerToken")
@@ -359,10 +360,12 @@ class DeskRealtimeClient(
                 requestBuilder.build(),
                 object : WebSocketListener() {
                     override fun onOpen(webSocket: WebSocket, response: Response) {
+                        if (socketClosed.get()) return
                         attempt.set(0)
                     }
 
                     override fun onMessage(webSocket: WebSocket, text: String) {
+                        if (socketClosed.get()) return
                         val helloSeq = DeskRealtimeEventParser.parseHelloSeq(text)
                         if (helloSeq != null) {
                             val previousSeq = lastSeenSeq.get()
@@ -407,15 +410,21 @@ class DeskRealtimeClient(
 
                     override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
                         webSocket.close(code, reason)
-                        closedSignal.trySend(Unit)
+                        if (socketClosed.compareAndSet(false, true)) {
+                            closedSignal.trySend(Unit)
+                        }
                     }
 
                     override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
-                        closedSignal.trySend(Unit)
+                        if (socketClosed.compareAndSet(false, true)) {
+                            closedSignal.trySend(Unit)
+                        }
                     }
 
                     override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                        closedSignal.trySend(Unit)
+                        if (socketClosed.compareAndSet(false, true)) {
+                            closedSignal.trySend(Unit)
+                        }
                     }
                 },
             )
@@ -423,6 +432,7 @@ class DeskRealtimeClient(
             try {
                 closedSignal.receive()
             } finally {
+                socketClosed.set(true)
                 socket.cancel()
             }
 

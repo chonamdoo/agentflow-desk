@@ -670,11 +670,18 @@ class BotLiveViewModel @Inject constructor(
         )
     }
 
+    private enum class HistoryLoadOutcome {
+        APPLIED,
+        SUPERSEDED,
+        FAILED,
+    }
+
     private suspend fun loadHistory(
         botId: String,
         conversationId: String? = null,
         pendingBatch: Map<String, PendingReplyRefresh> = emptyMap(),
-    ): Boolean {
+        suppressFailureUi: Boolean = false,
+    ): HistoryLoadOutcome {
         val generation = botGeneration
         val requestHistoryGeneration = ++loadHistoryGeneration
         val activeConvAtStart = mutableState.value.conversationId?.trim()?.takeIf { it.isNotEmpty() }
@@ -686,8 +693,8 @@ class BotLiveViewModel @Inject constructor(
         if (generation != botGeneration ||
             requestHistoryGeneration != loadHistoryGeneration ||
             mutableState.value.bot?.botId != botId
-        ) return false
-        var applied = false
+        ) return HistoryLoadOutcome.SUPERSEDED
+        var outcome = HistoryLoadOutcome.FAILED
         result.onSuccess { thread ->
             val targetConvId = resolveBotHistoryTarget(
                 activeBotId = mutableState.value.bot?.botId,
@@ -731,15 +738,17 @@ class BotLiveViewModel @Inject constructor(
                     request = requestBinding,
                 ),
             ).state
-            applied = true
+            outcome = HistoryLoadOutcome.APPLIED
             syncPendingReplyPolling(botId)
         }.onFailure { error ->
-            mutableState.value = BotLiveReducer.reduce(
-                mutableState.value,
-                BotLiveUiIntent.HistoryFailed(error.message ?: "대화 기록을 불러오지 못했습니다"),
-            ).state
+            if (!suppressFailureUi || mutableState.value.chatMessages.isEmpty()) {
+                mutableState.value = BotLiveReducer.reduce(
+                    mutableState.value,
+                    BotLiveUiIntent.HistoryFailed(error.message ?: "대화 기록을 불러오지 못했습니다"),
+                ).state
+            }
         }
-        return applied
+        return outcome
     }
 
     private fun hasPendingAssistantReply(state: BotLiveUiState): Boolean =
@@ -763,7 +772,12 @@ class BotLiveViewModel @Inject constructor(
         val generation = botGeneration
         lateinit var launchedJob: Job
         launchedJob = viewModelScope.launch {
-            var expectPending = forceStart
+            var expectPendingPollsRemaining = if (forceStart && !hasPendingAssistantReply(mutableState.value)) {
+                FALLBACK_EXPECT_PENDING_POLLS
+            } else {
+                0
+            }
+            var consecutiveFailures = 0
             var polls = 0
             try {
                 while (isActive &&
@@ -772,20 +786,37 @@ class BotLiveViewModel @Inject constructor(
                     mutableState.value.bot?.botId == botId &&
                     polls < MAX_ACTIVE_REPLY_POLLS
                 ) {
-                    if (!expectPending && !hasPendingAssistantReply(mutableState.value)) break
-                    delay(ACTIVE_REPLY_POLL_INTERVAL_MS)
+                    val keepPolling = expectPendingPollsRemaining > 0 || hasPendingAssistantReply(mutableState.value)
+                    if (!keepPolling) break
+                    val delayMs = (ACTIVE_REPLY_POLL_INTERVAL_MS shl consecutiveFailures.coerceAtMost(3))
+                        .coerceAtMost(MAX_ACTIVE_REPLY_POLL_INTERVAL_MS)
+                    delay(delayMs)
                     if (!isActive ||
                         !isThreadVisible ||
                         generation != botGeneration ||
                         mutableState.value.bot?.botId != botId
                     ) break
-                    if (!expectPending && !hasPendingAssistantReply(mutableState.value)) break
+                    if (expectPendingPollsRemaining <= 0 && !hasPendingAssistantReply(mutableState.value)) break
                     polls += 1
                     val currentConvId = mutableState.value.conversationId?.trim()?.takeIf { it.isNotEmpty() }
-                    val succeeded = loadHistory(botId, currentConvId)
-                    if (succeeded) {
-                        expectPending = false
-                        if (!hasPendingAssistantReply(mutableState.value)) break
+                    when (loadHistory(botId, currentConvId, suppressFailureUi = true)) {
+                        HistoryLoadOutcome.APPLIED -> {
+                            consecutiveFailures = 0
+                            if (hasPendingAssistantReply(mutableState.value)) {
+                                expectPendingPollsRemaining = 0
+                            } else if (expectPendingPollsRemaining > 0) {
+                                expectPendingPollsRemaining -= 1
+                            }
+                            if (expectPendingPollsRemaining <= 0 && !hasPendingAssistantReply(mutableState.value)) {
+                                break
+                            }
+                        }
+                        HistoryLoadOutcome.SUPERSEDED -> {
+                            consecutiveFailures = 0
+                        }
+                        HistoryLoadOutcome.FAILED -> {
+                            consecutiveFailures += 1
+                        }
                     }
                 }
             } finally {
@@ -823,19 +854,37 @@ class BotLiveViewModel @Inject constructor(
                 val batch = pendingReplies
                     .filterValues { it.conversationId == conversationId }
                     .toMap()
-                val loaded = loadHistory(botId, conversationId, batch)
+                val outcome = loadHistory(botId, conversationId, batch)
                 if (generation != botGeneration) break
-                if (!loaded) {
-                    syncPendingReplyPolling(botId, forceStart = true)
-                    break
-                }
-                for ((id, requested) in batch) {
-                    val latestPending = pendingReplies[id]
-                    if (latestPending != null &&
-                        latestPending.contentRevision == requested.contentRevision &&
-                        latestPending.phase == requested.phase
-                    ) {
-                        pendingReplies.remove(id)
+                when (outcome) {
+                    HistoryLoadOutcome.APPLIED -> {
+                        for ((id, requested) in batch) {
+                            val latestPending = pendingReplies[id]
+                            if (latestPending != null &&
+                                latestPending.contentRevision == requested.contentRevision &&
+                                latestPending.phase == requested.phase
+                            ) {
+                                pendingReplies.remove(id)
+                            }
+                        }
+                    }
+                    HistoryLoadOutcome.SUPERSEDED -> {
+                        for ((id, requested) in batch) {
+                            if (isAlreadyRefreshed(id, requested.contentRevision, requested.phase)) {
+                                val latestPending = pendingReplies[id]
+                                if (latestPending != null &&
+                                    latestPending.contentRevision == requested.contentRevision &&
+                                    latestPending.phase == requested.phase
+                                ) {
+                                    pendingReplies.remove(id)
+                                }
+                            }
+                        }
+                        break
+                    }
+                    HistoryLoadOutcome.FAILED -> {
+                        syncPendingReplyPolling(botId, forceStart = true)
+                        break
                     }
                 }
             }
@@ -1240,7 +1289,9 @@ class BotLiveViewModel @Inject constructor(
 
     private companion object {
         const val ACTIVE_REPLY_POLL_INTERVAL_MS = 2_500L
+        const val MAX_ACTIVE_REPLY_POLL_INTERVAL_MS = 15_000L
         const val MAX_ACTIVE_REPLY_POLLS = 240
+        const val FALLBACK_EXPECT_PENDING_POLLS = 6
     }
 
     private object NoOpDeskRealtimeRepository : DeskRealtimeRepository {
