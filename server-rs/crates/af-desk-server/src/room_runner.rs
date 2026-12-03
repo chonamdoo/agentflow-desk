@@ -1191,6 +1191,13 @@ async fn run_room_cli_pass(
         env: params.agy_env.cloned().unwrap_or_default(),
         env_remove: Vec::new(),
     };
+    let readonly_mcp_session = crate::readonly_brief_mcp::maybe_start_readonly_brief_mcp_for_bot(
+        Arc::clone(&params.runtime.db),
+        params.runtime.data_dir.clone(),
+        params.bot_id,
+        params.provider,
+    )
+    .await;
     let transport = params.provider.launch(&TurnRequest {
         prompt: params.prompt,
         resume_token: None,
@@ -1202,6 +1209,9 @@ async fn run_room_cli_pass(
         isolation: IsolationScope::Bot,
         account_env: &account_env,
         routing: params.routing.cloned(),
+        readonly_mcp: readonly_mcp_session
+            .as_ref()
+            .map(|session| session.attachment.clone()),
     });
     let is_acp = transport.is_acp();
     let provider_id = params.provider.id();
@@ -1293,6 +1303,9 @@ async fn run_room_cli_pass(
             output = &mut cli_fut => RoomPassOutcome::Finished(Box::new(output)),
         }
     };
+    if let Some(session) = readonly_mcp_session {
+        session.server.close();
+    }
 
     match pass_outcome {
         RoomPassOutcome::Cancelled => {

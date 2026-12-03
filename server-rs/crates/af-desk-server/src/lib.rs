@@ -23,6 +23,7 @@ pub mod providers;
 pub mod proxy;
 pub mod publish_credential;
 mod qa_browser;
+pub mod readonly_brief_mcp;
 pub mod room_runner;
 pub mod routes_batch1;
 pub mod routes_batch2;

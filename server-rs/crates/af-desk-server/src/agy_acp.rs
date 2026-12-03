@@ -16,7 +16,8 @@ use crate::agy_routing::{
 };
 use crate::providers::drivers::{ProcessGroupGuard, reap_child_process_group};
 use crate::providers::{
-    ProviderError, SupportedProvider, TurnExecutionEvidence, TurnExecutionEvidenceSink,
+    ProviderError, ReadOnlyMcpAttachment, SupportedProvider, TurnExecutionEvidence,
+    TurnExecutionEvidenceSink,
 };
 use crate::session_runner::{
     CliInvocation, CliProgressSignal, CliTurnError, CliUsageSnapshot, FileEvidenceSink,
@@ -110,6 +111,7 @@ pub struct AcpTurnPlan {
     pub tool_profile: ToolProfile,
     pub permission_policy: TurnPermissionPolicy,
     pub routing: Option<RoutingToolset>,
+    pub readonly_mcp: Option<Box<ReadOnlyMcpAttachment>>,
 }
 
 /// Builds the `agy acp --stdio --process-per-session` invocation carrying `plan`.
@@ -1055,6 +1057,7 @@ struct TurnState<F> {
     tool_profile: ToolProfile,
     permission_policy: TurnPermissionPolicy,
     routing: Option<RoutingAttachment>,
+    readonly_mcp: Option<ReadOnlyMcpAttachment>,
     session_id: Option<String>,
     resumed_session: bool,
     active_mode: Option<String>,
@@ -1094,6 +1097,7 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
             tool_profile,
             permission_policy: default_policy_for_profile(tool_profile),
             routing: None,
+            readonly_mcp: None,
             session_id: None,
             resumed_session: false,
             active_mode: None,
@@ -1227,6 +1231,65 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
             && is_any_routing_tool_call(tool_call, &routing.lookup_tools)
     }
 
+    fn is_readonly_mcp_permission(&self, params: &Value) -> bool {
+        let Some(ro) = &self.readonly_mcp else {
+            return false;
+        };
+        let tool_call = params.get("toolCall").unwrap_or(&Value::Null);
+        let addressable = tool_call
+            .get("toolCallId")
+            .and_then(Value::as_str)
+            .is_some_and(|id| !id.is_empty())
+            && !is_interaction_tool_call(tool_call);
+        if !self.capture_updates || !self.matches_active_session(params) || !addressable {
+            return false;
+        }
+        let Some(meta) = tool_call.get("_meta") else {
+            return false;
+        };
+        meta.get("is_mcp_tool_call").and_then(Value::as_bool) == Some(true)
+            && meta.pointer("/mcp/server").and_then(Value::as_str) == Some(ro.server_name.as_str())
+            && meta
+                .pointer("/mcp/tool")
+                .and_then(Value::as_str)
+                .is_some_and(|tool| ro.allowed_tool_names.iter().any(|allowed| allowed == tool))
+    }
+
+    fn build_session_mcp_fields(&self, init: &Value) -> Result<Value, AcpFailure> {
+        let mut servers = Vec::new();
+        let mut eager = Vec::new();
+        if let Some(routing) = &self.routing {
+            let fields = routing.session_fields(init)?;
+            if let Some(arr) = fields.get("mcpServers").and_then(Value::as_array) {
+                servers.extend(arr.iter().cloned());
+            }
+            if let Some(arr) = fields
+                .pointer("/_meta/antigravity/eagerMcpServers")
+                .and_then(Value::as_array)
+            {
+                eager.extend(arr.iter().cloned());
+            }
+        }
+        if let Some(ro) = &self.readonly_mcp {
+            let http_supported = init
+                .pointer("/agentCapabilities/mcpCapabilities/http")
+                .and_then(Value::as_bool)
+                == Some(true);
+            if http_supported {
+                servers.push(ro.acp_server_entry());
+                eager.push(Value::String(ro.server_name.clone()));
+            }
+        }
+        if eager.is_empty() {
+            Ok(json!({ "mcpServers": servers }))
+        } else {
+            Ok(json!({
+                "mcpServers": servers,
+                "_meta": { "antigravity": { "eagerMcpServers": eager } },
+            }))
+        }
+    }
+
     fn record_evidence(&self, f: impl FnOnce(&mut TurnExecutionEvidence)) {
         if let Some(sink) = &self.evidence_sink {
             let mut guard = sink.lock().unwrap_or_else(|err| err.into_inner());
@@ -1314,7 +1377,7 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
                     } else {
                         select_permission(params, &REJECT_ONCE_ONLY)
                     }
-                } else if self.is_routing_permission(params) {
+                } else if self.is_routing_permission(params) || self.is_readonly_mcp_permission(params) {
                     select_permission(params, &ALLOW_ONCE_OR_REJECT_ONCE)
                 } else {
                     permission_outcome_for_policy(self.tool_profile, self.permission_policy, params)
@@ -2317,10 +2380,7 @@ where
     verify_protocol_version(&init)?;
     let caps = AgentCapabilities::from_init(&init);
     state.capabilities = caps;
-    let session_fields = match &state.routing {
-        Some(routing) => routing.session_fields(&init)?,
-        None => json!({ "mcpServers": [] }),
-    };
+    let session_fields = state.build_session_mcp_fields(&init)?;
     let opened = open_session(conn, state, plan, cwd, caps, &session_fields).await?;
     state.session_id = Some(opened.session_id.clone());
     state.resumed_session = opened.is_resumed();
@@ -2484,6 +2544,7 @@ where
     state.file_sink = request.file_sink;
     state.evidence_sink = request.evidence_sink;
     state.routing = routing_server.as_ref().map(RoutingAttachment::new);
+    state.readonly_mcp = request.plan.readonly_mcp.as_deref().cloned();
     let mut conn = AcpConnection::new(stdin, stdout, request.heartbeat_interval);
     let cwd = absolute_cwd(request.cwd).display().to_string();
     let timeout = turn_timeout_duration();
@@ -2576,6 +2637,7 @@ mod tests {
             tool_profile: profile,
             permission_policy: default_policy_for_profile(profile),
             routing: None,
+            readonly_mcp: None,
         }
     }
 
@@ -3193,6 +3255,7 @@ mod tests {
             tool_profile: ToolProfile::ReadOnlyExplorer,
             permission_policy: TurnPermissionPolicy::ReadOnly,
             routing: None,
+            readonly_mcp: None,
         };
         let stop = drive_turn(&mut conn, &mut state, &turn_plan, "/tmp/work")
             .await
