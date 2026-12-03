@@ -179,17 +179,55 @@ export interface HillClimbRunsResponse {
   readonly runs: readonly HillClimbRunSummary[];
 }
 
+const USER_ERROR_MESSAGES_KO: Readonly<Record<string, string>> = {
+  capability_unavailable: "현재 확장 기능이 비활성화되어 온콜 자동 재현을 사용할 수 없습니다.",
+  host_boot_hold: "호스트가 대기 잠금 상태입니다. 잠금을 해제한 뒤 다시 시도해 주세요.",
+  owner_approval_required: "데스크톱 소유자 세션에서만 재현 계획을 승인하거나 거절할 수 있습니다.",
+  invalid_git_ref: "기준 커밋 또는 비교 대상 이름 형식이 올바르지 않습니다.",
+  invalid_target_url:
+    "허용되지 않거나 올바르지 않은 URL입니다. 로컬 또는 공개 http/https 주소만 입력해 주세요.",
+  empty_incident: "장애 제목, 요약, 오류 로그 중 하나 이상을 입력해 주세요.",
+  payload_too_large:
+    "입력 내용이 허용 크기(32KB)를 넘었습니다. 핵심 로그만 추려 다시 입력해 주세요.",
+  already_decided: "이미 승인 또는 거절 처리가 끝난 계획입니다.",
+  plan_not_found: "요청한 재현 계획을 찾지 못했습니다. 새로고침해 목록을 확인해 주세요.",
+  repro_queue_full: "승인 대기 중인 계획이 최대치에 도달했습니다. 기존 계획을 먼저 처리해 주세요.",
+  invalid_window_days: "집계 기간은 1일에서 90일 사이로 선택해 주세요.",
+  invalid_limit: "조회 개수 설정이 올바르지 않습니다.",
+  invalid_json: "요청 데이터 형식이 올바르지 않습니다.",
+  secret_redaction_failed: "민감 정보가 남아 있어 안전을 위해 요청을 차단했습니다.",
+  unauthorized: "인증이 필요합니다. 데스크톱에서 다시 연결해 주세요.",
+  forbidden: "이 작업을 수행할 권한이 없습니다.",
+};
+
+export function translateStudioErrorMessage(code: string | undefined, status: number): string {
+  const mapped = code ? USER_ERROR_MESSAGES_KO[code] : undefined;
+  if (mapped) {
+    return mapped;
+  }
+  if (status === 401) {
+    return (
+      USER_ERROR_MESSAGES_KO.unauthorized ?? "인증이 필요합니다. 데스크톱에서 다시 연결해 주세요."
+    );
+  }
+  if (status === 403) {
+    return USER_ERROR_MESSAGES_KO.forbidden ?? "이 작업을 수행할 권한이 없습니다.";
+  }
+  if (status >= 500) {
+    return "서버에서 요청을 처리하지 못했습니다. 잠시 후 다시 시도해 주세요.";
+  }
+  return "요청을 처리하지 못했습니다. 입력 내용을 확인한 뒤 다시 시도해 주세요.";
+}
+
 async function readApiJson<T>(res: Response): Promise<T> {
   const payload = (await res.json().catch(() => null)) as
     | (T & { readonly error?: { readonly code?: string; readonly message?: string } })
     | null;
   if (!res.ok) {
-    const code = payload?.error?.code;
-    const message = payload?.error?.message ?? `요청이 실패했습니다 (${res.status})`;
-    throw new Error(code ? `${code}: ${message}` : message);
+    throw new Error(translateStudioErrorMessage(payload?.error?.code, res.status));
   }
   if (payload === null) {
-    throw new Error("서버 응답 형식이 올바르지 않습니다");
+    throw new Error("서버 응답 형식이 올바르지 않습니다.");
   }
   return payload;
 }
@@ -243,7 +281,7 @@ export async function decideOncallReproRun(
 }
 
 export async function fetchHillClimbRuns(limit = 50): Promise<HillClimbRunsResponse> {
-  const res = await fetch(`${serverOrigin}/api/oncall/hill-climb-runs?limit=${limit}`, {
+  const res = await fetch(`${serverOrigin}/api/bots/hill-climb-runs?limit=${limit}`, {
     credentials: "include",
   });
   return readApiJson<HillClimbRunsResponse>(res);

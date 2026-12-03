@@ -89,14 +89,16 @@ export function HealthStudioPage({ initialTab = "health" }: HealthStudioPageProp
   );
 
   const handleDecidePlan = useCallback(
-    async (planId: string, decision: "approve" | "reject", reason?: string): Promise<void> => {
+    async (planId: string, decision: "approve" | "reject", reason?: string): Promise<boolean> => {
       setDecidingPlanId(planId);
       setReproActionError(null);
       try {
         await decideOncallReproRun(planId, decision, reason);
         await queryClient.invalidateQueries({ queryKey: REPRO_RUNS_KEY });
+        return true;
       } catch (err) {
         setReproActionError(errorMessage(err));
+        return false;
       } finally {
         setDecidingPlanId(null);
       }

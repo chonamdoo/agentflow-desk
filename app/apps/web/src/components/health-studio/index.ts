@@ -25,6 +25,7 @@ export {
   type ReproStepSpec,
   type ReproSurface,
   type SkillHealthEntry,
+  translateStudioErrorMessage,
 } from "./health-studio-api";
 export {
   HealthStudioPage,
@@ -32,4 +33,5 @@ export {
   type HealthStudioTab,
 } from "./health-studio-page";
 export { HillClimbPanel, type HillClimbPanelProps } from "./hill-climb-panel";
+export { OncallReproForm, type OncallReproFormProps } from "./oncall-repro-form";
 export { OncallReproPanel, type OncallReproPanelProps } from "./oncall-repro-panel";

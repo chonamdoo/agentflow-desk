@@ -14,6 +14,7 @@ pub mod computer_use;
 pub mod config;
 pub mod disk_guard;
 pub mod factory;
+pub mod hill_climb_runs;
 pub mod host_adopt;
 pub mod host_cli;
 pub mod http1;

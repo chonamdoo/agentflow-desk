@@ -37,6 +37,17 @@ export {
   type WaitingKindChipProps,
 } from "@/components/ui/badge";
 export {
+  BotCallCardList,
+  type BotCallCardListProps,
+  type BotCallDisplayItem,
+  type BotCallToolEventLike,
+  isBotCallToolEvent,
+  MentionHighlightedText,
+  type MentionHighlightedTextProps,
+  parseBotCallToolEvents,
+  splitMentionParts,
+} from "@/components/ui/bot-call-card";
+export {
   type AgentHueIndex,
   BOT_SILHOUETTE_PATHS,
   BOT_SILHOUETTES,
@@ -48,17 +59,6 @@ export {
   type BotSilhouette,
   botIdentity,
 } from "@/components/ui/bot-character";
-export {
-  BotCallCardList,
-  type BotCallCardListProps,
-  type BotCallDisplayItem,
-  type BotCallToolEventLike,
-  isBotCallToolEvent,
-  MentionHighlightedText,
-  type MentionHighlightedTextProps,
-  parseBotCallToolEvents,
-  splitMentionParts,
-} from "@/components/ui/bot-call-card";
 export {
   type AtMentionQuery,
   applyAtMention,
@@ -92,6 +92,7 @@ export {
   StatCard,
   type StatCardProps,
   Well,
+  type WellProps,
 } from "@/components/ui/card";
 export {
   type AfExitCode,
@@ -157,3 +158,12 @@ export {
   HoldControls,
   type HoldControlsProps,
 } from "@/components/ui/halt";
+export { Input } from "@/components/ui/input";
+export {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select";
+export { Textarea } from "@/components/ui/textarea";

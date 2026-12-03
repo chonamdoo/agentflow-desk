@@ -34,7 +34,7 @@ function verdictMeta(verdict: string): { readonly label: string; readonly tone: 
     case "BUDGET_EXCEEDED":
       return { label: "예산 상한 도달", tone: "refusal" };
     default:
-      return { label: verdict, tone: "idle" };
+      return { label: "확인 필요", tone: "idle" };
   }
 }
 
@@ -81,7 +81,8 @@ export function HillClimbPanel({ data, loading, error }: HillClimbPanelProps) {
   return (
     <div className="space-y-5" data-testid="health-studio-hill-climb-panel">
       <Well
-        className="flex items-start gap-2.5 border border-line bg-[color-mix(in_oklch,var(--running)_9%,var(--s1))] text-xs text-fg2"
+        tone="running"
+        className="flex items-start gap-2.5 border border-line text-xs text-fg2"
         data-testid="hill-climb-policy-banner"
       >
         <DsIcon name="shield" size={16} className="mt-0.5 shrink-0 text-[var(--running)]" />
@@ -216,6 +217,7 @@ export function HillClimbPanel({ data, loading, error }: HillClimbPanelProps) {
                       <KeyValueList
                         items={[
                           { key: "runId", label: "실행 ID", value: run.runId },
+                          { key: "verdict", label: "원시 판정 코드", value: run.verdict },
                           {
                             key: "sha",
                             label: "벤치마크 봉인",

@@ -1,5 +1,6 @@
 use std::collections::{BTreeSet, HashMap};
 use std::fs;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 
@@ -13,9 +14,9 @@ use http::{Method, StatusCode};
 use http_body_util::Full;
 use hyper::Response;
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::json;
 use tokio::sync::Mutex as AsyncMutex;
-use url::Url;
+use url::{Host, Url};
 use uuid::Uuid;
 
 use crate::boot_hold::boot_hold_response;
@@ -24,12 +25,9 @@ use crate::routes_batch1::parse_query_map;
 use crate::routes_wave0::{json_error_opts, json_response_opts};
 
 pub const ONCALL_REPRO_SCHEMA_VERSION: &str = "oncall-repro/1";
-pub const HILL_CLIMB_SUMMARY_SCHEMA_VERSION: &str = "hill-climb-summary/1";
 pub const MAX_INCIDENT_TEXT_BYTES: usize = 32 * 1024;
 pub const MAX_REPRO_STEPS: usize = 12;
 pub const MAX_REPRO_RUNS_STORED: usize = 100;
-pub const MAX_HILL_CLIMB_RUNS: usize = 50;
-pub const MAX_HILL_ROUNDS_CAP: u32 = 3;
 pub const CLASS_B_OFF_ENV: &str = "AFDESK_B_OFF";
 
 const DEFAULT_BASELINE_REF: &str = "HEAD~1";
@@ -41,12 +39,8 @@ const MAX_REASON_CHARS: usize = 500;
 const MAX_SELECTORS: usize = 16;
 const MAX_ROUTES: usize = 12;
 const MAX_SIGNALS_PER_KIND: usize = 12;
-const MAX_HILL_CLIMB_FILE_BYTES: u64 = 512 * 1024;
 const ONCALL_SUBDIR: &str = "oncall-repro";
 const REPRO_RUNS_FILE: &str = "runs.json";
-const SKILL_EVAL_SUBDIR: &str = "skill-eval-loop";
-const SKILL_EVAL_RUNS_SUBDIR: &str = "runs";
-const SKILL_EVAL_LEDGER_FILE: &str = "rounds-ledger.json";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -150,54 +144,6 @@ pub struct OncallReproRunsResponse {
     pub runs: Vec<OncallReproPlan>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct HillClimbRoundSummary {
-    pub round_number: u32,
-    pub candidate_label: String,
-    pub incumbent_score: f64,
-    pub candidate_score: f64,
-    pub score_delta: f64,
-    pub accepted: bool,
-    pub reason: String,
-    pub estimated_cost_usd: f64,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct HillClimbRunSummary {
-    pub run_id: String,
-    pub skill_id: String,
-    pub skill_version: String,
-    pub verdict: String,
-    pub baseline_score: f64,
-    pub best_score: f64,
-    pub skill_lift: f64,
-    pub rounds_executed: u32,
-    pub max_rounds: u32,
-    pub hard_max_rounds_cap: u32,
-    pub cumulative_rounds_used: u32,
-    pub paid_llm_calls: u32,
-    pub benchmark_sha256: Option<String>,
-    pub blind_ab_winner: Option<String>,
-    pub requires_owner_approval_to_swap_pin: bool,
-    pub updated_at: Option<String>,
-    pub rounds: Vec<HillClimbRoundSummary>,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct HillClimbRunsResponse {
-    pub schema_version: String,
-    pub generated_at: String,
-    pub hard_max_rounds_cap: u32,
-    pub offline_layer_zero_default: bool,
-    pub total_runs: usize,
-    pub passing_runs: usize,
-    pub escalated_runs: usize,
-    pub runs: Vec<HillClimbRunSummary>,
-}
-
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ReproPlanRequest {
@@ -238,6 +184,14 @@ impl OncallError {
     fn bad_request(code: &'static str, message: impl Into<String>) -> Self {
         Self {
             status: StatusCode::BAD_REQUEST,
+            code,
+            message: message.into(),
+        }
+    }
+
+    fn forbidden(code: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::FORBIDDEN,
             code,
             message: message.into(),
         }
@@ -287,16 +241,17 @@ pub struct OncallReproContext<'a> {
     pub class_b_off: bool,
 }
 
+pub fn is_class_b_off_value(raw: Option<&str>) -> bool {
+    raw.map(|v| v.trim() == "1").unwrap_or(false)
+}
+
 pub fn is_oncall_repro_disabled() -> bool {
-    std::env::var(CLASS_B_OFF_ENV)
-        .ok()
-        .map(|raw| {
-            matches!(
-                raw.trim().to_ascii_lowercase().as_str(),
-                "1" | "true" | "yes" | "on"
-            )
-        })
-        .unwrap_or(false)
+    let val = std::env::var(CLASS_B_OFF_ENV).ok();
+    is_class_b_off_value(val.as_deref())
+}
+
+pub fn is_owner_approval_actor(actor: &str) -> bool {
+    actor.starts_with("desktop_owner:") || actor.starts_with("ssh_attach:")
 }
 
 fn dir_locks() -> &'static StdMutex<HashMap<PathBuf, Arc<AsyncMutex<()>>>> {
@@ -321,7 +276,11 @@ pub async fn try_handle_oncall_repro(
     decoded_path: &str,
     ctx: &OncallReproContext<'_>,
 ) -> Option<Response<Full<Bytes>>> {
-    let rest = decoded_path.strip_prefix("/api/oncall")?;
+    let rest = if decoded_path == "/api/oncall" {
+        ""
+    } else {
+        decoded_path.strip_prefix("/api/oncall/")?
+    };
     let clean = rest.trim_end_matches('/');
     if ctx.class_b_off {
         return Some(json_error_opts(
@@ -333,11 +292,7 @@ pub async fn try_handle_oncall_repro(
         ));
     }
 
-    let segments: Vec<&str> = clean
-        .trim_start_matches('/')
-        .split('/')
-        .filter(|s| !s.is_empty())
-        .collect();
+    let segments: Vec<&str> = clean.split('/').filter(|s| !s.is_empty()).collect();
 
     match (method, segments.as_slice()) {
         (&Method::POST, ["repro-plan"]) => {
@@ -374,22 +329,18 @@ pub async fn try_handle_oncall_repro(
             ctx.csp_host,
             ctx.skip_csp,
         )),
-        (&Method::GET | &Method::HEAD, ["hill-climb-runs"]) => {
-            Some(handle_list_hill_climb_runs(ctx).await)
-        }
-        (_, ["hill-climb-runs"]) => Some(json_error_opts(
-            StatusCode::METHOD_NOT_ALLOWED,
-            "method_not_allowed",
-            "GET is required for /api/oncall/hill-climb-runs",
-            ctx.csp_host,
-            ctx.skip_csp,
-        )),
         _ => None,
     }
 }
 
 fn error_response(err: OncallError, ctx: &OncallReproContext<'_>) -> Response<Full<Bytes>> {
-    json_error_opts(err.status, err.code, &err.message, ctx.csp_host, ctx.skip_csp)
+    json_error_opts(
+        err.status,
+        err.code,
+        &err.message,
+        ctx.csp_host,
+        ctx.skip_csp,
+    )
 }
 
 async fn handle_create_repro_plan(ctx: &OncallReproContext<'_>) -> Response<Full<Bytes>> {
@@ -404,9 +355,9 @@ async fn handle_create_repro_plan(ctx: &OncallReproContext<'_>) -> Response<Full
     }
     let req: ReproPlanRequest = match serde_json::from_slice(ctx.body) {
         Ok(parsed) => parsed,
-        Err(err) => {
+        Err(_) => {
             return error_response(
-                OncallError::bad_request("invalid_json", format!("Invalid JSON body: {err}")),
+                OncallError::bad_request("invalid_json", "Request body must be valid JSON."),
                 ctx,
             );
         }
@@ -425,10 +376,11 @@ async fn handle_create_repro_plan(ctx: &OncallReproContext<'_>) -> Response<Full
     let _guard = lock.lock().await;
     let data_dir = ctx.data_dir.to_path_buf();
     let plan_to_store = plan.clone();
-    let persist_res = tokio::task::spawn_blocking(move || persist_new_plan(&data_dir, plan_to_store))
-        .await
-        .map_err(|err| OncallError::internal("task_join_failed", err.to_string()))
-        .and_then(|inner| inner);
+    let persist_res =
+        tokio::task::spawn_blocking(move || persist_new_plan(&data_dir, plan_to_store))
+            .await
+            .map_err(|err| OncallError::internal("task_join_failed", err.to_string()))
+            .and_then(|inner| inner);
 
     match persist_res {
         Ok(()) => json_response_opts(
@@ -456,10 +408,14 @@ async fn handle_list_repro_runs(ctx: &OncallReproContext<'_>) -> Response<Full<B
         .map_err(|err| OncallError::internal("task_join_failed", err.to_string()))
         .and_then(|inner| inner);
 
-    let runs = match load_res {
+    let mut runs = match load_res {
         Ok(runs) => runs,
         Err(err) => return error_response(err, ctx),
     };
+
+    for plan in &mut runs {
+        sanitize_loaded_plan(plan);
+    }
 
     let awaiting_approval = runs
         .iter()
@@ -487,12 +443,9 @@ async fn handle_list_repro_runs(ctx: &OncallReproContext<'_>) -> Response<Full<B
     };
 
     match serde_json::to_string(&payload) {
-        Ok(serialized) if inspect_text_clean(&serialized).is_ok() => json_response_opts(
-            StatusCode::OK,
-            &payload,
-            ctx.csp_host,
-            ctx.skip_csp,
-        ),
+        Ok(serialized) if inspect_text_clean(&serialized).is_ok() => {
+            json_response_opts(StatusCode::OK, &payload, ctx.csp_host, ctx.skip_csp)
+        }
         _ => error_response(
             OncallError::unprocessable(
                 "secret_redaction_failed",
@@ -507,6 +460,15 @@ async fn handle_decide_repro_run(
     plan_id: &str,
     ctx: &OncallReproContext<'_>,
 ) -> Response<Full<Bytes>> {
+    if !is_owner_approval_actor(ctx.actor) {
+        return error_response(
+            OncallError::forbidden(
+                "owner_approval_required",
+                "Only a desktop owner or ssh-attach session may approve or reject repro plans.",
+            ),
+            ctx,
+        );
+    }
     if !is_valid_plan_id(plan_id) {
         return error_response(
             OncallError::bad_request("invalid_plan_id", "Invalid repro plan identifier."),
@@ -521,9 +483,9 @@ async fn handle_decide_repro_run(
     }
     let req: ReproDecisionRequest = match serde_json::from_slice(ctx.body) {
         Ok(parsed) => parsed,
-        Err(err) => {
+        Err(_) => {
             return error_response(
-                OncallError::bad_request("invalid_json", format!("Invalid JSON body: {err}")),
+                OncallError::bad_request("invalid_json", "Request body must be valid JSON."),
                 ctx,
             );
         }
@@ -577,59 +539,6 @@ async fn handle_decide_repro_run(
     }
 }
 
-async fn handle_list_hill_climb_runs(ctx: &OncallReproContext<'_>) -> Response<Full<Bytes>> {
-    let q = parse_query_map(ctx.raw_query);
-    let limit = match parse_limit_param(q.get("limit").map(String::as_str), MAX_HILL_CLIMB_RUNS) {
-        Ok(limit) => limit,
-        Err(err) => return error_response(err, ctx),
-    };
-
-    let data_dir = ctx.data_dir.to_path_buf();
-    let load_res = tokio::task::spawn_blocking(move || load_hill_climb_runs(&data_dir, limit))
-        .await
-        .map_err(|err| OncallError::internal("task_join_failed", err.to_string()))
-        .and_then(|inner| inner);
-
-    let runs = match load_res {
-        Ok(runs) => runs,
-        Err(err) => return error_response(err, ctx),
-    };
-
-    let total_runs = runs.len();
-    let passing_runs = runs.iter().filter(|r| r.verdict == "PASS").count();
-    let escalated_runs = runs
-        .iter()
-        .filter(|r| r.verdict == "ESCALATE_STEP_BACK" || r.verdict == "BLOCKED_ARCH_GAP")
-        .count();
-
-    let payload = HillClimbRunsResponse {
-        schema_version: HILL_CLIMB_SUMMARY_SCHEMA_VERSION.to_string(),
-        generated_at: Utc::now().to_rfc3339(),
-        hard_max_rounds_cap: MAX_HILL_ROUNDS_CAP,
-        offline_layer_zero_default: true,
-        total_runs,
-        passing_runs,
-        escalated_runs,
-        runs,
-    };
-
-    match serde_json::to_string(&payload) {
-        Ok(serialized) if inspect_text_clean(&serialized).is_ok() => json_response_opts(
-            StatusCode::OK,
-            &payload,
-            ctx.csp_host,
-            ctx.skip_csp,
-        ),
-        _ => error_response(
-            OncallError::unprocessable(
-                "secret_redaction_failed",
-                "Refused to return hill-climb summaries containing unredacted secrets.",
-            ),
-            ctx,
-        ),
-    }
-}
-
 fn parse_limit_param(raw: Option<&str>, max_limit: usize) -> Result<usize, OncallError> {
     let Some(val) = raw else {
         return Ok(max_limit);
@@ -671,14 +580,27 @@ pub fn validate_safe_git_ref(raw: &str) -> Result<String, &'static str> {
     }
     if trimmed.starts_with('-')
         || trimmed.starts_with('/')
+        || trimmed.starts_with('.')
+        || trimmed.starts_with('^')
+        || trimmed.starts_with('~')
         || trimmed.ends_with('/')
         || trimmed.ends_with('.')
+        || trimmed.ends_with(".lock")
+        || trimmed.ends_with('~')
+        || trimmed.ends_with('^')
         || trimmed.contains("..")
         || trimmed.contains("//")
         || trimmed.contains("@{")
         || trimmed.contains('\\')
+        || trimmed.contains("~~")
+        || trimmed.contains("^^")
     {
         return Err("git ref contains forbidden syntax");
+    }
+    for component in trimmed.split('/') {
+        if component.is_empty() || component.starts_with('.') || component.ends_with(".lock") {
+            return Err("git ref contains invalid path component");
+        }
     }
     let valid_chars = trimmed
         .bytes()
@@ -689,7 +611,60 @@ pub fn validate_safe_git_ref(raw: &str) -> Result<String, &'static str> {
     Ok(trimmed.to_string())
 }
 
-fn validate_and_redact_target_url(raw: Option<String>) -> Result<(Option<String>, bool), OncallError> {
+fn is_blocked_ssrf_ipv4(ip: Ipv4Addr) -> bool {
+    if ip.is_loopback() {
+        return false;
+    }
+    let [a, b, _, _] = ip.octets();
+    ip.is_private()
+        || ip.is_link_local()
+        || ip.is_unspecified()
+        || ip.is_broadcast()
+        || ip.is_multicast()
+        || (a == 100 && (64..=127).contains(&b))
+}
+
+fn is_blocked_ssrf_ipv6(ip: Ipv6Addr) -> bool {
+    if ip.is_loopback() {
+        return false;
+    }
+    if let Some(mapped) = ip.to_ipv4_mapped() {
+        return is_blocked_ssrf_ipv4(mapped);
+    }
+    let seg0 = ip.segments()[0];
+    ip.is_unspecified()
+        || ip.is_multicast()
+        || (seg0 & 0xfe00) == 0xfc00
+        || (seg0 & 0xffc0) == 0xfe80
+}
+
+fn is_blocked_ssrf_host(host: &Host<&str>) -> bool {
+    match host {
+        Host::Ipv4(v4) => is_blocked_ssrf_ipv4(*v4),
+        Host::Ipv6(v6) => is_blocked_ssrf_ipv6(*v6),
+        Host::Domain(domain) => {
+            let lower = domain.trim_end_matches('.').to_ascii_lowercase();
+            if lower == "localhost" {
+                return false;
+            }
+            if let Ok(ip) = lower.parse::<IpAddr>() {
+                return match ip {
+                    IpAddr::V4(v4) => is_blocked_ssrf_ipv4(v4),
+                    IpAddr::V6(v6) => is_blocked_ssrf_ipv6(v6),
+                };
+            }
+            lower == "metadata.google.internal"
+                || lower == "metadata.goog"
+                || lower.ends_with(".internal")
+                || lower.ends_with(".local")
+                || lower.ends_with(".localhost")
+        }
+    }
+}
+
+fn validate_and_redact_target_url(
+    raw: Option<String>,
+) -> Result<(Option<String>, bool), OncallError> {
     let Some(raw_url) = raw.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) else {
         return Ok((None, false));
     };
@@ -705,6 +680,18 @@ fn validate_and_redact_target_url(raw: Option<String>) -> Result<(Option<String>
             "Only http:// and https:// URLs are permitted for sandboxed repro plans.",
         ));
     }
+    let Some(host) = parsed.host() else {
+        return Err(OncallError::bad_request(
+            "invalid_target_url",
+            "targetUrl must include a valid host.",
+        ));
+    };
+    if is_blocked_ssrf_host(&host) {
+        return Err(OncallError::bad_request(
+            "invalid_target_url",
+            "Private, link-local, metadata, and internal hosts are not allowed in targetUrl.",
+        ));
+    }
     let url_redacted = redact_url_value(&raw_url);
     let fully_redacted = redact_sensitive_text_untruncated(&url_redacted);
     let changed = fully_redacted != raw_url;
@@ -712,14 +699,7 @@ fn validate_and_redact_target_url(raw: Option<String>) -> Result<(Option<String>
 }
 
 fn truncate_chars(text: &str, max_chars: usize) -> String {
-    let mut out = String::new();
-    for (idx, ch) in text.chars().enumerate() {
-        if idx >= max_chars {
-            break;
-        }
-        out.push(ch);
-    }
-    out
+    text.chars().take(max_chars).collect()
 }
 
 fn redact_and_bound_text(raw: &str, max_chars: usize) -> (String, bool) {
@@ -730,6 +710,30 @@ fn redact_and_bound_text(raw: &str, max_chars: usize) -> (String, bool) {
     let redacted = redact_sensitive_text_untruncated(trimmed);
     let changed = redacted != trimmed;
     (truncate_chars(&redacted, max_chars), changed)
+}
+
+fn sanitize_loaded_plan(plan: &mut OncallReproPlan) {
+    plan.title = redact_and_bound_text(&plan.title, MAX_TITLE_CHARS).0;
+    plan.incident_summary = redact_and_bound_text(&plan.incident_summary, MAX_SUMMARY_CHARS).0;
+    plan.affected_route = plan
+        .affected_route
+        .as_deref()
+        .map(|s| redact_and_bound_text(s, 256).0)
+        .filter(|s| !s.is_empty());
+    plan.target_url = plan
+        .target_url
+        .as_deref()
+        .map(|s| redact_and_bound_text(&redact_url_value(s), 512).0)
+        .filter(|s| !s.is_empty());
+    plan.decision_reason = plan
+        .decision_reason
+        .as_deref()
+        .map(|s| redact_and_bound_text(s, MAX_REASON_CHARS).0)
+        .filter(|s| !s.is_empty());
+    for step in &mut plan.steps {
+        step.title = redact_and_bound_text(&step.title, MAX_TITLE_CHARS).0;
+        step.action_summary = redact_and_bound_text(&step.action_summary, MAX_SUMMARY_CHARS).0;
+    }
 }
 
 fn build_repro_plan(req: ReproPlanRequest) -> Result<OncallReproPlan, OncallError> {
@@ -823,8 +827,11 @@ fn build_repro_plan(req: ReproPlanRequest) -> Result<OncallReproPlan, OncallErro
     ]
     .join("\n");
 
-    let signals = parse_incident_signals(&combined_text, affected_route.as_deref(), &explicit_selectors);
-    let surface = req.surface.unwrap_or_else(|| infer_surface(&combined_text, &signals));
+    let signals =
+        parse_incident_signals(&combined_text, affected_route.as_deref(), &explicit_selectors);
+    let surface = req
+        .surface
+        .unwrap_or_else(|| infer_surface(&combined_text, &signals));
     let severity = infer_severity(&combined_text, &signals);
 
     let effective_title = if !title_clean.is_empty() {
@@ -881,10 +888,10 @@ fn build_repro_plan(req: ReproPlanRequest) -> Result<OncallReproPlan, OncallErro
             "incident_parsed_deterministically".to_string(),
             "secret_redaction_clean".to_string(),
             "git_refs_validated".to_string(),
-            "readonly_sandbox_bounds_enforced".to_string(),
+            "readonly_plan_spec_generated".to_string(),
         ],
         unverified_scope: vec![
-            "live_sandbox_execution_awaiting_owner_approval".to_string(),
+            "live_sandbox_execution_not_run".to_string(),
             "baseline_vs_target_diff_not_executed".to_string(),
             "not_af_run_done_or_merge_approval".to_string(),
         ],
@@ -915,9 +922,31 @@ fn build_repro_plan(req: ReproPlanRequest) -> Result<OncallReproPlan, OncallErro
 }
 
 fn derive_title_from_summary(summary: &str, error_log: &str) -> String {
-    let source = if !summary.is_empty() { summary } else { error_log };
+    let source = if !summary.is_empty() {
+        summary
+    } else {
+        error_log
+    };
     let first_line = source.lines().next().unwrap_or("On-call incident").trim();
     truncate_chars(first_line, 96)
+}
+
+fn strip_redaction_markers(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0usize;
+    while let Some(rel) = text[cursor..].find("[REDACTED") {
+        let start = cursor + rel;
+        out.push_str(&text[cursor..start]);
+        if let Some(close_rel) = text[start..].find(']') {
+            cursor = start + close_rel + 1;
+            out.push(' ');
+        } else {
+            out.push_str(&text[start..]);
+            return out;
+        }
+    }
+    out.push_str(&text[cursor..]);
+    out
 }
 
 pub fn parse_incident_signals(
@@ -939,8 +968,11 @@ pub fn parse_incident_signals(
         selectors.insert(sel.clone());
     }
 
-    let lower = text.to_ascii_lowercase();
-    for code in [400u16, 401, 403, 404, 408, 409, 422, 429, 500, 502, 503, 504] {
+    let cleaned_for_scan = strip_redaction_markers(text);
+    let lower = cleaned_for_scan.to_ascii_lowercase();
+    for code in [
+        400u16, 401, 403, 404, 408, 409, 422, 429, 500, 502, 503, 504,
+    ] {
         let token = code.to_string();
         if contains_status_token(&lower, &token) {
             http_statuses.insert(code);
@@ -968,8 +1000,12 @@ pub fn parse_incident_signals(
         }
     }
 
-    for raw_token in text.split(|c: char| {
-        c.is_whitespace() || matches!(c, ',' | ';' | '"' | '\'' | '(' | ')' | '[' | ']' | '<' | '>' | '`')
+    for raw_token in cleaned_for_scan.split(|c: char| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                ',' | ';' | '"' | '\'' | '(' | ')' | '[' | ']' | '<' | '>' | '`'
+            )
     }) {
         let token = raw_token.trim_matches(|c: char| matches!(c, '.' | ':' | '!'));
         if token.is_empty() {
@@ -996,13 +1032,17 @@ pub fn parse_incident_signals(
             let clean_route = token.split('?').next().unwrap_or(token);
             routes.insert(truncate_chars(clean_route, 128));
         }
-        if is_commit_sha_token(token) && candidate_refs.len() < MAX_SIGNALS_PER_KIND {
+        if !token.starts_with("sha256:")
+            && is_commit_sha_token(token)
+            && candidate_refs.len() < MAX_SIGNALS_PER_KIND
+        {
             candidate_refs.insert(token.to_string());
         }
     }
 
     let journey_hints = [
         ("bot", "bot_chat"),
+        ("봇", "bot_chat"),
         ("room", "group_room"),
         ("stop & send", "group_room"),
         ("inbox", "approvals_estop"),
@@ -1029,33 +1069,66 @@ pub fn parse_incident_signals(
     }
 
     ParsedIncidentSignals {
-        http_statuses: http_statuses.into_iter().take(MAX_SIGNALS_PER_KIND).collect(),
-        error_classes: error_classes.into_iter().take(MAX_SIGNALS_PER_KIND).collect(),
+        http_statuses: http_statuses
+            .into_iter()
+            .take(MAX_SIGNALS_PER_KIND)
+            .collect(),
+        error_classes: error_classes
+            .into_iter()
+            .take(MAX_SIGNALS_PER_KIND)
+            .collect(),
         routes: routes.into_iter().take(MAX_ROUTES).collect(),
         selectors: selectors.into_iter().take(MAX_SELECTORS).collect(),
-        candidate_refs: candidate_refs.into_iter().take(MAX_SIGNALS_PER_KIND).collect(),
+        candidate_refs: candidate_refs
+            .into_iter()
+            .take(MAX_SIGNALS_PER_KIND)
+            .collect(),
         feature_map_journeys: journeys.into_iter().take(MAX_SIGNALS_PER_KIND).collect(),
     }
+}
+
+fn floor_char_boundary_idx(s: &str, mut idx: usize) -> usize {
+    if idx >= s.len() {
+        return s.len();
+    }
+    while idx > 0 && !s.is_char_boundary(idx) {
+        idx -= 1;
+    }
+    idx
+}
+
+fn ceil_char_boundary_idx(s: &str, mut idx: usize) -> usize {
+    if idx >= s.len() {
+        return s.len();
+    }
+    while idx < s.len() && !s.is_char_boundary(idx) {
+        idx += 1;
+    }
+    idx
 }
 
 fn contains_status_token(lower_text: &str, code: &str) -> bool {
     let bytes = lower_text.as_bytes();
     let needle = code.as_bytes();
     let mut start = 0usize;
-    while let Some(rel) = lower_text[start..].find(code) {
+    while let Some(rel) = lower_text.get(start..).and_then(|slice| slice.find(code)) {
         let pos = start + rel;
-        let before_ok = pos == 0 || !bytes[pos - 1].is_ascii_alphanumeric();
         let end = pos + needle.len();
+        let before_ok = pos == 0 || !bytes[pos - 1].is_ascii_alphanumeric();
         let after_ok = end == bytes.len() || !bytes[end].is_ascii_alphanumeric();
         if before_ok && after_ok {
-            let context_start = pos.saturating_sub(24);
-            let ctx = &lower_text[context_start..end];
-            if ctx.contains("http")
-                || ctx.contains("status")
-                || ctx.contains("error")
-                || ctx.contains("code")
-                || ctx.contains("returned")
-                || ctx.contains("got")
+            let ctx_start = floor_char_boundary_idx(lower_text, pos.saturating_sub(24));
+            let ctx_end = ceil_char_boundary_idx(lower_text, end.saturating_add(24));
+            if let Some(ctx) = lower_text.get(ctx_start..ctx_end)
+                && (ctx.contains("http")
+                    || ctx.contains("status")
+                    || ctx.contains("error")
+                    || ctx.contains("code")
+                    || ctx.contains("returned")
+                    || ctx.contains("got")
+                    || ctx.contains("오류")
+                    || ctx.contains("상태")
+                    || ctx.contains("응답"))
             {
                 return true;
             }
@@ -1082,7 +1155,7 @@ fn contains_whole_word(lower_text: &str, word: &str) -> bool {
     let bytes = lower_text.as_bytes();
     let needle = word.as_bytes();
     let mut start = 0usize;
-    while let Some(rel) = lower_text[start..].find(word) {
+    while let Some(rel) = lower_text.get(start..).and_then(|slice| slice.find(word)) {
         let pos = start + rel;
         let end = pos + needle.len();
         let before_ok = pos == 0 || !bytes[pos - 1].is_ascii_alphanumeric();
@@ -1102,13 +1175,18 @@ fn infer_surface(text: &str, signals: &ParsedIncidentSignals) -> ReproSurface {
     if signals.selectors.iter().any(|s| s.starts_with("ios-id:")) {
         return ReproSurface::Ios;
     }
-    if signals.selectors.iter().any(|s| s.starts_with("android-tag:")) {
+    if signals
+        .selectors
+        .iter()
+        .any(|s| s.starts_with("android-tag:"))
+    {
         return ReproSurface::Android;
     }
     if signals.selectors.iter().any(|s| s.starts_with("testid:")) {
         return ReproSurface::Web;
     }
-    let lower = text.to_ascii_lowercase();
+    let cleaned = strip_redaction_markers(text);
+    let lower = cleaned.to_ascii_lowercase();
     if contains_whole_word(&lower, "gpui") {
         return ReproSurface::Gpui;
     }
@@ -1137,7 +1215,10 @@ fn infer_severity(text: &str, signals: &ParsedIncidentSignals) -> IncidentSeveri
         || lower.contains("critical")
         || lower.contains("data loss")
         || lower.contains("outage")
-        || signals.error_classes.iter().any(|e| e == "RustPanic" || e == "OutOfMemory")
+        || signals
+            .error_classes
+            .iter()
+            .any(|e| e == "RustPanic" || e == "OutOfMemory")
         || signals.http_statuses.iter().any(|&code| code >= 500)
     {
         return IncidentSeverity::Critical;
@@ -1157,6 +1238,19 @@ fn infer_severity(text: &str, signals: &ParsedIncidentSignals) -> IncidentSeveri
     IncidentSeverity::Low
 }
 
+fn journey_display_label(journey: &str) -> &'static str {
+    match journey {
+        "home_projects" => "홈·프로젝트",
+        "bot_chat" => "1:1 봇 대화",
+        "group_room" => "그룹 대화",
+        "approvals_estop" => "사람 승인·전체 정지",
+        "qa_pane" => "QA 화면",
+        "settings_pairing" => "설정·기기 연결",
+        "health_studio" => "건강 스튜디오",
+        _ => "일반 화면",
+    }
+}
+
 fn build_bounded_repro_steps(
     surface: ReproSurface,
     baseline_ref: &str,
@@ -1169,7 +1263,12 @@ fn build_bounded_repro_steps(
         .or(target_url)
         .or_else(|| signals.routes.first().map(String::as_str))
         .unwrap_or("/");
-    let journey_label = signals.feature_map_journeys.join(", ");
+    let journey_label = signals
+        .feature_map_journeys
+        .iter()
+        .map(|j| journey_display_label(j))
+        .collect::<Vec<_>>()
+        .join(", ");
     let probe_tool = match surface {
         ReproSurface::Web => "qa_browser",
         ReproSurface::Gpui => "control_desk_gpui",
@@ -1184,7 +1283,7 @@ fn build_bounded_repro_steps(
             title: "사전 진단 게이트 확인".to_string(),
             tool: "desk-doctor".to_string(),
             target_ref: None,
-            action_summary: "격리된 임시 홈·포트에서 desk-doctor --json으로 drivable=true와 hostMode 정상을 확인합니다."
+            action_summary: "격리된 임시 홈과 별도 포트에서 사전 진단을 실행해 서버와 실행 환경이 정상인지 확인합니다."
                 .to_string(),
             read_only: true,
             requires_approval: true,
@@ -1193,11 +1292,11 @@ fn build_bounded_repro_steps(
         ReproStepSpec {
             step_index: 2,
             id: "feature_map_selector_check".to_string(),
-            title: "Feature Map 셀렉터·경로 정합성 검증".to_string(),
+            title: "화면 요소·경로 정합성 검증".to_string(),
             tool: "feature-map".to_string(),
             target_ref: Some(target_ref.to_string()),
             action_summary: format!(
-                "관련 여정({journey_label})의 Feature Map 셀렉터와 경로({probe_target})가 현재 코드와 일치하는지 정적으로 확인합니다."
+                "관련 사용자 흐름({journey_label})의 대상 경로({probe_target})와 화면 식별자가 현재 코드와 일치하는지 확인합니다."
             ),
             read_only: true,
             requires_approval: true,
@@ -1210,7 +1309,7 @@ fn build_bounded_repro_steps(
             tool: probe_tool.to_string(),
             target_ref: Some(baseline_ref.to_string()),
             action_summary: format!(
-                "격리 샌드박스에서 기준 커밋({baseline_ref})의 {probe_target} 경로를 읽기 전용으로 탐색하고 진단·화면을 수집합니다."
+                "격리 환경에서 기준 커밋({baseline_ref})의 {probe_target} 경로를 읽기 전용으로 확인하고 화면과 진단 로그를 수집합니다."
             ),
             read_only: true,
             requires_approval: true,
@@ -1223,7 +1322,7 @@ fn build_bounded_repro_steps(
             tool: probe_tool.to_string(),
             target_ref: Some(target_ref.to_string()),
             action_summary: format!(
-                "동일 입력·뷰포트로 비교 대상({target_ref})의 {probe_target} 경로를 읽기 전용으로 재현하고 콘솔·HTTP 오류를 수집합니다."
+                "같은 입력과 화면 크기로 비교 대상({target_ref})의 {probe_target} 경로를 읽기 전용으로 재현하고 콘솔·응답 오류를 수집합니다."
             ),
             read_only: true,
             requires_approval: true,
@@ -1236,7 +1335,7 @@ fn build_bounded_repro_steps(
             tool: "qa_diff_report".to_string(),
             target_ref: Some(format!("{baseline_ref}..{target_ref}")),
             action_summary: format!(
-                "{baseline_ref}와 {target_ref}의 화면·DOM·상태 코드를 비교해 회귀 여부를 판정합니다(시크릿 마스킹 필수)."
+                "{baseline_ref}와 {target_ref}의 화면·DOM·상태 코드를 비교해 회귀 여부를 정리합니다(시크릿 마스킹 필수)."
             ),
             read_only: true,
             requires_approval: true,
@@ -1245,10 +1344,10 @@ fn build_bounded_repro_steps(
         ReproStepSpec {
             step_index: 6,
             id: "seal_evidence_receipt".to_string(),
-            title: "관찰 증거 영수증 봉인".to_string(),
+            title: "관찰 증거 리포트 정리".to_string(),
             tool: "evidence-receipt".to_string(),
             target_ref: None,
-            action_summary: "검증 완료 범위와 미검증 범위를 분리해 SHA-256 증거 리포트를 저장합니다(af run.done·머지 승인 대체 불가)."
+            action_summary: "직접 확인한 범위와 아직 확인하지 못한 범위를 나누어 증거 리포트로 남깁니다(완료 판정이나 PR 머지 승인을 대신하지 않음)."
                 .to_string(),
             read_only: true,
             requires_approval: true,
@@ -1257,17 +1356,17 @@ fn build_bounded_repro_steps(
     ];
 
     if !signals.selectors.is_empty() && steps.len() < MAX_REPRO_STEPS {
-        let joined = signals.selectors.iter().take(4).cloned().collect::<Vec<_>>().join(", ");
         steps.insert(
             4,
             ReproStepSpec {
                 step_index: 5,
                 id: "selector_targeted_capture".to_string(),
-                title: "식별된 UI 셀렉터 바운딩·상태 점검".to_string(),
+                title: "식별된 화면 요소 레이아웃·상태 점검".to_string(),
                 tool: probe_tool.to_string(),
                 target_ref: Some(target_ref.to_string()),
                 action_summary: format!(
-                    "장애 보고에서 추출한 셀렉터({joined})의 노출 상태·잘림·오버플로를 읽기 전용으로 측정합니다."
+                    "장애 보고에서 추출한 화면 요소 {}개의 표시 상태, 잘림, 오버플로를 읽기 전용으로 측정합니다.",
+                    signals.selectors.len()
                 ),
                 read_only: true,
                 requires_approval: true,
@@ -1304,7 +1403,10 @@ fn load_repro_runs(data_dir: &Path) -> Result<Vec<OncallReproPlan>, OncallError>
         return Ok(Vec::new());
     }
     let raw = fs::read_to_string(&path).map_err(|err| {
-        OncallError::internal("repro_store_read_failed", format!("Failed to read store: {err}"))
+        OncallError::internal(
+            "repro_store_read_failed",
+            format!("Failed to read store: {err}"),
+        )
     })?;
     let store: PersistedReproStore = serde_json::from_str(&raw).map_err(|err| {
         OncallError::internal(
@@ -1312,13 +1414,22 @@ fn load_repro_runs(data_dir: &Path) -> Result<Vec<OncallReproPlan>, OncallError>
             format!("Corrupt on-call repro store: {err}"),
         )
     })?;
+    if store.schema_version != ONCALL_REPRO_SCHEMA_VERSION {
+        return Err(OncallError::internal(
+            "repro_store_schema_mismatch",
+            "Unsupported on-call repro store schema version.",
+        ));
+    }
     Ok(store.runs)
 }
 
 fn save_repro_runs(data_dir: &Path, runs: &[OncallReproPlan]) -> Result<(), OncallError> {
     let dir = data_dir.join(ONCALL_SUBDIR);
     fs::create_dir_all(&dir).map_err(|err| {
-        OncallError::internal("repro_store_mkdir_failed", format!("Failed to create dir: {err}"))
+        OncallError::internal(
+            "repro_store_mkdir_failed",
+            format!("Failed to create dir: {err}"),
+        )
     })?;
     let store = PersistedReproStore {
         schema_version: ONCALL_REPRO_SCHEMA_VERSION.to_string(),
@@ -1335,7 +1446,10 @@ fn save_repro_runs(data_dir: &Path, runs: &[OncallReproPlan]) -> Result<(), Onca
     let target = repro_store_path(data_dir);
     let tmp = dir.join(format!(".{REPRO_RUNS_FILE}.{}.tmp", Uuid::new_v4().simple()));
     fs::write(&tmp, format!("{encoded}\n")).map_err(|err| {
-        OncallError::internal("repro_store_write_failed", format!("Failed to write tmp: {err}"))
+        OncallError::internal(
+            "repro_store_write_failed",
+            format!("Failed to write tmp: {err}"),
+        )
     })?;
     fs::rename(&tmp, &target).map_err(|err| {
         let _ = fs::remove_file(&tmp);
@@ -1348,10 +1462,23 @@ fn save_repro_runs(data_dir: &Path, runs: &[OncallReproPlan]) -> Result<(), Onca
 
 fn persist_new_plan(data_dir: &Path, plan: OncallReproPlan) -> Result<(), OncallError> {
     let mut runs = load_repro_runs(data_dir)?;
-    runs.insert(0, plan);
-    if runs.len() > MAX_REPRO_RUNS_STORED {
-        runs.truncate(MAX_REPRO_RUNS_STORED);
+    for existing in &mut runs {
+        sanitize_loaded_plan(existing);
     }
+    if runs.len() >= MAX_REPRO_RUNS_STORED {
+        if let Some(evict_idx) = runs
+            .iter()
+            .rposition(|r| r.approval_status != ReproApprovalStatus::AwaitingOwnerApproval)
+        {
+            runs.remove(evict_idx);
+        } else {
+            return Err(OncallError::conflict(
+                "repro_queue_full",
+                "Maximum number of pending approval repro plans reached; decide existing plans first.",
+            ));
+        }
+    }
+    runs.insert(0, plan);
     save_repro_runs(data_dir, &runs)
 }
 
@@ -1363,6 +1490,9 @@ fn apply_plan_decision(
     reason: Option<String>,
 ) -> Result<OncallReproPlan, OncallError> {
     let mut runs = load_repro_runs(data_dir)?;
+    for existing in &mut runs {
+        sanitize_loaded_plan(existing);
+    }
     let Some(entry) = runs.iter_mut().find(|r| r.plan_id == plan_id) else {
         return Err(OncallError::not_found(
             "plan_not_found",
@@ -1378,7 +1508,7 @@ fn apply_plan_decision(
     let now = Utc::now().to_rfc3339();
     entry.approval_status = target_status;
     entry.decision_actor = if actor.is_empty() {
-        Some("owner".to_string())
+        Some("desktop_owner:local".to_string())
     } else {
         Some(actor)
     };
@@ -1391,311 +1521,12 @@ fn apply_plan_decision(
     Ok(updated)
 }
 
-fn load_hill_climb_runs(
-    data_dir: &Path,
-    limit: usize,
-) -> Result<Vec<HillClimbRunSummary>, OncallError> {
-    let eval_root = data_dir.join(SKILL_EVAL_SUBDIR);
-    if !eval_root.exists() {
-        return Ok(Vec::new());
-    }
-
-    let mut summaries = Vec::new();
-    let runs_dir = eval_root.join(SKILL_EVAL_RUNS_SUBDIR);
-    if runs_dir.is_dir() {
-        let mut files: Vec<PathBuf> = fs::read_dir(&runs_dir)
-            .map_err(|err| {
-                OncallError::internal(
-                    "hill_climb_read_failed",
-                    format!("Failed to list hill-climb runs: {err}"),
-                )
-            })?
-            .filter_map(|entry| entry.ok().map(|e| e.path()))
-            .filter(|path| path.extension().and_then(|ext| ext.to_str()) == Some("json"))
-            .collect();
-        files.sort();
-        files.reverse();
-
-        for file_path in files.into_iter().take(MAX_HILL_CLIMB_RUNS) {
-            let Ok(meta) = fs::metadata(&file_path) else {
-                continue;
-            };
-            if meta.len() > MAX_HILL_CLIMB_FILE_BYTES {
-                continue;
-            }
-            let Ok(raw) = fs::read_to_string(&file_path) else {
-                continue;
-            };
-            let Ok(val) = serde_json::from_str::<Value>(&raw) else {
-                continue;
-            };
-            if let Some(summary) = parse_hill_climb_run_value(&file_path, &val) {
-                summaries.push(summary);
-            }
-        }
-    }
-
-    let ledger_path = eval_root.join(SKILL_EVAL_LEDGER_FILE);
-    if ledger_path.is_file()
-        && let Ok(meta) = fs::metadata(&ledger_path)
-        && meta.len() <= MAX_HILL_CLIMB_FILE_BYTES
-        && let Ok(raw) = fs::read_to_string(&ledger_path)
-        && let Ok(val) = serde_json::from_str::<Value>(&raw)
-    {
-        append_ledger_only_summaries(&val, &mut summaries);
-    }
-
-    summaries.truncate(limit);
-    Ok(summaries)
-}
-
-fn round_score(val: f64) -> f64 {
-    if !val.is_finite() {
-        return 0.0;
-    }
-    (val * 10_000.0).round() / 10_000.0
-}
-
-fn parse_hill_climb_run_value(path: &Path, val: &Value) -> Option<HillClimbRunSummary> {
-    let obj = val.as_object()?;
-    let verdict = obj
-        .get("verdict")
-        .and_then(Value::as_str)
-        .map(|s| redact_and_bound_text(s, 64).0)
-        .filter(|s| !s.is_empty())?;
-    let incumbent = obj.get("incumbent").and_then(Value::as_object);
-    let baseline = obj.get("baseline").and_then(Value::as_object).or(incumbent);
-    let skill_id = incumbent
-        .and_then(|m| m.get("skillId"))
-        .or_else(|| obj.get("skillId"))
-        .and_then(Value::as_str)
-        .map(|s| redact_and_bound_text(s, 128).0)
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| {
-            path.file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or("unknown-skill")
-                .to_string()
-        });
-    let skill_version = incumbent
-        .and_then(|m| m.get("skillVersion"))
-        .or_else(|| obj.get("skillVersion"))
-        .and_then(Value::as_str)
-        .map(|s| redact_and_bound_text(s, 64).0)
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "1.0.0".to_string());
-
-    let baseline_score = round_score(
-        baseline
-            .and_then(|m| m.get("score"))
-            .or_else(|| obj.get("baselineScore"))
-            .and_then(Value::as_f64)
-            .unwrap_or(0.0),
-    );
-    let best_score = round_score(
-        incumbent
-            .and_then(|m| m.get("score"))
-            .or_else(|| obj.get("bestScore"))
-            .and_then(Value::as_f64)
-            .unwrap_or(baseline_score),
-    );
-    let skill_lift = round_score(best_score - baseline_score);
-
-    let max_rounds = obj
-        .get("maxRounds")
-        .and_then(Value::as_u64)
-        .map(|v| (v as u32).clamp(1, MAX_HILL_ROUNDS_CAP))
-        .unwrap_or(MAX_HILL_ROUNDS_CAP);
-    let rounds_executed = obj
-        .get("roundsExecuted")
-        .and_then(Value::as_u64)
-        .map(|v| (v as u32).min(MAX_HILL_ROUNDS_CAP))
-        .unwrap_or(0);
-    let cumulative_rounds_used = obj
-        .get("cumulativeRoundsUsed")
-        .and_then(Value::as_u64)
-        .map(|v| v as u32)
-        .unwrap_or(rounds_executed);
-    let paid_llm_calls = obj
-        .get("paidLlmCalls")
-        .and_then(Value::as_u64)
-        .map(|v| v as u32)
-        .unwrap_or(0);
-    let benchmark_sha256 = obj
-        .get("benchmarkSha256")
-        .and_then(Value::as_str)
-        .map(|s| redact_and_bound_text(s, 80).0)
-        .filter(|s| !s.is_empty());
-    let blind_ab_winner = obj
-        .get("blindAbWinner")
-        .and_then(Value::as_str)
-        .map(|s| redact_and_bound_text(s, 64).0)
-        .filter(|s| !s.is_empty())
-        .or_else(|| {
-            if skill_lift > 0.0 {
-                Some("candidate".to_string())
-            } else {
-                Some("incumbent".to_string())
-            }
-        });
-    let updated_at = obj
-        .get("generatedAt")
-        .or_else(|| obj.get("updatedAt"))
-        .and_then(Value::as_str)
-        .map(|s| redact_and_bound_text(s, 64).0)
-        .filter(|s| !s.is_empty());
-
-    let mut rounds = Vec::new();
-    if let Some(raw_rounds) = obj.get("rounds").and_then(Value::as_array) {
-        for (idx, item) in raw_rounds.iter().take(MAX_HILL_ROUNDS_CAP as usize).enumerate() {
-            let Some(r) = item.as_object() else {
-                continue;
-            };
-            let round_number = r
-                .get("round")
-                .or_else(|| r.get("roundNumber"))
-                .and_then(Value::as_u64)
-                .map(|v| v as u32)
-                .unwrap_or((idx + 1) as u32);
-            let candidate_label = r
-                .get("description")
-                .or_else(|| r.get("candidateLabel"))
-                .and_then(Value::as_str)
-                .map(|s| redact_and_bound_text(s, 120).0)
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| format!("candidate_round_{round_number}"));
-            let inc_score = round_score(
-                r.get("incumbentScore")
-                    .and_then(Value::as_f64)
-                    .unwrap_or(baseline_score),
-            );
-            let cand_score = round_score(
-                r.get("candidateScore")
-                    .or_else(|| r.get("candidate").and_then(|c| c.get("score")))
-                    .and_then(Value::as_f64)
-                    .unwrap_or(inc_score),
-            );
-            let accepted = r.get("accepted").and_then(Value::as_bool).unwrap_or(false);
-            let reason = r
-                .get("reason")
-                .and_then(Value::as_str)
-                .map(|s| redact_and_bound_text(s, 160).0)
-                .unwrap_or_default();
-            let estimated_cost_usd = round_score(
-                r.get("estimatedCostUsd")
-                    .and_then(Value::as_f64)
-                    .unwrap_or(0.0),
-            );
-            rounds.push(HillClimbRoundSummary {
-                round_number,
-                candidate_label,
-                incumbent_score: inc_score,
-                candidate_score: cand_score,
-                score_delta: round_score(cand_score - inc_score),
-                accepted,
-                reason,
-                estimated_cost_usd,
-            });
-        }
-    }
-
-    let run_id = path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .map(|s| redact_and_bound_text(s, 96).0)
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| format!("hc-{skill_id}"));
-
-    Some(HillClimbRunSummary {
-        run_id,
-        skill_id,
-        skill_version,
-        verdict,
-        baseline_score,
-        best_score,
-        skill_lift,
-        rounds_executed,
-        max_rounds,
-        hard_max_rounds_cap: MAX_HILL_ROUNDS_CAP,
-        cumulative_rounds_used,
-        paid_llm_calls,
-        benchmark_sha256,
-        blind_ab_winner,
-        requires_owner_approval_to_swap_pin: true,
-        updated_at,
-        rounds,
-    })
-}
-
-fn append_ledger_only_summaries(val: &Value, summaries: &mut Vec<HillClimbRunSummary>) {
-    let Some(entries) = val.get("entries").and_then(Value::as_object) else {
-        return;
-    };
-    let existing_keys: BTreeSet<(String, Option<String>)> = summaries
-        .iter()
-        .map(|s| (s.skill_id.clone(), s.benchmark_sha256.clone()))
-        .collect();
-    for (raw_key, entry) in entries {
-        if summaries.len() >= MAX_HILL_CLIMB_RUNS {
-            break;
-        }
-        let Some(obj) = entry.as_object() else {
-            continue;
-        };
-        let skill_id = obj
-            .get("skillId")
-            .and_then(Value::as_str)
-            .map(|s| redact_and_bound_text(s, 128).0)
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| redact_and_bound_text(raw_key, 128).0);
-        let benchmark_sha256 = obj
-            .get("benchmarkSha256")
-            .and_then(Value::as_str)
-            .map(|s| redact_and_bound_text(s, 80).0)
-            .filter(|s| !s.is_empty());
-        if existing_keys.contains(&(skill_id.clone(), benchmark_sha256.clone())) {
-            continue;
-        }
-        let rounds_used = obj
-            .get("roundsUsed")
-            .and_then(Value::as_u64)
-            .map(|v| v as u32)
-            .unwrap_or(0);
-        let verdict = obj
-            .get("lastVerdict")
-            .and_then(Value::as_str)
-            .map(|s| redact_and_bound_text(s, 64).0)
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "UNKNOWN".to_string());
-        let short_key = sha256_short_hex(raw_key.as_bytes());
-        summaries.push(HillClimbRunSummary {
-            run_id: format!("ledger-{short_key}"),
-            skill_id,
-            skill_version: "pinned".to_string(),
-            verdict,
-            baseline_score: 0.0,
-            best_score: 0.0,
-            skill_lift: 0.0,
-            rounds_executed: rounds_used.min(MAX_HILL_ROUNDS_CAP),
-            max_rounds: MAX_HILL_ROUNDS_CAP,
-            hard_max_rounds_cap: MAX_HILL_ROUNDS_CAP,
-            cumulative_rounds_used: rounds_used,
-            paid_llm_calls: 0,
-            benchmark_sha256,
-            blind_ab_winner: None,
-            requires_owner_approval_to_swap_pin: true,
-            updated_at: None,
-            rounds: Vec::new(),
-        });
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn validate_safe_git_ref_rejects_shell_injection_and_traversal() {
+    fn validate_safe_git_ref_rejects_shell_injection_and_check_ref_format_violations() {
         assert!(validate_safe_git_ref("main").is_ok());
         assert!(validate_safe_git_ref("HEAD~1").is_ok());
         assert!(validate_safe_git_ref("feat/195-oncall_repro.v1").is_ok());
@@ -1703,27 +1534,50 @@ mod tests {
         assert!(validate_safe_git_ref("main..evil").is_err());
         assert!(validate_safe_git_ref("main;echo hi").is_err());
         assert!(validate_safe_git_ref("main$(whoami)").is_err());
+        assert!(validate_safe_git_ref("branch.lock").is_err());
+        assert!(validate_safe_git_ref("refs/.hidden").is_err());
+        assert!(validate_safe_git_ref("^HEAD").is_err());
+        assert!(validate_safe_git_ref("~1").is_err());
         assert!(validate_safe_git_ref("").is_err());
     }
 
     #[test]
-    fn parse_incident_signals_extracts_deterministic_tokens() {
-        let signals = parse_incident_signals(
-            "HTTP 503 TypeError on /api/bots/health-summary at commit 3d4212576 near testid:bots-page",
-            None,
-            &[],
-        );
+    fn parse_incident_signals_handles_korean_utf8_boundaries_and_ignores_redaction_hashes() {
+        let text = "가나다라마바사아자 503 오류 발생 [REDACTED sha256:9adbc1234567] commit 3d4212576";
+        let signals = parse_incident_signals(text, Some("/bots"), &["testid:bots-page".to_string()]);
         assert!(signals.http_statuses.contains(&503));
-        assert!(signals.error_classes.contains(&"TypeError".to_string()));
-        assert!(signals.routes.contains(&"/api/bots/health-summary".to_string()));
-        assert!(signals.selectors.contains(&"testid:bots-page".to_string()));
         assert!(signals.candidate_refs.contains(&"3d4212576".to_string()));
+        assert!(!signals.candidate_refs.contains(&"9adbc1234567".to_string()));
+        assert_eq!(infer_surface(text, &signals), ReproSurface::Web);
     }
 
     #[test]
-    fn infer_surface_avoids_substring_false_positives_and_prefers_selectors() {
-        let text = "Previous build [REDACTED sha256:9adbc1234567] failed on /bots";
-        let signals = parse_incident_signals(text, Some("/bots"), &["testid:bots-page".to_string()]);
-        assert_eq!(infer_surface(text, &signals), ReproSurface::Web);
+    fn is_class_b_off_value_matches_exact_one_only() {
+        assert!(is_class_b_off_value(Some("1")));
+        assert!(is_class_b_off_value(Some(" 1 ")));
+        assert!(!is_class_b_off_value(Some("true")));
+        assert!(!is_class_b_off_value(Some("0")));
+        assert!(!is_class_b_off_value(None));
+    }
+
+    #[test]
+    fn ssrf_host_guard_blocks_metadata_and_private_networks_but_allows_loopback() {
+        assert!(
+            validate_and_redact_target_url(Some("http://127.0.0.1:4173/bots".to_string())).is_ok()
+        );
+        assert!(
+            validate_and_redact_target_url(Some("http://localhost:3000/bots".to_string())).is_ok()
+        );
+        assert!(
+            validate_and_redact_target_url(Some(
+                "http://169.254.169.254/latest/meta-data/".to_string()
+            ))
+            .is_err()
+        );
+        assert!(validate_and_redact_target_url(Some("http://10.0.0.1/admin".to_string())).is_err());
+        assert!(
+            validate_and_redact_target_url(Some("https://service.internal/bots".to_string()))
+                .is_err()
+        );
     }
 }

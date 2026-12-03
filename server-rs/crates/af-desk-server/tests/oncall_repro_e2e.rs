@@ -7,9 +7,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use af_desk_server::config::{Config, HostMode};
+use af_desk_server::hill_climb_runs::{HILL_CLIMB_SUMMARY_SCHEMA_VERSION, MAX_HILL_ROUNDS_CAP};
 use af_desk_server::oncall_repro::{
-    HILL_CLIMB_SUMMARY_SCHEMA_VERSION, MAX_HILL_ROUNDS_CAP, MAX_INCIDENT_TEXT_BYTES,
-    MAX_REPRO_STEPS, ONCALL_REPRO_SCHEMA_VERSION, OncallReproContext, try_handle_oncall_repro,
+    MAX_INCIDENT_TEXT_BYTES, MAX_REPRO_STEPS, ONCALL_REPRO_SCHEMA_VERSION, OncallReproContext,
+    try_handle_oncall_repro,
 };
 use af_desk_server::server::{ServerState, ShutdownSignals, serve_with_signals};
 use http::{Method, StatusCode};
@@ -177,20 +178,20 @@ async fn pair_session_token(
 }
 
 #[tokio::test]
-async fn oncall_repro_plan_redacts_secrets_enforces_readonly_approval_and_persists() {
+async fn oncall_repro_plan_handles_korean_utf8_redacts_secrets_and_gates_owner_approval() {
     let (root, port, _state, task) = spawn_server("plan-lifecycle", HostMode::Normal).await;
     let api_key_canary = "sk-ant-api03-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
     let bearer_canary = "Bearer secret_live_token_9876543210abcdef";
     let url_secret_canary = "superSecretPass123";
 
     let incident_body = json!({
-        "title": format!("Bot workspace returns HTTP 503 after commit 3d4212576 with {api_key_canary}"),
-        "incidentSummary": format!("User hits TypeError on /bots near testid:bot-workspace with {bearer_canary}"),
+        "title": format!("가나다라마바사아자 503 오류 발생 (커밋 3d4212576) {api_key_canary}"),
+        "incidentSummary": format!("봇 대화 화면에서 503 오류 및 TypeError가 /bots near testid:bot-workspace 에서 재현됩니다 {bearer_canary}"),
         "errorLog": "HTTP status 503 returned from /api/bots/health-summary",
         "baselineRef": "HEAD~1",
         "targetRef": "main",
         "affectedRoute": "/bots",
-        "targetUrl": format!("https://alice:{url_secret_canary}@example.internal/bots?api_key={api_key_canary}"),
+        "targetUrl": format!("http://alice:{url_secret_canary}@127.0.0.1:4173/bots?api_key={api_key_canary}"),
         "selectors": ["testid:bots-page", "testid:bot-workspace"]
     });
 
@@ -223,6 +224,15 @@ async fn oncall_repro_plan_redacts_secrets_enforces_readonly_approval_and_persis
     assert_eq!(receipt["paidLlmCalls"], 0);
     assert_eq!(receipt["autoMutate"], false);
     assert_eq!(receipt["notAfRunDone"], true);
+    let verified: Vec<&str> = receipt["verifiedScope"]
+        .as_array()
+        .expect("verifiedScope")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(verified.contains(&"readonly_plan_spec_generated"));
+    assert!(!verified.contains(&"readonly_sandbox_bounds_enforced"));
+
     let sha = receipt["specSha256"].as_str().expect("specSha256");
     assert_eq!(sha.len(), 64);
     assert!(sha.bytes().all(|b| b.is_ascii_hexdigit()));
@@ -235,13 +245,13 @@ async fn oncall_repro_plan_redacts_secrets_enforces_readonly_approval_and_persis
         .filter_map(Value::as_u64)
         .collect();
     assert!(statuses.contains(&503));
-    let error_classes: Vec<&str> = signals["errorClasses"]
+    let candidate_refs: Vec<&str> = signals["candidateRefs"]
         .as_array()
-        .expect("errorClasses")
+        .expect("candidateRefs")
         .iter()
         .filter_map(Value::as_str)
         .collect();
-    assert!(error_classes.contains(&"TypeError"));
+    assert!(candidate_refs.contains(&"3d4212576"));
 
     let steps = plan["steps"].as_array().expect("steps");
     assert!(!steps.is_empty());
@@ -249,6 +259,10 @@ async fn oncall_repro_plan_redacts_secrets_enforces_readonly_approval_and_persis
     for step in steps {
         assert_eq!(step["readOnly"], true);
         assert_eq!(step["requiresApproval"], true);
+        let summary = step["actionSummary"].as_str().expect("actionSummary");
+        assert!(!summary.contains("af run.done"));
+        assert!(!summary.contains("desk-doctor --json"));
+        assert!(!summary.contains("hostMode"));
     }
 
     let stored_raw = fs::read_to_string(root.join("data/oncall-repro/runs.json"))
@@ -260,6 +274,21 @@ async fn oncall_repro_plan_redacts_secrets_enforces_readonly_approval_and_persis
     assert!(!root.join("repo/.agent-flow").exists());
 
     let plan_id = plan["planId"].as_str().expect("planId").to_string();
+
+    let mobile_std_token = pair_session_token(port, "mobile:standard", &[], "phone-std").await;
+    let (st_mobile_decide, _, mobile_decide_body) = send_request_raw(
+        port,
+        "POST",
+        &format!("/api/oncall/repro-runs/{plan_id}/decision"),
+        Some(&mobile_std_token),
+        Some(&json!({ "decision": "approve" })),
+    )
+    .await;
+    assert_eq!(st_mobile_decide, StatusCode::FORBIDDEN);
+    assert_eq!(
+        mobile_decide_body["error"]["code"],
+        "owner_approval_required"
+    );
 
     let (st_list, raw_list, listed) = send_request_raw(
         port,
@@ -319,40 +348,70 @@ async fn oncall_repro_plan_redacts_secrets_enforces_readonly_approval_and_persis
 }
 
 #[tokio::test]
-async fn oncall_repro_rejects_invalid_inputs_methods_and_unauthorized_scopes() {
+async fn oncall_repro_rejects_invalid_inputs_ssrf_json_leak_methods_and_scopes() {
     let (root, port, _state, task) = spawn_server("validation-and-auth", HostMode::Normal).await;
 
     let (st_unauth, _, _) =
         send_request_raw(port, "GET", "/api/oncall/repro-runs", None, None).await;
     assert_eq!(st_unauth, StatusCode::UNAUTHORIZED);
 
-    let (st_bad_ref, _, bad_ref) = send_request_raw(
+    let secret_variant = "sk-ant-api03-SECRETJSONERROR123456789012345678901234567890";
+    let (st_bad_json, raw_bad_json, bad_json) = send_request_raw(
         port,
         "POST",
         "/api/oncall/repro-plan",
         Some(TEST_TOKEN),
-        Some(&json!({
-            "title": "Check injection",
-            "baselineRef": "--upload-pack=sh"
-        })),
+        Some(&json!({ "surface": secret_variant })),
     )
     .await;
-    assert_eq!(st_bad_ref, StatusCode::BAD_REQUEST);
-    assert_eq!(bad_ref["error"]["code"], "invalid_git_ref");
+    assert_eq!(st_bad_json, StatusCode::BAD_REQUEST);
+    assert_eq!(bad_json["error"]["code"], "invalid_json");
+    assert!(!raw_bad_json.contains(secret_variant));
 
-    let (st_bad_url, _, bad_url) = send_request_raw(
-        port,
-        "POST",
-        "/api/oncall/repro-plan",
-        Some(TEST_TOKEN),
-        Some(&json!({
-            "title": "Bad URL scheme",
-            "targetUrl": "file:///etc/passwd"
-        })),
-    )
-    .await;
-    assert_eq!(st_bad_url, StatusCode::BAD_REQUEST);
-    assert_eq!(bad_url["error"]["code"], "invalid_target_url");
+    for bad_ref in ["--upload-pack=sh", "branch.lock", "refs/.hidden", "^HEAD"] {
+        let (st_bad_ref, _, body) = send_request_raw(
+            port,
+            "POST",
+            "/api/oncall/repro-plan",
+            Some(TEST_TOKEN),
+            Some(&json!({
+                "title": "Check ref validation",
+                "baselineRef": bad_ref
+            })),
+        )
+        .await;
+        assert_eq!(
+            st_bad_ref,
+            StatusCode::BAD_REQUEST,
+            "expected 400 for {bad_ref}: {body}"
+        );
+        assert_eq!(body["error"]["code"], "invalid_git_ref");
+    }
+
+    for bad_url in [
+        "file:///etc/passwd",
+        "http://169.254.169.254/latest/meta-data/",
+        "http://10.0.0.5/internal",
+        "https://db.internal/health",
+    ] {
+        let (st_bad_url, _, body) = send_request_raw(
+            port,
+            "POST",
+            "/api/oncall/repro-plan",
+            Some(TEST_TOKEN),
+            Some(&json!({
+                "title": "Bad URL",
+                "targetUrl": bad_url
+            })),
+        )
+        .await;
+        assert_eq!(
+            st_bad_url,
+            StatusCode::BAD_REQUEST,
+            "expected 400 for {bad_url}: {body}"
+        );
+        assert_eq!(body["error"]["code"], "invalid_target_url");
+    }
 
     let (st_empty, _, empty_body) = send_request_raw(
         port,
@@ -398,6 +457,16 @@ async fn oncall_repro_rejects_invalid_inputs_methods_and_unauthorized_scopes() {
     .await;
     assert_eq!(st_method, StatusCode::METHOD_NOT_ALLOWED);
     assert_eq!(method_body["error"]["code"], "method_not_allowed");
+
+    let (st_prefix, _, _) = send_request_raw(
+        port,
+        "GET",
+        "/api/oncallrepro-runs",
+        Some(TEST_TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(st_prefix, StatusCode::NOT_FOUND);
 
     let repo_path = root.join("repo");
     let (st_proj, _, proj) = send_request_raw(
@@ -448,7 +517,7 @@ async fn oncall_repro_rejects_invalid_inputs_methods_and_unauthorized_scopes() {
 }
 
 #[tokio::test]
-async fn oncall_repro_respects_boot_hold_and_adr0002_unship_seam() {
+async fn oncall_repro_respects_boot_hold_prefix_boundary_and_adr0002_unship_seam() {
     let (root, port, _state, task) = spawn_server("boot-hold", HostMode::BootHold).await;
 
     let (st_get, _, body_get) = send_request_raw(
@@ -479,7 +548,7 @@ async fn oncall_repro_respects_boot_hold_and_adr0002_unship_seam() {
         &OncallReproContext {
             data_dir: &root.join("data"),
             host_mode: HostMode::Normal,
-            actor: "owner",
+            actor: "desktop_owner:local",
             raw_query: None,
             body: b"",
             csp_host: None,
@@ -499,12 +568,29 @@ async fn oncall_repro_respects_boot_hold_and_adr0002_unship_seam() {
     let unship_json: Value = serde_json::from_slice(&unship_bytes).expect("json");
     assert_eq!(unship_json["error"]["code"], "capability_unavailable");
 
+    let non_matching_prefix = try_handle_oncall_repro(
+        &Method::GET,
+        "/api/oncallX",
+        &OncallReproContext {
+            data_dir: &root.join("data"),
+            host_mode: HostMode::Normal,
+            actor: "desktop_owner:local",
+            raw_query: None,
+            body: b"",
+            csp_host: None,
+            skip_csp: true,
+            class_b_off: true,
+        },
+    )
+    .await;
+    assert!(non_matching_prefix.is_none());
+
     task.abort();
     let _ = fs::remove_dir_all(&root);
 }
 
 #[tokio::test]
-async fn hill_climb_runs_reads_offline_reports_and_redacts_secrets() {
+async fn hill_climb_runs_reads_offline_reports_on_dedicated_bots_route_and_redacts_secrets() {
     let (root, port, _state, task) = spawn_server("hill-climb-read", HostMode::Normal).await;
     let eval_runs_dir = root.join("data/skill-eval-loop/runs");
     fs::create_dir_all(&eval_runs_dir).expect("mkdir eval runs");
@@ -576,7 +662,7 @@ async fn hill_climb_runs_reads_offline_reports_and_redacts_secrets() {
     let (st, raw, body) = send_request_raw(
         port,
         "GET",
-        "/api/oncall/hill-climb-runs",
+        "/api/bots/hill-climb-runs",
         Some(TEST_TOKEN),
         None,
     )
@@ -608,6 +694,17 @@ async fn hill_climb_runs_reads_offline_reports_and_redacts_secrets() {
     assert_eq!(second["skillId"], "qa-summary");
     assert_eq!(second["verdict"], "ESCALATE_STEP_BACK");
     assert_eq!(second["cumulativeRoundsUsed"], 3);
+
+    let (st_post, _, post_body) = send_request_raw(
+        port,
+        "POST",
+        "/api/bots/hill-climb-runs",
+        Some(TEST_TOKEN),
+        Some(&json!({})),
+    )
+    .await;
+    assert_eq!(st_post, StatusCode::METHOD_NOT_ALLOWED);
+    assert_eq!(post_body["error"]["code"], "method_not_allowed");
 
     task.abort();
     let _ = fs::remove_dir_all(&root);

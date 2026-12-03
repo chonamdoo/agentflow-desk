@@ -1,17 +1,17 @@
-import { type FormEvent, useState } from "react";
+import { useState } from "react";
 import {
   Badge,
   Button,
   Card,
   CardContent,
   CardDescription,
-  CardFooter,
   CardHeader,
   CardTitle,
   Chip,
   DsIcon,
   type DsStatusTone,
   EmptyView,
+  Input,
   KeyValueList,
   RowSkeleton,
   StatCard,
@@ -23,14 +23,14 @@ import type {
   OncallReproPlan,
   OncallReproRunsResponse,
   ReproApprovalStatus,
-  ReproSurface,
 } from "./health-studio-api";
+import { OncallReproForm } from "./oncall-repro-form";
 
 const APPROVAL_META: Readonly<
   Record<ReproApprovalStatus, { readonly label: string; readonly tone: DsStatusTone }>
 > = {
   awaiting_owner_approval: { label: "사람 승인 대기", tone: "needs" },
-  approved_for_sandbox: { label: "샌드박스 승인됨", tone: "done" },
+  approved_for_sandbox: { label: "계획 승인됨", tone: "done" },
   rejected: { label: "거절됨", tone: "refusal" },
 };
 
@@ -43,14 +43,6 @@ const SEVERITY_META: Readonly<
   low: { label: "낮음", tone: "idle" },
 };
 
-const SURFACE_OPTIONS: ReadonlyArray<{ readonly id: ReproSurface; readonly label: string }> = [
-  { id: "web", label: "웹" },
-  { id: "gpui", label: "데스크톱" },
-  { id: "api", label: "서버 API" },
-  { id: "ios", label: "iOS" },
-  { id: "android", label: "Android" },
-];
-
 export interface OncallReproPanelProps {
   readonly data: OncallReproRunsResponse | null;
   readonly loading: boolean;
@@ -62,7 +54,7 @@ export interface OncallReproPanelProps {
     planId: string,
     decision: "approve" | "reject",
     reason?: string,
-  ) => Promise<void>;
+  ) => Promise<boolean>;
 }
 
 export function OncallReproPanel({
@@ -74,56 +66,40 @@ export function OncallReproPanel({
   onCreatePlan,
   onDecidePlan,
 }: OncallReproPanelProps) {
-  const [title, setTitle] = useState("");
-  const [incidentSummary, setIncidentSummary] = useState("");
-  const [errorLog, setErrorLog] = useState("");
-  const [surface, setSurface] = useState<ReproSurface>("web");
-  const [baselineRef, setBaselineRef] = useState("HEAD~1");
-  const [targetRef, setTargetRef] = useState("main");
-  const [affectedRoute, setAffectedRoute] = useState("");
-  const [decisionReason, setDecisionReason] = useState("");
   const [selectedPlanId, setSelectedPlanId] = useState<string | null>(null);
-  const [formError, setFormError] = useState<string | null>(null);
+  const [decisionReasons, setDecisionReasons] = useState<Readonly<Record<string, string>>>({});
 
   const runs = data?.runs ?? [];
   const selectedPlan = runs.find((run) => run.planId === selectedPlanId) ?? runs[0] ?? null;
+  const activeReason = selectedPlan ? (decisionReasons[selectedPlan.planId] ?? "") : "";
 
-  async function handleSubmit(event: FormEvent) {
-    event.preventDefault();
-    setFormError(null);
-    if (!title.trim() && !incidentSummary.trim() && !errorLog.trim()) {
-      setFormError("장애 제목이나 요약, 오류 로그 중 하나 이상을 입력해 주세요.");
-      return;
-    }
-    const created = await onCreatePlan({
-      title: title.trim(),
-      incidentSummary: incidentSummary.trim(),
-      ...(errorLog.trim() ? { errorLog: errorLog.trim() } : {}),
-      surface,
-      baselineRef: baselineRef.trim() || "HEAD~1",
-      targetRef: targetRef.trim() || "main",
-      ...(affectedRoute.trim() ? { affectedRoute: affectedRoute.trim() } : {}),
-    });
-    if (created) {
-      setSelectedPlanId(created.planId);
-      setTitle("");
-      setIncidentSummary("");
-      setErrorLog("");
-      setAffectedRoute("");
+  function updateReason(planId: string, value: string) {
+    setDecisionReasons((prev) => ({ ...prev, [planId]: value }));
+  }
+
+  async function handleDecision(planId: string, decision: "approve" | "reject") {
+    const ok = await onDecidePlan(planId, decision, decisionReasons[planId] ?? "");
+    if (ok) {
+      setDecisionReasons((prev) => {
+        const next = { ...prev };
+        delete next[planId];
+        return next;
+      });
     }
   }
 
   return (
     <div className="space-y-5" data-testid="health-studio-repro-panel">
       <Well
-        className="flex items-start gap-2.5 border border-line bg-[color-mix(in_oklch,var(--needs)_9%,var(--s1))] text-xs text-fg2"
+        tone="needs"
+        className="flex items-start gap-2.5 border border-line text-xs text-fg2"
         data-testid="oncall-repro-safety-banner"
       >
         <DsIcon name="shield" size={16} className="mt-0.5 shrink-0 text-[var(--needs)]" />
         <span>
-          온콜 자동 재현은 읽기 전용 샌드박스 계획만 생성하며 저장소·원장을 자동으로 수정하지
-          않습니다. 민감 정보는 저장 전에 마스킹되며, 모든 실행은 사람 승인 후 진행되고 완료
-          판정이나 머지 승인을 대신하지 않습니다.
+          온콜 자동 재현은 읽기 전용 재현 계획과 소유자 승인 기록만 관리하며 저장소·원장을 자동으로
+          수정하거나 실행하지 않습니다. 민감 정보는 저장 전에 마스킹되며, 재현 결과는 완료 판정이나
+          PR 머지 승인을 대신하지 않습니다.
         </span>
       </Well>
 
@@ -135,122 +111,17 @@ export function OncallReproPanel({
             value={data.awaitingApproval}
             data-testid="repro-stat-awaiting"
           />
-          <StatCard label="승인됨" value={data.approved} data-testid="repro-stat-approved" />
+          <StatCard label="계획 승인됨" value={data.approved} data-testid="repro-stat-approved" />
           <StatCard label="거절됨" value={data.rejected} data-testid="repro-stat-rejected" />
         </div>
       )}
 
-      <Card className="border border-line">
-        <CardHeader>
-          <CardTitle>새 온콜 재현 계획 만들기</CardTitle>
-          <CardDescription>
-            장애 보고와 비교할 커밋을 입력하면 시크릿을 마스킹한 뒤 읽기 전용 재현 단계를
-            구성합니다.
-          </CardDescription>
-        </CardHeader>
-        <form onSubmit={(event) => void handleSubmit(event)} data-testid="oncall-repro-form">
-          <CardContent className="space-y-3">
-            <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
-              <label className="space-y-1 text-xs">
-                <span className="font-medium text-fg2">장애 제목</span>
-                <input
-                  type="text"
-                  value={title}
-                  onChange={(e) => setTitle(e.target.value)}
-                  placeholder="예: 봇 대화 화면에서 503 오류 발생"
-                  data-testid="oncall-repro-title-input"
-                  className="w-full rounded-[var(--r-md)] border border-line bg-s2 px-3 py-2 text-xs text-fg placeholder:text-fg4 focus:border-line-2 focus:outline-none"
-                />
-              </label>
-              <label className="space-y-1 text-xs">
-                <span className="font-medium text-fg2">대상 표면</span>
-                <select
-                  value={surface}
-                  onChange={(e) => setSurface(e.target.value as ReproSurface)}
-                  data-testid="oncall-repro-surface-select"
-                  className="w-full rounded-[var(--r-md)] border border-line bg-s2 px-3 py-2 text-xs text-fg focus:border-line-2 focus:outline-none"
-                >
-                  {SURFACE_OPTIONS.map((opt) => (
-                    <option key={opt.id} value={opt.id}>
-                      {opt.label}
-                    </option>
-                  ))}
-                </select>
-              </label>
-            </div>
-
-            <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
-              <label className="space-y-1 text-xs">
-                <span className="font-medium text-fg2">기준 커밋</span>
-                <input
-                  type="text"
-                  value={baselineRef}
-                  onChange={(e) => setBaselineRef(e.target.value)}
-                  data-testid="oncall-repro-baseline-input"
-                  className="w-full rounded-[var(--r-md)] border border-line bg-s2 px-3 py-2 font-mono text-xs text-fg focus:border-line-2 focus:outline-none"
-                />
-              </label>
-              <label className="space-y-1 text-xs">
-                <span className="font-medium text-fg2">비교 대상</span>
-                <input
-                  type="text"
-                  value={targetRef}
-                  onChange={(e) => setTargetRef(e.target.value)}
-                  data-testid="oncall-repro-target-input"
-                  className="w-full rounded-[var(--r-md)] border border-line bg-s2 px-3 py-2 font-mono text-xs text-fg focus:border-line-2 focus:outline-none"
-                />
-              </label>
-              <label className="space-y-1 text-xs">
-                <span className="font-medium text-fg2">영향 경로 (선택)</span>
-                <input
-                  type="text"
-                  value={affectedRoute}
-                  onChange={(e) => setAffectedRoute(e.target.value)}
-                  placeholder="/bots 또는 /api/bots/health-summary"
-                  data-testid="oncall-repro-route-input"
-                  className="w-full rounded-[var(--r-md)] border border-line bg-s2 px-3 py-2 font-mono text-xs text-fg placeholder:text-fg4 focus:border-line-2 focus:outline-none"
-                />
-              </label>
-            </div>
-
-            <label className="block space-y-1 text-xs">
-              <span className="font-medium text-fg2">장애 요약</span>
-              <textarea
-                rows={2}
-                value={incidentSummary}
-                onChange={(e) => setIncidentSummary(e.target.value)}
-                placeholder="발생 조건, 기대 동작, 실제 증상을 적어 주세요."
-                data-testid="oncall-repro-summary-input"
-                className="w-full rounded-[var(--r-md)] border border-line bg-s2 px-3 py-2 text-xs text-fg placeholder:text-fg4 focus:border-line-2 focus:outline-none"
-              />
-            </label>
-
-            <label className="block space-y-1 text-xs">
-              <span className="font-medium text-fg2">오류 로그 (선택 · 시크릿 자동 마스킹)</span>
-              <textarea
-                rows={2}
-                value={errorLog}
-                onChange={(e) => setErrorLog(e.target.value)}
-                placeholder="오류 메시지나 스택 일부를 붙여 넣으면 상태 코드와 셀렉터를 추출합니다."
-                data-testid="oncall-repro-log-input"
-                className="w-full rounded-[var(--r-md)] border border-line bg-s2 px-3 py-2 font-mono text-xs text-fg placeholder:text-fg4 focus:border-line-2 focus:outline-none"
-              />
-            </label>
-
-            {(formError || error) && (
-              <p className="text-xs text-[var(--failed)]" role="alert">
-                {formError ?? error}
-              </p>
-            )}
-          </CardContent>
-          <CardFooter className="justify-between">
-            <span className="text-2xs text-fg3">유료 모델 호출 0회 · 읽기 전용 계획</span>
-            <Button type="submit" disabled={submitting} data-testid="oncall-repro-submit-btn">
-              {submitting ? "계획 생성 중…" : "재현 계획 생성"}
-            </Button>
-          </CardFooter>
-        </form>
-      </Card>
+      <OncallReproForm
+        submitting={submitting}
+        error={error}
+        onCreatePlan={onCreatePlan}
+        onCreated={(created) => setSelectedPlanId(created.planId)}
+      />
 
       {loading && runs.length === 0 ? (
         <RowSkeleton count={2} />
@@ -323,38 +194,30 @@ export function OncallReproPanel({
                     data-testid="oncall-repro-approval-box"
                   >
                     <p className="text-xs font-medium text-fg">
-                      이 읽기 전용 재현 계획을 격리 샌드박스에서 실행하도록 승인할까요?
+                      이 읽기 전용 재현 계획을 승인 기록으로 남길까요? 승인 후에도 자동 실행되지는
+                      않습니다.
                     </p>
-                    <input
+                    <Input
                       type="text"
-                      value={decisionReason}
-                      onChange={(e) => setDecisionReason(e.target.value)}
+                      value={activeReason}
+                      onChange={(e) => updateReason(selectedPlan.planId, e.target.value)}
                       placeholder="승인·거절 사유 (선택)"
                       data-testid="oncall-repro-decision-reason"
-                      className="w-full rounded-[var(--r-md)] border border-line bg-s1 px-3 py-1.5 text-xs text-fg placeholder:text-fg4 focus:outline-none"
                     />
                     <div className="flex flex-wrap items-center gap-2">
                       <Button
                         size="sm"
                         disabled={decidingPlanId === selectedPlan.planId}
-                        onClick={() => {
-                          void onDecidePlan(selectedPlan.planId, "approve", decisionReason).then(
-                            () => setDecisionReason(""),
-                          );
-                        }}
+                        onClick={() => void handleDecision(selectedPlan.planId, "approve")}
                         data-testid="oncall-repro-approve-btn"
                       >
-                        승인
+                        승인 기록
                       </Button>
                       <Button
                         size="sm"
                         variant="outline"
                         disabled={decidingPlanId === selectedPlan.planId}
-                        onClick={() => {
-                          void onDecidePlan(selectedPlan.planId, "reject", decisionReason).then(
-                            () => setDecisionReason(""),
-                          );
-                        }}
+                        onClick={() => void handleDecision(selectedPlan.planId, "reject")}
                         data-testid="oncall-repro-reject-btn"
                       >
                         거절

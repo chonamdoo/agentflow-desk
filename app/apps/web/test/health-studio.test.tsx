@@ -9,6 +9,7 @@ import {
   type HillClimbRunsResponse,
   type OncallReproPlan,
   type OncallReproRunsResponse,
+  translateStudioErrorMessage,
 } from "@/components/health-studio";
 import { renderWithClient } from "./utils";
 
@@ -140,7 +141,8 @@ const SAMPLE_REPRO_PLAN: OncallReproPlan = {
       title: "사전 진단 게이트 확인",
       tool: "desk-doctor",
       targetRef: null,
-      actionSummary: "격리된 임시 홈·포트에서 desk-doctor --json으로 drivable=true를 확인합니다.",
+      actionSummary:
+        "격리된 임시 홈과 별도 포트에서 사전 진단을 실행해 서버와 실행 환경이 정상인지 확인합니다.",
       readOnly: true,
       requiresApproval: true,
       maxDurationSec: 15,
@@ -153,9 +155,15 @@ const SAMPLE_REPRO_PLAN: OncallReproPlan = {
     paidLlmCalls: 0,
     autoMutate: false,
     notAfRunDone: true,
-    verifiedScope: ["incident_parsed_deterministically", "secret_redaction_clean"],
-    unverifiedScope: ["live_sandbox_execution_awaiting_owner_approval"],
+    verifiedScope: ["incident_parsed_deterministically", "readonly_plan_spec_generated"],
+    unverifiedScope: ["live_sandbox_execution_not_run"],
   },
+};
+
+const SECOND_REPRO_PLAN: OncallReproPlan = {
+  ...SAMPLE_REPRO_PLAN,
+  planId: "repro-def456-55667788",
+  title: "인박스 승인 목록 지연",
 };
 
 const SAMPLE_HILL_CLIMB: HillClimbRunsResponse = {
@@ -163,7 +171,7 @@ const SAMPLE_HILL_CLIMB: HillClimbRunsResponse = {
   generatedAt: "2026-12-03T06:12:00Z",
   hardMaxRoundsCap: 3,
   offlineLayerZeroDefault: true,
-  totalRuns: 1,
+  totalRuns: 2,
   passingRuns: 1,
   escalatedRuns: 0,
   runs: [
@@ -207,6 +215,25 @@ const SAMPLE_HILL_CLIMB: HillClimbRunsResponse = {
         },
       ],
     },
+    {
+      runId: "20261203-unknown-verdict",
+      skillId: "qa-summary",
+      skillVersion: "1.0.0",
+      verdict: "RAW_INTERNAL_ENUM",
+      baselineScore: 0.5,
+      bestScore: 0.5,
+      skillLift: 0,
+      roundsExecuted: 1,
+      maxRounds: 3,
+      hardMaxRoundsCap: 3,
+      cumulativeRoundsUsed: 1,
+      paidLlmCalls: 0,
+      benchmarkSha256: null,
+      blindAbWinner: null,
+      requiresOwnerApprovalToSwapPin: true,
+      updatedAt: null,
+      rounds: [],
+    },
   ],
 };
 
@@ -245,7 +272,7 @@ describe("Track C Bot/Skill Health & Hill-Climb Studio UI", () => {
           };
           return Response.json(emptyRepro);
         }
-        if (url.includes("/api/oncall/hill-climb-runs")) {
+        if (url.includes("/api/bots/hill-climb-runs")) {
           return Response.json(SAMPLE_HILL_CLIMB);
         }
         return new Response("not found", { status: 404 });
@@ -270,8 +297,9 @@ describe("Track C Bot/Skill Health & Hill-Climb Studio UI", () => {
     await waitFor(() => expect(requestedDays).toContain("30"));
   });
 
-  it("creates an approval-gated on-call repro plan and records owner approval", async () => {
+  it("creates an approval-gated repro plan, isolates decision reasons per plan, and preserves input on error", async () => {
     let plans: OncallReproPlan[] = [];
+    let failFirstDecision = true;
     const postBodies: Array<{ url: string; body: Record<string, unknown> }> = [];
 
     vi.stubGlobal(
@@ -282,26 +310,33 @@ describe("Track C Bot/Skill Health & Hill-Climb Studio UI", () => {
         if (url.includes("/api/bots/health-summary")) {
           return Response.json(SAMPLE_HEALTH_7D);
         }
-        if (url.includes("/api/oncall/hill-climb-runs")) {
+        if (url.includes("/api/bots/hill-climb-runs")) {
           return Response.json(SAMPLE_HILL_CLIMB);
         }
         if (method === "POST" && url.includes("/api/oncall/repro-plan")) {
           const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
           postBodies.push({ url, body });
-          plans = [SAMPLE_REPRO_PLAN];
+          plans = [SAMPLE_REPRO_PLAN, SECOND_REPRO_PLAN];
           return Response.json({ plan: SAMPLE_REPRO_PLAN }, { status: 201 });
         }
         if (method === "POST" && url.includes("/decision")) {
           const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
           postBodies.push({ url, body });
+          if (failFirstDecision) {
+            failFirstDecision = false;
+            return Response.json(
+              { error: { code: "owner_approval_required", message: "Forbidden" } },
+              { status: 403 },
+            );
+          }
           const updated: OncallReproPlan = {
             ...SAMPLE_REPRO_PLAN,
             approvalStatus: "approved_for_sandbox",
-            decisionActor: "owner",
+            decisionActor: "desktop_owner:local",
             decisionReason: typeof body.reason === "string" ? body.reason : null,
             decidedAt: "2026-12-03T06:15:00Z",
           };
-          plans = [updated];
+          plans = [updated, SECOND_REPRO_PLAN];
           return Response.json({ plan: updated });
         }
         if (url.includes("/api/oncall/repro-runs")) {
@@ -334,23 +369,36 @@ describe("Track C Bot/Skill Health & Hill-Climb Studio UI", () => {
 
     expect(await screen.findByTestId("oncall-repro-detail")).toBeTruthy();
     expect(postBodies[0]?.url).toContain("/api/oncall/repro-plan");
-    expect(screen.getByTestId("oncall-repro-approval-box")).toBeTruthy();
 
-    fireEvent.change(screen.getByTestId("oncall-repro-decision-reason"), {
-      target: { value: "격리 샌드박스 실행 승인" },
-    });
+    const reasonInput = screen.getByTestId("oncall-repro-decision-reason") as HTMLInputElement;
+    fireEvent.change(reasonInput, { target: { value: "첫 번째 계획 사유" } });
+
+    fireEvent.click(screen.getByTestId(`oncall-repro-item-${SECOND_REPRO_PLAN.planId}`));
+    expect((screen.getByTestId("oncall-repro-decision-reason") as HTMLInputElement).value).toBe("");
+
+    fireEvent.click(screen.getByTestId(`oncall-repro-item-${SAMPLE_REPRO_PLAN.planId}`));
+    expect((screen.getByTestId("oncall-repro-decision-reason") as HTMLInputElement).value).toBe(
+      "첫 번째 계획 사유",
+    );
+
     fireEvent.click(screen.getByTestId("oncall-repro-approve-btn"));
+    expect(await screen.findByRole("alert")).toBeTruthy();
+    expect(screen.getByRole("alert").textContent).toContain("데스크톱 소유자 세션에서만");
+    expect((screen.getByTestId("oncall-repro-decision-reason") as HTMLInputElement).value).toBe(
+      "첫 번째 계획 사유",
+    );
 
+    fireEvent.click(screen.getByTestId("oncall-repro-approve-btn"));
     await waitFor(() => {
       expect(screen.queryByTestId("oncall-repro-approval-box")).toBeNull();
     });
-    expect(postBodies[1]?.body).toEqual({
+    expect(postBodies[2]?.body).toEqual({
       decision: "approve",
-      reason: "격리 샌드박스 실행 승인",
+      reason: "첫 번째 계획 사유",
     });
   });
 
-  it("renders offline hill-climb runs with MAX_ROUNDS=3 cap and Skill Lift summary", async () => {
+  it("renders offline hill-climb runs from /api/bots/hill-climb-runs and hides raw unknown verdict in badge", async () => {
     vi.stubGlobal(
       "fetch",
       vi.fn(async (input: string | URL) => {
@@ -369,7 +417,7 @@ describe("Track C Bot/Skill Health & Hill-Climb Studio UI", () => {
             runs: [],
           });
         }
-        if (url.includes("/api/oncall/hill-climb-runs")) {
+        if (url.includes("/api/bots/hill-climb-runs")) {
           return Response.json(SAMPLE_HILL_CLIMB);
         }
         return new Response("not found", { status: 404 });
@@ -382,19 +430,34 @@ describe("Track C Bot/Skill Health & Hill-Climb Studio UI", () => {
     expect(screen.getByTestId("hill-climb-stat-cap").textContent).toContain("3회");
     expect(screen.getByText("+27.0%p", { exact: false })).toBeTruthy();
     expect(screen.getByText("후보안 우세", { exact: false })).toBeTruthy();
+
+    const unknownCard = screen.getByTestId("hill-climb-card-20261203-unknown-verdict");
+    const badge = unknownCard.querySelector('[data-slot="badge"]');
+    expect(badge?.textContent).toBe("확인 필요");
   });
 
-  it("enforces ADR-0008 SSOT with zero hardcoded hex color literals across health-studio sources", () => {
+  it("translates backend error codes to plain Korean without exposing raw protocol codes", () => {
+    const msg = translateStudioErrorMessage("capability_unavailable", 503);
+    expect(msg).not.toContain("capability_unavailable");
+    expect(msg).toContain("비활성화");
+  });
+
+  it("enforces ADR-0008 SSOT across health-studio sources with zero raw hex, color-mix, or raw form tags", () => {
     const currentDir = dirname(fileURLToPath(import.meta.url));
     const studioDir = join(currentDir, "../src/components/health-studio");
     const files = readdirSync(studioDir).filter(
       (name) => name.endsWith(".ts") || name.endsWith(".tsx"),
     );
-    expect(files.length).toBeGreaterThanOrEqual(5);
+    expect(files.length).toBeGreaterThanOrEqual(6);
     const hexPattern = /#[0-9a-fA-F]{3,8}\b/;
+    const rawFormTagPattern = /<(input|textarea|select)\b/;
     for (const file of files) {
       const content = readFileSync(join(studioDir, file), "utf8");
       expect(content, `${file} must not contain raw hex colors`).not.toMatch(hexPattern);
+      expect(content, `${file} must not contain ad-hoc color-mix`).not.toContain("color-mix(");
+      expect(content, `${file} must use design-system form primitives`).not.toMatch(
+        rawFormTagPattern,
+      );
     }
   });
 });
