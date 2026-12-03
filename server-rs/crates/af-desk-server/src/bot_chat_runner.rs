@@ -5781,6 +5781,12 @@ mod tests {
                 .windows(2)
                 .any(|w| w == ["--tools", "Read,Grep,Glob,WebSearch,WebFetch"])
         );
+        assert!(
+            claude_ro
+                .args
+                .windows(2)
+                .any(|w| w == ["--allowedTools", "Read,Grep,Glob,WebSearch,WebFetch"])
+        );
         let claude_clamped = build_bot_pass_invocation(
             "claude",
             "attempt write",

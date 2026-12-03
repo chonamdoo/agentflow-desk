@@ -485,6 +485,7 @@ async fn every_provider_injects_default_and_project_instructions() {
 
 fn assert_provider_permission_flags(
     provider: SupportedProvider,
+    isolation: IsolationScope,
     profile: ToolProfile,
     policy: TurnPermissionPolicy,
     transport: &TurnTransport,
@@ -494,9 +495,28 @@ fn assert_provider_permission_flags(
         SupportedProvider::Claude => {
             match profile {
                 ToolProfile::NoTools => assert!(spec.args.windows(2).any(|w| w == ["--tools", ""])),
-                ToolProfile::ReadOnlyExplorer => {
-                    assert!(spec.args.windows(2).any(|w| w == ["--tools", "Read,Grep,Glob"]));
-                }
+                ToolProfile::ReadOnlyExplorer => match isolation {
+                    IsolationScope::Session => {
+                        assert!(spec.args.windows(2).any(|w| w == ["--tools", "Read,Grep,Glob"]));
+                        assert!(
+                            !spec
+                                .args
+                                .iter()
+                                .any(|a| a.contains("WebSearch") || a.contains("WebFetch"))
+                        );
+                        assert!(!spec.args.iter().any(|a| a == "--allowedTools"));
+                    }
+                    IsolationScope::Bot => {
+                        assert!(
+                            spec.args
+                                .windows(2)
+                                .any(|w| w == ["--tools", "Read,Grep,Glob,WebSearch,WebFetch"])
+                        );
+                        assert!(spec.args.windows(2).any(|w| {
+                            w == ["--allowedTools", "Read,Grep,Glob,WebSearch,WebFetch"]
+                        }));
+                    }
+                },
                 ToolProfile::WriteWorker => assert!(!spec.args.iter().any(|a| a == "--tools")),
             }
             match policy {
@@ -697,6 +717,7 @@ fn permission_matrix_matches_adr_0012_option1() {
             });
             assert_provider_permission_flags(
                 provider,
+                IsolationScope::Session,
                 expected_profile,
                 expected_policy,
                 &transport,
@@ -721,6 +742,7 @@ fn permission_matrix_matches_adr_0012_option1() {
         });
         assert_provider_permission_flags(
             provider,
+            IsolationScope::Bot,
             ToolProfile::ReadOnlyExplorer,
             TurnPermissionPolicy::ReadOnly,
             &ro_bot_transport,
@@ -731,7 +753,14 @@ fn permission_matrix_matches_adr_0012_option1() {
                     .spawn_spec()
                     .args
                     .windows(2)
-                    .any(|w| w == ["--tools", "Read,Grep,Glob"])
+                    .any(|w| w == ["--tools", "Read,Grep,Glob,WebSearch,WebFetch"])
+            );
+            assert!(
+                ro_bot_transport
+                    .spawn_spec()
+                    .args
+                    .windows(2)
+                    .any(|w| w == ["--allowedTools", "Read,Grep,Glob,WebSearch,WebFetch"])
             );
         }
 
@@ -753,6 +782,7 @@ fn permission_matrix_matches_adr_0012_option1() {
         });
         assert_provider_permission_flags(
             provider,
+            IsolationScope::Bot,
             ToolProfile::NoTools,
             TurnPermissionPolicy::ReadOnly,
             &bot_transport,

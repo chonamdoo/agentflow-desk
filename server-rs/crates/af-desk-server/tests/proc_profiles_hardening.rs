@@ -858,6 +858,8 @@ printf '%s\n' '{{"result":"profile ok","session_id":"prof-sess","thread_id":"pro
 
     let call1 = fs::read_to_string(log_dir.join("call-1.argv")).expect("call 1");
     assert!(call1.contains("ARG:--tools\nARG:Read,Grep,Glob\n"));
+    assert!(!call1.contains("WebSearch"));
+    assert!(!call1.contains("WebFetch"));
     assert!(call1.contains(&today_line));
 
     let call2 = fs::read_to_string(log_dir.join("call-2.argv")).expect("call 2");
@@ -902,7 +904,8 @@ printf '%s\n' '{{"result":"profile ok","session_id":"prof-sess","thread_id":"pro
     );
 
     let call5 = fs::read_to_string(log_dir.join("call-5.argv")).expect("call 5");
-    assert!(call5.contains("ARG:--tools\nARG:Read,Grep,Glob\n"));
+    assert!(call5.contains("ARG:--tools\nARG:Read,Grep,Glob,WebSearch,WebFetch\n"));
+    assert!(call5.contains("ARG:--allowedTools\nARG:Read,Grep,Glob,WebSearch,WebFetch\n"));
     assert!(call5.contains(&today_line));
 
     let call6 = fs::read_to_string(log_dir.join("call-6.argv")).expect("call 6");
@@ -955,7 +958,13 @@ printf '%s\n' '{{"result":"profile ok","session_id":"prof-sess","thread_id":"pro
         bot_ro
             .args
             .windows(2)
-            .any(|w| w == ["--tools", "Read,Grep,Glob"])
+            .any(|w| w == ["--tools", "Read,Grep,Glob,WebSearch,WebFetch"])
+    );
+    assert!(
+        bot_ro
+            .args
+            .windows(2)
+            .any(|w| w == ["--allowedTools", "Read,Grep,Glob,WebSearch,WebFetch"])
     );
 
     fixture.finish().await;
