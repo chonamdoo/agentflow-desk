@@ -161,6 +161,9 @@ fn usage_ledger_persists_cache_metrics_idle_gap_and_exports_csv_columns() {
         cache_write_5m_tokens: Some(3_000),
         cache_write_1h_tokens: Some(9_000),
         idle_gap_ms: None,
+        prefix_sha256: Some("A1B2C3D4E5F6".to_string()),
+        peak_context_tokens: Some(42_000),
+        started_at: Some(1_796_292_000_000),
         ..Default::default()
     })
     .expect("turn 1");
@@ -185,6 +188,9 @@ fn usage_ledger_persists_cache_metrics_idle_gap_and_exports_csv_columns() {
         cache_write_5m_tokens: None,
         cache_write_1h_tokens: None,
         idle_gap_ms: None,
+        prefix_sha256: Some("a1b2c3d4e5f6".to_string()),
+        peak_context_tokens: Some(37_000),
+        started_at: Some(1_796_292_150_000),
         ..Default::default()
     })
     .expect("turn 2");
@@ -233,6 +239,9 @@ fn usage_ledger_persists_cache_metrics_idle_gap_and_exports_csv_columns() {
         "cacheWrite5mTokens",
         "cacheWrite1hTokens",
         "idleGapMs",
+        "prefixSha256",
+        "peakContextTokens",
+        "startedAt",
     ];
     assert_eq!(header, expected_cols);
     assert_eq!(rows.len(), 3);
@@ -253,6 +262,9 @@ fn usage_ledger_persists_cache_metrics_idle_gap_and_exports_csv_columns() {
     assert_eq!(rows[0][col("cacheWrite5mTokens")], "3000");
     assert_eq!(rows[0][col("cacheWrite1hTokens")], "9000");
     assert_eq!(rows[0][col("idleGapMs")], "");
+    assert_eq!(rows[0][col("prefixSha256")], "a1b2c3d4e5f6");
+    assert_eq!(rows[0][col("peakContextTokens")], "42000");
+    assert_eq!(rows[0][col("startedAt")], "1796292000000");
 
     assert_eq!(rows[1][col("turnId")], "turn-2");
     assert_eq!(rows[1][col("source")], "user");
@@ -263,6 +275,9 @@ fn usage_ledger_persists_cache_metrics_idle_gap_and_exports_csv_columns() {
     assert_eq!(rows[1][col("cacheWrite5mTokens")], "2000");
     assert_eq!(rows[1][col("cacheWrite1hTokens")], "0");
     assert_eq!(rows[1][col("idleGapMs")], "150000");
+    assert_eq!(rows[1][col("prefixSha256")], "a1b2c3d4e5f6");
+    assert_eq!(rows[1][col("peakContextTokens")], "37000");
+    assert_eq!(rows[1][col("startedAt")], "1796292150000");
 
     assert_eq!(rows[2][col("turnId")], "turn-3");
     assert_eq!(rows[2][col("source")], "automation");
@@ -273,6 +288,9 @@ fn usage_ledger_persists_cache_metrics_idle_gap_and_exports_csv_columns() {
     assert_eq!(rows[2][col("cacheWrite5mTokens")], "0");
     assert_eq!(rows[2][col("cacheWrite1hTokens")], "0");
     assert_eq!(rows[2][col("idleGapMs")], "");
+    assert_eq!(rows[2][col("prefixSha256")], "");
+    assert_eq!(rows[2][col("peakContextTokens")], "");
+    assert_eq!(rows[2][col("startedAt")], "");
 }
 
 #[test]
@@ -361,5 +379,122 @@ fn usage_cache_metrics_migration_reopens_cleanly() {
     assert_eq!(row, ("normal".to_string(), 1, 0, 0, 0, None));
 
     drop(db2);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn usage_ledger_upgrades_pre_migration_db_and_preserves_legacy_rows_and_upsert_invariants() {
+    let dir = std::env::temp_dir().join(format!("af-db-premig-{}", uuid::Uuid::new_v4()));
+    fs::create_dir_all(&dir).expect("mkdir");
+    let db_path = dir.join("desk.sqlite");
+
+    {
+        let db = DeskDb::open(&db_path, Some(&migrations_dir())).expect("initial open");
+        db.with_conn(|conn| {
+            conn.execute_batch(
+                "DROP TABLE usage_ledger;
+                 CREATE TABLE usage_ledger (
+                     session_id TEXT NOT NULL,
+                     turn_id TEXT NOT NULL,
+                     thread_id TEXT NOT NULL,
+                     project_id TEXT,
+                     provider TEXT NOT NULL,
+                     account_id TEXT,
+                     model TEXT NOT NULL,
+                     role TEXT NOT NULL,
+                     source TEXT NOT NULL,
+                     automation_id TEXT,
+                     input_tokens INTEGER NOT NULL DEFAULT 0,
+                     output_tokens INTEGER NOT NULL DEFAULT 0,
+                     cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+                     cache_write_tokens INTEGER NOT NULL DEFAULT 0,
+                     reasoning_tokens INTEGER NOT NULL DEFAULT 0,
+                     reported_cost_usd REAL,
+                     ts TEXT NOT NULL,
+                     updated_at TEXT NOT NULL,
+                     turn_kind TEXT NOT NULL DEFAULT 'normal',
+                     api_request_count INTEGER NOT NULL DEFAULT 1,
+                     last_context_tokens INTEGER NOT NULL DEFAULT 0,
+                     cache_write_5m_tokens INTEGER NOT NULL DEFAULT 0,
+                     cache_write_1h_tokens INTEGER NOT NULL DEFAULT 0,
+                     idle_gap_ms INTEGER,
+                     PRIMARY KEY (session_id, turn_id)
+                 );
+                 INSERT INTO usage_ledger (
+                     session_id, turn_id, thread_id, provider, model, role, source,
+                     input_tokens, output_tokens, ts, updated_at
+                 ) VALUES (
+                     's-legacy', 't-legacy', 'th-legacy', 'claude', 'claude-sonnet-5-5',
+                     'pm', 'user', 1200, 300, '2026-12-03T09:00:00Z', '2026-12-03T09:00:00Z'
+                 );",
+            )?;
+            Ok(())
+        })
+        .expect("simulate pre-migration table");
+        db.close().expect("close pre-migration db");
+    }
+
+    let upgraded = DeskDb::open(&db_path, Some(&migrations_dir())).expect("upgrade pre-migration db");
+    upgraded
+        .record_turn_usage(RecordTurnUsageInput {
+            session_id: "s-upgraded".to_string(),
+            turn_id: "t-1".to_string(),
+            thread_id: "th-1".to_string(),
+            provider: "claude".to_string(),
+            model: "claude-sonnet-5-5".to_string(),
+            role: "pm".to_string(),
+            source: "user".to_string(),
+            input_tokens: 1_500,
+            output_tokens: 400,
+            last_context_tokens: Some(30_000),
+            peak_context_tokens: Some(50_000),
+            prefix_sha256: Some("deadbeef".to_string()),
+            started_at: Some(1_796_290_000_000),
+            ts: Some("2026-12-03T09:05:00Z".to_string()),
+            ..Default::default()
+        })
+        .expect("insert upgraded row");
+
+    upgraded
+        .record_turn_usage(RecordTurnUsageInput {
+            session_id: "s-upgraded".to_string(),
+            turn_id: "t-1".to_string(),
+            thread_id: "th-1".to_string(),
+            provider: "claude".to_string(),
+            model: "claude-sonnet-5-5".to_string(),
+            role: "pm".to_string(),
+            source: "user".to_string(),
+            input_tokens: 1_500,
+            output_tokens: 450,
+            last_context_tokens: Some(20_000),
+            peak_context_tokens: Some(25_000),
+            prefix_sha256: None,
+            started_at: Some(1_796_290_005_000),
+            ts: Some("2026-12-03T09:05:05Z".to_string()),
+            ..Default::default()
+        })
+        .expect("upsert keeps max peak and earliest started_at");
+
+    let csv = upgraded
+        .usage_csv_with_tz("2026-12-03", "2026-12-03", None, 0)
+        .expect("export upgraded csv");
+    let (header, rows) = csv_header_and_rows(&csv);
+    let col = |name: &str| header.iter().position(|h| *h == name).expect("column");
+    assert_eq!(rows.len(), 2);
+
+    assert_eq!(rows[0][col("turnId")], "t-legacy");
+    assert_eq!(rows[0][col("prefixSha256")], "");
+    assert_eq!(rows[0][col("peakContextTokens")], "");
+    assert_eq!(rows[0][col("startedAt")], "");
+
+    assert_eq!(rows[1][col("turnId")], "t-1");
+    assert_eq!(rows[1][col("prefixSha256")], "deadbeef");
+    assert_eq!(rows[1][col("peakContextTokens")], "50000");
+    assert_eq!(rows[1][col("startedAt")], "1796290000000");
+
+    upgraded.close().expect("close upgraded");
+    drop(upgraded);
+    let reopened = DeskDb::open(&db_path, Some(&migrations_dir())).expect("idempotent reopen");
+    drop(reopened);
     let _ = fs::remove_dir_all(&dir);
 }

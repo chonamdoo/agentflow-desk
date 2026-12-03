@@ -190,6 +190,7 @@ fn init_connection(
     reconcile_pre_applied_af_delegation_approval_columns(conn, &dir)?;
     apply_drizzle_migrations(conn, &dir)?;
     ensure_qa_and_room_schema(conn)?;
+    ensure_usage_ledger_schema(conn)?;
     crate::self_improvement::ensure_self_improvement_schema(conn)?;
 
     let mut fk_stmt = conn.prepare("PRAGMA foreign_key_check;")?;
@@ -530,6 +531,23 @@ fn ensure_qa_and_room_schema(conn: &Connection) -> Result<(), DbError> {
     }
 
     ensure_p4_rooms_schema(conn)?;
+    Ok(())
+}
+
+fn ensure_usage_ledger_schema(conn: &Connection) -> Result<(), DbError> {
+    if !has_table(conn, "usage_ledger")? {
+        return Ok(());
+    }
+    let mut cols = table_columns(conn, "usage_ledger")?;
+    add_column_if_missing(conn, &mut cols, "usage_ledger", "prefix_sha256", "TEXT")?;
+    add_column_if_missing(
+        conn,
+        &mut cols,
+        "usage_ledger",
+        "peak_context_tokens",
+        "INTEGER",
+    )?;
+    add_column_if_missing(conn, &mut cols, "usage_ledger", "started_at", "INTEGER")?;
     Ok(())
 }
 

@@ -39,7 +39,8 @@ use crate::routes_batch3::{ActiveRoomRunHandle, Batch3State};
 use crate::routes_batch4::{Batch4State, sync_db_events_and_notify};
 use crate::session_runner::{
     CliProgressSignal, CliTurnError, CliUsageSnapshot, ToolProfile, UsagePersistenceTarget,
-    UsageSnapshotSink, merge_activity_events, persist_usage_snapshot, resolve_agy_env_for_session,
+    UsageSnapshotSink, compute_static_prefix_sha256, current_utc_date_instruction,
+    merge_activity_events, persist_usage_snapshot, resolve_agy_env_for_session,
 };
 
 const ROOM_RESPONSE_GUIDANCE: &str = "Answer in Korean unless the user asks otherwise. Refer to AgentFlow only as AgentFlow. Recommend only AgentFlow's own capabilities (bots, group rooms, workflows, and sessions). Whenever the question involves market trends, competitors, pricing, user reviews, recent news, GitHub issues/PRs, or verifiable external facts and WebSearch/WebFetch tools are available, run WebSearch and WebFetch first and ground every claim in live figures, dates, and source URLs rather than answering from memory; explicitly mark any unverified item. Do not modify files, spawn sub-agents, or request Desktop GUI permissions. Avoid empty filler acknowledgements; contribute concrete evidence, findings, or the single most useful next action from your role.";
@@ -1108,6 +1109,8 @@ struct RoomCliRunParams<'a> {
 async fn persist_room_pass_usage(
     params: &RoomCliRunParams<'_>,
     snapshot: Option<&CliUsageSnapshot>,
+    prefix_sha256: Option<&str>,
+    started_at: Option<i64>,
 ) {
     if snapshot.is_none() {
         return;
@@ -1138,6 +1141,8 @@ async fn persist_room_pass_usage(
             automation_id: None,
             codex_thread_id: None,
             codex_is_resumed: false,
+            prefix_sha256: prefix_sha256.map(ToString::to_string),
+            started_at,
         },
         snapshot,
     )
@@ -1244,6 +1249,8 @@ async fn run_room_cli_pass(
     let usage_sink: UsageSnapshotSink = Arc::new(std::sync::Mutex::new(None));
     let activity_sink: crate::providers::drivers::ActivityLabelSink =
         Arc::new(std::sync::Mutex::new(None));
+    let prefix_sha256 = compute_static_prefix_sha256(params.instructions.as_deref());
+    let started_at_ms = chrono::Utc::now().timestamp_millis();
     let (acp_cancel_tx, acp_cancel_rx) = oneshot::channel::<()>();
     let mut acp_cancel_tx = Some(acp_cancel_tx);
     let pass_outcome = {
@@ -1313,19 +1320,37 @@ async fn run_room_cli_pass(
     match pass_outcome {
         RoomPassOutcome::Cancelled => {
             let last_usage = usage_sink.lock().ok().and_then(|g| g.clone());
-            persist_room_pass_usage(params, last_usage.as_ref()).await;
+            persist_room_pass_usage(
+                params,
+                last_usage.as_ref(),
+                prefix_sha256.as_deref(),
+                Some(started_at_ms),
+            )
+            .await;
             record_partial_chain_tokens(params, last_usage.as_ref()).await;
             TurnExecutionResult::Cancelled
         }
         RoomPassOutcome::Stopped(trigger) => {
             let last_usage = usage_sink.lock().ok().and_then(|g| g.clone());
-            persist_room_pass_usage(params, last_usage.as_ref()).await;
+            persist_room_pass_usage(
+                params,
+                last_usage.as_ref(),
+                prefix_sha256.as_deref(),
+                Some(started_at_ms),
+            )
+            .await;
             record_partial_chain_tokens(params, last_usage.as_ref()).await;
             TurnExecutionResult::Stopped(trigger)
         }
         RoomPassOutcome::Finished(output) => match *output {
             Ok(out) => {
-                persist_room_pass_usage(params, out.usage.as_ref()).await;
+                persist_room_pass_usage(
+                    params,
+                    out.usage.as_ref(),
+                    prefix_sha256.as_deref(),
+                    Some(started_at_ms),
+                )
+                .await;
                 let tokens_used = out.usage.as_ref().map(usage_total_tokens).unwrap_or(0);
                 let empty_reply = out.machine_fallback || out.parsed.text.trim().is_empty();
                 if empty_reply && route_fallback_text(out.routing_call.as_deref()).is_none() {
@@ -1355,7 +1380,13 @@ async fn run_room_cli_pass(
                     .as_deref()
                     .cloned()
                     .or_else(|| usage_sink.lock().ok().and_then(|g| g.clone()));
-                persist_room_pass_usage(params, fallback.as_ref()).await;
+                persist_room_pass_usage(
+                    params,
+                    fallback.as_ref(),
+                    prefix_sha256.as_deref(),
+                    Some(started_at_ms),
+                )
+                .await;
                 let tokens_used = fallback.as_ref().map(usage_total_tokens).unwrap_or(0);
                 TurnExecutionResult::Failed(BotTurnFailure {
                     error: err,
@@ -1582,6 +1613,12 @@ async fn execute_single_room_bot_cli(
             shared_instructions.clone(),
         );
         let pass1_label = bot_progress_label(&display_name, "pass1");
+        let date_ctx = format!("[Turn Context]\n{}", current_utc_date_instruction());
+        let pass1_prompt = if turn_prompt.trim().is_empty() {
+            date_ctx
+        } else {
+            format!("{date_ctx}\n\n{turn_prompt}")
+        };
         let pass1_output = match run_room_cli_pass(
             &RoomCliRunParams {
                 runtime,
@@ -1594,7 +1631,7 @@ async fn execute_single_room_bot_cli(
                 agy_env: agy_env.as_ref(),
                 bot_id: &bot_id,
                 display_name: &display_name,
-                prompt: turn_prompt,
+                prompt: &pass1_prompt,
                 instructions: &pass1_turn_instructions,
                 transcript_context: transcript_context.as_deref(),
                 tool_profile: ToolProfile::NoTools,
@@ -2769,6 +2806,123 @@ mod tests {
         assert!(prompt.contains("[Global Instructions]\nRoom global guidance."));
         assert!(!prompt.contains("remaining hops"));
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn persist_room_pass_usage_records_static_prefix_sha256_peak_context_and_started_at() {
+        let dir = std::env::temp_dir().join(format!("room-usage-p1-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let migrations =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../app/apps/server/drizzle");
+        let db = Arc::new(DeskDb::open_in_memory(Some(&migrations)).expect("db"));
+        let runtime = RoomRunnerRuntime {
+            db: Arc::clone(&db),
+            state: Arc::new(Batch3State::default()),
+            realtime: Arc::new(Batch4State::default()),
+            data_dir: dir.clone(),
+        };
+        let bot = json!({ "botId": "bot-a", "displayName": "Alpha", "role": "reviewer" });
+        let bots_by_id = HashMap::from([("bot-a".to_string(), bot.clone())]);
+        let snapshot = RoomExecutionSnapshot {
+            room_id: "room-p1".to_string(),
+            name: "Ledger Room".to_string(),
+            mode: "coordinator".to_string(),
+            coordinator_bot_id: Some("bot-a".to_string()),
+            state: "TURN_ACTIVE".to_string(),
+            turn_owner: Some("bot-a".to_string()),
+            turn_seq: 1,
+            hops: 0,
+            max_hops: 6,
+            standup_next_index: 0,
+            pending_pipeline_index: 0,
+            active_chain_id: Some("chain-p1".to_string()),
+            active_chain_tokens_used: 0,
+            active_chain_token_budget: 50_000,
+            members: vec!["bot-a".to_string()],
+            messages: Vec::new(),
+            chain_visits: BTreeMap::new(),
+        };
+        let role_prompt = build_room_role_prompt(&RoomRolePromptParams {
+            bot: &bot,
+            instructions: Some("Stay concise."),
+            shared_instructions: None,
+            snapshot: &snapshot,
+            active_members: &["bot-a".to_string()],
+            bots_by_id: &bots_by_id,
+            mode_contract: "Coordinator contract",
+            tools_guidance: None,
+        });
+        let turn_instructions = TurnInstructions::compose(
+            Some(role_prompt),
+            EffectiveInstructions::empty_for_compat(),
+        );
+        let expected_hash =
+            compute_static_prefix_sha256(turn_instructions.as_deref()).expect("prefix hash");
+        let cli = ProviderCli {
+            binary: dir.join("fake-claude"),
+            path: String::new(),
+            cwd: dir.clone(),
+        };
+        let budget = crate::readonly_brief_mcp::TurnReadOnlyCallBudget::default_budget();
+        let params = RoomCliRunParams {
+            runtime: &runtime,
+            snapshot: &snapshot,
+            run_id: "run-p1",
+            cli: &cli,
+            provider: SupportedProvider::Claude,
+            account_id: Some("acct-1"),
+            model: Some("claude-sonnet-5-5"),
+            agy_env: None,
+            bot_id: "bot-a",
+            display_name: "Alpha",
+            prompt: "Review proposal",
+            instructions: &turn_instructions,
+            transcript_context: None,
+            tool_profile: ToolProfile::NoTools,
+            routing: None,
+            hop_number: 1,
+            effective_max_hops: 6,
+            phase: "running",
+            label: "Alpha",
+            estop_epoch: 0,
+            readonly_mcp_budget: &budget,
+        };
+        let mut usage = CliUsageSnapshot {
+            input_tokens: 800,
+            output_tokens: 200,
+            cache_read_tokens: 25_000,
+            cache_write_tokens: 1_200,
+            ..Default::default()
+        };
+        let metrics = usage.cache_metrics_mut();
+        metrics.api_request_count = Some(2);
+        metrics.last_context_tokens = Some(19_000);
+        metrics.peak_context_tokens = Some(27_000);
+
+        persist_room_pass_usage(
+            &params,
+            Some(&usage),
+            Some(&expected_hash),
+            Some(1_796_292_999_000),
+        )
+        .await;
+
+        let stored: (Option<String>, Option<i64>, Option<i64>, i64) = db
+            .with_conn(|conn| {
+                Ok(conn.query_row(
+                    "SELECT prefix_sha256, peak_context_tokens, started_at, last_context_tokens
+                     FROM usage_ledger
+                     WHERE session_id = 'room:room-p1' LIMIT 1",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )?)
+            })
+            .expect("query room usage");
+        assert_eq!(
+            stored,
+            (Some(expected_hash), Some(27_000), Some(1_796_292_999_000), 19_000)
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
