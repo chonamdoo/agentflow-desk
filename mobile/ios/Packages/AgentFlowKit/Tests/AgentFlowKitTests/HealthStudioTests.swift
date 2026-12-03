@@ -598,8 +598,11 @@ final class HealthStudioTests: XCTestCase {
             "http://printer.local/",
             "http://[fc00::1]/",
             "http://[fe80::1]/",
+            "http://[fe80::1%25en0]/",
             "http://[::]/",
             "http://[::ffff:169.254.169.254]/latest",
+            "http://[::169.254.169.254]/latest",
+            "http://[64:ff9b::a9fe:a9fe]/latest",
             "http://2852039166/",
             "http://0xa9fea9fe/",
             "http://0177.0.0.1/"
@@ -617,14 +620,16 @@ final class HealthStudioTests: XCTestCase {
         XCTAssertTrue(ReproPlanDraftValidation.isSafeTargetUrl("http://127.0.0.1:8080/health"))
         XCTAssertTrue(ReproPlanDraftValidation.isSafeTargetUrl("http://[::1]:8080/health"))
 
-        let oversized = ReproPlanDraftValidation.validate(
+        let jsonOverheadLog = String(repeating: "\"", count: (HealthStudioConstants.maxIncidentTextBytes / 2) + 10)
+        XCTAssertLessThan(jsonOverheadLog.utf8.count, HealthStudioConstants.maxIncidentTextBytes)
+        let oversizedByJsonEscaping = ReproPlanDraftValidation.validate(
             CreateOncallReproPlanInput(
-                title: "초대형 로그",
-                incidentSummary: "요약",
-                errorLog: String(repeating: "x", count: HealthStudioConstants.maxIncidentTextBytes - 20)
+                title: "t",
+                incidentSummary: "s",
+                errorLog: jsonOverheadLog
             )
         )
-        XCTAssertEqual(oversized, .failure(.payloadTooLarge))
+        XCTAssertEqual(oversizedByJsonEscaping, .failure(.payloadTooLarge))
 
         let valid = ReproPlanDraftValidation.validate(
             CreateOncallReproPlanInput(

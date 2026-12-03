@@ -760,7 +760,11 @@ public enum ReproPlanDraftValidation {
             || host.hasSuffix(".localhost") {
             return false
         }
-        if let v6Blocked = checkIpv6Blocked(host) {
+        if host.contains(":") {
+            let zoneStripped = host.split(separator: "%", maxSplits: 1).first.map(String.init) ?? host
+            guard let v6Blocked = checkIpv6Blocked(zoneStripped) else {
+                return false
+            }
             return !v6Blocked
         }
         if isNonStandardNumericIpLiteral(host) {
@@ -819,6 +823,15 @@ public enum ReproPlanDraftValidation {
         }
         let isIpv4Mapped = bytes[0..<10].allSatisfy { $0 == 0 } && bytes[10] == 0xff && bytes[11] == 0xff
         if isIpv4Mapped {
+            return isBlockedIpv4Octets(a: bytes[12], b: bytes[13])
+        }
+        let isIpv4Compatible = bytes[0..<12].allSatisfy { $0 == 0 }
+        if isIpv4Compatible {
+            return isBlockedIpv4Octets(a: bytes[12], b: bytes[13])
+        }
+        let isNat64 = bytes[0] == 0x00 && bytes[1] == 0x64 && bytes[2] == 0xff && bytes[3] == 0x9b
+            && bytes[4..<12].allSatisfy { $0 == 0 }
+        if isNat64 {
             return isBlockedIpv4Octets(a: bytes[12], b: bytes[13])
         }
         let isMulticast = bytes[0] == 0xff
@@ -1047,13 +1060,13 @@ public enum HealthStudioFormat {
         if trimmed.hasPrefix("ssh_attach:") {
             return "원격 세션 소유자"
         }
-        return "데스크톱 소유자"
+        return "승인 처리자"
     }
 
     public static func translateErrorKo(
         code: String?,
         fallback: String,
-        context: HealthStudioErrorContext = .createReproPlan
+        context: HealthStudioErrorContext = .healthSummary
     ) -> String {
         switch code {
         case "capability_unavailable":
