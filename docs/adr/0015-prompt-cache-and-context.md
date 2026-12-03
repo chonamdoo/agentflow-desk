@@ -520,7 +520,7 @@ PR-3·PR-5·PR-7은 캐시 측정 결과와 무관하게 진행한다(정합성 
   4. `## Open Risks & Next Steps` — 미해결 실패, TODO, 대기·보류·다음 단계(같은 `(tool, loc)`에 대해 더 큰 `seq`의 성공 이벤트가 들어오면 이전 배치에서 남은 `[open-failure]`도 해제하고, 성공 뒤 재실패는 다시 연다)
   5. `## File & Identifier Anchor List` — 파일 경로, `file:line`, ADR·이슈·승인·위임 식별자
 - 표지가 없는 기존 체크포인트 요약은 `## Earlier Summary` 구역으로 수용한다. 8,192 B 상한 검사(`render_bounded`)는 `RedactedText::redact` 적용 뒤 실제 UTF-8 바이트 길이로 수행하며, 초과 시 아래 순서대로 가장 오래된 항목부터 퇴출한다.
-  - `R4` `## Earlier Summary` → `R3` 어시스턴트 메모(`[assistant #...]`) → `R2c` 비-`file:line` 식별자 앵커 → `R2b` 일반 현재 상태 항목(`[failure #...]` 제외) → `R2a` 보조 목표(첫 목표 유지) → `R1c` `file:line` 앵커 → `R1b` 미해결 위험·다음 단계 → `R1a` 제약·결정 및 `[failure #...]` → `R0` `[Open Items]`(저장하지 않고 렌더 시 DB에서 조회하므로 퇴출 대상이 아님).
+  - `R4` `## Earlier Summary` → `R3` 어시스턴트 메모(`[assistant #...]`) → `R2c` 비-`file:line` 식별자 앵커 → `R2b` 일반 현재 상태 항목(`[failure #...]` 제외) → `R2a` 보조 목표(첫 목표 유지) → `R1c` `file:line` 앵커 → `R1b` 미해결 위험·다음 단계 → `R1a` 제약·결정 → `R1a` `[failure #...]` → `R1a` 첫 목표(초소형 상한 예외 시) → `R0` `[Open Items]`(저장하지 않고 렌더 시 DB에서 조회하므로 퇴출 대상이 아님).
 - 승인(`linked_approval_id`)과 실행(`linked_run_id`)에 연결된 메시지의 본문은 요약과 최근 20건 handoff 어디에도 넣지 않는다(DC1). 대신 handoff 조립 시점에 현재 턴 이전(`seq < before_seq`, 최근 32건)의 연결 행을 조회해 `bot_approvals.status`, `af_delegations`(`af_run_id`, `status`, `run_done_event_sha256`), `bot_runs.state`를 `[Open Items]` 구역으로만 붙인다. 체크포인트가 아직 없는 20턴 미만 대화에서도 대기 중인 승인·위임이 있으면 `[Open Items]`를 렌더한다.
 - 완료 판정은 오직 `af_delegations.run_done_event_sha256` 유무로만 표현한다(`run_done=<앞 12자|none>`). 대화 본문 안의 대소문자 무관 `run_done=` 대입은 `run_done_prose=`로 중화하고, 단어 경계 기준의 비검증 완료 주장만 `[assistant #seq unverified-note]`로 표기한다(`미완료`·`unresolved`·`unfinished` 등 부정 표현은 완료 주장으로 오분류하지 않는다).
 

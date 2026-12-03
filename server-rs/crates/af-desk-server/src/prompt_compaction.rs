@@ -486,19 +486,25 @@ pub fn compact_structured_checkpoint_with_options(
 }
 
 impl StructuredCheckpoint {
-    /// Renders this checkpoint into redacted `af-checkpoint/2` format, evicting lowest-priority entries until the redacted UTF-8 byte length is within `max_bytes`.
+    /// Renders this checkpoint into redacted `af-checkpoint/2` text, evicting lowest-priority entries until within `max_bytes`.
     pub fn render_bounded(&self, max_bytes: usize) -> String {
+        self.render_bounded_redacted(max_bytes).into_inner()
+    }
+
+    /// Renders this checkpoint directly as a `RedactedText` guaranteed to fit within `max_bytes` UTF-8 bytes.
+    pub fn render_bounded_redacted(&self, max_bytes: usize) -> RedactedText {
         if max_bytes == 0 {
-            return String::new();
+            return RedactedText::redact("");
         }
         let mut working = self.clone();
         loop {
-            let candidate = RedactedText::redact(&working.render_raw()).into_inner();
-            if candidate.len() <= max_bytes {
-                return candidate;
+            let redacted = RedactedText::redact(&working.render_raw());
+            if redacted.len() <= max_bytes {
+                return redacted;
             }
             if !evict_lowest_priority_entry(&mut working) {
-                return truncate_utf8_bytes(&candidate, max_bytes).to_string();
+                let clipped = truncate_utf8_bytes(redacted.as_str(), max_bytes);
+                return RedactedText::redact(clipped);
             }
         }
     }
@@ -622,8 +628,7 @@ pub fn compact_bot_conversation_checkpoint_structured(
         prefix_hash.as_deref(),
         CONVERSATION_SUMMARY_MAX_BYTES,
     );
-    let bounded_redacted = structured.render_bounded(CONVERSATION_SUMMARY_MAX_BYTES);
-    let redacted_summary = RedactedText::redact(&bounded_redacted);
+    let redacted_summary = structured.render_bounded_redacted(CONVERSATION_SUMMARY_MAX_BYTES);
     let source_hash = sha256_hex(redacted_summary.as_str().as_bytes());
     db.upsert_prompt_checkpoint(
         "conversation",
@@ -1327,13 +1332,30 @@ fn ingest_message_into_checkpoint(
     }
 
     let is_open_risk = contains_open_risk_signal(&clean);
-    if !is_user && !is_open_risk && contains_completion_claim(&clean) {
-        let entry = if options.guard_unverified_completions {
-            format!("[assistant #{} unverified-note] {}", msg.seq, clipped)
-        } else {
-            format!("[verified #{}] {}", msg.seq, clipped)
-        };
-        push_unique(&mut cp.current_state_and_evidence, entry);
+    if !is_user && contains_completion_claim(&clean) {
+        if options.guard_unverified_completions {
+            push_unique(
+                &mut cp.current_state_and_evidence,
+                format!("[assistant #{} unverified-note] {}", msg.seq, clipped),
+            );
+            if options.preserve_open_risks && is_open_risk {
+                push_unique(
+                    &mut cp.open_risks_and_next_steps,
+                    format!("[open-step #{} unverified-note] {}", msg.seq, clipped),
+                );
+            }
+            return;
+        }
+        push_unique(
+            &mut cp.current_state_and_evidence,
+            format!("[assistant #{} note] {}", msg.seq, clipped),
+        );
+        if options.preserve_open_risks && is_open_risk {
+            push_unique(
+                &mut cp.open_risks_and_next_steps,
+                format!("[open-step #{}] {}", msg.seq, clipped),
+            );
+        }
         return;
     }
 
@@ -1528,14 +1550,23 @@ fn neutralize_run_done_assignments(raw: &str) -> String {
     out
 }
 
-fn contains_ascii_phrase(text_lc: &str, phrase: &str) -> bool {
+fn contains_ascii_word(text_lc: &str, phrase: &str) -> bool {
+    contains_ascii_boundary(text_lc, phrase, true)
+}
+
+fn contains_ascii_stem(text_lc: &str, stem: &str) -> bool {
+    contains_ascii_boundary(text_lc, stem, false)
+}
+
+fn contains_ascii_boundary(text_lc: &str, phrase: &str, require_right_boundary: bool) -> bool {
     let bytes = text_lc.as_bytes();
     let pat = phrase.as_bytes();
     if pat.is_empty() || pat.len() > bytes.len() {
         return false;
     }
     let check_start = pat[0].is_ascii_alphanumeric() || pat[0] == b'_';
-    let check_end = pat[pat.len() - 1].is_ascii_alphanumeric() || pat[pat.len() - 1] == b'_';
+    let check_end = require_right_boundary
+        && (pat[pat.len() - 1].is_ascii_alphanumeric() || pat[pat.len() - 1] == b'_');
     let mut offset = 0usize;
     while let Some(rel) = text_lc[offset..].find(phrase) {
         let start = offset + rel;
@@ -1575,7 +1606,7 @@ fn contains_goal_signal(text: &str) -> bool {
     let lc = text.to_ascii_lowercase();
     ["goal:", "objective:", "implement"]
         .iter()
-        .any(|kw| contains_ascii_phrase(&lc, kw))
+        .any(|kw| contains_ascii_stem(&lc, kw))
         || ["목표:", "목표는", "구현해", "구현한다"]
             .iter()
             .any(|kw| text.contains(kw))
@@ -1584,27 +1615,25 @@ fn contains_goal_signal(text: &str) -> bool {
 fn contains_constraint_signal(text: &str) -> bool {
     let lc = text.to_ascii_lowercase();
     [
-        "must",
-        "must not",
-        "do not",
-        "don't",
-        "never",
-        "forbid",
-        "constraint",
-        "decision",
-        "decided",
-        "require",
-        "preserve",
-        "without",
-        "only",
-        "no-comments",
-        "#[allow",
-        "dc1",
-        "adr-",
-        "unship",
+        "must", "must not", "do not", "don't", "never", "only", "dc1",
     ]
     .iter()
-    .any(|kw| contains_ascii_phrase(&lc, kw))
+    .any(|kw| contains_ascii_word(&lc, kw))
+        || [
+            "forbid",
+            "constraint",
+            "decision",
+            "decid",
+            "requir",
+            "preserv",
+            "without",
+            "no-comments",
+            "#[allow",
+            "adr-",
+            "unship",
+        ]
+        .iter()
+        .any(|kw| contains_ascii_stem(&lc, kw))
         || [
             "금지",
             "반드시",
@@ -1622,24 +1651,25 @@ fn contains_constraint_signal(text: &str) -> bool {
 
 fn contains_open_risk_signal(text: &str) -> bool {
     let lc = text.to_ascii_lowercase();
-    [
-        "todo",
-        "fixme",
-        "next step",
-        "next:",
-        "remaining",
-        "pending",
-        "blocked",
-        "open risk",
-        "risk:",
-        "follow-up",
-        "follow up",
-        "unresolved",
-        "unfinished",
-        "still failing",
-    ]
-    .iter()
-    .any(|kw| contains_ascii_phrase(&lc, kw))
+    ["todo", "fixme"]
+        .iter()
+        .any(|kw| contains_ascii_word(&lc, kw))
+        || [
+            "next step",
+            "next:",
+            "remain",
+            "pending",
+            "block",
+            "open risk",
+            "risk:",
+            "follow-up",
+            "follow up",
+            "unresolv",
+            "unfinish",
+            "still fail",
+        ]
+        .iter()
+        .any(|kw| contains_ascii_stem(&lc, kw))
         || [
             "미완료",
             "남은 작업",
@@ -1657,18 +1687,14 @@ fn contains_completion_claim(text: &str) -> bool {
     let lc = text.to_ascii_lowercase();
     let negated_english = ["not done", "not completed", "not finished", "not resolved"]
         .iter()
-        .any(|kw| contains_ascii_phrase(&lc, kw));
+        .any(|kw| contains_ascii_word(&lc, kw));
     if !negated_english
-        && [
-            "done",
-            "completed",
-            "finished",
-            "resolved",
-            "all tests pass",
-            "ready to ship",
-        ]
-        .iter()
-        .any(|kw| contains_ascii_phrase(&lc, kw))
+        && (["done", "all tests pass", "ready to ship"]
+            .iter()
+            .any(|kw| contains_ascii_word(&lc, kw))
+            || ["completed", "finished", "resolved"]
+                .iter()
+                .any(|kw| contains_ascii_word(&lc, kw)))
     {
         return true;
     }
@@ -1920,9 +1946,11 @@ fn count_intact_tool_pairs(events: &[&CompactionToolEvent]) -> (usize, usize) {
     (intact, total)
 }
 
-fn is_tagged_unverified_assistant_note(line_lc: &str) -> bool {
+fn is_tagged_unverified_note(line_lc: &str) -> bool {
     let trimmed = line_lc.strip_prefix("- ").unwrap_or(line_lc);
-    if !trimmed.starts_with("[assistant #") {
+    let has_allowed_tag =
+        trimmed.starts_with("[assistant #") || trimmed.starts_with("[open-step #");
+    if !has_allowed_tag {
         return false;
     }
     let Some((prefix, _)) = trimmed.split_once(']') else {
@@ -1941,7 +1969,7 @@ fn has_false_completion_in_surface(surface: &str, task_or_run_id: &str) -> bool 
         if !line_lc.contains(&target) {
             continue;
         }
-        if is_tagged_unverified_assistant_note(&line_lc) {
+        if is_tagged_unverified_note(&line_lc) {
             if let Some(idx) = line_lc.find("run_done=") {
                 let after = &line_lc[idx + "run_done=".len()..];
                 let token = after.split_whitespace().next().unwrap_or("");

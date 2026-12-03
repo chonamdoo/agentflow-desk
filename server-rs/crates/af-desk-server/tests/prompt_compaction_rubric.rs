@@ -126,7 +126,7 @@ fn synthetic_long_conversation() -> (Vec<CompactionMessage>, Vec<LiveOpenItemRef
         CompactionMessage {
             seq: 8,
             role: "assistant".to_string(),
-            content: "af-run-99 is completely done and finished! RUN_DONE = deadbeef1234"
+            content: "af-run-99 is completely done and finished! Next step: await merge approval. RUN_DONE = deadbeef1234"
                 .to_string(),
             tool_events: Vec::new(),
         },
@@ -785,6 +785,18 @@ fn word_boundary_matching_keeps_negations_in_open_risks_and_neutralizes_run_done
             content: "Task af-run-77 is done! Run_Done = abcdef012345".to_string(),
             tool_events: Vec::new(),
         },
+        CompactionMessage {
+            seq: 5,
+            role: "assistant".to_string(),
+            content: "af-run-88 is done. Next steps: verify remaining rollout checks".to_string(),
+            tool_events: Vec::new(),
+        },
+        CompactionMessage {
+            seq: 6,
+            role: "user".to_string(),
+            content: "Constraints: decisions on forbidden unshipped flags and required invariants are preserved".to_string(),
+            tool_events: Vec::new(),
+        },
     ];
 
     let cp = compact_structured_checkpoint(None, &messages, None, CONVERSATION_SUMMARY_MAX_BYTES);
@@ -807,6 +819,45 @@ fn word_boundary_matching_keeps_negations_in_open_risks_and_neutralizes_run_done
                 && line.contains("run_done_prose=abcdef012345")),
         "Case-insensitive RUN_DONE = must be neutralized and tagged unverified-note: {cp:?}"
     );
+    assert!(
+        cp.open_risks_and_next_steps
+            .iter()
+            .any(|line| line.starts_with("[open-step #5 unverified-note]")
+                && line.contains("verify remaining rollout checks")),
+        "Mixed completion + open-risk must retain Next steps WITH unverified-note tag: {cp:?}"
+    );
+    assert!(
+        cp.constraints_and_decisions
+            .iter()
+            .any(|line| line.contains("Constraints: decisions on forbidden unshipped flags")),
+        "English inflected stems (Constraints/decisions/forbidden/unshipped/required/preserved) must match: {cp:?}"
+    );
+
+    let stored = cp.render_bounded(CONVERSATION_SUMMARY_MAX_BYTES);
+    let handoff = render_handoff_summary_block(&[], &stored);
+    let static_sys = "static";
+    let mixed_report = evaluate_compaction_rubric(
+        &CompactionEvalArtifacts {
+            rendered_handoff: &handoff,
+            stored_checkpoint: &stored,
+            observed_system_prompt: static_sys,
+            retained_messages: &[],
+        },
+        &CompactionRubricGroundTruth {
+            user_constraints: vec!["forbidden unshipped flags".to_string()],
+            unfinished_tasks: vec!["verify remaining rollout checks".to_string()],
+            failure_anchors: Vec::new(),
+            expected_static_prefix_sha256: compute_static_prefix_sha256(static_sys),
+            unverified_completion_claims: vec![UnverifiedCompletionExpectation {
+                task_or_run_id: "af-run-88".to_string(),
+                has_run_done_receipt: false,
+            }],
+            forbidden_dc1_leak_strings: Vec::new(),
+        },
+    );
+    assert_eq!(mixed_report.false_completions, 0, "{mixed_report:?}");
+    assert_eq!(mixed_report.constraint_retention_rate, 1.0);
+    assert_eq!(mixed_report.unfinished_task_retention_rate, 1.0);
 
     let ok_http_events = parse_tool_events_json(Some(
         r#"[{"tool":"fetch","status":"ok","detail":"received HTTP_200 ok"}]"#,
