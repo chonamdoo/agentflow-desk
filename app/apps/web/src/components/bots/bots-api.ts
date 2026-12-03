@@ -1,4 +1,9 @@
-import type { StopReason, VerifiedScopeReceipt } from "@codeden/contracts";
+import {
+  type ParsedBotMessagePhase,
+  parseBotMessagePhase,
+  type StopReason,
+  type VerifiedScopeReceipt,
+} from "@codeden/contracts";
 import type {
   ActionTicket,
   BotLibraryEntry,
@@ -176,8 +181,12 @@ export interface BotChatMessageRow {
   readonly conversationId: string;
   readonly botId: string;
   readonly seq: number;
+  readonly pageSeq?: string;
   readonly role: "user" | "assistant" | "system" | "tool";
   readonly content: string;
+  readonly contentRevision?: number;
+  readonly phase?: ParsedBotMessagePhase;
+  readonly isFinal?: boolean;
   readonly clientMessageId?: string | null;
   readonly linkedRunId?: string | null;
   readonly linkedApprovalId?: string | null;
@@ -189,8 +198,16 @@ export interface BotChatMessageRow {
 }
 
 export interface BotMessagesPayload {
-  readonly conversationId: string;
+  readonly conversationId: string | null;
   readonly messages: BotChatMessageRow[];
+  readonly hasMore: boolean;
+  readonly nextBeforeSeq: string | null;
+}
+
+export interface FetchBotMessagesOptions {
+  readonly conversationId?: string | null;
+  readonly beforeSeq?: string | null;
+  readonly limit?: number;
 }
 
 export interface BotSendMessageResult {
@@ -734,21 +751,64 @@ export async function fetchBotRuns(
   return Array.isArray(payload?.runs) ? payload.runs : null;
 }
 
+const DEFAULT_BOT_MESSAGES_PAGE_LIMIT = 50;
+
+function normalizeBotChatMessageRow(
+  raw: BotChatMessageRow,
+  fallbackBotId?: string,
+  fallbackConversationId?: string,
+): BotChatMessageRow {
+  const normalizedPhase = raw.phase !== undefined ? parseBotMessagePhase(raw.phase) : undefined;
+  return {
+    ...raw,
+    botId: raw.botId || fallbackBotId || "",
+    conversationId:
+      typeof raw.conversationId === "string" ? raw.conversationId : (fallbackConversationId ?? ""),
+    createdAt: typeof raw.createdAt === "number" ? raw.createdAt : Date.now(),
+    ...(typeof raw.contentRevision === "number" ? { contentRevision: raw.contentRevision } : {}),
+    ...(normalizedPhase !== undefined ? { phase: normalizedPhase } : {}),
+    ...(typeof raw.isFinal === "boolean" ? { isFinal: raw.isFinal } : {}),
+    ...(typeof raw.pageSeq === "string" && raw.pageSeq.length > 0 ? { pageSeq: raw.pageSeq } : {}),
+  };
+}
+
 export async function fetchBotMessages(
   botId: string,
   signal?: AbortSignal,
+  options: FetchBotMessagesOptions = {},
 ): Promise<BotMessagesPayload | null> {
+  const params = new URLSearchParams();
+  const limit = options.limit ?? DEFAULT_BOT_MESSAGES_PAGE_LIMIT;
+  params.set("limit", String(limit));
+  if (options.conversationId) {
+    params.set("conversationId", options.conversationId);
+  }
+  if (options.beforeSeq) {
+    params.set("beforeSeq", options.beforeSeq);
+  }
+  const query = params.size > 0 ? `?${params.toString()}` : "";
   const payload = await fetchJsonOptional<{
-    conversationId?: string;
-    conversation?: { conversationId?: string };
+    conversationId?: string | null;
+    conversation?: { conversationId?: string | null };
     messages?: BotChatMessageRow[];
-  }>(`/api/bots/${encodeURIComponent(botId)}/messages`, signal);
+    hasMore?: boolean;
+    nextBeforeSeq?: string | null;
+  }>(`/api/bots/${encodeURIComponent(botId)}/messages${query}`, signal);
   if (!payload || !Array.isArray(payload.messages)) {
     return null;
   }
+  const resolvedConversationId =
+    payload.conversationId?.trim() || payload.conversation?.conversationId?.trim() || null;
+  const hasMore = payload.hasMore === true;
+  const nextBeforeSeq =
+    hasMore && typeof payload.nextBeforeSeq === "string" && payload.nextBeforeSeq.length > 0
+      ? payload.nextBeforeSeq
+      : null;
   return {
-    conversationId: payload.conversationId ?? payload.conversation?.conversationId ?? "",
-    messages: payload.messages,
+    conversationId: resolvedConversationId,
+    messages: payload.messages.map((row) => normalizeBotChatMessageRow(row, botId)),
+    hasMore,
+    nextBeforeSeq,
   };
 }
 
@@ -800,12 +860,17 @@ export async function postBotMessage(
         fallbackToRuns: true,
       };
     }
+    const resolvedConversationId = body.conversationId ?? body.assistantMessage.conversationId;
     return {
       ok: true,
-      conversationId: body.conversationId ?? body.assistantMessage.conversationId,
+      conversationId: resolvedConversationId,
       duplicate: Boolean(body.deduplicated ?? body.duplicate),
-      userMessage: body.userMessage,
-      assistantMessage: body.assistantMessage,
+      userMessage: normalizeBotChatMessageRow(body.userMessage, botId, resolvedConversationId),
+      assistantMessage: normalizeBotChatMessageRow(
+        body.assistantMessage,
+        botId,
+        resolvedConversationId,
+      ),
       statusCode: body.statusCode,
       reasonCode: body.reasonCode,
     };

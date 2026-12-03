@@ -73,6 +73,12 @@ import {
 import { type BotCardItem, BotCardView, type CardTicketDispatch } from "./bot-cards";
 import { BotCharacter, deriveBotCharacterState } from "./bot-character";
 import {
+  compareBotChatMessages,
+  isBotMessageFinal,
+  isBotMessageInProgress,
+  resolveBotMessagePhase,
+} from "./bot-chat-state";
+import {
   AF_BTN_ACTION,
   AF_BTN_DANGER,
   AF_BTN_SECONDARY,
@@ -287,6 +293,9 @@ export interface BotWorkspaceProps {
   readonly focusBotTrigger?: number;
   readonly botRuns?: readonly BotRunSummaryRow[];
   readonly botMessages?: readonly BotChatMessageRow[];
+  readonly hasOlderMessages?: boolean;
+  readonly loadingOlderMessages?: boolean;
+  readonly onLoadOlderMessages?: () => void;
   readonly streamingChatMessage?: {
     readonly messageId: string;
     readonly content: string;
@@ -692,6 +701,9 @@ export function BotWorkspace({
   focusBotTrigger,
   botRuns = [],
   botMessages = [],
+  hasOlderMessages = false,
+  loadingOlderMessages = false,
+  onLoadOlderMessages,
   streamingChatMessage = null,
   roomWorkingItems,
   onStopRoom,
@@ -1176,7 +1188,7 @@ export function BotWorkspace({
   }, [botRuns]);
 
   const chronologicalMessages = useMemo(() => {
-    return [...botMessages].sort((a, b) => a.seq - b.seq || a.createdAt - b.createdAt);
+    return [...botMessages].sort(compareBotChatMessages);
   }, [botMessages]);
 
   const normalizedGenUiBlocks = useMemo(() => {
@@ -2199,7 +2211,21 @@ export function BotWorkspace({
                   </p>
                 </div>
               ) : (
-                <ul className="flex flex-col gap-3.5 pb-3">
+                <>
+                  {hasOlderMessages ? (
+                    <div className="flex justify-center pb-1">
+                      <button
+                        type="button"
+                        data-testid="bot-chat-load-older-btn"
+                        disabled={loadingOlderMessages}
+                        onClick={() => onLoadOlderMessages?.()}
+                        className={AF_BTN_SECONDARY}
+                      >
+                        {loadingOlderMessages ? "이전 대화 불러오는 중..." : "이전 대화 더 보기"}
+                      </button>
+                    </div>
+                  ) : null}
+                  <ul className="flex flex-col gap-3.5 pb-3">
                   {chronologicalMessages.map((msg) => {
                     const isUser = msg.role === "user";
                     const isCtxOpen = msgContextMenu?.messageId === msg.messageId;
@@ -2232,7 +2258,23 @@ export function BotWorkspace({
                         </li>
                       );
                     }
-                    const statusMeta = mapRunStateMeta(msg.statusCode ?? "completed");
+                    const messagePhase = resolveBotMessagePhase(msg);
+                    const messageFinal = isBotMessageFinal(msg);
+                    const messageInProgress = isBotMessageInProgress(msg);
+                    const statusMeta =
+                      msg.phase !== undefined
+                        ? messageInProgress
+                          ? { tone: "running" as const, glyph: "working" as const, label: "진행 중" }
+                          : messagePhase === "failed"
+                            ? { tone: "failed" as const, glyph: "alert" as const, label: "실패" }
+                            : messagePhase === "done"
+                              ? { tone: "done" as const, glyph: "done" as const, label: "완료" }
+                              : mapRunStateMeta(msg.statusCode ?? "completed")
+                        : mapRunStateMeta(msg.statusCode ?? "completed");
+                    const showStatusBadge =
+                      msg.phase !== undefined
+                        ? messageInProgress || messagePhase === "failed"
+                        : Boolean(msg.statusCode && msg.statusCode !== "completed");
                     const toolEvents = msg.toolEvents ?? [];
                     const botCallItems = parseBotCallToolEvents(toolEvents);
                     const regularToolEvents = toolEvents.filter((ev) => !isBotCallToolEvent(ev));
@@ -2241,6 +2283,8 @@ export function BotWorkspace({
                       <li
                         key={msg.messageId}
                         data-testid={`bot-chat-msg-${msg.messageId}`}
+                        data-message-phase={messagePhase}
+                        data-message-final={messageFinal ? "true" : "false"}
                         className="flex items-start gap-2.5 text-xs"
                         onContextMenu={(event) => {
                           event.preventDefault();
@@ -2255,7 +2299,13 @@ export function BotWorkspace({
                       >
                         <BotCharacter
                           seed={`${activeBot.botId}:${activeBot.name}`}
-                          state={statusMeta.tone === "needs" ? "NEEDS_YOU" : "IDLE"}
+                          state={
+                            messageInProgress
+                              ? "WORKING"
+                              : statusMeta.tone === "needs"
+                                ? "NEEDS_YOU"
+                                : "IDLE"
+                          }
                           size={24}
                           ground="var(--s1, var(--card))"
                           showPip={false}
@@ -2269,7 +2319,7 @@ export function BotWorkspace({
                             <span className="text-[11px] font-semibold text-muted-foreground">
                               {activeBot.name}
                             </span>
-                            {msg.statusCode && msg.statusCode !== "completed" ? (
+                            {showStatusBadge ? (
                               <ToneBadge tone={statusMeta.tone} glyph={statusMeta.glyph}>
                                 {statusMeta.label}
                               </ToneBadge>
@@ -2409,7 +2459,8 @@ export function BotWorkspace({
                       />
                     </li>
                   ) : null}
-                </ul>
+                  </ul>
+                </>
               )}
 
               {normalizedGenUiBlocks.length > 0 ? (

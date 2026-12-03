@@ -494,12 +494,12 @@ export function AfCardRow({
                 void executeAf(
                   "merge",
                   { project: projectId, run: card.run, expect: matchingPr.sha },
-                  "병합을 요청했습니다.",
+                  "머지를 요청했습니다.",
                 )
               }
             >
               <GitMerge className="mr-1 size-3" />
-              병합
+              머지
             </Button>
           )}
 

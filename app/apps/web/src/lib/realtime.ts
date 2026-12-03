@@ -1,4 +1,7 @@
 import {
+  BotChatMessageEnvelope as BotChatMessageEnvelopeSchema,
+  type BotChatMessageEvent,
+  BotChatMessageEvent as BotChatMessageEventSchema,
   type BotRealtimeEvent,
   BotRealtimeEvent as BotRealtimeEventSchema,
   type EventEnvelope,
@@ -32,9 +35,11 @@ import { updatesKey } from "./updates";
 
 type EnvelopeListener = (env: EventEnvelope) => void;
 type BotEventListener = (event: BotRealtimeEvent) => void;
+type BotChatMessageListener = (event: BotChatMessageEvent) => void;
 const GITHUB_EVENTS = new Set<string>(GITHUB_EVENT_TYPES);
 const listeners = new Set<EnvelopeListener>();
 const botListeners = new Set<BotEventListener>();
+const botChatMessageListeners = new Set<BotChatMessageListener>();
 
 /** Subscribe to every parsed live event (toasts, notifications, cache invalidation). */
 export function onLiveEvent(listener: EnvelopeListener): () => void {
@@ -47,10 +52,21 @@ export function onBotEvent(listener: BotEventListener): () => void {
   return () => botListeners.delete(listener);
 }
 
+export function onBotChatMessageEvent(listener: BotChatMessageListener): () => void {
+  botChatMessageListeners.add(listener);
+  return () => botChatMessageListeners.delete(listener);
+}
+
 export function dispatchBotEvent(event: BotRealtimeEvent): void {
   const parsed = BotRealtimeEventSchema.safeParse(event);
   if (!parsed.success) return;
   for (const listener of botListeners) listener(parsed.data);
+}
+
+export function dispatchBotChatMessageEvent(event: BotChatMessageEvent): void {
+  const parsed = BotChatMessageEventSchema.safeParse(event);
+  if (!parsed.success) return;
+  for (const listener of botChatMessageListeners) listener(parsed.data);
 }
 
 /** Queries that depend on a session's working tree, refreshed when it changes. */
@@ -105,6 +121,18 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
   const stopHeartbeat = client.kind === "http" ? startHostHeartbeat(client, queryClient) : () => {};
 
   const apply = (raw: unknown) => {
+    const botChatMessage = BotChatMessageEnvelopeSchema.safeParse(raw);
+    if (botChatMessage.success) {
+      const env = botChatMessage.data;
+      if (env.seq > conn().seq) conn().setSeq(env.seq);
+      const event: BotChatMessageEvent = {
+        type: env.type,
+        payload: env.payload,
+        ts: env.ts,
+      };
+      for (const listener of botChatMessageListeners) listener(event);
+      return;
+    }
     const parsed = EventEnvelopeSchema.safeParse(raw);
     if (!parsed.success) return; // Unknown event types are skipped (newer server).
     const env = parsed.data;

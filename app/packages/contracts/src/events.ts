@@ -204,6 +204,93 @@ export const BotChatDonePayload = z
   .strict();
 export type BotChatDonePayload = z.infer<typeof BotChatDonePayload>;
 
+export const botMessagePhaseSchema = z.enum(["pending", "pass1", "pass2", "done", "failed"]);
+export type BotMessagePhase = z.infer<typeof botMessagePhaseSchema>;
+export type ParsedBotMessagePhase = BotMessagePhase | "unknown";
+
+export function parseBotMessagePhase(raw: unknown): ParsedBotMessagePhase {
+  if (
+    raw === "pending" ||
+    raw === "pass1" ||
+    raw === "pass2" ||
+    raw === "done" ||
+    raw === "failed"
+  ) {
+    return raw;
+  }
+  return "unknown";
+}
+
+export function isFinalBotMessagePhase(phase: ParsedBotMessagePhase): boolean {
+  return phase === "done" || phase === "failed";
+}
+
+const TolerantBotMessagePhase = z
+  .string()
+  .transform((value): ParsedBotMessagePhase => parseBotMessagePhase(value));
+
+export const BotChatMessagePayload = z.object({
+  botId: z.string().min(1).max(128),
+  conversationId: z.string().min(1).max(128),
+  messageId: z.string().min(1).max(128),
+  phase: TolerantBotMessagePhase.optional(),
+  isFinal: z.boolean().optional(),
+  contentRevision: z.int().nonnegative().optional(),
+  toolEvents: z.array(z.record(z.string(), z.unknown())).optional(),
+});
+export type BotChatMessagePayload = z.infer<typeof BotChatMessagePayload>;
+
+export const BotChatMessageEvent = z.object({
+  type: z.literal("bot.chat.message"),
+  payload: BotChatMessagePayload,
+  ts: Timestamp,
+});
+export type BotChatMessageEvent = z.infer<typeof BotChatMessageEvent>;
+
+export const BotChatMessageEnvelope = z.object({
+  seq: z.int().positive(),
+  sessionId: Id.nullable(),
+  type: z.literal("bot.chat.message"),
+  payload: BotChatMessagePayload,
+  ts: Timestamp,
+});
+export type BotChatMessageEnvelope = z.infer<typeof BotChatMessageEnvelope>;
+
+export const BotChatMessageDto = z.object({
+  messageId: z.string().min(1).max(128),
+  conversationId: z.string(),
+  botId: z.string().min(1).max(128),
+  seq: z.int().nonnegative(),
+  pageSeq: z.string().min(1).optional(),
+  role: z.enum(["user", "assistant", "system", "tool"]),
+  content: z.string(),
+  contentRevision: z.int().nonnegative().optional(),
+  phase: TolerantBotMessagePhase.optional(),
+  isFinal: z.boolean().optional(),
+  clientMessageId: z.string().nullable().optional(),
+  linkedRunId: z.string().nullable().optional(),
+  linkedApprovalId: z.string().nullable().optional(),
+  linkedProjectId: z.string().nullable().optional(),
+  statusCode: z.string().nullable().optional(),
+  reasonCode: z.string().nullable().optional(),
+  toolEvents: z.array(z.record(z.string(), z.unknown())).optional(),
+  createdAt: z.number(),
+  toolOutputBlobId: z.string().nullable().optional(),
+  truncated: z.boolean().optional(),
+});
+export type BotChatMessageDto = z.infer<typeof BotChatMessageDto>;
+
+export const BotChatMessagesPageDto = z.object({
+  ok: z.boolean().optional(),
+  botId: z.string().optional(),
+  conversationId: z.string().nullable().optional(),
+  conversation: z.object({ conversationId: z.string().optional() }).optional(),
+  messages: z.array(BotChatMessageDto),
+  hasMore: z.boolean().optional(),
+  nextBeforeSeq: z.string().nullable().optional(),
+});
+export type BotChatMessagesPageDto = z.infer<typeof BotChatMessagesPageDto>;
+
 export const BOT_EVENT_PAYLOADS = {
   "bot.updated": BotUpdatedPayload,
   "bot.status_changed": BotStatusChangedPayload,

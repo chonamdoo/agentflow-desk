@@ -5,7 +5,7 @@ export const Id = z.string().min(1).max(200);
 export type Id = z.infer<typeof Id>;
 
 /** UTC ISO-8601 timestamp, e.g. `2026-11-07T10:24:00.000Z`. */
-export const Timestamp = z.iso.datetime();
+export const Timestamp = z.iso.datetime({ offset: true });
 export type Timestamp = z.infer<typeof Timestamp>;
 
 /** Arbitrary JSON value (tool inputs, structured results). */

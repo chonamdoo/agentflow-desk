@@ -1,4 +1,11 @@
-import { type BotRealtimeEvent, isBotEnvelope, type WorkBoardSnapshot } from "@codeden/contracts";
+import {
+  type BotChatMessageEvent,
+  type BotRealtimeEvent,
+  isBotEnvelope,
+  isFinalBotMessagePhase,
+  parseBotMessagePhase,
+  type WorkBoardSnapshot,
+} from "@codeden/contracts";
 import type {
   BotLibraryEntry,
   CompiledPageBundle,
@@ -10,6 +17,22 @@ import type {
 } from "@codeden/contracts/bots";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { BotCardItem, CardTicketDispatch } from "@/components/bots/bot-cards";
+import {
+  applyLatestBotMessagesPage,
+  applyOlderBotMessagesPage,
+  type BotChatStreamState,
+  type BotLatestMessagesRequest,
+  type BotTranscriptState,
+  beginOlderBotMessagesRequest,
+  createEmptyBotTranscript,
+  failOlderBotMessagesRequest,
+  hasOlderBotMessages,
+  isLoadingOlderBotMessages,
+  resetBotTranscriptOnReconnect,
+  shouldReleaseBotStream,
+  switchBotTranscript,
+  upsertLocalBotMessages,
+} from "@/components/bots/bot-chat-state";
 import { BotCreateModal, type CreateBotFormValues } from "@/components/bots/bot-create-modal";
 import { resolveLocalizedPackCopy } from "@/components/bots/bot-pack-copy";
 import { BotPackGallery } from "@/components/bots/bot-pack-gallery";
@@ -61,7 +84,7 @@ import { WorktreeCockpitPanel } from "@/components/bots/p45-worktrees/WorktreeCo
 import { MobileNavButton } from "@/components/shell/mobile-nav";
 import { serverOrigin } from "@/lib/api";
 import { useI18n } from "@/lib/i18n";
-import { onBotEvent, onLiveEvent } from "@/lib/realtime";
+import { onBotChatMessageEvent, onBotEvent, onLiveEvent } from "@/lib/realtime";
 import { useConnectionStore } from "@/stores/connection";
 
 const LIVE_BOT_EVENT_DEDUP_MS = 1_000;
@@ -180,32 +203,25 @@ export function BotsPage({
   const [liveComputerConnected, setLiveComputerConnected] = useState(false);
   const [botFocusNonce, setBotFocusNonce] = useState(0);
   const [botRunsByBotId, setBotRunsByBotId] = useState<Record<string, BotRunSummaryRow[]>>({});
-  const [botMessagesByBotId, setBotMessagesByBotId] = useState<Record<string, BotChatMessageRow[]>>(
-    {},
-  );
-  const [botConversationIdByBotId, setBotConversationIdByBotId] = useState<Record<string, string>>(
-    {},
-  );
+  const [botTranscriptsByBotId, setBotTranscriptsByBotId] = useState<
+    Record<string, BotTranscriptState>
+  >({});
+  const botTranscriptsRef = useRef<Record<string, BotTranscriptState>>(botTranscriptsByBotId);
   const [streamingMessageByBotId, setStreamingMessageByBotId] = useState<
-    Record<
-      string,
-      {
-        readonly messageId: string;
-        readonly conversationId: string;
-        readonly content: string;
-        readonly seq: number;
-        readonly baselineAssistantSeq: number;
-        readonly startedAt: number;
-      } | null
-    >
+    Record<string, BotChatStreamState | null>
   >({});
   const [genUiBlocksByBotId, setGenUiBlocksByBotId] = useState<Record<string, BotGenUiBlockRow[]>>(
     {},
   );
   const [runBusyByBotId, setRunBusyByBotId] = useState<Record<string, boolean>>({});
   const runBusyByBotIdRef = useRef<Record<string, boolean>>({});
-  const botMessagesByBotIdRef = useRef(botMessagesByBotId);
-  botMessagesByBotIdRef.current = botMessagesByBotId;
+  const botMessagesByBotId = useMemo<Record<string, readonly BotChatMessageRow[]>>(() => {
+    const out: Record<string, readonly BotChatMessageRow[]> = {};
+    for (const [id, transcript] of Object.entries(botTranscriptsByBotId)) {
+      out[id] = transcript.rows;
+    }
+    return out;
+  }, [botTranscriptsByBotId]);
   const [pendingPackPolicyEpoch, setPendingPackPolicyEpoch] = useState<number | null>(null);
   const [boardSnapshot, setBoardSnapshot] = useState<WorkBoardSnapshot | null>(null);
   const socketState = useConnectionStore((s) => s.socket);
@@ -246,6 +262,13 @@ export function BotsPage({
   const hydrationSeqRef = useRef(0);
   const hydrationAbortRef = useRef<AbortController | null>(null);
   const botScopeSeqRef = useRef(0);
+  const prevSelectedBotIdRef = useRef(effectiveSelectedBotId);
+
+  const commitTranscript = useCallback((botId: string, next: BotTranscriptState) => {
+    const updated = { ...botTranscriptsRef.current, [botId]: next };
+    botTranscriptsRef.current = updated;
+    setBotTranscriptsByBotId(updated);
+  }, []);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -346,13 +369,48 @@ export function BotsPage({
     [initialBots.length, initialLibrary.length, initialNeedsYouCards.length, initialRooms.length],
   );
 
+  const loadLatestBotMessages = useCallback(
+    async (botId: string, signal?: AbortSignal) => {
+      const current = botTranscriptsRef.current[botId] ?? createEmptyBotTranscript(botId);
+      const req: BotLatestMessagesRequest = {
+        botId,
+        conversationId: current.conversationId,
+        generation: current.olderLoadGeneration,
+      };
+      const messagesRes = await fetchBotMessages(botId, signal, {
+        ...(req.conversationId ? { conversationId: req.conversationId } : {}),
+      });
+      if (signal?.aborted || !mountedRef.current || messagesRes === null) return;
+      const latest = botTranscriptsRef.current[botId] ?? createEmptyBotTranscript(botId);
+      const result = applyLatestBotMessagesPage(latest, req, messagesRes);
+      if (!result.applied) return;
+      commitTranscript(botId, result.state);
+      setStreamingMessageByBotId((prev) => {
+        const stream = prev[botId] ?? null;
+        if (!stream || !shouldReleaseBotStream(stream, result.state.rows, null)) {
+          return prev;
+        }
+        return { ...prev, [botId]: null };
+      });
+    },
+    [commitTranscript],
+  );
+
   const loadBotScope = useCallback(
     async (botId: string, signal?: AbortSignal) => {
       const seq = ++botScopeSeqRef.current;
+      const current = botTranscriptsRef.current[botId] ?? createEmptyBotTranscript(botId);
+      const messagesReq: BotLatestMessagesRequest = {
+        botId,
+        conversationId: current.conversationId,
+        generation: current.olderLoadGeneration,
+      };
       const [scoped, runs, messagesRes, genUiBlocks] = await Promise.all([
         fetchBotScopedData(botId, signal),
         fetchBotRuns(botId, signal),
-        fetchBotMessages(botId, signal),
+        fetchBotMessages(botId, signal, {
+          ...(messagesReq.conversationId ? { conversationId: messagesReq.conversationId } : {}),
+        }),
         fetchBotGenUiBlocks(botId, signal),
       ]);
       if (signal?.aborted || !mountedRef.current || seq !== botScopeSeqRef.current) return;
@@ -384,31 +442,48 @@ export function BotsPage({
         setBotRunsByBotId((prev) => ({ ...prev, [botId]: runs }));
       }
       if (messagesRes !== null) {
-        setBotMessagesByBotId((prev) => ({ ...prev, [botId]: messagesRes.messages }));
-        setStreamingMessageByBotId((prev) => {
-          const current = prev[botId];
-          if (!current) return prev;
-          const hydratedAssistant = messagesRes.messages.some(
-            (m) =>
-              m.role === "assistant" &&
-              (m.messageId === current.messageId || m.seq > current.baselineAssistantSeq),
-          );
-          if (!hydratedAssistant) return prev;
-          return { ...prev, [botId]: null };
-        });
-        if (messagesRes.conversationId) {
-          setBotConversationIdByBotId((prev) => ({
-            ...prev,
-            [botId]: messagesRes.conversationId,
-          }));
+        const latest = botTranscriptsRef.current[botId] ?? createEmptyBotTranscript(botId);
+        const result = applyLatestBotMessagesPage(latest, messagesReq, messagesRes);
+        if (result.applied) {
+          commitTranscript(botId, result.state);
+          setStreamingMessageByBotId((prev) => {
+            const stream = prev[botId] ?? null;
+            if (!stream || !shouldReleaseBotStream(stream, result.state.rows, null)) {
+              return prev;
+            }
+            return { ...prev, [botId]: null };
+          });
         }
       }
       if (genUiBlocks !== null) {
         setGenUiBlocksByBotId((prev) => ({ ...prev, [botId]: genUiBlocks }));
       }
     },
-    [initialLibrary.length],
+    [commitTranscript, initialLibrary.length],
   );
+
+  const handleLoadOlderMessages = useCallback(async () => {
+    const botId = effectiveSelectedBotIdRef.current;
+    if (!botId) return;
+    const current = botTranscriptsRef.current[botId] ?? createEmptyBotTranscript(botId);
+    const { state: started, request } = beginOlderBotMessagesRequest(current);
+    if (!request) return;
+    commitTranscript(botId, started);
+    const response = await fetchBotMessages(botId, undefined, {
+      conversationId: request.conversationId,
+      beforeSeq: request.beforeSeq,
+    });
+    if (!mountedRef.current) return;
+    const latest = botTranscriptsRef.current[botId] ?? createEmptyBotTranscript(botId);
+    if (!response) {
+      commitTranscript(botId, failOlderBotMessagesRequest(latest, request));
+      return;
+    }
+    const applied = applyOlderBotMessagesPage(latest, request, response);
+    if (applied.state !== latest) {
+      commitTranscript(botId, applied.state);
+    }
+  }, [commitTranscript]);
 
   const triggerRefresh = useCallback(() => {
     void loadHydration();
@@ -531,11 +606,15 @@ export function BotsPage({
           break;
         case "bot.chat.delta": {
           const { botId, conversationId, messageId, seq, delta } = event.payload;
-          const existingMessages = botMessagesByBotIdRef.current[botId] ?? [];
-          const baselineAssistantSeq = existingMessages.reduce(
-            (max, m) => (m.role === "assistant" ? Math.max(max, m.seq) : max),
-            0,
-          );
+          if (!conversationId) return;
+          const currentTranscript =
+            botTranscriptsRef.current[botId] ?? createEmptyBotTranscript(botId);
+          if (
+            currentTranscript.conversationId !== null &&
+            currentTranscript.conversationId !== conversationId
+          ) {
+            return;
+          }
           setStreamingMessageByBotId((prev) => {
             const current = prev[botId];
             if (current && current.messageId === messageId) {
@@ -547,7 +626,6 @@ export function BotsPage({
                   conversationId,
                   content: `${current.content}${delta}`,
                   seq,
-                  baselineAssistantSeq: current.baselineAssistantSeq,
                   startedAt: current.startedAt,
                 },
               };
@@ -559,7 +637,6 @@ export function BotsPage({
                 conversationId,
                 content: delta,
                 seq,
-                baselineAssistantSeq,
                 startedAt: Date.now(),
               },
             };
@@ -568,31 +645,49 @@ export function BotsPage({
         }
         case "bot.chat.done": {
           const p = event.payload;
-          setStreamingMessageByBotId((prev) => ({ ...prev, [p.botId]: null }));
-          setBotConversationIdByBotId((prev) => ({ ...prev, [p.botId]: p.conversationId }));
-          setBotMessagesByBotId((prev) => {
-            const list = prev[p.botId] ?? [];
-            const nextMsg: BotChatMessageRow = {
-              messageId: p.messageId,
-              conversationId: p.conversationId,
-              botId: p.botId,
-              seq: p.seq,
-              role: p.role,
-              content: p.content,
-              linkedRunId: p.linkedRunId ?? null,
-              linkedApprovalId: p.linkedApprovalId ?? null,
-              linkedProjectId: p.linkedProjectId ?? null,
-              statusCode: p.statusCode ?? null,
-              reasonCode: p.reasonCode ?? null,
-              toolEvents: p.toolEvents ?? [],
-              createdAt: Date.parse(event.ts) || Date.now(),
-            };
-            const existingIdx = list.findIndex((m) => m.messageId === p.messageId);
-            const merged =
-              existingIdx >= 0
-                ? list.map((m, idx) => (idx === existingIdx ? nextMsg : m))
-                : [...list, nextMsg].sort((a, b) => a.seq - b.seq);
-            return { ...prev, [p.botId]: merged };
+          if (!p.conversationId) return;
+          const currentTranscript =
+            botTranscriptsRef.current[p.botId] ?? createEmptyBotTranscript(p.botId);
+          if (
+            currentTranscript.conversationId !== null &&
+            currentTranscript.conversationId !== p.conversationId
+          ) {
+            return;
+          }
+          const nextMsg: BotChatMessageRow = {
+            messageId: p.messageId,
+            conversationId: p.conversationId,
+            botId: p.botId,
+            seq: p.seq,
+            role: p.role,
+            content: p.content,
+            phase: "done",
+            isFinal: true,
+            linkedRunId: p.linkedRunId ?? null,
+            linkedApprovalId: p.linkedApprovalId ?? null,
+            linkedProjectId: p.linkedProjectId ?? null,
+            statusCode: p.statusCode ?? null,
+            reasonCode: p.reasonCode ?? null,
+            toolEvents: p.toolEvents ?? [],
+            createdAt: Date.parse(event.ts) || Date.now(),
+          };
+          const nextTranscript = upsertLocalBotMessages(currentTranscript, p.conversationId, [
+            nextMsg,
+          ]);
+          commitTranscript(p.botId, nextTranscript);
+          setStreamingMessageByBotId((prev) => {
+            const stream = prev[p.botId] ?? null;
+            if (
+              !stream ||
+              !shouldReleaseBotStream(stream, nextTranscript.rows, {
+                messageId: p.messageId,
+                conversationId: p.conversationId,
+                phase: "done",
+              })
+            ) {
+              return prev;
+            }
+            return { ...prev, [p.botId]: null };
           });
           break;
         }
@@ -607,11 +702,37 @@ export function BotsPage({
 
       scheduleLiveRefresh();
     },
-    [scheduleLiveRefresh],
+    [commitTranscript, scheduleLiveRefresh],
+  );
+
+  const handleBotChatMessageEvent = useCallback(
+    (event: BotChatMessageEvent) => {
+      const { botId, conversationId, messageId, phase } = event.payload;
+      if (!botId || !conversationId) return;
+      if (botId !== effectiveSelectedBotIdRef.current) return;
+      const current = botTranscriptsRef.current[botId] ?? createEmptyBotTranscript(botId);
+      if (current.conversationId !== null && current.conversationId !== conversationId) {
+        return;
+      }
+      const parsedPhase = parseBotMessagePhase(phase);
+      if (isFinalBotMessagePhase(parsedPhase)) {
+        const terminal = { messageId, conversationId, phase: parsedPhase };
+        setStreamingMessageByBotId((prev) => {
+          const stream = prev[botId] ?? null;
+          if (!stream || !shouldReleaseBotStream(stream, current.rows, terminal)) {
+            return prev;
+          }
+          return { ...prev, [botId]: null };
+        });
+      }
+      void loadLatestBotMessages(botId);
+    },
+    [loadLatestBotMessages],
   );
 
   useEffect(() => {
     const offBot = onBotEvent(handleLiveBotEvent);
+    const offBotChatMessage = onBotChatMessageEvent(handleBotChatMessageEvent);
     const offLive = onLiveEvent((env) => {
       if ((env as { type?: string }).type === "bot.genui_block") {
         scheduleLiveRefresh();
@@ -626,15 +747,23 @@ export function BotsPage({
     });
     return () => {
       offBot();
+      offBotChatMessage();
       offLive();
     };
-  }, [handleLiveBotEvent, scheduleLiveRefresh]);
+  }, [handleBotChatMessageEvent, handleLiveBotEvent, scheduleLiveRefresh]);
 
   useEffect(() => {
     const prev = prevSocketStateRef.current;
     prevSocketStateRef.current = socketState;
     if (prev !== "open" && socketState === "open") {
       setStreamingMessageByBotId({});
+      const currentMap = botTranscriptsRef.current;
+      const nextMap: Record<string, BotTranscriptState> = {};
+      for (const [id, transcript] of Object.entries(currentMap)) {
+        nextMap[id] = resetBotTranscriptOnReconnect(transcript);
+      }
+      botTranscriptsRef.current = nextMap;
+      setBotTranscriptsByBotId(nextMap);
       triggerRefresh();
     }
   }, [socketState, triggerRefresh]);
@@ -663,11 +792,26 @@ export function BotsPage({
   }, [loadHydration]);
 
   useEffect(() => {
+    const prevBotId = prevSelectedBotIdRef.current;
+    prevSelectedBotIdRef.current = effectiveSelectedBotId;
+    if (prevBotId && prevBotId !== effectiveSelectedBotId) {
+      const leaving = botTranscriptsRef.current[prevBotId];
+      if (leaving) {
+        commitTranscript(prevBotId, switchBotTranscript(leaving, prevBotId, null));
+      }
+      if (effectiveSelectedBotId) {
+        const entering = botTranscriptsRef.current[effectiveSelectedBotId];
+        commitTranscript(
+          effectiveSelectedBotId,
+          switchBotTranscript(entering, effectiveSelectedBotId, null),
+        );
+      }
+    }
     if (!effectiveSelectedBotId) return;
     const controller = new AbortController();
     void loadBotScope(effectiveSelectedBotId, controller.signal);
     return () => controller.abort();
-  }, [effectiveSelectedBotId, loadBotScope]);
+  }, [commitTranscript, effectiveSelectedBotId, loadBotScope]);
 
   const handleDispatchTicket = useCallback(
     (ticket: CardTicketDispatch) => {
@@ -810,28 +954,29 @@ export function BotsPage({
           ? `web-${crypto.randomUUID()}`
           : `web-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
       try {
+        const currentConversationId = botTranscriptsRef.current[botId]?.conversationId ?? undefined;
         const chatResult = await postBotMessage(botId, {
           content: trimmed,
-          conversationId: botConversationIdByBotId[botId],
+          conversationId: currentConversationId,
           clientMessageId,
           ...(projectId ? { projectId } : {}),
         });
         if (!mountedRef.current) return false;
         if (chatResult.ok) {
-          setStreamingMessageByBotId((prev) => ({ ...prev, [botId]: null }));
-          if (chatResult.conversationId) {
-            setBotConversationIdByBotId((prev) => ({
-              ...prev,
-              [botId]: chatResult.conversationId,
-            }));
-          }
-          setBotMessagesByBotId((prev) => {
-            const existing = prev[botId] ?? [];
-            const byId = new Map(existing.map((m) => [m.messageId, m]));
-            byId.set(chatResult.userMessage.messageId, chatResult.userMessage);
-            byId.set(chatResult.assistantMessage.messageId, chatResult.assistantMessage);
-            const merged = [...byId.values()].sort((a, b) => a.seq - b.seq);
-            return { ...prev, [botId]: merged };
+          const currentTranscript =
+            botTranscriptsRef.current[botId] ?? createEmptyBotTranscript(botId);
+          const nextTranscript = upsertLocalBotMessages(
+            currentTranscript,
+            chatResult.conversationId,
+            [chatResult.userMessage, chatResult.assistantMessage],
+          );
+          commitTranscript(botId, nextTranscript);
+          setStreamingMessageByBotId((prev) => {
+            const stream = prev[botId] ?? null;
+            if (!stream || !shouldReleaseBotStream(stream, nextTranscript.rows, null)) {
+              return prev;
+            }
+            return { ...prev, [botId]: null };
           });
           triggerRefresh();
           return true;
@@ -866,7 +1011,7 @@ export function BotsPage({
         }
       }
     },
-    [botConversationIdByBotId, setBotRunBusy, triggerRefresh],
+    [commitTranscript, setBotRunBusy, triggerRefresh],
   );
 
   const handleToggleRoutine = useCallback(
@@ -1213,6 +1358,25 @@ export function BotsPage({
           botMessages={
             effectiveSelectedBotId ? (botMessagesByBotId[effectiveSelectedBotId] ?? []) : []
           }
+          hasOlderMessages={
+            effectiveSelectedBotId
+              ? hasOlderBotMessages(
+                  botTranscriptsByBotId[effectiveSelectedBotId] ??
+                    createEmptyBotTranscript(effectiveSelectedBotId),
+                )
+              : false
+          }
+          loadingOlderMessages={
+            effectiveSelectedBotId
+              ? isLoadingOlderBotMessages(
+                  botTranscriptsByBotId[effectiveSelectedBotId] ??
+                    createEmptyBotTranscript(effectiveSelectedBotId),
+                )
+              : false
+          }
+          onLoadOlderMessages={() => {
+            void handleLoadOlderMessages();
+          }}
           streamingChatMessage={
             effectiveSelectedBotId
               ? (streamingMessageByBotId[effectiveSelectedBotId] ?? null)
