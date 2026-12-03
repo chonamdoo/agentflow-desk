@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
@@ -1688,17 +1688,6 @@ fn parse_health_summary_days(raw: Option<&str>) -> Result<u32, String> {
     Ok(parsed)
 }
 
-fn load_reviewed_bundled_skill_ids() -> BTreeSet<String> {
-    match af_skill_bundle::registry::reviewed_releases() {
-        Ok(releases) => releases
-            .iter()
-            .filter(|release| !release.release.revoked)
-            .map(|release| release.id.clone())
-            .collect(),
-        Err(_) => BTreeSet::new(),
-    }
-}
-
 pub async fn handle(
     method: &Method,
     path: &str,
@@ -1773,12 +1762,7 @@ pub async fn handle(
             };
             let res = run_db(ctx.db, move |db| db.bot_skill_health_summary(days)).await;
             return Some(match res {
-                Ok(mut report) => {
-                    let bundled = load_reviewed_bundled_skill_ids();
-                    report.bundled_skill_count = bundled.len();
-                    for skill in &mut report.skills {
-                        skill.bundled_present = bundled.contains(&skill.skill_id);
-                    }
+                Ok(report) => {
                     json_response_opts(StatusCode::OK, &report, ctx.csp_host, ctx.skip_csp)
                 }
                 Err(err) => db_error_response(err, &b1),

@@ -1,13 +1,15 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use af_skill_bundle::registry::reviewed_releases;
-use chrono::{DateTime, Duration, NaiveDate, NaiveDateTime, TimeZone, Utc};
+use chrono::{DateTime, Duration, Utc};
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 
 use crate::migrate::{DbError, DeskDb};
-use crate::settings::normalize_provider_id;
+use crate::read::{
+    TurnCostInput, load_price_overrides, parse_ledger_ts_utc, resolve_turn_cost_usd,
+    uncached_ledger_input,
+};
 
 pub const BOT_SKILL_HEALTH_SCHEMA_VERSION: &str = "bot-skill-health/1";
 pub const DEFAULT_HEALTH_WINDOW_DAYS: u32 = 7;
@@ -128,15 +130,16 @@ pub fn compute_cache_hit_ratio(
     Some(round_ratio(ratio))
 }
 
-pub fn load_bundled_skill_ids() -> BTreeSet<String> {
-    match reviewed_releases() {
-        Ok(releases) => releases
-            .iter()
-            .filter(|release| !release.release.revoked)
-            .map(|release| release.id.clone())
-            .collect(),
-        Err(_) => BTreeSet::new(),
-    }
+pub fn load_bundled_skill_ids() -> Result<BTreeSet<String>, DbError> {
+    let releases = reviewed_releases().map_err(|err| DbError::InvalidInput {
+        code: "skill_registry_unavailable",
+        message: err.to_string(),
+    })?;
+    Ok(releases
+        .iter()
+        .filter(|release| !release.release.revoked)
+        .map(|release| release.id.clone())
+        .collect())
 }
 
 fn round_ratio(value: f64) -> f64 {
@@ -170,21 +173,6 @@ struct BotUsageTotals {
     estimated_cost_usd: f64,
 }
 
-#[derive(Clone)]
-struct PriceEntry {
-    provider: String,
-    model: String,
-    input_per_m_tok: f64,
-    output_per_m_tok: f64,
-    cache_read_per_m_tok: f64,
-    cache_write_per_m_tok: f64,
-}
-
-struct PriceCatalog {
-    overrides: Vec<PriceEntry>,
-    bundled: Vec<PriceEntry>,
-}
-
 struct UsageLedgerRow {
     session_id: String,
     role: String,
@@ -199,219 +187,6 @@ struct UsageLedgerRow {
     ts: String,
     cache_write_5m_tokens: i64,
     cache_write_1h_tokens: i64,
-}
-
-fn parse_price_entries(items: &[Value]) -> Vec<PriceEntry> {
-    items
-        .iter()
-        .filter_map(|entry| {
-            let provider = entry.get("provider").and_then(Value::as_str)?.trim();
-            let model = entry.get("model").and_then(Value::as_str)?.trim();
-            if provider.is_empty() || model.is_empty() {
-                return None;
-            }
-            let provider = normalize_provider_id(&provider.to_ascii_lowercase()).to_owned();
-            let input = entry
-                .get("inputPerMTok")
-                .and_then(Value::as_f64)
-                .filter(|v| v.is_finite() && *v >= 0.0)?;
-            let output = entry
-                .get("outputPerMTok")
-                .and_then(Value::as_f64)
-                .filter(|v| v.is_finite() && *v >= 0.0)?;
-            let cache_read = entry
-                .get("cacheReadPerMTok")
-                .and_then(Value::as_f64)
-                .filter(|v| v.is_finite() && *v >= 0.0)
-                .unwrap_or(0.0);
-            let cache_write = entry
-                .get("cacheWritePerMTok")
-                .and_then(Value::as_f64)
-                .filter(|v| v.is_finite() && *v >= 0.0)
-                .unwrap_or(if provider == "codex" { input } else { 0.0 });
-            Some(PriceEntry {
-                provider,
-                model: model.to_string(),
-                input_per_m_tok: input,
-                output_per_m_tok: output,
-                cache_read_per_m_tok: cache_read,
-                cache_write_per_m_tok: cache_write,
-            })
-        })
-        .collect()
-}
-
-fn normalize_price_model(model: &str) -> String {
-    let trimmed = model.trim().to_ascii_lowercase();
-    if let Some(open) = trimmed.rfind('[')
-        && trimmed.ends_with(']')
-    {
-        return trimmed[..open].trim().to_string();
-    }
-    trimmed
-}
-
-fn match_price_in_list(
-    provider: &str,
-    normalized_model: &str,
-    candidates: &[PriceEntry],
-) -> Option<PriceEntry> {
-    let mut best_prefix: Option<(usize, &PriceEntry)> = None;
-    for entry in candidates {
-        if entry.provider != provider {
-            continue;
-        }
-        let key = normalize_price_model(&entry.model);
-        if key == normalized_model {
-            return Some(entry.clone());
-        }
-        if normalized_model.starts_with(&format!("{key}-"))
-            && best_prefix
-                .as_ref()
-                .is_none_or(|(best_len, _)| key.len() > *best_len)
-        {
-            best_prefix = Some((key.len(), entry));
-        }
-    }
-    best_prefix.map(|(_, entry)| entry.clone())
-}
-
-impl PriceCatalog {
-    fn from_db(db: &DeskDb) -> Self {
-        let usage_settings = db.usage_settings(db.data_dir());
-        let overrides = usage_settings
-            .settings
-            .get("prices")
-            .and_then(Value::as_array)
-            .map(|items| parse_price_entries(items))
-            .unwrap_or_default();
-        let bundled = parse_price_entries(&usage_settings.bundled_prices);
-        Self { overrides, bundled }
-    }
-
-    fn find_rate(&self, provider: &str, model: &str) -> Option<PriceEntry> {
-        let norm_provider = normalize_provider_id(&provider.trim().to_ascii_lowercase()).to_owned();
-        let norm_model = normalize_price_model(model);
-        for list in [self.overrides.as_slice(), self.bundled.as_slice()] {
-            if let Some(found) = match_price_in_list(&norm_provider, &norm_model, list) {
-                return Some(found);
-            }
-            if norm_provider == "agy" {
-                for alias_provider in ["gemini", "claude"] {
-                    if let Some(found) = match_price_in_list(alias_provider, &norm_model, list) {
-                        return Some(found);
-                    }
-                }
-            }
-        }
-        if let Some((vendor, rest)) = model.split_once('/') {
-            let mapped = match vendor.trim().to_ascii_lowercase().as_str() {
-                "anthropic" => Some("claude"),
-                "openai" => Some("codex"),
-                "google" => Some("gemini"),
-                _ => None,
-            };
-            if let Some(target_provider) = mapped
-                && target_provider != norm_provider
-            {
-                return self.find_rate(target_provider, rest);
-            }
-        }
-        if norm_model == "default" {
-            let fallback = match norm_provider.as_str() {
-                "claude" => Some(("claude", "sonnet")),
-                "codex" => Some(("codex", "gpt-5.4")),
-                "gemini" | "agy" => Some(("gemini", "gemini-2.5-pro")),
-                _ => None,
-            };
-            if let Some((fallback_provider, fallback_model)) = fallback {
-                return match_price_in_list(fallback_provider, fallback_model, &self.bundled);
-            }
-        }
-        None
-    }
-}
-
-fn uncached_ledger_input(provider: &str, input: i64, cache_writes: i64) -> i64 {
-    if normalize_provider_id(&provider.trim().to_ascii_lowercase()) == "codex" {
-        input.saturating_sub(cache_writes).max(0)
-    } else {
-        input.max(0)
-    }
-}
-
-fn additive_reasoning_tokens(provider: &str, reasoning_tokens: i64) -> i64 {
-    match normalize_provider_id(&provider.trim().to_ascii_lowercase()) {
-        "agy" | "gemini" => reasoning_tokens.max(0),
-        _ => 0,
-    }
-}
-
-fn estimate_row_cost_usd(row: &UsageLedgerRow, uncached_in: i64, catalog: &PriceCatalog) -> f64 {
-    let billable_output =
-        row.output_tokens.max(0) + additive_reasoning_tokens(&row.provider, row.reasoning_tokens);
-    let cw_1h = row.cache_write_1h_tokens.max(0);
-    let cw_total = row.cache_write_tokens.max(0);
-    let cw_5m = if cw_1h > 0 {
-        cw_total
-            .saturating_sub(cw_1h)
-            .max(row.cache_write_5m_tokens.max(0))
-    } else {
-        cw_total
-    };
-    let effective_cw = if cw_1h > 0 {
-        (cw_5m + cw_1h).max(cw_total)
-    } else {
-        cw_total
-    };
-    let total_tokens = uncached_in + billable_output + row.cache_read_tokens.max(0) + effective_cw;
-    if let Some(reported) = row.reported_cost_usd
-        && reported.is_finite()
-        && reported >= 0.0
-        && (reported > 0.0 || total_tokens == 0)
-    {
-        return reported;
-    }
-    let Some(price) = catalog.find_rate(&row.provider, &row.model) else {
-        return 0.0;
-    };
-    let cache_write_cost = if cw_1h > 0 {
-        cw_5m as f64 * price.cache_write_per_m_tok + cw_1h as f64 * (price.input_per_m_tok * 2.0)
-    } else {
-        cw_total as f64 * price.cache_write_per_m_tok
-    };
-    let usd = (uncached_in as f64 * price.input_per_m_tok
-        + billable_output as f64 * price.output_per_m_tok
-        + row.cache_read_tokens.max(0) as f64 * price.cache_read_per_m_tok
-        + cache_write_cost)
-        / 1_000_000.0;
-    round_usd(usd)
-}
-
-fn parse_ledger_ts_utc(raw: &str) -> Option<DateTime<Utc>> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    if let Ok(dt) = DateTime::parse_from_rfc3339(trimmed) {
-        return Some(dt.with_timezone(&Utc));
-    }
-    for fmt in [
-        "%Y-%m-%dT%H:%M:%S",
-        "%Y-%m-%d %H:%M:%S",
-        "%Y-%m-%dT%H:%M",
-        "%Y-%m-%d %H:%M",
-    ] {
-        if let Ok(ndt) = NaiveDateTime::parse_from_str(trimmed, fmt) {
-            return Some(Utc.from_utc_datetime(&ndt));
-        }
-    }
-    if let Ok(date) = NaiveDate::parse_from_str(trimmed, "%Y-%m-%d") {
-        return date
-            .and_hms_opt(0, 0, 0)
-            .map(|ndt| Utc.from_utc_datetime(&ndt));
-    }
-    None
 }
 
 fn match_prefixed_bot_id<'a>(raw: &'a str, known_bots: &BTreeSet<String>) -> Option<&'a str> {
@@ -437,7 +212,7 @@ impl DeskDb {
         &self,
         window_days: u32,
     ) -> Result<BotSkillHealthSummary, DbError> {
-        let bundled_skill_ids = load_bundled_skill_ids();
+        let bundled_skill_ids = load_bundled_skill_ids()?;
         self.bot_skill_health_summary_at(window_days, Utc::now(), &bundled_skill_ids)
     }
 
@@ -450,12 +225,16 @@ impl DeskDb {
         let window_days = clamp_health_window_days(window_days);
         let cutoff_utc = now_utc - Duration::days(i64::from(window_days));
         let cutoff_ms = cutoff_utc.timestamp_millis();
-        let catalog = PriceCatalog::from_db(self);
+        let sql_ts_floor = (cutoff_utc - Duration::days(1))
+            .format("%Y-%m-%d")
+            .to_string();
+        let overrides = load_price_overrides(self.data_dir());
 
         self.with_conn(|conn| {
             let mut bot_stmt = conn.prepare(
                 "SELECT bot_id, slug, display_name, state
                  FROM bots
+                 WHERE state != 'archived'
                  ORDER BY created_at ASC, bot_id ASC",
             )?;
             let bot_rows = bot_stmt
@@ -529,10 +308,10 @@ impl DeskDb {
                         reasoning_tokens, reported_cost_usd, ts,
                         cache_write_5m_tokens, cache_write_1h_tokens
                  FROM usage_ledger
-                 WHERE session_id LIKE 'bot:%' OR role LIKE 'bot:%'",
+                 WHERE (session_id LIKE 'bot:%' OR role LIKE 'bot:%') AND ts >= ?1",
             )?;
             let mut usage_by_bot: HashMap<String, BotUsageTotals> = HashMap::new();
-            let usage_rows = usage_stmt.query_map([], |row| {
+            let usage_rows = usage_stmt.query_map(params![sql_ts_floor], |row| {
                 Ok(UsageLedgerRow {
                     session_id: row.get(0)?,
                     role: row.get(1)?,
@@ -562,11 +341,29 @@ impl DeskDb {
                 else {
                     continue;
                 };
-                let uncached_in =
-                    uncached_ledger_input(&row.provider, row.input_tokens, row.cache_write_tokens);
+                let uncached_in = uncached_ledger_input(
+                    &row.provider,
+                    row.input_tokens,
+                    row.cache_write_tokens,
+                )
+                .max(0);
                 let cache_read = row.cache_read_tokens.max(0);
                 let cache_write = row.cache_write_tokens.max(0);
-                let cost_usd = estimate_row_cost_usd(&row, uncached_in, &catalog);
+                let cost_usd = resolve_turn_cost_usd(
+                    &TurnCostInput {
+                        provider: &row.provider,
+                        model: &row.model,
+                        input_tokens: uncached_in,
+                        output_tokens: row.output_tokens,
+                        cache_read_tokens: cache_read,
+                        cache_write_tokens: cache_write,
+                        cache_write_5m_tokens: row.cache_write_5m_tokens,
+                        cache_write_1h_tokens: row.cache_write_1h_tokens,
+                        reasoning_tokens: row.reasoning_tokens,
+                        reported_cost_usd: row.reported_cost_usd,
+                    },
+                    &overrides,
+                );
 
                 let totals = usage_by_bot.entry(bot_id.to_string()).or_default();
                 totals.usage_turns = totals.usage_turns.saturating_add(1);

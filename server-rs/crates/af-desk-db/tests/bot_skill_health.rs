@@ -189,6 +189,14 @@ fn aggregates_bot_skill_health_counts_ratios_window_and_redaction() {
         "paused",
         now_ms - 1000,
     );
+    insert_bot(
+        &db,
+        "bot-archived",
+        "archived-bot",
+        "Archived Bot",
+        "archived",
+        now_ms - 500,
+    );
 
     insert_skill_pin(&db, "bot-healthy", "deep-research", now_ms);
     insert_skill_pin(&db, "bot-healthy", "custom-unbundled", now_ms);
@@ -196,6 +204,7 @@ fn aggregates_bot_skill_health_counts_ratios_window_and_redaction() {
     insert_skill_pin(&db, "bot-failing", "deep-research", now_ms);
     insert_skill_pin(&db, "bot-failing", "custom-unbundled", now_ms);
     insert_skill_pin(&db, "bot-idle", "custom-unbundled", now_ms);
+    insert_skill_pin(&db, "bot-archived", "archived-only-skill", now_ms);
 
     let canary_resume_token = "resume-secret-token-canary-777";
     let canary_binding_hash = "binding-hash-canary-888";
@@ -489,6 +498,13 @@ fn aggregates_bot_skill_health_counts_ratios_window_and_redaction() {
 
     assert_eq!(report_7d.summary.window_days, 7);
     assert_eq!(report_7d.summary.total_bots, 4);
+    assert!(report_7d.bots.iter().all(|b| b.bot_id != "bot-archived"));
+    assert!(
+        report_7d
+            .skills
+            .iter()
+            .all(|s| s.skill_id != "archived-only-skill")
+    );
     assert_eq!(report_7d.summary.healthy_bots, 1);
     assert_eq!(report_7d.summary.degraded_bots, 1);
     assert_eq!(report_7d.summary.failing_bots, 1);

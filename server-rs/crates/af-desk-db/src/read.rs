@@ -2075,7 +2075,7 @@ fn empty_totals() -> TokenCountsSummary {
     }
 }
 
-fn uncached_ledger_input(provider: &str, input: i64, cache_writes: i64) -> i64 {
+pub(crate) fn uncached_ledger_input(provider: &str, input: i64, cache_writes: i64) -> i64 {
     if provider == "codex" {
         input.saturating_sub(cache_writes).max(0)
     } else {
@@ -2233,7 +2233,7 @@ fn resolve_usage_date_range(
     })
 }
 
-fn parse_ledger_ts_utc(raw: &str) -> Option<DateTime<Utc>> {
+pub(crate) fn parse_ledger_ts_utc(raw: &str) -> Option<DateTime<Utc>> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;
@@ -2310,7 +2310,7 @@ fn csv_cell(raw: &str) -> String {
     }
 }
 
-struct ModelPriceRate {
+pub(crate) struct ModelPriceRate {
     provider: String,
     model: String,
     input_per_m_tok: f64,
@@ -2376,7 +2376,7 @@ const BUNDLED_MODEL_PRICES: &[(&str, &str, &str, f64, f64, f64, f64)] = &[
     ("gemini", "gemini-2.5-flash", "Gemini 2.5 Flash", 0.3, 2.5, 0.03, 0.0),
 ];
 
-fn load_price_overrides(data_dir: Option<&Path>) -> Vec<ModelPriceRate> {
+pub(crate) fn load_price_overrides(data_dir: Option<&Path>) -> Vec<ModelPriceRate> {
     let Some(dir) = data_dir else {
         return Vec::new();
     };
@@ -2536,17 +2536,17 @@ fn find_price_rate(
     None
 }
 
-struct TurnCostInput<'a> {
-    provider: &'a str,
-    model: &'a str,
-    input_tokens: i64,
-    output_tokens: i64,
-    cache_read_tokens: i64,
-    cache_write_tokens: i64,
-    cache_write_5m_tokens: i64,
-    cache_write_1h_tokens: i64,
-    reasoning_tokens: i64,
-    reported_cost_usd: Option<f64>,
+pub(crate) struct TurnCostInput<'a> {
+    pub(crate) provider: &'a str,
+    pub(crate) model: &'a str,
+    pub(crate) input_tokens: i64,
+    pub(crate) output_tokens: i64,
+    pub(crate) cache_read_tokens: i64,
+    pub(crate) cache_write_tokens: i64,
+    pub(crate) cache_write_5m_tokens: i64,
+    pub(crate) cache_write_1h_tokens: i64,
+    pub(crate) reasoning_tokens: i64,
+    pub(crate) reported_cost_usd: Option<f64>,
 }
 
 fn resolve_turn_cost_details(
@@ -2596,7 +2596,7 @@ fn resolve_turn_cost_details(
     ((usd * 1e9).round() / 1e9, "estimated")
 }
 
-fn resolve_turn_cost_usd(input: &TurnCostInput<'_>, overrides: &[ModelPriceRate]) -> f64 {
+pub(crate) fn resolve_turn_cost_usd(input: &TurnCostInput<'_>, overrides: &[ModelPriceRate]) -> f64 {
     resolve_turn_cost_details(input, overrides).0
 }
 
