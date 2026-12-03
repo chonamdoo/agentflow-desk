@@ -29,7 +29,7 @@ use crate::bot_chat_runner::{
     resolve_bot_provider, strip_mention_boundary, strip_rewritten_prompt_tags,
     tool_profile_for_bot,
 };
-use crate::providers::drivers::{ProviderCli, TurnHandles, run_turn};
+use crate::providers::drivers::{ProviderCli, TurnHandles, run_turn_with_evidence};
 use crate::providers::{
     AccountRuntimeEnv, BotRouting, EffectiveInstructions, IsolationScope, ProfileDirEnv,
     ResolvedPermission, SupportedProvider, TurnInstructions, TurnRequest,
@@ -1102,6 +1102,7 @@ struct RoomCliRunParams<'a> {
     phase: &'a str,
     label: &'a str,
     estop_epoch: i64,
+    readonly_mcp_budget: &'a crate::readonly_brief_mcp::TurnReadOnlyCallBudget,
 }
 
 async fn persist_room_pass_usage(
@@ -1191,13 +1192,15 @@ async fn run_room_cli_pass(
         env: params.agy_env.cloned().unwrap_or_default(),
         env_remove: Vec::new(),
     };
-    let readonly_mcp_session = crate::readonly_brief_mcp::maybe_start_readonly_brief_mcp_for_bot(
-        Arc::clone(&params.runtime.db),
-        params.runtime.data_dir.clone(),
-        params.bot_id,
-        params.provider,
-    )
-    .await;
+    let readonly_mcp_session =
+        crate::readonly_brief_mcp::maybe_start_readonly_brief_mcp_for_bot_with_budget(
+            Arc::clone(&params.runtime.db),
+            params.runtime.data_dir.clone(),
+            params.bot_id,
+            params.provider,
+            Some(params.readonly_mcp_budget.clone()),
+        )
+        .await;
     let transport = params.provider.launch(&TurnRequest {
         prompt: params.prompt,
         resume_token: None,
@@ -1243,9 +1246,13 @@ async fn run_room_cli_pass(
         Arc::new(std::sync::Mutex::new(None));
     let (acp_cancel_tx, acp_cancel_rx) = oneshot::channel::<()>();
     let mut acp_cancel_tx = Some(acp_cancel_tx);
+    let evidence_sink: crate::providers::TurnExecutionEvidenceSink = Arc::new(
+        std::sync::Mutex::new(crate::providers::TurnExecutionEvidence::for_turn(false)),
+    );
     let pass_outcome = {
         let activity_for_progress = Arc::clone(&activity_sink);
-        let mut cli_fut = std::pin::pin!(run_turn(
+        let evidence_for_turn = Arc::clone(&evidence_sink);
+        let mut cli_fut = std::pin::pin!(run_turn_with_evidence(
             params.cli,
             &transport,
             TurnHandles {
@@ -1256,6 +1263,7 @@ async fn run_room_cli_pass(
                 activity_sink: Some(Arc::clone(&activity_sink)),
                 cancel_rx: Some(acp_cancel_rx),
             },
+            Some(evidence_for_turn),
             |signal| {
                 let active_label = activity_for_progress.lock().ok().and_then(|g| g.clone());
                 emit_room_progress(
@@ -1304,7 +1312,7 @@ async fn run_room_cli_pass(
         }
     };
     if let Some(session) = readonly_mcp_session {
-        session.server.close();
+        session.server.close_and_record_evidence(&evidence_sink);
     }
 
     match pass_outcome {
@@ -1509,6 +1517,8 @@ async fn execute_single_room_bot_cli(
     );
     let shared_instructions =
         EffectiveInstructions::load(&runtime.data_dir, project_dir.as_deref());
+    let readonly_mcp_budget =
+        crate::readonly_brief_mcp::TurnReadOnlyCallBudget::default_budget();
 
     if !is_deep_drill_bot(bot) {
         let role_prompt = build_room_role_prompt(&RoomRolePromptParams {
@@ -1546,6 +1556,7 @@ async fn execute_single_room_bot_cli(
                 phase: "running",
                 label: &label,
                 estop_epoch,
+                readonly_mcp_budget: &readonly_mcp_budget,
             },
             cancel_rx,
         )
@@ -1597,6 +1608,7 @@ async fn execute_single_room_bot_cli(
             phase: "pass1",
             label: &pass1_label,
             estop_epoch,
+            readonly_mcp_budget: &readonly_mcp_budget,
         },
         cancel_rx,
     )
@@ -1663,6 +1675,7 @@ async fn execute_single_room_bot_cli(
             phase: "pass2",
             label: &pass2_label,
             estop_epoch,
+            readonly_mcp_budget: &readonly_mcp_budget,
         },
         cancel_rx,
     )

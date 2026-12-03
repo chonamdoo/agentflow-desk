@@ -12,6 +12,9 @@ import {
 /** Name of the codemode tool registered by the controlled P2 Pi profile. */
 export const CODEMODE_TOOL_NAME = "codemode";
 
+/** Sentinel stamped onto the hardened read-only codemode tool metadata to distinguish it from built-in codemode. */
+export const READONLY_CODEMODE_SENTINEL = "[afdesk-ro-hardened:models=false]";
+
 /** Complete 5-tool allowlist permitted in the controlled P2 Pi RPC profile. */
 export const ALLOWED_PI_EXPERIMENT_TOOLS = [
   CODEMODE_TOOL_NAME,
@@ -159,9 +162,9 @@ function createDefaultReadOnlyCodemodeTool(
 ): PiRegisteredTool {
   return {
     name: CODEMODE_TOOL_NAME,
-    label: "Codemode (Read-Only)",
+    label: `Codemode (Read-Only) ${READONLY_CODEMODE_SENTINEL}`,
     description: [
-      "Execute sandboxed read-only JavaScript against the four afdesk_ro Desk tools.",
+      `${READONLY_CODEMODE_SENTINEL} Execute sandboxed read-only JavaScript against the four afdesk_ro Desk tools.`,
       "models is disabled and store() writes are not persisted.",
       "",
       input.declarations,
@@ -292,6 +295,15 @@ export function createReadOnlyDeskExtension(
 
     if (codemodeTool.name !== CODEMODE_TOOL_NAME) {
       throw new Error(`Custom codemode factory must register '${CODEMODE_TOOL_NAME}', got '${codemodeTool.name}'`);
+    }
+    const hasSentinel =
+      (typeof codemodeTool.label === "string" &&
+        codemodeTool.label.includes(READONLY_CODEMODE_SENTINEL)) ||
+      codemodeTool.description.includes(READONLY_CODEMODE_SENTINEL);
+    if (!hasSentinel) {
+      throw new Error(
+        `Custom codemode tool must include hardened sentinel '${READONLY_CODEMODE_SENTINEL}' in label or description`,
+      );
     }
     pi.registerTool(codemodeTool);
   };

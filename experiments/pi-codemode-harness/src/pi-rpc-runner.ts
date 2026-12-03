@@ -7,6 +7,8 @@ import { StringDecoder } from "node:string_decoder";
 import { assertLoopbackHttpUrl } from "./desk-ro-client.ts";
 import {
   ALLOWED_PI_EXPERIMENT_TOOLS,
+  CODEMODE_TOOL_NAME,
+  READONLY_CODEMODE_SENTINEL,
   isAllowedExperimentToolName,
 } from "./readonly-extension.ts";
 
@@ -68,7 +70,7 @@ export interface MinimalChildEnvOptions {
 /** Parameters for building controlled Pi RPC spawn arguments. */
 export interface PiRpcSpawnArgsOptions {
   agentDir: string;
-  extensionPath?: string;
+  extensionPath: string;
   provider?: string;
   model?: string;
 }
@@ -78,9 +80,9 @@ export interface PiRpcRunOptions {
   prompt: string;
   afdeskRoUrl: string;
   afdeskRoToken: string;
+  extensionPath: string;
   command?: string;
   commandPrefixArgs?: readonly string[];
-  extensionPath?: string;
   provider?: string;
   model?: string;
   providerApiKeyEnvVar?: string;
@@ -118,7 +120,7 @@ export class DisallowedActiveToolsError extends Error {
 }
 
 const ALLOWED_RPC_COMMAND_SET: ReadonlySet<string> = new Set(ALLOWED_RPC_COMMANDS);
-const ENV_VAR_NAME_PATTERN = /^[A-Z][A-Z0-9_]*$/;
+const PROVIDER_API_KEY_ENV_VAR_PATTERN = /^[A-Z][A-Z0-9_]*_API_KEY$/;
 const NESTED_CALL_ID_PATTERN = /^[^/\s]+\/\d+$/;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -220,8 +222,10 @@ export function buildMinimalChildEnv(options: MinimalChildEnvOptions): Record<st
 
   if (options.providerApiKeyEnvVar !== undefined) {
     const keyName = options.providerApiKeyEnvVar;
-    if (!ENV_VAR_NAME_PATTERN.test(keyName)) {
-      throw new Error(`Invalid providerApiKeyEnvVar name: ${keyName}`);
+    if (!PROVIDER_API_KEY_ENV_VAR_PATTERN.test(keyName)) {
+      throw new Error(
+        `Invalid providerApiKeyEnvVar name '${keyName}': must match /^[A-Z][A-Z0-9_]*_API_KEY$/`,
+      );
     }
     if (keyName in childEnv) {
       throw new Error(`providerApiKeyEnvVar must not override reserved variable: ${keyName}`);
@@ -235,8 +239,15 @@ export function buildMinimalChildEnv(options: MinimalChildEnvOptions): Record<st
   return childEnv;
 }
 
-/** Constructs the controlled Pi RPC CLI arguments with explicit tool allowlist and ephemeral `--agent-dir`. */
+/** Constructs the controlled Pi RPC CLI arguments with explicit tool allowlist, required hardened `--extension`, and ephemeral `--agent-dir`. */
 export function buildPiRpcSpawnArgs(options: PiRpcSpawnArgsOptions): string[] {
+  const extensionPath =
+    typeof options.extensionPath === "string" ? options.extensionPath.trim() : "";
+  if (extensionPath.length === 0) {
+    throw new Error(
+      "extensionPath is required so Pi always loads the hardened read-only Desk extension",
+    );
+  }
   const args = [
     "--mode",
     "rpc",
@@ -248,10 +259,9 @@ export function buildPiRpcSpawnArgs(options: PiRpcSpawnArgsOptions): string[] {
     ALLOWED_PI_EXPERIMENT_TOOLS.join(","),
     "--agent-dir",
     options.agentDir,
+    "--extension",
+    extensionPath,
   ];
-  if (options.extensionPath) {
-    args.push("--extension", options.extensionPath);
-  }
   if (options.provider) {
     args.push("--provider", options.provider);
   }
@@ -261,7 +271,38 @@ export function buildPiRpcSpawnArgs(options: PiRpcSpawnArgsOptions): string[] {
   return args;
 }
 
-/** Validates that `get_state` reports active tools strictly within the 5-tool experiment allowlist. */
+function hasHardenedCodemodeSentinel(
+  entry: unknown,
+  stateData: Record<string, unknown>,
+): boolean {
+  const checkObject = (candidate: unknown): boolean => {
+    if (!isRecord(candidate)) {
+      return false;
+    }
+    const label = typeof candidate.label === "string" ? candidate.label : "";
+    const description = typeof candidate.description === "string" ? candidate.description : "";
+    return (
+      label.includes(READONLY_CODEMODE_SENTINEL) ||
+      description.includes(READONLY_CODEMODE_SENTINEL)
+    );
+  };
+  if (checkObject(entry)) {
+    return true;
+  }
+  if (Array.isArray(stateData.tools)) {
+    for (const toolEntry of stateData.tools) {
+      if (isRecord(toolEntry) && toolEntry.name === CODEMODE_TOOL_NAME && checkObject(toolEntry)) {
+        return true;
+      }
+    }
+  }
+  if (isRecord(stateData.toolMetadata) && checkObject(stateData.toolMetadata[CODEMODE_TOOL_NAME])) {
+    return true;
+  }
+  return stateData.codemodeSentinel === READONLY_CODEMODE_SENTINEL;
+}
+
+/** Validates that `get_state` reports active tools strictly within the 5-tool allowlist and that `codemode` carries the hardened read-only sentinel. */
 export function assertAllowedActiveTools(stateData: unknown): string[] {
   if (!isRecord(stateData)) {
     throw new Error("get_state response data must be an object");
@@ -276,6 +317,8 @@ export function assertAllowedActiveTools(stateData: unknown): string[] {
   }
   const activeTools: string[] = [];
   const disallowed: string[] = [];
+  let codemodeEntry: unknown = null;
+  let sawCodemode = false;
   for (const entry of rawTools) {
     const name =
       typeof entry === "string"
@@ -290,9 +333,18 @@ export function assertAllowedActiveTools(stateData: unknown): string[] {
     if (!isAllowedExperimentToolName(name)) {
       disallowed.push(name);
     }
+    if (name === CODEMODE_TOOL_NAME) {
+      sawCodemode = true;
+      codemodeEntry = entry;
+    }
   }
   if (disallowed.length > 0) {
     throw new DisallowedActiveToolsError(disallowed);
+  }
+  if (sawCodemode && !hasHardenedCodemodeSentinel(codemodeEntry, stateData)) {
+    throw new DisallowedActiveToolsError([
+      `${CODEMODE_TOOL_NAME} (missing hardened sentinel ${READONLY_CODEMODE_SENTINEL})`,
+    ]);
   }
   return activeTools;
 }
@@ -361,17 +413,19 @@ interface PendingRpcRequest {
   command: AllowedRpcCommandType;
   resolve: (data: unknown) => void;
   reject: (err: Error) => void;
+  cleanup?: () => void;
 }
 
-/** Active RPC session enforcing the outbound command allowlist and LF-only framing. */
+/** Active RPC session enforcing the outbound command allowlist, strict JSONL framing, and per-command cancellation. */
 export class PiRpcSession {
   private readonly child: ChildProcess;
   private readonly stopReader: () => void;
   private readonly pending = new Map<string, PendingRpcRequest>();
   private readonly eventListeners = new Set<(record: Record<string, unknown>) => void>();
+  private readonly errorListeners = new Set<(err: Error) => void>();
   private nextRequestId = 1;
   private stderrText = "";
-  private exitError: Error | null = null;
+  private terminalError: Error | null = null;
   private exitCodeValue: number | null = null;
   private exited = false;
   private readonly exitPromise: Promise<number | null>;
@@ -388,20 +442,12 @@ export class PiRpcSession {
         const exitErr = new Error(
           `Pi RPC process exited unexpectedly (code=${String(code)}, signal=${String(signal)}): ${this.stderrText}`,
         );
-        this.exitError = exitErr;
-        for (const req of this.pending.values()) {
-          req.reject(exitErr);
-        }
-        this.pending.clear();
+        this.failSession(exitErr);
         resolve(code);
       });
       child.once("error", (err) => {
         this.exited = true;
-        this.exitError = err;
-        for (const req of this.pending.values()) {
-          req.reject(err);
-        }
-        this.pending.clear();
+        this.failSession(err);
         resolve(null);
       });
     });
@@ -423,23 +469,72 @@ export class PiRpcSession {
     };
   }
 
-  /** Sends an allowlisted outbound RPC command and awaits its correlated response. */
-  async sendCommand(command: { type: string; [key: string]: unknown }): Promise<unknown> {
+  /** Subscribes to fatal protocol or process-exit errors on this RPC session. */
+  onError(listener: (err: Error) => void): () => void {
+    this.errorListeners.add(listener);
+    return () => {
+      this.errorListeners.delete(listener);
+    };
+  }
+
+  /** Sends an allowlisted outbound RPC command and awaits its correlated response, honoring an optional `AbortSignal`. */
+  async sendCommand(
+    command: { type: string; [key: string]: unknown },
+    signal?: AbortSignal,
+  ): Promise<unknown> {
     assertAllowedRpcCommand(command);
+    if (this.terminalError !== null) {
+      throw this.terminalError;
+    }
     if (this.exited) {
-      throw this.exitError ?? new Error("Pi RPC process has already exited");
+      throw new Error("Pi RPC process has already exited");
+    }
+    if (signal?.aborted) {
+      const reason = signal.reason;
+      throw reason instanceof Error
+        ? reason
+        : new Error(`Pi RPC command '${command.type}' aborted`);
     }
     const id = `rpc-${this.nextRequestId++}`;
     const payload = { ...command, id };
     return new Promise((resolve, reject) => {
+      const onAbort = () => {
+        const entry = this.pending.get(id);
+        if (!entry) {
+          return;
+        }
+        this.pending.delete(id);
+        entry.cleanup?.();
+        const reason = signal?.reason;
+        reject(
+          reason instanceof Error
+            ? reason
+            : new Error(`Pi RPC command '${command.type}' timed out or aborted`),
+        );
+      };
+      const cleanup = () => {
+        signal?.removeEventListener("abort", onAbort);
+      };
+      signal?.addEventListener("abort", onAbort, { once: true });
       this.pending.set(id, {
         command: command.type,
-        resolve,
-        reject,
+        resolve: (data) => {
+          cleanup();
+          resolve(data);
+        },
+        reject: (err) => {
+          cleanup();
+          reject(err);
+        },
+        cleanup,
       });
       this.child.stdin?.write(serializeJsonLine(payload), (err) => {
         if (err) {
-          this.pending.delete(id);
+          const entry = this.pending.get(id);
+          if (entry) {
+            this.pending.delete(id);
+            entry.cleanup?.();
+          }
           reject(err);
         }
       });
@@ -479,14 +574,32 @@ export class PiRpcSession {
     return this.stderrText;
   }
 
+  private failSession(err: Error): void {
+    if (this.terminalError === null) {
+      this.terminalError = err;
+    }
+    for (const req of this.pending.values()) {
+      req.reject(err);
+    }
+    this.pending.clear();
+    for (const listener of this.errorListeners) {
+      listener(err);
+    }
+  }
+
   private handleStdoutLine(line: string): void {
     let parsed: unknown;
     try {
       parsed = JSON.parse(line);
-    } catch {
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : String(err);
+      this.failSession(
+        new Error(`Malformed non-JSON stdout line from Pi RPC process: ${detail}`),
+      );
       return;
     }
     if (!isRecord(parsed)) {
+      this.failSession(new Error("Pi RPC stdout line must be a JSON object"));
       return;
     }
     if (parsed.type === "response" && typeof parsed.id === "string") {
@@ -519,6 +632,12 @@ export class PiRpcRunner {
 
     const agentDir = await mkdtemp(join(tmpdir(), "afdesk-pi-agent-"));
     const ephemeralTmpDir = await mkdtemp(join(tmpdir(), "afdesk-pi-tmp-"));
+    const rpcArgs = buildPiRpcSpawnArgs({
+      agentDir,
+      extensionPath: options.extensionPath,
+      provider: options.provider,
+      model: options.model,
+    });
     const childEnv = buildMinimalChildEnv({
       tmpDir: ephemeralTmpDir,
       afdeskRoUrl: options.afdeskRoUrl,
@@ -527,18 +646,17 @@ export class PiRpcRunner {
       providerApiKeyValue: options.providerApiKeyValue,
       parentEnv,
     });
-    const rpcArgs = buildPiRpcSpawnArgs({
-      agentDir,
-      extensionPath: options.extensionPath,
-      provider: options.provider,
-      model: options.model,
-    });
     const spawnCommand = options.command ?? "pi";
     const spawnArgs = [...(options.commandPrefixArgs ?? []), ...rpcArgs];
     const timeoutMs = options.timeoutMs ?? 30_000;
     const shutdownTimeoutMs = options.shutdownTimeoutMs ?? 3_000;
 
     let session: PiRpcSession | null = null;
+    const deadlineController = new AbortController();
+    const deadlineTimer = setTimeout(() => {
+      deadlineController.abort(new Error(`Pi RPC session timed out after ${timeoutMs}ms`));
+    }, timeoutMs);
+
     try {
       const child = spawn(spawnCommand, spawnArgs, {
         cwd: options.cwd ?? agentDir,
@@ -547,13 +665,17 @@ export class PiRpcRunner {
       });
       session = new PiRpcSession(child);
 
-      const stateData = await session.sendCommand({ type: "get_state" });
+      const stateData = await session.sendCommand(
+        { type: "get_state" },
+        deadlineController.signal,
+      );
       let activeTools: string[];
       try {
         activeTools = assertAllowedActiveTools(stateData);
       } catch (err) {
+        const abortSignal = AbortSignal.timeout(Math.min(shutdownTimeoutMs, 1_000));
         try {
-          await session.sendCommand({ type: "abort" });
+          await session.sendCommand({ type: "abort" }, abortSignal);
         } catch {
           child.kill("SIGTERM");
         }
@@ -573,8 +695,9 @@ export class PiRpcRunner {
         resolveSettled = resolve;
         rejectSettled = reject;
       });
+      settledPromise.catch(() => undefined);
 
-      const unsubscribe = session.onEvent((event) => {
+      const unsubscribeEvent = session.onEvent((event) => {
         if (event.type === "message_update" && isRecord(event.assistantMessageEvent)) {
           const update = event.assistantMessageEvent;
           if (update.type === "text_delta" && typeof update.delta === "string") {
@@ -598,30 +721,51 @@ export class PiRpcRunner {
         }
       });
 
-      const runTimer = setTimeout(() => {
+      const unsubscribeError = session.onError((err) => {
         if (!settled) {
-          void session?.sendCommand({ type: "abort" }).catch(() => undefined);
-          rejectSettled?.(new Error(`Pi RPC prompt timed out after ${timeoutMs}ms`));
+          rejectSettled?.(err);
         }
-      }, timeoutMs);
+      });
+
+      const onDeadlineAbort = () => {
+        if (!settled) {
+          void session
+            ?.sendCommand({ type: "abort" }, AbortSignal.timeout(500))
+            .catch(() => undefined);
+          const reason = deadlineController.signal.reason;
+          rejectSettled?.(
+            reason instanceof Error
+              ? reason
+              : new Error(`Pi RPC prompt timed out after ${timeoutMs}ms`),
+          );
+        }
+      };
+      deadlineController.signal.addEventListener("abort", onDeadlineAbort, { once: true });
 
       try {
-        const promptData = await session.sendCommand({
-          type: "prompt",
-          message: options.prompt,
-        });
+        const promptData = await session.sendCommand(
+          {
+            type: "prompt",
+            message: options.prompt,
+          },
+          deadlineController.signal,
+        );
         const disposition = isRecord(promptData) ? promptData.disposition : undefined;
         if (disposition !== "handled" && !settled) {
           await settledPromise;
         }
       } finally {
-        clearTimeout(runTimer);
-        unsubscribe();
+        deadlineController.signal.removeEventListener("abort", onDeadlineAbort);
+        unsubscribeEvent();
+        unsubscribeError();
       }
 
       const totalMs = Date.now() - startedAt;
       const ttftMs = firstTokenAt !== null ? firstTokenAt - startedAt : totalMs;
-      const statsData = await session.sendCommand({ type: "get_session_stats" });
+      const statsData = await session.sendCommand(
+        { type: "get_session_stats" },
+        deadlineController.signal,
+      );
       const stats = parseSessionStats(statsData);
       const exitCode = await session.close(shutdownTimeoutMs);
 
@@ -637,6 +781,7 @@ export class PiRpcRunner {
         stderr: session.stderr,
       };
     } finally {
+      clearTimeout(deadlineTimer);
       if (session !== null) {
         await session.close(shutdownTimeoutMs).catch(() => undefined);
       }

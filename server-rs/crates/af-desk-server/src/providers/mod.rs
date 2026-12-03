@@ -122,6 +122,7 @@ pub struct TurnExecutionEvidence {
     pub permission_requests: u64,
     pub output_text_bytes: u64,
     pub usage: CliUsageSnapshot,
+    pub readonly_mcp_calls: Vec<crate::readonly_brief_mcp::ReadOnlyMcpCallRecord>,
 }
 
 impl TurnExecutionEvidence {
@@ -142,6 +143,17 @@ impl TurnExecutionEvidence {
             && self.usage.cache_read_tokens == 0
             && self.usage.cache_write_tokens == 0
             && self.usage.reasoning_tokens == 0
+    }
+
+    pub fn absorb_readonly_mcp_audit(
+        &mut self,
+        records: &[crate::readonly_brief_mcp::ReadOnlyMcpCallRecord],
+    ) {
+        self.readonly_mcp_calls.extend(records.iter().cloned());
+    }
+
+    pub fn subtool_calls_server(&self) -> usize {
+        self.readonly_mcp_calls.len()
     }
 
     pub fn absorb_usage(&mut self, snapshot: &CliUsageSnapshot) {

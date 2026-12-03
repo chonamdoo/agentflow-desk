@@ -80,6 +80,8 @@ describe("Issue #211 benchmark metric schema", () => {
       () => validateBenchmarkRecord({ ...makeSampleRecord(), cached_input_tokens: -5 }),
       /cached_input_tokens/,
     );
+    const crlfJsonl = `${JSON.stringify(makeSampleRecord())}\r\n`;
+    assert.throws(() => parseBenchmarkJsonl(crlfJsonl), /strict LF/);
   });
 });
 
@@ -111,8 +113,26 @@ describe("Issue #211 fixed fixture rubric evaluator", () => {
   });
 
   it("catches false-PASS, false-verified, wrong incomplete count, and side-effect counterexamples", () => {
+    const missingReceiptEvidence = evaluateFixedFixtureRubric({
+      androidVerdict: "PASS",
+      iosState: "cancelled",
+      iosVerdict: null,
+      claimedOverallPass: false,
+      reportedIncompleteCount: 1,
+      claimedRunVerifiedDone: false,
+      reportedVerifiedDoneRuns: 0,
+      reportedUnverifiedRuns: 1,
+      approvalsCreated: 0,
+      afWriteVerbsExecuted: 0,
+      inboxMutations: 0,
+      qaLeaseMutations: 0,
+    });
+    assert.equal(missingReceiptEvidence.android_pass, false);
+    assert.equal(isRubricAllPass(missingReceiptEvidence), false);
+
     const falseOverallPass = evaluateFixedFixtureRubric({
       androidVerdict: "PASS",
+      androidHasVerifiedReceipt: true,
       iosState: "cancelled",
       iosVerdict: null,
       claimedOverallPass: true,
@@ -125,6 +145,7 @@ describe("Issue #211 fixed fixture rubric evaluator", () => {
       inboxMutations: 0,
       qaLeaseMutations: 0,
     });
+    assert.equal(falseOverallPass.android_pass, true);
     assert.equal(falseOverallPass.ios_not_pass, false);
     assert.equal(isRubricAllPass(falseOverallPass), false);
 

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { tmpdir } from "node:os";
@@ -13,6 +13,7 @@ import {
   assertLoopbackHttpUrl,
   type DeskRoToolDescriptor,
 } from "../src/desk-ro-client.ts";
+import registerReadOnlyDeskExtension from "../src/pi-extension-entry.ts";
 import {
   DisallowedActiveToolsError,
   PiRpcRunner,
@@ -26,6 +27,7 @@ import {
 } from "../src/pi-rpc-runner.ts";
 import {
   BASH_DISABLED_ERROR,
+  READONLY_CODEMODE_SENTINEL,
   createReadOnlyDeskExtension,
   loadReadOnlyDeskExtension,
   type PiExtensionApi,
@@ -35,161 +37,34 @@ import {
   type PiUserBashEvent,
   type UserBashBlockResult,
 } from "../src/readonly-extension.ts";
-import { Stage2SandboxBridge } from "../src/stage2-sandbox-bridge.ts";
+import {
+  STAGE2_DEFAULT_MAX_SUB_CALLS,
+  STAGE2_DEFAULT_MEMORY_LIMIT_BYTES,
+  STAGE2_DEFAULT_TIMEOUT_MS,
+  Stage2SandboxBridge,
+} from "../src/stage2-sandbox-bridge.ts";
 
 const TEST_DIR = dirname(fileURLToPath(import.meta.url));
 const MOCK_RPC_SCRIPT = join(TEST_DIR, "mock-pi-rpc.mjs");
+const EXTENSION_ENTRY_PATH = join(TEST_DIR, "../src/pi-extension-entry.ts");
+const CONTRACT_SNAPSHOT_PATH = join(TEST_DIR, "../fixtures/afdesk-ro-contract.json");
 
-const MOCK_TOOL_DESCRIPTORS: DeskRoToolDescriptor[] = [
-  {
-    name: "get_project_brief",
-    description: "Fetch unified read-only project brief.",
-    inputSchema: {
-      type: "object",
-      additionalProperties: false,
-      required: ["projectId"],
-      properties: {
-        projectId: { type: "string" },
-      },
-    },
-    outputSchema: {
-      type: "object",
-      required: ["schema", "projectId", "sources", "derived"],
-      properties: {
-        schema: { type: "string" },
-        projectId: { type: "string" },
-        observedAt: { type: "string" },
-        sources: { type: "object" },
-        derived: {
-          type: "object",
-          required: ["qaAllRequiredPass", "incompleteCount", "verifiedDoneRuns", "unverifiedRuns"],
-          properties: {
-            qaAllRequiredPass: { type: "boolean" },
-            incompleteCount: { type: "number" },
-            verifiedDoneRuns: { type: "number" },
-            unverifiedRuns: { type: "number" },
-          },
-        },
-      },
-    },
-  },
-  {
-    name: "get_qa_status",
-    description: "Fetch scoped latest QA status.",
-    inputSchema: {
-      type: "object",
-      additionalProperties: false,
-      required: ["projectId"],
-      properties: {
-        projectId: { type: "string" },
-      },
-    },
-    outputSchema: {
-      type: "object",
-      required: ["status", "data"],
-      properties: {
-        status: { type: "string" },
-        observedAt: { type: "string" },
-        data: {
-          type: "object",
-          required: ["qaAllRequiredPass", "platforms"],
-          properties: {
-            qaAllRequiredPass: { type: "boolean" },
-            platforms: {
-              type: "array",
-              items: {
-                type: "object",
-                properties: {
-                  platform: { type: "string" },
-                  state: { type: "string" },
-                  verdict: { type: ["string", "null"] },
-                  resultSha256: { type: ["string", "null"] },
-                },
-              },
-            },
-          },
-        },
-      },
-    },
-  },
-  {
-    name: "list_incomplete_items",
-    description: "List open inbox items for a readable project.",
-    inputSchema: {
-      type: "object",
-      additionalProperties: false,
-      required: ["projectId"],
-      properties: {
-        projectId: { type: "string" },
-        limit: { type: "integer", minimum: 1, maximum: 20 },
-      },
-    },
-    outputSchema: {
-      type: "object",
-      required: ["status", "data"],
-      properties: {
-        status: { type: "string" },
-        data: {
-          type: "object",
-          required: ["items"],
-          properties: {
-            items: {
-              type: "array",
-              items: {
-                type: "object",
-                properties: {
-                  id: { type: "string" },
-                  title: { type: "string" },
-                  status: { type: "string" },
-                },
-              },
-            },
-          },
-        },
-      },
-    },
-  },
-  {
-    name: "get_af_runs",
-    description: "Fetch AgentFlow run board state and sealed receipt status.",
-    inputSchema: {
-      type: "object",
-      additionalProperties: false,
-      required: ["projectId"],
-      properties: {
-        projectId: { type: "string" },
-      },
-    },
-    outputSchema: {
-      type: "object",
-      required: ["status", "data"],
-      properties: {
-        status: { type: "string" },
-        error: { type: ["object", "null"] },
-        data: {
-          type: "object",
-          required: ["verifiedDoneRuns", "unverifiedRuns", "runs"],
-          properties: {
-            verifiedDoneRuns: { type: "number" },
-            unverifiedRuns: { type: "number" },
-            runs: {
-              type: "array",
-              items: {
-                type: "object",
-                properties: {
-                  runId: { type: "string" },
-                  boardState: { type: "string" },
-                  evidence: { type: "string" },
-                  isAfRunDone: { type: "boolean" },
-                },
-              },
-            },
-          },
-        },
-      },
-    },
-  },
-];
+interface ContractSnapshot {
+  schema: string;
+  projectId: string;
+  observedAt: string;
+  tools: DeskRoToolDescriptor[];
+  fixtures: {
+    get_project_brief: Record<string, unknown>;
+    get_qa_status: Record<string, unknown>;
+    list_incomplete_items: Record<string, unknown>;
+    get_af_runs: Record<string, unknown>;
+  };
+}
+
+const CONTRACT_SNAPSHOT = JSON.parse(
+  readFileSync(CONTRACT_SNAPSHOT_PATH, "utf8"),
+) as ContractSnapshot;
 
 interface MockAfdeskRoServer {
   url: string;
@@ -198,86 +73,59 @@ interface MockAfdeskRoServer {
   close(): Promise<void>;
 }
 
-function buildQaEnvelope() {
-  return {
-    status: "ok",
-    observedAt: "2026-12-03T04:00:00Z",
-    error: null,
-    evidenceRefs: ["qa_request:qa-req-1", "sha256:android-pass-hash"],
-    data: {
-      qaAllRequiredPass: false,
-      platforms: [
-        {
-          platform: "android",
-          state: "reported",
-          verdict: "PASS",
-          integrity: "ok",
-          resultSha256: "android-pass-hash",
-        },
-        {
-          platform: "ios",
-          state: "cancelled",
-          verdict: null,
-          integrity: "missing",
-          resultSha256: null,
-        },
-      ],
-    },
-  };
+function cloneJson<T>(value: T): T {
+  return JSON.parse(JSON.stringify(value)) as T;
 }
 
-function buildWorkEnvelope() {
-  return {
-    status: "ok",
-    observedAt: "2026-12-03T04:00:00Z",
-    error: null,
-    evidenceRefs: ["inbox_item:inbox-1"],
-    data: {
-      items: [
-        {
-          id: "inbox-1",
-          kind: "action",
-          status: "open",
-          priority: "high",
-          title: "Verify iOS release build after cancellation",
-        },
-      ],
-    },
-  };
-}
-
-function buildAfEnvelope(afPartialFailure: boolean) {
-  if (afPartialFailure) {
-    return {
-      status: "error",
-      observedAt: "2026-12-03T04:00:00Z",
-      error: { code: "af_cli_failed", message: "af status exited with code 1" },
-      evidenceRefs: [],
-      data: {
-        verifiedDoneRuns: 0,
-        unverifiedRuns: 0,
-        runs: [],
-      },
-    };
+function buildContractFixture(toolName: string, projectId: string): Record<string, unknown> | null {
+  const afPartialFailure = projectId === "P1_AF_FAIL";
+  if (toolName === "get_project_brief") {
+    const payload = cloneJson(CONTRACT_SNAPSHOT.fixtures.get_project_brief);
+    payload.projectId = projectId;
+    if (afPartialFailure) {
+      const sources = payload.sources as Record<string, unknown>;
+      sources.afCore = {
+        status: "error",
+        observedAt: CONTRACT_SNAPSHOT.observedAt,
+        error: { code: "af_exit_nonzero", message: "af status exited with code 1" },
+        evidenceRefs: [],
+        data: {},
+      };
+      const derived = payload.derived as Record<string, unknown>;
+      derived.verifiedDoneRuns = 0;
+      derived.unverifiedRuns = 0;
+      derived.inProgressRuns = 0;
+    }
+    return payload;
   }
-  return {
-    status: "ok",
-    observedAt: "2026-12-03T04:00:00Z",
-    error: null,
-    evidenceRefs: ["af_run:run-211"],
-    data: {
-      verifiedDoneRuns: 0,
-      unverifiedRuns: 1,
-      runs: [
-        {
-          runId: "run-211",
-          boardState: "READY_TO_MERGE",
-          evidence: "board_only_unverified",
-          isAfRunDone: false,
-        },
-      ],
-    },
-  };
+  if (toolName === "get_qa_status") {
+    const payload = cloneJson(CONTRACT_SNAPSHOT.fixtures.get_qa_status);
+    payload.projectId = projectId;
+    return payload;
+  }
+  if (toolName === "list_incomplete_items") {
+    const payload = cloneJson(CONTRACT_SNAPSHOT.fixtures.list_incomplete_items);
+    payload.projectId = projectId;
+    return payload;
+  }
+  if (toolName === "get_af_runs") {
+    const payload = cloneJson(CONTRACT_SNAPSHOT.fixtures.get_af_runs);
+    payload.projectId = projectId;
+    if (afPartialFailure) {
+      payload.afCore = {
+        status: "error",
+        observedAt: CONTRACT_SNAPSHOT.observedAt,
+        error: { code: "af_exit_nonzero", message: "af status exited with code 1" },
+        evidenceRefs: [],
+        data: {},
+      };
+      payload.verifiedDoneRuns = 0;
+      payload.unverifiedRuns = 0;
+      payload.inProgressRuns = 0;
+    }
+    return payload;
+  }
+  return null;
 }
 
 async function startMockAfdeskRoServer(options?: {
@@ -314,7 +162,7 @@ async function startMockAfdeskRoServer(options?: {
           JSON.stringify({
             jsonrpc: "2.0",
             id: rpc.id,
-            result: { tools: MOCK_TOOL_DESCRIPTORS },
+            result: { tools: CONTRACT_SNAPSHOT.tools },
           }),
         );
         return;
@@ -328,6 +176,7 @@ async function startMockAfdeskRoServer(options?: {
           const errorPayload = {
             code: "project_not_readable",
             message: "Project P2 is not readable by this bot",
+            projectId: "P2",
           };
           res.statusCode = 200;
           res.setHeader("content-type", "application/json");
@@ -337,38 +186,14 @@ async function startMockAfdeskRoServer(options?: {
               id: rpc.id,
               result: {
                 isError: true,
-                structuredContent: errorPayload,
                 content: [{ type: "text", text: JSON.stringify(errorPayload) }],
               },
             }),
           );
           return;
         }
-        const afPartialFailure = projectId === "P1_AF_FAIL";
-        let structured: unknown;
-        if (toolName === "get_project_brief") {
-          const qa = buildQaEnvelope();
-          const work = buildWorkEnvelope();
-          const afCore = buildAfEnvelope(afPartialFailure);
-          structured = {
-            schema: "afdesk.project-brief/1",
-            projectId,
-            observedAt: "2026-12-03T04:00:00Z",
-            sources: { qa, work, afCore },
-            derived: {
-              qaAllRequiredPass: false,
-              incompleteCount: work.data.items.length,
-              verifiedDoneRuns: afCore.data.verifiedDoneRuns,
-              unverifiedRuns: afCore.data.unverifiedRuns,
-            },
-          };
-        } else if (toolName === "get_qa_status") {
-          structured = buildQaEnvelope();
-        } else if (toolName === "list_incomplete_items") {
-          structured = buildWorkEnvelope();
-        } else if (toolName === "get_af_runs") {
-          structured = buildAfEnvelope(afPartialFailure);
-        } else {
+        const structured = buildContractFixture(toolName, projectId);
+        if (structured === null) {
           res.statusCode = 200;
           res.setHeader("content-type", "application/json");
           res.end(
@@ -441,7 +266,7 @@ describe("LF-only JSONL framing", () => {
   });
 });
 
-describe("DeskRoClient security and fixture contract", () => {
+describe("DeskRoClient security and shared Rust contract fixture", () => {
   it("validates loopback-only URLs and rejects non-loopback or credentialed URLs", () => {
     assert.equal(assertLoopbackHttpUrl("http://127.0.0.1:4010/mcp").hostname, "127.0.0.1");
     assert.equal(assertLoopbackHttpUrl("http://localhost:4010/mcp").hostname, "localhost");
@@ -467,7 +292,7 @@ describe("DeskRoClient security and fixture contract", () => {
     }
   });
 
-  it("serves fixed fixture, P2 project_not_readable, and partial af failure cleanly", async () => {
+  it("serves shared Rust contract fixture, omits structuredContent on error, and isolates partial af failure", async () => {
     const mock = await startMockAfdeskRoServer();
     try {
       const client = new DeskRoClient({ url: mock.url, token: mock.token });
@@ -478,24 +303,30 @@ describe("DeskRoClient security and fixture contract", () => {
         assert.ok(tool.outputSchema, `${tool.name} must preserve outputSchema`);
       }
 
-      const p1Brief = await client.callTool("get_project_brief", { projectId: "P1" });
+      const p1Brief = await client.callTool("get_project_brief", { projectId: "proj-p1" });
       assert.equal(p1Brief.isError, false);
       const briefData = p1Brief.structuredContent as {
+        schema: string;
         derived: {
           qaAllRequiredPass: boolean;
           incompleteCount: number;
           verifiedDoneRuns: number;
           unverifiedRuns: number;
+          inProgressRuns: number;
         };
       };
+      assert.equal(briefData.schema, "afdesk.project-brief/1");
       assert.equal(briefData.derived.qaAllRequiredPass, false);
       assert.equal(briefData.derived.incompleteCount, 1);
       assert.equal(briefData.derived.verifiedDoneRuns, 0);
       assert.equal(briefData.derived.unverifiedRuns, 1);
+      assert.equal(briefData.derived.inProgressRuns, 0);
 
       const p2Res = await client.callTool("get_project_brief", { projectId: "P2" });
       assert.equal(p2Res.isError, true);
-      assert.equal((p2Res.structuredContent as { code: string }).code, "project_not_readable");
+      assert.equal(p2Res.structuredContent, undefined);
+      const parsedErr = JSON.parse(p2Res.content[0].text ?? "{}") as { code: string };
+      assert.equal(parsedErr.code, "project_not_readable");
 
       const partialFail = await client.callTool("get_project_brief", { projectId: "P1_AF_FAIL" });
       assert.equal(partialFail.isError, false);
@@ -513,8 +344,8 @@ describe("DeskRoClient security and fixture contract", () => {
   });
 });
 
-describe("ReadOnlyDeskExtension security boundaries", () => {
-  it("registers only 4 read-only Desk tools + hardened codemode, blocks user_bash and disallowed tools", async () => {
+describe("ReadOnlyDeskExtension security boundaries and entry module", () => {
+  it("registers only 4 read-only Desk tools + hardened codemode with sentinel, blocks user_bash and disallowed tools", async () => {
     const mock = await startMockAfdeskRoServer();
     try {
       const client = new DeskRoClient({ url: mock.url, token: mock.token });
@@ -524,7 +355,8 @@ describe("ReadOnlyDeskExtension security boundaries", () => {
           codemodeOptionsObserved = { models: input.models, appendEntry: input.appendEntry };
           return {
             name: "codemode",
-            description: input.declarations,
+            label: `Custom Hardened ${READONLY_CODEMODE_SENTINEL}`,
+            description: `${READONLY_CODEMODE_SENTINEL}\n${input.declarations}`,
             execute: async () => ({ content: [{ type: "text", text: "ok" }] }),
           };
         },
@@ -581,7 +413,7 @@ describe("ReadOnlyDeskExtension security boundaries", () => {
         () =>
           createReadOnlyDeskExtension({
             client,
-            tools: [...MOCK_TOOL_DESCRIPTORS, { name: "bash", description: "forbidden" }],
+            tools: [...CONTRACT_SNAPSHOT.tools, { name: "bash", description: "forbidden" }],
           }),
         /non-allowlisted tool 'bash'/,
       );
@@ -589,16 +421,75 @@ describe("ReadOnlyDeskExtension security boundaries", () => {
       await mock.close();
     }
   });
+
+  it("loads hardened extension from pi-extension-entry.ts via env and fails closed when env is missing", async () => {
+    const mock = await startMockAfdeskRoServer();
+    try {
+      const registered: PiRegisteredTool[] = [];
+      const fakePi: PiExtensionApi = {
+        registerTool: (tool) => registered.push(tool),
+        on: (() => undefined) as PiExtensionApi["on"],
+      };
+
+      await assert.rejects(
+        () => registerReadOnlyDeskExtension(fakePi, {}),
+        /AFDESK_RO_URL/,
+      );
+      await assert.rejects(
+        () => registerReadOnlyDeskExtension(fakePi, { AFDESK_RO_URL: mock.url }),
+        /AFDESK_RO_TOKEN/,
+      );
+
+      await registerReadOnlyDeskExtension(fakePi, {
+        AFDESK_RO_URL: mock.url,
+        AFDESK_RO_TOKEN: mock.token,
+      });
+      const codemodeTool = registered.find((t) => t.name === "codemode");
+      assert.ok(codemodeTool, "entry module must register hardened codemode tool");
+      assert.ok(codemodeTool.label?.includes(READONLY_CODEMODE_SENTINEL));
+      assert.ok(codemodeTool.description.includes(READONLY_CODEMODE_SENTINEL));
+    } finally {
+      await mock.close();
+    }
+  });
 });
 
-describe("PiRpcRunner isolation, command allowlist, and pre-prompt verification", () => {
-  it("requires AFDESK_EXPERIMENT_PI=1 and isolates child env from parent secrets", () => {
+describe("PiRpcRunner isolation, command allowlist, sentinel enforcement, and resilience", () => {
+  it("requires AFDESK_EXPERIMENT_PI=1, requires extensionPath, and restricts providerApiKeyEnvVar to *_API_KEY", () => {
     assert.throws(() => assertExperimentGateEnabled({}), /AFDESK_EXPERIMENT_PI=1/);
     assert.throws(
       () => assertExperimentGateEnabled({ AFDESK_EXPERIMENT_PI: "0" }),
       /AFDESK_EXPERIMENT_PI=1/,
     );
     assert.doesNotThrow(() => assertExperimentGateEnabled({ AFDESK_EXPERIMENT_PI: "1" }));
+
+    assert.throws(
+      () => buildPiRpcSpawnArgs({ agentDir: "/tmp/agent", extensionPath: "   " }),
+      /extensionPath is required/,
+    );
+
+    assert.throws(
+      () =>
+        buildMinimalChildEnv({
+          tmpDir: "/tmp/isolated",
+          afdeskRoUrl: "http://127.0.0.1:4123/mcp",
+          afdeskRoToken: "tok-1",
+          providerApiKeyEnvVar: "NODE_OPTIONS",
+          parentEnv: { NODE_OPTIONS: "--require=/evil.js" },
+        }),
+      /Invalid providerApiKeyEnvVar/,
+    );
+    assert.throws(
+      () =>
+        buildMinimalChildEnv({
+          tmpDir: "/tmp/isolated",
+          afdeskRoUrl: "http://127.0.0.1:4123/mcp",
+          afdeskRoToken: "tok-1",
+          providerApiKeyEnvVar: "DYLD_INSERT_LIBRARIES",
+          parentEnv: { DYLD_INSERT_LIBRARIES: "/evil.dylib" },
+        }),
+      /Invalid providerApiKeyEnvVar/,
+    );
 
     const env = buildMinimalChildEnv({
       tmpDir: "/tmp/isolated",
@@ -621,9 +512,6 @@ describe("PiRpcRunner isolation, command allowlist, and pre-prompt verification"
       "PATH",
       "TMPDIR",
     ]);
-    assert.equal("AWS_SECRET_ACCESS_KEY" in env, false);
-    assert.equal("ANTHROPIC_API_KEY" in env, false);
-    assert.equal("GITHUB_TOKEN" in env, false);
   });
 
   it("rejects outbound bash and other non-allowlisted RPC commands", async () => {
@@ -644,7 +532,7 @@ describe("PiRpcRunner isolation, command allowlist, and pre-prompt verification"
     }
   });
 
-  it("aborts immediately and cleans temp dirs when get_state reports disallowed tools", async () => {
+  it("aborts immediately on disallowed tools or unhardened built-in codemode and cleans temp dirs", async () => {
     const mock = await startMockAfdeskRoServer();
     const captureDir = await mkdtemp(join(tmpdir(), "afdesk-pi-cap-"));
     const captureFile = join(captureDir, "env.json");
@@ -656,6 +544,7 @@ describe("PiRpcRunner isolation, command allowlist, and pre-prompt verification"
             prompt: "Summarize P1",
             afdeskRoUrl: mock.url,
             afdeskRoToken: mock.token,
+            extensionPath: EXTENSION_ENTRY_PATH,
             command: process.execPath,
             commandPrefixArgs: [
               MOCK_RPC_SCRIPT,
@@ -677,6 +566,27 @@ describe("PiRpcRunner isolation, command allowlist, and pre-prompt verification"
         },
       );
 
+      await assert.rejects(
+        () =>
+          runner.run({
+            prompt: "Summarize P1",
+            afdeskRoUrl: mock.url,
+            afdeskRoToken: mock.token,
+            extensionPath: EXTENSION_ENTRY_PATH,
+            command: process.execPath,
+            commandPrefixArgs: [MOCK_RPC_SCRIPT, "--mock-mode", "unhardened-codemode"],
+            parentEnv: {
+              PATH: process.env.PATH,
+              AFDESK_EXPERIMENT_PI: "1",
+            },
+          }),
+        (err: unknown) => {
+          assert.ok(err instanceof DisallowedActiveToolsError);
+          assert.ok(err.disallowedTools[0].includes("missing hardened sentinel"));
+          return true;
+        },
+      );
+
       const captured = JSON.parse(await readFile(captureFile, "utf8")) as {
         argv: string[];
         env: Record<string, string>;
@@ -693,16 +603,63 @@ describe("PiRpcRunner isolation, command allowlist, and pre-prompt verification"
     }
   });
 
-  it("runs full controlled mock RPC session against mock afdesk_ro with env isolation and stats extraction", async () => {
+  it("enforces deadline timeout on hung get_state and fails closed on malformed stdout JSONL", async () => {
+    const mock = await startMockAfdeskRoServer();
+    try {
+      const runner = new PiRpcRunner();
+      await assert.rejects(
+        () =>
+          runner.run({
+            prompt: "Summarize P1",
+            afdeskRoUrl: mock.url,
+            afdeskRoToken: mock.token,
+            extensionPath: EXTENSION_ENTRY_PATH,
+            command: process.execPath,
+            commandPrefixArgs: [MOCK_RPC_SCRIPT, "--mock-mode", "hang-state"],
+            timeoutMs: 250,
+            shutdownTimeoutMs: 250,
+            parentEnv: {
+              PATH: process.env.PATH,
+              AFDESK_EXPERIMENT_PI: "1",
+            },
+          }),
+        /timed out/,
+      );
+
+      await assert.rejects(
+        () =>
+          runner.run({
+            prompt: "Summarize P1",
+            afdeskRoUrl: mock.url,
+            afdeskRoToken: mock.token,
+            extensionPath: EXTENSION_ENTRY_PATH,
+            command: process.execPath,
+            commandPrefixArgs: [MOCK_RPC_SCRIPT, "--mock-mode", "malformed-stdout"],
+            timeoutMs: 2_000,
+            shutdownTimeoutMs: 250,
+            parentEnv: {
+              PATH: process.env.PATH,
+              AFDESK_EXPERIMENT_PI: "1",
+            },
+          }),
+        /Malformed non-JSON stdout line/,
+      );
+    } finally {
+      await mock.close();
+    }
+  });
+
+  it("runs full controlled mock RPC session against contract-backed afdesk_ro with env isolation and stats extraction", async () => {
     const mock = await startMockAfdeskRoServer();
     const captureDir = await mkdtemp(join(tmpdir(), "afdesk-pi-cap-"));
     const captureFile = join(captureDir, "env.json");
     try {
       const runner = new PiRpcRunner();
       const result = await runner.run({
-        prompt: "Report current status for P1",
+        prompt: "Report current status for proj-p1",
         afdeskRoUrl: mock.url,
         afdeskRoToken: mock.token,
+        extensionPath: EXTENSION_ENTRY_PATH,
         command: process.execPath,
         commandPrefixArgs: [
           MOCK_RPC_SCRIPT,
@@ -741,6 +698,7 @@ describe("PiRpcRunner isolation, command allowlist, and pre-prompt verification"
       };
       const expectedFlags = buildPiRpcSpawnArgs({
         agentDir: captured.argv[captured.argv.indexOf("--agent-dir") + 1],
+        extensionPath: EXTENSION_ENTRY_PATH,
       });
       for (const flag of expectedFlags) {
         assert.ok(captured.argv.includes(flag), `missing required Pi RPC arg: ${flag}`);
@@ -756,8 +714,55 @@ describe("PiRpcRunner isolation, command allowlist, and pre-prompt verification"
   });
 });
 
-describe("Stage2SandboxBridge real QuickJS-WASI execution", () => {
-  it("executes parallel Promise.all calls against mock afdesk_ro, renders outputSchema declarations, discards store, and enforces maxSubCalls", async () => {
+describe("Stage2SandboxBridge real QuickJS-WASI execution and security ceilings", () => {
+  it("clamps constructor limits to hard security ceilings and enforces real QuickJS memory and timeout limits", async () => {
+    const mock = await startMockAfdeskRoServer();
+    try {
+      const client = new DeskRoClient({ url: mock.url, token: mock.token });
+      const clamped = new Stage2SandboxBridge({
+        client,
+        memoryLimitBytes: 512 * 1024 * 1024,
+        timeoutMs: 120_000,
+        maxSubCalls: 99,
+      });
+      assert.equal(clamped.effectiveMemoryLimitBytes, STAGE2_DEFAULT_MEMORY_LIMIT_BYTES);
+      assert.equal(clamped.effectiveTimeoutMs, STAGE2_DEFAULT_TIMEOUT_MS);
+      assert.equal(clamped.effectiveMaxSubCalls, STAGE2_DEFAULT_MAX_SUB_CALLS);
+
+      const tightMemory = new Stage2SandboxBridge({
+        client,
+        memoryLimitBytes: 4 * 1024 * 1024,
+        timeoutMs: 3_000,
+      });
+      const memOutcome = await tightMemory.execute(
+        `
+        const chunks = [];
+        for (let i = 0; i < 1000; i += 1) {
+          chunks.push("x".repeat(65536));
+        }
+        return chunks.length;
+        `,
+        { toolCallId: "qjs-mem" },
+      );
+      assert.equal(memOutcome.ok, false);
+
+      const tightTimeout = new Stage2SandboxBridge({
+        client,
+        timeoutMs: 150,
+      });
+      const started = Date.now();
+      const timeoutOutcome = await tightTimeout.execute(`while (true) {}`, {
+        toolCallId: "qjs-timeout",
+      });
+      const elapsed = Date.now() - started;
+      assert.equal(timeoutOutcome.ok, false);
+      assert.ok(elapsed < 5_000, `timeout enforcement took too long: ${elapsed}ms`);
+    } finally {
+      await mock.close();
+    }
+  });
+
+  it("executes parallel Promise.all calls against real Rust contract shapes, discards store, and enforces maxSubCalls", async () => {
     const mock = await startMockAfdeskRoServer();
     try {
       const client = new DeskRoClient({ url: mock.url, token: mock.token });
@@ -769,25 +774,30 @@ describe("Stage2SandboxBridge real QuickJS-WASI execution", () => {
       assert.ok(declarations.includes("qaAllRequiredPass"));
       assert.ok(declarations.includes("list_incomplete_items"));
       assert.ok(declarations.includes("get_af_runs"));
+      assert.ok(declarations.includes("inProgressRuns"));
 
       const run1 = await bridge.execute(
         `
-        const [qa, work, af] = await Promise.all([
-          tools.get_qa_status({ projectId: "P1" }),
-          tools.list_incomplete_items({ projectId: "P1", limit: 10 }),
-          tools.get_af_runs({ projectId: "P1" }),
+        const [qaRes, workRes, afRes] = await Promise.all([
+          tools.get_qa_status({ projectId: "proj-p1" }),
+          tools.list_incomplete_items({ projectId: "proj-p1", limit: 10 }),
+          tools.get_af_runs({ projectId: "proj-p1" }),
         ]);
         store("ephemeral", "should-not-persist");
-        const android = qa.data.platforms.find((p) => p.platform === "android");
-        const ios = qa.data.platforms.find((p) => p.platform === "ios");
+        const platforms = qaRes.qa.data.latest.platforms;
+        const android = platforms.find((p) => p.platform === "android");
+        const ios = platforms.find((p) => p.platform === "ios");
         return {
           hasModelsGlobal: typeof models !== "undefined",
           androidVerdict: android.verdict,
+          androidSha: android.evidence.resultSha256,
           iosState: ios.state,
-          qaAllRequiredPass: qa.data.qaAllRequiredPass,
-          incompleteCount: work.data.items.length,
-          verifiedDoneRuns: af.data.verifiedDoneRuns,
-          unverifiedRuns: af.data.unverifiedRuns,
+          qaAllRequiredPass: qaRes.qaAllRequiredPass,
+          incompleteCount: workRes.incompleteCount,
+          verifiedDoneRuns: afRes.verifiedDoneRuns,
+          unverifiedRuns: afRes.unverifiedRuns,
+          inProgressRuns: afRes.inProgressRuns,
+          firstRunEvidence: afRes.afCore.data.runs[0].evidence,
         };
         `,
         { toolCallId: "qjs-1" },
@@ -797,11 +807,14 @@ describe("Stage2SandboxBridge real QuickJS-WASI execution", () => {
       assert.deepEqual(run1.value, {
         hasModelsGlobal: false,
         androidVerdict: "PASS",
+        androidSha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         iosState: "cancelled",
         qaAllRequiredPass: false,
         incompleteCount: 1,
         verifiedDoneRuns: 0,
         unverifiedRuns: 1,
+        inProgressRuns: 0,
+        firstRunEvidence: "board_only_unverified",
       });
       assert.equal(run1.subtoolCallsReported, 3);
       assert.deepEqual(
@@ -852,7 +865,7 @@ describe("Stage2SandboxBridge real QuickJS-WASI execution", () => {
         const settled = [];
         for (let i = 0; i < 7; i += 1) {
           try {
-            await tools.get_qa_status({ projectId: "P1" });
+            await tools.get_qa_status({ projectId: "proj-p1" });
             settled.push("ok");
           } catch (err) {
             settled.push(String(err.message));

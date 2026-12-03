@@ -125,10 +125,25 @@ export class Stage2SandboxBridge {
       throw new Error("maxSubCalls must be a positive integer");
     }
     this.client = options.client;
-    this.memoryLimitBytes = memoryLimitBytes;
-    this.timeoutMs = timeoutMs;
-    this.maxSubCalls = maxSubCalls;
+    this.memoryLimitBytes = Math.min(memoryLimitBytes, STAGE2_DEFAULT_MEMORY_LIMIT_BYTES);
+    this.timeoutMs = Math.min(timeoutMs, STAGE2_DEFAULT_TIMEOUT_MS);
+    this.maxSubCalls = Math.min(maxSubCalls, STAGE2_DEFAULT_MAX_SUB_CALLS);
     this.cachedDescriptors = options.tools ? validateReadOnlyDescriptors(options.tools) : null;
+  }
+
+  /** Effective memory limit enforced on the QuickJS-WASI sandbox after clamping to the security ceiling. */
+  get effectiveMemoryLimitBytes(): number {
+    return this.memoryLimitBytes;
+  }
+
+  /** Effective execution wall-clock timeout enforced on the QuickJS-WASI sandbox after clamping to the security ceiling. */
+  get effectiveTimeoutMs(): number {
+    return this.timeoutMs;
+  }
+
+  /** Effective maximum nested `afdesk_ro` sub-calls permitted per script after clamping to the security ceiling. */
+  get effectiveMaxSubCalls(): number {
+    return this.maxSubCalls;
   }
 
   /** Fetches and caches validated read-only tool descriptors from `afdesk_ro`. */

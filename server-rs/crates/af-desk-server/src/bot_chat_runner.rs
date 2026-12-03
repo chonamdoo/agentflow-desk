@@ -793,10 +793,21 @@ pub enum BotChatOrigin {
     },
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 struct BotTurnModelOverride {
     selection: Option<ChatTurnModel>,
     effort: Option<String>,
+    readonly_mcp_budget: crate::readonly_brief_mcp::TurnReadOnlyCallBudget,
+}
+
+impl Default for BotTurnModelOverride {
+    fn default() -> Self {
+        Self {
+            selection: None,
+            effort: None,
+            readonly_mcp_budget: crate::readonly_brief_mcp::TurnReadOnlyCallBudget::default_budget(),
+        }
+    }
 }
 
 pub struct BotChatTurn {
@@ -814,6 +825,7 @@ pub struct BotChatTurn {
     trace: InvocationTrace,
     origin: BotChatOrigin,
     ticket: Option<TurnTicket>,
+    readonly_mcp_budget: crate::readonly_brief_mcp::TurnReadOnlyCallBudget,
 }
 
 impl BotChatTurn {
@@ -852,6 +864,7 @@ impl BotChatTurn {
             trace: self.trace.clone(),
             origin: self.origin.clone(),
             ticket: None,
+            readonly_mcp_budget: self.readonly_mcp_budget.clone(),
         }
     }
 }
@@ -946,6 +959,7 @@ pub fn prepare_bot_chat_turn_with_registry(
         trace,
         origin,
         ticket: Some(ticket),
+        readonly_mcp_budget: crate::readonly_brief_mcp::TurnReadOnlyCallBudget::default_budget(),
     };
     Ok((result, Some(turn)))
 }
@@ -1643,6 +1657,7 @@ struct BotCliTurn {
     usage_attribution: BotUsageAttribution,
     subagent_pending: Option<SubagentPendingRegistry>,
     pending_usage: std::sync::Mutex<Option<PendingTurnUsageState>>,
+    readonly_mcp_budget: crate::readonly_brief_mcp::TurnReadOnlyCallBudget,
 }
 
 impl Drop for BotCliTurn {
@@ -1977,6 +1992,7 @@ struct BotCliSpec<'a> {
     skill_events: Vec<Value>,
     trace: InvocationTrace,
     usage_attribution: BotUsageAttribution,
+    readonly_mcp_budget: crate::readonly_brief_mcp::TurnReadOnlyCallBudget,
 }
 
 impl BotCliTurn {
@@ -2052,6 +2068,7 @@ impl BotCliTurn {
             usage_attribution: spec.usage_attribution,
             subagent_pending: None,
             pending_usage: std::sync::Mutex::new(None),
+            readonly_mcp_budget: spec.readonly_mcp_budget,
         })
     }
 
@@ -2068,6 +2085,7 @@ impl BotCliTurn {
         let bot_id_for_db = bot_id.clone();
         let selection = model_override.selection;
         let effort_override = model_override.effort;
+        let readonly_mcp_budget = model_override.readonly_mcp_budget;
         let explicit_subscription = selection.is_some();
         let (provider, model, account_id, effort, instructions, skill_events) =
             run_db(&runtime.db, move |db| {
@@ -2114,6 +2132,7 @@ impl BotCliTurn {
                 skill_events,
                 trace,
                 usage_attribution,
+                readonly_mcp_budget,
             },
         )
         .await
@@ -2147,6 +2166,7 @@ impl BotCliTurn {
             BotTurnModelOverride {
                 selection: turn.model_selection.clone(),
                 effort: turn.effort_override.clone(),
+                readonly_mcp_budget: turn.readonly_mcp_budget.clone(),
             },
         )
         .await
@@ -2167,6 +2187,7 @@ impl BotCliTurn {
             BotTurnModelOverride {
                 selection: turn.model_selection.clone(),
                 effort: turn.effort_override.clone(),
+                readonly_mcp_budget: turn.readonly_mcp_budget.clone(),
             },
         )
         .await
@@ -2304,13 +2325,15 @@ impl BotCliTurn {
         }
         let (exec_transport, readonly_mcp_session) =
             if let Ok(provider) = SupportedProvider::from_id(&self.provider) {
-                let session = crate::readonly_brief_mcp::maybe_start_readonly_brief_mcp_for_bot(
-                    Arc::clone(&self.db),
-                    cancel_ctx.runtime.data_dir.clone(),
-                    &self.bot_id,
-                    provider,
-                )
-                .await;
+                let session =
+                    crate::readonly_brief_mcp::maybe_start_readonly_brief_mcp_for_bot_with_budget(
+                        Arc::clone(&self.db),
+                        cancel_ctx.runtime.data_dir.clone(),
+                        &self.bot_id,
+                        provider,
+                        Some(self.readonly_mcp_budget.clone()),
+                    )
+                    .await;
                 let transport = provider
                     .launch(&TurnRequest {
                         prompt: pass.prompt,
@@ -2465,7 +2488,7 @@ impl BotCliTurn {
             }
         };
         if let Some(session) = readonly_mcp_session {
-            session.server.close();
+            session.server.close_and_record_evidence(&evidence_sink);
         }
         if let Ok(mut guard) = self.pending_usage.lock() {
             *guard = None;
@@ -2738,7 +2761,10 @@ async fn run_delegated_bot_turn(
         None,
         trace.clone(),
         &BotChatOrigin::Direct,
-        BotTurnModelOverride::default(),
+        BotTurnModelOverride {
+            readonly_mcp_budget: host_turn.readonly_mcp_budget.clone(),
+            ..BotTurnModelOverride::default()
+        },
     )
     .await?;
     let mut delegated_events = Vec::new();
@@ -3849,6 +3875,7 @@ async fn resolve_cli_for_slot(
             skill_events: shared.skill_events,
             trace,
             usage_attribution,
+            readonly_mcp_budget: turn.readonly_mcp_budget.clone(),
         },
     )
     .await
@@ -6020,6 +6047,7 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
             trace: InvocationTrace::root(),
             origin: BotChatOrigin::Direct,
             ticket: None,
+            readonly_mcp_budget: crate::readonly_brief_mcp::TurnReadOnlyCallBudget::default_budget(),
         };
         let target = find_direct_delegation_target(
             &turn,

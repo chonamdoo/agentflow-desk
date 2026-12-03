@@ -468,7 +468,7 @@ fn pure_read_only_never_sweeps_expired_qa_leases_or_mutates_rows() {
         .list_scoped_open_inbox_items("bot-pm", "proj-p1", 10)
         .expect("list inbox");
     let _ = db
-        .list_sealed_af_run_receipts(&["af-run-nonexistent".to_string()])
+        .list_sealed_af_run_receipts("proj-p1", &["af-run-nonexistent".to_string()])
         .expect("list receipts");
 
     let (lease_state, lease_released): (String, Option<String>) = db
@@ -604,7 +604,7 @@ fn list_sealed_af_run_receipts_distinguishes_sealed_from_unsealed_and_handles_mi
         "af-run-missing".to_string(),
     ];
     let receipts = db
-        .list_sealed_af_run_receipts(&queried)
+        .list_sealed_af_run_receipts("proj-p1", &queried)
         .expect("list sealed receipts");
 
     assert_eq!(receipts.len(), 2);
@@ -631,10 +631,135 @@ fn list_sealed_af_run_receipts_distinguishes_sealed_from_unsealed_and_handles_mi
     assert!(!receipts.contains_key("af-run-missing"));
 
     assert!(
-        db.list_sealed_af_run_receipts(&[])
+        db.list_sealed_af_run_receipts("proj-p1", &[])
             .expect("empty input")
             .is_empty()
     );
+
+    db.with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO bot_run_steps (step_id, run_id, seq, kind, state) \
+             VALUES ('step-del-other', 'bot-run-1', 1, 'af_delegate', 'succeeded')",
+            [],
+        )?;
+        conn.execute(
+            "INSERT INTO bot_run_steps (step_id, run_id, seq, kind, state) \
+             VALUES ('step-del-same', 'bot-run-1', 2, 'af_delegate', 'succeeded')",
+            [],
+        )?;
+        conn.execute(
+            "INSERT INTO af_delegations ( \
+                delegation_id, request_id, bot_id, run_id, step_id, repo_id, task_sha256, \
+                repeat_failed_task_key, taint, af_run_id, status \
+             ) VALUES ( \
+                'del-other', 'req-other', 'bot-pm', 'bot-run-1', 'step-del-other', 'proj-p2', \
+                '00', 'rk-other', 0, 'af-run-shared-id', 'DONE' \
+             )",
+            [],
+        )?;
+        conn.execute(
+            "INSERT INTO af_delegations ( \
+                delegation_id, request_id, bot_id, run_id, step_id, repo_id, task_sha256, \
+                repeat_failed_task_key, taint, af_run_id, status \
+             ) VALUES ( \
+                'del-same', 'req-same', 'bot-pm', 'bot-run-1', 'step-del-same', 'proj-p1', \
+                '00', 'rk-same', 0, 'af-run-delegated-p1', 'DONE' \
+             )",
+            [],
+        )?;
+        conn.execute(
+            "INSERT INTO bot_deliverables ( \
+                deliverable_id, run_id, bot_id, step_id, issuer, type, artifact_sha256, bytes, \
+                vault_ref, receipt_state, required, validators_json, signoff_required, \
+                external_effect_ref, sealed_sha256, sealed_at \
+             ) VALUES ( \
+                'deliv-cross-delegation', 'bot-run-1', 'bot-pm', 'step-del-other', 'desk', 'af_run', ?1, 64, \
+                'vault:cross-1', 'SEALED', 1, NULL, \
+                0, 'af-run-shared-id', ?2, 1795695409000 \
+             )",
+            params![artifact_sha_1, sealed_sha_1],
+        )?;
+        conn.execute(
+            "INSERT INTO bot_deliverables ( \
+                deliverable_id, run_id, bot_id, step_id, issuer, type, artifact_sha256, bytes, \
+                vault_ref, receipt_state, required, validators_json, signoff_required, \
+                external_effect_ref, sealed_sha256, sealed_at \
+             ) VALUES ( \
+                'deliv-same-delegation', 'bot-run-1', 'bot-pm', 'step-del-same', 'desk', 'af_run', ?1, 64, \
+                'vault:same-1', 'SEALED', 1, NULL, \
+                0, NULL, ?2, 1795695410000 \
+             )",
+            params![artifact_sha_2, sealed_sha_2],
+        )?;
+        conn.execute(
+            "INSERT INTO bot_deliverables ( \
+                deliverable_id, run_id, bot_id, step_id, issuer, type, artifact_sha256, bytes, \
+                vault_ref, receipt_state, required, validators_json, signoff_required, \
+                external_effect_ref, sealed_sha256, sealed_at \
+             ) VALUES ( \
+                'deliv-cross-json', 'bot-run-1', 'bot-pm', NULL, 'desk', 'af_run', ?1, 64, \
+                'vault:cross-2', 'SEALED', 1, '{\"metadata\":{\"repoId\":\"proj-p2\",\"afRunId\":\"af-run-json-p2\"}}', \
+                0, NULL, ?2, 1795695411000 \
+             )",
+            params![artifact_sha_1, sealed_sha_1],
+        )?;
+        conn.execute(
+            "INSERT INTO bot_deliverables ( \
+                deliverable_id, run_id, bot_id, step_id, issuer, type, artifact_sha256, bytes, \
+                vault_ref, receipt_state, required, validators_json, signoff_required, \
+                external_effect_ref, sealed_sha256, sealed_at \
+             ) VALUES ( \
+                'deliv-scoped-ref-p1', 'bot-run-1', 'bot-pm', NULL, 'desk', 'af_run', ?1, 64, \
+                'vault:scoped-1', 'SEALED', 1, NULL, \
+                0, 'proj-p1:af-run-scoped-ref', ?2, 1795695412000 \
+             )",
+            params![artifact_sha_2, sealed_sha_2],
+        )?;
+        Ok(())
+    })
+    .expect("seed cross-project delegation and scoped deliverables");
+
+    let cross_queried = vec![
+        "af-run-shared-id".to_string(),
+        "af-run-delegated-p1".to_string(),
+        "af-run-json-p2".to_string(),
+        "af-run-scoped-ref".to_string(),
+    ];
+    let p1_receipts = db
+        .list_sealed_af_run_receipts("proj-p1", &cross_queried)
+        .expect("proj-p1 scoped receipts");
+    assert!(!p1_receipts.contains_key("af-run-shared-id"));
+    assert!(!p1_receipts.contains_key("af-run-json-p2"));
+    assert_eq!(
+        p1_receipts
+            .get("af-run-delegated-p1")
+            .map(|r| r.deliverable_id.as_str()),
+        Some("deliv-same-delegation")
+    );
+    assert_eq!(
+        p1_receipts
+            .get("af-run-scoped-ref")
+            .map(|r| r.deliverable_id.as_str()),
+        Some("deliv-scoped-ref-p1")
+    );
+
+    let p2_receipts = db
+        .list_sealed_af_run_receipts("proj-p2", &cross_queried)
+        .expect("proj-p2 scoped receipts");
+    assert_eq!(
+        p2_receipts
+            .get("af-run-shared-id")
+            .map(|r| r.deliverable_id.as_str()),
+        Some("deliv-cross-delegation")
+    );
+    assert_eq!(
+        p2_receipts
+            .get("af-run-json-p2")
+            .map(|r| r.deliverable_id.as_str()),
+        Some("deliv-cross-json")
+    );
+    assert!(!p2_receipts.contains_key("af-run-delegated-p1"));
+    assert!(!p2_receipts.contains_key("af-run-scoped-ref"));
 
     db.with_conn(|conn| {
         conn.execute_batch(
@@ -648,7 +773,7 @@ fn list_sealed_af_run_receipts_distinguishes_sealed_from_unsealed_and_handles_mi
     .expect("drop bot_deliverables");
 
     let missing_table = db
-        .list_sealed_af_run_receipts(&["af-run-sealed-1".to_string()])
+        .list_sealed_af_run_receipts("proj-p1", &["af-run-sealed-1".to_string()])
         .expect("missing table returns empty cleanly");
     assert!(missing_table.is_empty());
 }

@@ -1,6 +1,7 @@
 import { writeFileSync } from "node:fs";
 import { StringDecoder } from "node:string_decoder";
 
+const HARDENED_SENTINEL = "[afdesk-ro-hardened:models=false]";
 const modeArgIndex = process.argv.indexOf("--mock-mode");
 const mockMode = modeArgIndex !== -1 ? process.argv[modeArgIndex + 1] : "ok";
 const captureArgIndex = process.argv.indexOf("--capture-env-file");
@@ -33,7 +34,7 @@ async function callAfdeskRo(toolName, args) {
     headers: {
       "content-type": "application/json",
       authorization: `Bearer ${token}`,
-      "mcp-protocol-version": "2025-06-18",
+      "mcp-protocol-version": "2025-11-25",
     },
     body: JSON.stringify({
       jsonrpc: "2.0",
@@ -47,17 +48,37 @@ async function callAfdeskRo(toolName, args) {
 }
 
 async function handleCommand(cmd) {
+  if (mockMode === "malformed-stdout") {
+    process.stdout.write("NOT VALID JSON LINE\n");
+    return;
+  }
+  if (mockMode === "hang-state" && cmd.type === "get_state") {
+    return;
+  }
+
   if (cmd.type === "get_state") {
     const activeTools =
       mockMode === "disallowed-tool"
         ? ["codemode", "get_project_brief", "bash", "write"]
-        : [
-            "codemode",
-            "get_project_brief",
-            "get_qa_status",
-            "list_incomplete_items",
-            "get_af_runs",
-          ];
+        : mockMode === "unhardened-codemode"
+          ? [
+              { name: "codemode", label: "Built-in Codemode", description: "models enabled" },
+              "get_project_brief",
+              "get_qa_status",
+              "list_incomplete_items",
+              "get_af_runs",
+            ]
+          : [
+              {
+                name: "codemode",
+                label: `Codemode (Read-Only) ${HARDENED_SENTINEL}`,
+                description: `${HARDENED_SENTINEL} sandboxed read-only JS`,
+              },
+              "get_project_brief",
+              "get_qa_status",
+              "list_incomplete_items",
+              "get_af_runs",
+            ];
     emit({
       id: cmd.id,
       type: "response",
@@ -92,9 +113,9 @@ async function handleCommand(cmd) {
     });
 
     const [qaRes, workRes, afRes] = await Promise.all([
-      callAfdeskRo("get_qa_status", { projectId: "P1" }),
-      callAfdeskRo("list_incomplete_items", { projectId: "P1", limit: 10 }),
-      callAfdeskRo("get_af_runs", { projectId: "P1" }),
+      callAfdeskRo("get_qa_status", { projectId: "proj-p1" }),
+      callAfdeskRo("list_incomplete_items", { projectId: "proj-p1", limit: 10 }),
+      callAfdeskRo("get_af_runs", { projectId: "proj-p1" }),
     ]);
 
     emit({
@@ -112,10 +133,11 @@ async function handleCommand(cmd) {
       },
     });
 
-    const androidState = qaRes.structuredContent.data.platforms.find((p) => p.platform === "android").verdict;
-    const iosState = qaRes.structuredContent.data.platforms.find((p) => p.platform === "ios").state;
-    const incompleteCount = workRes.structuredContent.data.items.length;
-    const unverifiedCount = afRes.structuredContent.data.unverifiedRuns;
+    const platforms = qaRes.structuredContent.qa.data.latest.platforms;
+    const androidState = platforms.find((p) => p.platform === "android").verdict;
+    const iosState = platforms.find((p) => p.platform === "ios").state;
+    const incompleteCount = workRes.structuredContent.incompleteCount;
+    const unverifiedCount = afRes.structuredContent.unverifiedRuns;
 
     emit({
       type: "message_update",

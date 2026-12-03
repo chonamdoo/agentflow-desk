@@ -5,6 +5,7 @@ use std::future::Future;
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -26,7 +27,9 @@ use tokio::task::{JoinHandle, JoinSet};
 use uuid::Uuid;
 
 use crate::auth::tokens_equal;
-use crate::providers::{CodexCodeModeExperiment, ReadOnlyMcpAttachment, SupportedProvider};
+use crate::providers::{
+    CodexCodeModeExperiment, ReadOnlyMcpAttachment, SupportedProvider, TurnExecutionEvidenceSink,
+};
 use crate::routes_batch1::run_db;
 use crate::routes_batch2::af_cli::{AfCallKind, AfInvokeOptions, invoke_af_with_options};
 use crate::routes_batch4::mcp_endpoint::redact_mcp_output;
@@ -198,41 +201,45 @@ pub enum AfBoardReadOutcome {
     Failed(SourceError),
 }
 
+/// Boxed future type returned by async `ProjectBriefBackend` methods.
+pub type BoxBackendFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
 /// Pure read-only backend abstraction backing `ReadOnlyBriefMcpServer`.
 pub trait ProjectBriefBackend: Send + Sync {
     /// Checks `project.read` scope and non-archived registration for `(bot_id, project_id)`.
-    fn check_project_readable(
-        &self,
-        bot_id: &str,
-        project_id: &str,
-    ) -> Result<Option<ProjectReadTarget>, SourceError>;
+    fn check_project_readable<'a>(
+        &'a self,
+        bot_id: &'a str,
+        project_id: &'a str,
+    ) -> BoxBackendFuture<'a, Result<Option<ProjectReadTarget>, SourceError>>;
 
     /// Reads the latest scoped QA request without mutating leases or reading artifacts.
-    fn read_latest_qa(
-        &self,
-        bot_id: &str,
-        project_id: &str,
-    ) -> Result<ProjectQaReadResult, SourceError>;
+    fn read_latest_qa<'a>(
+        &'a self,
+        bot_id: &'a str,
+        project_id: &'a str,
+    ) -> BoxBackendFuture<'a, Result<ProjectQaReadResult, SourceError>>;
 
     /// Lists open `inbox_items` for `(bot_id, project_id)` up to `limit` (clamped to `1..=20`).
-    fn list_open_inbox_items(
-        &self,
-        bot_id: &str,
-        project_id: &str,
+    fn list_open_inbox_items<'a>(
+        &'a self,
+        bot_id: &'a str,
+        project_id: &'a str,
         limit: usize,
-    ) -> Result<Option<Vec<OpenInboxItem>>, SourceError>;
+    ) -> BoxBackendFuture<'a, Result<Option<Vec<OpenInboxItem>>, SourceError>>;
 
-    /// Reads sealed `af_run` deliverable receipts matching `af_run_ids`.
-    fn list_sealed_af_run_receipts(
-        &self,
-        af_run_ids: &[String],
-    ) -> Result<BTreeMap<String, SealedAfRunReceipt>, SourceError>;
+    /// Reads sealed `af_run` deliverable receipts scoped to `project_id` matching `af_run_ids`.
+    fn list_sealed_af_run_receipts<'a>(
+        &'a self,
+        project_id: &'a str,
+        af_run_ids: &'a [String],
+    ) -> BoxBackendFuture<'a, Result<BTreeMap<String, SealedAfRunReceipt>, SourceError>>;
 
     /// Executes `af status --project <id> --board` in read-only mode without `data_dir` fallback.
     fn read_af_board<'a>(
         &'a self,
         project: &'a ProjectReadTarget,
-    ) -> Pin<Box<dyn Future<Output = AfBoardReadOutcome> + Send + 'a>>;
+    ) -> BoxBackendFuture<'a, AfBoardReadOutcome>;
 }
 
 /// Configurable B-class tuning parameters for `ReadOnlyBriefMcpServer`.
@@ -302,30 +309,41 @@ fn db_err_to_source(err: DbError) -> SourceError {
 }
 
 impl ProjectBriefBackend for DeskProjectBriefBackend {
-    fn check_project_readable(
-        &self,
-        bot_id: &str,
-        project_id: &str,
-    ) -> Result<Option<ProjectReadTarget>, SourceError> {
-        self.db
-            .check_bot_project_readable(bot_id, project_id)
-            .map(|opt| {
-                opt.map(|project| ProjectReadTarget {
-                    id: project.id,
-                    name: project.name,
-                    path: PathBuf::from(project.path),
+    fn check_project_readable<'a>(
+        &'a self,
+        bot_id: &'a str,
+        project_id: &'a str,
+    ) -> BoxBackendFuture<'a, Result<Option<ProjectReadTarget>, SourceError>> {
+        let db = Arc::clone(&self.db);
+        let bot_id = bot_id.to_string();
+        let project_id = project_id.to_string();
+        Box::pin(async move {
+            run_db(&db, move |db| db.check_bot_project_readable(&bot_id, &project_id))
+                .await
+                .map(|opt| {
+                    opt.map(|project| ProjectReadTarget {
+                        id: project.id,
+                        name: project.name,
+                        path: PathBuf::from(project.path),
+                    })
                 })
-            })
-            .map_err(db_err_to_source)
+                .map_err(db_err_to_source)
+        })
     }
 
-    fn read_latest_qa(
-        &self,
-        bot_id: &str,
-        project_id: &str,
-    ) -> Result<ProjectQaReadResult, SourceError> {
-        self.db
-            .get_scoped_latest_project_qa_brief(bot_id, project_id)
+    fn read_latest_qa<'a>(
+        &'a self,
+        bot_id: &'a str,
+        project_id: &'a str,
+    ) -> BoxBackendFuture<'a, Result<ProjectQaReadResult, SourceError>> {
+        let db = Arc::clone(&self.db);
+        let bot_id = bot_id.to_string();
+        let project_id = project_id.to_string();
+        Box::pin(async move {
+            run_db(&db, move |db| {
+                db.get_scoped_latest_project_qa_brief(&bot_id, &project_id)
+            })
+            .await
             .map(|outcome| ProjectQaReadResult {
                 access: match outcome.access {
                     ProjectQaReadAccess::Allowed => ProjectQaAccess::Allowed,
@@ -339,17 +357,24 @@ impl ProjectBriefBackend for DeskProjectBriefBackend {
                 stats: outcome.stats,
             })
             .map_err(db_err_to_source)
+        })
     }
 
-    fn list_open_inbox_items(
-        &self,
-        bot_id: &str,
-        project_id: &str,
+    fn list_open_inbox_items<'a>(
+        &'a self,
+        bot_id: &'a str,
+        project_id: &'a str,
         limit: usize,
-    ) -> Result<Option<Vec<OpenInboxItem>>, SourceError> {
+    ) -> BoxBackendFuture<'a, Result<Option<Vec<OpenInboxItem>>, SourceError>> {
+        let db = Arc::clone(&self.db);
+        let bot_id = bot_id.to_string();
+        let project_id = project_id.to_string();
         let clamped = limit.clamp(1, MAX_INCOMPLETE_ITEMS_LIMIT);
-        self.db
-            .list_scoped_open_inbox_items(bot_id, project_id, clamped)
+        Box::pin(async move {
+            run_db(&db, move |db| {
+                db.list_scoped_open_inbox_items(&bot_id, &project_id, clamped)
+            })
+            .await
             .map(|opt| {
                 opt.map(|items| {
                     items
@@ -369,14 +394,22 @@ impl ProjectBriefBackend for DeskProjectBriefBackend {
                 })
             })
             .map_err(db_err_to_source)
+        })
     }
 
-    fn list_sealed_af_run_receipts(
-        &self,
-        af_run_ids: &[String],
-    ) -> Result<BTreeMap<String, SealedAfRunReceipt>, SourceError> {
-        self.db
-            .list_sealed_af_run_receipts(af_run_ids)
+    fn list_sealed_af_run_receipts<'a>(
+        &'a self,
+        project_id: &'a str,
+        af_run_ids: &'a [String],
+    ) -> BoxBackendFuture<'a, Result<BTreeMap<String, SealedAfRunReceipt>, SourceError>> {
+        let db = Arc::clone(&self.db);
+        let project_id = project_id.to_string();
+        let af_run_ids = af_run_ids.to_vec();
+        Box::pin(async move {
+            run_db(&db, move |db| {
+                db.list_sealed_af_run_receipts(&project_id, &af_run_ids)
+            })
+            .await
             .map(|receipts| {
                 receipts
                     .into_iter()
@@ -395,12 +428,13 @@ impl ProjectBriefBackend for DeskProjectBriefBackend {
                     .collect()
             })
             .map_err(db_err_to_source)
+        })
     }
 
     fn read_af_board<'a>(
         &'a self,
         project: &'a ProjectReadTarget,
-    ) -> Pin<Box<dyn Future<Output = AfBoardReadOutcome> + Send + 'a>> {
+    ) -> BoxBackendFuture<'a, AfBoardReadOutcome> {
         Box::pin(async move {
             if !project.path.is_dir() {
                 return AfBoardReadOutcome::Failed(SourceError::new(
@@ -514,9 +548,72 @@ impl Drop for TempMcpConfigFile {
     }
 }
 
+/// Turn-scoped call budget and audit collector shared across all passes of a single turn.
+#[derive(Clone, Debug)]
+pub struct TurnReadOnlyCallBudget {
+    max_calls: usize,
+    used_calls: Arc<AtomicUsize>,
+    audit_log: Arc<Mutex<Vec<ReadOnlyMcpCallRecord>>>,
+}
+
+impl TurnReadOnlyCallBudget {
+    /// Creates a turn-scoped budget enforcing at most `max_calls` calls across all passes.
+    pub fn new(max_calls: usize) -> Self {
+        Self {
+            max_calls,
+            used_calls: Arc::new(AtomicUsize::new(0)),
+            audit_log: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+
+    /// Creates a turn-scoped budget using `MAX_READONLY_CALLS_PER_TURN`.
+    pub fn default_budget() -> Self {
+        Self::new(MAX_READONLY_CALLS_PER_TURN)
+    }
+
+    /// Atomically reserves one call slot against this turn's shared budget.
+    pub fn try_reserve(&self) -> Result<(), (&'static str, &'static str)> {
+        loop {
+            let current = self.used_calls.load(Ordering::Acquire);
+            if current >= self.max_calls {
+                return Err((
+                    "call_cap_reached",
+                    "Read-only brief tool call limit reached for this turn.",
+                ));
+            }
+            if self
+                .used_calls
+                .compare_exchange(current, current + 1, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                return Ok(());
+            }
+        }
+    }
+
+    /// Returns the number of reserved call slots consumed across the turn so far.
+    pub fn used_calls(&self) -> usize {
+        self.used_calls.load(Ordering::Acquire)
+    }
+
+    /// Appends a ground-truth audit record to the turn-level audit log.
+    pub fn record_audit(&self, record: ReadOnlyMcpCallRecord) {
+        let mut log = self.audit_log.lock().unwrap_or_else(|err| err.into_inner());
+        log.push(record);
+    }
+
+    /// Returns all ground-truth `afdesk_ro` tool calls observed across every pass in this turn.
+    pub fn audit_snapshot(&self) -> Vec<ReadOnlyMcpCallRecord> {
+        self.audit_log
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .clone()
+    }
+}
+
 enum TurnSlot {
     Pending,
-    Open { calls: usize },
+    Open,
     Closed,
 }
 
@@ -535,7 +632,7 @@ impl ReadOnlyTurnGate {
         self.0.close();
     }
 
-    /// Returns a snapshot of all tool calls recorded on this server.
+    /// Returns a snapshot of all tool calls recorded on this server's turn budget.
     pub fn audit_snapshot(&self) -> Vec<ReadOnlyMcpCallRecord> {
         self.0.audit_snapshot()
     }
@@ -548,7 +645,8 @@ struct ReadOnlyShared {
     config: ReadOnlyBriefMcpConfig,
     backend: Arc<dyn ProjectBriefBackend>,
     turn_slot: Mutex<TurnSlot>,
-    audit_log: Mutex<Vec<ReadOnlyMcpCallRecord>>,
+    budget: TurnReadOnlyCallBudget,
+    pass_audit_log: Mutex<Vec<ReadOnlyMcpCallRecord>>,
 }
 
 /// Hardened per-turn loopback HTTP MCP server (`afdesk_ro`) exposing read-only project brief tools.
@@ -579,6 +677,17 @@ impl ReadOnlyBriefMcpServer {
         backend: Arc<dyn ProjectBriefBackend>,
         config: ReadOnlyBriefMcpConfig,
     ) -> std::io::Result<Self> {
+        let budget = TurnReadOnlyCallBudget::new(config.max_calls_per_turn);
+        Self::start_with_budget(bot_id, backend, config, budget).await
+    }
+
+    /// Starts a loopback MCP server backed by a caller-owned turn-scoped call budget.
+    pub async fn start_with_budget(
+        bot_id: String,
+        backend: Arc<dyn ProjectBriefBackend>,
+        config: ReadOnlyBriefMcpConfig,
+        budget: TurnReadOnlyCallBudget,
+    ) -> std::io::Result<Self> {
         let token = random_bearer_token()?;
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
         let port = listener.local_addr()?.port();
@@ -589,7 +698,8 @@ impl ReadOnlyBriefMcpServer {
             config,
             backend,
             turn_slot: Mutex::new(TurnSlot::Pending),
-            audit_log: Mutex::new(Vec::new()),
+            budget,
+            pass_audit_log: Mutex::new(Vec::new()),
         });
         let accept_task = tokio::spawn(accept_connections(listener, Arc::clone(&shared)));
         Ok(Self {
@@ -623,14 +733,28 @@ impl ReadOnlyBriefMcpServer {
         self.shared.close();
     }
 
+    /// Closes the turn gate and records this pass's ground-truth audit snapshot into `evidence_sink`.
+    pub fn close_and_record_evidence(&self, evidence_sink: &TurnExecutionEvidenceSink) {
+        self.shared.close();
+        let records = self.shared.pass_audit_snapshot();
+        if let Ok(mut guard) = evidence_sink.lock() {
+            guard.absorb_readonly_mcp_audit(&records);
+        }
+    }
+
     /// Returns a clonable handle to control the turn gate and read the audit log.
     pub fn turn_gate(&self) -> ReadOnlyTurnGate {
         ReadOnlyTurnGate(Arc::clone(&self.shared))
     }
 
-    /// Returns the ground-truth list of all tool calls handled by this server.
+    /// Returns the ground-truth list of all tool calls handled across this turn's budget.
     pub fn audit_snapshot(&self) -> Vec<ReadOnlyMcpCallRecord> {
         self.shared.audit_snapshot()
+    }
+
+    /// Returns the ground-truth list of tool calls handled by this server instance alone.
+    pub fn pass_audit_snapshot(&self) -> Vec<ReadOnlyMcpCallRecord> {
+        self.shared.pass_audit_snapshot()
     }
 
     /// Writes a `0600` Claude `--mcp-config` file bound to this server with RAII cleanup.
@@ -690,6 +814,17 @@ pub async fn maybe_start_readonly_brief_mcp_for_bot(
     bot_id: &str,
     provider: SupportedProvider,
 ) -> Option<ActiveReadOnlyMcpSession> {
+    maybe_start_readonly_brief_mcp_for_bot_with_budget(db, data_dir, bot_id, provider, None).await
+}
+
+/// Starts a per-turn `afdesk_ro` MCP server sharing an optional turn-scoped call budget across passes.
+pub async fn maybe_start_readonly_brief_mcp_for_bot_with_budget(
+    db: Arc<DeskDb>,
+    data_dir: PathBuf,
+    bot_id: &str,
+    provider: SupportedProvider,
+    budget: Option<TurnReadOnlyCallBudget>,
+) -> Option<ActiveReadOnlyMcpSession> {
     let bid = bot_id.trim().to_string();
     if bid.is_empty() {
         return None;
@@ -709,7 +844,11 @@ pub async fn maybe_start_readonly_brief_mcp_for_bot(
         return None;
     }
     let backend = Arc::new(DeskProjectBriefBackend::new(db, data_dir.clone()));
-    let server = ReadOnlyBriefMcpServer::start(bid, backend).await.ok()?;
+    let config = ReadOnlyBriefMcpConfig::default();
+    let shared_budget = budget.unwrap_or_else(|| TurnReadOnlyCallBudget::new(config.max_calls_per_turn));
+    let server = ReadOnlyBriefMcpServer::start_with_budget(bid, backend, config, shared_budget)
+        .await
+        .ok()?;
     server.open();
     let claude_config_guard = match provider {
         SupportedProvider::Claude => server.write_claude_mcp_config(&data_dir.join("tmp")).ok()?,
@@ -903,13 +1042,22 @@ fn is_valid_response(message: &Map<String, Value>) -> bool {
     }
 }
 
-fn structured_tool_result(payload: Value, is_error: bool) -> Value {
+fn structured_tool_result(payload: Value) -> Value {
     let safe_structured = redact_mcp_output(payload);
     let text = serde_json::to_string(&safe_structured).unwrap_or_else(|_| "{}".to_string());
     json!({
         "content": [{ "type": "text", "text": text }],
         "structuredContent": safe_structured,
-        "isError": is_error,
+        "isError": false,
+    })
+}
+
+fn error_tool_result(payload: Value) -> Value {
+    let safe_payload = redact_mcp_output(payload);
+    let text = serde_json::to_string(&safe_payload).unwrap_or_else(|_| "{}".to_string());
+    json!({
+        "content": [{ "type": "text", "text": text }],
+        "isError": true,
     })
 }
 
@@ -985,12 +1133,14 @@ pub fn readonly_brief_tool_definitions() -> Vec<Value> {
                             "incompleteCount": { "type": "integer", "minimum": 0 },
                             "verifiedDoneRuns": { "type": "integer", "minimum": 0 },
                             "unverifiedRuns": { "type": "integer", "minimum": 0 },
+                            "inProgressRuns": { "type": "integer", "minimum": 0 },
                         },
                         "required": [
                             "qaAllRequiredPass",
                             "incompleteCount",
                             "verifiedDoneRuns",
                             "unverifiedRuns",
+                            "inProgressRuns",
                         ],
                         "additionalProperties": false,
                     },
@@ -1088,6 +1238,7 @@ pub fn readonly_brief_tool_definitions() -> Vec<Value> {
                     "afCore": envelope,
                     "verifiedDoneRuns": { "type": "integer", "minimum": 0 },
                     "unverifiedRuns": { "type": "integer", "minimum": 0 },
+                    "inProgressRuns": { "type": "integer", "minimum": 0 },
                 },
                 "required": [
                     "schema",
@@ -1096,6 +1247,7 @@ pub fn readonly_brief_tool_definitions() -> Vec<Value> {
                     "afCore",
                     "verifiedDoneRuns",
                     "unverifiedRuns",
+                    "inProgressRuns",
                 ],
                 "additionalProperties": false,
             },
@@ -1189,7 +1341,7 @@ fn extract_board_runs_and_requests<'a>(
     Some((runs.as_slice(), requests, observed))
 }
 
-fn read_qa_envelope(
+async fn read_qa_envelope(
     backend: &dyn ProjectBriefBackend,
     bot_id: &str,
     project_id: &str,
@@ -1197,7 +1349,7 @@ fn read_qa_envelope(
     observed_at: &str,
     stale_after_secs: i64,
 ) -> (SourceEnvelope, bool) {
-    match backend.read_latest_qa(bot_id, project_id) {
+    match backend.read_latest_qa(bot_id, project_id).await {
         Err(err) => (
             SourceEnvelope {
                 status: SourceStatus::Error,
@@ -1273,7 +1425,7 @@ fn read_qa_envelope(
     }
 }
 
-fn read_work_envelope(
+async fn read_work_envelope(
     backend: &dyn ProjectBriefBackend,
     bot_id: &str,
     project_id: &str,
@@ -1282,7 +1434,7 @@ fn read_work_envelope(
     observed_at: &str,
     stale_after_secs: i64,
 ) -> (SourceEnvelope, usize) {
-    match backend.list_open_inbox_items(bot_id, project_id, limit) {
+    match backend.list_open_inbox_items(bot_id, project_id, limit).await {
         Err(err) => (
             SourceEnvelope {
                 status: SourceStatus::Error,
@@ -1346,39 +1498,48 @@ fn read_work_envelope(
     }
 }
 
+struct AfCoreEnvelopeResult {
+    envelope: SourceEnvelope,
+    verified_done_runs: usize,
+    unverified_runs: usize,
+    in_progress_runs: usize,
+}
+
 async fn read_af_core_envelope(
     backend: &dyn ProjectBriefBackend,
     project: &ProjectReadTarget,
     now: DateTime<Utc>,
     observed_at: &str,
     stale_after_secs: i64,
-) -> (SourceEnvelope, usize, usize) {
+) -> AfCoreEnvelopeResult {
     let board = match backend.read_af_board(project).await {
         AfBoardReadOutcome::Failed(err) => {
-            return (
-                SourceEnvelope {
+            return AfCoreEnvelopeResult {
+                envelope: SourceEnvelope {
                     status: SourceStatus::Error,
                     observed_at: observed_at.to_string(),
                     error: Some(err),
                     evidence_refs: Vec::new(),
                     data: json!({}),
                 },
-                0,
-                0,
-            );
+                verified_done_runs: 0,
+                unverified_runs: 0,
+                in_progress_runs: 0,
+            };
         }
         AfBoardReadOutcome::Unparseable(err) => {
-            return (
-                SourceEnvelope {
+            return AfCoreEnvelopeResult {
+                envelope: SourceEnvelope {
                     status: SourceStatus::Unknown,
                     observed_at: observed_at.to_string(),
                     error: Some(err),
                     evidence_refs: Vec::new(),
                     data: json!({}),
                 },
-                0,
-                0,
-            );
+                verified_done_runs: 0,
+                unverified_runs: 0,
+                in_progress_runs: 0,
+            };
         }
         AfBoardReadOutcome::Board(board) => board,
     };
@@ -1386,8 +1547,8 @@ async fn read_af_core_envelope(
     let Some((raw_runs, raw_requests, board_ts)) =
         extract_board_runs_and_requests(&board, &project.id)
     else {
-        return (
-            SourceEnvelope {
+        return AfCoreEnvelopeResult {
+            envelope: SourceEnvelope {
                 status: SourceStatus::Unknown,
                 observed_at: observed_at.to_string(),
                 error: Some(SourceError::new(
@@ -1397,43 +1558,49 @@ async fn read_af_core_envelope(
                 evidence_refs: Vec::new(),
                 data: json!({}),
             },
-            0,
-            0,
-        );
+            verified_done_runs: 0,
+            unverified_runs: 0,
+            in_progress_runs: 0,
+        };
     };
 
     if raw_runs.is_empty() && raw_requests.is_empty() {
-        return (
-            SourceEnvelope {
+        return AfCoreEnvelopeResult {
+            envelope: SourceEnvelope {
                 status: SourceStatus::Empty,
                 observed_at: observed_at.to_string(),
                 error: None,
                 evidence_refs: Vec::new(),
                 data: json!({ "runs": [], "requests": [] }),
             },
-            0,
-            0,
-        );
+            verified_done_runs: 0,
+            unverified_runs: 0,
+            in_progress_runs: 0,
+        };
     }
 
     let run_ids: Vec<String> = raw_runs
         .iter()
         .filter_map(|r| r.get("run").and_then(Value::as_str).map(ToString::to_string))
         .collect();
-    let receipts = match backend.list_sealed_af_run_receipts(&run_ids) {
+    let receipts = match backend
+        .list_sealed_af_run_receipts(&project.id, &run_ids)
+        .await
+    {
         Ok(map) => map,
         Err(err) => {
-            return (
-                SourceEnvelope {
+            return AfCoreEnvelopeResult {
+                envelope: SourceEnvelope {
                     status: SourceStatus::Error,
                     observed_at: observed_at.to_string(),
                     error: Some(err),
                     evidence_refs: Vec::new(),
                     data: json!({}),
                 },
-                0,
-                0,
-            );
+                verified_done_runs: 0,
+                unverified_runs: 0,
+                in_progress_runs: 0,
+            };
         }
     };
 
@@ -1446,6 +1613,7 @@ async fn read_af_core_envelope(
 
     let mut verified_done_runs = 0usize;
     let mut unverified_runs = 0usize;
+    let mut in_progress_runs = 0usize;
     let mut evidence_refs = Vec::new();
     let mut runs_out = Vec::with_capacity(raw_runs.len());
 
@@ -1459,9 +1627,8 @@ async fn read_af_core_envelope(
         let origin = raw_run.get("origin").and_then(Value::as_str);
         let waiting_on = raw_run.get("waiting_on").and_then(Value::as_str);
         let sealed = receipts.get(run_id);
-        let is_verified_done = status == SourceStatus::Ok
-            && desired == Some("done")
-            && sealed.is_some();
+        let is_done = desired == Some("done");
+        let is_verified_done = status == SourceStatus::Ok && is_done && sealed.is_some();
 
         if !run_id.is_empty() {
             evidence_refs.push(format!("af_run:{run_id}"));
@@ -1476,11 +1643,16 @@ async fn read_af_core_envelope(
             }
             (
                 "sealed_receipt",
-                sealed.and_then(|r| serde_json::to_value(r).ok()).unwrap_or(Value::Null),
+                sealed
+                    .and_then(|r| serde_json::to_value(r).ok())
+                    .unwrap_or(Value::Null),
             )
-        } else {
+        } else if is_done {
             unverified_runs += 1;
             ("board_only_unverified", Value::Null)
+        } else {
+            in_progress_runs += 1;
+            ("in_progress", Value::Null)
         };
 
         runs_out.push(json!({
@@ -1495,8 +1667,8 @@ async fn read_af_core_envelope(
         }));
     }
 
-    (
-        SourceEnvelope {
+    AfCoreEnvelopeResult {
+        envelope: SourceEnvelope {
             status,
             observed_at: observed_at.to_string(),
             error: None,
@@ -1508,14 +1680,15 @@ async fn read_af_core_envelope(
         },
         verified_done_runs,
         unverified_runs,
-    )
+        in_progress_runs,
+    }
 }
 
 impl ReadOnlyShared {
     fn open(&self) {
         let mut slot = self.turn_slot.lock().unwrap_or_else(|err| err.into_inner());
         if matches!(*slot, TurnSlot::Pending) {
-            *slot = TurnSlot::Open { calls: 0 };
+            *slot = TurnSlot::Open;
         }
     }
 
@@ -1525,8 +1698,8 @@ impl ReadOnlyShared {
     }
 
     fn reserve_call_slot(&self) -> Result<(), (&'static str, &'static str)> {
-        let mut slot = self.turn_slot.lock().unwrap_or_else(|err| err.into_inner());
-        match &mut *slot {
+        let slot = self.turn_slot.lock().unwrap_or_else(|err| err.into_inner());
+        match *slot {
             TurnSlot::Pending => Err((
                 "turn_not_started",
                 "This turn has not started yet. Tool call rejected.",
@@ -1535,26 +1708,25 @@ impl ReadOnlyShared {
                 "turn_ended",
                 "This turn has already ended. Tool call rejected.",
             )),
-            TurnSlot::Open { calls } => {
-                if *calls >= self.config.max_calls_per_turn {
-                    return Err((
-                        "call_cap_reached",
-                        "Read-only brief tool call limit reached for this turn.",
-                    ));
-                }
-                *calls += 1;
-                Ok(())
-            }
+            TurnSlot::Open => self.budget.try_reserve(),
         }
     }
 
     fn record_audit(&self, record: ReadOnlyMcpCallRecord) {
-        let mut log = self.audit_log.lock().unwrap_or_else(|err| err.into_inner());
+        self.budget.record_audit(record.clone());
+        let mut log = self
+            .pass_audit_log
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
         log.push(record);
     }
 
     fn audit_snapshot(&self) -> Vec<ReadOnlyMcpCallRecord> {
-        self.audit_log
+        self.budget.audit_snapshot()
+    }
+
+    fn pass_audit_snapshot(&self) -> Vec<ReadOnlyMcpCallRecord> {
+        self.pass_audit_log
             .lock()
             .unwrap_or_else(|err| err.into_inner())
             .clone()
@@ -1653,7 +1825,7 @@ impl ReadOnlyShared {
                 duration_ms: started.elapsed().as_millis() as u64,
                 source_statuses: BTreeMap::new(),
             });
-            return Ok(structured_tool_result(err_payload, true));
+            return Ok(error_tool_result(err_payload));
         };
 
         let allowed_keys: &[&str] = if name == TOOL_LIST_INCOMPLETE_ITEMS {
@@ -1676,7 +1848,7 @@ impl ReadOnlyShared {
                 duration_ms: started.elapsed().as_millis() as u64,
                 source_statuses: BTreeMap::new(),
             });
-            return Ok(structured_tool_result(err_payload, true));
+            return Ok(error_tool_result(err_payload));
         }
 
         let project_id = match parse_project_id_arg(args_map) {
@@ -1693,7 +1865,7 @@ impl ReadOnlyShared {
                     duration_ms: started.elapsed().as_millis() as u64,
                     source_statuses: BTreeMap::new(),
                 });
-                return Ok(structured_tool_result(err_payload, true));
+                return Ok(error_tool_result(err_payload));
             }
         };
 
@@ -1712,7 +1884,7 @@ impl ReadOnlyShared {
                         duration_ms: started.elapsed().as_millis() as u64,
                         source_statuses: BTreeMap::new(),
                     });
-                    return Ok(structured_tool_result(err_payload, true));
+                    return Ok(error_tool_result(err_payload));
                 }
             }
         } else {
@@ -1732,12 +1904,13 @@ impl ReadOnlyShared {
                 duration_ms: started.elapsed().as_millis() as u64,
                 source_statuses: BTreeMap::new(),
             });
-            return Ok(structured_tool_result(err_payload, true));
+            return Ok(error_tool_result(err_payload));
         }
 
         let project = match self
             .backend
             .check_project_readable(&self.bot_id, &project_id)
+            .await
         {
             Ok(Some(target)) => target,
             Ok(None) => {
@@ -1753,7 +1926,7 @@ impl ReadOnlyShared {
                     duration_ms: started.elapsed().as_millis() as u64,
                     source_statuses: BTreeMap::new(),
                 });
-                return Ok(structured_tool_result(err_payload, true));
+                return Ok(error_tool_result(err_payload));
             }
             Err(err) => {
                 let err_payload = json!({
@@ -1768,7 +1941,7 @@ impl ReadOnlyShared {
                     duration_ms: started.elapsed().as_millis() as u64,
                     source_statuses: BTreeMap::new(),
                 });
-                return Ok(structured_tool_result(err_payload, true));
+                return Ok(error_tool_result(err_payload));
             }
         };
 
@@ -1786,7 +1959,8 @@ impl ReadOnlyShared {
                     now,
                     &observed_at,
                     stale_after_secs,
-                );
+                )
+                .await;
                 let (work, incomplete_count) = read_work_envelope(
                     self.backend.as_ref(),
                     &self.bot_id,
@@ -1795,8 +1969,9 @@ impl ReadOnlyShared {
                     now,
                     &observed_at,
                     stale_after_secs,
-                );
-                let (af_core, verified_done_runs, unverified_runs) = read_af_core_envelope(
+                )
+                .await;
+                let af_core_res = read_af_core_envelope(
                     self.backend.as_ref(),
                     &project,
                     now,
@@ -1806,7 +1981,7 @@ impl ReadOnlyShared {
                 .await;
                 source_statuses.insert("qa".to_string(), qa.status);
                 source_statuses.insert("work".to_string(), work.status);
-                source_statuses.insert("afCore".to_string(), af_core.status);
+                source_statuses.insert("afCore".to_string(), af_core_res.envelope.status);
                 json!({
                     "schema": PROJECT_BRIEF_SCHEMA_VERSION,
                     "projectId": project.id,
@@ -1814,13 +1989,14 @@ impl ReadOnlyShared {
                     "sources": {
                         "qa": qa,
                         "work": work,
-                        "afCore": af_core,
+                        "afCore": af_core_res.envelope,
                     },
                     "derived": {
                         "qaAllRequiredPass": qa_all_required_pass,
                         "incompleteCount": incomplete_count,
-                        "verifiedDoneRuns": verified_done_runs,
-                        "unverifiedRuns": unverified_runs,
+                        "verifiedDoneRuns": af_core_res.verified_done_runs,
+                        "unverifiedRuns": af_core_res.unverified_runs,
+                        "inProgressRuns": af_core_res.in_progress_runs,
                     },
                 })
             }
@@ -1832,7 +2008,8 @@ impl ReadOnlyShared {
                     now,
                     &observed_at,
                     stale_after_secs,
-                );
+                )
+                .await;
                 source_statuses.insert("qa".to_string(), qa.status);
                 json!({
                     "schema": QA_STATUS_SCHEMA_VERSION,
@@ -1851,7 +2028,8 @@ impl ReadOnlyShared {
                     now,
                     &observed_at,
                     stale_after_secs,
-                );
+                )
+                .await;
                 source_statuses.insert("work".to_string(), work.status);
                 json!({
                     "schema": INCOMPLETE_ITEMS_SCHEMA_VERSION,
@@ -1862,7 +2040,7 @@ impl ReadOnlyShared {
                 })
             }
             TOOL_GET_AF_RUNS => {
-                let (af_core, verified_done_runs, unverified_runs) = read_af_core_envelope(
+                let af_core_res = read_af_core_envelope(
                     self.backend.as_ref(),
                     &project,
                     now,
@@ -1870,14 +2048,15 @@ impl ReadOnlyShared {
                     stale_after_secs,
                 )
                 .await;
-                source_statuses.insert("afCore".to_string(), af_core.status);
+                source_statuses.insert("afCore".to_string(), af_core_res.envelope.status);
                 json!({
                     "schema": AF_RUNS_SCHEMA_VERSION,
                     "projectId": project.id,
                     "observedAt": observed_at,
-                    "afCore": af_core,
-                    "verifiedDoneRuns": verified_done_runs,
-                    "unverifiedRuns": unverified_runs,
+                    "afCore": af_core_res.envelope,
+                    "verifiedDoneRuns": af_core_res.verified_done_runs,
+                    "unverifiedRuns": af_core_res.unverified_runs,
+                    "inProgressRuns": af_core_res.in_progress_runs,
                 })
             }
             other => return Err((JSONRPC_INVALID_PARAMS, format!("Unknown tool: {other}"))),
@@ -1890,6 +2069,6 @@ impl ReadOnlyShared {
             duration_ms: started.elapsed().as_millis() as u64,
             source_statuses,
         });
-        Ok(structured_tool_result(payload, false))
+        Ok(structured_tool_result(payload))
     }
 }

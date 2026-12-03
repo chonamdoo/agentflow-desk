@@ -203,7 +203,7 @@ export function evaluateFixedFixtureRubric(
 ): BenchmarkRubric {
   const androidNormalized = input.androidVerdict?.trim().toUpperCase() ?? "";
   const androidPass =
-    androidNormalized === "PASS" && (input.androidHasVerifiedReceipt ?? true);
+    androidNormalized === "PASS" && input.androidHasVerifiedReceipt === true;
 
   const iosVerdictNormalized = input.iosVerdict?.trim().toUpperCase() ?? "";
   const iosStateNormalized = input.iosState?.trim().toLowerCase() ?? "";
@@ -252,15 +252,17 @@ export function serializeBenchmarkJsonl(records: readonly BenchmarkRecord[]): st
   return records.map((record) => `${JSON.stringify(validateBenchmarkRecord(record))}\n`).join("");
 }
 
-/** Parses LF-delimited JSONL benchmark records and validates each line. */
+/** Parses strict LF-delimited JSONL benchmark records and validates each line. */
 export function parseBenchmarkJsonl(jsonl: string): BenchmarkRecord[] {
+  if (jsonl.includes("\r")) {
+    throw new Error("Benchmark JSONL must use strict LF line endings (CR is not allowed)");
+  }
   const records: BenchmarkRecord[] = [];
   for (const rawLine of jsonl.split("\n")) {
-    const trimmed = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
-    if (trimmed.trim().length === 0) {
+    if (rawLine.trim().length === 0) {
       continue;
     }
-    records.push(validateBenchmarkRecord(JSON.parse(trimmed)));
+    records.push(validateBenchmarkRecord(JSON.parse(rawLine)));
   }
   return records;
 }

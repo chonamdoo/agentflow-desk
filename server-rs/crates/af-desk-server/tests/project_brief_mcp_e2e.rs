@@ -2,10 +2,8 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::future::Future;
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
-use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -19,16 +17,18 @@ use af_desk_server::bot_chat_runner::{
 };
 use af_desk_server::providers::{
     AccountRuntimeEnv, CodexCodeModeExperiment, IsolationScope, ReadOnlyMcpAttachment,
-    ResolvedPermission, SupportedProvider, TurnInstructions, TurnRequest, TurnTransport,
+    ResolvedPermission, SupportedProvider, TurnExecutionEvidence, TurnExecutionEvidenceSink,
+    TurnInstructions, TurnRequest, TurnTransport,
 };
 use af_desk_server::readonly_brief_mcp::{
-    AF_RUNS_SCHEMA_VERSION, AfBoardReadOutcome, DeskProjectBriefBackend,
+    AF_RUNS_SCHEMA_VERSION, AfBoardReadOutcome, BoxBackendFuture, DeskProjectBriefBackend,
     INCOMPLETE_ITEMS_SCHEMA_VERSION, OpenInboxItem, PROJECT_BRIEF_SCHEMA_VERSION,
     ProjectBriefBackend, ProjectQaReadResult, ProjectReadTarget, QA_STATUS_SCHEMA_VERSION,
     READONLY_BRIEF_SERVER_NAME, READONLY_BRIEF_TOKEN_ENV_VAR, READONLY_BRIEF_TOOLS,
     ReadOnlyBriefMcpConfig, ReadOnlyBriefMcpServer, SealedAfRunReceipt, SourceError, SourceStatus,
     TOOL_GET_AF_RUNS, TOOL_GET_PROJECT_BRIEF, TOOL_GET_QA_STATUS, TOOL_LIST_INCOMPLETE_ITEMS,
-    TempMcpConfigFile, maybe_start_readonly_brief_mcp_for_bot,
+    TempMcpConfigFile, TurnReadOnlyCallBudget, maybe_start_readonly_brief_mcp_for_bot,
+    readonly_brief_tool_definitions,
 };
 use af_desk_server::routes_batch3::Batch3State;
 use af_desk_server::routes_batch4::Batch4State;
@@ -363,45 +363,173 @@ impl CountingBackend {
     }
 }
 
+fn validate_json_schema(schema: &Value, instance: &Value, path: &str) -> Result<(), String> {
+    let Some(schema_obj) = schema.as_object() else {
+        return Err(format!("{path}: schema must be an object"));
+    };
+
+    if let Some(expected_const) = schema_obj.get("const")
+        && instance != expected_const
+    {
+        return Err(format!(
+            "{path}: expected const {expected_const}, got {instance}"
+        ));
+    }
+
+    if let Some(enum_vals) = schema_obj.get("enum").and_then(Value::as_array)
+        && !enum_vals.iter().any(|candidate| candidate == instance)
+    {
+        return Err(format!("{path}: value {instance} not in enum {enum_vals:?}"));
+    }
+
+    if let Some(type_decl) = schema_obj.get("type") {
+        let allowed_types: Vec<&str> = match type_decl {
+            Value::String(s) => vec![s.as_str()],
+            Value::Array(arr) => arr.iter().filter_map(Value::as_str).collect(),
+            _ => Vec::new(),
+        };
+        let matches_type = allowed_types.iter().any(|ty| match *ty {
+            "object" => instance.is_object(),
+            "array" => instance.is_array(),
+            "string" => instance.is_string(),
+            "boolean" => instance.is_boolean(),
+            "null" => instance.is_null(),
+            "integer" => instance.is_i64() || instance.is_u64(),
+            "number" => instance.is_number(),
+            _ => false,
+        });
+        if !matches_type {
+            return Err(format!(
+                "{path}: expected type {allowed_types:?}, got {instance}"
+            ));
+        }
+    }
+
+    if let Some(s) = instance.as_str() {
+        if let Some(min_len) = schema_obj.get("minLength").and_then(Value::as_u64)
+            && (s.len() as u64) < min_len
+        {
+            return Err(format!("{path}: string shorter than minLength {min_len}"));
+        }
+        if let Some(max_len) = schema_obj.get("maxLength").and_then(Value::as_u64)
+            && (s.len() as u64) > max_len
+        {
+            return Err(format!("{path}: string longer than maxLength {max_len}"));
+        }
+    }
+
+    if let Some(n) = instance.as_i64() {
+        if let Some(min_val) = schema_obj.get("minimum").and_then(Value::as_i64)
+            && n < min_val
+        {
+            return Err(format!("{path}: integer {n} < minimum {min_val}"));
+        }
+        if let Some(max_val) = schema_obj.get("maximum").and_then(Value::as_i64)
+            && n > max_val
+        {
+            return Err(format!("{path}: integer {n} > maximum {max_val}"));
+        }
+    }
+
+    if let Some(arr) = instance.as_array()
+        && let Some(item_schema) = schema_obj.get("items")
+    {
+        for (idx, item) in arr.iter().enumerate() {
+            validate_json_schema(item_schema, item, &format!("{path}[{idx}]"))?;
+        }
+    }
+
+    if let Some(obj) = instance.as_object() {
+        if let Some(required) = schema_obj.get("required").and_then(Value::as_array) {
+            for req in required.iter().filter_map(Value::as_str) {
+                if !obj.contains_key(req) {
+                    return Err(format!("{path}: missing required key '{req}'"));
+                }
+            }
+        }
+        let props = schema_obj.get("properties").and_then(Value::as_object);
+        let disallow_additional = schema_obj
+            .get("additionalProperties")
+            .and_then(Value::as_bool)
+            == Some(false);
+        for (key, val) in obj {
+            if let Some(prop_schema) = props.and_then(|p| p.get(key)) {
+                validate_json_schema(prop_schema, val, &format!("{path}.{key}"))?;
+            } else if disallow_additional {
+                return Err(format!("{path}: unexpected additional property '{key}'"));
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn parse_error_payload(result: &Value) -> Value {
+    assert_eq!(result["isError"], json!(true), "expected isError=true: {result}");
+    assert!(
+        result.get("structuredContent").is_none(),
+        "error responses must omit structuredContent to satisfy outputSchema: {result}"
+    );
+    let text = result["content"][0]["text"]
+        .as_str()
+        .expect("error content text");
+    serde_json::from_str(text).expect("error text must be JSON")
+}
+
+fn count_readonly_mcp_temp_files(tmp_dir: &Path) -> usize {
+    let Ok(entries) = fs::read_dir(tmp_dir) else {
+        return 0;
+    };
+    entries
+        .filter_map(Result::ok)
+        .filter(|entry| {
+            let name = entry.file_name();
+            let s = name.to_string_lossy();
+            s.starts_with("afdesk-ro-mcp-") && s.ends_with(".json")
+        })
+        .count()
+}
+
 impl ProjectBriefBackend for CountingBackend {
-    fn check_project_readable(
-        &self,
-        bot_id: &str,
-        project_id: &str,
-    ) -> Result<Option<ProjectReadTarget>, SourceError> {
+    fn check_project_readable<'a>(
+        &'a self,
+        bot_id: &'a str,
+        project_id: &'a str,
+    ) -> BoxBackendFuture<'a, Result<Option<ProjectReadTarget>, SourceError>> {
         self.inner.check_project_readable(bot_id, project_id)
     }
 
-    fn read_latest_qa(
-        &self,
-        bot_id: &str,
-        project_id: &str,
-    ) -> Result<ProjectQaReadResult, SourceError> {
+    fn read_latest_qa<'a>(
+        &'a self,
+        bot_id: &'a str,
+        project_id: &'a str,
+    ) -> BoxBackendFuture<'a, Result<ProjectQaReadResult, SourceError>> {
         self.qa_calls.fetch_add(1, Ordering::SeqCst);
         self.inner.read_latest_qa(bot_id, project_id)
     }
 
-    fn list_open_inbox_items(
-        &self,
-        bot_id: &str,
-        project_id: &str,
+    fn list_open_inbox_items<'a>(
+        &'a self,
+        bot_id: &'a str,
+        project_id: &'a str,
         limit: usize,
-    ) -> Result<Option<Vec<OpenInboxItem>>, SourceError> {
+    ) -> BoxBackendFuture<'a, Result<Option<Vec<OpenInboxItem>>, SourceError>> {
         self.inbox_calls.fetch_add(1, Ordering::SeqCst);
         self.inner.list_open_inbox_items(bot_id, project_id, limit)
     }
 
-    fn list_sealed_af_run_receipts(
-        &self,
-        af_run_ids: &[String],
-    ) -> Result<BTreeMap<String, SealedAfRunReceipt>, SourceError> {
-        self.inner.list_sealed_af_run_receipts(af_run_ids)
+    fn list_sealed_af_run_receipts<'a>(
+        &'a self,
+        project_id: &'a str,
+        af_run_ids: &'a [String],
+    ) -> BoxBackendFuture<'a, Result<BTreeMap<String, SealedAfRunReceipt>, SourceError>> {
+        self.inner.list_sealed_af_run_receipts(project_id, af_run_ids)
     }
 
     fn read_af_board<'a>(
         &'a self,
         project: &'a ProjectReadTarget,
-    ) -> Pin<Box<dyn Future<Output = AfBoardReadOutcome> + Send + 'a>> {
+    ) -> BoxBackendFuture<'a, AfBoardReadOutcome> {
         self.af_calls.fetch_add(1, Ordering::SeqCst);
         self.inner.read_af_board(project)
     }
@@ -427,16 +555,18 @@ async fn fixed_fixture_brief_and_individual_tools_match_schema_and_semantics() {
     let listed = rpc_call(&server, 2, "tools/list", json!({})).await;
     let tools = listed["result"]["tools"].as_array().expect("tools array");
     assert_eq!(tools.len(), 4);
+    let mut output_schemas: BTreeMap<String, Value> = BTreeMap::new();
     for tool_name in READONLY_BRIEF_TOOLS {
         let def = tools
             .iter()
             .find(|t| t["name"].as_str() == Some(tool_name))
             .unwrap_or_else(|| panic!("missing tool {tool_name}"));
         assert_eq!(def["inputSchema"]["additionalProperties"], json!(false));
-        assert!(
-            def.get("outputSchema").is_some_and(Value::is_object),
-            "{tool_name} must expose outputSchema"
-        );
+        let out_schema = def
+            .get("outputSchema")
+            .filter(|v| v.is_object())
+            .unwrap_or_else(|| panic!("{tool_name} must expose outputSchema"));
+        output_schemas.insert(tool_name.to_string(), out_schema.clone());
     }
 
     let brief_resp = rpc_call(
@@ -452,6 +582,8 @@ async fn fixed_fixture_brief_and_individual_tools_match_schema_and_semantics() {
     let brief_result = &brief_resp["result"];
     assert_eq!(brief_result["isError"], json!(false));
     let brief_structured = &brief_result["structuredContent"];
+    validate_json_schema(&output_schemas[TOOL_GET_PROJECT_BRIEF], brief_structured, "brief")
+        .expect("get_project_brief outputSchema conformance");
     let brief_text_parsed: Value = serde_json::from_str(
         brief_result["content"][0]["text"]
             .as_str()
@@ -489,6 +621,7 @@ async fn fixed_fixture_brief_and_individual_tools_match_schema_and_semantics() {
     assert_eq!(brief_structured["derived"]["incompleteCount"], json!(1));
     assert_eq!(brief_structured["derived"]["verifiedDoneRuns"], json!(0));
     assert_eq!(brief_structured["derived"]["unverifiedRuns"], json!(1));
+    assert_eq!(brief_structured["derived"]["inProgressRuns"], json!(0));
 
     let af_runs = brief_structured["sources"]["afCore"]["data"]["runs"]
         .as_array()
@@ -509,6 +642,12 @@ async fn fixed_fixture_brief_and_individual_tools_match_schema_and_semantics() {
     )
     .await;
     assert_eq!(qa_resp["result"]["isError"], json!(false));
+    validate_json_schema(
+        &output_schemas[TOOL_GET_QA_STATUS],
+        &qa_resp["result"]["structuredContent"],
+        "qa_status",
+    )
+    .expect("get_qa_status outputSchema conformance");
     assert_eq!(
         qa_resp["result"]["structuredContent"]["schema"],
         QA_STATUS_SCHEMA_VERSION
@@ -536,6 +675,12 @@ async fn fixed_fixture_brief_and_individual_tools_match_schema_and_semantics() {
     )
     .await;
     assert_eq!(work_resp["result"]["isError"], json!(false));
+    validate_json_schema(
+        &output_schemas[TOOL_LIST_INCOMPLETE_ITEMS],
+        &work_resp["result"]["structuredContent"],
+        "incomplete_items",
+    )
+    .expect("list_incomplete_items outputSchema conformance");
     assert_eq!(
         work_resp["result"]["structuredContent"]["schema"],
         INCOMPLETE_ITEMS_SCHEMA_VERSION
@@ -563,6 +708,12 @@ async fn fixed_fixture_brief_and_individual_tools_match_schema_and_semantics() {
     )
     .await;
     assert_eq!(runs_resp["result"]["isError"], json!(false));
+    validate_json_schema(
+        &output_schemas[TOOL_GET_AF_RUNS],
+        &runs_resp["result"]["structuredContent"],
+        "af_runs",
+    )
+    .expect("get_af_runs outputSchema conformance");
     assert_eq!(
         runs_resp["result"]["structuredContent"]["schema"],
         AF_RUNS_SCHEMA_VERSION
@@ -574,6 +725,10 @@ async fn fixed_fixture_brief_and_individual_tools_match_schema_and_semantics() {
     assert_eq!(
         runs_resp["result"]["structuredContent"]["unverifiedRuns"],
         json!(1)
+    );
+    assert_eq!(
+        runs_resp["result"]["structuredContent"]["inProgressRuns"],
+        json!(0)
     );
     let runs_text: Value = serde_json::from_str(
         runs_resp["result"]["content"][0]["text"]
@@ -708,11 +863,8 @@ async fn cross_project_rejection_and_qa_read_partial_degradation() {
             }),
         )
         .await;
-        assert_eq!(resp["result"]["isError"], json!(true));
-        assert_eq!(
-            resp["result"]["structuredContent"]["code"],
-            "project_not_readable"
-        );
+        let err_payload = parse_error_payload(&resp["result"]);
+        assert_eq!(err_payload["code"], "project_not_readable");
     }
 
     let spoofed_bot = rpc_call(
@@ -725,11 +877,8 @@ async fn cross_project_rejection_and_qa_read_partial_degradation() {
         }),
     )
     .await;
-    assert_eq!(spoofed_bot["result"]["isError"], json!(true));
-    assert_eq!(
-        spoofed_bot["result"]["structuredContent"]["code"],
-        "invalid_arguments"
-    );
+    let spoofed_err = parse_error_payload(&spoofed_bot["result"]);
+    assert_eq!(spoofed_err["code"], "invalid_arguments");
 
     assert_eq!(counted.qa_calls.load(Ordering::SeqCst), 0);
     assert_eq!(counted.inbox_calls.load(Ordering::SeqCst), 0);
@@ -1035,11 +1184,8 @@ async fn auth_hardening_turn_lifecycle_and_six_call_cap() {
         }),
     )
     .await;
-    assert_eq!(pending_resp["result"]["isError"], json!(true));
-    assert_eq!(
-        pending_resp["result"]["structuredContent"]["code"],
-        "turn_not_started"
-    );
+    let pending_err = parse_error_payload(&pending_resp["result"]);
+    assert_eq!(pending_err["code"], "turn_not_started");
 
     server.open();
     for call_idx in 1..=6u64 {
@@ -1070,11 +1216,8 @@ async fn auth_hardening_turn_lifecycle_and_six_call_cap() {
         }),
     )
     .await;
-    assert_eq!(seventh["result"]["isError"], json!(true));
-    assert_eq!(
-        seventh["result"]["structuredContent"]["code"],
-        "call_cap_reached"
-    );
+    let seventh_err = parse_error_payload(&seventh["result"]);
+    assert_eq!(seventh_err["code"], "call_cap_reached");
 
     server.close();
     let after_close = rpc_call(
@@ -1087,11 +1230,8 @@ async fn auth_hardening_turn_lifecycle_and_six_call_cap() {
         }),
     )
     .await;
-    assert_eq!(after_close["result"]["isError"], json!(true));
-    assert_eq!(
-        after_close["result"]["structuredContent"]["code"],
-        "turn_ended"
-    );
+    let close_err = parse_error_payload(&after_close["result"]);
+    assert_eq!(close_err["code"], "turn_ended");
 }
 
 #[test]
@@ -1571,6 +1711,11 @@ sys.stdout.write(json.dumps({{"type": "result", "result": "claude brief ok", "se
         run_bot_turn_with_semaphore(&runtime, &turn, None, shared_bot_turn_semaphore())
             .await
             .expect("bot turn succeeds");
+        assert_eq!(
+            count_readonly_mcp_temp_files(&fixture.data_dir.join("tmp")),
+            0,
+            "provider {harness} turn must leave zero afdesk-ro-mcp-*.json files behind"
+        );
     }
 
     let raw_log = fs::read_to_string(&log_file).expect("read provider log");
@@ -1634,4 +1779,261 @@ sys.stdout.write(json.dumps({{"type": "result", "result": "claude brief ok", "se
     )
     .await;
     assert!(estopped.is_none(), "estop must fail-closed");
+}
+
+#[tokio::test]
+async fn mixed_done_sealed_unverified_and_in_progress_runs_classify_three_ways() {
+    let mixed_board = json!({
+        "schema": "af-board/1",
+        "runs": [
+            {
+                "run": "run-p1-sealed",
+                "desired": "done",
+                "card_state": "DONE",
+                "origin": "card:p1-sealed",
+                "waiting_on": "none",
+            },
+            {
+                "run": "run-p1-unverified",
+                "desired": "done",
+                "card_state": "READY_TO_MERGE",
+                "origin": "card:p1-unverified",
+                "waiting_on": "none",
+            },
+            {
+                "run": "run-p1-active",
+                "desired": "running",
+                "card_state": "IN_PROGRESS",
+                "origin": "card:p1-active",
+                "waiting_on": "agent",
+            }
+        ],
+        "requests": []
+    })
+    .to_string();
+    let fixture = FixtureEnv::setup("mixed-runs", 0, Some(&mixed_board));
+    fixture
+        .db
+        .with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO bot_runs (run_id, bot_id, domain, chain_id, root_principal, state, taint, authority_ceiling, policy_epoch, token_budget, created_at, updated_at) \
+                 VALUES ('bot-run-mixed', ?1, 'custom', 'chain-mixed', 'owner', 'DONE', 0, 1, 1, 100000, 1700000000000, 1700000000000)",
+                params![fixture.bot_id],
+            )?;
+            conn.execute(
+                "INSERT INTO bot_deliverables (deliverable_id, run_id, bot_id, step_id, issuer, type, artifact_sha256, bytes, vault_ref, receipt_state, required, signoff_required, external_effect_ref, sealed_sha256, sealed_at) \
+                 VALUES ('deliv-mixed-sealed', 'bot-run-mixed', ?1, NULL, 'desk', 'af_run', ?2, 128, 'vault:mixed-1', 'SEALED', 1, 0, 'proj-p1:run-p1-sealed', ?3, 1700000500000)",
+                params![fixture.bot_id, ARTIFACT_SHA, SEALED_SHA],
+            )?;
+            Ok(())
+        })
+        .expect("seed sealed deliverable");
+
+    let server = ReadOnlyBriefMcpServer::start(fixture.bot_id.clone(), fixture.backend())
+        .await
+        .expect("start server");
+    server.open();
+
+    let defs = readonly_brief_tool_definitions();
+    let brief_schema = &defs
+        .iter()
+        .find(|d| d["name"] == TOOL_GET_PROJECT_BRIEF)
+        .expect("brief schema")["outputSchema"];
+    let runs_schema = &defs
+        .iter()
+        .find(|d| d["name"] == TOOL_GET_AF_RUNS)
+        .expect("runs schema")["outputSchema"];
+
+    let brief_resp = rpc_call(
+        &server,
+        1,
+        "tools/call",
+        json!({
+            "name": TOOL_GET_PROJECT_BRIEF,
+            "arguments": { "projectId": fixture.p1_id }
+        }),
+    )
+    .await;
+    let brief_sc = &brief_resp["result"]["structuredContent"];
+    validate_json_schema(brief_schema, brief_sc, "mixed_brief").expect("brief schema valid");
+    assert_eq!(brief_sc["derived"]["verifiedDoneRuns"], json!(1));
+    assert_eq!(brief_sc["derived"]["unverifiedRuns"], json!(1));
+    assert_eq!(brief_sc["derived"]["inProgressRuns"], json!(1));
+
+    let runs_resp = rpc_call(
+        &server,
+        2,
+        "tools/call",
+        json!({
+            "name": TOOL_GET_AF_RUNS,
+            "arguments": { "projectId": fixture.p1_id }
+        }),
+    )
+    .await;
+    let runs_sc = &runs_resp["result"]["structuredContent"];
+    validate_json_schema(runs_schema, runs_sc, "mixed_runs").expect("runs schema valid");
+    assert_eq!(runs_sc["verifiedDoneRuns"], json!(1));
+    assert_eq!(runs_sc["unverifiedRuns"], json!(1));
+    assert_eq!(runs_sc["inProgressRuns"], json!(1));
+
+    let runs = runs_sc["afCore"]["data"]["runs"].as_array().expect("runs");
+    assert_eq!(runs.len(), 3);
+    let by_id = |id: &str| {
+        runs.iter()
+            .find(|r| r["run"].as_str() == Some(id))
+            .unwrap_or_else(|| panic!("missing run {id}"))
+    };
+    assert_eq!(by_id("run-p1-sealed")["evidence"], "sealed_receipt");
+    assert_eq!(by_id("run-p1-sealed")["verified"], json!(true));
+    assert_eq!(
+        by_id("run-p1-unverified")["evidence"],
+        "board_only_unverified"
+    );
+    assert_eq!(by_id("run-p1-unverified")["verified"], json!(false));
+    assert_eq!(by_id("run-p1-active")["evidence"], "in_progress");
+    assert_eq!(by_id("run-p1-active")["verified"], json!(false));
+}
+
+#[tokio::test]
+async fn shared_turn_budget_enforces_six_call_cap_across_failover_passes_and_records_evidence() {
+    let fixture = FixtureEnv::setup("failover-budget", 0, None);
+    let budget = TurnReadOnlyCallBudget::default_budget();
+    let evidence_sink: TurnExecutionEvidenceSink =
+        Arc::new(std::sync::Mutex::new(TurnExecutionEvidence::for_turn(false)));
+
+    let pass1 = ReadOnlyBriefMcpServer::start_with_budget(
+        fixture.bot_id.clone(),
+        fixture.backend(),
+        ReadOnlyBriefMcpConfig::default(),
+        budget.clone(),
+    )
+    .await
+    .expect("start pass1");
+    pass1.open();
+    for idx in 1..=4u64 {
+        let resp = rpc_call(
+            &pass1,
+            idx,
+            "tools/call",
+            json!({
+                "name": TOOL_GET_QA_STATUS,
+                "arguments": { "projectId": fixture.p1_id }
+            }),
+        )
+        .await;
+        assert_eq!(resp["result"]["isError"], json!(false));
+    }
+    pass1.close_and_record_evidence(&evidence_sink);
+    assert_eq!(pass1.pass_audit_snapshot().len(), 4);
+    assert_eq!(
+        evidence_sink.lock().expect("lock").subtool_calls_server(),
+        4
+    );
+
+    let pass2 = ReadOnlyBriefMcpServer::start_with_budget(
+        fixture.bot_id.clone(),
+        fixture.backend(),
+        ReadOnlyBriefMcpConfig::default(),
+        budget.clone(),
+    )
+    .await
+    .expect("start pass2");
+    pass2.open();
+    for idx in 5..=6u64 {
+        let resp = rpc_call(
+            &pass2,
+            idx,
+            "tools/call",
+            json!({
+                "name": TOOL_LIST_INCOMPLETE_ITEMS,
+                "arguments": { "projectId": fixture.p1_id }
+            }),
+        )
+        .await;
+        assert_eq!(resp["result"]["isError"], json!(false));
+    }
+    let seventh = rpc_call(
+        &pass2,
+        7,
+        "tools/call",
+        json!({
+            "name": TOOL_GET_AF_RUNS,
+            "arguments": { "projectId": fixture.p1_id }
+        }),
+    )
+    .await;
+    let seventh_err = parse_error_payload(&seventh["result"]);
+    assert_eq!(seventh_err["code"], "call_cap_reached");
+    pass2.close_and_record_evidence(&evidence_sink);
+
+    assert_eq!(pass2.pass_audit_snapshot().len(), 3);
+    assert_eq!(budget.used_calls(), 6);
+    assert_eq!(budget.audit_snapshot().len(), 7);
+    let recorded = evidence_sink.lock().expect("lock").clone();
+    assert_eq!(recorded.subtool_calls_server(), 7);
+    assert_eq!(
+        recorded
+            .readonly_mcp_calls
+            .iter()
+            .filter(|r| r.outcome == "ok")
+            .count(),
+        6
+    );
+    assert_eq!(
+        recorded
+            .readonly_mcp_calls
+            .iter()
+            .filter(|r| r.outcome == "call_cap_reached")
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn shared_contract_snapshot_matches_live_rust_tools_and_output_schemas() {
+    let snapshot_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../experiments/pi-codemode-harness/fixtures/afdesk-ro-contract.json");
+    let raw = fs::read_to_string(&snapshot_path).expect("read shared contract snapshot");
+    let snapshot: Value = serde_json::from_str(&raw).expect("parse shared contract snapshot");
+
+    let live_defs = Value::Array(readonly_brief_tool_definitions());
+    assert_eq!(
+        snapshot["tools"], live_defs,
+        "TS contract snapshot tools must exactly match Rust readonly_brief_tool_definitions()"
+    );
+
+    let fixture = FixtureEnv::setup("contract-parity", 0, None);
+    let server = ReadOnlyBriefMcpServer::start(fixture.bot_id.clone(), fixture.backend())
+        .await
+        .expect("start server");
+    server.open();
+
+    let defs_by_name: BTreeMap<String, Value> = readonly_brief_tool_definitions()
+        .into_iter()
+        .map(|d| (d["name"].as_str().expect("name").to_string(), d))
+        .collect();
+
+    for (idx, tool_name) in READONLY_BRIEF_TOOLS.iter().enumerate() {
+        let out_schema = &defs_by_name[*tool_name]["outputSchema"];
+        let snapshot_fixture = &snapshot["fixtures"][*tool_name];
+        validate_json_schema(out_schema, snapshot_fixture, &format!("snapshot.{tool_name}"))
+            .expect("snapshot fixture conforms to Rust outputSchema");
+
+        let live_resp = rpc_call(
+            &server,
+            (idx + 1) as u64,
+            "tools/call",
+            json!({
+                "name": tool_name,
+                "arguments": { "projectId": fixture.p1_id }
+            }),
+        )
+        .await;
+        assert_eq!(live_resp["result"]["isError"], json!(false));
+        let live_sc = &live_resp["result"]["structuredContent"];
+        validate_json_schema(out_schema, live_sc, &format!("live.{tool_name}"))
+            .expect("live response conforms to Rust outputSchema");
+        assert_eq!(live_sc["schema"], snapshot_fixture["schema"]);
+        assert_eq!(live_sc["projectId"], snapshot_fixture["projectId"]);
+    }
 }
