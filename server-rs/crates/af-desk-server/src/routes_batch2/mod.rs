@@ -34,6 +34,7 @@ const MAX_ACTIVE_PAIR_CODES: usize = 64;
 
 pub const SCOPE_MOBILE_STANDARD: &str = "mobile:standard";
 pub const SCOPE_MOBILE_READONLY: &str = "mobile:readonly";
+pub const SCOPE_QA_NODE: &str = "qa:node";
 
 #[derive(Default)]
 pub struct DiagnosticsState {
@@ -46,6 +47,7 @@ struct PairCodeGrant {
     bound_host: String,
     environment_id: String,
     scope: String,
+    node_id: Option<String>,
     expires_at: Instant,
 }
 
@@ -53,6 +55,7 @@ struct MobileSessionRecord {
     token_digest: [u8; 32],
     scope: String,
     bound_host: String,
+    node_id: Option<String>,
     expires_at: Instant,
 }
 
@@ -63,6 +66,7 @@ pub struct IssuedPairCode {
     pub scope: String,
     pub bound_host: String,
     pub environment_id: String,
+    pub node_id: Option<String>,
 }
 
 pub struct PairExchangeInput {
@@ -73,6 +77,7 @@ pub struct PairExchangeInput {
     pub env: Option<String>,
     pub host: Option<String>,
     pub biometric_public_key: Option<String>,
+    pub node_id: Option<String>,
 }
 
 pub struct PairExchangeOutput {
@@ -84,12 +89,14 @@ pub struct PairExchangeOutput {
     pub host_id: String,
     pub server_version: &'static str,
     pub device_record: Value,
+    pub node_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PairExchangeError {
     InvalidCode,
     ScopeDenied,
+    NodeIdentityMismatch,
 }
 
 #[derive(Debug)]
@@ -103,6 +110,7 @@ pub struct VerifiedMobileSession {
     pub session_id: String,
     pub scope: String,
     pub bound_host: String,
+    pub node_id: Option<String>,
 }
 
 #[derive(Default)]
@@ -159,6 +167,16 @@ impl Batch2State {
         environment_id: String,
         scope: String,
     ) -> IssuedPairCode {
+        self.issue_pair_code_with_node(bound_host, environment_id, scope, None)
+    }
+
+    pub fn issue_pair_code_with_node(
+        &self,
+        bound_host: String,
+        environment_id: String,
+        scope: String,
+        node_id: Option<String>,
+    ) -> IssuedPairCode {
         let code = format!("afp_{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
         let code_digest = sha256_digest(code.as_bytes());
         let code_key = encode_hex(&code_digest);
@@ -167,6 +185,16 @@ impl Batch2State {
         let expires_utc = Utc::now() + chrono::Duration::seconds(PAIR_CODE_TTL.as_secs() as i64);
         let expires_at = expires_utc.to_rfc3339_opts(SecondsFormat::Millis, true);
         let expires_at_ms = expires_utc.timestamp_millis();
+        let bound_node_id = if scope == SCOPE_QA_NODE {
+            Some(
+                node_id
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| format!("qa-node-{}", new_uuid())),
+            )
+        } else {
+            None
+        };
 
         if let Ok(mut map) = self.pair_codes.lock() {
             map.retain(|_, grant| grant.expires_at > now);
@@ -187,6 +215,7 @@ impl Batch2State {
                     bound_host: bound_host.clone(),
                     environment_id: environment_id.clone(),
                     scope: scope.clone(),
+                    node_id: bound_node_id.clone(),
                     expires_at: expires_instant,
                 },
             );
@@ -199,6 +228,7 @@ impl Batch2State {
             scope,
             bound_host,
             environment_id,
+            node_id: bound_node_id,
         }
     }
 
@@ -236,13 +266,13 @@ impl Batch2State {
             return Err(PairExchangeTxError::Exchange(PairExchangeError::InvalidCode));
         }
         if let Some(ref req_scope) = input.requested_scope
-            && !is_valid_mobile_scope(req_scope)
+            && !is_valid_pair_scope(req_scope)
         {
             return Err(PairExchangeTxError::Exchange(PairExchangeError::ScopeDenied));
         }
         let candidate_digest = sha256_digest(trimmed_code.as_bytes());
         let now = Instant::now();
-        let (key, bound_host, environment_id, effective_scope) = {
+        let (key, bound_host, environment_id, effective_scope, bound_node_id) = {
             let Ok(mut map) = self.pair_codes.lock() else {
                 return Err(PairExchangeTxError::Exchange(PairExchangeError::InvalidCode));
             };
@@ -269,18 +299,46 @@ impl Batch2State {
             }
             let effective_scope = match input.requested_scope {
                 Some(ref req_scope) => {
-                    if grant.scope == SCOPE_MOBILE_READONLY && req_scope != SCOPE_MOBILE_READONLY {
-                        return Err(PairExchangeTxError::Exchange(PairExchangeError::ScopeDenied));
+                    if grant.scope == SCOPE_QA_NODE {
+                        if req_scope != SCOPE_QA_NODE {
+                            return Err(PairExchangeTxError::Exchange(
+                                PairExchangeError::ScopeDenied,
+                            ));
+                        }
+                    } else if req_scope == SCOPE_QA_NODE
+                        || (grant.scope == SCOPE_MOBILE_READONLY
+                            && req_scope != SCOPE_MOBILE_READONLY)
+                    {
+                        return Err(PairExchangeTxError::Exchange(
+                            PairExchangeError::ScopeDenied,
+                        ));
                     }
                     req_scope.clone()
                 }
                 None => grant.scope.clone(),
+            };
+            let bound_node_id = if effective_scope == SCOPE_QA_NODE {
+                let assigned = grant
+                    .node_id
+                    .clone()
+                    .unwrap_or_else(|| format!("qa-node-{}", new_uuid()));
+                if let Some(ref req_nid) = input.node_id
+                    && req_nid.trim() != assigned
+                {
+                    return Err(PairExchangeTxError::Exchange(
+                        PairExchangeError::NodeIdentityMismatch,
+                    ));
+                }
+                Some(assigned)
+            } else {
+                None
             };
             (
                 key,
                 grant.bound_host.clone(),
                 grant.environment_id.clone(),
                 effective_scope,
+                bound_node_id,
             )
         };
 
@@ -298,7 +356,7 @@ impl Batch2State {
         let bounded_biometric_key = input
             .biometric_public_key
             .filter(|k| k.len() <= 4096);
-        let device_record = json!({
+        let mut device_record = json!({
             "id": session_id,
             "tokenHash": token_hash_hex,
             "label": input.device_name,
@@ -311,6 +369,9 @@ impl Batch2State {
             "biometricKeyRegistered": bounded_biometric_key.is_some(),
             "biometricPublicKey": bounded_biometric_key,
         });
+        if let (Some(nid), Some(obj)) = (bound_node_id.as_ref(), device_record.as_object_mut()) {
+            obj.insert("nodeId".to_string(), json!(nid));
+        }
 
         persist(&device_record).map_err(PairExchangeTxError::Persist)?;
 
@@ -325,6 +386,7 @@ impl Batch2State {
                     token_digest,
                     scope: effective_scope.clone(),
                     bound_host: bound_host.clone(),
+                    node_id: bound_node_id.clone(),
                     expires_at: expires_instant,
                 },
             );
@@ -339,6 +401,7 @@ impl Batch2State {
             host_id: environment_id,
             server_version: env!("CARGO_PKG_VERSION"),
             device_record,
+            node_id: bound_node_id,
         })
     }
 
@@ -357,6 +420,7 @@ impl Batch2State {
                     session_id: id.clone(),
                     scope: record.scope.clone(),
                     bound_host: record.bound_host.clone(),
+                    node_id: record.node_id.clone(),
                 })
             } else {
                 None
@@ -498,11 +562,20 @@ impl Batch2State {
             let Some(scope) = item
                 .get("scope")
                 .and_then(Value::as_str)
-                .filter(|s| is_valid_mobile_scope(s))
+                .filter(|s| is_valid_pair_scope(s))
                 .map(ToString::to_string)
             else {
                 continue;
             };
+            let node_id = item
+                .get("nodeId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+            if scope == SCOPE_QA_NODE && node_id.is_none() {
+                continue;
+            }
             let bound_host = item
                 .get("boundHost")
                 .and_then(Value::as_str)
@@ -517,6 +590,7 @@ impl Batch2State {
                     token_digest,
                     scope,
                     bound_host,
+                    node_id,
                     expires_at: now_inst + rem,
                 },
             );
@@ -526,6 +600,13 @@ impl Batch2State {
 
 pub fn is_valid_mobile_scope(scope: &str) -> bool {
     matches!(scope, SCOPE_MOBILE_STANDARD | SCOPE_MOBILE_READONLY)
+}
+
+pub fn is_valid_pair_scope(scope: &str) -> bool {
+    matches!(
+        scope,
+        SCOPE_MOBILE_STANDARD | SCOPE_MOBILE_READONLY | SCOPE_QA_NODE
+    )
 }
 
 /// Version of the pairing verification code scheme returned as `verificationVersion`.
@@ -572,10 +653,10 @@ pub fn normalize_pair_host(host: &str) -> String {
 
 /// Maps any scope other than an exact `mobile:readonly` to `mobile:standard`.
 pub fn normalize_pair_scope(scope: &str) -> &'static str {
-    if scope == SCOPE_MOBILE_READONLY {
-        SCOPE_MOBILE_READONLY
-    } else {
-        SCOPE_MOBILE_STANDARD
+    match scope {
+        SCOPE_MOBILE_READONLY => SCOPE_MOBILE_READONLY,
+        SCOPE_QA_NODE => SCOPE_QA_NODE,
+        _ => SCOPE_MOBILE_STANDARD,
     }
 }
 

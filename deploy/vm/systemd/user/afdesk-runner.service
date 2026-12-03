@@ -1,7 +1,8 @@
 [Unit]
-Description=AgentFlow Desk Runner (isolated from server unit)
+Description=AgentFlow Desk Legacy Runner (conditional; pure-Rust af-desk-server embeds runner hub)
 ConditionUser=afdesk
 ConditionPathExists=/run/afdesk/start-ok
+ConditionPathExists=/opt/afdesk/app/apps/cli/dist/runner.js
 After=afdesk-root.service
 Wants=afdesk-root.service
 

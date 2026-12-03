@@ -125,12 +125,12 @@ Next steps (EV-3 / §7.4 quarantine -> adopt -> boot-hold -> resume):
 2. Verify read-only ledger integrity against baseline (cmp / sha256sum) before any write.
 3. Operator retires the original instance and revokes its GitHub token and Tailscale node.
 4. On the restored VM (as afdesk):
-   codeden host adopt --original-retired <original-instance-id>
+   af-desk-host host adopt --original-retired <original-instance-id>
    af hold --global --pause
-   af status --all --board   # verify global.hold == {mode: "pause", drained: true}
-   codeden host adopt --commit
+   af status --all --board
+   af-desk-host host adopt --commit
 5. Start/reboot into boot-hold, confirm 0 workers and old tokens/sessions rejected, then resume:
-   codeden host resume
+   af-desk-host host resume
 EOF
 }
 

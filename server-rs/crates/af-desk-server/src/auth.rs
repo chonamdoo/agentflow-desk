@@ -621,10 +621,15 @@ pub fn authorize_request_with_verifiers_and_mode(
                 .and_then(|verify| verify(bearer, &normalized_host))
         {
             if is_cds_denied_path(&parts.method, &decoded_path, &scope) {
+                let message = if scope == "qa:node" {
+                    "This endpoint is not permitted for a qa:node session."
+                } else {
+                    "This endpoint is not permitted for this mobile session."
+                };
                 return AuthDecision::Respond(json_error_opts(
                     StatusCode::FORBIDDEN,
                     "forbidden",
-                    "This endpoint is not permitted for this mobile session.",
+                    message,
                     raw_host_header,
                     skip_csp,
                 ));
@@ -899,6 +904,7 @@ fn has_install_token_credentials(parts: &Parts) -> bool {
 pub fn is_ssh_attach_denied_path(method: &Method, path: &str) -> bool {
     if matches_path_prefix(path, "/mcp")
         || matches_path_prefix(path, "/runner")
+        || matches_path_prefix(path, "/api/qa-node")
         || matches_path_prefix(path, "/api/shutdown")
         || matches_path_prefix(path, "/api/secrets")
         || matches_path_prefix(path, "/api/network/password")
@@ -912,6 +918,12 @@ pub fn is_ssh_attach_denied_path(method: &Method, path: &str) -> bool {
 }
 
 fn is_cds_denied_path(method: &Method, path: &str, scope: &str) -> bool {
+    let is_read = *method == Method::GET || *method == Method::HEAD;
+    if scope == "qa:node" {
+        let allowed =
+            matches_path_prefix(path, "/api/qa-node") || (is_read && path == "/api/health");
+        return !allowed;
+    }
     if matches_path_prefix(path, "/api/qa-node")
         || matches_path_prefix(path, "/api/network")
         || matches_path_prefix(path, "/api/secrets")
@@ -924,7 +936,6 @@ fn is_cds_denied_path(method: &Method, path: &str, scope: &str) -> bool {
     {
         return true;
     }
-    let is_read = *method == Method::GET || *method == Method::HEAD;
     if !is_read && matches_path_prefix(path, "/api/qa-evidence") {
         return true;
     }
@@ -1561,6 +1572,39 @@ mod cds_denied_path_tests {
         for scope in ["mobile:standard", "mobile:readonly"] {
             assert!(is_cds_denied_path(&Method::POST, "/api/bots/backups", scope));
             assert!(is_cds_denied_path(&Method::GET, "/api/bots/backups", scope));
+        }
+    }
+
+    #[test]
+    fn qa_node_scope_is_strictly_restricted_to_qa_node_and_health() {
+        assert!(!is_cds_denied_path(&Method::GET, "/api/health", "qa:node"));
+        assert!(!is_cds_denied_path(&Method::HEAD, "/api/health", "qa:node"));
+        assert!(is_cds_denied_path(&Method::POST, "/api/health", "qa:node"));
+        assert!(!is_cds_denied_path(
+            &Method::POST,
+            "/api/qa-node/claim",
+            "qa:node"
+        ));
+        assert!(!is_cds_denied_path(
+            &Method::PUT,
+            "/api/qa-node/jobs/r1/android/1/artifacts/shot.png",
+            "qa:node"
+        ));
+        for (method, path) in [
+            (Method::GET, "/api/projects"),
+            (Method::POST, "/api/af/start"),
+            (Method::GET, "/api/qa/requests"),
+            (Method::POST, "/api/qa/requests/r1/approve"),
+            (Method::POST, "/api/auth/ws-ticket"),
+            (Method::GET, "/ws"),
+            (Method::GET, "/api/bots"),
+            (Method::GET, "/api/snapshot"),
+            (Method::GET, "/api/network"),
+        ] {
+            assert!(
+                is_cds_denied_path(&method, path, "qa:node"),
+                "expected {method} {path} denied for qa:node"
+            );
         }
     }
 }

@@ -453,34 +453,74 @@ fn resolve_active_node_on_conn(
     node_id: Option<&str>,
     session_id: Option<&str>,
 ) -> Result<(String, Vec<String>, Vec<String>), DbError> {
-    let row: Option<(String, String, String, String)> = if let Some(nid) = node_id {
-        conn.query_row(
-            "SELECT node_id, state, platforms_json, project_ids_json
-             FROM qa_nodes WHERE node_id = ?1 LIMIT 1",
-            [nid],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-        )
-        .optional()?
-    } else if let Some(sid) = session_id {
-        conn.query_row(
-            "SELECT node_id, state, platforms_json, project_ids_json
-             FROM qa_nodes WHERE session_id = ?1 LIMIT 1",
-            [sid],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-        )
-        .optional()?
-    } else {
-        conn.query_row(
-            "SELECT node_id, state, platforms_json, project_ids_json
-             FROM qa_nodes WHERE state = 'active'
-             ORDER BY COALESCE(last_seen_mono_ms, 0) DESC, updated_at DESC LIMIT 1",
-            [],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-        )
-        .optional()?
+    let row: Option<(String, String, String, String, String)> = match (node_id, session_id) {
+        (Some(nid), Some(sid)) => {
+            let by_sess: Option<(String, String, String, String, String)> = conn
+                .query_row(
+                    "SELECT node_id, session_id, state, platforms_json, project_ids_json
+                     FROM qa_nodes WHERE session_id = ?1 LIMIT 1",
+                    [sid],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                )
+                .optional()?;
+            if let Some(found) = by_sess {
+                if found.0 != nid {
+                    return Err(DbError::Forbidden {
+                        code: "qa_node_identity_mismatch",
+                        message: "QA nodeId does not match authenticated session".to_string(),
+                    });
+                }
+                Some(found)
+            } else {
+                let by_node: Option<(String, String, String, String, String)> = conn
+                    .query_row(
+                        "SELECT node_id, session_id, state, platforms_json, project_ids_json
+                         FROM qa_nodes WHERE node_id = ?1 LIMIT 1",
+                        [nid],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                    )
+                    .optional()?;
+                if let Some(found) = by_node {
+                    if found.1 != sid {
+                        return Err(DbError::Forbidden {
+                            code: "qa_node_identity_mismatch",
+                            message: "QA sessionId does not match registered node".to_string(),
+                        });
+                    }
+                    Some(found)
+                } else {
+                    None
+                }
+            }
+        }
+        (Some(nid), None) => conn
+            .query_row(
+                "SELECT node_id, session_id, state, platforms_json, project_ids_json
+                 FROM qa_nodes WHERE node_id = ?1 LIMIT 1",
+                [nid],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .optional()?,
+        (None, Some(sid)) => conn
+            .query_row(
+                "SELECT node_id, session_id, state, platforms_json, project_ids_json
+                 FROM qa_nodes WHERE session_id = ?1 LIMIT 1",
+                [sid],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .optional()?,
+        (None, None) => conn
+            .query_row(
+                "SELECT node_id, session_id, state, platforms_json, project_ids_json
+                 FROM qa_nodes WHERE state = 'active'
+                 ORDER BY COALESCE(last_seen_mono_ms, 0) DESC, updated_at DESC LIMIT 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .optional()?,
     };
 
-    let Some((found_id, state, plats_raw, proj_raw)) = row else {
+    let Some((found_id, _, state, plats_raw, proj_raw)) = row else {
         return Err(DbError::Forbidden {
             code: "qa_node_unauthorized",
             message: "QA node is not registered".to_string(),
@@ -1070,14 +1110,48 @@ impl DeskDb {
 
         self.with_conn(|conn| {
             let node_id = with_write_tx(conn, |tx| {
-                let existing_by_sess: Option<String> = tx
+                let existing_by_sess: Option<(String, String)> = tx
                     .query_row(
-                        "SELECT node_id FROM qa_nodes WHERE session_id = ?1 LIMIT 1",
+                        "SELECT node_id, state FROM qa_nodes WHERE session_id = ?1 LIMIT 1",
                         [&session_id],
-                        |r| r.get(0),
+                        |r| Ok((r.get(0)?, r.get(1)?)),
                     )
                     .optional()?;
+                if let Some((ref existing_nid, ref existing_state)) = existing_by_sess {
+                    if existing_state == "revoked" {
+                        return Err(DbError::Forbidden {
+                            code: "qa_node_revoked",
+                            message: "QA node session is revoked".to_string(),
+                        });
+                    }
+                    if let Some(ref req_nid) = requested_node_id
+                        && req_nid != existing_nid
+                    {
+                        return Err(DbError::Forbidden {
+                            code: "qa_node_identity_mismatch",
+                            message: "QA nodeId does not match authenticated session".to_string(),
+                        });
+                    }
+                }
+                if let Some(ref req_nid) = requested_node_id {
+                    let owner_sess: Option<String> = tx
+                        .query_row(
+                            "SELECT session_id FROM qa_nodes WHERE node_id = ?1 LIMIT 1",
+                            [req_nid],
+                            |r| r.get(0),
+                        )
+                        .optional()?;
+                    if let Some(ref existing_sid) = owner_sess
+                        && existing_sid != &session_id
+                    {
+                        return Err(DbError::Forbidden {
+                            code: "qa_node_identity_mismatch",
+                            message: "QA nodeId is already bound to another session".to_string(),
+                        });
+                    }
+                }
                 let node_id = existing_by_sess
+                    .map(|(nid, _)| nid)
                     .or(requested_node_id)
                     .unwrap_or_else(|| format!("qa-node-{}", new_uuid()));
                 tx.execute(
@@ -1970,6 +2044,237 @@ impl DeskDb {
                 Ok((rid, plat, att))
             })?;
             get_qa_attempt_on_conn(conn, &rid, &plat, att)
+        })
+    }
+
+    pub fn revoke_qa_node_by_session_id(&self, session_id: &str) -> Result<usize, DbError> {
+        let now = now_iso();
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                let updated = tx.execute(
+                    "UPDATE qa_nodes SET state = 'revoked', updated_at = ?1
+                     WHERE session_id = ?2 AND state != 'revoked'",
+                    params![now, session_id],
+                )?;
+                Ok(updated)
+            })
+        })
+    }
+
+    pub fn revoke_all_qa_nodes(&self) -> Result<usize, DbError> {
+        let now = now_iso();
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                let updated = tx.execute(
+                    "UPDATE qa_nodes SET state = 'revoked', updated_at = ?1
+                     WHERE state != 'revoked'",
+                    params![now],
+                )?;
+                Ok(updated)
+            })
+        })
+    }
+
+    pub fn verify_qa_node_session_active(
+        &self,
+        node_id: &str,
+        session_id: &str,
+    ) -> Result<(), DbError> {
+        self.with_conn(|conn| {
+            let row: Option<(String, String)> = conn
+                .query_row(
+                    "SELECT node_id, state FROM qa_nodes WHERE session_id = ?1 LIMIT 1",
+                    [session_id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            if let Some((found_nid, state)) = row {
+                if found_nid != node_id {
+                    return Err(DbError::Forbidden {
+                        code: "qa_node_identity_mismatch",
+                        message: "QA nodeId does not match authenticated session".to_string(),
+                    });
+                }
+                if state != "active" {
+                    return Err(DbError::Forbidden {
+                        code: "qa_node_revoked",
+                        message: "QA node is revoked".to_string(),
+                    });
+                }
+            }
+            Ok(())
+        })
+    }
+
+    pub fn verify_qa_node_owns_attempt(
+        &self,
+        request_id: &str,
+        platform: &str,
+        attempt: i64,
+        node_id: &str,
+        session_id: &str,
+    ) -> Result<(), DbError> {
+        validate_qa_platform(platform)?;
+        validate_qa_attempt_number(attempt)?;
+        self.with_conn(|conn| {
+            let _ = resolve_active_node_on_conn(conn, Some(node_id), Some(session_id))?;
+            let owner_on_attempt: Option<Option<String>> = conn
+                .query_row(
+                    "SELECT leased_by_node_id FROM qa_attempts
+                     WHERE request_id = ?1 AND platform = ?2 AND attempt = ?3 LIMIT 1",
+                    params![request_id, platform, attempt],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let Some(leased_by) = owner_on_attempt else {
+                return Err(DbError::NotFound {
+                    code: "qa_attempt_not_found",
+                    message: "No matching QA attempt".to_string(),
+                });
+            };
+            if leased_by.as_deref() == Some(node_id) {
+                return Ok(());
+            }
+            let leased_ever: Option<i64> = conn
+                .query_row(
+                    "SELECT 1 FROM qa_job_leases
+                     WHERE request_id = ?1 AND platform = ?2 AND attempt = ?3 AND node_id = ?4 LIMIT 1",
+                    params![request_id, platform, attempt, node_id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if leased_ever.is_some() {
+                return Ok(());
+            }
+            Err(DbError::Forbidden {
+                code: "lease_owner_mismatch",
+                message: "QA attempt is not owned by this QA node".to_string(),
+            })
+        })
+    }
+
+    pub fn get_qa_artifact_meta(
+        &self,
+        request_id: &str,
+        platform: &str,
+        attempt: i64,
+        artifact_id: &str,
+    ) -> Result<Option<(String, String, i64)>, DbError> {
+        self.with_conn(|conn| {
+            conn.query_row(
+                "SELECT relative_path, sha256, bytes FROM qa_artifacts
+                 WHERE request_id = ?1 AND platform = ?2 AND attempt = ?3 AND artifact_id = ?4 LIMIT 1",
+                params![request_id, platform, attempt, artifact_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()
+            .map_err(DbError::from)
+        })
+    }
+
+    pub fn qa_artifact_bytes_totals(&self, request_id: &str) -> Result<(u64, u64), DbError> {
+        self.with_conn(|conn| {
+            let run_bytes: i64 = conn.query_row(
+                "SELECT COALESCE(SUM(bytes), 0) FROM qa_artifacts WHERE request_id = ?1",
+                [request_id],
+                |r| r.get(0),
+            )?;
+            let total_bytes: i64 = conn.query_row(
+                "SELECT COALESCE(SUM(bytes), 0) FROM qa_artifacts",
+                [],
+                |r| r.get(0),
+            )?;
+            Ok((
+                u64::try_from(run_bytes).unwrap_or(0),
+                u64::try_from(total_bytes).unwrap_or(0),
+            ))
+        })
+    }
+
+    pub fn record_qa_artifact_idempotent(
+        &self,
+        input: crate::write::QaArtifactInput<'_>,
+    ) -> Result<Value, DbError> {
+        let now = now_iso();
+        let rid = input.request_id.to_string();
+        let plat = input.platform.to_string();
+        let aid = input.artifact_id.to_string();
+        let rel = input.rel_path.to_string();
+        let sha = input.sha256.to_ascii_lowercase();
+        let attempt = input.attempt;
+        let bytes = input.bytes;
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                let existing: Option<(String, String, i64)> = tx
+                    .query_row(
+                        "SELECT relative_path, sha256, bytes FROM qa_artifacts
+                         WHERE request_id = ?1 AND platform = ?2 AND attempt = ?3 AND artifact_id = ?4
+                         LIMIT 1",
+                        params![rid, plat, attempt, aid],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    )
+                    .optional()?;
+                if let Some((prev_rel, prev_sha, prev_bytes)) = existing {
+                    if prev_sha.eq_ignore_ascii_case(&sha) && prev_bytes == bytes {
+                        return Ok(json!({
+                            "requestId": rid,
+                            "platform": plat,
+                            "attempt": attempt,
+                            "artifactId": aid,
+                            "relativePath": prev_rel,
+                            "sha256": prev_sha.to_ascii_lowercase(),
+                            "bytes": prev_bytes,
+                            "idempotent": true,
+                        }));
+                    }
+                    return Err(DbError::Conflict {
+                        code: "artifact_conflict",
+                        message: "QA artifact already exists with a different digest".to_string(),
+                    });
+                }
+                let by_rel: Option<(String, i64)> = tx
+                    .query_row(
+                        "SELECT sha256, bytes FROM qa_artifacts
+                         WHERE request_id = ?1 AND relative_path = ?2 LIMIT 1",
+                        params![rid, rel],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .optional()?;
+                if let Some((prev_sha, prev_bytes)) = by_rel {
+                    if prev_sha.eq_ignore_ascii_case(&sha) && prev_bytes == bytes {
+                        return Ok(json!({
+                            "requestId": rid,
+                            "platform": plat,
+                            "attempt": attempt,
+                            "artifactId": aid,
+                            "relativePath": rel,
+                            "sha256": prev_sha.to_ascii_lowercase(),
+                            "bytes": prev_bytes,
+                            "idempotent": true,
+                        }));
+                    }
+                    return Err(DbError::Conflict {
+                        code: "artifact_conflict",
+                        message: "QA artifact path already exists with a different digest"
+                            .to_string(),
+                    });
+                }
+                tx.execute(
+                    "INSERT INTO qa_artifacts (
+                        request_id, platform, attempt, artifact_id, kind, relative_path, sha256, bytes, created_at
+                    ) VALUES (?1, ?2, ?3, ?4, 'evidence', ?5, ?6, ?7, ?8)",
+                    params![rid, plat, attempt, aid, rel, sha, bytes, now],
+                )?;
+                Ok(json!({
+                    "requestId": rid,
+                    "platform": plat,
+                    "attempt": attempt,
+                    "artifactId": aid,
+                    "relativePath": rel,
+                    "sha256": sha,
+                    "bytes": bytes,
+                }))
+            })
         })
     }
 }

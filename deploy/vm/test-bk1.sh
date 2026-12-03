@@ -289,9 +289,12 @@ fi
 DRILL_DOC="$SCRIPT_DIR/RESTORE-DRILL.md"
 if [ -f "$DRILL_DOC" ] && \
    grep -q 'quarantine' "$DRILL_DOC" && \
-   grep -q 'codeden host adopt --original-retired' "$DRILL_DOC" && \
+   grep -q 'af-desk-host host adopt --original-retired' "$DRILL_DOC" && \
    grep -q 'af hold --global --pause' "$DRILL_DOC" && \
-   grep -q 'codeden host adopt --commit' "$DRILL_DOC" && \
+   grep -q 'af-desk-host host adopt --commit' "$DRILL_DOC" && \
+   grep -q 'af-desk-host host resume' "$DRILL_DOC" && \
+   ! grep -q 'codeden host ' "$DRILL_DOC" && \
+   ! grep -q 'codeden host ' "$SCRIPT_DIR/restore-volume.sh" && \
    grep -q 'boot-hold' "$DRILL_DOC" && \
    grep -q 'ENOSPC' "$DRILL_DOC" && \
    grep -q 'cmp' "$DRILL_DOC"; then

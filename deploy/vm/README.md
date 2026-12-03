@@ -48,7 +48,7 @@ bash deploy/vm/test-static.sh
 | `boot-hold` | Present | `rw` | Started (reduced startup path) | Boot default on valid binding; `sudo -n /usr/local/sbin/afdesk-hostctl resume` transitions to `normal`. |
 | `normal` | Present | `rw` | Started (full path) | After operator resume. |
 | `quarantine` | Absent | `ro` | Blocked (`ConditionPathExists`) | Missing/unreadable binding, empty `lsblk SERIAL`, or binding mismatch. Runs `tailscale serve reset`. |
-| `adopting` | Absent | `rw` | Blocked | `adopt-begin --original-retired <id>` -> `af hold --global --pause` -> `codeden host adopt --commit` (`adopt-commit` writes new binding and enters `boot-hold`, never `normal`). |
+| `adopting` | Absent | `rw` | Blocked | `adopt-begin --original-retired <id>` -> `af hold --global --pause` -> `af-desk-host host adopt --commit` (`adopt-commit` writes new binding and enters `boot-hold`, never `normal`). |
 
 `/etc/sudoers.d/afdesk-hostctl` grants `afdesk` passwordless sudo **only** for `/usr/local/sbin/afdesk-hostctl` (`status`, `resume`, `adopt-begin`, `adopt-commit`) with `env_reset` and `!env_keep`.
 
@@ -57,8 +57,8 @@ bash deploy/vm/test-static.sh
 - System unit: `afdesk-boot-guard.service` + drop-in `user@<uid>.service.d/afdesk-boot-guard.conf`.
 - User units (under `afdesk`'s lingering user manager, all gated by `ConditionPathExists=/run/afdesk/start-ok` and `UMask=0022`):
   - `afdesk-root.service` (installed by `af scope init --delegate` into `~/.config/systemd/user/`)
-  - `afdesk-runner.service` (separate unit from server; no `CODEDEN_GIT_CREDENTIAL_FILE`)
-  - `afdesk-server.service` (`AFDESK_HEADLESS_HOST=1`, `AFDESK_TAILSCALE_MOBILE=1`, `CODEDEN_GIT_CREDENTIAL_FILE=/etc/afdesk/git-credential`)
+  - `afdesk-runner.service` (conditional legacy unit skipped when `/opt/afdesk/app/apps/cli/dist/runner.js` is absent; pure-Rust `af-desk-server` embeds the runner hub; no `CODEDEN_GIT_CREDENTIAL_FILE`)
+  - `afdesk-server.service` (`/usr/local/bin/af-desk-server --port 4317 --home /home/afdesk/.agentflow-desk --headless-host --host-mode-file /run/afdesk/mode --attach-port 4327`, `AFDESK_HEADLESS_HOST=1`, `AFDESK_TAILSCALE_MOBILE=1`, `CODEDEN_GIT_CREDENTIAL_FILE=/etc/afdesk/git-credential`)
   - `afdesk-reconcile-all.timer` (`OnBootSec=30s`, `OnUnitActiveSec=10s`, `AccuracySec=1s`) + `afdesk-reconcile-all.service` (`af reconcile --all --timeout 5`)
 
 **Unit update safety rule:** Never reload or replace systemd units (`daemon-reload`, user manager restart, or `afdesk-root.service` restart) while unfinished runs exist. Check `af status --all --board` and wait until active runs == 0 before applying unit changes, because restarting `afdesk-root.service` terminates all worker cgroups (`KillMode=control-group`).
@@ -66,7 +66,7 @@ bash deploy/vm/test-static.sh
 ## SSH Keys & Firewall (§3.3, §3.6)
 
 - `/etc/ssh/sshd_config.d/99-afdesk.conf` enforces `AuthorizedKeysFile /etc/ssh/authorized_keys.d/%u` for `afdesk` (ignoring `/home/afdesk/.ssh/authorized_keys`), disables password/keyboard-interactive/root auth, and disables `AcceptEnv`.
-- Populate `/etc/ssh/authorized_keys.d/afdesk` (`root:root 0644`) from `ssh/authorized_keys.template` with separate desktop-attach (`restrict,port-forwarding,permitopen="127.0.0.1:4327",command="/usr/local/bin/codeden session issue --scope desktop:attach --json"`) and operator CLI keys.
+- Populate `/etc/ssh/authorized_keys.d/afdesk` (`root:root 0644`) from `ssh/authorized_keys.template` with separate desktop-attach (`restrict,port-forwarding,permitopen="127.0.0.1:4327",command="/usr/local/bin/af-desk-host session issue --scope desktop:attach --json"`) and operator CLI keys.
 - `firewall/nftables-afdesk.conf` drops all inbound traffic except `lo`, `established,related`, `tailscale0` TCP 22/443, and WireGuard UDP 41641. EC2 Security Group must have **0 inbound rules**.
 - Apply `tailnet-acl.hujson` in Tailscale Admin Console: owner -> `tag:afdesk-vm:22,443`, `tag:qa-node` -> `tag:afdesk-vm:443` only, `tag:afdesk-vm` -> none.
 

@@ -73,7 +73,7 @@ Take a point-in-time encrypted snapshot of the `/data` volume, record the snapsh
    - Record evidence that the revoked GitHub token returns HTTP `401`.
 2. **Enter `adopting` mode** on the restored VM (as `afdesk`):
    ```bash
-   codeden host adopt --original-retired <original-instance-id>
+   af-desk-host host adopt --original-retired <original-instance-id>
    ```
    Confirm `/run/afdesk/mode` == `adopting`, `/run/afdesk/start-ok` is absent, `/data` is `rw`, and server/runner/timer remain stopped.
 3. **Place global hold** (human-only verb):
@@ -82,11 +82,11 @@ Take a point-in-time encrypted snapshot of the `/data` volume, record the snapsh
    af status --all --board   # confirm global.hold == {"mode": "pause", "drained": true}
    ```
 4. **ENOSPC fault injection & idempotent retry:**
-   - Fill free space on `/data` (or inject staging ENOSPC) and run `codeden host adopt --commit`.
+   - Fill free space on `/data` (or inject staging ENOSPC) and run `af-desk-host host adopt --commit`.
    - Confirm command fails non-zero, mode stays `adopting`, and original `agentflow.db` is untouched (atomic staging rename did not corrupt DB).
    - Free space and re-run:
      ```bash
-     codeden host adopt --commit
+     af-desk-host host adopt --commit
      ```
    - Confirm `adopt` completes idempotently:
      - Unfinished QA attempts -> `unknown`, pending QA approvals voided, leases cleared.
@@ -99,7 +99,7 @@ Take a point-in-time encrypted snapshot of the `/data` volume, record the snapsh
    - Record how the post-snapshot PR (present on GitHub, absent in the restored ledger) appears in `af status --all --board`.
 6. **Human resume to `normal`:**
    ```bash
-   codeden host resume
+   af-desk-host host resume
    ```
    Confirm server restarts into `normal` mode.
 

@@ -30,8 +30,9 @@ use crate::routes_batch1::system_fs::{
 use crate::routes_batch1::{db_error_response, parse_query_map, resolve_contained_path, run_db};
 use crate::routes_batch2::{
     Batch2Context, IssuedPairCode, PAIR_VERIFICATION_VERSION, PairExchangeError, PairExchangeInput,
-    PairExchangeTxError, SCOPE_MOBILE_STANDARD, hosts_match, is_loopback_bound_host,
-    is_valid_mobile_scope, pair_verification_code, parse_json_body, parse_json_body_or_empty_obj,
+    PairExchangeTxError, SCOPE_MOBILE_STANDARD, SCOPE_QA_NODE, hosts_match,
+    is_loopback_bound_host, is_valid_pair_scope, pair_verification_code, parse_json_body,
+    parse_json_body_or_empty_obj,
 };
 use crate::routes_wave0::{json_error_opts, json_response_opts};
 use crate::static_web::resolve_environment_id;
@@ -204,6 +205,7 @@ pub async fn handle(
         if let Some(ssh_attach) = ctx.ssh_attach {
             ssh_attach.revoke_all_sessions();
         }
+        let _ = run_db(ctx.db, |db| db.revoke_all_qa_nodes()).await;
         return Some(json_response_opts(
             StatusCode::OK,
             &json!({ "ok": true }),
@@ -215,7 +217,7 @@ pub async fn handle(
     if let Some(did) = path.strip_prefix("/network/devices/")
         && *method == Method::DELETE
     {
-        return Some(revoke_single_device(did, ctx));
+        return Some(revoke_single_device(did, ctx).await);
     }
 
     if path == "/auth/status" && *method == Method::GET {
@@ -289,7 +291,7 @@ pub async fn handle(
     if let Some(did) = path.strip_prefix("/mobile/devices/")
         && *method == Method::DELETE
     {
-        return Some(revoke_single_device(did, ctx));
+        return Some(revoke_single_device(did, ctx).await);
     }
     if path == "/mobile/biometric-key" && matches!(*method, Method::POST | Method::DELETE) {
         return Some(handle_mobile_biometric_key(method, ctx));
@@ -2172,6 +2174,9 @@ fn pair_issuance_body(base_url: &str, issued: &IssuedPairCode, extra: Value) -> 
     body.insert("scope".to_string(), json!(issued.scope));
     body.insert("expiresAt".to_string(), json!(issued.expires_at));
     body.insert("environmentId".to_string(), json!(issued.environment_id));
+    if let Some(ref nid) = issued.node_id {
+        body.insert("nodeId".to_string(), json!(nid));
+    }
     if let Value::Object(fields) = extra {
         body.extend(fields);
     }
@@ -2214,16 +2219,45 @@ fn parse_scope_str(
     ctx: &Batch2Context<'_>,
 ) -> Result<String, Box<Response<Full<Bytes>>>> {
     match scope_opt {
-        Some(s) if is_valid_mobile_scope(&s) => Ok(s),
+        Some(s) if is_valid_pair_scope(&s) => Ok(s),
         Some(_) => Err(Box::new(json_error_opts(
             StatusCode::BAD_REQUEST,
             "invalid_scope",
-            "Scope must be mobile:standard or mobile:readonly",
+            "Scope must be mobile:standard, mobile:readonly, or qa:node",
             ctx.csp_host,
             ctx.skip_csp,
         ))),
         None => Ok(SCOPE_MOBILE_STANDARD.to_string()),
     }
+}
+
+fn parse_optional_node_id(
+    raw_opt: Option<String>,
+    ctx: &Batch2Context<'_>,
+) -> Result<Option<String>, Box<Response<Full<Bytes>>>> {
+    let Some(raw) = raw_opt else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.len() > 128
+        || trimmed == "."
+        || trimmed == ".."
+        || !trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    {
+        return Err(Box::new(json_error_opts(
+            StatusCode::BAD_REQUEST,
+            "invalid_node_id",
+            "QA nodeId contains invalid characters.",
+            ctx.csp_host,
+            ctx.skip_csp,
+        )));
+    }
+    Ok(Some(trimmed.to_string()))
 }
 
 async fn handle_tailscale_status(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
@@ -2377,6 +2411,14 @@ async fn handle_tailscale_pair(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>>
         Ok(s) => s,
         Err(resp) => return *resp,
     };
+    let node_id_opt = body
+        .get("nodeId")
+        .and_then(Value::as_str)
+        .map(ToString::to_string);
+    let node_id = match parse_optional_node_id(node_id_opt, ctx) {
+        Ok(n) => n,
+        Err(resp) => return *resp,
+    };
 
     let Some(snap) = manager.verified_active_snapshot().await else {
         if manager.last_error_code().as_deref() == Some("tailscale_funnel_enabled") {
@@ -2392,9 +2434,12 @@ async fn handle_tailscale_pair(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>>
     };
 
     let env_id = resolve_environment_id(Some(ctx.data_dir), "");
-    let issued = ctx
-        .state
-        .issue_pair_code(snap.host.clone(), env_id.clone(), scope.clone());
+    let issued = ctx.state.issue_pair_code_with_node(
+        snap.host.clone(),
+        env_id.clone(),
+        scope.clone(),
+        node_id,
+    );
     let pair_id = af_desk_db::write::new_uuid();
 
     let Ok(qr_uri) = build_afdesk_qr_uri(&snap.base_url, &issued.code, &env_id, &scope) else {
@@ -2423,6 +2468,7 @@ async fn handle_tailscale_pair(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>>
 
 struct MobilePairRequest {
     scope: Option<String>,
+    node_id: Option<String>,
     allow_loopback: bool,
 }
 
@@ -2439,6 +2485,10 @@ fn parse_mobile_pair_request(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(ToString::to_string),
+            node_id: body
+                .get("nodeId")
+                .and_then(Value::as_str)
+                .map(ToString::to_string),
             allow_loopback: body.get("allowLoopback").and_then(Value::as_bool) == Some(true),
         });
     }
@@ -2448,6 +2498,7 @@ fn parse_mobile_pair_request(
             .get("scope")
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty()),
+        node_id: query.get("nodeId").cloned(),
         allow_loopback: query
             .get("allowLoopback")
             .is_some_and(|v| v.trim() == "true"),
@@ -2485,13 +2536,19 @@ async fn handle_mobile_pair(method: &Method, ctx: &Batch2Context<'_>) -> Option<
         Ok(s) => s,
         Err(resp) => return Some(*resp),
     };
+    let node_id = match parse_optional_node_id(request.node_id, ctx) {
+        Ok(n) => n,
+        Err(resp) => return Some(*resp),
+    };
 
     let env_id = resolve_environment_id(Some(ctx.data_dir), "");
     let local_base_url = format!("http://127.0.0.1:{}", ctx.port);
 
     if let Some(manager) = ctx.tailscale_serve {
         if let Some(snap) = manager.verified_active_snapshot().await {
-            let issued = ctx.state.issue_pair_code(snap.host, env_id, scope);
+            let issued = ctx
+                .state
+                .issue_pair_code_with_node(snap.host, env_id, scope, node_id);
             return Some(pair_issuance_response(
                 &snap.base_url,
                 &issued,
@@ -2522,7 +2579,9 @@ async fn handle_mobile_pair(method: &Method, ctx: &Batch2Context<'_>) -> Option<
         None => None,
     };
     let bound_host = format!("127.0.0.1:{}", ctx.port);
-    let issued = ctx.state.issue_pair_code(bound_host, env_id, scope);
+    let issued = ctx
+        .state
+        .issue_pair_code_with_node(bound_host, env_id, scope, node_id);
 
     Some(pair_issuance_response(
         &local_base_url,
@@ -2807,16 +2866,25 @@ async fn handle_pair_exchange(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> 
         .filter(|s| !s.is_empty())
         .map(ToString::to_string);
     if let Some(ref scope) = requested_scope
-        && !is_valid_mobile_scope(scope)
+        && !is_valid_pair_scope(scope)
     {
         return json_error_opts(
             StatusCode::BAD_REQUEST,
             "invalid_scope",
-            "Scope must be mobile:standard or mobile:readonly",
+            "Scope must be mobile:standard, mobile:readonly, or qa:node",
             ctx.csp_host,
             ctx.skip_csp,
         );
     }
+    let requested_node_id = match parse_optional_node_id(
+        body.get("nodeId")
+            .and_then(Value::as_str)
+            .map(ToString::to_string),
+        ctx,
+    ) {
+        Ok(nid) => nid,
+        Err(resp) => return *resp,
+    };
 
     let device_id = body
         .get("deviceId")
@@ -2986,6 +3054,9 @@ async fn handle_pair_exchange(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> 
 
     let device_id_for_persist = device_id.clone();
     let host_id_for_persist = effective_host_id.clone();
+    let label_for_qa_node = device_name.clone();
+    let qa_platforms = body.get("platforms").cloned();
+    let qa_project_ids = body.get("projectIds").cloned();
     let output = match ctx.state.exchange_pair_code_with_persist(
         PairExchangeInput {
             code,
@@ -2995,6 +3066,7 @@ async fn handle_pair_exchange(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> 
             env,
             host,
             biometric_public_key,
+            node_id: requested_node_id,
         },
         |device_record| {
             let mut net = read_network_json_for_update(ctx.data_dir, ctx.port)?;
@@ -3035,6 +3107,15 @@ async fn handle_pair_exchange(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> 
                 ctx.skip_csp,
             );
         }
+        Err(PairExchangeTxError::Exchange(PairExchangeError::NodeIdentityMismatch)) => {
+            return json_error_opts(
+                StatusCode::FORBIDDEN,
+                "qa_node_identity_mismatch",
+                "Requested nodeId does not match pairing grant.",
+                ctx.csp_host,
+                ctx.skip_csp,
+            );
+        }
         Err(PairExchangeTxError::Persist(err)) => {
             return json_error_opts(
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -3046,23 +3127,53 @@ async fn handle_pair_exchange(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> 
         }
     };
 
-    json_response_opts(
-        StatusCode::OK,
-        &json!({
+    if output.scope == SCOPE_QA_NODE
+        && let Some(ref nid) = output.node_id
+    {
+        let mut reg_payload = json!({
+            "nodeId": nid,
             "sessionId": output.session_id,
-            "sessionToken": output.session_token,
-            "scope": output.scope,
-            "boundHost": output.bound_host,
-            "expiresAt": output.expires_at,
-            "hostId": output.host_id,
-            "serverVersion": output.server_version,
-        }),
-        ctx.csp_host,
-        ctx.skip_csp,
-    )
+            "label": label_for_qa_node,
+        });
+        if let Some(obj) = reg_payload.as_object_mut() {
+            if let Some(plats) = qa_platforms {
+                obj.insert("platforms".to_string(), plats);
+            }
+            if let Some(projs) = qa_project_ids {
+                obj.insert("projectIds".to_string(), projs);
+            }
+        }
+        if let Err(err) = run_db(ctx.db, move |db| db.register_qa_node(&reg_payload)).await {
+            let sid = output.session_id.clone();
+            let _ = ctx.state.revoke_device_with_persist(&sid, || {
+                let mut net = read_network_json_for_update(ctx.data_dir, ctx.port)?;
+                if let Some(arr) = net.get_mut("devices").and_then(Value::as_array_mut) {
+                    arr.retain(|d| d.get("id").and_then(Value::as_str) != Some(sid.as_str()));
+                }
+                persist_network_json(ctx.data_dir, &net)
+            });
+            let b1 = ctx.as_batch1();
+            return db_error_response(err, &b1);
+        }
+    }
+
+    let mut payload = json!({
+        "sessionId": output.session_id,
+        "sessionToken": output.session_token,
+        "scope": output.scope,
+        "boundHost": output.bound_host,
+        "expiresAt": output.expires_at,
+        "hostId": output.host_id,
+        "serverVersion": output.server_version,
+    });
+    if let (Some(nid), Some(obj)) = (output.node_id.as_ref(), payload.as_object_mut()) {
+        obj.insert("nodeId".to_string(), json!(nid));
+    }
+
+    json_response_opts(StatusCode::OK, &payload, ctx.csp_host, ctx.skip_csp)
 }
 
-fn revoke_single_device(did: &str, ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
+async fn revoke_single_device(did: &str, ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
     if !is_valid_device_id(did) {
         return json_error_opts(
             StatusCode::BAD_REQUEST,
@@ -3091,6 +3202,8 @@ fn revoke_single_device(did: &str, ctx: &Batch2Context<'_>) -> Response<Full<Byt
             );
         }
     };
+    let sid_db = did.to_string();
+    let _ = run_db(ctx.db, move |db| db.revoke_qa_node_by_session_id(&sid_db)).await;
     let attach_revoked = ctx
         .ssh_attach
         .is_some_and(|manager| manager.revoke_session(did));

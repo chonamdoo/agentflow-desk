@@ -20,7 +20,7 @@ assert_grep() {
   local label="$1"
   local pattern="$2"
   local file="$3"
-  if grep -Eq "$pattern" "$file"; then
+  if grep -Eq -- "$pattern" "$file"; then
     pass "$label"
   else
     fail "$label (pattern '$pattern' not found in $file)"
@@ -31,7 +31,7 @@ assert_not_grep() {
   local label="$1"
   local pattern="$2"
   local file="$3"
-  if ! grep -Eq "$pattern" "$file"; then
+  if ! grep -Eq -- "$pattern" "$file"; then
     pass "$label"
   else
     fail "$label (forbidden pattern '$pattern' matched in $file)"
@@ -69,7 +69,8 @@ else
 fi
 
 # 2. versions.env contract: exact commit pins, never 'latest'.
-assert_grep "versions.env pins AF_CORE_SHA (24979d16...)" '^AF_CORE_SHA="24979d16[0-9a-f]{32}"$' "$SCRIPT_DIR/versions.env"
+assert_grep "versions.env pins AF_CORE_SHA (204f3183...)" '^AF_CORE_SHA="204f3183[0-9a-f]{32}"$' "$SCRIPT_DIR/versions.env"
+assert_grep "versions.env pins DESK_SHA (40-char hex)" '^DESK_SHA="[0-9a-f]{40}"$' "$SCRIPT_DIR/versions.env"
 assert_grep "versions.env pins APP_QA_SHA (59af2f5...)" '^APP_QA_SHA="59af2f5[0-9a-f]{33}"$' "$SCRIPT_DIR/versions.env"
 assert_not_grep "versions.env has no 'latest'" 'latest' "$SCRIPT_DIR/versions.env"
 
@@ -105,9 +106,45 @@ done
 assert_grep "server unit enables AFDESK_HEADLESS_HOST=1" '^Environment=AFDESK_HEADLESS_HOST=1$' "$SERVER_UNIT"
 assert_grep "server unit enables AFDESK_TAILSCALE_MOBILE=1" '^Environment=AFDESK_TAILSCALE_MOBILE=1$' "$SERVER_UNIT"
 assert_grep "server unit passes CODEDEN_GIT_CREDENTIAL_FILE path" '^Environment=CODEDEN_GIT_CREDENTIAL_FILE=/etc/afdesk/git-credential$' "$SERVER_UNIT"
+assert_grep "server unit invokes pure-Rust af-desk-server" '^ExecStart=/usr/local/bin/af-desk-server ' "$SERVER_UNIT"
+assert_not_grep "server unit does not invoke legacy codeden" '/usr/local/bin/codeden' "$SERVER_UNIT"
+assert_not_grep "server unit does not pass legacy --no-open flag" '--no-open' "$SERVER_UNIT"
+assert_not_grep "server unit does not pass legacy --tailscale-mobile flag" '--tailscale-mobile' "$SERVER_UNIT"
 assert_grep "server unit Restart=always" '^Restart=always$' "$SERVER_UNIT"
 assert_not_grep "server unit does not enable remoteAccess" 'AFDESK_REMOTE_ACCESS' "$SERVER_UNIT"
 assert_not_grep "runner unit does not receive CODEDEN_GIT_CREDENTIAL_FILE" 'CODEDEN_GIT_CREDENTIAL_FILE' "$RUNNER_UNIT"
+assert_grep "runner unit guards legacy runner.js existence" '^ConditionPathExists=/opt/afdesk/app/apps/cli/dist/runner\.js$' "$RUNNER_UNIT"
+
+if python3 - "$SERVER_UNIT" <<'PY'
+import shlex, sys
+allowed_value_flags = {
+    "--host", "--port", "--attach-port", "--token-file", "--version",
+    "--host-mode", "--host-mode-file", "--instance-id", "--legacy-upstream",
+    "--shadow-log", "--allowed-origin", "--resume-cmd", "--home",
+    "--lock-home", "--legacy-home", "--data-dir", "--web-dir", "--migrations-dir",
+}
+allowed_bool_flags = {"--headless-host"}
+with open(sys.argv[1], "r", encoding="utf-8") as fh:
+    exec_lines = [l.strip() for l in fh if l.strip().startswith("ExecStart=")]
+assert len(exec_lines) == 1, f"expected 1 ExecStart line, got {len(exec_lines)}"
+tokens = shlex.split(exec_lines[0].split("=", 1)[1])
+assert tokens[0] == "/usr/local/bin/af-desk-server", f"unexpected binary: {tokens[0]}"
+idx = 1
+while idx < len(tokens):
+    flag = tokens[idx]
+    if flag in allowed_bool_flags:
+        idx += 1
+    elif flag in allowed_value_flags:
+        assert idx + 1 < len(tokens), f"missing value for {flag}"
+        idx += 2
+    else:
+        raise AssertionError(f"unsupported af-desk-server flag: {flag}")
+PY
+then
+  pass "server unit ExecStart flags match af-desk-server config.rs allowlist"
+else
+  fail "server unit ExecStart flags match af-desk-server config.rs allowlist"
+fi
 
 assert_grep "reconcile timer AccuracySec=1s" '^AccuracySec=1s$' "$RECON_TMR"
 assert_grep "reconcile timer OnBootSec=30s" '^OnBootSec=30s$' "$RECON_TMR"
@@ -126,8 +163,9 @@ assert_grep "sshd disables PermitUserEnvironment" '^PermitUserEnvironment no$' "
 
 assert_grep "authorized_keys template has restrict,port-forwarding,permitopen=127.0.0.1:4327" \
   'restrict,port-forwarding,permitopen="127\.0\.0\.1:4327"' "$AUTH_TMPL"
-assert_grep "authorized_keys template has codeden session issue forced command" \
-  'command="/usr/local/bin/codeden session issue --scope desktop:attach --json"' "$AUTH_TMPL"
+assert_grep "authorized_keys template has af-desk-host session issue forced command" \
+  'command="/usr/local/bin/af-desk-host session issue --scope desktop:attach --json"' "$AUTH_TMPL"
+assert_not_grep "authorized_keys template has no legacy codeden reference" '/usr/local/bin/codeden' "$AUTH_TMPL"
 assert_grep "authorized_keys template has CLI key entry" 'no-port-forwarding.*afdesk-cli' "$AUTH_TMPL"
 assert_not_grep "authorized_keys template has no permitopen to 4317" 'permitopen="127\.0\.0\.1:4317"' "$AUTH_TMPL"
 
@@ -320,10 +358,10 @@ fi
 # 9. Functional + disable-to-fail tests of check-sockets.sh (§3.6).
 GOOD_SS="$TMP_DIR/good.ss"
 cat > "$GOOD_SS" <<'EOF'
-tcp   LISTEN 0 511 127.0.0.1:4317 0.0.0.0:* users:(("node",pid=1001,fd=20))
-tcp   LISTEN 0 511 127.0.0.1:4327 0.0.0.0:* users:(("node",pid=1001,fd=21))
-tcp   LISTEN 0 511 127.0.0.1:41021 0.0.0.0:* users:(("node",pid=1001,fd=22))
-tcp   LISTEN 0 511 127.0.0.1:41022 0.0.0.0:* users:(("node",pid=1002,fd=18))
+tcp   LISTEN 0 511 127.0.0.1:4317 0.0.0.0:* users:(("af-desk-server",pid=1001,fd=20))
+tcp   LISTEN 0 511 127.0.0.1:4327 0.0.0.0:* users:(("af-desk-server",pid=1001,fd=21))
+tcp   LISTEN 0 511 127.0.0.1:41021 0.0.0.0:* users:(("af-desk-server",pid=1001,fd=22))
+tcp   LISTEN 0 511 127.0.0.1:41022 0.0.0.0:* users:(("af-desk-server",pid=1002,fd=18))
 tcp   LISTEN 0 128 0.0.0.0:22 0.0.0.0:* users:(("sshd",pid=500,fd=3))
 tcp   LISTEN 0 128 [::]:22 [::]:* users:(("sshd",pid=500,fd=4))
 tcp   LISTEN 0 4096 100.64.10.5:443 0.0.0.0:* users:(("tailscaled",pid=600,fd=15))

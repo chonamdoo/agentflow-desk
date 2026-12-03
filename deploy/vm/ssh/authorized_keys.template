@@ -4,13 +4,13 @@
 # 1. Desktop attach key (§3.3): single key for both session-issue and port-forward to 127.0.0.1:4327 only.
 #    - `ssh <host>` executes the forced command and returns {code, instanceId, version}.
 #    - `ssh -N -L 127.0.0.1:<lp>:127.0.0.1:4327 <host>` forwards only to 4327 (4317 refused, no shell).
-restrict,port-forwarding,permitopen="127.0.0.1:4327",command="/usr/local/bin/codeden session issue --scope desktop:attach --json" ssh-ed25519 AAAA_REPLACE_DESKTOP_ATTACH_KEY afdesk-desktop-attach
+restrict,port-forwarding,permitopen="127.0.0.1:4327",command="/usr/local/bin/af-desk-host session issue --scope desktop:attach --json" ssh-ed25519 AAAA_REPLACE_DESKTOP_ATTACH_KEY afdesk-desktop-attach
 
 # 2. Split forward-only key (optional alternative if tunnel and session-issue use separate keys):
 restrict,port-forwarding,permitopen="127.0.0.1:4327",command="/usr/sbin/nologin" ssh-ed25519 AAAA_REPLACE_FORWARD_ONLY_KEY afdesk-forward-only
 
 # 3. Split session-issue forced-command key (optional alternative paired with #2):
-restrict,command="/usr/local/bin/codeden session issue --scope desktop:attach --json" ssh-ed25519 AAAA_REPLACE_SESSION_ISSUE_KEY afdesk-session-issue
+restrict,command="/usr/local/bin/af-desk-host session issue --scope desktop:attach --json" ssh-ed25519 AAAA_REPLACE_SESSION_ISSUE_KEY afdesk-session-issue
 
 # 4. Operator CLI key (`af --remote` and direct maintenance; forwarding disabled):
 no-port-forwarding,no-agent-forwarding,no-X11-forwarding ssh-ed25519 AAAA_REPLACE_CLI_KEY afdesk-cli

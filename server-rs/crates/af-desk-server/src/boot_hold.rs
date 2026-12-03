@@ -107,6 +107,7 @@ pub fn is_boot_hold_blocked_start_path(method: &str, path: &str) -> bool {
         ["automations", _, "run"]
             | ["skills", "sync", "run" | "trust-key"]
             | ["projects", _, "factory", "tick" | "scout" | "admit" | "resume"]
+            | ["projects", _, "self-improvement", ..]
             | [
                 "sessions",
                 _,
@@ -116,6 +117,13 @@ pub fn is_boot_hold_blocked_start_path(method: &str, path: &str) -> bool {
             | ["bots", _, "runs" | "messages"]
             | ["bots", _, "routines" | "workflows", _, "run"]
             | ["bots", _, "approvals", _, "execute"]
+            | ["rooms", _, "messages" | "advance" | "chains" | "trigger"]
+            | ["rooms", _, "cards", _, "commit"]
+            | ["qa", "sessions"]
+            | ["qa", "browser", "sessions"]
+            | ["qa", "requests", _, "run"]
+            | ["qa", "requests", _, "jobs", _, "rerun"]
+            | ["qa", "mobile", "devices", _, _, "boot" | "launch"]
             | ["orchestration", "orchestrator"]
             | ["orchestration", "orchestrator", "messages" | "start-fresh"]
             | ["orchestration", "home", "project-request"]
@@ -197,5 +205,46 @@ mod tests {
             "GET",
             "/api/skills/sync/run"
         ));
+    }
+
+    #[test]
+    fn rooms_qa_sessions_and_self_improvement_mutations_blocked_in_boot_hold() {
+        for path in [
+            "/api/rooms/room-1/messages",
+            "/api/rooms/room-1/advance",
+            "/api/rooms/room-1/chains",
+            "/api/rooms/room-1/trigger",
+            "/api/rooms/room-1/cards/card-1/commit",
+            "/api/qa/sessions",
+            "/api/qa/browser/sessions",
+            "/api/qa/requests/req-1/run",
+            "/api/qa/requests/req-1/jobs/android/rerun",
+            "/api/qa/mobile/devices/ios/udid-1/boot",
+            "/api/qa/mobile/devices/android/avd-1/launch",
+            "/api/projects/proj-1/self-improvement/refresh",
+            "/api/projects/proj-1/self-improvement/arch-proposals",
+            "/api/projects/proj-1/self-improvement/lessons",
+        ] {
+            assert!(
+                is_boot_hold_blocked_start_path("POST", path),
+                "expected POST {path} blocked in boot-hold"
+            );
+            assert!(
+                !is_boot_hold_blocked_start_path("GET", path),
+                "expected GET {path} allowed in boot-hold"
+            );
+        }
+        for allowed in [
+            "/api/rooms/room-1/halt",
+            "/api/rooms/room-1/archive",
+            "/api/qa/requests/req-1/approve",
+            "/api/qa/requests/req-1/discard",
+            "/api/qa/requests/req-1/jobs/android/1/cancel",
+        ] {
+            assert!(
+                !is_boot_hold_blocked_start_path("POST", allowed),
+                "expected POST {allowed} allowed in boot-hold"
+            );
+        }
     }
 }
