@@ -1,0 +1,767 @@
+use std::collections::BTreeSet;
+use std::env;
+use std::fmt;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use serde_json::{Map, Value, json};
+
+use crate::eval_golden::round_decimals;
+
+use super::constants::{
+    EXIT_ARCH_OR_CI_GAP, EXIT_BENCHMARK_TAMPERED, EXIT_BUDGET_EXCEEDED, EXIT_ESCALATE_STEP_BACK,
+    EXIT_OK, LEDGER_SCHEMA_VERSION, MAX_HILL_ROUNDS, SCHEMA_VERSION, VERDICT_BENCHMARK_TAMPERED,
+    VERDICT_BLOCKED_ARCH_GAP, VERDICT_BUDGET_EXCEEDED, VERDICT_ESCALATE_STEP_BACK, VERDICT_PASS,
+};
+use super::evaluator::evaluate_skill_bundle;
+use super::sealed::{
+    BenchmarkSeal, BenchmarkTamperedError, capture_benchmark_seal, verify_benchmark_seal,
+};
+use super::taxonomy::{EvalFailure, build_promote_to_rule_ticket};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfigValidationError(pub String);
+
+impl fmt::Display for ConfigValidationError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct CandidateProposal {
+    pub round_number: usize,
+    pub skill_path: PathBuf,
+    pub description: String,
+    pub estimated_cost_usd: f64,
+    pub traces: Option<Value>,
+}
+
+#[derive(Debug, Clone)]
+pub struct HillClimbConfig {
+    pub max_rounds: isize,
+    pub rounds_used: isize,
+    pub ledger_path: Option<PathBuf>,
+    pub layer: i32,
+    pub live_llm: bool,
+    pub budget_usd: f64,
+    pub executor_model: String,
+    pub judge_model: String,
+}
+
+impl Default for HillClimbConfig {
+    fn default() -> Self {
+        Self {
+            max_rounds: MAX_HILL_ROUNDS as isize,
+            rounds_used: 0,
+            ledger_path: None,
+            layer: 0,
+            live_llm: false,
+            budget_usd: 0.0,
+            executor_model: String::new(),
+            judge_model: String::new(),
+        }
+    }
+}
+
+fn is_ci_environment() -> bool {
+    let raw = env::var("CI").unwrap_or_default();
+    matches!(
+        raw.trim().to_ascii_lowercase().as_str(),
+        "1" | "true" | "yes" | "on"
+    )
+}
+
+impl HillClimbConfig {
+    pub fn validate(&self) -> Result<(), ConfigValidationError> {
+        if self.max_rounds < 1 || self.max_rounds > MAX_HILL_ROUNDS as isize {
+            return Err(ConfigValidationError(format!(
+                "max_rounds must be between 1 and MAX_HILL_ROUNDS ({MAX_HILL_ROUNDS}); got {}",
+                self.max_rounds
+            )));
+        }
+        if self.rounds_used < 0 {
+            return Err(ConfigValidationError(format!(
+                "rounds_used must be >= 0; got {}",
+                self.rounds_used
+            )));
+        }
+        if self.layer != 0 && self.layer != 1 {
+            return Err(ConfigValidationError(format!(
+                "Unsupported layer: {} (expected 0 or 1)",
+                self.layer
+            )));
+        }
+        if self.live_llm && is_ci_environment() {
+            return Err(ConfigValidationError(
+                "paid_llm_forbidden_in_ci: --live-llm cannot run when CI is set".to_string(),
+            ));
+        }
+        if self.layer == 0 && self.live_llm {
+            return Err(ConfigValidationError(
+                "Layer 0 is strictly offline; --live-llm requires --layer 1".to_string(),
+            ));
+        }
+        if !self.budget_usd.is_finite() || self.budget_usd < 0.0 {
+            return Err(ConfigValidationError(format!(
+                "budget_usd must be >= 0; got {}",
+                self.budget_usd
+            )));
+        }
+        if self.layer == 1 {
+            if self.budget_usd <= 0.0 {
+                return Err(ConfigValidationError(
+                    "Layer 1 requires a positive --budget-usd cap".to_string(),
+                ));
+            }
+            if !self.executor_model.is_empty()
+                && !self.judge_model.is_empty()
+                && self
+                    .executor_model
+                    .trim()
+                    .eq_ignore_ascii_case(self.judge_model.trim())
+            {
+                return Err(ConfigValidationError(
+                    "Cross-model judge required: judge_model must differ from executor_model"
+                        .to_string(),
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+fn ledger_key(skill_id: &str, benchmark_sha256: &str) -> String {
+    format!("{skill_id}::{benchmark_sha256}")
+}
+
+fn read_ledger_doc(ledger_path: &Path) -> Result<Map<String, Value>, String> {
+    if !ledger_path.exists() {
+        return Ok(Map::new());
+    }
+    let raw = fs::read_to_string(ledger_path)
+        .map_err(|err| format!("Failed to read ledger {}: {err}", ledger_path.display()))?;
+    let parsed: Value = serde_json::from_str(&raw).map_err(|err| {
+        format!(
+            "Invalid rounds ledger JSON in {}: {err}",
+            ledger_path.display()
+        )
+    })?;
+    let obj = parsed
+        .as_object()
+        .ok_or_else(|| format!("Invalid rounds ledger JSON in {}", ledger_path.display()))?;
+    let entries = obj
+        .get("entries")
+        .and_then(Value::as_object)
+        .ok_or_else(|| format!("Invalid rounds ledger entries in {}", ledger_path.display()))?;
+    Ok(entries.clone())
+}
+
+fn read_ledger_rounds_used(
+    ledger_path: Option<&Path>,
+    skill_id: &str,
+    benchmark_sha256: &str,
+) -> Result<usize, String> {
+    let Some(path) = ledger_path else {
+        return Ok(0);
+    };
+    let entries = read_ledger_doc(path)?;
+    let key = ledger_key(skill_id, benchmark_sha256);
+    let Some(entry) = entries.get(&key).and_then(Value::as_object) else {
+        return Ok(0);
+    };
+    let Some(raw_val) = entry.get("roundsUsed") else {
+        return Ok(0);
+    };
+    let Some(raw_i64) = raw_val.as_i64() else {
+        return Err(format!(
+            "Corrupt roundsUsed value in ledger {}",
+            path.display()
+        ));
+    };
+    if raw_i64 < 0 {
+        return Err(format!(
+            "Corrupt roundsUsed value in ledger {}",
+            path.display()
+        ));
+    }
+    Ok(raw_i64 as usize)
+}
+
+fn write_ledger_rounds_used(
+    ledger_path: Option<&Path>,
+    skill_id: &str,
+    benchmark_sha256: &str,
+    cumulative_rounds: usize,
+    verdict: &str,
+) -> Result<(), String> {
+    let Some(path) = ledger_path else {
+        return Ok(());
+    };
+    let mut entries = read_ledger_doc(path)?;
+    let key = ledger_key(skill_id, benchmark_sha256);
+    let prior = entries
+        .get(&key)
+        .and_then(Value::as_object)
+        .and_then(|e| e.get("roundsUsed"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0) as usize;
+    entries.insert(
+        key,
+        json!({
+            "skillId": skill_id,
+            "benchmarkSha256": benchmark_sha256,
+            "roundsUsed": prior.max(cumulative_rounds),
+            "lastVerdict": verdict,
+        }),
+    );
+    let doc = json!({
+        "schemaVersion": LEDGER_SCHEMA_VERSION,
+        "entries": entries,
+    });
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)
+            .map_err(|err| format!("Failed to create {}: {err}", parent.display()))?;
+    }
+    let fname = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "ledger.json".to_string());
+    let tmp_path = path.with_file_name(format!(".{fname}.{}.tmp", std::process::id()));
+    let rendered =
+        serde_json::to_string_pretty(&doc).map_err(|err| format!("Ledger encode error: {err}"))?;
+    fs::write(&tmp_path, format!("{rendered}\n"))
+        .map_err(|err| format!("Failed to write {}: {err}", tmp_path.display()))?;
+    fs::rename(&tmp_path, path)
+        .map_err(|err| format!("Failed to replace {}: {err}", path.display()))?;
+    Ok(())
+}
+
+pub fn is_strict_monotonic_improvement(
+    incumbent_eval: &Value,
+    candidate_eval: &Value,
+) -> (bool, String) {
+    let incumbent_passed_critical: BTreeSet<&str> = incumbent_eval
+        .get("passedCriticalChecks")
+        .and_then(Value::as_array)
+        .map(|arr| arr.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    let candidate_failed_critical: BTreeSet<&str> = candidate_eval
+        .get("failedCriticalChecks")
+        .and_then(Value::as_array)
+        .map(|arr| arr.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+
+    let regressed: Vec<&str> = incumbent_passed_critical
+        .intersection(&candidate_failed_critical)
+        .copied()
+        .collect();
+    if !regressed.is_empty() {
+        return (
+            false,
+            format!("critical_check_regressed:{}", regressed.join(",")),
+        );
+    }
+
+    let inc_crit_fail = incumbent_eval
+        .get("criticalFailureCount")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let cand_crit_fail = candidate_eval
+        .get("criticalFailureCount")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    if cand_crit_fail > inc_crit_fail {
+        return (
+            false,
+            format!("critical_failure_count_increased:{inc_crit_fail}->{cand_crit_fail}"),
+        );
+    }
+
+    let inc_score = incumbent_eval
+        .get("score")
+        .and_then(Value::as_f64)
+        .unwrap_or(0.0);
+    let cand_score = candidate_eval
+        .get("score")
+        .and_then(Value::as_f64)
+        .unwrap_or(0.0);
+    if cand_score <= inc_score {
+        return (
+            false,
+            format!("no_strict_score_improvement:{inc_score:.4}->{cand_score:.4}"),
+        );
+    }
+
+    (
+        true,
+        format!("strict_improvement:{inc_score:.4}->{cand_score:.4}"),
+    )
+}
+
+fn tampered_report(
+    skill_path: &Path,
+    benchmark_path: &Path,
+    error: &BenchmarkTamperedError,
+    rounds_history: &[Value],
+    max_rounds: usize,
+    prior_rounds_used: usize,
+) -> Value {
+    json!({
+        "schemaVersion": SCHEMA_VERSION,
+        "verdict": VERDICT_BENCHMARK_TAMPERED,
+        "exitCode": EXIT_BENCHMARK_TAMPERED,
+        "maxRounds": max_rounds,
+        "hardMaxRoundsCap": MAX_HILL_ROUNDS,
+        "priorRoundsUsed": prior_rounds_used,
+        "roundsExecuted": rounds_history.len(),
+        "cumulativeRoundsUsed": prior_rounds_used + rounds_history.len(),
+        "paidLlmCalls": 0,
+        "skillPath": skill_path.display().to_string(),
+        "benchmarkPath": benchmark_path.display().to_string(),
+        "tamperDetail": {
+            "path": error.path.display().to_string(),
+            "reason": error.reason,
+            "expectedSha256": error.expected,
+            "actualSha256": error.actual,
+        },
+        "rounds": rounds_history,
+    })
+}
+
+fn arch_gap_report(
+    incumbent_eval: &Value,
+    benchmark_path: &Path,
+    seal: &BenchmarkSeal,
+    rounds_history: &[Value],
+    max_rounds: usize,
+    blocking_failures: &[EvalFailure],
+    prior_rounds_used: usize,
+) -> Value {
+    let skill_id = incumbent_eval
+        .get("skillId")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let skill_version = incumbent_eval
+        .get("skillVersion")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let ticket = build_promote_to_rule_ticket(skill_id, skill_version, blocking_failures);
+    json!({
+        "schemaVersion": SCHEMA_VERSION,
+        "verdict": VERDICT_BLOCKED_ARCH_GAP,
+        "exitCode": EXIT_ARCH_OR_CI_GAP,
+        "maxRounds": max_rounds,
+        "hardMaxRoundsCap": MAX_HILL_ROUNDS,
+        "priorRoundsUsed": prior_rounds_used,
+        "roundsExecuted": rounds_history.len(),
+        "cumulativeRoundsUsed": prior_rounds_used + rounds_history.len(),
+        "paidLlmCalls": 0,
+        "patchAllowed": false,
+        "benchmarkPath": benchmark_path.display().to_string(),
+        "benchmarkSha256": seal.digest_sha256,
+        "incumbent": incumbent_eval,
+        "promoteToRuleTicket": ticket,
+        "rounds": rounds_history,
+    })
+}
+
+pub fn make_candidate_list_proposer(
+    candidate_paths: Vec<PathBuf>,
+) -> impl FnMut(usize, &Value) -> Option<CandidateProposal> {
+    move |round_number: usize, _incumbent_eval: &Value| {
+        let index = round_number.checked_sub(1)?;
+        let path = candidate_paths.get(index)?;
+        Some(CandidateProposal {
+            round_number,
+            skill_path: path.clone(),
+            description: format!("candidate_revision_round_{round_number}"),
+            estimated_cost_usd: 0.0,
+            traces: None,
+        })
+    }
+}
+
+pub fn run_hill_climb<F>(
+    skill_path: &Path,
+    benchmark_path: &Path,
+    config: &HillClimbConfig,
+    mut proposer: Option<F>,
+    manifest_path: Option<&Path>,
+    baseline_traces: Option<&Value>,
+) -> Result<Value, String>
+where
+    F: FnMut(usize, &Value) -> Option<CandidateProposal>,
+{
+    config.validate().map_err(|e| e.to_string())?;
+    let max_rounds = config.max_rounds as usize;
+    let config_rounds_used = config.rounds_used as usize;
+
+    let mut rounds_history: Vec<Value> = Vec::new();
+    let seal = match capture_benchmark_seal(benchmark_path, manifest_path, true) {
+        Ok(s) => s,
+        Err(err) => {
+            return Ok(tampered_report(
+                skill_path,
+                benchmark_path,
+                &err,
+                &rounds_history,
+                max_rounds,
+                config_rounds_used,
+            ));
+        }
+    };
+
+    let mut incumbent_outcome =
+        evaluate_skill_bundle(skill_path, Some(&seal.benchmark_doc), baseline_traces)?;
+    let mut incumbent_path = skill_path.to_path_buf();
+    let baseline_score = incumbent_outcome
+        .report
+        .get("score")
+        .and_then(Value::as_f64)
+        .unwrap_or(0.0);
+    let skill_id = incumbent_outcome
+        .report
+        .get("skillId")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+
+    let ledger_prior = read_ledger_rounds_used(
+        config.ledger_path.as_deref(),
+        &skill_id,
+        &seal.digest_sha256,
+    )?;
+    let prior_rounds_used = config_rounds_used.max(ledger_prior);
+
+    if incumbent_outcome
+        .report
+        .get("passed")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        return Ok(json!({
+            "schemaVersion": SCHEMA_VERSION,
+            "verdict": VERDICT_PASS,
+            "exitCode": EXIT_OK,
+            "maxRounds": max_rounds,
+            "hardMaxRoundsCap": MAX_HILL_ROUNDS,
+            "priorRoundsUsed": prior_rounds_used,
+            "roundsExecuted": 0,
+            "cumulativeRoundsUsed": prior_rounds_used,
+            "paidLlmCalls": 0,
+            "patchAllowed": true,
+            "benchmarkPath": seal.benchmark_path.display().to_string(),
+            "benchmarkSha256": seal.digest_sha256,
+            "baselineScore": baseline_score,
+            "finalScore": incumbent_outcome.report.get("score").cloned().unwrap_or(json!(0.0)),
+            "incumbentSkillPath": incumbent_path.display().to_string(),
+            "incumbent": incumbent_outcome.report,
+            "rounds": rounds_history,
+        }));
+    }
+
+    let has_arch_gap = incumbent_outcome
+        .report
+        .get("taxonomySummary")
+        .and_then(|s| s.get("hasArchOrCiGap"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if has_arch_gap {
+        return Ok(arch_gap_report(
+            &incumbent_outcome.report,
+            &seal.benchmark_path,
+            &seal,
+            &rounds_history,
+            max_rounds,
+            &incumbent_outcome.failure_objects,
+            prior_rounds_used,
+        ));
+    }
+
+    let patch_allowed = incumbent_outcome
+        .report
+        .get("patchAllowed")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if !patch_allowed {
+        return Ok(json!({
+            "schemaVersion": SCHEMA_VERSION,
+            "verdict": VERDICT_ESCALATE_STEP_BACK,
+            "exitCode": EXIT_ESCALATE_STEP_BACK,
+            "maxRounds": max_rounds,
+            "hardMaxRoundsCap": MAX_HILL_ROUNDS,
+            "priorRoundsUsed": prior_rounds_used,
+            "roundsExecuted": 0,
+            "cumulativeRoundsUsed": prior_rounds_used,
+            "paidLlmCalls": 0,
+            "patchAllowed": false,
+            "nextAction": "fix_eval_rubric_before_patching_skill",
+            "benchmarkPath": seal.benchmark_path.display().to_string(),
+            "benchmarkSha256": seal.digest_sha256,
+            "baselineScore": baseline_score,
+            "finalScore": incumbent_outcome.report.get("score").cloned().unwrap_or(json!(0.0)),
+            "incumbentSkillPath": incumbent_path.display().to_string(),
+            "incumbent": incumbent_outcome.report,
+            "rounds": rounds_history,
+        }));
+    }
+
+    let remaining_rounds = MAX_HILL_ROUNDS.saturating_sub(prior_rounds_used);
+    if remaining_rounds == 0 {
+        write_ledger_rounds_used(
+            config.ledger_path.as_deref(),
+            &skill_id,
+            &seal.digest_sha256,
+            prior_rounds_used,
+            VERDICT_ESCALATE_STEP_BACK,
+        )?;
+        return Ok(json!({
+            "schemaVersion": SCHEMA_VERSION,
+            "verdict": VERDICT_ESCALATE_STEP_BACK,
+            "exitCode": EXIT_ESCALATE_STEP_BACK,
+            "maxRounds": max_rounds,
+            "hardMaxRoundsCap": MAX_HILL_ROUNDS,
+            "priorRoundsUsed": prior_rounds_used,
+            "roundsExecuted": 0,
+            "cumulativeRoundsUsed": prior_rounds_used,
+            "paidLlmCalls": 0,
+            "patchAllowed": false,
+            "nextAction": "step_back_and_reconsider_approach",
+            "benchmarkPath": seal.benchmark_path.display().to_string(),
+            "benchmarkSha256": seal.digest_sha256,
+            "baselineScore": baseline_score,
+            "finalScore": incumbent_outcome.report.get("score").cloned().unwrap_or(json!(0.0)),
+            "incumbentSkillPath": incumbent_path.display().to_string(),
+            "incumbent": incumbent_outcome.report,
+            "rounds": rounds_history,
+        }));
+    }
+
+    let mut spent_usd = 0.0_f64;
+    let bounded_limit = max_rounds.min(remaining_rounds);
+
+    for round_number in 1..=bounded_limit {
+        if let Err(err) = verify_benchmark_seal(&seal) {
+            return Ok(tampered_report(
+                &incumbent_path,
+                &seal.benchmark_path,
+                &err,
+                &rounds_history,
+                max_rounds,
+                prior_rounds_used,
+            ));
+        }
+
+        let proposal = proposer
+            .as_mut()
+            .and_then(|p| p(round_number, &incumbent_outcome.report));
+
+        if let Err(err) = verify_benchmark_seal(&seal) {
+            return Ok(tampered_report(
+                &incumbent_path,
+                &seal.benchmark_path,
+                &err,
+                &rounds_history,
+                max_rounds,
+                prior_rounds_used,
+            ));
+        }
+
+        let Some(proposal) = proposal else {
+            rounds_history.push(json!({
+                "round": round_number,
+                "cumulativeRound": prior_rounds_used + round_number,
+                "decision": "no_candidate",
+                "reason": "proposer_returned_no_candidate",
+                "incumbentScore": incumbent_outcome.report.get("score").cloned().unwrap_or(json!(0.0)),
+            }));
+            continue;
+        };
+
+        if config.budget_usd > 0.0 && (spent_usd + proposal.estimated_cost_usd) > config.budget_usd
+        {
+            let cumulative_now = prior_rounds_used + rounds_history.len();
+            write_ledger_rounds_used(
+                config.ledger_path.as_deref(),
+                &skill_id,
+                &seal.digest_sha256,
+                cumulative_now,
+                VERDICT_BUDGET_EXCEEDED,
+            )?;
+            return Ok(json!({
+                "schemaVersion": SCHEMA_VERSION,
+                "verdict": VERDICT_BUDGET_EXCEEDED,
+                "exitCode": EXIT_BUDGET_EXCEEDED,
+                "maxRounds": max_rounds,
+                "hardMaxRoundsCap": MAX_HILL_ROUNDS,
+                "priorRoundsUsed": prior_rounds_used,
+                "roundsExecuted": rounds_history.len(),
+                "cumulativeRoundsUsed": cumulative_now,
+                "paidLlmCalls": 0,
+                "spentUsd": round_decimals(spent_usd, 6),
+                "budgetUsd": config.budget_usd,
+                "attemptedCostUsd": proposal.estimated_cost_usd,
+                "benchmarkPath": seal.benchmark_path.display().to_string(),
+                "benchmarkSha256": seal.digest_sha256,
+                "baselineScore": baseline_score,
+                "finalScore": incumbent_outcome.report.get("score").cloned().unwrap_or(json!(0.0)),
+                "incumbentSkillPath": incumbent_path.display().to_string(),
+                "incumbent": incumbent_outcome.report,
+                "rounds": rounds_history,
+            }));
+        }
+
+        spent_usd += proposal.estimated_cost_usd;
+        let candidate_traces = proposal.traces.as_ref().or(baseline_traces);
+        let candidate_outcome = evaluate_skill_bundle(
+            &proposal.skill_path,
+            Some(&seal.benchmark_doc),
+            candidate_traces,
+        )?;
+
+        if let Err(err) = verify_benchmark_seal(&seal) {
+            return Ok(tampered_report(
+                &incumbent_path,
+                &seal.benchmark_path,
+                &err,
+                &rounds_history,
+                max_rounds,
+                prior_rounds_used,
+            ));
+        }
+
+        let cand_arch_gap = candidate_outcome
+            .report
+            .get("taxonomySummary")
+            .and_then(|s| s.get("hasArchOrCiGap"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if cand_arch_gap {
+            rounds_history.push(json!({
+                "round": round_number,
+                "cumulativeRound": prior_rounds_used + round_number,
+                "candidateSkillPath": proposal.skill_path.display().to_string(),
+                "candidateScore": candidate_outcome.report.get("score").cloned().unwrap_or(json!(0.0)),
+                "incumbentScore": incumbent_outcome.report.get("score").cloned().unwrap_or(json!(0.0)),
+                "decision": "discard_and_halt",
+                "reason": "candidate_triggered_arch_or_ci_gap",
+            }));
+            write_ledger_rounds_used(
+                config.ledger_path.as_deref(),
+                &skill_id,
+                &seal.digest_sha256,
+                prior_rounds_used + rounds_history.len(),
+                VERDICT_BLOCKED_ARCH_GAP,
+            )?;
+            return Ok(arch_gap_report(
+                &incumbent_outcome.report,
+                &seal.benchmark_path,
+                &seal,
+                &rounds_history,
+                max_rounds,
+                &candidate_outcome.failure_objects,
+                prior_rounds_used,
+            ));
+        }
+
+        let (improved, reason) =
+            is_strict_monotonic_improvement(&incumbent_outcome.report, &candidate_outcome.report);
+        let inc_score = incumbent_outcome
+            .report
+            .get("score")
+            .and_then(Value::as_f64)
+            .unwrap_or(0.0);
+        let cand_score = candidate_outcome
+            .report
+            .get("score")
+            .and_then(Value::as_f64)
+            .unwrap_or(0.0);
+
+        rounds_history.push(json!({
+            "round": round_number,
+            "cumulativeRound": prior_rounds_used + round_number,
+            "candidateSkillPath": proposal.skill_path.display().to_string(),
+            "description": proposal.description,
+            "incumbentScoreBefore": inc_score,
+            "candidateScore": cand_score,
+            "scoreDelta": round_decimals(cand_score - inc_score, 4),
+            "decision": if improved { "keep" } else { "discard" },
+            "reason": reason,
+            "candidatePassed": candidate_outcome.report.get("passed").cloned().unwrap_or(json!(false)),
+            "taxonomySummary": candidate_outcome.report.get("taxonomySummary").cloned().unwrap_or(Value::Null),
+        }));
+
+        if improved {
+            incumbent_outcome = candidate_outcome;
+            incumbent_path = proposal.skill_path;
+            if incumbent_outcome
+                .report
+                .get("passed")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+            {
+                let cumulative_now = prior_rounds_used + rounds_history.len();
+                write_ledger_rounds_used(
+                    config.ledger_path.as_deref(),
+                    &skill_id,
+                    &seal.digest_sha256,
+                    cumulative_now,
+                    VERDICT_PASS,
+                )?;
+                return Ok(json!({
+                    "schemaVersion": SCHEMA_VERSION,
+                    "verdict": VERDICT_PASS,
+                    "exitCode": EXIT_OK,
+                    "maxRounds": max_rounds,
+                    "hardMaxRoundsCap": MAX_HILL_ROUNDS,
+                    "priorRoundsUsed": prior_rounds_used,
+                    "roundsExecuted": rounds_history.len(),
+                    "cumulativeRoundsUsed": cumulative_now,
+                    "paidLlmCalls": 0,
+                    "patchAllowed": true,
+                    "spentUsd": round_decimals(spent_usd, 6),
+                    "benchmarkPath": seal.benchmark_path.display().to_string(),
+                    "benchmarkSha256": seal.digest_sha256,
+                    "baselineScore": baseline_score,
+                    "finalScore": incumbent_outcome.report.get("score").cloned().unwrap_or(json!(0.0)),
+                    "incumbentSkillPath": incumbent_path.display().to_string(),
+                    "incumbent": incumbent_outcome.report,
+                    "rounds": rounds_history,
+                }));
+            }
+        }
+    }
+
+    let cumulative_final = prior_rounds_used + rounds_history.len();
+    write_ledger_rounds_used(
+        config.ledger_path.as_deref(),
+        &skill_id,
+        &seal.digest_sha256,
+        cumulative_final,
+        VERDICT_ESCALATE_STEP_BACK,
+    )?;
+    Ok(json!({
+        "schemaVersion": SCHEMA_VERSION,
+        "verdict": VERDICT_ESCALATE_STEP_BACK,
+        "exitCode": EXIT_ESCALATE_STEP_BACK,
+        "maxRounds": max_rounds,
+        "hardMaxRoundsCap": MAX_HILL_ROUNDS,
+        "priorRoundsUsed": prior_rounds_used,
+        "roundsExecuted": rounds_history.len(),
+        "cumulativeRoundsUsed": cumulative_final,
+        "paidLlmCalls": 0,
+        "patchAllowed": false,
+        "nextAction": "step_back_and_reconsider_approach",
+        "spentUsd": round_decimals(spent_usd, 6),
+        "benchmarkPath": seal.benchmark_path.display().to_string(),
+        "benchmarkSha256": seal.digest_sha256,
+        "baselineScore": baseline_score,
+        "finalScore": incumbent_outcome.report.get("score").cloned().unwrap_or(json!(0.0)),
+        "incumbentSkillPath": incumbent_path.display().to_string(),
+        "incumbent": incumbent_outcome.report,
+        "rounds": rounds_history,
+    }))
+}

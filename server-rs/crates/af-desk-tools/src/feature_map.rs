@@ -1,0 +1,1141 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::env;
+use std::fs;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use serde::Serialize;
+
+pub const ALL_KINDS: [&str; 5] = ["testid", "gpui-id", "ios-id", "android-tag", "api"];
+pub const REQUIRED_NON_EMPTY_KINDS: [&str; 4] = ["testid", "gpui-id", "ios-id", "api"];
+
+pub const SYNTHETIC_DRIFT_PROBES: [(&str, &str); 7] = [
+    ("testid", "nonexistent-drift-testid-sentinel"),
+    ("gpui-id", "nonexistent-drift-gpui-sentinel"),
+    ("ios-id", "nonexistent-drift-ios-sentinel"),
+    ("android-tag", "nonexistent-drift-android-sentinel"),
+    ("api", "/api/nonexistent-drift-route-sentinel"),
+    ("api", "/api/dry-run"),
+    ("api", "/api/api"),
+];
+
+static TEMP_DIR_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CitedToken {
+    pub kind: String,
+    pub value: String,
+    pub line: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct MissingToken {
+    pub kind: String,
+    pub value: String,
+    pub line: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FeatureMapReport {
+    pub ok: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub feature_map: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub total_cited_occurrences: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unique_counts: Option<BTreeMap<String, usize>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub live_catalog_counts: Option<BTreeMap<String, usize>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub empty_kinds: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub counts: Option<BTreeMap<String, usize>>,
+    pub missing: Vec<MissingToken>,
+}
+
+pub fn is_rust_test_file(rel_posix: &str) -> bool {
+    let name = rel_posix.rsplit('/').next().unwrap_or(rel_posix);
+    name == "tests.rs"
+        || name.ends_with("_tests.rs")
+        || name.ends_with("_test.rs")
+        || format!("/{rel_posix}").contains("/tests/")
+}
+
+fn is_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+fn is_selector_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b':' | b'-')
+}
+
+fn is_api_path_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'/' | b'-')
+}
+
+fn is_wave0_path_byte(b: u8) -> bool {
+    is_api_path_byte(b) || b == b':'
+}
+
+fn is_segment_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')
+}
+
+fn skip_ascii_ws(bytes: &[u8], mut pos: usize) -> usize {
+    while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+        pos += 1;
+    }
+    pos
+}
+
+fn match_cfg_test_mod_header(source: &str, start: usize) -> Option<usize> {
+    let bytes = source.as_bytes();
+    if !bytes[start..].starts_with(b"#[cfg(test)]") {
+        return None;
+    }
+    let mut pos = skip_ascii_ws(bytes, start + b"#[cfg(test)]".len());
+    if bytes[pos..].starts_with(b"pub")
+        && bytes.get(pos + 3).is_some_and(|b| b.is_ascii_whitespace())
+    {
+        pos = skip_ascii_ws(bytes, pos + 3);
+    }
+    if !bytes[pos..].starts_with(b"mod")
+        || !bytes.get(pos + 3).is_some_and(|b| b.is_ascii_whitespace())
+    {
+        return None;
+    }
+    pos = skip_ascii_ws(bytes, pos + 3);
+    let name_start = pos;
+    while pos < bytes.len() && is_ident_byte(bytes[pos]) {
+        pos += 1;
+    }
+    if pos == name_start {
+        return None;
+    }
+    pos = skip_ascii_ws(bytes, pos);
+    if bytes.get(pos) == Some(&b'{') {
+        Some(pos)
+    } else {
+        None
+    }
+}
+
+pub fn strip_rust_cfg_test(source: &str) -> String {
+    let bytes = source.as_bytes();
+    let mut result = String::with_capacity(source.len());
+    let mut copy_from = 0usize;
+    let mut pos = 0usize;
+
+    while pos < bytes.len() {
+        if bytes[pos] == b'#'
+            && let Some(brace_pos) = match_cfg_test_mod_header(source, pos)
+        {
+            result.push_str(&source[copy_from..pos]);
+            let mut idx = brace_pos;
+            let mut depth = 0usize;
+            let mut in_str = false;
+            let mut escaped = false;
+            while idx < bytes.len() {
+                let ch = bytes[idx];
+                if in_str {
+                    if escaped {
+                        escaped = false;
+                    } else if ch == b'\\' {
+                        escaped = true;
+                    } else if ch == b'"' {
+                        in_str = false;
+                    }
+                } else if ch == b'"' {
+                    in_str = true;
+                } else if ch == b'{' {
+                    depth += 1;
+                } else if ch == b'}' {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        idx += 1;
+                        break;
+                    }
+                }
+                idx += 1;
+            }
+            copy_from = idx;
+            pos = idx;
+            continue;
+        }
+        pos += 1;
+    }
+    result.push_str(&source[copy_from..]);
+    result
+}
+
+fn walk_files_with_extension(root: &Path, ext: &str) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    if !root.is_dir() {
+        return out;
+    }
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_dir() {
+                stack.push(path);
+            } else if ft.is_file() && path.extension().and_then(|s| s.to_str()) == Some(ext) {
+                out.push(path);
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+fn read_text_lossy(path: &Path) -> String {
+    match fs::read(path) {
+        Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+        Err(_) => String::new(),
+    }
+}
+
+fn to_rel_posix(path: &Path, root: &Path) -> String {
+    let rel = path.strip_prefix(root).unwrap_or(path);
+    rel.components()
+        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+fn extract_quoted_after(
+    text: &str,
+    prefix: &str,
+    allow_ws_before_quote: bool,
+    suffix: &str,
+    allow_ws_before_suffix: bool,
+    predicate: fn(u8) -> bool,
+) -> Vec<String> {
+    let bytes = text.as_bytes();
+    let pbytes = prefix.as_bytes();
+    let sbytes = suffix.as_bytes();
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+
+    while pos + pbytes.len() <= bytes.len() {
+        if let Some(rel) = text[pos..].find(prefix) {
+            let mut cur = pos + rel + pbytes.len();
+            if allow_ws_before_quote {
+                cur = skip_ascii_ws(bytes, cur);
+            }
+            if bytes.get(cur) == Some(&b'"') {
+                cur += 1;
+                let val_start = cur;
+                while cur < bytes.len() && predicate(bytes[cur]) {
+                    cur += 1;
+                }
+                if cur > val_start && bytes.get(cur) == Some(&b'"') {
+                    let val_end = cur;
+                    cur += 1;
+                    if allow_ws_before_suffix {
+                        cur = skip_ascii_ws(bytes, cur);
+                    }
+                    if bytes[cur..].starts_with(sbytes) {
+                        out.push(text[val_start..val_end].to_string());
+                        pos = cur + sbytes.len();
+                        continue;
+                    }
+                }
+            }
+            pos = pos + rel + 1;
+        } else {
+            break;
+        }
+    }
+    out
+}
+
+pub fn collect_web_testids(repo_root: &Path) -> BTreeSet<String> {
+    let web_root = repo_root.join("app").join("apps").join("web").join("src");
+    let mut found = BTreeSet::new();
+    for path in walk_files_with_extension(&web_root, "tsx") {
+        let text = read_text_lossy(&path);
+        for val in extract_quoted_after(&text, "data-testid=", false, "", false, is_selector_byte) {
+            found.insert(val);
+        }
+    }
+    found
+}
+
+pub fn collect_gpui_ids(repo_root: &Path) -> BTreeSet<String> {
+    let gpui_root = repo_root
+        .join("experiments")
+        .join("desk-gpui")
+        .join("crates")
+        .join("desk-gpui")
+        .join("src");
+    let mut found = BTreeSet::new();
+    for path in walk_files_with_extension(&gpui_root, "rs") {
+        let rel = to_rel_posix(&path, &gpui_root);
+        if is_rust_test_file(&rel) {
+            continue;
+        }
+        let text = strip_rust_cfg_test(&read_text_lossy(&path));
+        for val in extract_quoted_after(&text, ".id(", false, ")", false, is_selector_byte) {
+            found.insert(val);
+        }
+    }
+    found
+}
+
+pub fn collect_ios_ids(repo_root: &Path) -> BTreeSet<String> {
+    let ios_root = repo_root.join("mobile").join("ios");
+    let mut found = BTreeSet::new();
+    for path in walk_files_with_extension(&ios_root, "swift") {
+        let text = read_text_lossy(&path);
+        for val in extract_quoted_after(
+            &text,
+            "accessibilityIdentifier(",
+            true,
+            ")",
+            true,
+            is_selector_byte,
+        ) {
+            found.insert(val);
+        }
+    }
+    found
+}
+
+pub fn collect_android_tags(repo_root: &Path) -> BTreeSet<String> {
+    let android_root = repo_root.join("mobile").join("android");
+    let mut found = BTreeSet::new();
+    for path in walk_files_with_extension(&android_root, "kt") {
+        let text = read_text_lossy(&path);
+        for val in extract_quoted_after(&text, "testTag(", true, ")", true, is_selector_byte) {
+            found.insert(val);
+        }
+    }
+    found
+}
+
+pub fn is_http_dispatch_file(rel: &str) -> bool {
+    if is_rust_test_file(rel) || rel.starts_with("bin/") {
+        return false;
+    }
+    if matches!(
+        rel,
+        "routes_wave0.rs" | "skills_sync.rs" | "qa_browser/routes.rs"
+    ) {
+        return true;
+    }
+    const PREFIXES: [&str; 7] = [
+        "routes_batch1/",
+        "routes_batch2/",
+        "routes_batch3/",
+        "routes_batch4/",
+        "features/read_api/",
+        "features/af_cli/",
+        "features/realtime/",
+    ];
+    PREFIXES.iter().any(|prefix| rel.starts_with(prefix))
+}
+
+pub fn normalize_api_subpath(sub: &str) -> Option<String> {
+    let cleaned = sub.trim_end_matches('/');
+    if cleaned.is_empty() || cleaned == "/api" || cleaned.starts_with("/api/") {
+        return None;
+    }
+    Some(format!("/api{cleaned}"))
+}
+
+fn is_word_boundary_before(bytes: &[u8], pos: usize) -> bool {
+    pos == 0 || !is_ident_byte(bytes[pos - 1])
+}
+
+fn extract_var_eq_paths(
+    text: &str,
+    var_names: &[&str],
+    required_prefix: &str,
+    predicate: fn(u8) -> bool,
+) -> Vec<String> {
+    let bytes = text.as_bytes();
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+
+    while pos < bytes.len() {
+        let mut matched_var = None;
+        if is_word_boundary_before(bytes, pos) {
+            for var in var_names {
+                if bytes[pos..].starts_with(var.as_bytes())
+                    && !bytes
+                        .get(pos + var.len())
+                        .is_some_and(|b| is_ident_byte(*b))
+                {
+                    matched_var = Some(var.len());
+                    break;
+                }
+            }
+        }
+        if let Some(vlen) = matched_var {
+            let mut cur = skip_ascii_ws(bytes, pos + vlen);
+            if bytes[cur..].starts_with(b"==") {
+                cur = skip_ascii_ws(bytes, cur + 2);
+                if bytes.get(cur) == Some(&b'"') {
+                    cur += 1;
+                    let val_start = cur;
+                    if bytes[cur..].starts_with(required_prefix.as_bytes()) {
+                        cur += required_prefix.len();
+                        let after_prefix = cur;
+                        while cur < bytes.len() && predicate(bytes[cur]) {
+                            cur += 1;
+                        }
+                        if cur > after_prefix && bytes.get(cur) == Some(&b'"') {
+                            out.push(text[val_start..cur].to_string());
+                            pos = cur + 1;
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+        pos += 1;
+    }
+    out
+}
+
+fn extract_var_call_paths(text: &str) -> Vec<String> {
+    let bytes = text.as_bytes();
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+
+    while pos < bytes.len() {
+        let mut matched_var = None;
+        if is_word_boundary_before(bytes, pos) {
+            for var in ["path", "trimmed"] {
+                if bytes[pos..].starts_with(var.as_bytes()) {
+                    matched_var = Some(var.len());
+                    break;
+                }
+            }
+        }
+        if let Some(vlen) = matched_var {
+            let cur = pos + vlen;
+            let call_len = if bytes[cur..].starts_with(b".strip_prefix(") {
+                Some(".strip_prefix(".len())
+            } else if bytes[cur..].starts_with(b".starts_with(") {
+                Some(".starts_with(".len())
+            } else {
+                None
+            };
+            if let Some(clen) = call_len {
+                let mut q = skip_ascii_ws(bytes, cur + clen);
+                if bytes.get(q) == Some(&b'"') {
+                    q += 1;
+                    let val_start = q;
+                    if bytes.get(q) == Some(&b'/') {
+                        q += 1;
+                        let after_slash = q;
+                        while q < bytes.len() && is_api_path_byte(bytes[q]) {
+                            q += 1;
+                        }
+                        if q > after_slash && bytes.get(q) == Some(&b'"') {
+                            let val_end = q;
+                            q = skip_ascii_ws(bytes, q + 1);
+                            if bytes.get(q) == Some(&b')') {
+                                out.push(text[val_start..val_end].to_string());
+                                pos = q + 1;
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        pos += 1;
+    }
+    out
+}
+
+fn match_method_prefix(bytes: &[u8], pos: usize, methods: &[&str]) -> Option<usize> {
+    let mut cur = skip_ascii_ws(bytes, pos);
+    if bytes.get(cur) == Some(&b'&') {
+        cur += 1;
+    }
+    if !bytes[cur..].starts_with(b"Method::") {
+        return None;
+    }
+    cur += b"Method::".len();
+    for m in methods {
+        if bytes[cur..].starts_with(m.as_bytes())
+            && !bytes.get(cur + m.len()).is_some_and(|b| is_ident_byte(*b))
+        {
+            return Some(cur + m.len());
+        }
+    }
+    None
+}
+
+fn extract_match_method_routes(text: &str) -> Vec<String> {
+    const METHODS: [&str; 6] = ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD"];
+    let bytes = text.as_bytes();
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+
+    while pos < bytes.len() {
+        if bytes[pos] == b'('
+            && let Some(after_method) = match_method_prefix(bytes, pos + 1, &METHODS)
+        {
+            let mut cur = skip_ascii_ws(bytes, after_method);
+            if bytes.get(cur) == Some(&b',') {
+                cur = skip_ascii_ws(bytes, cur + 1);
+                if bytes.get(cur) == Some(&b'"') {
+                    cur += 1;
+                    let val_start = cur;
+                    if bytes.get(cur) == Some(&b'/') {
+                        cur += 1;
+                        let after_slash = cur;
+                        while cur < bytes.len() && is_api_path_byte(bytes[cur]) {
+                            cur += 1;
+                        }
+                        if cur > after_slash && bytes.get(cur) == Some(&b'"') {
+                            let val_end = cur;
+                            cur = skip_ascii_ws(bytes, cur + 1);
+                            if bytes.get(cur) == Some(&b')') {
+                                out.push(text[val_start..val_end].to_string());
+                                pos = cur + 1;
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        pos += 1;
+    }
+    out
+}
+
+fn extract_qa_segment_tuples(text: &str) -> Vec<Vec<String>> {
+    const METHODS: [&str; 5] = ["GET", "POST", "PUT", "PATCH", "DELETE"];
+    let bytes = text.as_bytes();
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+
+    while pos < bytes.len() {
+        if bytes[pos] == b'('
+            && let Some(after_method) = match_method_prefix(bytes, pos + 1, &METHODS)
+        {
+            let mut cur = skip_ascii_ws(bytes, after_method);
+            if bytes.get(cur) == Some(&b',') {
+                cur = skip_ascii_ws(bytes, cur + 1);
+                if bytes.get(cur) == Some(&b'[') {
+                    cur += 1;
+                    let mut segs = Vec::new();
+                    let mut valid = true;
+                    loop {
+                        cur = skip_ascii_ws(bytes, cur);
+                        if bytes.get(cur) == Some(&b']') {
+                            cur += 1;
+                            break;
+                        }
+                        if bytes.get(cur) != Some(&b'"') {
+                            valid = false;
+                            break;
+                        }
+                        cur += 1;
+                        let seg_start = cur;
+                        while cur < bytes.len() && is_segment_byte(bytes[cur]) {
+                            cur += 1;
+                        }
+                        if cur == seg_start || bytes.get(cur) != Some(&b'"') {
+                            valid = false;
+                            break;
+                        }
+                        segs.push(text[seg_start..cur].to_string());
+                        cur += 1;
+                        cur = skip_ascii_ws(bytes, cur);
+                        if bytes.get(cur) == Some(&b',') {
+                            cur += 1;
+                        }
+                    }
+                    if valid && !segs.is_empty() {
+                        cur = skip_ascii_ws(bytes, cur);
+                        if bytes.get(cur) == Some(&b')') {
+                            out.push(segs);
+                            pos = cur + 1;
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+        pos += 1;
+    }
+    out
+}
+
+pub fn collect_api_routes(repo_root: &Path) -> BTreeSet<String> {
+    let srv_root = repo_root
+        .join("server-rs")
+        .join("crates")
+        .join("af-desk-server")
+        .join("src");
+    let mut found = BTreeSet::new();
+    for path in walk_files_with_extension(&srv_root, "rs") {
+        let rel = to_rel_posix(&path, &srv_root);
+        if !is_http_dispatch_file(&rel) {
+            continue;
+        }
+        let prod = strip_rust_cfg_test(&read_text_lossy(&path));
+
+        if rel == "routes_wave0.rs" {
+            for m in extract_var_eq_paths(&prod, &["path"], "/api/", is_wave0_path_byte) {
+                found.insert(m.trim_end_matches('/').to_string());
+            }
+            continue;
+        }
+
+        if rel == "skills_sync.rs" && prod.contains("strip_prefix(\"/skills/sync\")") {
+            for sub in extract_match_method_routes(&prod) {
+                found.insert(format!("/api/skills/sync{}", sub.trim_end_matches('/')));
+            }
+            continue;
+        }
+
+        if rel == "qa_browser/routes.rs" && prod.contains("strip_prefix(\"/api/qa/\")") {
+            for segs in extract_qa_segment_tuples(&prod) {
+                found.insert(format!("/api/qa/{}", segs.join("/")));
+            }
+            continue;
+        }
+
+        const BATCH_PREFIXES: [&str; 5] = [
+            "routes_batch1/",
+            "routes_batch2/",
+            "routes_batch3/",
+            "features/read_api/",
+            "features/af_cli/",
+        ];
+        if BATCH_PREFIXES.iter().any(|p| rel.starts_with(p)) {
+            for sub in extract_var_eq_paths(&prod, &["path", "trimmed"], "/", is_api_path_byte) {
+                if let Some(route) = normalize_api_subpath(&sub) {
+                    found.insert(route);
+                }
+            }
+            for sub in extract_var_call_paths(&prod) {
+                if let Some(route) = normalize_api_subpath(&sub) {
+                    found.insert(route);
+                }
+            }
+        }
+
+        if rel == "routes_batch3/bots_platform.rs" {
+            for sub in extract_match_method_routes(&prod) {
+                if !sub.starts_with("/api/") {
+                    found.insert(format!("/api/bots{}", sub.trim_end_matches('/')));
+                }
+            }
+            if prod.contains("sub == \"/rooms\"") {
+                found.insert("/api/rooms".to_string());
+                found.insert("/api/bots/rooms".to_string());
+            }
+        }
+    }
+    found
+}
+
+pub fn parse_cited_tokens_str(text: &str) -> Vec<CitedToken> {
+    let mut tokens = Vec::new();
+    for (idx, line) in text.lines().enumerate() {
+        let line_no = idx + 1;
+        let bytes = line.as_bytes();
+        let mut pos = 0usize;
+        while pos < bytes.len() {
+            if bytes[pos] == b'`' {
+                let start = pos + 1;
+                if let Some(end_rel) = line[start..].find('`') {
+                    let inside = &line[start..start + end_rel];
+                    if let Some((kind, value)) = inside.split_once(':')
+                        && ALL_KINDS.contains(&kind)
+                        && !value.is_empty()
+                        && !value.chars().any(char::is_whitespace)
+                    {
+                        tokens.push(CitedToken {
+                            kind: kind.to_string(),
+                            value: value.to_string(),
+                            line: line_no,
+                        });
+                    }
+                    pos = start + end_rel + 1;
+                    continue;
+                }
+            }
+            pos += 1;
+        }
+    }
+    tokens
+}
+
+pub fn parse_cited_tokens(feature_map_path: &Path) -> io::Result<Vec<CitedToken>> {
+    let text = fs::read_to_string(feature_map_path)?;
+    Ok(parse_cited_tokens_str(&text))
+}
+
+pub fn verify_feature_map(repo_root: &Path, feature_map_path: &Path) -> FeatureMapReport {
+    if !feature_map_path.is_file() {
+        return FeatureMapReport {
+            ok: false,
+            error: Some(format!(
+                "Feature map not found: {}",
+                feature_map_path.display()
+            )),
+            feature_map: None,
+            total_cited_occurrences: None,
+            unique_counts: None,
+            live_catalog_counts: None,
+            empty_kinds: None,
+            counts: Some(BTreeMap::new()),
+            missing: Vec::new(),
+        };
+    }
+
+    let cited = match parse_cited_tokens(feature_map_path) {
+        Ok(tokens) => tokens,
+        Err(err) => {
+            return FeatureMapReport {
+                ok: false,
+                error: Some(format!(
+                    "Failed to read feature map {}: {err}",
+                    feature_map_path.display()
+                )),
+                feature_map: None,
+                total_cited_occurrences: None,
+                unique_counts: None,
+                live_catalog_counts: None,
+                empty_kinds: None,
+                counts: Some(BTreeMap::new()),
+                missing: Vec::new(),
+            };
+        }
+    };
+
+    let mut live_sets: BTreeMap<&str, BTreeSet<String>> = BTreeMap::new();
+    live_sets.insert("testid", collect_web_testids(repo_root));
+    live_sets.insert("gpui-id", collect_gpui_ids(repo_root));
+    live_sets.insert("ios-id", collect_ios_ids(repo_root));
+    live_sets.insert("android-tag", collect_android_tags(repo_root));
+    live_sets.insert("api", collect_api_routes(repo_root));
+
+    let mut unique_by_kind: BTreeMap<&str, BTreeSet<String>> =
+        ALL_KINDS.iter().map(|k| (*k, BTreeSet::new())).collect();
+    let mut missing = Vec::new();
+    let mut seen_missing: BTreeSet<(String, String)> = BTreeSet::new();
+
+    for token in &cited {
+        if let Some(bucket) = unique_by_kind.get_mut(token.kind.as_str()) {
+            bucket.insert(token.value.clone());
+        }
+        let exists = live_sets
+            .get(token.kind.as_str())
+            .is_some_and(|set| set.contains(&token.value));
+        if !exists {
+            let key = (token.kind.clone(), token.value.clone());
+            if seen_missing.insert(key) {
+                missing.push(MissingToken {
+                    kind: token.kind.clone(),
+                    value: token.value.clone(),
+                    line: token.line,
+                });
+            }
+        }
+    }
+
+    let empty_kinds: Vec<String> = REQUIRED_NON_EMPTY_KINDS
+        .iter()
+        .filter(|k| unique_by_kind.get(**k).is_none_or(BTreeSet::is_empty))
+        .map(|k| (*k).to_string())
+        .collect();
+
+    let counts: BTreeMap<String, usize> = ALL_KINDS
+        .iter()
+        .map(|k| {
+            (
+                k.to_string(),
+                unique_by_kind.get(k).map_or(0, BTreeSet::len),
+            )
+        })
+        .collect();
+    let live_counts: BTreeMap<String, usize> = ALL_KINDS
+        .iter()
+        .map(|k| (k.to_string(), live_sets.get(k).map_or(0, BTreeSet::len)))
+        .collect();
+
+    let ok = missing.is_empty() && empty_kinds.is_empty();
+    FeatureMapReport {
+        ok,
+        error: None,
+        feature_map: Some(feature_map_path.display().to_string()),
+        total_cited_occurrences: Some(cited.len()),
+        unique_counts: Some(counts),
+        live_catalog_counts: Some(live_counts),
+        empty_kinds: Some(empty_kinds),
+        counts: None,
+        missing,
+    }
+}
+
+struct ScopedTempDir {
+    path: PathBuf,
+}
+
+impl ScopedTempDir {
+    fn new(prefix: &str) -> io::Result<Self> {
+        let seq = TEMP_DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = env::temp_dir().join(format!("{prefix}{}-{seq}", std::process::id()));
+        fs::create_dir_all(&dir)?;
+        Ok(Self { path: dir })
+    }
+}
+
+impl Drop for ScopedTempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+pub fn run_self_test(
+    repo_root: &Path,
+    feature_map_path: &Path,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> i32 {
+    let clean_report = verify_feature_map(repo_root, feature_map_path);
+    if !clean_report.ok {
+        let rendered = serde_json::to_string(&clean_report).unwrap_or_default();
+        let _ = writeln!(
+            stderr,
+            "self-test failed: clean feature map did not pass: {rendered}"
+        );
+        return 1;
+    }
+
+    let original = match fs::read_to_string(feature_map_path) {
+        Ok(text) => text,
+        Err(err) => {
+            let _ = writeln!(
+                stderr,
+                "self-test failed: unable to read feature map: {err}"
+            );
+            return 1;
+        }
+    };
+
+    let tmp = match ScopedTempDir::new("af-feature-map-selftest-") {
+        Ok(dir) => dir,
+        Err(err) => {
+            let _ = writeln!(stderr, "self-test failed: unable to create temp dir: {err}");
+            return 1;
+        }
+    };
+
+    for (idx, (kind, value)) in SYNTHETIC_DRIFT_PROBES.iter().enumerate() {
+        let probe_path = tmp.path.join(format!("probe-{idx}-{kind}.md"));
+        let probe_body = format!("{original}\n\nProbe: `{kind}:{value}`\n");
+        if let Err(err) = fs::write(&probe_path, probe_body) {
+            let _ = writeln!(stderr, "self-test failed: unable to write probe: {err}");
+            return 1;
+        }
+        let probe_report = verify_feature_map(repo_root, &probe_path);
+        if probe_report.ok {
+            let _ = writeln!(
+                stderr,
+                "self-test failed: synthetic missing {kind}:{value} was not rejected"
+            );
+            return 1;
+        }
+        let matched = probe_report
+            .missing
+            .iter()
+            .any(|item| item.kind == *kind && item.value == *value);
+        if !matched {
+            let _ = writeln!(
+                stderr,
+                "self-test failed: expected {kind}:{value} in missing list"
+            );
+            return 1;
+        }
+    }
+
+    let _ = writeln!(
+        stdout,
+        "PASS: check-feature-map-selectors self-test verified clean map and {}/{} disable-to-fail drift probes.",
+        SYNTHETIC_DRIFT_PROBES.len(),
+        SYNTHETIC_DRIFT_PROBES.len()
+    );
+    0
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OutputFormat {
+    Text,
+    Json,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FeatureMapCliArgs {
+    pub repo_root: PathBuf,
+    pub feature_map: PathBuf,
+    pub format: OutputFormat,
+    pub self_test: bool,
+}
+
+pub fn parse_cli_args(args: &[String]) -> Result<Option<FeatureMapCliArgs>, String> {
+    let mut repo_root = PathBuf::from(".");
+    let mut feature_map = PathBuf::from("docs/qa/desk-feature-map.md");
+    let mut format = OutputFormat::Text;
+    let mut self_test = false;
+
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--repo-root" => {
+                i += 1;
+                let val = args
+                    .get(i)
+                    .ok_or_else(|| "Missing value for --repo-root".to_string())?;
+                repo_root = PathBuf::from(val);
+            }
+            "--feature-map" => {
+                i += 1;
+                let val = args
+                    .get(i)
+                    .ok_or_else(|| "Missing value for --feature-map".to_string())?;
+                feature_map = PathBuf::from(val);
+            }
+            "--format" => {
+                i += 1;
+                let val = args
+                    .get(i)
+                    .ok_or_else(|| "Missing value for --format".to_string())?;
+                format = match val.as_str() {
+                    "text" => OutputFormat::Text,
+                    "json" => OutputFormat::Json,
+                    other => {
+                        return Err(format!(
+                            "Invalid --format value '{other}' (expected text or json)"
+                        ));
+                    }
+                };
+            }
+            "--self-test" => {
+                self_test = true;
+            }
+            "-h" | "--help" => {
+                return Ok(None);
+            }
+            other => {
+                return Err(format!("Unknown argument: {other}"));
+            }
+        }
+        i += 1;
+    }
+
+    Ok(Some(FeatureMapCliArgs {
+        repo_root,
+        feature_map,
+        format,
+        self_test,
+    }))
+}
+
+pub fn run_cli(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn Write) -> i32 {
+    let parsed = match parse_cli_args(args) {
+        Ok(Some(cfg)) => cfg,
+        Ok(None) => {
+            let _ = writeln!(
+                stdout,
+                "Usage: af-feature-map-check [--repo-root <dir>] [--feature-map <file>] [--format text|json] [--self-test]"
+            );
+            return 0;
+        }
+        Err(msg) => {
+            let _ = writeln!(stderr, "ERROR: {msg}");
+            return 2;
+        }
+    };
+
+    let repo_root = fs::canonicalize(&parsed.repo_root).unwrap_or(parsed.repo_root);
+    let feature_map_path = if parsed.feature_map.is_absolute() {
+        parsed.feature_map
+    } else {
+        repo_root.join(&parsed.feature_map)
+    };
+
+    if parsed.self_test {
+        return run_self_test(&repo_root, &feature_map_path, stdout, stderr);
+    }
+
+    let report = verify_feature_map(&repo_root, &feature_map_path);
+    match parsed.format {
+        OutputFormat::Json => {
+            let rendered = serde_json::to_string_pretty(&report).unwrap_or_default();
+            let _ = writeln!(stdout, "{rendered}");
+        }
+        OutputFormat::Text => {
+            if report.ok {
+                let counts = report.unique_counts.as_ref();
+                let count_of = |k: &str| counts.and_then(|c| c.get(k)).copied().unwrap_or(0);
+                let _ = writeln!(
+                    stdout,
+                    "PASS: Desk Feature Map selectors verified (testid={}, gpui-id={}, ios-id={}, android-tag={}, api={})",
+                    count_of("testid"),
+                    count_of("gpui-id"),
+                    count_of("ios-id"),
+                    count_of("android-tag"),
+                    count_of("api")
+                );
+            } else {
+                let _ = writeln!(
+                    stderr,
+                    "FAIL: Desk Feature Map selector integrity check failed"
+                );
+                if let Some(err) = &report.error {
+                    let _ = writeln!(stderr, "  error: {err}");
+                }
+                if let Some(empty) = &report.empty_kinds {
+                    for kind in empty {
+                        let _ = writeln!(stderr, "  empty category: {kind}");
+                    }
+                }
+                for item in &report.missing {
+                    let _ = writeln!(
+                        stderr,
+                        "  line {}: missing {}:{}",
+                        item.line, item.kind, item.value
+                    );
+                }
+            }
+        }
+    }
+
+    if report.ok { 0 } else { 1 }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn workspace_repo_root() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(Path::parent)
+            .and_then(Path::parent)
+            .expect("repo root")
+            .to_path_buf()
+    }
+
+    #[test]
+    fn verifies_repo_feature_map_and_skill_bundle_copy() {
+        let root = workspace_repo_root();
+        let main_map = root.join("docs/qa/desk-feature-map.md");
+        let report = verify_feature_map(&root, &main_map);
+        assert!(report.ok, "main feature map failed: {report:?}");
+
+        let skill_map = root.join("skills/desk/control-desk/1.0.0/references/desk-feature-map.md");
+        let skill_report = verify_feature_map(&root, &skill_map);
+        assert!(
+            skill_report.ok,
+            "skill feature map failed: {skill_report:?}"
+        );
+    }
+
+    #[test]
+    fn self_test_rejects_all_seven_synthetic_drift_probes() {
+        let root = workspace_repo_root();
+        let main_map = root.join("docs/qa/desk-feature-map.md");
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run_self_test(&root, &main_map, &mut out, &mut err);
+        assert_eq!(code, 0, "stderr: {}", String::from_utf8_lossy(&err));
+        let stdout = String::from_utf8_lossy(&out);
+        assert!(stdout.contains("7/7 disable-to-fail drift probes"));
+    }
+
+    #[test]
+    fn scans_colocated_server_and_gpui_feature_directories() {
+        let tmp = ScopedTempDir::new("af-fm-coloc-").expect("temp dir");
+        let root = &tmp.path;
+
+        let web_file = root.join("app/apps/web/src/App.tsx");
+        fs::create_dir_all(web_file.parent().expect("parent")).expect("mkdir");
+        fs::write(&web_file, r#"<div data-testid="coloc-web-id" />"#).expect("write");
+
+        let gpui_file = root.join("experiments/desk-gpui/crates/desk-gpui/src/features/qa/pane.rs");
+        fs::create_dir_all(gpui_file.parent().expect("parent")).expect("mkdir");
+        fs::write(
+            &gpui_file,
+            "fn view() { div().id(\"coloc-gpui-qa-id\"); }\n#[cfg(test)] mod tests { fn t() { div().id(\"test-only-gpui-id\"); } }\n",
+        )
+        .expect("write");
+
+        let ios_file = root.join("mobile/ios/App.swift");
+        fs::create_dir_all(ios_file.parent().expect("parent")).expect("mkdir");
+        fs::write(&ios_file, r#"v.accessibilityIdentifier("coloc-ios-id")"#).expect("write");
+
+        let android_file = root.join("mobile/android/App.kt");
+        fs::create_dir_all(android_file.parent().expect("parent")).expect("mkdir");
+        fs::write(&android_file, r#"Modifier.testTag("coloc-android-tag")"#).expect("write");
+
+        let read_api_file =
+            root.join("server-rs/crates/af-desk-server/src/features/read_api/projects.rs");
+        fs::create_dir_all(read_api_file.parent().expect("parent")).expect("mkdir");
+        fs::write(
+            &read_api_file,
+            "pub fn route(path: &str) { if path == \"/projects\" || path.starts_with(\"/sessions\") {} }\n",
+        )
+        .expect("write");
+
+        let af_cli_file = root.join("server-rs/crates/af-desk-server/src/features/af_cli/cli.rs");
+        fs::create_dir_all(af_cli_file.parent().expect("parent")).expect("mkdir");
+        fs::write(
+            &af_cli_file,
+            "pub fn route(trimmed: &str) { if trimmed == \"/af/status\" {} }\n",
+        )
+        .expect("write");
+
+        let realtime_file =
+            root.join("server-rs/crates/af-desk-server/src/features/realtime/ws_hub.rs");
+        fs::create_dir_all(realtime_file.parent().expect("parent")).expect("mkdir");
+        fs::write(
+            &realtime_file,
+            "pub fn route(path: &str) { if path == \"/dry-run\" {} }\n",
+        )
+        .expect("write");
+
+        let fm = root.join("map.md");
+        fs::write(
+            &fm,
+            "`testid:coloc-web-id` `gpui-id:coloc-gpui-qa-id` `ios-id:coloc-ios-id` `android-tag:coloc-android-tag` `api:/api/projects` `api:/api/sessions` `api:/api/af/status`\n",
+        )
+        .expect("write");
+
+        let report = verify_feature_map(root, &fm);
+        assert!(report.ok, "colocated report failed: {report:?}");
+
+        let gpui_ids = collect_gpui_ids(root);
+        assert!(gpui_ids.contains("coloc-gpui-qa-id"));
+        assert!(!gpui_ids.contains("test-only-gpui-id"));
+
+        let api_routes = collect_api_routes(root);
+        assert!(api_routes.contains("/api/projects"));
+        assert!(api_routes.contains("/api/sessions"));
+        assert!(api_routes.contains("/api/af/status"));
+        assert!(!api_routes.contains("/api/dry-run"));
+    }
+}

@@ -63,6 +63,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "af-desk-tools"
+version = "0.1.0"
+dependencies = [
+ "af-redact",
+ "chrono",
+ "serde",
+ "serde_json",
+ "sha2",
+]
+
+[[package]]
 name = "af-qa-node"
 version = "0.1.0"
 dependencies = [
