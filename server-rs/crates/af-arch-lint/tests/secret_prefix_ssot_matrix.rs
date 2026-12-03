@@ -231,5 +231,9 @@ fn real_repo_passes_secret_prefix_ssot_rule_with_verified_fixtures() {
     .expect("af-arch-lint check runs on repo");
     assert_eq!(report.exit_code, 0, "violations: {:?}", report.violations);
     assert_eq!(report.blocking_count, 0);
-    assert_eq!(report.fixture_verification.verified_rules, 1);
+    assert!(
+        report.fixture_verification.verified_rules >= 1,
+        "expected at least secret-prefix-ssot fixture verified (got {})",
+        report.fixture_verification.verified_rules
+    );
 }

@@ -1,0 +1,359 @@
+#![forbid(unsafe_code)]
+
+use std::collections::BTreeSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use af_adr_lint::diff::parse_unified_diff;
+use af_arch_lint::adapter::{AdapterInvocation, GraphPayload, run_graph_adapter};
+use af_arch_lint::check::{CheckOptions, run_check};
+use af_arch_lint::fixtures::verify_all_rule_fixtures;
+use af_arch_lint::graph::evaluate_graph_rule;
+use af_arch_lint::schema::ArchRulesConfig;
+use af_arch_lint::toml_io::parse_rules_toml;
+use af_arch_lint::universal::evaluate_universal_rule_on_diff;
+
+static TEST_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn workspace_repo_root() -> PathBuf {
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    fs::canonicalize(manifest_dir.join("../../..")).expect("canonical repo root")
+}
+
+fn load_repo_config(repo_root: &Path) -> ArchRulesConfig {
+    let raw = fs::read_to_string(repo_root.join(".agent-flow/arch-rules.toml"))
+        .expect("read arch-rules.toml");
+    parse_rules_toml(&raw).expect("parse arch-rules.toml")
+}
+
+fn temp_tree(label: &str) -> PathBuf {
+    let n = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!(
+        "af-arch-rust-graph-{label}-{}-{n}-{nanos}",
+        std::process::id()
+    ));
+    fs::create_dir_all(&dir).expect("create temp dir");
+    dir
+}
+
+fn write_file(root: &Path, rel: &str, body: &str) {
+    let full = root.join(rel);
+    if let Some(parent) = full.parent() {
+        fs::create_dir_all(parent).expect("create parent");
+    }
+    fs::write(&full, body).expect("write file");
+}
+
+fn run_rust_graph_adapter(repo_root: &Path, target_dir: &Path) -> GraphPayload {
+    let cmd = vec![".agent-flow/checks/rust-module-graph.sh".to_string()];
+    run_graph_adapter(&AdapterInvocation {
+        repo_root,
+        target_dir,
+        rule_id: "rust-module-graph-test",
+        command: &cmd,
+        timeout_sec: 30,
+    })
+    .expect("run rust-module-graph.sh adapter")
+}
+
+#[test]
+fn adapter_extracts_real_edges_and_ignores_comments_strings_and_cfg_test() {
+    let repo_root = workspace_repo_root();
+    let dir = temp_tree("lex-precision");
+
+    write_file(
+        &dir,
+        "server-rs/crates/af-alpha/Cargo.toml",
+        concat!(
+            "[package]\n",
+            "name = \"af-alpha\"\n",
+            "version = \"0.1.0\"\n",
+            "[dependencies]\n",
+            "af-beta = { path = \"../af-beta\" }\n",
+            "[dev-dependencies]\n",
+            "af-gamma = { path = \"../af-gamma\" }\n",
+        ),
+    );
+    write_file(
+        &dir,
+        "server-rs/crates/af-alpha/src/lib.rs",
+        concat!(
+            "mod other;\n",
+            "mod sub;\n",
+            "pub struct Holder {\n",
+            "    #[cfg(test)]\n",
+            "    test_only: Option<u32>,\n",
+            "}\n",
+            "use crate::sub::{\n",
+            "    a,\n",
+            "    b::deep,\n",
+            "};\n",
+            "pub fn prod_entry() {\n",
+            "    let _comment_like = \"use af_gamma::in_string;\\n{\";\n",
+            "    let _raw = r#\"use af_gamma::in_raw; { unbalanced\"#;\n",
+            "    let _ch = '{';\n",
+            "    crate::other::run();\n",
+            "    a();\n",
+            "    deep();\n",
+            "}\n",
+            "pub mod inner {\n",
+            "    pub fn call_parent() {\n",
+            "        super::prod_entry();\n",
+            "    }\n",
+            "}\n",
+            "#[cfg(test)]\n",
+            "mod tests {\n",
+            "    use af_gamma::in_cfg_test;\n",
+            "    const RAW_BRACE: &str = r#\"{\"#;\n",
+            "    fn t() { in_cfg_test(); let _ = RAW_BRACE; }\n",
+            "}\n",
+        ),
+    );
+    write_file(
+        &dir,
+        "server-rs/crates/af-alpha/src/sub/mod.rs",
+        "pub mod b;\npub fn a() {}\n",
+    );
+    write_file(
+        &dir,
+        "server-rs/crates/af-alpha/src/sub/b.rs",
+        "use super::a;\npub fn deep() { a(); }\n",
+    );
+    write_file(
+        &dir,
+        "server-rs/crates/af-alpha/src/other.rs",
+        "use af_beta::helper;\npub fn run() { helper(); }\n",
+    );
+    write_file(
+        &dir,
+        "server-rs/crates/af-beta/src/lib.rs",
+        "pub fn helper() {}\n",
+    );
+    write_file(
+        &dir,
+        "server-rs/crates/af-gamma/src/lib.rs",
+        "pub fn in_cfg_test() {}\n",
+    );
+
+    let payload = run_rust_graph_adapter(&repo_root, &dir);
+    assert_eq!(payload.schema_version, "af-arch-graph/1");
+
+    let edge_pairs: BTreeSet<(String, String)> = payload
+        .edges
+        .iter()
+        .map(|e| (e.from.clone(), e.to.clone()))
+        .collect();
+
+    assert!(edge_pairs.contains(&("af_alpha".to_string(), "af_beta".to_string())));
+    assert!(edge_pairs.contains(&("af_alpha".to_string(), "af_alpha::sub".to_string())));
+    assert!(edge_pairs.contains(&("af_alpha".to_string(), "af_alpha::sub::b".to_string())));
+    assert!(edge_pairs.contains(&("af_alpha".to_string(), "af_alpha::other".to_string())));
+    assert!(edge_pairs.contains(&("af_alpha::sub::b".to_string(), "af_alpha::sub".to_string())));
+    assert!(edge_pairs.contains(&("af_alpha::other".to_string(), "af_beta".to_string())));
+
+    assert!(
+        !edge_pairs
+            .iter()
+            .any(|(_, to)| to == "af_gamma" || to.starts_with("af_gamma::")),
+        "comments, strings, dev-dependencies, and #[cfg(test)] must never emit af_gamma edges: {edge_pairs:?}"
+    );
+    assert!(
+        !edge_pairs.iter().any(|(from, to)| from == to),
+        "adapter must not emit self-edges: {edge_pairs:?}"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn paired_fixtures_verify_and_disable_to_fail_catches_weakened_rules() {
+    let repo_root = workspace_repo_root();
+    let config = load_repo_config(&repo_root);
+
+    let rule_ids: BTreeSet<&str> = config.rules.iter().map(|r| r.id.as_str()).collect();
+    for expected in [
+        "secret-prefix-ssot",
+        "af-redact-leaf-isolation",
+        "af-desk-db-no-server-dep",
+        "af-adr-lint-zero-workspace-deps",
+        "routes-batch1-no-later-batches",
+        "routes-batch2-no-later-batches",
+        "qa-not-import-af-invoker",
+        "desk-gpui-ui-components-pure",
+        "no-rust-dead-code-allow",
+        "no-rust-clippy-allow",
+    ] {
+        assert!(
+            rule_ids.contains(expected),
+            "expected rule '{expected}' in .agent-flow/arch-rules.toml"
+        );
+    }
+
+    let report = verify_all_rule_fixtures(&repo_root, &config);
+    assert!(
+        report.is_ok(),
+        "all paired fixtures must verify cleanly: {:?}",
+        report.failures
+    );
+    assert_eq!(report.verified_rules, config.rules.len());
+
+    let mut weakened_graph = config.clone();
+    let redact_rule = weakened_graph
+        .rules
+        .iter_mut()
+        .find(|r| r.id == "af-redact-leaf-isolation")
+        .expect("af-redact-leaf-isolation rule");
+    redact_rule.deny_targets = vec!["nonexistent_crate".to_string()];
+    let weakened_graph_report = verify_all_rule_fixtures(&repo_root, &weakened_graph);
+    assert!(
+        !weakened_graph_report.is_ok(),
+        "weakening deny_targets must fail paired negative fixture verification"
+    );
+    assert!(
+        weakened_graph_report
+            .failures
+            .iter()
+            .any(|f| f.rule_id == "af-redact-leaf-isolation")
+    );
+
+    let mut weakened_ratchet = config;
+    let dead_code_rule = weakened_ratchet
+        .rules
+        .iter_mut()
+        .find(|r| r.id == "no-rust-dead-code-allow")
+        .expect("no-rust-dead-code-allow rule");
+    dead_code_rule.tokens = vec!["__never_present_token__".to_string()];
+    let weakened_ratchet_report = verify_all_rule_fixtures(&repo_root, &weakened_ratchet);
+    assert!(
+        !weakened_ratchet_report.is_ok(),
+        "weakening diff_token_ratchet tokens must fail paired negative fixture verification"
+    );
+    assert!(
+        weakened_ratchet_report
+            .failures
+            .iter()
+            .any(|f| f.rule_id == "no-rust-dead-code-allow")
+    );
+}
+
+#[test]
+fn transitive_boundary_violation_and_diff_token_ratchet_catch_regressions() {
+    let repo_root = workspace_repo_root();
+    let config = load_repo_config(&repo_root);
+
+    let dir = temp_tree("transitive-violation");
+    write_file(
+        &dir,
+        "server-rs/crates/af-redact/src/lib.rs",
+        "use af_helper::bridge;\npub fn f() { bridge(); }\n",
+    );
+    write_file(
+        &dir,
+        "server-rs/crates/af-helper/src/lib.rs",
+        "use af_desk_server::config::Config;\npub fn bridge() { let _ = std::any::type_name::<Config>(); }\n",
+    );
+    write_file(
+        &dir,
+        "server-rs/crates/af-desk-server/src/config.rs",
+        "pub struct Config;\n",
+    );
+
+    let payload = run_rust_graph_adapter(&repo_root, &dir);
+    let redact_rule = config
+        .rules
+        .iter()
+        .find(|r| r.id == "af-redact-leaf-isolation")
+        .expect("af-redact-leaf-isolation rule");
+    let violations = evaluate_graph_rule(redact_rule, &payload);
+    assert!(
+        !violations.is_empty(),
+        "transitive af_redact -> af_helper -> af_desk_server path must be caught"
+    );
+    assert!(violations[0].message.contains("af_helper"));
+    let _ = fs::remove_dir_all(&dir);
+
+    let dead_code_rule = config
+        .rules
+        .iter()
+        .find(|r| r.id == "no-rust-dead-code-allow")
+        .expect("no-rust-dead-code-allow rule");
+    let clippy_rule = config
+        .rules
+        .iter()
+        .find(|r| r.id == "no-rust-clippy-allow")
+        .expect("no-rust-clippy-allow rule");
+
+    let diff_text = concat!(
+        "diff --git a/server-rs/crates/af-desk-db/src/new_mod.rs b/server-rs/crates/af-desk-db/src/new_mod.rs\n",
+        "new file mode 100644\n",
+        "--- /dev/null\n",
+        "+++ b/server-rs/crates/af-desk-db/src/new_mod.rs\n",
+        "@@ -0,0 +1,6 @@\n",
+        "+const STRING_ONLY: &str = \"#[allow(dead_code)] #[allow(clippy::all)]\";\n",
+        "+#[allow(dead_code)]\n",
+        "+fn unused_fn() {}\n",
+        "+#[allow(clippy::too_many_arguments)]\n",
+        "+pub fn many_args() {}\n",
+        "+pub fn ok() { let _ = STRING_ONLY; }\n",
+    );
+    let file_body = concat!(
+        "const STRING_ONLY: &str = \"#[allow(dead_code)] #[allow(clippy::all)]\";\n",
+        "#[allow(dead_code)]\n",
+        "fn unused_fn() {}\n",
+        "#[allow(clippy::too_many_arguments)]\n",
+        "pub fn many_args() {}\n",
+        "pub fn ok() { let _ = STRING_ONLY; }\n",
+    );
+    let diffs = parse_unified_diff(diff_text);
+
+    let dead_hits = evaluate_universal_rule_on_diff(
+        dead_code_rule,
+        &config.repo.exclude_globs,
+        &diffs,
+        &|_| Some(file_body.to_string()),
+    );
+    assert_eq!(
+        dead_hits.len(),
+        1,
+        "expected only real attribute on line 2: {dead_hits:?}"
+    );
+    assert_eq!(dead_hits[0].line, 2);
+
+    let clippy_hits =
+        evaluate_universal_rule_on_diff(clippy_rule, &config.repo.exclude_globs, &diffs, &|_| {
+            Some(file_body.to_string())
+        });
+    assert_eq!(
+        clippy_hits.len(),
+        1,
+        "expected only real attribute on line 4: {clippy_hits:?}"
+    );
+    assert_eq!(clippy_hits[0].line, 4);
+}
+
+#[test]
+fn real_repo_passes_full_arch_rules_check_with_zero_blocking() {
+    let repo_root = workspace_repo_root();
+    let config_path = repo_root.join(".agent-flow/arch-rules.toml");
+    let report = run_check(&CheckOptions {
+        repo_root,
+        config_path,
+        diff_source: None,
+        allow_policy_update: false,
+    })
+    .expect("af-arch-lint check runs on real repo");
+    assert_eq!(report.exit_code, 0, "violations: {:?}", report.violations);
+    assert_eq!(report.blocking_count, 0);
+    assert!(report.fixture_verification.is_ok());
+    assert!(
+        report.fixture_verification.verified_rules >= 10,
+        "expected >= 10 verified rules, got {}",
+        report.fixture_verification.verified_rules
+    );
+}

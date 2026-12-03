@@ -41,17 +41,17 @@ while [ "$#" -gt 0 ]; do
   esac
 done
 
-echo "[stage 1/8] af-adr-lint Rust self-test suite"
+echo "[stage 1/9] af-adr-lint Rust self-test suite"
 cargo test --manifest-path "$REPO_ROOT/server-rs/Cargo.toml" -p af-adr-lint
 
-echo "[stage 2/8] ADR diff + manifest lint (base=$BASE_REF)"
+echo "[stage 2/9] ADR diff + manifest lint (base=$BASE_REF)"
 LINT_ARGS=(--base "$BASE_REF" --check-manifests)
 if [ "$ALLOW_LEGACY_TS" -eq 1 ]; then
   LINT_ARGS+=(--allow-legacy-ts)
 fi
 sh "$REPO_ROOT/tools/lint-diff.sh" "${LINT_ARGS[@]}"
 
-echo "[stage 3/8] rustfmt --edition 2024 --check on changed .rs files"
+echo "[stage 3/9] rustfmt --edition 2024 --check on changed .rs files"
 MERGE_BASE="$(git -C "$REPO_ROOT" -c core.quotepath=false merge-base "$BASE_REF" HEAD)"
 if [ -z "$MERGE_BASE" ]; then
   echo "check-adr-ci.sh: git merge-base failed for $BASE_REF" >&2
@@ -74,16 +74,16 @@ EOF
 if [ "${#CHANGED_RS[@]}" -gt 0 ]; then
   rustfmt --edition 2024 --check "${CHANGED_RS[@]}"
 else
-  echo "[stage 3/8] no changed .rs files"
+  echo "[stage 3/9] no changed .rs files"
 fi
 
-echo "[stage 4/8] cargo clippy (server-rs workspace)"
+echo "[stage 4/9] cargo clippy (server-rs workspace)"
 cargo clippy --manifest-path "$REPO_ROOT/server-rs/Cargo.toml" --workspace --tests -- -D warnings
 
-echo "[stage 5/8] cargo clippy (desk-protocol)"
+echo "[stage 5/9] cargo clippy (desk-protocol)"
 cargo clippy --manifest-path "$REPO_ROOT/experiments/desk-gpui/Cargo.toml" -p desk-protocol --tests -- -D warnings
 
-echo "[stage 6/8] af-provider-exec zero-deps, < 512 KiB release binary, and tests"
+echo "[stage 6/9] af-provider-exec zero-deps, < 512 KiB release binary, and tests"
 DEP_TREE="$(cargo tree --manifest-path "$REPO_ROOT/Cargo.toml" -p af-provider-exec --edges normal,build)"
 DEP_LINES="$(printf '%s\n' "$DEP_TREE" | wc -l | tr -d ' ')"
 if [ "$DEP_LINES" -ne 1 ]; then
@@ -104,7 +104,7 @@ if [ ! -f "$PROVIDER_EXEC_BIN" ]; then
   exit 1
 fi
 BIN_SIZE="$(wc -c < "$PROVIDER_EXEC_BIN" | tr -d ' ')"
-echo "[stage 6/8] af-provider-exec release binary size: ${BIN_SIZE} bytes (limit: 524288 bytes)"
+echo "[stage 6/9] af-provider-exec release binary size: ${BIN_SIZE} bytes (limit: 524288 bytes)"
 if [ "$BIN_SIZE" -ge 524288 ]; then
   echo "check-adr-ci.sh: af-provider-exec binary size ${BIN_SIZE} bytes >= 524288 bytes (512 KiB)" >&2
   exit 1
@@ -122,7 +122,7 @@ fi
 
 cargo test --manifest-path "$REPO_ROOT/Cargo.toml" -p af-provider-exec
 
-echo "[stage 7/8] Node af boundary & single-core lints"
+echo "[stage 7/9] Node af boundary & single-core lints"
 STAGE7_SKIPPED=0
 STAGE7_SKIP_REASON=""
 if ! command -v node >/dev/null 2>&1; then
@@ -132,7 +132,7 @@ if ! command -v node >/dev/null 2>&1; then
   fi
   STAGE7_SKIPPED=1
   STAGE7_SKIP_REASON="node unavailable"
-  echo "[stage 7/8] SKIPPED (local only): node unavailable (CI=true/--strict fails closed)"
+  echo "[stage 7/9] SKIPPED (local only): node unavailable (CI=true/--strict fails closed)"
 elif [ "$STRICT_MODE" -eq 1 ] && ! command -v pnpm >/dev/null 2>&1; then
   echo "check-adr-ci.sh: Stage 7 failed (pnpm unavailable under CI=true/--strict)" >&2
   exit 1
@@ -143,17 +143,20 @@ elif [ ! -d "$REPO_ROOT/app/node_modules/vitest" ]; then
   fi
   STAGE7_SKIPPED=1
   STAGE7_SKIP_REASON="app/node_modules/vitest not installed"
-  echo "[stage 7/8] SKIPPED (local only): app/node_modules/vitest not installed (CI=true/--strict fails closed)"
+  echo "[stage 7/9] SKIPPED (local only): app/node_modules/vitest not installed (CI=true/--strict fails closed)"
 else
   node "$REPO_ROOT/app/scripts/lint-af-boundaries.mjs"
   node "$REPO_ROOT/app/scripts/lint-single-core.mjs"
 fi
 
-echo "[stage 8/8] provider_conformance test suite"
+echo "[stage 8/9] provider_conformance test suite"
 cargo test --manifest-path "$REPO_ROOT/server-rs/Cargo.toml" -p af-desk-server --test provider_conformance
 
+echo "[stage 9/9] af-arch-lint architecture boundary & fixture gate"
+cargo run --quiet --manifest-path "$REPO_ROOT/server-rs/Cargo.toml" -p af-arch-lint --bin af-arch-lint -- check --repo-root "$REPO_ROOT" --config "$REPO_ROOT/.agent-flow/arch-rules.toml"
+
 if [ "$STAGE7_SKIPPED" -eq 1 ]; then
-  echo "PASS (local): 7/8 stages ran; Stage 7 skipped (${STAGE7_SKIP_REASON}; CI=true fails closed)"
+  echo "PASS (local): 8/9 stages ran; Stage 7 skipped (${STAGE7_SKIP_REASON}; CI=true fails closed)"
 else
-  echo "check-adr-ci.sh: all 8 stages passed"
+  echo "check-adr-ci.sh: all 9 stages passed"
 fi

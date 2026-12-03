@@ -18,3 +18,163 @@ origin = "PR-2c"
 [rules.fixtures]
 positive = ".agent-flow/checks/fixtures/secret-prefix-ssot/positive"
 negative = ".agent-flow/checks/fixtures/secret-prefix-ssot/negative"
+
+[[rules]]
+id = "af-redact-leaf-isolation"
+kind = "graph_adapter"
+mode = "blocking"
+enabled = true
+description = "af-redact는 최하위 리프 크레이트로 상위 워크스페이스 크레이트를 참조하지 않는다"
+command = [".agent-flow/checks/rust-module-graph.sh"]
+timeout_sec = 30
+graph_policy = "layer_deny"
+from_modules = ["af_redact", "af_redact::*"]
+deny_targets = ["af_desk_db", "af_desk_db::*", "af_desk_server", "af_desk_server::*", "af_skill_bundle", "af_skill_bundle::*", "af_skills_mcp", "af_skills_mcp::*", "af_skills_sync", "af_skills_sync::*", "desk_gpui", "desk_gpui::*", "desk_protocol", "desk_protocol::*"]
+transitive = true
+origin = "issue-194"
+
+[rules.fixtures]
+positive = ".agent-flow/checks/fixtures/af-redact-leaf-isolation/positive"
+negative = ".agent-flow/checks/fixtures/af-redact-leaf-isolation/negative"
+
+[[rules]]
+id = "af-desk-db-no-server-dep"
+kind = "graph_adapter"
+mode = "blocking"
+enabled = true
+description = "af-desk-db는 af-desk-server나 desk-gpui에 의존하지 않는다"
+command = [".agent-flow/checks/rust-module-graph.sh"]
+timeout_sec = 30
+graph_policy = "layer_deny"
+from_modules = ["af_desk_db", "af_desk_db::*"]
+deny_targets = ["af_desk_server", "af_desk_server::*", "desk_gpui", "desk_gpui::*"]
+transitive = true
+origin = "issue-194"
+
+[rules.fixtures]
+positive = ".agent-flow/checks/fixtures/af-desk-db-no-server-dep/positive"
+negative = ".agent-flow/checks/fixtures/af-desk-db-no-server-dep/negative"
+
+[[rules]]
+id = "af-adr-lint-zero-workspace-deps"
+kind = "graph_adapter"
+mode = "blocking"
+enabled = true
+description = "af-adr-lint는 외부 및 상위 워크스페이스 크레이트 의존성 0개 불변식을 유지한다"
+command = [".agent-flow/checks/rust-module-graph.sh"]
+timeout_sec = 30
+graph_policy = "layer_deny"
+from_modules = ["af_adr_lint", "af_adr_lint::*"]
+deny_targets = ["af_arch_lint", "af_arch_lint::*", "af_desk_db", "af_desk_db::*", "af_desk_server", "af_desk_server::*", "af_redact", "af_redact::*"]
+transitive = true
+origin = "issue-194"
+
+[rules.fixtures]
+positive = ".agent-flow/checks/fixtures/af-adr-lint-zero-workspace-deps/positive"
+negative = ".agent-flow/checks/fixtures/af-adr-lint-zero-workspace-deps/negative"
+
+[[rules]]
+id = "routes-batch1-no-later-batches"
+kind = "graph_adapter"
+mode = "blocking"
+enabled = true
+description = "routes_batch1은 후속 배치 모듈(routes_batch2..4)을 직접 import하지 않는다"
+command = [".agent-flow/checks/rust-module-graph.sh"]
+timeout_sec = 30
+graph_policy = "layer_deny"
+from_modules = ["af_desk_server::routes_batch1", "af_desk_server::routes_batch1::*"]
+deny_targets = ["af_desk_server::routes_batch2", "af_desk_server::routes_batch2::*", "af_desk_server::routes_batch3", "af_desk_server::routes_batch3::*", "af_desk_server::routes_batch4", "af_desk_server::routes_batch4::*"]
+transitive = false
+origin = "issue-194"
+
+[rules.fixtures]
+positive = ".agent-flow/checks/fixtures/routes-batch1-no-later-batches/positive"
+negative = ".agent-flow/checks/fixtures/routes-batch1-no-later-batches/negative"
+
+[[rules]]
+id = "routes-batch2-no-later-batches"
+kind = "graph_adapter"
+mode = "blocking"
+enabled = true
+description = "routes_batch2는 후속 배치 모듈(routes_batch3..4)을 직접 import하지 않는다"
+command = [".agent-flow/checks/rust-module-graph.sh"]
+timeout_sec = 30
+graph_policy = "layer_deny"
+from_modules = ["af_desk_server::routes_batch2", "af_desk_server::routes_batch2::*"]
+deny_targets = ["af_desk_server::routes_batch3", "af_desk_server::routes_batch3::*", "af_desk_server::routes_batch4", "af_desk_server::routes_batch4::*"]
+transitive = false
+origin = "issue-194"
+
+[rules.fixtures]
+positive = ".agent-flow/checks/fixtures/routes-batch2-no-later-batches/positive"
+negative = ".agent-flow/checks/fixtures/routes-batch2-no-later-batches/negative"
+
+[[rules]]
+id = "qa-not-import-af-invoker"
+kind = "graph_adapter"
+mode = "blocking"
+enabled = true
+description = "QA 브라우저와 QA 노드 임대 모듈은 af CLI 실행기를 참조하지 않는다"
+command = [".agent-flow/checks/rust-module-graph.sh"]
+timeout_sec = 30
+graph_policy = "layer_deny"
+from_modules = ["af_desk_db::qa_nodes_leases", "af_desk_server::qa_browser", "af_desk_server::qa_browser::*"]
+deny_targets = ["af_desk_server::routes_batch2::af_cli", "af_desk_server::routes_batch2::af_compositions"]
+transitive = true
+origin = "issue-194"
+
+[rules.fixtures]
+positive = ".agent-flow/checks/fixtures/qa-not-import-af-invoker/positive"
+negative = ".agent-flow/checks/fixtures/qa-not-import-af-invoker/negative"
+
+[[rules]]
+id = "desk-gpui-ui-components-pure"
+kind = "graph_adapter"
+mode = "blocking"
+enabled = true
+description = "desk-gpui의 theme와 ui_components는 백엔드 및 전송 계층을 참조하지 않는다"
+command = [".agent-flow/checks/rust-module-graph.sh"]
+timeout_sec = 30
+graph_policy = "layer_deny"
+from_modules = ["desk_gpui::theme", "desk_gpui::ui_components", "desk_gpui::ui_components::*"]
+deny_targets = ["desk_gpui::backend", "desk_gpui::server_host", "desk_gpui::remote_attach", "desk_gpui::chat_transport"]
+transitive = true
+origin = "issue-194"
+
+[rules.fixtures]
+positive = ".agent-flow/checks/fixtures/desk-gpui-ui-components-pure/positive"
+negative = ".agent-flow/checks/fixtures/desk-gpui-ui-components-pure/negative"
+
+[[rules]]
+id = "no-rust-dead-code-allow"
+kind = "diff_token_ratchet"
+mode = "ratchet_diff"
+enabled = true
+description = "server-rs 크레이트에 dead_code 린트 억제를 새로 넣지 않는다"
+scope_globs = ["server-rs/crates/**/*.rs"]
+exclude_globs = ["server-rs/crates/af-skills-sync/tests/common/mod.rs"]
+tokens = ["#[allow(dead_code)]", "#![allow(dead_code)]"]
+net_delta = false
+origin = "issue-194"
+remove_when = "af-skills-sync/tests/common/mod.rs의 기존 inner dead_code 억제 제거 후 exclude_globs 삭제"
+
+[rules.fixtures]
+positive = ".agent-flow/checks/fixtures/no-rust-dead-code-allow/positive"
+negative = ".agent-flow/checks/fixtures/no-rust-dead-code-allow/negative"
+
+[[rules]]
+id = "no-rust-clippy-allow"
+kind = "diff_token_ratchet"
+mode = "ratchet_diff"
+enabled = true
+description = "server-rs 크레이트에 clippy 린트 억제를 새로 넣지 않는다"
+scope_globs = ["server-rs/crates/**/*.rs"]
+exclude_globs = ["server-rs/crates/af-desk-server/src/room_runner.rs", "server-rs/crates/af-desk-db/src/rooms.rs"]
+tokens = ["#[allow(clippy::", "#![allow(clippy::"]
+net_delta = false
+origin = "issue-194"
+remove_when = "room_runner.rs와 rooms.rs의 기존 too_many_arguments 억제 제거 후 exclude_globs 삭제"
+
+[rules.fixtures]
+positive = ".agent-flow/checks/fixtures/no-rust-clippy-allow/positive"
+negative = ".agent-flow/checks/fixtures/no-rust-clippy-allow/negative"
