@@ -1382,8 +1382,11 @@ public struct ProjectSessionState: Sendable, Equatable {
     public var isFetching: Bool
     public var loadGeneration: Int
     public var isSending: Bool
+    public var isAwaitingReply: Bool
     public var sendingAttachmentCount: Int
     public var liveProgressLabel: String?
+    public var turnStartedAt: Date?
+    public var livenessGuard: ProgressLivenessGuard
     public var activeSendToken: Int?
     public var nextSendToken: Int
     public var errorMessage: String?
@@ -1399,8 +1402,11 @@ public struct ProjectSessionState: Sendable, Equatable {
         isFetching: Bool = false,
         loadGeneration: Int = 0,
         isSending: Bool = false,
+        isAwaitingReply: Bool = false,
         sendingAttachmentCount: Int = 0,
         liveProgressLabel: String? = nil,
+        turnStartedAt: Date? = nil,
+        livenessGuard: ProgressLivenessGuard = ProgressLivenessGuard(),
         activeSendToken: Int? = nil,
         nextSendToken: Int = 0,
         errorMessage: String? = nil
@@ -1415,17 +1421,27 @@ public struct ProjectSessionState: Sendable, Equatable {
         self.isFetching = isFetching
         self.loadGeneration = loadGeneration
         self.isSending = isSending
+        self.isAwaitingReply = isAwaitingReply
         self.sendingAttachmentCount = sendingAttachmentCount
         self.liveProgressLabel = liveProgressLabel
+        self.turnStartedAt = turnStartedAt
+        self.livenessGuard = livenessGuard
         self.activeSendToken = activeSendToken
         self.nextSendToken = nextSendToken
         self.errorMessage = errorMessage
+    }
+
+    public var isTurnInFlight: Bool {
+        (session?.isActiveTurn ?? false)
+            || isAwaitingReply
+            || (liveProgressLabel?.isEmpty == false)
     }
 }
 
 public enum ProjectSessionIntent: Sendable, Equatable {
     case open(sessionId: String, projectName: String, cachedSession: ProjectSessionSummary?)
     case refresh
+    case forceRefresh
     case loaded(ProjectSessionDetail, generation: Int)
     case loadFailed(String, generation: Int)
     case selectModel(ComposerModel?)
@@ -1435,8 +1451,8 @@ public enum ProjectSessionIntent: Sendable, Equatable {
     case sendMessage
     case messageSent(sessionId: String, sentText: String, sendToken: Int)
     case sendFailed(sessionId: String, message: String, sendToken: Int)
-    case realtimeProgress(label: String?)
-    case realtimeTerminal
+    case realtimeProgress(turnId: String? = nil, label: String?)
+    case realtimeTerminal(turnId: String? = nil)
 }
 
 public enum ProjectSessionEffect: Sendable, Equatable {
@@ -1495,11 +1511,14 @@ public struct ProjectSessionReducer: MviReducer {
                 next.selectedModel = nil
                 next.activeSendToken = nil
                 next.isSending = false
+                next.isAwaitingReply = false
                 next.sendingAttachmentCount = 0
                 next.liveProgressLabel = nil
+                next.turnStartedAt = cachedSession?.isActiveTurn == true ? Date() : nil
+                next.livenessGuard = ProgressLivenessGuard()
             } else {
                 if !projectName.isEmpty { next.projectName = projectName }
-                if let cachedSession { next.session = cachedSession }
+                if next.session == nil, let cachedSession { next.session = cachedSession }
             }
             next.loadGeneration += 1
             next.isFetching = true
@@ -1514,6 +1533,13 @@ public struct ProjectSessionReducer: MviReducer {
             next.errorMessage = nil
             return ReduceResult(state: next, effects: [.fetchSession(sessionId: next.sessionId, generation: next.loadGeneration)])
 
+        case .forceRefresh:
+            guard !next.sessionId.isEmpty else { return ReduceResult(state: next) }
+            next.loadGeneration += 1
+            next.isFetching = true
+            next.errorMessage = nil
+            return ReduceResult(state: next, effects: [.fetchSession(sessionId: next.sessionId, generation: next.loadGeneration)])
+
         case .loaded(let detail, let generation):
             guard generation == next.loadGeneration,
                   next.sessionId.isEmpty || detail.session.id == next.sessionId else {
@@ -1521,6 +1547,7 @@ public struct ProjectSessionReducer: MviReducer {
             }
             next.isFetching = false
             next.isLoading = false
+            next.isAwaitingReply = false
             next.errorMessage = nil
             let sameAfRun = next.session?.afRun != nil && next.session?.afRun == detail.session.afRun
             let resolvedCardState: CardState?
@@ -1535,8 +1562,14 @@ public struct ProjectSessionReducer: MviReducer {
                 ? detail.session
                 : detail.session.withLinkedCardState(resolvedCardState)
             next.messages = detail.messages
-            if !(next.session?.isActiveTurn ?? false) {
+            if next.session?.isActiveTurn == true {
+                if next.turnStartedAt == nil {
+                    let latestUserDate = detail.messages.last?.role == .user ? detail.messages.last?.createdAt : nil
+                    next.turnStartedAt = latestUserDate ?? Date()
+                }
+            } else {
                 next.liveProgressLabel = nil
+                next.turnStartedAt = nil
             }
             return ReduceResult(state: next)
 
@@ -1588,6 +1621,9 @@ public struct ProjectSessionReducer: MviReducer {
             }
             next.activeSendToken = nil
             next.isSending = false
+            next.isAwaitingReply = true
+            next.turnStartedAt = Date()
+            next.liveProgressLabel = nil
             next.sendingAttachmentCount = 0
             next.errorMessage = nil
             if next.composerText.trimmingCharacters(in: .whitespacesAndNewlines) == sentText {
@@ -1608,14 +1644,27 @@ public struct ProjectSessionReducer: MviReducer {
             next.errorMessage = message
             return ReduceResult(state: next)
 
-        case .realtimeProgress(let label):
+        case .realtimeProgress(let turnId, let label):
+            if let turnId = turnId?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !turnId.isEmpty,
+               next.livenessGuard.isTurnTerminal(turnId) {
+                return ReduceResult(state: next)
+            }
             if let label, !label.isEmpty {
                 next.liveProgressLabel = label
+                if next.turnStartedAt == nil {
+                    next.turnStartedAt = Date()
+                }
             }
             return ReduceResult(state: next)
 
-        case .realtimeTerminal:
+        case .realtimeTerminal(let turnId):
+            if let turnId = turnId?.trimmingCharacters(in: .whitespacesAndNewlines), !turnId.isEmpty {
+                next.livenessGuard.markTurnTerminal(turnId)
+            }
             next.liveProgressLabel = nil
+            next.isAwaitingReply = false
+            next.turnStartedAt = nil
             guard !next.sessionId.isEmpty else { return ReduceResult(state: next) }
             next.loadGeneration += 1
             next.isFetching = true

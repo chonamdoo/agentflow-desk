@@ -1,0 +1,595 @@
+import AgentFlowAGUI
+@testable import AgentFlowData
+import AgentFlowDesignSystem
+import AgentFlowDomain
+@testable import AgentFlowFeatures
+import Foundation
+import SwiftUI
+import XCTest
+
+private final class ProjectSessionScriptedSocket: DeskWebSocketConnection, @unchecked Sendable {
+    enum Step: Sendable {
+        case receive(String)
+        case fail(URLError.Code)
+        case suspendUntilCancelled
+    }
+
+    private let lock = NSLock()
+    private var steps: [Step]
+    private var sentTexts: [String] = []
+
+    init(steps: [Step]) {
+        self.steps = steps
+    }
+
+    func resume() {}
+
+    func receive() async throws -> URLSessionWebSocketTask.Message {
+        let next = dequeueStep()
+        switch next {
+        case .receive(let text):
+            return .string(text)
+        case .fail(let code):
+            throw URLError(code)
+        case .suspendUntilCancelled, nil:
+            try await Task.sleep(for: .seconds(3600))
+            throw CancellationError()
+        }
+    }
+
+    private func dequeueStep() -> Step? {
+        lock.withLock {
+            guard !steps.isEmpty else { return nil }
+            return steps.removeFirst()
+        }
+    }
+
+    func send(_ message: URLSessionWebSocketTask.Message) async throws {
+        if case .string(let text) = message {
+            lock.withLock {
+                sentTexts.append(text)
+            }
+        }
+    }
+
+    func cancel(with closeCode: URLSessionWebSocketTask.CloseCode, reason: Data?) {}
+
+    func recordedSentTexts() -> [String] {
+        lock.withLock { sentTexts }
+    }
+}
+
+private final class ProjectSessionTestTokenStore: SecureTokenStore, @unchecked Sendable {
+    private let lock = NSLock()
+    private var tokens: [String: String] = [:]
+
+    func saveToken(_ token: String, forKey key: String) throws {
+        lock.withLock { tokens[key] = token }
+    }
+
+    func loadToken(forKey key: String) -> String? {
+        lock.withLock { tokens[key] }
+    }
+
+    func deleteToken(forKey key: String) {
+        lock.withLock { _ = tokens.removeValue(forKey: key) }
+    }
+}
+
+private final class ControlledProjectRepository: ProjectRepository, @unchecked Sendable {
+    private let lock = NSLock()
+    private var fetchCallCount = 0
+    private let onFetch: @Sendable (Int, String) async throws -> ProjectSessionDetail
+
+    init(onFetch: @escaping @Sendable (Int, String) async throws -> ProjectSessionDetail) {
+        self.onFetch = onFetch
+    }
+
+    var totalFetchCalls: Int {
+        lock.withLock { fetchCallCount }
+    }
+
+    func fetchProjects() async throws -> [ProjectSummary] { [] }
+    func fetchIssues(projectId: String) async throws -> [IssueSummary] { [] }
+
+    func resolveOrchestratorSession() async throws -> ProjectSessionSummary {
+        ProjectSessionSummary(id: "orch", projectId: "", title: "홈", status: "idle")
+    }
+
+    func sendOrchestratorPrompt(_ prompt: String, model: ComposerModel?) async throws -> OrchestratorPromptReceipt {
+        OrchestratorPromptReceipt(sessionId: "orch", turnId: nil, status: "running")
+    }
+
+    func fetchSessionDetail(sessionId: String) async throws -> ProjectSessionDetail {
+        let callIndex = lock.withLock {
+            fetchCallCount += 1
+            return fetchCallCount
+        }
+        return try await onFetch(callIndex, sessionId)
+    }
+
+    func sendSessionMessage(sessionId: String, text: String, model: ComposerModel?) async throws -> String {
+        "running"
+    }
+}
+
+final class ProjectSessionRealtimeRecoveryTests: XCTestCase {
+    private let sessionId = "ff9e4068-5639-4b2b-91d9-12c9cad17a65"
+    private let threadId = "9b6e4b37-7d12-49cc-afab-f8a5046990ef"
+    private let turnId = "72e5c2a4-f419-496c-8d53-ae80babd4c03"
+    private let assistantItemId = "4628b85a-1c3d-417e-a422-902c72c2bdf2"
+
+    func testRealSessionDetailPayloadWithPosition33FileEvidenceAndTimeoutErrorsDecodesCleanly() throws {
+        let json = """
+        {
+          "session": {
+            "id": "\(sessionId)",
+            "projectId": "299774561c21",
+            "title": "하잉",
+            "purpose": "Session",
+            "status": "idle",
+            "role": "pm",
+            "provider": "claude",
+            "model": "claude-opus-5-5",
+            "archivedAt": null,
+            "updatedAt": "2026-12-03T11:49:41.265127+00:00",
+            "createdAt": "2026-11-29T07:41:18.522903+00:00",
+            "afRun": null,
+            "rootThreadId": "\(threadId)"
+          },
+          "threads": [
+            { "id": "\(threadId)", "sessionId": "\(sessionId)", "parentThreadId": null }
+          ],
+          "turns": [
+            { "id": "\(turnId)", "sessionId": "\(sessionId)", "threadId": "\(threadId)", "status": "completed" }
+          ],
+          "items": [
+            {
+              "sessionId": "\(sessionId)",
+              "threadId": "\(threadId)",
+              "turnId": "26de3fd4-903c-4354-a0be-910292c0b908",
+              "position": 27,
+              "item": {
+                "id": "6c70df41-b84b-4fdc-a365-f124e1f21892",
+                "input": { "attachments": [], "text": "이전 요청" },
+                "kind": "user_message",
+                "status": "completed"
+              },
+              "createdAt": "2026-12-02T08:49:30.542455+00:00",
+              "updatedAt": "2026-12-02T08:49:30.542455+00:00"
+            },
+            {
+              "sessionId": "\(sessionId)",
+              "threadId": "\(threadId)",
+              "turnId": "26de3fd4-903c-4354-a0be-910292c0b908",
+              "position": 29,
+              "item": {
+                "id": "f9ab8c5a-c2a1-44ed-81ce-2cf6e7377652",
+                "kind": "error",
+                "status": "failed",
+                "error": { "code": "turn_timeout", "message": "Turn timed out after 600s" }
+              },
+              "createdAt": "2026-12-02T08:59:30.597457+00:00",
+              "updatedAt": "2026-12-02T08:59:30.597457+00:00"
+            },
+            {
+              "sessionId": "\(sessionId)",
+              "threadId": "\(threadId)",
+              "turnId": "\(turnId)",
+              "position": 33,
+              "item": {
+                "fileEvidence": {
+                  "files": [
+                    {
+                      "action": "read",
+                      "patchTruncated": false,
+                      "path": "/Users/namdoo/Developer/Aiproject/agentflow-desk/mobile/ios/Packages/AgentFlowKit/Sources/AgentFlowDesignSystem/MarkdownText.swift",
+                      "state": "read"
+                    },
+                    {
+                      "action": "read",
+                      "patchTruncated": false,
+                      "path": "/Users/namdoo/Developer/Aiproject/agentflow-desk/mobile/ios/Packages/AgentFlowKit/Sources/AgentFlowDomain/MVI/RoomReducer.swift",
+                      "state": "read"
+                    }
+                  ],
+                  "truncated": false
+                },
+                "id": "\(assistantItemId)",
+                "kind": "assistant_message",
+                "status": "completed",
+                "text": "**아니요, 아직 완료가 아니에요. 3라운드 코드 리뷰는 승인됐지만, 빌드와 테스트는 권한 거부로 한 번도 실행하지 못했어요.**\\n\\n**반영한 내용 (Android·iOS 동일)**\\n- **마크다운 표시:** 그룹 대화와 1:1 봇 답변에서 굵게, 인라인 코드, 제목, 목록, 코드 블록을 그려요.\\n- `swift test --package-path mobile/ios/Packages/AgentFlowKit`"
+              },
+              "createdAt": "2026-12-03T11:49:41.265127+00:00",
+              "updatedAt": "2026-12-03T11:49:41.265127+00:00"
+            },
+            {
+              "sessionId": "\(sessionId)",
+              "threadId": "\(threadId)",
+              "turnId": "\(turnId)",
+              "position": 32,
+              "item": {
+                "id": "655d8bfc-167d-4bac-b6ac-bb60026b6307",
+                "input": { "attachments": [], "text": "아" },
+                "kind": "user_message",
+                "status": "completed"
+              },
+              "createdAt": "2026-12-03T11:48:08.529698+00:00",
+              "updatedAt": "2026-12-03T11:48:08.529698+00:00"
+            }
+          ],
+          "queuedMessages": []
+        }
+        """
+
+        let dto = try JSONDecoder().decode(SessionDetailResponseDTO.self, from: Data(json.utf8))
+        let detail = DtoMapper.mapSessionDetail(dto, fallbackSessionId: sessionId)
+
+        XCTAssertEqual(detail.session.id, sessionId)
+        XCTAssertEqual(detail.session.status, "idle")
+        XCTAssertFalse(detail.session.isActiveTurn)
+        XCTAssertEqual(detail.session.role, "pm")
+        XCTAssertEqual(detail.session.model, "claude-opus-5-5")
+        XCTAssertNotNil(detail.session.updatedAt)
+        XCTAssertEqual(detail.messages.map(\.id), [
+            "6c70df41-b84b-4fdc-a365-f124e1f21892",
+            "f9ab8c5a-c2a1-44ed-81ce-2cf6e7377652",
+            "655d8bfc-167d-4bac-b6ac-bb60026b6307",
+            assistantItemId
+        ])
+        XCTAssertTrue(detail.messages[1].isError)
+        XCTAssertEqual(detail.messages[2].role, .user)
+        XCTAssertEqual(detail.messages[2].content, "아")
+        XCTAssertNotNil(detail.messages[2].createdAt)
+
+        let reply = detail.messages[3]
+        XCTAssertEqual(reply.role, .assistant)
+        XCTAssertFalse(reply.isError)
+        XCTAssertTrue(reply.content.hasPrefix("**아니요, 아직 완료가 아니에요."))
+        XCTAssertNotNil(reply.createdAt)
+
+        let parsedBlocks = MarkdownBlockParser.parse(reply.content)
+        XCTAssertEqual(parsedBlocks.count, 3)
+    }
+
+    func testStreamSessionEventsYieldsResyncOnReconnectRetentionGapAndParsesTurnEvents() async throws {
+        let tokenStore = ProjectSessionTestTokenStore()
+        let profileStore = RemoteProfileStore(tokenStore: tokenStore)
+        let profile = RemoteHostProfile(
+            id: "https://desk.tail.ts.net",
+            label: "Desk",
+            baseURL: try XCTUnwrap(URL(string: "https://desk.tail.ts.net"))
+        )
+        try await profileStore.saveProfile(profile, bearerToken: "cds_pm_tok")
+        _ = try await profileStore.selectProfile(id: profile.id)
+
+        let socket1 = ProjectSessionScriptedSocket(steps: [
+            .receive(#"{"type":"hello","protocolVersion":1,"seq":920}"#),
+            .receive("""
+            {"type":"events","events":[
+              {"seq":921,"type":"agent.turn.progress","payload":{"sessionId":"\(sessionId)","turnId":"\(turnId)","label":"명령 실행 중...","phase":"executing","heartbeat":true,"hasOutput":false},"ts":1000},
+              {"seq":921,"type":"agent.turn.progress","payload":{"sessionId":"other-session","turnId":"other-turn","label":"무시","phase":"executing"},"ts":1001}
+            ]}
+            """),
+            .fail(.networkConnectionLost)
+        ])
+        let socket2 = ProjectSessionScriptedSocket(steps: [
+            .receive(#"{"type":"hello","protocolVersion":1,"seq":924}"#),
+            .receive(#"{"type":"resync_required","reason":"retention_gap","requestedFromSeq":921,"minAvailableSeq":923,"headSeq":924}"#),
+            .receive("""
+            {"type":"events","events":[
+              {"seq":922,"type":"agent.item.completed","payload":{"sessionId":"\(sessionId)","threadId":"\(threadId)","turnId":"\(turnId)","item":{"id":"\(assistantItemId)","kind":"assistant_message","status":"completed","text":"완료"}},"ts":2000},
+              {"seq":923,"type":"agent.turn.completed","payload":{"sessionId":"\(sessionId)","threadId":"\(threadId)","turnId":"\(turnId)","turn":{"id":"\(turnId)","sessionId":"\(sessionId)","status":"completed"}},"ts":2001},
+              {"seq":924,"type":"session.updated","payload":{"session":{"id":"\(sessionId)","status":"idle"}},"ts":2002}
+            ]}
+            """),
+            .receive("""
+            {"type":"events","events":[
+              {"seq":925,"type":"session.updated","payload":{"session":{"id":"\(sessionId)","status":"idle"}},"ts":2003}
+            ]}
+            """),
+            .receive("""
+            {"type":"events","events":[
+              {"seq":926,"type":"agent.item.completed","payload":{"sessionId":"\(sessionId)","threadId":"\(threadId)","turnId":"next-turn","item":{"id":"u-next","kind":"user_message","status":"completed"}},"ts":2004}
+            ]}
+            """),
+            .suspendUntilCancelled
+        ])
+
+        final class Queue: @unchecked Sendable {
+            private let lock = NSLock()
+            private var sockets: [ProjectSessionScriptedSocket]
+
+            init(_ sockets: [ProjectSessionScriptedSocket]) {
+                self.sockets = sockets
+            }
+
+            func next() -> ProjectSessionScriptedSocket {
+                lock.withLock {
+                    if !sockets.isEmpty {
+                        return sockets.removeFirst()
+                    }
+                    return ProjectSessionScriptedSocket(steps: [.suspendUntilCancelled])
+                }
+            }
+        }
+
+        let queue = Queue([socket1, socket2])
+        let client = LiveDeskRoomRealtimeClient(
+            profileStore: profileStore,
+            webSocketFactory: { _ in queue.next() },
+            retrySleep: { _ in }
+        )
+
+        var received: [DeskSessionEvent] = []
+        for await event in client.streamSessionEvents(sessionId: sessionId) {
+            received.append(event)
+            if received.count == 6 {
+                break
+            }
+        }
+
+        XCTAssertEqual(socket1.recordedSentTexts(), [#"{"type":"subscribe","fromSeq":920}"#])
+        XCTAssertEqual(socket2.recordedSentTexts(), [#"{"type":"subscribe","fromSeq":921}"#])
+        XCTAssertEqual(received, [
+            .progress(sessionId: sessionId, turnId: turnId, label: "명령 실행 중..."),
+            .resync(sessionId: sessionId),
+            .resync(sessionId: sessionId),
+            .terminal(sessionId: sessionId, turnId: turnId),
+            .terminal(sessionId: sessionId, turnId: nil),
+            .resync(sessionId: sessionId)
+        ])
+    }
+
+    func testProjectSessionReducerRejectsLateProgressAfterTerminalAndClearsStaleSpinner() {
+        let reducer = ProjectSessionReducer()
+        let runningSession = ProjectSessionSummary(
+            id: sessionId,
+            projectId: "299774561c21",
+            title: "하잉",
+            status: "running",
+            role: "pm",
+            provider: "claude",
+            model: "claude-opus-5-5"
+        )
+        let idleSession = ProjectSessionSummary(
+            id: sessionId,
+            projectId: "299774561c21",
+            title: "하잉",
+            status: "idle",
+            role: "pm",
+            provider: "claude",
+            model: "claude-opus-5-5"
+        )
+
+        var state = reducer.reduce(
+            state: ProjectSessionState(),
+            intent: .open(sessionId: sessionId, projectName: "agentflow-desk", cachedSession: runningSession)
+        ).state
+        state = reducer.reduce(
+            state: state,
+            intent: .loaded(
+                ProjectSessionDetail(
+                    session: runningSession,
+                    messages: [ProjectSessionMessage(id: "u-32", role: .user, content: "아", createdAt: Date())]
+                ),
+                generation: 1
+            )
+        ).state
+
+        state = reducer.reduce(
+            state: state,
+            intent: .realtimeProgress(turnId: turnId, label: "명령 실행 중...")
+        ).state
+        XCTAssertEqual(state.liveProgressLabel, "명령 실행 중...")
+        XCTAssertTrue(state.isTurnInFlight)
+        XCTAssertNotNil(state.turnStartedAt)
+
+        let terminal = reducer.reduce(
+            state: state,
+            intent: .realtimeTerminal(turnId: turnId)
+        )
+        state = terminal.state
+        XCTAssertNil(state.liveProgressLabel)
+        XCTAssertFalse(state.isAwaitingReply)
+        XCTAssertNil(state.turnStartedAt)
+        XCTAssertTrue(state.isFetching)
+        XCTAssertEqual(terminal.effects, [.fetchSession(sessionId: sessionId, generation: 2)])
+
+        state = reducer.reduce(
+            state: state,
+            intent: .loaded(
+                ProjectSessionDetail(
+                    session: idleSession,
+                    messages: [
+                        ProjectSessionMessage(id: "u-32", role: .user, content: "아"),
+                        ProjectSessionMessage(id: assistantItemId, role: .assistant, content: "완료 응답")
+                    ]
+                ),
+                generation: 2
+            )
+        ).state
+        XCTAssertFalse(state.isTurnInFlight)
+        XCTAssertNil(state.liveProgressLabel)
+        XCTAssertEqual(state.messages.last?.id, assistantItemId)
+
+        state = reducer.reduce(
+            state: state,
+            intent: .realtimeProgress(turnId: turnId, label: "명령 실행 중...")
+        ).state
+        XCTAssertNil(state.liveProgressLabel)
+        XCTAssertFalse(state.isTurnInFlight)
+
+        state = reducer.reduce(
+            state: state,
+            intent: .realtimeProgress(turnId: "next-turn-2", label: "응답 생성 중…")
+        ).state
+        XCTAssertEqual(state.liveProgressLabel, "응답 생성 중…")
+        XCTAssertTrue(state.isTurnInFlight)
+    }
+
+    @MainActor
+    func testForceRefreshSupersedesHungFetchAndPreventsStaleCachedSessionOverwrite() async throws {
+        let runningSession = ProjectSessionSummary(
+            id: sessionId,
+            projectId: "299774561c21",
+            title: "하잉",
+            status: "running",
+            role: "pm"
+        )
+        let idleDetail = ProjectSessionDetail(
+            session: ProjectSessionSummary(
+                id: sessionId,
+                projectId: "299774561c21",
+                title: "하잉",
+                status: "idle",
+                role: "pm"
+            ),
+            messages: [
+                ProjectSessionMessage(id: "u-32", role: .user, content: "아"),
+                ProjectSessionMessage(id: assistantItemId, role: .assistant, content: "완료 응답")
+            ]
+        )
+
+        final class CancellationCounter: @unchecked Sendable {
+            private let lock = NSLock()
+            private var value = 0
+            func increment() { lock.withLock { value += 1 } }
+            var count: Int { lock.withLock { value } }
+        }
+        let cancellations = CancellationCounter()
+        let repo = ControlledProjectRepository { callIndex, _ in
+            if callIndex == 1 {
+                do {
+                    try await Task.sleep(for: .seconds(60))
+                } catch {
+                    cancellations.increment()
+                    throw error
+                }
+            }
+            return idleDetail
+        }
+
+        let store = AppStores.makeProjectSessionStore(projectRepo: repo)
+        store.send(.open(sessionId: sessionId, projectName: "agentflow-desk", cachedSession: runningSession))
+        XCTAssertTrue(store.state.isFetching)
+        XCTAssertEqual(store.state.loadGeneration, 1)
+
+        store.send(.refresh)
+        XCTAssertEqual(store.state.loadGeneration, 1)
+
+        ProjectSessionView.handleScenePhaseChange(from: .active, to: .active, store: store)
+        XCTAssertEqual(store.state.loadGeneration, 1)
+
+        ProjectSessionView.handleScenePhaseChange(from: .background, to: .active, store: store)
+        XCTAssertEqual(store.state.loadGeneration, 2)
+
+        let deadline = Date().addingTimeInterval(2.0)
+        while store.state.isFetching && Date() < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+
+        XCTAssertFalse(store.state.isFetching)
+        XCTAssertNil(store.state.errorMessage)
+        XCTAssertEqual(store.state.session?.status, "idle")
+        XCTAssertEqual(store.state.messages.last?.id, assistantItemId)
+        XCTAssertEqual(cancellations.count, 1)
+
+        store.send(.open(sessionId: sessionId, projectName: "agentflow-desk", cachedSession: runningSession))
+        XCTAssertEqual(store.state.session?.status, "idle")
+        XCTAssertFalse(store.state.isTurnInFlight)
+
+        ProjectSessionView.handleRealtimeEvent(.resync(sessionId: sessionId), store: store)
+        XCTAssertEqual(store.state.loadGeneration, 4)
+    }
+
+    @MainActor
+    func testPostSendAwaitingReplyPollsAtActiveIntervalAndStopsOnceCompleted() async {
+        let idleSession = ProjectSessionSummary(
+            id: sessionId,
+            projectId: "299774561c21",
+            title: "하잉",
+            status: "idle",
+            role: "pm"
+        )
+        let completedSession = ProjectSessionSummary(
+            id: sessionId,
+            projectId: "299774561c21",
+            title: "하잉",
+            status: "completed",
+            role: "pm"
+        )
+
+        final class Probe: @unchecked Sendable {
+            var sleeps: [TimeInterval] = []
+            var fetchCount = 0
+        }
+        let probe = Probe()
+
+        let store = ProjectSessionStore(initialState: ProjectSessionState(), reducer: ProjectSessionReducer()) { effect, dispatch in
+            switch effect {
+            case .fetchSession(_, let generation):
+                probe.fetchCount += 1
+                if probe.fetchCount == 1 {
+                    dispatch(.loaded(ProjectSessionDetail(session: idleSession, messages: []), generation: generation))
+                } else if probe.fetchCount == 2 {
+                    dispatch(.loadFailed("transient", generation: generation))
+                } else {
+                    dispatch(
+                        .loaded(
+                            ProjectSessionDetail(
+                                session: completedSession,
+                                messages: [
+                                    ProjectSessionMessage(id: "u-32", role: .user, content: "아"),
+                                    ProjectSessionMessage(id: self.assistantItemId, role: .assistant, content: "완료")
+                                ]
+                            ),
+                            generation: generation
+                        )
+                    )
+                }
+            case .postMessage(let sid, let text, let token, _, _):
+                dispatch(.messageSent(sessionId: sid, sentText: text, sendToken: token))
+            }
+        }
+
+        store.send(.open(sessionId: sessionId, projectName: "agentflow-desk", cachedSession: idleSession))
+        store.send(.updateComposer("아"))
+        store.send(.sendMessage)
+        XCTAssertTrue(store.state.isAwaitingReply)
+        XCTAssertTrue(store.state.isTurnInFlight)
+        XCTAssertNotNil(store.state.turnStartedAt)
+
+        let task = Task { @MainActor in
+            await ProjectSessionView.runSyncLoop(
+                sessionId: sessionId,
+                store: store,
+                cachedSession: idleSession,
+                sleep: { seconds in
+                    probe.sleeps.append(seconds)
+                    try await Task.sleep(for: .milliseconds(5))
+                    if probe.sleeps.count >= 2 {
+                        throw CancellationError()
+                    }
+                }
+            )
+        }
+        await task.value
+
+        XCTAssertEqual(probe.sleeps, [2, 5])
+        XCTAssertFalse(store.state.isAwaitingReply)
+        XCTAssertFalse(store.state.isTurnInFlight)
+        XCTAssertNil(store.state.liveProgressLabel)
+        XCTAssertNil(store.state.turnStartedAt)
+        XCTAssertEqual(store.state.messages.last?.id, assistantItemId)
+    }
+
+    func testChatScrollFollowSnapToLatestReengagesAfterScrollingUp() {
+        var follow = ChatScrollFollow()
+        follow.userScrolled(distanceFromBottom: 120)
+        XCTAssertFalse(follow.shouldFollow(isInteracting: false))
+        follow.snapToLatest()
+        XCTAssertTrue(follow.shouldFollow(isInteracting: false))
+        XCTAssertFalse(follow.shouldFollow(isInteracting: true))
+    }
+}

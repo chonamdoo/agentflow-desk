@@ -114,6 +114,87 @@ public enum DeskRealtimeFrameParser {
         return []
     }
 
+    public static func parseSessionEvents(from data: Data, sessionId: String) -> [DeskSessionEvent] {
+        let decoder = JSONDecoder()
+        let envelopes: [WsEventEnvelope]
+        if let frame = try? decoder.decode(WsEventsFrame.self, from: data),
+           let events = frame.events {
+            envelopes = events
+        } else if let single = try? decoder.decode(WsEventEnvelope.self, from: data) {
+            envelopes = [single]
+        } else {
+            return []
+        }
+
+        var progressEvents: [DeskSessionEvent] = []
+        var terminalEvents: [DeskSessionEvent] = []
+        var hasNonActiveSessionUpdate = false
+        var hasResyncSignal = false
+
+        for envelope in envelopes {
+            switch envelope.type {
+            case "agent.turn.progress":
+                guard let payload = decodePayload(AgentTurnProgressEvent.self, from: envelope.payload, decoder: decoder),
+                      payload.sessionId == sessionId else {
+                    continue
+                }
+                let trimmedLabel = payload.label.trimmingCharacters(in: .whitespacesAndNewlines)
+                let trimmedTurnId = payload.turnId.trimmingCharacters(in: .whitespacesAndNewlines)
+                progressEvents.append(
+                    .progress(
+                        sessionId: sessionId,
+                        turnId: trimmedTurnId.isEmpty ? nil : trimmedTurnId,
+                        label: trimmedLabel.isEmpty ? nil : trimmedLabel
+                    )
+                )
+            case "agent.turn.completed", "agent.turn.failed", "agent.turn.cancelled":
+                guard let obj = envelope.payload?.objectValue else { continue }
+                let eventSessionId = obj["sessionId"]?.stringValue
+                    ?? obj["turn"]?.objectValue?["sessionId"]?.stringValue
+                guard eventSessionId == sessionId else { continue }
+                let rawTurnId = obj["turnId"]?.stringValue
+                    ?? obj["turn"]?.objectValue?["id"]?.stringValue
+                let trimmedTurnId = rawTurnId?.trimmingCharacters(in: .whitespacesAndNewlines)
+                terminalEvents.append(
+                    .terminal(
+                        sessionId: sessionId,
+                        turnId: trimmedTurnId?.isEmpty == false ? trimmedTurnId : nil
+                    )
+                )
+            case "session.updated":
+                guard let sessionObj = envelope.payload?.objectValue?["session"]?.objectValue,
+                      sessionObj["id"]?.stringValue == sessionId else {
+                    continue
+                }
+                let rawStatus = (sessionObj["status"]?.stringValue ?? "")
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                    .lowercased()
+                let isActive = rawStatus == "running" || rawStatus == "starting" || rawStatus == "queued"
+                if isActive {
+                    hasResyncSignal = true
+                } else {
+                    hasNonActiveSessionUpdate = true
+                }
+            case "agent.item.completed":
+                guard envelope.payload?.objectValue?["sessionId"]?.stringValue == sessionId else { continue }
+                hasResyncSignal = true
+            default:
+                continue
+            }
+        }
+
+        if !terminalEvents.isEmpty {
+            return progressEvents + terminalEvents
+        }
+        if hasNonActiveSessionUpdate {
+            return progressEvents + [.terminal(sessionId: sessionId, turnId: nil)]
+        }
+        if hasResyncSignal {
+            return progressEvents + [.resync(sessionId: sessionId)]
+        }
+        return progressEvents
+    }
+
     private static func decodeAgUiEnvelope(
         _ envelope: WsEventEnvelope,
         decoder: JSONDecoder
@@ -372,21 +453,12 @@ public final class LiveDeskRoomRealtimeClient: RoomRealtimeClient, DeskProgressS
     }
 
     public func streamSessionEvents(sessionId: String) -> AsyncStream<DeskSessionEvent> {
-        streamWebSocketFrames { data in
-            DeskRealtimeFrameParser.parseAgUiEvents(from: data).compactMap { event in
-                switch event {
-                case .agentTurnProgress(let progress, _):
-                    guard progress.sessionId == sessionId else { return nil }
-                    let trimmed = progress.label.trimmingCharacters(in: .whitespacesAndNewlines)
-                    return .progress(sessionId: sessionId, label: trimmed.isEmpty ? nil : trimmed)
-                case .custom(let name, let value, _)
-                    where name == "agent.turn.completed" || name == "agent.turn.failed" || name == "agent.turn.cancelled":
-                    guard value.objectValue?["sessionId"]?.stringValue == sessionId else { return nil }
-                    return .terminal(sessionId: sessionId)
-                default:
-                    return nil
-                }
+        streamWebSocketFrames(
+            onResync: {
+                .resync(sessionId: sessionId)
             }
+        ) { data in
+            DeskRealtimeFrameParser.parseSessionEvents(from: data, sessionId: sessionId)
         }
     }
 
