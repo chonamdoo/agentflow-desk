@@ -1276,62 +1276,17 @@ pub fn compact_bot_conversation_checkpoint(
     before_seq: i64,
     estop_active: bool,
 ) -> Result<Option<af_desk_db::history_paging::PromptCheckpointRecord>, DbError> {
-    let existing = db.get_prompt_checkpoint("conversation", conversation_id)?;
-    if estop_active {
-        return Ok(existing);
-    }
-    let cutoff_seq = before_seq.saturating_sub(BOT_COMPACTION_RECENT_MESSAGES as i64);
-    if cutoff_seq <= 1 {
-        return Ok(existing);
-    }
-    let after_seq = existing.as_ref().map(|cp| cp.through_seq).unwrap_or(0);
-    if after_seq >= cutoff_seq - 1 {
-        return Ok(existing);
-    }
-    let eligible = db.list_dc1_safe_bot_messages_for_compaction(
-        bot_id,
-        conversation_id,
-        after_seq,
-        cutoff_seq,
-    )?;
-    if eligible.is_empty() {
-        return Ok(existing);
-    }
-    let mut new_lines: Vec<String> = Vec::new();
-    let mut max_seq = after_seq;
-    for msg in &eligible {
-        let seq = msg["seq"].as_i64().unwrap_or(0);
-        if seq > max_seq {
-            max_seq = seq;
-        }
-        let role = msg["role"].as_str().unwrap_or("user");
-        let raw = msg["content"].as_str().unwrap_or_default().trim();
-        if raw.is_empty() {
-            continue;
-        }
-        let clean = af_redact::RedactedText::redact(raw);
-        let clipped = af_desk_db::validation::truncate_utf8_bytes(clean.as_str(), 240);
-        new_lines.push(format!("[{role} #{seq}]: {clipped}"));
-    }
-    if new_lines.is_empty() {
-        return Ok(existing);
-    }
-    let rolled = af_desk_db::history_paging::roll_checkpoint_summary(
-        existing.as_ref().map(|cp| cp.summary.as_str()),
-        &new_lines,
-        af_desk_db::history_paging::CONVERSATION_SUMMARY_MAX_BYTES,
-    );
-    let redacted_summary = af_redact::RedactedText::redact(&rolled);
-    let source_hash = af_redact::sha256_hex(redacted_summary.as_str().as_bytes());
-    db.upsert_prompt_checkpoint(
-        "conversation",
-        conversation_id,
-        max_seq,
-        &source_hash,
-        1,
-        &redacted_summary,
-    )?;
-    db.get_prompt_checkpoint("conversation", conversation_id)
+    crate::prompt_compaction::compact_bot_conversation_checkpoint_structured(
+        db,
+        &crate::prompt_compaction::BotCompactionRequest {
+            bot_id,
+            conversation_id,
+            before_seq,
+            keep_recent_messages: BOT_COMPACTION_RECENT_MESSAGES,
+            estop_active,
+            static_system_prefix: None,
+        },
+    )
 }
 
 fn build_bot_handoff_context(
@@ -1369,10 +1324,13 @@ fn build_bot_handoff_context(
             .iter()
             .map(|(turn_num, speaker, text)| (*turn_num, *speaker, text.as_str())),
     );
-    let summary_prefix = checkpoint.map(|cp| {
-        let safe = af_redact::RedactedText::redact(&cp.summary);
-        format!("[Conversation Summary]\n{}", safe.as_str())
-    });
+    let summary_prefix = crate::prompt_compaction::render_bot_checkpoint_handoff_prefix(
+        db,
+        bot_id,
+        conversation_id,
+        before_seq,
+        checkpoint.as_ref(),
+    )?;
     Ok(match (summary_prefix, handoff) {
         (Some(sum), Some(hist)) => Some(format!("{sum}\n\n{hist}")),
         (Some(sum), None) => Some(sum),
