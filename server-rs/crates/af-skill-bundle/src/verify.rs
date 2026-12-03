@@ -3,6 +3,7 @@ use std::fs;
 use std::path::Path;
 use std::process::Command;
 
+use af_redact::{SecretKind, scan_secret_spans};
 use serde::{Deserialize, Serialize};
 
 use crate::SkillBundleError;
@@ -579,41 +580,18 @@ fn has_explicit_ts_any(code: &str) -> bool {
     false
 }
 
-fn contains_aws_access_key(content: &str) -> bool {
-    let bytes = content.as_bytes();
-    if bytes.len() < 20 {
-        return false;
-    }
-    for idx in 0..=bytes.len() - 20 {
-        if &bytes[idx..idx + 4] == b"AKIA"
-            && bytes[idx + 4..idx + 20]
-                .iter()
-                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
-        {
-            return true;
-        }
-    }
-    false
-}
-
 fn find_hardcoded_secret_marker(content: &str) -> Option<&'static str> {
-    if content.contains("-----BEGIN RSA PRIVATE KEY-----")
-        || content.contains("-----BEGIN EC PRIVATE KEY-----")
-        || content.contains("-----BEGIN OPENSSH PRIVATE KEY-----")
-        || content.contains("-----BEGIN PRIVATE KEY-----")
-    {
-        return Some("private_key_block");
-    }
-    if contains_aws_access_key(content) {
-        return Some("aws_access_key_id");
-    }
-    if content.contains("sk_live_") {
-        return Some("live_secret_key");
-    }
-    if content.contains("ghp_") {
-        return Some("github_pat_token");
-    }
-    None
+    scan_secret_spans(content)
+        .spans
+        .into_iter()
+        .find_map(|span| match span.kind {
+            SecretKind::PemBlock
+            | SecretKind::ApiKeyPrefix
+            | SecretKind::Jwt
+            | SecretKind::BearerToken
+            | SecretKind::NetrcCredential => Some(span.kind.reason()),
+            _ => None,
+        })
 }
 
 fn run_check_no_lint_suppression(lines: &[AddedDiffLine]) -> SkillComplianceCheck {

@@ -97,6 +97,7 @@ dependencies = [
 name = "af-skill-bundle"
 version = "0.1.0"
 dependencies = [
+ "af-redact",
  "ed25519-compact",
  "libc",
  "rustix",
