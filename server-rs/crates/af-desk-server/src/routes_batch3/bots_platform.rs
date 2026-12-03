@@ -2624,31 +2624,13 @@ async fn handle_bot_subroute(
             }
             let bid = bot_id.clone();
             let res = run_db(ctx.db, move |db| {
-                let bot = db.get_bot(&bid)?;
-                let canonical_id = bot["botId"].as_str().unwrap_or(&bid).to_string();
-                let messages = db.list_bot_chat_messages(&canonical_id, conv_id.as_deref())?;
-                let effective_conv = conv_id
-                    .or_else(|| {
-                        messages
-                            .last()
-                            .and_then(|m| m.get("conversationId"))
-                            .and_then(Value::as_str)
-                            .map(ToString::to_string)
-                    })
-                    .unwrap_or_else(|| format!("conv-{canonical_id}"));
-                Ok((canonical_id, effective_conv, messages))
+                db.list_bot_chat_messages_effective(&bid, conv_id.as_deref())
             })
             .await;
             return Some(match res {
-                Ok((canonical_id, effective_conv, messages)) => json_response_opts(
+                Ok(payload) => json_response_opts(
                     StatusCode::OK,
-                    &json!({
-                        "ok": true,
-                        "botId": canonical_id,
-                        "conversationId": effective_conv,
-                        "messages": messages,
-                        "items": messages
-                    }),
+                    &payload,
                     ctx.csp_host,
                     ctx.skip_csp,
                 ),

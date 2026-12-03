@@ -1,4 +1,5 @@
 #![forbid(unsafe_code)]
+#![cfg(unix)]
 
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
@@ -685,6 +686,50 @@ async fn tailscale_mobile_bot_chat_contract_sse_and_ws_e2e() {
     assert_eq!(dup_done["assistantMessage"]["phase"], "done");
     assert_eq!(dup_done["assistantMessage"]["isFinal"], true);
     assert_eq!(dup_done["assistantMessage"]["contentRevision"], 1);
+
+    let (st_newer, newer_sent) = send_json(
+        fx.ingress_port,
+        "POST",
+        &format!("/api/bots/{bot_id}/messages"),
+        Some(TS_HOST),
+        Some(&fx.cds_token),
+        Some(&json!({
+            "content": "새 대화 메시지",
+            "conversationId": "conv-newer-mobile",
+            "clientMessageId": "mob-newer-1"
+        })),
+    )
+    .await;
+    assert_eq!(st_newer, StatusCode::CREATED, "newer conv: {newer_sent}");
+    assert_eq!(newer_sent["conversationId"], "conv-newer-mobile");
+    assert_eq!(newer_sent["userMessage"]["conversationId"], "conv-newer-mobile");
+    assert_eq!(
+        newer_sent["assistantMessage"]["conversationId"],
+        "conv-newer-mobile"
+    );
+
+    let (st_legacy_latest, legacy_latest) = send_json(
+        fx.ingress_port,
+        "GET",
+        &format!("/api/bots/{bot_slug}/messages"),
+        Some(TS_HOST),
+        Some(&fx.cds_token),
+        None,
+    )
+    .await;
+    assert_eq!(st_legacy_latest, StatusCode::OK, "legacy latest: {legacy_latest}");
+    assert_eq!(legacy_latest["botId"], bot_id);
+    assert_eq!(legacy_latest["conversationId"], "conv-newer-mobile");
+    let latest_msgs = legacy_latest["messages"]
+        .as_array()
+        .expect("latest legacy messages");
+    assert_eq!(latest_msgs.len(), 2);
+    assert!(
+        latest_msgs
+            .iter()
+            .all(|m| m["conversationId"] == "conv-newer-mobile"),
+        "legacy GET /messages must scope exclusively to the resolved conversation"
+    );
 
     let _ = ws.close(None).await;
     fx.finish().await;

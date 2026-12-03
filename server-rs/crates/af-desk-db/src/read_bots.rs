@@ -1108,48 +1108,7 @@ impl DeskDb {
         bot_id: &str,
         conv_id: Option<&str>,
     ) -> Result<Vec<Value>, DbError> {
-        let cid = conv_id.map(ToString::to_string);
-        self.with_conn(|conn| {
-            let mut stmt = conn.prepare(
-                "SELECT message_id, conversation_id, bot_id, seq, role, content, client_message_id, \
-                 linked_run_id, linked_approval_id, linked_project_id, status_code, reason_code, \
-                 tool_events_json, created_at, content_revision, phase \
-                 FROM (
-                     SELECT * FROM bot_chat_messages
-                     WHERE bot_id = ?1 AND (?2 IS NULL OR conversation_id = ?2)
-                     ORDER BY created_at DESC, seq DESC, message_id DESC LIMIT 200
-                 )
-                 ORDER BY created_at ASC, seq ASC, message_id ASC",
-            )?;
-            let rows = stmt
-                .query_map(params![bot_id, cid.as_deref()], |r| {
-                    let tools_raw: Option<String> = r.get(12)?;
-                    let phase_raw: String = r.get(15)?;
-                    let is_final = BotMessagePhase::parse(&phase_raw)
-                        .is_some_and(BotMessagePhase::is_final);
-                    Ok(json!({
-                        "messageId": r.get::<_, String>(0)?,
-                        "conversationId": r.get::<_, String>(1)?,
-                        "botId": r.get::<_, String>(2)?,
-                        "seq": r.get::<_, i64>(3)?,
-                        "role": r.get::<_, String>(4)?,
-                        "content": r.get::<_, String>(5)?,
-                        "clientMessageId": r.get::<_, Option<String>>(6)?,
-                        "linkedRunId": r.get::<_, Option<String>>(7)?,
-                        "linkedApprovalId": r.get::<_, Option<String>>(8)?,
-                        "linkedProjectId": r.get::<_, Option<String>>(9)?,
-                        "statusCode": r.get::<_, Option<String>>(10)?,
-                        "reasonCode": r.get::<_, Option<String>>(11)?,
-                        "toolEvents": parse_json_or(tools_raw, json!([])),
-                        "createdAt": r.get::<_, i64>(13)?,
-                        "contentRevision": r.get::<_, i64>(14)?,
-                        "phase": phase_raw,
-                        "isFinal": is_final
-                    }))
-                })?
-                .collect::<Result<Vec<_>, _>>()?;
-            Ok(rows)
-        })
+        self.with_conn(|conn| list_bot_chat_messages_on_conn(conn, bot_id, conv_id))
     }
 
     pub fn list_bot_route_steps(&self, bot_id: &str) -> Result<Vec<Value>, DbError> {
@@ -2519,4 +2478,50 @@ pub(crate) fn wrap_untrusted_memory_pack(entries: &str) -> String {
         return String::new();
     }
     format!("{UNTRUSTED_MEMORY_PACK_PREFIX}{entries}{UNTRUSTED_MEMORY_PACK_SUFFIX}")
+}
+
+pub(crate) fn list_bot_chat_messages_on_conn(
+    conn: &Connection,
+    bot_id: &str,
+    conv_id: Option<&str>,
+) -> Result<Vec<Value>, DbError> {
+    let mut stmt = conn.prepare(
+        "SELECT message_id, conversation_id, bot_id, seq, role, content, client_message_id, \
+         linked_run_id, linked_approval_id, linked_project_id, status_code, reason_code, \
+         tool_events_json, created_at, content_revision, phase \
+         FROM (
+             SELECT * FROM bot_chat_messages
+             WHERE bot_id = ?1 AND (?2 IS NULL OR conversation_id = ?2)
+             ORDER BY created_at DESC, seq DESC, message_id DESC LIMIT 200
+         )
+         ORDER BY created_at ASC, seq ASC, message_id ASC",
+    )?;
+    let rows = stmt
+        .query_map(params![bot_id, conv_id], |r| {
+            let tools_raw: Option<String> = r.get(12)?;
+            let phase_raw: String = r.get(15)?;
+            let is_final =
+                BotMessagePhase::parse(&phase_raw).is_some_and(BotMessagePhase::is_final);
+            Ok(json!({
+                "messageId": r.get::<_, String>(0)?,
+                "conversationId": r.get::<_, String>(1)?,
+                "botId": r.get::<_, String>(2)?,
+                "seq": r.get::<_, i64>(3)?,
+                "role": r.get::<_, String>(4)?,
+                "content": r.get::<_, String>(5)?,
+                "clientMessageId": r.get::<_, Option<String>>(6)?,
+                "linkedRunId": r.get::<_, Option<String>>(7)?,
+                "linkedApprovalId": r.get::<_, Option<String>>(8)?,
+                "linkedProjectId": r.get::<_, Option<String>>(9)?,
+                "statusCode": r.get::<_, Option<String>>(10)?,
+                "reasonCode": r.get::<_, Option<String>>(11)?,
+                "toolEvents": parse_json_or(tools_raw, json!([])),
+                "createdAt": r.get::<_, i64>(13)?,
+                "contentRevision": r.get::<_, i64>(14)?,
+                "phase": phase_raw,
+                "isFinal": is_final
+            }))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
 }

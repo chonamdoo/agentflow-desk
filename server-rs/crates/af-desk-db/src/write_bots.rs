@@ -3361,12 +3361,14 @@ impl DeskDb {
                     user_client_message_id: client_msg_id.as_deref(),
                     user_created_at: now,
                     user_content_revision: 0,
-                    assistant_message_id: &assistant_mid,
-                    assistant_content: &reply,
-                    assistant_seq: next_seq + 1,
-                    assistant_created_at: now,
-                    assistant_content_revision: 0,
-                    assistant_phase: BotMessagePhase::Pending,
+                    assistant: Some(BotChatAssistantPayload {
+                        message_id: &assistant_mid,
+                        content: &reply,
+                        seq: next_seq + 1,
+                        created_at: now,
+                        content_revision: 0,
+                        phase: BotMessagePhase::Pending,
+                    }),
                     tool_events: &initial_tool_events,
                 }))
             })
@@ -7019,17 +7021,28 @@ impl DeskDb {
                     user_client_message_id: client_message_id,
                     user_created_at: now,
                     user_content_revision: 0,
-                    assistant_message_id: &assistant_mid,
-                    assistant_content,
-                    assistant_seq: next_seq + 1,
-                    assistant_created_at: now,
-                    assistant_content_revision: 0,
-                    assistant_phase: BotMessagePhase::Done,
+                    assistant: Some(BotChatAssistantPayload {
+                        message_id: &assistant_mid,
+                        content: assistant_content,
+                        seq: next_seq + 1,
+                        created_at: now,
+                        content_revision: 0,
+                        phase: BotMessagePhase::Done,
+                    }),
                     tool_events,
                 }))
             })
         })
     }
+}
+
+struct BotChatAssistantPayload<'a> {
+    message_id: &'a str,
+    content: &'a str,
+    seq: i64,
+    created_at: i64,
+    content_revision: i64,
+    phase: BotMessagePhase,
 }
 
 struct BotChatTurnPayloadSpec<'a> {
@@ -7042,16 +7055,27 @@ struct BotChatTurnPayloadSpec<'a> {
     user_client_message_id: Option<&'a str>,
     user_created_at: i64,
     user_content_revision: i64,
-    assistant_message_id: &'a str,
-    assistant_content: &'a str,
-    assistant_seq: i64,
-    assistant_created_at: i64,
-    assistant_content_revision: i64,
-    assistant_phase: BotMessagePhase,
+    assistant: Option<BotChatAssistantPayload<'a>>,
     tool_events: &'a [Value],
 }
 
 fn build_bot_chat_turn_payload(spec: BotChatTurnPayloadSpec<'_>) -> Value {
+    let assistant_json = match spec.assistant {
+        Some(assistant) => json!({
+            "messageId": assistant.message_id,
+            "conversationId": spec.conversation_id,
+            "botId": spec.bot_id,
+            "role": "assistant",
+            "content": assistant.content,
+            "seq": assistant.seq,
+            "createdAt": assistant.created_at,
+            "contentRevision": assistant.content_revision,
+            "phase": assistant.phase.as_str(),
+            "isFinal": assistant.phase.is_final(),
+            "toolEvents": spec.tool_events
+        }),
+        None => Value::Null,
+    };
     json!({
         "ok": true,
         "botId": spec.bot_id,
@@ -7070,19 +7094,7 @@ fn build_bot_chat_turn_payload(spec: BotChatTurnPayloadSpec<'_>) -> Value {
             "phase": BotMessagePhase::Done.as_str(),
             "isFinal": BotMessagePhase::Done.is_final()
         },
-        "assistantMessage": {
-            "messageId": spec.assistant_message_id,
-            "conversationId": spec.conversation_id,
-            "botId": spec.bot_id,
-            "role": "assistant",
-            "content": spec.assistant_content,
-            "seq": spec.assistant_seq,
-            "createdAt": spec.assistant_created_at,
-            "contentRevision": spec.assistant_content_revision,
-            "phase": spec.assistant_phase.as_str(),
-            "isFinal": spec.assistant_phase.is_final(),
-            "toolEvents": spec.tool_events
-        },
+        "assistantMessage": assistant_json,
         "toolEvents": spec.tool_events,
         "pendingApprovals": []
     })
@@ -7170,35 +7182,42 @@ fn load_duplicate_bot_chat_turn_on_conn(
             },
         )
         .optional()?;
-    let (reply_id, reply_seq, reply_content, tool_events, reply_phase, reply_created_at, reply_rev) =
-        match stored_reply {
-            Some(row) => {
-                let evs = row
-                    .tool_events_json
-                    .as_deref()
-                    .and_then(|s| serde_json::from_str::<Vec<Value>>(s).ok())
-                    .unwrap_or_default();
-                let phase = BotMessagePhase::parse(&row.phase).unwrap_or(BotMessagePhase::Done);
-                (
+    let (assistant_owned, tool_events) = match stored_reply {
+        Some(row) => {
+            let evs = match row.tool_events_json.as_deref() {
+                Some(raw) => serde_json::from_str::<Vec<Value>>(raw)?,
+                None => Vec::new(),
+            };
+            let phase = BotMessagePhase::parse(&row.phase).ok_or_else(|| {
+                DbError::Io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("corrupt stored bot message phase: {}", row.phase),
+                ))
+            })?;
+            (
+                Some((
                     row.message_id,
-                    row.seq,
                     row.content,
-                    evs,
-                    phase,
+                    row.seq,
                     row.created_at,
                     row.content_revision,
-                )
-            }
-            None => (
-                format!("{}-reply", user_row.message_id),
-                user_row.seq + 1,
-                String::new(),
-                Vec::new(),
-                BotMessagePhase::Done,
-                user_row.created_at,
-                0,
-            ),
-        };
+                    phase,
+                )),
+                evs,
+            )
+        }
+        None => (None, Vec::new()),
+    };
+    let assistant = assistant_owned.as_ref().map(
+        |(message_id, content, seq, created_at, content_revision, phase)| BotChatAssistantPayload {
+            message_id,
+            content,
+            seq: *seq,
+            created_at: *created_at,
+            content_revision: *content_revision,
+            phase: *phase,
+        },
+    );
     Ok(Some(build_bot_chat_turn_payload(BotChatTurnPayloadSpec {
         bot_id,
         conversation_id: &user_row.conversation_id,
@@ -7209,12 +7228,7 @@ fn load_duplicate_bot_chat_turn_on_conn(
         user_client_message_id: Some(client_message_id),
         user_created_at: user_row.created_at,
         user_content_revision: user_row.content_revision,
-        assistant_message_id: &reply_id,
-        assistant_content: &reply_content,
-        assistant_seq: reply_seq,
-        assistant_created_at: reply_created_at,
-        assistant_content_revision: reply_rev,
-        assistant_phase: reply_phase,
+        assistant,
         tool_events: &tool_events,
     })))
 }
