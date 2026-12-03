@@ -8,7 +8,8 @@ use af_desk_db::bot_policy::{
 use af_desk_db::rusqlite::OptionalExtension;
 use af_desk_db::write_bots::CreateBotApprovalBoundInput;
 use af_redact::{
-    SecretVerdict, inspect_text_for_persistence, redact_sensitive_text,
+    INVALID_IMAGE_MARKER, PngImageBlock, PngRejection, SecretVerdict, inspect_text_for_persistence,
+    is_sensitive_key, is_sensitive_key_value, redact_sensitive_text,
     redact_text_secrets_untruncated_json, redacted_marker,
 };
 use bytes::Bytes;
@@ -287,76 +288,75 @@ fn jsonrpc_ok(id: Value, result: Value, ctx: &Batch4HttpContext<'_>) -> Response
     )
 }
 
-fn is_mcp_sensitive_key(key: &str) -> bool {
-    let lower = key.trim().to_ascii_lowercase();
-    if matches!(
-        lower.as_str(),
-        "id" | "botid"
-            | "bot_id"
-            | "noteid"
-            | "note_id"
-            | "skillid"
-            | "skill_id"
-            | "projectid"
-            | "project_id"
-            | "sessionid"
-            | "session_id"
-            | "runid"
-            | "run_id"
-            | "estimatedtokens"
-            | "estimated_tokens"
-            | "memorytokencap"
-            | "memory_token_cap"
-            | "tokenbudget"
-            | "token_budget"
-            | "tokensused"
-            | "tokens_used"
-            | "tokencount"
-            | "token_count"
-            | "code"
-            | "statuscode"
-            | "status_code"
-            | "reasoncode"
-            | "reason_code"
-    ) {
-        return false;
-    }
-    lower.contains("token")
-        || lower.contains("secret")
-        || lower.contains("password")
-        || lower.contains("passwd")
-        || lower.contains("private_key")
-        || lower.contains("privatekey")
-        || lower.contains("private-key")
-        || lower.contains("authorization")
-        || lower.contains("cookie")
-        || lower.contains("credential")
-        || lower.contains("ticket")
-        || matches!(
-            lower.as_str(),
-            "apikey"
-                | "api_key"
-                | "api-key"
-                | "accesskey"
-                | "access_key"
-                | "secretkey"
-                | "secret_key"
-                | "signingkey"
-                | "signing_key"
-                | "authkey"
-                | "auth_key"
-                | "vaultref"
-                | "vault_ref"
-                | "passphrase"
-        )
+#[derive(Debug, Clone)]
+pub struct McpToolOutput {
+    pub structured: Value,
+    pub images: Vec<PngImageBlock>,
+    invalid_image_count: usize,
 }
 
-fn redact_mcp_output(val: Value) -> Value {
+impl McpToolOutput {
+    pub fn structured(structured: Value) -> Self {
+        Self {
+            structured,
+            images: Vec::new(),
+            invalid_image_count: 0,
+        }
+    }
+
+    pub fn with_image(structured: Value, image: PngImageBlock) -> Self {
+        Self {
+            structured,
+            images: vec![image],
+            invalid_image_count: 0,
+        }
+    }
+
+    pub fn with_images(structured: Value, images: Vec<PngImageBlock>) -> Self {
+        Self {
+            structured,
+            images,
+            invalid_image_count: 0,
+        }
+    }
+
+    pub fn invalid_image(structured: Value) -> Self {
+        Self {
+            structured,
+            images: Vec::new(),
+            invalid_image_count: 1,
+        }
+    }
+
+    pub fn into_tool_call_result(self) -> Value {
+        let safe_structured = redact_mcp_output(self.structured);
+        let text = serde_json::to_string(&safe_structured).unwrap_or_else(|_| "{}".to_string());
+        let mut content = Vec::with_capacity(1 + self.images.len() + self.invalid_image_count);
+        content.push(json!({ "type": "text", "text": text }));
+        for image in &self.images {
+            content.push(image.to_content_block());
+        }
+        for _ in 0..self.invalid_image_count {
+            content.push(json!({ "type": "text", "text": INVALID_IMAGE_MARKER }));
+        }
+        json!({
+            "content": content,
+            "structuredContent": safe_structured,
+            "isError": false
+        })
+    }
+}
+
+pub fn redact_mcp_output(val: Value) -> Value {
     match val {
         Value::Object(map) => {
             let mut out = Map::new();
             for (k, v) in map {
-                if is_mcp_sensitive_key(&k) {
+                let sensitive = match &v {
+                    Value::String(s) => is_sensitive_key_value(&k, s),
+                    _ => is_sensitive_key(&k),
+                };
+                if sensitive {
                     let has_secret_val = match &v {
                         Value::Null | Value::Bool(_) => false,
                         Value::String(s) => !s.trim().is_empty(),
@@ -791,32 +791,49 @@ fn require_qa_platform_and_id(args: &Value) -> Result<(mobile::Platform, String)
     Ok((platform, id))
 }
 
-fn encode_base64(input: &[u8]) -> String {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
-    let mut chunks = input.chunks_exact(3);
-    for chunk in chunks.by_ref() {
-        let n = (u32::from(chunk[0]) << 16) | (u32::from(chunk[1]) << 8) | u32::from(chunk[2]);
-        out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
-        out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
-        out.push(TABLE[((n >> 6) & 0x3f) as usize] as char);
-        out.push(TABLE[(n & 0x3f) as usize] as char);
+fn png_rejection_code(err: &PngRejection) -> &'static str {
+    match err {
+        PngRejection::Base64 => "invalid_base64",
+        PngRejection::TooLarge => "png_too_large",
+        PngRejection::Signature => "invalid_png_signature",
+        PngRejection::ChunkLayout => "invalid_png_chunk_layout",
+        PngRejection::IhdrInvalid => "invalid_png_ihdr",
+        PngRejection::ForbiddenChunk(_) => "forbidden_png_chunk",
+        PngRejection::CrcMismatch => "png_crc_mismatch",
+        PngRejection::MissingIdat => "png_missing_idat",
+        PngRejection::MissingIend => "png_missing_iend",
+        PngRejection::TrailingBytes => "png_trailing_bytes",
     }
-    let rem = chunks.remainder();
-    if rem.len() == 1 {
-        let n = u32::from(rem[0]) << 16;
-        out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
-        out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
-        out.push('=');
-        out.push('=');
-    } else if rem.len() == 2 {
-        let n = (u32::from(rem[0]) << 16) | (u32::from(rem[1]) << 8);
-        out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
-        out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
-        out.push(TABLE[((n >> 6) & 0x3f) as usize] as char);
-        out.push('=');
+}
+
+pub fn build_qa_mobile_screenshot_output(
+    platform: &str,
+    id: &str,
+    raw_png: &[u8],
+) -> McpToolOutput {
+    match PngImageBlock::from_capture(raw_png) {
+        Ok(block) => McpToolOutput::with_image(
+            json!({
+                "status": "executed",
+                "platform": platform,
+                "id": id,
+                "mimeType": "image/png",
+                "byteLength": block.byte_len(),
+                "width": block.width(),
+                "height": block.height(),
+                "untrusted": true
+            }),
+            block,
+        ),
+        Err(err) => McpToolOutput::invalid_image(json!({
+            "status": "invalid_image",
+            "platform": platform,
+            "id": id,
+            "mimeType": "image/png",
+            "reason": png_rejection_code(&err),
+            "untrusted": true
+        })),
     }
-    out
 }
 
 struct QaPolicyResult {
@@ -979,7 +996,7 @@ async fn execute_qa_mobile_screenshot(
     args: &Value,
     caller: &McpCaller,
     ctx: &Batch4HttpContext<'_>,
-) -> Result<Value, DbError> {
+) -> Result<McpToolOutput, DbError> {
     let (platform, id) = require_qa_platform_and_id(args)?;
     mobile::check_id(platform, &id).map_err(qa_error_to_db_error)?;
     let requested_bot = args
@@ -1005,24 +1022,20 @@ async fn execute_qa_mobile_screenshot(
     .await?;
 
     if policy.decision.effect != DecisionEffect::Allow {
-        return Ok(json!({
+        return Ok(McpToolOutput::structured(json!({
             "status": "denied",
             "reason": policy.decision.reason_code
-        }));
+        })));
     }
 
     let png = mobile::screenshot(platform, &id)
         .await
         .map_err(qa_error_to_db_error)?;
-    Ok(json!({
-        "status": "executed",
-        "platform": platform.name(),
-        "id": id,
-        "mimeType": "image/png",
-        "byteLength": png.len(),
-        "pngBase64": encode_base64(&png),
-        "untrusted": true
-    }))
+    Ok(build_qa_mobile_screenshot_output(
+        platform.name(),
+        &id,
+        &png,
+    ))
 }
 
 async fn execute_qa_mobile_boot(
@@ -1241,113 +1254,105 @@ async fn handle_tool_call(
     };
 
     let mut mutated = false;
-    let result: Result<Value, DbError> =
-        match tool {
-            "desk.snapshot" => run_db(ctx.db, |db| {
-                let seq = db.head_seq()?;
-                let projects = db.list_projects(false)?;
-                let bots = db.list_bots()?;
-                Ok(json!({ "seq": seq, "projectCount": projects.len(), "botCount": bots.len() }))
+    let result: Result<McpToolOutput, DbError> = match tool {
+        "desk.snapshot" => run_db(ctx.db, |db| {
+            let seq = db.head_seq()?;
+            let projects = db.list_projects(false)?;
+            let bots = db.list_bots()?;
+            Ok(json!({ "seq": seq, "projectCount": projects.len(), "botCount": bots.len() }))
+        })
+        .await
+        .map(McpToolOutput::structured),
+        "desk.projects.list" => run_db(ctx.db, |db| {
+            Ok(json!({ "projects": db.list_projects(false)? }))
+        })
+        .await
+        .map(McpToolOutput::structured),
+        "desk.sessions.list" => run_db(ctx.db, |db| {
+            Ok(json!({ "sessions": db.list_sessions(None, None, None, false)? }))
+        })
+        .await
+        .map(McpToolOutput::structured),
+        "desk.bots.list" => run_db(ctx.db, |db| Ok(json!({ "bots": db.list_bots()? })))
+            .await
+            .map(McpToolOutput::structured),
+        "desk.bots.estop" => match parse_optional_estop_flag(&args) {
+            Ok(Some(flag)) => {
+                mutated = true;
+                let res = run_db(ctx.db, move |db| db.set_estop(flag)).await;
+                if flag {
+                    ctx.computer_use.terminate_all_helpers().await;
+                } else if res.is_ok() {
+                    ctx.computer_use.clear_estop_state();
+                }
+                res.map(McpToolOutput::structured)
+            }
+            Ok(None) => run_db(ctx.db, |db| {
+                let (estop, updated_at) = db.get_estop()?;
+                Ok(json!({ "estop": estop, "updatedAt": updated_at }))
             })
-            .await,
-            "desk.projects.list" => {
-                run_db(ctx.db, |db| {
-                    Ok(json!({ "projects": db.list_projects(false)? }))
-                })
-                .await
-            }
-            "desk.sessions.list" => {
-                run_db(ctx.db, |db| {
-                    Ok(json!({ "sessions": db.list_sessions(None, None, None, false)? }))
-                })
-                .await
-            }
-            "desk.bots.list" => run_db(ctx.db, |db| Ok(json!({ "bots": db.list_bots()? }))).await,
-            "desk.bots.estop" => match parse_optional_estop_flag(&args) {
-                Ok(Some(flag)) => {
-                    mutated = true;
-                    let res = run_db(ctx.db, move |db| db.set_estop(flag)).await;
-                    if flag {
-                        ctx.computer_use.terminate_all_helpers().await;
-                    } else if res.is_ok() {
-                        ctx.computer_use.clear_estop_state();
-                    }
-                    res
-                }
-                Ok(None) => {
-                    run_db(ctx.db, |db| {
-                        let (estop, updated_at) = db.get_estop()?;
-                        Ok(json!({ "estop": estop, "updatedAt": updated_at }))
-                    })
+            .await
+            .map(McpToolOutput::structured),
+            Err(err) => Err(err),
+        },
+        "desk.inbox.list" => run_db(ctx.db, |db| {
+            Ok(json!({ "items": db.list_inbox(None, None, 100)? }))
+        })
+        .await
+        .map(McpToolOutput::structured),
+        "desk.bots.memory.pack" => match (
+            require_bot_id(&args),
+            parse_optional_non_negative_cap(&args),
+        ) {
+            (Ok(bot_id), Ok(token_cap)) => run_db(ctx.db, move |db| {
+                let canonical_bot_id = resolve_canonical_bot_id(db, &bot_id)?;
+                db.build_bot_memory_pack(&canonical_bot_id, None, token_cap)
+            })
+            .await
+            .map(McpToolOutput::structured),
+            (Err(err), _) | (_, Err(err)) => Err(err),
+        },
+        "desk.bots.skills.list" => match require_bot_id(&args) {
+            Ok(bot_id) => run_db(ctx.db, move |db| {
+                let canonical_bot_id = resolve_canonical_bot_id(db, &bot_id)?;
+                let skills = db.list_bot_skills(&canonical_bot_id)?;
+                Ok(json!({ "botId": canonical_bot_id, "skills": skills }))
+            })
+            .await
+            .map(McpToolOutput::structured),
+            Err(err) => Err(err),
+        },
+        "qa_mobile_devices" => execute_qa_mobile_devices()
+            .await
+            .map(McpToolOutput::structured),
+        "qa_mobile_screenshot" => execute_qa_mobile_screenshot(&args, caller, ctx).await,
+        "qa_mobile_boot" => execute_qa_mobile_boot(&args, caller, ctx)
+            .await
+            .map(McpToolOutput::structured),
+        _ => {
+            if let Some(computer_method) = map_computer_mcp_tool(tool) {
+                execute_computer_mcp_tool(computer_method, &args, caller, ctx)
                     .await
-                }
-                Err(err) => Err(err),
-            },
-            "desk.inbox.list" => {
-                run_db(ctx.db, |db| {
-                    Ok(json!({ "items": db.list_inbox(None, None, 100)? }))
-                })
-                .await
+                    .map(McpToolOutput::structured)
+            } else {
+                return jsonrpc_err(
+                    id,
+                    StatusCode::BAD_REQUEST,
+                    -32602,
+                    &format!("Unknown tool: {tool}"),
+                    None,
+                    ctx,
+                );
             }
-            "desk.bots.memory.pack" => match (
-                require_bot_id(&args),
-                parse_optional_non_negative_cap(&args),
-            ) {
-                (Ok(bot_id), Ok(token_cap)) => {
-                    run_db(ctx.db, move |db| {
-                        let canonical_bot_id = resolve_canonical_bot_id(db, &bot_id)?;
-                        db.build_bot_memory_pack(&canonical_bot_id, None, token_cap)
-                    })
-                    .await
-                }
-                (Err(err), _) | (_, Err(err)) => Err(err),
-            },
-            "desk.bots.skills.list" => match require_bot_id(&args) {
-                Ok(bot_id) => {
-                    run_db(ctx.db, move |db| {
-                        let canonical_bot_id = resolve_canonical_bot_id(db, &bot_id)?;
-                        let skills = db.list_bot_skills(&canonical_bot_id)?;
-                        Ok(json!({ "botId": canonical_bot_id, "skills": skills }))
-                    })
-                    .await
-                }
-                Err(err) => Err(err),
-            },
-            "qa_mobile_devices" => execute_qa_mobile_devices().await,
-            "qa_mobile_screenshot" => execute_qa_mobile_screenshot(&args, caller, ctx).await,
-            "qa_mobile_boot" => execute_qa_mobile_boot(&args, caller, ctx).await,
-            _ => {
-                if let Some(computer_method) = map_computer_mcp_tool(tool) {
-                    execute_computer_mcp_tool(computer_method, &args, caller, ctx).await
-                } else {
-                    return jsonrpc_err(
-                        id,
-                        StatusCode::BAD_REQUEST,
-                        -32602,
-                        &format!("Unknown tool: {tool}"),
-                        None,
-                        ctx,
-                    );
-                }
-            }
-        };
+        }
+    };
 
     match result {
-        Ok(data) => {
+        Ok(output) => {
             if mutated {
                 sync_db_events_and_notify(ctx.db, ctx.realtime).await;
             }
-            let safe_data = redact_mcp_output(data);
-            let text = serde_json::to_string(&safe_data).unwrap_or_else(|_| "{}".to_string());
-            jsonrpc_ok(
-                id,
-                json!({
-                    "content": [{ "type": "text", "text": text }],
-                    "structuredContent": safe_data,
-                    "isError": false
-                }),
-                ctx,
-            )
+            jsonrpc_ok(id, output.into_tool_call_result(), ctx)
         }
         Err(err) => db_error_to_jsonrpc(id, err, ctx),
     }
@@ -1365,7 +1370,9 @@ mod tests {
     use http_body_util::BodyExt;
     use serde_json::{Value, json};
 
-    use super::{encode_base64, handle, mcp_tools_list_payload};
+    use af_redact::encode_base64;
+
+    use super::{handle, mcp_tools_list_payload};
     use crate::computer_use::ComputerUseManager;
     use crate::routes_batch4::{Batch4HttpContext, Batch4State};
 
