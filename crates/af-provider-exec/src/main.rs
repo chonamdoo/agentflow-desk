@@ -5,7 +5,6 @@ use std::io::{self, BufReader};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use af_provider_exec::bench::{self, BenchOptions};
 use af_provider_exec::egress_ip;
 use af_provider_exec::env;
 use af_provider_exec::envelope;
@@ -56,7 +55,6 @@ fn dispatch(args: &[String]) -> ExecResult<Option<String>> {
         "validate-envelope" => run_validate_envelope(rest).map(Some),
         "subscription-step" => run_subscription_step(rest).map(Some),
         "check-egress-ip" => run_check_egress_ip(rest).map(Some),
-        "bench" => run_bench(rest).map(Some),
         "--help" | "-h" | "help" => Ok(Some(usage_summary().to_string())),
         "--version" | "-V" => Ok(Some(env!("CARGO_PKG_VERSION").to_string())),
         unknown => Err(ExecError::invalid_args(format!(
@@ -67,7 +65,7 @@ fn dispatch(args: &[String]) -> ExecResult<Option<String>> {
 }
 
 fn usage_summary() -> &'static str {
-    "usage: af-provider-exec <sha256|verify-lock|check-scope|sanitize-env|resolve-harness|frame-rpc|verify-skill-manifest|redact-mcp-target|shim-report|validate-envelope|subscription-step|check-egress-ip|bench> [options]"
+    "usage: af-provider-exec <sha256|verify-lock|check-scope|sanitize-env|resolve-harness|frame-rpc|verify-skill-manifest|redact-mcp-target|shim-report|validate-envelope|subscription-step|check-egress-ip> [options]"
 }
 
 fn unexpected_arg(flag: &str, cmd: &str) -> ExecError {
@@ -319,56 +317,6 @@ fn run_frame_rpc(args: &[String]) -> ExecResult<()> {
     let mut writer = stdout.lock();
     rpc::frame_stream(&mut reader, &mut writer, max_line_bytes)?;
     Ok(())
-}
-
-fn run_bench(args: &[String]) -> ExecResult<String> {
-    let mut options = BenchOptions::new(1000);
-    options.enforce_speed_gate = !cfg!(debug_assertions);
-    let mut custom_runtimes = false;
-    let mut allow_missing_runtime = false;
-    let mut index = 0;
-
-    while index < args.len() {
-        match args[index].as_str() {
-            "--iterations" => {
-                let raw = next_flag_value(args, &mut index, "--iterations")?;
-                options.iterations = raw.parse::<usize>().map_err(|_| {
-                    ExecError::invalid_args(format!("invalid --iterations '{raw}'"))
-                })?;
-            }
-            "--require-runtime" => {
-                let raw = next_flag_value(args, &mut index, "--require-runtime")?;
-                if !custom_runtimes {
-                    options.require_runtimes.clear();
-                    custom_runtimes = true;
-                }
-                match raw.as_str() {
-                    "node" | "bun" => options.require_runtimes.push(raw),
-                    "all" => {
-                        options.require_runtimes.push("node".to_string());
-                        options.require_runtimes.push("bun".to_string());
-                    }
-                    other => {
-                        return Err(ExecError::invalid_args(format!(
-                            "invalid --require-runtime '{other}' (expected node, bun, or all)"
-                        )));
-                    }
-                }
-            }
-            "--allow-missing-runtime" => {
-                allow_missing_runtime = true;
-            }
-            flag => return Err(unexpected_arg(flag, "bench")),
-        }
-        index += 1;
-    }
-
-    if allow_missing_runtime {
-        options.require_runtimes.clear();
-    }
-
-    let report = bench::run_bench_with_options(&options)?;
-    Ok(report.to_json_string())
 }
 
 fn run_verify_skill_manifest(args: &[String]) -> ExecResult<String> {

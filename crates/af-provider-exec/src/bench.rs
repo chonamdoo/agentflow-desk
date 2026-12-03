@@ -391,19 +391,36 @@ fn measure_program_startup_ms(
     Some(median3_f64(samples[0], samples[1], samples[2]))
 }
 
+fn resolve_cli_exe(current_exe: &Path) -> Option<PathBuf> {
+    let name = current_exe.file_name()?.to_str()?;
+    if name.contains('-') && current_exe.parent()?.ends_with("deps") {
+        return None;
+    }
+    let (bin_name, bench_bin_name) = if cfg!(windows) {
+        ("af-provider-exec.exe", "af-provider-exec-bench.exe")
+    } else {
+        ("af-provider-exec", "af-provider-exec-bench")
+    };
+    if name == bin_name {
+        return Some(current_exe.to_path_buf());
+    }
+    if name == bench_bin_name {
+        let sibling = current_exe.with_file_name(bin_name);
+        if sibling.is_file() {
+            return Some(sibling);
+        }
+    }
+    None
+}
+
 fn measure_rust_cli(
     args: &[&str],
     sanitized_env: &BTreeMap<String, String>,
     timeout: Duration,
 ) -> Option<f64> {
-    let exe = std::env::current_exe().ok()?;
-    let name = exe.file_name()?.to_str()?;
-    if !name.starts_with("af-provider-exec")
-        || name.contains('-') && exe.parent()?.ends_with("deps")
-    {
-        return None;
-    }
-    measure_program_startup_ms(exe.to_str()?, args, sanitized_env, timeout)
+    let current_exe = std::env::current_exe().ok()?;
+    let cli_exe = resolve_cli_exe(&current_exe)?;
+    measure_program_startup_ms(cli_exe.to_str()?, args, sanitized_env, timeout)
 }
 
 fn bench_sha256(iterations: usize) -> Timing {
@@ -1261,5 +1278,30 @@ mod tests {
                 .any(|s| s.starts_with("node.sha256_cli_wall_ms:"))
         );
         assert!(list.iter().any(|s| s.starts_with("node.sanitize_env:")));
+    }
+
+    #[test]
+    fn resolves_sibling_cli_binary_for_bench_executable() {
+        let bench_dir = TempBenchDir::create().expect("bench dir");
+        let bin_name = if cfg!(windows) {
+            "af-provider-exec.exe"
+        } else {
+            "af-provider-exec"
+        };
+        let bench_name = if cfg!(windows) {
+            "af-provider-exec-bench.exe"
+        } else {
+            "af-provider-exec-bench"
+        };
+        let deps_bin = bench_dir.root.join("deps/af-provider-exec-deadbeef");
+        assert!(resolve_cli_exe(&deps_bin).is_none());
+
+        let bench_path = bench_dir.root.join(bench_name);
+        assert!(resolve_cli_exe(&bench_path).is_none());
+
+        let sibling_path = bench_dir.root.join(bin_name);
+        fs::write(&sibling_path, b"bin").expect("write sibling");
+        assert_eq!(resolve_cli_exe(&bench_path), Some(sibling_path.clone()));
+        assert_eq!(resolve_cli_exe(&sibling_path), Some(sibling_path));
     }
 }

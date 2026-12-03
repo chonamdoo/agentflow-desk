@@ -38,6 +38,10 @@ import {
 } from "../src/index";
 
 const RELEASE_BINARY = resolve(import.meta.dirname, "../../../../target/release/af-provider-exec");
+const RELEASE_BENCH_BINARY = resolve(
+  import.meta.dirname,
+  "../../../../target/release/af-provider-exec-bench",
+);
 const PROVIDERS_DIST = resolve(import.meta.dirname, "../dist/index.js");
 const EXT_MCP_FILES_URL = pathToFileURL(
   resolve(import.meta.dirname, "../../../../extensions/ext-mcp-files/index.mjs"),
@@ -49,12 +53,13 @@ const EXT_MCP_TASKS_URL = pathToFileURL(
   resolve(import.meta.dirname, "../../../../extensions/ext-mcp-tasks/index.mjs"),
 ).href;
 
-function runRustCli(
+function runRustBin(
+  binary: string,
   args: readonly string[],
   stdin?: string | Buffer,
 ): { status: number; stdout: string; stderr: string } {
   try {
-    const stdout = execFileSync(RELEASE_BINARY, args, {
+    const stdout = execFileSync(binary, args, {
       input: stdin,
       encoding: "utf8",
       stdio: ["pipe", "pipe", "pipe"],
@@ -68,6 +73,13 @@ function runRustCli(
       stderr: String(err.stderr ?? "").trim(),
     };
   }
+}
+
+function runRustCli(
+  args: readonly string[],
+  stdin?: string | Buffer,
+): { status: number; stdout: string; stderr: string } {
+  return runRustBin(RELEASE_BINARY, args, stdin);
 }
 
 describe("Phase-5 TS twins and Rust af-provider-exec CLI integration", () => {
@@ -595,7 +607,8 @@ describe("Phase-5 TS twins and Rust af-provider-exec CLI integration", () => {
   });
 
   it("proves Rust bench beats compiled TS twins across all parity hotpaths and CLI wall-time", () => {
-    const res = runRustCli(["bench", "--iterations", "200"]);
+    expect(existsSync(RELEASE_BENCH_BINARY)).toBe(true);
+    const res = runRustBin(RELEASE_BENCH_BINARY, ["bench", "--iterations", "200"]);
     expect(res.status).toBe(0);
     const report = JSON.parse(res.stdout) as {
       ok: boolean;
