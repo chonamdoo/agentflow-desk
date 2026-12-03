@@ -6378,8 +6378,7 @@ async fn fetch_and_emit_bots(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
             {
-                map.entry(bot.bot_id.clone())
-                    .or_insert_with(|| cid.to_string());
+                map.insert(bot.bot_id.clone(), cid.to_string());
             }
         }
     }

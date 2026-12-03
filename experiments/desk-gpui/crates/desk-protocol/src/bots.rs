@@ -943,16 +943,6 @@ impl BotMessagePhase {
     pub const fn is_final(self) -> bool {
         matches!(self, Self::Done | Self::Failed)
     }
-
-    pub const fn rank(self) -> u8 {
-        match self {
-            Self::Unknown => 0,
-            Self::Pending => 1,
-            Self::Pass1 => 2,
-            Self::Pass2 => 3,
-            Self::Done | Self::Failed => 4,
-        }
-    }
 }
 
 impl<'de> Deserialize<'de> for BotMessagePhase {
@@ -1118,15 +1108,12 @@ pub fn should_replace_bot_message(existing: &BotChatMessage, incoming: &BotChatM
     if new_rev != old_rev {
         return new_rev > old_rev;
     }
-    let existing_final = is_final_phase(existing.phase, existing.is_final);
-    let incoming_final = is_final_phase(incoming.phase, incoming.is_final);
-    if existing_final && !incoming_final {
+    if is_final_phase(existing.phase, existing.is_final)
+        && !is_final_phase(incoming.phase, incoming.is_final)
+    {
         return false;
     }
-    if incoming_final && !existing_final {
-        return true;
-    }
-    incoming.phase.rank() >= existing.phase.rank()
+    true
 }
 
 /// Merges a 1:1 bot chat page into existing messages while guarding against stale `contentRevision` overwrites.

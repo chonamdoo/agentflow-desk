@@ -1867,6 +1867,8 @@ fn measure_wave2_virtualized_transcript_prepend_anchor_and_compact_card(
         };
         p.set_bots(vec![bot], Some("bot-10k".to_string()), cx);
         p.select_bot_external("bot-10k".to_string(), cx);
+        let current_gen = p.current_request_generation("bot-10k");
+        assert!(current_gen >= 1);
         p.on_load_bot_messages_page = Some(Arc::new(|_| {}));
         p.on_load_room_messages_page = Some(Arc::new(|_, _, _| {}));
         let bot_messages: Vec<crate::bots_pane::BotChatMessageView> = (41..=10_040)
@@ -1886,7 +1888,7 @@ fn measure_wave2_virtualized_transcript_prepend_anchor_and_compact_card(
             "bot-10k",
             crate::bots_pane::BotMessagesPageUpdate {
                 requested_at: std::time::Instant::now(),
-                request_generation: Some(0),
+                request_generation: Some(current_gen),
                 requested_conversation_id: Some("conv-bot-10k".to_string()),
                 response_conversation_id: Some("conv-bot-10k".to_string()),
                 before_seq: None,
@@ -1965,12 +1967,13 @@ fn measure_wave2_virtualized_transcript_prepend_anchor_and_compact_card(
         })
         .collect();
     bots_pane.update(cx, |p, cx| {
+        let current_gen = p.current_request_generation("bot-10k");
         p.request_load_older_bot_messages("bot-10k", cx);
         p.apply_bot_messages_page(
             "bot-10k",
             crate::bots_pane::BotMessagesPageUpdate {
                 requested_at: std::time::Instant::now(),
-                request_generation: Some(0),
+                request_generation: Some(current_gen),
                 requested_conversation_id: Some("conv-bot-10k".to_string()),
                 response_conversation_id: Some("conv-bot-10k".to_string()),
                 before_seq: Some("41".to_string()),
@@ -2015,6 +2018,7 @@ fn measure_wave2_virtualized_transcript_prepend_anchor_and_compact_card(
     }
 
     bots_pane.update(cx, |p, cx| {
+        let current_gen = p.current_request_generation("bot-10k");
         for step in 1..=10u64 {
             p.apply_chat_delta(
                 "bot-10k",
@@ -2029,7 +2033,7 @@ fn measure_wave2_virtualized_transcript_prepend_anchor_and_compact_card(
             "bot-10k",
             crate::bots_pane::BotMessagesPageUpdate {
                 requested_at: std::time::Instant::now(),
-                request_generation: Some(0),
+                request_generation: Some(current_gen),
                 requested_conversation_id: Some("conv-bot-10k".to_string()),
                 response_conversation_id: Some("conv-bot-10k".to_string()),
                 before_seq: None,
@@ -2064,6 +2068,116 @@ fn measure_wave2_virtualized_transcript_prepend_anchor_and_compact_card(
             "wave2_m1_refresh_preserve: expected next_before_seq=Some(\"1\") & has_more=false, got {preserved_bot_paging:?}"
         ));
     }
+
+    bots_pane.update(cx, |p, cx| {
+        let gen_before_reset = p.current_request_generation("bot-10k");
+        p.reset_chat_streams();
+        let gen_after_reset = p.current_request_generation("bot-10k");
+        if gen_after_reset <= gen_before_reset {
+            failures.push(format!(
+                "pr_a3_reset_gen: expected request generation to bump after reset_chat_streams, before={gen_before_reset}, after={gen_after_reset}"
+            ));
+        }
+        p.apply_bot_messages_page(
+            "bot-10k",
+            crate::bots_pane::BotMessagesPageUpdate {
+                requested_at: std::time::Instant::now(),
+                request_generation: Some(gen_before_reset),
+                requested_conversation_id: Some("conv-bot-10k".to_string()),
+                response_conversation_id: Some("conv-bot-10k".to_string()),
+                before_seq: None,
+                messages: vec![crate::bots_pane::BotChatMessageView {
+                    message_id: "m-stale-after-reset".to_string(),
+                    conversation_id: Some("conv-bot-10k".to_string()),
+                    role: "assistant".to_string(),
+                    content: "리셋 전 오래된 응답".to_string(),
+                    page_seq: Some("10099".to_string()),
+                    content_revision: Some(9),
+                    phase: desk_protocol::BotMessagePhase::Done,
+                    is_final: Some(true),
+                    ..Default::default()
+                }],
+                has_more: true,
+                next_before_seq: Some("10099".to_string()),
+            },
+            cx,
+        );
+        let paging_after_stale = p
+            .bot_paging_by_bot
+            .get("bot-10k")
+            .cloned()
+            .unwrap_or_default();
+        if paging_after_stale.next_before_seq.as_deref() != Some("1") {
+            failures.push(format!(
+                "pr_a3_stale_gen_rejected: stale pre-reset response mutated paging state: {paging_after_stale:?}"
+            ));
+        }
+
+        let switched_bot = BotListItemView {
+            bot_id: "bot-10k".to_string(),
+            slug: "coding".to_string(),
+            execution_mode: None,
+            name: "대용량 코딩 봇".to_string(),
+            role: "개발".to_string(),
+            origin_template_id: None,
+            conversation_id: Some("conv-bot-10k-v2".to_string()),
+            avatar_seed: None,
+            state: "idle".to_string(),
+            autonomy_level: 1,
+            approval_mode: None,
+            exec_tier: 1,
+            policy_epoch: 1,
+            soul_sha256: None,
+            is_primary: true,
+        };
+        p.set_bots(vec![switched_bot], Some("bot-10k".to_string()), cx);
+        let gen_after_conv_switch = p.current_request_generation("bot-10k");
+        if gen_after_conv_switch <= gen_after_reset {
+            failures.push(format!(
+                "pr_a3_conv_switch_gen: expected request generation to bump on conversation switch, before={gen_after_reset}, after={gen_after_conv_switch}"
+            ));
+        }
+        if p.active_conversation_id("bot-10k") != Some("conv-bot-10k-v2") {
+            failures.push(format!(
+                "pr_a3_conv_switch_update: expected active conversation conv-bot-10k-v2, got {:?}",
+                p.active_conversation_id("bot-10k")
+            ));
+        }
+        p.apply_bot_messages_page(
+            "bot-10k",
+            crate::bots_pane::BotMessagesPageUpdate {
+                requested_at: std::time::Instant::now(),
+                request_generation: Some(gen_after_reset),
+                requested_conversation_id: Some("conv-bot-10k".to_string()),
+                response_conversation_id: Some("conv-bot-10k".to_string()),
+                before_seq: None,
+                messages: vec![crate::bots_pane::BotChatMessageView {
+                    message_id: "m-stale-old-conv".to_string(),
+                    conversation_id: Some("conv-bot-10k".to_string()),
+                    role: "assistant".to_string(),
+                    content: "이전 대화 응답".to_string(),
+                    page_seq: Some("20001".to_string()),
+                    content_revision: Some(2),
+                    phase: desk_protocol::BotMessagePhase::Done,
+                    is_final: Some(true),
+                    ..Default::default()
+                }],
+                has_more: true,
+                next_before_seq: Some("20001".to_string()),
+            },
+            cx,
+        );
+        if p.active_conversation_id("bot-10k") != Some("conv-bot-10k-v2")
+            || p.bot_paging_by_bot
+                .get("bot-10k")
+                .is_some_and(|pg| pg.next_before_seq.as_deref() == Some("20001"))
+        {
+            failures.push(
+                "pr_a3_stale_conv_rejected: stale old-conversation page mutated switched bot state"
+                    .to_string(),
+            );
+        }
+    });
 
     let room_summary = desk_protocol::RoomSummary {
         room_id: "room-10k".to_string(),

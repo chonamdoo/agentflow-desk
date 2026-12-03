@@ -907,15 +907,10 @@ pub fn should_replace_bot_view_message(
     if new_rev != old_rev {
         return new_rev > old_rev;
     }
-    let existing_final = is_final_bot_view_message(existing);
-    let incoming_final = is_final_bot_view_message(incoming);
-    if existing_final && !incoming_final {
+    if is_final_bot_view_message(existing) && !is_final_bot_view_message(incoming) {
         return false;
     }
-    if incoming_final && !existing_final {
-        return true;
-    }
-    incoming.phase.rank() >= existing.phase.rank()
+    true
 }
 
 fn merge_authoritative_bot_view_metadata(
@@ -2516,17 +2511,33 @@ impl BotsPane {
             .or_else(|| bots.iter().find(|b| b.is_primary).map(|b| b.bot_id.clone()))
             .or_else(|| bots.first().map(|b| b.bot_id.clone()));
 
+        let mut switched_conversations: Vec<String> = Vec::new();
         for bot in &bots {
             if let Some(cid) = normalized_non_empty_id(bot.conversation_id.as_deref()) {
-                self.active_conversation_id_by_bot
-                    .entry(bot.bot_id.clone())
-                    .or_insert_with(|| cid.to_string());
+                let prev = self.active_conversation_id_by_bot.get(&bot.bot_id);
+                if prev.map(String::as_str) != Some(cid) {
+                    if prev.is_some() {
+                        switched_conversations.push(bot.bot_id.clone());
+                    }
+                    self.active_conversation_id_by_bot
+                        .insert(bot.bot_id.clone(), cid.to_string());
+                }
             }
         }
         self.bots = bots;
         self.selected_bot_id = next_selected;
 
+        for switched_bot_id in switched_conversations {
+            self.reset_bot_conversation_scope(&switched_bot_id);
+        }
+
         if prev_selected != self.selected_bot_id {
+            if let Some(prev_id) = prev_selected.as_deref() {
+                self.bump_bot_request_generation(prev_id);
+            }
+            if let Some(next_id) = self.selected_bot_id.clone() {
+                self.bump_bot_request_generation(&next_id);
+            }
             self.selected_run_id = None;
             self.selected_node_id = None;
             self.context_menu = None;
@@ -2685,6 +2696,41 @@ impl BotsPane {
             .unwrap_or(0)
     }
 
+    fn bump_bot_request_generation(&mut self, bot_id: &str) -> u64 {
+        let entry = self
+            .bot_request_gen_by_bot
+            .entry(bot_id.to_string())
+            .or_insert(0);
+        *entry = entry.saturating_add(1);
+        *entry
+    }
+
+    fn reset_bot_conversation_scope(&mut self, bot_id: &str) {
+        self.bump_bot_request_generation(bot_id);
+        self.messages_by_bot.remove(bot_id);
+        self.message_snapshot_at.remove(bot_id);
+        self.chat_done_at.retain(|(bid, _), _| bid != bot_id);
+        self.last_delta_seq_by_msg
+            .retain(|(bid, _), _| bid != bot_id);
+        self.stream_cleaners_by_msg
+            .retain(|(bid, _), _| bid != bot_id);
+        self.chat_passes_by_bot.remove(bot_id);
+        self.finished_chat_messages_by_bot.remove(bot_id);
+        let paging = self
+            .bot_paging_by_bot
+            .entry(bot_id.to_string())
+            .or_default();
+        paging.has_more = false;
+        paging.next_before_seq = None;
+        paging.loading_older = false;
+        paging.in_flight_before_seq = None;
+        paging.in_flight_conversation_id = None;
+        paging.paging_epoch = paging.paging_epoch.saturating_add(1);
+        if self.selected_bot_id.as_deref() == Some(bot_id) {
+            self.reset_bot_list_state();
+        }
+    }
+
     pub fn reset_chat_streams(&mut self) {
         self.chat_resynced_at = Some(Instant::now());
         self.last_delta_seq_by_msg.clear();
@@ -2692,8 +2738,19 @@ impl BotsPane {
         self.chat_done_at.clear();
         self.chat_passes_by_bot.clear();
         self.finished_chat_messages_by_bot.clear();
-        for req_gen in self.bot_request_gen_by_bot.values_mut() {
-            *req_gen = req_gen.saturating_add(1);
+        let mut known_bots: HashSet<String> = self
+            .bots
+            .iter()
+            .map(|b| b.bot_id.clone())
+            .chain(self.messages_by_bot.keys().cloned())
+            .chain(self.active_conversation_id_by_bot.keys().cloned())
+            .chain(self.bot_request_gen_by_bot.keys().cloned())
+            .collect();
+        if let Some(selected) = self.selected_bot_id.clone() {
+            known_bots.insert(selected);
+        }
+        for bot_id in known_bots {
+            self.bump_bot_request_generation(&bot_id);
         }
         for paging in self.bot_paging_by_bot.values_mut() {
             paging.loading_older = false;
@@ -2744,8 +2801,7 @@ impl BotsPane {
             return;
         }
         self.active_conversation_id_by_bot
-            .entry(bot_id.to_string())
-            .or_insert_with(|| target_conv_id.clone());
+            .insert(bot_id.to_string(), target_conv_id.clone());
         self.message_snapshot_at
             .insert(bot_id.to_string(), requested_at);
         self.chat_done_at
@@ -2871,8 +2927,7 @@ impl BotsPane {
             return;
         }
         self.active_conversation_id_by_bot
-            .entry(bot_id.to_string())
-            .or_insert_with(|| target_conv_id.clone());
+            .insert(bot_id.to_string(), target_conv_id.clone());
         if !is_older_page {
             self.message_snapshot_at
                 .insert(bot_id.to_string(), requested_at);
@@ -3019,7 +3074,10 @@ impl BotsPane {
             return;
         };
         let active_conv = self.active_conversation_id(bot_id).map(str::to_string);
-        let request_generation = self.current_request_generation(bot_id);
+        let request_generation = *self
+            .bot_request_gen_by_bot
+            .entry(bot_id.to_string())
+            .or_insert(0);
         let paging = self.bot_paging_by_bot.entry(bot_id.to_string()).or_default();
         if paging.loading_older || !paging.has_more {
             return;
@@ -3156,9 +3214,13 @@ impl BotsPane {
         cx: &mut Context<Self>,
     ) {
         if let Some(cid) = normalized_non_empty_id(bot.conversation_id.as_deref()) {
-            self.active_conversation_id_by_bot
-                .entry(bot.bot_id.clone())
-                .or_insert_with(|| cid.to_string());
+            let changed = self
+                .active_conversation_id_by_bot
+                .insert(bot.bot_id.clone(), cid.to_string())
+                .is_some_and(|prev| prev != cid);
+            if changed {
+                self.reset_bot_conversation_scope(&bot.bot_id);
+            }
         }
         self.bots.retain(|current| current.bot_id != bot.bot_id);
         self.mention_candidates
@@ -3407,6 +3469,7 @@ impl BotsPane {
     }
 
     pub fn select_bot_external(&mut self, bot_id: String, cx: &mut Context<Self>) {
+        let prev_selected = self.selected_bot_id.clone();
         let changed = self.active_room_id.is_some()
             || self.selected_bot_id.as_deref() != Some(bot_id.as_str());
         self.active_room_id = None;
@@ -3423,12 +3486,17 @@ impl BotsPane {
             .touch(TranscriptCacheKey::Bot(bot_id.clone()));
         self.enforce_transcript_lru_caps();
         if changed {
+            if let Some(prev_id) = prev_selected.as_deref()
+                && prev_id != bot_id.as_str()
+            {
+                self.bump_bot_request_generation(prev_id);
+            }
+            let request_generation = self.bump_bot_request_generation(&bot_id);
             self.reset_bot_list_state();
             if !self.messages_by_bot.contains_key(&bot_id)
                 && let Some(handler) = self.on_load_bot_messages_page.clone()
             {
                 let active_conv = self.active_conversation_id(&bot_id).map(str::to_string);
-                let request_generation = self.current_request_generation(&bot_id);
                 handler(BotMessagesPageRequest {
                     bot_id,
                     conversation_id: active_conv,
@@ -3738,19 +3806,20 @@ impl BotsPane {
             self.transcript_lru
                 .touch(TranscriptCacheKey::Bot(bot_id.clone()));
             self.enforce_transcript_lru_caps();
-            if changed
-                && !self.messages_by_bot.contains_key(&bot_id)
-                && let Some(handler) = self.on_load_bot_messages_page.clone()
-            {
-                let active_conv = self.active_conversation_id(&bot_id).map(str::to_string);
-                let request_generation = self.current_request_generation(&bot_id);
-                handler(BotMessagesPageRequest {
-                    bot_id,
-                    conversation_id: active_conv,
-                    before_seq: None,
-                    limit: DEFAULT_TRANSCRIPT_PAGE_LIMIT,
-                    request_generation: Some(request_generation),
-                });
+            if changed {
+                let request_generation = self.bump_bot_request_generation(&bot_id);
+                if !self.messages_by_bot.contains_key(&bot_id)
+                    && let Some(handler) = self.on_load_bot_messages_page.clone()
+                {
+                    let active_conv = self.active_conversation_id(&bot_id).map(str::to_string);
+                    handler(BotMessagesPageRequest {
+                        bot_id,
+                        conversation_id: active_conv,
+                        before_seq: None,
+                        limit: DEFAULT_TRANSCRIPT_PAGE_LIMIT,
+                        request_generation: Some(request_generation),
+                    });
+                }
             }
         }
         cx.notify();
@@ -5317,6 +5386,7 @@ impl BotsPane {
             .touch(TranscriptCacheKey::Bot(target_bot_id.clone()));
         self.enforce_transcript_lru_caps();
         if changed {
+            let request_generation = self.bump_bot_request_generation(&target_bot_id);
             self.reset_bot_list_state();
             if !self.messages_by_bot.contains_key(&target_bot_id)
                 && let Some(handler) = self.on_load_bot_messages_page.clone()
@@ -5324,7 +5394,6 @@ impl BotsPane {
                 let active_conv = self
                     .active_conversation_id(&target_bot_id)
                     .map(str::to_string);
-                let request_generation = self.current_request_generation(&target_bot_id);
                 handler(BotMessagesPageRequest {
                     bot_id: target_bot_id.clone(),
                     conversation_id: active_conv,
@@ -17499,6 +17568,9 @@ fn apply_bot_chat_progress_state(
                         turn.outcome = None;
                         turn.error_detail = None;
                     }
+                    if turn.streaming_message_id.is_none() {
+                        turn.streaming_message_id = Some(progress.message_id.clone());
+                    }
                     if let Some(label) = next_label.clone() {
                         turn.phase_label = Some(label);
                     }
@@ -17510,7 +17582,7 @@ fn apply_bot_chat_progress_state(
                     outcome: None,
                     details_expanded: false,
                     last_prompt: None,
-                    streaming_message_id: None,
+                    streaming_message_id: Some(progress.message_id.clone()),
                     error_detail: None,
                     phase_label: next_label,
                 });
@@ -17521,12 +17593,36 @@ fn apply_bot_chat_progress_state(
                 .entry(bot_id.to_string())
                 .or_default()
                 .insert(progress.message_id.clone());
+            let mut matched_tracked_pass = false;
             if let Some(passes) = chat_passes_by_bot.get_mut(bot_id) {
-                passes.remove(&progress.message_id);
+                matched_tracked_pass = passes.remove(&progress.message_id);
                 if !passes.is_empty() {
                     return BotChatProgressOutcome::Updated;
                 }
                 chat_passes_by_bot.remove(bot_id);
+            }
+            let active_stream_id = working_turns_by_bot
+                .get(bot_id)
+                .filter(|t| t.outcome.is_none())
+                .and_then(|t| t.streaming_message_id.as_deref());
+            let matches_active_stream = match active_stream_id {
+                Some(stream_id) => should_release_bot_stream(
+                    BotStreamDescriptor {
+                        message_id: stream_id,
+                        conversation_id: active_conv,
+                    },
+                    messages,
+                    Some(BotTerminalStreamEvent {
+                        message_id: &progress.message_id,
+                        conversation_id: active_conv,
+                        phase: progress.phase.to_message_phase(),
+                        is_final: progress.is_final,
+                    }),
+                ),
+                None => matched_tracked_pass,
+            };
+            if !matches_active_stream {
+                return BotChatProgressOutcome::Ignored;
             }
             BotChatProgressOutcome::Finished(if progress.phase == BotChatPhase::Done {
                 WorkingVisualState::Done
@@ -17607,43 +17703,27 @@ fn reconcile_bot_messages_progress_state(
         return None;
     }
 
-    if let Some(stream_msg_id) = active_turn.and_then(|t| t.streaming_message_id.as_deref()) {
-        if should_release_bot_stream(
-            BotStreamDescriptor {
-                message_id: stream_msg_id,
-                conversation_id: active_conv,
-            },
-            input.messages,
-            None,
-        ) {
-            let phase = input
-                .messages
-                .iter()
-                .find(|m| {
-                    m.message_id == stream_msg_id
-                        && normalized_non_empty_id(m.conversation_id.as_deref())
-                            == Some(active_conv)
-                })
-                .map(|m| m.phase)
-                .unwrap_or(BotMessagePhase::Done);
-            return Some(if phase == BotMessagePhase::Failed {
-                WorkingVisualState::Failed
-            } else {
-                WorkingVisualState::Done
-            });
-        }
+    let stream_msg_id = active_turn.and_then(|t| t.streaming_message_id.as_deref())?;
+    if !should_release_bot_stream(
+        BotStreamDescriptor {
+            message_id: stream_msg_id,
+            conversation_id: active_conv,
+        },
+        input.messages,
+        None,
+    ) {
         return None;
     }
-
-    let latest_matching = input
+    let phase = input
         .messages
         .iter()
-        .rev()
-        .find(|m| normalized_non_empty_id(m.conversation_id.as_deref()) == Some(active_conv));
-    let latest_final = latest_matching.filter(|m| {
-        m.role.trim().eq_ignore_ascii_case("assistant") && is_final_bot_view_message(m)
-    })?;
-    Some(if latest_final.phase == BotMessagePhase::Failed {
+        .find(|m| {
+            m.message_id == stream_msg_id
+                && normalized_non_empty_id(m.conversation_id.as_deref()) == Some(active_conv)
+        })
+        .map(|m| m.phase)
+        .unwrap_or(BotMessagePhase::Done);
+    Some(if phase == BotMessagePhase::Failed {
         WorkingVisualState::Failed
     } else {
         WorkingVisualState::Done
@@ -21106,6 +21186,16 @@ mod tests {
         assert_eq!(merged_late_stale[0].content_revision, Some(2));
         assert_eq!(merged_late_stale[0].phase, BotMessagePhase::Done);
 
+        let tie_done = BotChatMessageView {
+            message_id: "m-tie".to_string(),
+            conversation_id: Some("conv-1".to_string()),
+            role: "assistant".to_string(),
+            content: "완료 본문".to_string(),
+            content_revision: Some(2),
+            phase: BotMessagePhase::Done,
+            is_final: Some(true),
+            ..Default::default()
+        };
         let tie_pass2 = BotChatMessageView {
             message_id: "m-tie".to_string(),
             conversation_id: Some("conv-1".to_string()),
@@ -21126,7 +21216,9 @@ mod tests {
             is_final: Some(false),
             ..Default::default()
         };
-        assert!(!should_replace_bot_view_message(&tie_pass2, &tie_pass1));
+        assert!(!should_replace_bot_view_message(&tie_done, &tie_pass2));
+        assert!(should_replace_bot_view_message(&tie_pass2, &tie_done));
+        assert!(should_replace_bot_view_message(&tie_pass2, &tie_pass1));
         assert!(should_replace_bot_view_message(&tie_pass1, &tie_pass2));
     }
 
@@ -21507,5 +21599,127 @@ mod tests {
             BotChatProgressOutcome::Ignored
         );
         assert!(finished.is_empty());
+    }
+
+    #[test]
+    fn a14_previous_turn_final_row_or_unrelated_terminal_ws_never_releases_new_active_turn() {
+        let prev_turn_done = vec![BotChatMessageView {
+            message_id: "m-prev".to_string(),
+            conversation_id: Some("conv-1".to_string()),
+            role: "assistant".to_string(),
+            content: "이전 턴 완료 답변".to_string(),
+            content_revision: Some(2),
+            phase: BotMessagePhase::Done,
+            is_final: Some(true),
+            ..Default::default()
+        }];
+
+        let mut passes = HashMap::new();
+        let mut finished = HashMap::new();
+        let mut watchers = HashMap::new();
+        watchers.insert("bot-1".to_string(), QuietRunWatcher::started_at(1_000));
+        let mut turns = HashMap::new();
+        turns.insert(
+            "bot-1".to_string(),
+            BotWorkingTurnState {
+                started_at_ms: 1_000,
+                last_activity_ms: 1_000,
+                final_elapsed_ms: None,
+                outcome: None,
+                details_expanded: false,
+                last_prompt: Some("새 질문".to_string()),
+                streaming_message_id: None,
+                error_detail: None,
+                phase_label: None,
+            },
+        );
+
+        assert_eq!(
+            reconcile_bot_messages_progress_state(
+                BotMessageReconcileInput {
+                    bot_id: "bot-1",
+                    active_conversation_id: "conv-1",
+                    messages: &prev_turn_done,
+                    runs: &[],
+                },
+                &mut passes,
+                &mut finished,
+                &turns,
+                &watchers,
+            ),
+            None
+        );
+
+        let unrelated_done = BotChatProgress {
+            message_id: "m-prev".to_string(),
+            phase: BotChatPhase::Done,
+            is_final: Some(true),
+            label: None,
+            heartbeat: false,
+        };
+        assert_eq!(
+            apply_bot_chat_progress_state(
+                BotChatProgressInput {
+                    bot_id: "bot-1",
+                    active_conversation_id: Some("conv-1"),
+                    event_conversation_id: Some("conv-1"),
+                    progress: &unrelated_done,
+                    now_ms: 2_000,
+                    messages: &prev_turn_done,
+                },
+                &mut passes,
+                &mut finished,
+                &mut watchers,
+                &mut turns,
+            ),
+            BotChatProgressOutcome::Ignored
+        );
+
+        turns
+            .get_mut("bot-1")
+            .expect("active turn")
+            .streaming_message_id = Some("m-new".to_string());
+        assert_eq!(
+            apply_bot_chat_progress_state(
+                BotChatProgressInput {
+                    bot_id: "bot-1",
+                    active_conversation_id: Some("conv-1"),
+                    event_conversation_id: Some("conv-1"),
+                    progress: &unrelated_done,
+                    now_ms: 3_000,
+                    messages: &prev_turn_done,
+                },
+                &mut passes,
+                &mut finished,
+                &mut watchers,
+                &mut turns,
+            ),
+            BotChatProgressOutcome::Ignored
+        );
+
+        let matching_done = BotChatProgress {
+            message_id: "m-new".to_string(),
+            phase: BotChatPhase::Done,
+            is_final: Some(true),
+            label: None,
+            heartbeat: false,
+        };
+        assert_eq!(
+            apply_bot_chat_progress_state(
+                BotChatProgressInput {
+                    bot_id: "bot-1",
+                    active_conversation_id: Some("conv-1"),
+                    event_conversation_id: Some("conv-1"),
+                    progress: &matching_done,
+                    now_ms: 4_000,
+                    messages: &prev_turn_done,
+                },
+                &mut passes,
+                &mut finished,
+                &mut watchers,
+                &mut turns,
+            ),
+            BotChatProgressOutcome::Finished(WorkingVisualState::Done)
+        );
     }
 }
