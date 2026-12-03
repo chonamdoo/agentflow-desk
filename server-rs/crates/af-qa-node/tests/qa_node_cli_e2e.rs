@@ -1831,6 +1831,80 @@ async fn system_probe_timeout_symlink_and_codesign_fail_closed() {
             .any(|f| f.check == "codesigning_identity")
     );
 
+    let ten_id_security = root.join("ten-identities-security.sh");
+    write_executable_script(
+        &ten_id_security,
+        "#!/bin/sh\nprintf '     10 valid identities found\\n'\nexit 0\n",
+    );
+    let probe_ten_identities = SystemDeviceProbe {
+        ssh_dir_override: Some(root.join("empty-ssh")),
+        probe_timeout: Duration::from_secs(2),
+        adb_bin: root.join("does-not-exist-bin"),
+        xcrun_bin: root.join("does-not-exist-bin"),
+        ssh_add_bin: root.join("does-not-exist-bin"),
+        security_bin: ten_id_security,
+        gh_bin: root.join("does-not-exist-bin"),
+    };
+    let hyg_ten = probe_ten_identities.probe_hygiene().await;
+    assert!(
+        !hyg_ten.clean,
+        "10 valid identities found must NOT match 0 valid identities found"
+    );
+    assert!(
+        hyg_ten
+            .findings
+            .iter()
+            .any(|f| f.check == "codesigning_identity")
+    );
+
+    let secret_token = "cds_ten_id_token_999";
+    let state = Arc::new(Mutex::new(MockDeskState::new(secret_token)));
+    state
+        .lock()
+        .expect("lock")
+        .claimed_jobs
+        .push_back(make_claimed_job("req-ten-id", "lease-ten-id"));
+    let (base_url, srv) = spawn_mock_desk(Arc::clone(&state)).await;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let fake_exec = Arc::new(CountingExecutor {
+        calls: Arc::clone(&calls),
+        output: ExecutionOutput {
+            verdict: QaVerdict::Pass,
+            code: None,
+            built_commit_sha: None,
+            checkout_sha: None,
+            artifact_sha256: None,
+            installed_sha256: None,
+            app_qa_run_id: None,
+            device_id: None,
+            device_name: None,
+            os_version: None,
+            required_test_ids: Vec::new(),
+            tests: Vec::new(),
+            failed_step: None,
+            artifacts: Vec::new(),
+        },
+    });
+    let cfg = make_config(&base_url, secret_token);
+    let mut opts = RunOptions::from_config_path(&root.join("config.json"));
+    opts.once = true;
+    opts.enforce_hygiene = true;
+    let runner =
+        QaNodeRunner::new(cfg, Arc::new(probe_ten_identities), fake_exec, opts).expect("runner");
+    let outcome = runner.run_once().await.expect("run_once");
+    assert!(matches!(outcome, RunOnceOutcome::HygieneBlocked { .. }));
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    assert!(
+        !state
+            .lock()
+            .expect("lock")
+            .requests
+            .iter()
+            .any(|r| r.path == "/api/qa-node/claim"),
+        "10 valid identities must block before claim"
+    );
+    srv.abort();
+
     let _ = fs::remove_dir_all(&root);
 }
 

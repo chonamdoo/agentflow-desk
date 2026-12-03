@@ -412,7 +412,10 @@ async fn check_codesign_identities(bin: &Path, timeout: Duration) -> Option<Hygi
         }),
         BoundedCmdOutcome::Exited(output) => {
             let stdout = String::from_utf8_lossy(&output.stdout);
-            if output.status.success() && stdout.contains("0 valid identities found") {
+            let confirmed_zero = stdout
+                .lines()
+                .any(|line| line.trim() == "0 valid identities found");
+            if output.status.success() && confirmed_zero {
                 return None;
             }
             if output.status.success() {
