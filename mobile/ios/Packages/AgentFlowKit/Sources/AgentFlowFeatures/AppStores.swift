@@ -788,6 +788,12 @@ public final class AppStores {
                 if message == "HTTP 401" {
                     return ("http_401", message)
                 }
+                if message == "HTTP 503" {
+                    return ("http_503", message)
+                }
+                if message.hasPrefix("HTTP 5") {
+                    return ("http_500", message)
+                }
                 return (nil, message)
             }
             return (nil, error.localizedDescription)
@@ -817,14 +823,14 @@ public final class AppStores {
                         let (code, message) = extractHealthRefusal(error)
                         dispatch(.reproRunsFailed(code: code, message: message, generation: generation))
                     }
-                case .createReproPlan(let input):
+                case .createReproPlan(let input, let generation):
                     do {
                         let created = try await healthStudioRepo.createOncallReproPlan(input)
-                        dispatch(.reproPlanCreated(created))
+                        dispatch(.reproPlanCreated(created, generation: generation))
                     } catch {
                         notifyIfUnauthorized(error)
                         let (code, message) = extractHealthRefusal(error)
-                        dispatch(.reproPlanCreateFailed(code: code, message: message))
+                        dispatch(.reproPlanCreateFailed(code: code, message: message, generation: generation))
                     }
                 case .fetchHillClimbRuns(let limit, let generation):
                     do {

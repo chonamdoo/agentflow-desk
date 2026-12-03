@@ -459,8 +459,6 @@ public extension QaRepository {
     }
 }
 
-/// Mobile-accessible Health Studio contract (read-only health & hill-climb plus sandboxed repro plan drafting).
-/// Owner decision mutations remain desktop-only and are intentionally omitted here.
 public protocol HealthStudioRepository: Sendable {
     func fetchBotSkillHealthSummary(days: Int) async throws -> BotSkillHealthSummary
     func fetchOncallReproRuns(limit: Int) async throws -> OncallReproRunsSnapshot

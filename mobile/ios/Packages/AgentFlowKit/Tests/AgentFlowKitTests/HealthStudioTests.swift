@@ -386,9 +386,8 @@ final class HealthStudioTests: XCTestCase {
         XCTAssertThrowsError(try HealthStudioDtoMapper.mapReproPlan(unknownSurfaceDto))
     }
 
-    func testCapabilityUnavailable503AndReadonly403AreHandledGracefully() async throws {
-        let repo = try await makeLiveRepo(scope: .readonly)
-
+    func testCapabilityUnavailable503ReadonlyClientGuardAndServer403AreHandledGracefully() async throws {
+        let readonlyRepo = try await makeLiveRepo(scope: .readonly)
         MockHealthStudioURLProtocol.configure { request in
             let url = try XCTUnwrap(request.url)
             if url.path == "/api/oncall/repro-runs" {
@@ -396,13 +395,12 @@ final class HealthStudioTests: XCTestCase {
                 let json = #"{"error":{"code":"capability_unavailable","message":"On-call auto-repro is disabled because AFDESK_B_OFF=1."}}"#
                 return (response, Data(json.utf8))
             }
-            let response = try XCTUnwrap(HTTPURLResponse(url: url, statusCode: 403, httpVersion: nil, headerFields: ["Content-Type": "application/json"]))
-            let json = #"{"error":{"code":"mobile_scope_denied","message":"Read-only mobile session cannot create repro plans"}}"#
-            return (response, Data(json.utf8))
+            XCTFail("Readonly profile must block createOncallReproPlan client-side without sending HTTP requests")
+            throw URLError(.badURL)
         }
 
         do {
-            _ = try await repo.fetchOncallReproRuns(limit: 50)
+            _ = try await readonlyRepo.fetchOncallReproRuns(limit: 50)
             XCTFail("Expected 503 capability_unavailable")
         } catch let error as DomainError {
             XCTAssertEqual(
@@ -411,11 +409,32 @@ final class HealthStudioTests: XCTestCase {
             )
         }
 
+        let requestsBeforeBlockedCreate = MockHealthStudioURLProtocol.recordedRequests().count
         do {
-            _ = try await repo.createOncallReproPlan(
+            _ = try await readonlyRepo.createOncallReproPlan(
                 CreateOncallReproPlanInput(title: "장애", incidentSummary: "요약")
             )
-            XCTFail("Expected 403 mobile_scope_denied")
+            XCTFail("Expected client-side mobile_readonly refusal")
+        } catch let error as DomainError {
+            XCTAssertEqual(
+                error,
+                .serverRefused(code: "mobile_readonly", message: "보기 전용으로 연결된 기기에서는 새 재현 계획을 만들 수 없습니다.")
+            )
+        }
+        XCTAssertEqual(MockHealthStudioURLProtocol.recordedRequests().count, requestsBeforeBlockedCreate)
+
+        let standardRepo = try await makeLiveRepo(scope: .standard)
+        MockHealthStudioURLProtocol.configure { request in
+            let url = try XCTUnwrap(request.url)
+            let response = try XCTUnwrap(HTTPURLResponse(url: url, statusCode: 403, httpVersion: nil, headerFields: ["Content-Type": "application/json"]))
+            let json = #"{"error":{"code":"mobile_scope_denied","message":"Read-only mobile session cannot create repro plans"}}"#
+            return (response, Data(json.utf8))
+        }
+        do {
+            _ = try await standardRepo.createOncallReproPlan(
+                CreateOncallReproPlanInput(title: "장애", incidentSummary: "요약")
+            )
+            XCTFail("Expected 403 mobile_scope_denied from server")
         } catch let error as DomainError {
             XCTAssertEqual(
                 error,
@@ -440,15 +459,44 @@ final class HealthStudioTests: XCTestCase {
         )
         XCTAssertTrue(readonlySubmit.effects.isEmpty)
         XCTAssertTrue(readonlySubmit.state.reproCreateReadonlyBlocked)
+        XCTAssertFalse(readonlySubmit.state.canCreateReproPlan)
         XCTAssertTrue(readonlySubmit.state.reproCreateError?.contains("보기 전용") == true)
+
+        let nilScopeSubmit = reducer.reduce(
+            state: HealthStudioState(sessionScope: nil),
+            intent: .submitReproPlan(CreateOncallReproPlanInput(title: "장애", incidentSummary: "요약"))
+        )
+        XCTAssertTrue(nilScopeSubmit.effects.isEmpty)
+        XCTAssertFalse(nilScopeSubmit.state.canCreateReproPlan)
+        XCTAssertNotNil(nilScopeSubmit.state.reproCreateError)
+
+        let serverBlockedSubmit = reducer.reduce(
+            state: HealthStudioState(sessionScope: .standard, reproCreateGeneration: 1),
+            intent: .reproPlanCreateFailed(code: "forbidden", message: "denied", generation: 1)
+        )
+        XCTAssertTrue(serverBlockedSubmit.state.reproCreateReadonlyBlocked)
+        XCTAssertFalse(serverBlockedSubmit.state.canCreateReproPlan)
     }
 
-    func testMonotonicRequestGenerationGuardDropsStaleAndConnectionResetResponses() throws {
+    func testMonotonicRequestGenerationGuardDropsStaleAndConnectionResetResponsesAcrossAllFourOperations() throws {
         let reducer = HealthStudioReducer()
         let summary7Dto = try JSONDecoder().decode(BotSkillHealthSummaryDTO.self, from: Data(sampleHealthSummaryJSON(windowDays: 7).utf8))
         let summary30Dto = try JSONDecoder().decode(BotSkillHealthSummaryDTO.self, from: Data(sampleHealthSummaryJSON(windowDays: 30).utf8))
         let summary7 = try HealthStudioDtoMapper.mapHealthSummary(summary7Dto)
         let summary30 = try HealthStudioDtoMapper.mapHealthSummary(summary30Dto)
+        let reproPlanDto = try JSONDecoder().decode(OncallReproPlanDTO.self, from: Data(sampleReproPlanJSON(planId: "repro-host-a").utf8))
+        let reproPlan = try HealthStudioDtoMapper.mapReproPlan(reproPlanDto)
+        let reproSnapshot = OncallReproRunsSnapshot(
+            schemaVersion: "oncall-repro/1",
+            generatedAt: "2026-12-03T08:01:00Z",
+            total: 1,
+            awaitingApproval: 1,
+            approved: 0,
+            rejected: 0,
+            runs: [reproPlan]
+        )
+        let hillDto = try JSONDecoder().decode(HillClimbRunsResponseDTO.self, from: Data(sampleHillClimbJSON().utf8))
+        let hillSnapshot = HealthStudioDtoMapper.mapHillClimbRuns(hillDto)
 
         let first = reducer.reduce(state: HealthStudioState(sessionScope: .standard), intent: .loadAll)
         XCTAssertEqual(first.state.healthRequestGeneration, 1)
@@ -460,27 +508,62 @@ final class HealthStudioTests: XCTestCase {
         XCTAssertEqual(switched.state.healthRequestGeneration, 2)
         XCTAssertEqual(switched.effects, [.fetchHealthSummary(days: 30, generation: 2)])
 
-        let staleIgnored = reducer.reduce(state: switched.state, intent: .healthLoaded(summary7, generation: 1))
-        XCTAssertNil(staleIgnored.state.healthSummary)
-        XCTAssertTrue(staleIgnored.state.isLoadingHealth)
+        let staleHealthIgnored = reducer.reduce(state: switched.state, intent: .healthLoaded(summary7, generation: 1))
+        XCTAssertNil(staleHealthIgnored.state.healthSummary)
+        XCTAssertTrue(staleHealthIgnored.state.isLoadingHealth)
 
-        let staleErrorIgnored = reducer.reduce(
-            state: staleIgnored.state,
+        let staleHealthErrIgnored = reducer.reduce(
+            state: staleHealthIgnored.state,
             intent: .healthFailed(code: "http_500", message: "boom", generation: 1)
         )
-        XCTAssertNil(staleErrorIgnored.state.healthError)
-        XCTAssertTrue(staleErrorIgnored.state.isLoadingHealth)
+        XCTAssertNil(staleHealthErrIgnored.state.healthError)
+        XCTAssertTrue(staleHealthErrIgnored.state.isLoadingHealth)
 
-        let freshLoaded = reducer.reduce(state: staleErrorIgnored.state, intent: .healthLoaded(summary30, generation: 2))
+        let freshLoaded = reducer.reduce(state: staleHealthErrIgnored.state, intent: .healthLoaded(summary30, generation: 2))
         XCTAssertEqual(freshLoaded.state.healthSummary?.windowDays, 30)
         XCTAssertFalse(freshLoaded.state.isLoadingHealth)
 
-        let afterReset = reducer.reduce(state: freshLoaded.state, intent: .resetForConnectionChange)
-        XCTAssertNil(afterReset.state.healthSummary)
-        XCTAssertEqual(afterReset.state.healthRequestGeneration, 3)
+        let submitStarted = reducer.reduce(
+            state: freshLoaded.state,
+            intent: .submitReproPlan(CreateOncallReproPlanInput(title: "장애 A", incidentSummary: "요약 A"))
+        )
+        XCTAssertEqual(submitStarted.state.reproCreateGeneration, 1)
+        XCTAssertTrue(submitStarted.state.isSubmittingReproPlan)
+        XCTAssertEqual(
+            submitStarted.effects,
+            [.createReproPlan(CreateOncallReproPlanInput(title: "장애 A", incidentSummary: "요약 A"), generation: 1)]
+        )
 
-        let postResetStale = reducer.reduce(state: afterReset.state, intent: .healthLoaded(summary30, generation: 2))
-        XCTAssertNil(postResetStale.state.healthSummary)
+        let afterReset = reducer.reduce(state: submitStarted.state, intent: .resetForConnectionChange)
+        XCTAssertNil(afterReset.state.healthSummary)
+        XCTAssertNil(afterReset.state.reproRuns)
+        XCTAssertNil(afterReset.state.hillClimbRuns)
+        XCTAssertFalse(afterReset.state.isSubmittingReproPlan)
+        XCTAssertEqual(afterReset.state.healthRequestGeneration, 3)
+        XCTAssertEqual(afterReset.state.reproRequestGeneration, 2)
+        XCTAssertEqual(afterReset.state.reproCreateGeneration, 2)
+        XCTAssertEqual(afterReset.state.hillClimbRequestGeneration, 2)
+
+        let staleHealthAfterReset = reducer.reduce(state: afterReset.state, intent: .healthLoaded(summary30, generation: 2))
+        XCTAssertNil(staleHealthAfterReset.state.healthSummary)
+
+        let staleReproAfterReset = reducer.reduce(state: afterReset.state, intent: .reproRunsLoaded(reproSnapshot, generation: 1))
+        XCTAssertNil(staleReproAfterReset.state.reproRuns)
+
+        let staleHillAfterReset = reducer.reduce(state: afterReset.state, intent: .hillClimbLoaded(hillSnapshot, generation: 1))
+        XCTAssertNil(staleHillAfterReset.state.hillClimbRuns)
+
+        let staleCreateSuccess = reducer.reduce(state: afterReset.state, intent: .reproPlanCreated(reproPlan, generation: 1))
+        XCTAssertNil(staleCreateSuccess.state.reproRuns)
+        XCTAssertNil(staleCreateSuccess.state.lastCreatedPlanId)
+        XCTAssertTrue(staleCreateSuccess.effects.isEmpty)
+
+        let staleCreateFailure = reducer.reduce(
+            state: afterReset.state,
+            intent: .reproPlanCreateFailed(code: "capability_unavailable", message: "off", generation: 1)
+        )
+        XCTAssertFalse(staleCreateFailure.state.reproCapabilityUnavailable)
+        XCTAssertNil(staleCreateFailure.state.reproCreateError)
     }
 
     func testDraftFormValidationEnforcesRequiredFieldsGitRefsUrlsAndByteBudget() {
@@ -512,7 +595,14 @@ final class HealthStudioTests: XCTestCase {
             "http://100.64.0.1/cgnat",
             "http://metadata.google.internal/computeMetadata",
             "http://service.internal/api",
-            "http://printer.local/"
+            "http://printer.local/",
+            "http://[fc00::1]/",
+            "http://[fe80::1]/",
+            "http://[::]/",
+            "http://[::ffff:169.254.169.254]/latest",
+            "http://2852039166/",
+            "http://0xa9fea9fe/",
+            "http://0177.0.0.1/"
         ]
         for badUrl in badUrls {
             XCTAssertFalse(ReproPlanDraftValidation.isSafeTargetUrl(badUrl), "Expected URL \(badUrl) to be blocked")
@@ -525,12 +615,13 @@ final class HealthStudioTests: XCTestCase {
         XCTAssertTrue(ReproPlanDraftValidation.isSafeTargetUrl("https://example.com/bots"))
         XCTAssertTrue(ReproPlanDraftValidation.isSafeTargetUrl("http://localhost:3000/bots"))
         XCTAssertTrue(ReproPlanDraftValidation.isSafeTargetUrl("http://127.0.0.1:8080/health"))
+        XCTAssertTrue(ReproPlanDraftValidation.isSafeTargetUrl("http://[::1]:8080/health"))
 
         let oversized = ReproPlanDraftValidation.validate(
             CreateOncallReproPlanInput(
                 title: "초대형 로그",
                 incidentSummary: "요약",
-                errorLog: String(repeating: "x", count: HealthStudioConstants.maxIncidentTextBytes + 1)
+                errorLog: String(repeating: "x", count: HealthStudioConstants.maxIncidentTextBytes - 20)
             )
         )
         XCTAssertEqual(oversized, .failure(.payloadTooLarge))
@@ -615,7 +706,7 @@ final class HealthStudioTests: XCTestCase {
         XCTAssertEqual(router.botsPath, [.healthStudio])
     }
 
-    func testHealthStudioCopyFollowsAdr0003AndAdr0008HasZeroRawHexColors() throws {
+    func testHealthStudioCopyFollowsAdr0003Adr0008AndExposesNoOwnerDecisionMutation() throws {
         let primaryLabels =
             HealthStudioTab.allCases.map(\.labelKo)
             + HealthWindowDays.allCases.map(\.labelKo)
@@ -625,12 +716,27 @@ final class HealthStudioTests: XCTestCase {
             + IncidentSeverity.allCases.map(\.labelKo)
             + ReproApprovalStatus.allCases.map(\.labelKo)
             + [
-                HealthStudioFormat.translateErrorKo(code: "capability_unavailable", fallback: ""),
-                HealthStudioFormat.translateErrorKo(code: "owner_approval_required", fallback: ""),
-                HealthStudioFormat.translateErrorKo(code: "mobile_readonly", fallback: "")
+                HealthStudioFormat.decisionActorLabelKo("desktop_owner:local"),
+                HealthStudioFormat.decisionActorLabelKo("ssh_attach:session-1"),
+                HealthStudioFormat.translateErrorKo(code: "capability_unavailable", fallback: "", context: .reproRuns),
+                HealthStudioFormat.translateErrorKo(code: "owner_approval_required", fallback: "", context: .createReproPlan),
+                HealthStudioFormat.translateErrorKo(code: "mobile_readonly", fallback: "", context: .createReproPlan),
+                HealthStudioFormat.translateErrorKo(code: "http_403", fallback: "HTTP 403", context: .healthSummary),
+                HealthStudioFormat.translateErrorKo(code: "http_403", fallback: "HTTP 403", context: .hillClimb),
+                HealthStudioFormat.translateErrorKo(code: nil, fallback: "HTTP 503", context: .reproRuns),
+                HealthStudioFormat.translateErrorKo(code: nil, fallback: "HTTP 500", context: .healthSummary)
             ]
 
-        let forbiddenPatterns = [#"AFDESK_B_OFF"#, #"\brun\.done\b"#, #"\bL[0-3]\b"#, #"오케스트레이터"#, #"mobile:readonly"#]
+        let forbiddenPatterns = [
+            #"AFDESK_B_OFF"#,
+            #"\brun\.done\b"#,
+            #"\bL[0-3]\b"#,
+            #"오케스트레이터"#,
+            #"mobile:readonly"#,
+            #"HTTP 503"#,
+            #"HTTP 500"#,
+            #"desktop_owner:"#
+        ]
         for label in primaryLabels {
             for pattern in forbiddenPatterns {
                 XCTAssertNil(
@@ -640,16 +746,36 @@ final class HealthStudioTests: XCTestCase {
             }
         }
 
+        let health403 = HealthStudioFormat.translateErrorKo(code: "http_403", fallback: "HTTP 403", context: .healthSummary)
+        XCTAssertFalse(health403.contains("새 재현 계획"))
+        let create403 = HealthStudioFormat.translateErrorKo(code: "http_403", fallback: "HTTP 403", context: .createReproPlan)
+        XCTAssertTrue(create403.contains("새 재현 계획"))
+
         let testFileURL = URL(fileURLWithPath: #filePath)
-        let viewURL = testFileURL
+        let sourcesRoot = testFileURL
             .deletingLastPathComponent()
             .deletingLastPathComponent()
             .deletingLastPathComponent()
-            .appendingPathComponent("Sources/AgentFlowFeatures/HealthStudioView.swift")
-        let source = try String(contentsOf: viewURL, encoding: .utf8)
+            .appendingPathComponent("Sources")
+        let viewSource = try String(
+            contentsOf: sourcesRoot.appendingPathComponent("AgentFlowFeatures/HealthStudioView.swift"),
+            encoding: .utf8
+        )
+        let repoSource = try String(
+            contentsOf: sourcesRoot.appendingPathComponent("AgentFlowData/HealthStudioRepository.swift"),
+            encoding: .utf8
+        )
         XCTAssertNil(
-            source.range(of: #"#[0-9a-fA-F]{6}|0x[0-9a-fA-F]{6}|Color\(red:"#, options: .regularExpression),
+            viewSource.range(of: #"#[0-9a-fA-F]{6}|0x[0-9a-fA-F]{6}|Color\(red:"#, options: .regularExpression),
             "HealthStudioView.swift must use AgentFlowPalette SSOT tokens with zero hardcoded hex or RGB colors"
+        )
+        XCTAssertFalse(
+            repoSource.contains("/decision"),
+            "Mobile HealthStudioRepository must never expose desktop-owner decision mutation endpoint"
+        )
+        XCTAssertFalse(
+            viewSource.contains("승인 기록") || viewSource.contains("onDecidePlan"),
+            "Mobile HealthStudioView must never render desktop-owner approve/reject mutation controls"
         )
     }
 }

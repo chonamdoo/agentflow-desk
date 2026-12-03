@@ -8,6 +8,7 @@ public struct HealthStudioState: Sendable, Equatable {
 
     public var healthRequestGeneration: UInt64
     public var reproRequestGeneration: UInt64
+    public var reproCreateGeneration: UInt64
     public var hillClimbRequestGeneration: UInt64
 
     public var isLoadingHealth: Bool
@@ -35,6 +36,7 @@ public struct HealthStudioState: Sendable, Equatable {
         sessionScope: MobileScope? = nil,
         healthRequestGeneration: UInt64 = 0,
         reproRequestGeneration: UInt64 = 0,
+        reproCreateGeneration: UInt64 = 0,
         hillClimbRequestGeneration: UInt64 = 0,
         isLoadingHealth: Bool = false,
         isLoadingRepro: Bool = false,
@@ -58,6 +60,7 @@ public struct HealthStudioState: Sendable, Equatable {
         self.sessionScope = sessionScope
         self.healthRequestGeneration = healthRequestGeneration
         self.reproRequestGeneration = reproRequestGeneration
+        self.reproCreateGeneration = reproCreateGeneration
         self.hillClimbRequestGeneration = hillClimbRequestGeneration
         self.isLoadingHealth = isLoadingHealth
         self.isLoadingRepro = isLoadingRepro
@@ -81,7 +84,7 @@ public struct HealthStudioState: Sendable, Equatable {
     }
 
     public var canCreateReproPlan: Bool {
-        sessionScope == .standard && !reproCapabilityUnavailable
+        sessionScope == .standard && !reproCapabilityUnavailable && !reproCreateReadonlyBlocked
     }
 
     public var isRefreshingAny: Bool {
@@ -119,8 +122,8 @@ public enum HealthStudioIntent: Sendable, Equatable {
     case hillClimbLoaded(HillClimbRunsSnapshot, generation: UInt64)
     case hillClimbFailed(code: String?, message: String, generation: UInt64)
     case submitReproPlan(CreateOncallReproPlanInput)
-    case reproPlanCreated(OncallReproPlan)
-    case reproPlanCreateFailed(code: String?, message: String)
+    case reproPlanCreated(OncallReproPlan, generation: UInt64)
+    case reproPlanCreateFailed(code: String?, message: String, generation: UInt64)
     case clearReproCreateFeedback
     case resetForConnectionChange
 }
@@ -128,7 +131,7 @@ public enum HealthStudioIntent: Sendable, Equatable {
 public enum HealthStudioEffect: Sendable, Equatable {
     case fetchHealthSummary(days: Int, generation: UInt64)
     case fetchReproRuns(limit: Int, generation: UInt64)
-    case createReproPlan(CreateOncallReproPlanInput)
+    case createReproPlan(CreateOncallReproPlanInput, generation: UInt64)
     case fetchHillClimbRuns(limit: Int, generation: UInt64)
 }
 
@@ -231,7 +234,11 @@ public struct HealthStudioReducer: MviReducer {
                 return ReduceResult(state: state)
             }
             next.isLoadingHealth = false
-            next.healthError = HealthStudioFormat.translateErrorKo(code: code, fallback: message)
+            next.healthError = HealthStudioFormat.translateErrorKo(
+                code: code,
+                fallback: message,
+                context: .healthSummary
+            )
             return ReduceResult(state: next)
 
         case .reproRunsLoaded(let snapshot, let generation):
@@ -259,7 +266,11 @@ public struct HealthStudioReducer: MviReducer {
                 next.reproCapabilityUnavailable = true
                 next.reproRuns = nil
             }
-            next.reproError = HealthStudioFormat.translateErrorKo(code: code, fallback: message)
+            next.reproError = HealthStudioFormat.translateErrorKo(
+                code: code,
+                fallback: message,
+                context: .reproRuns
+            )
             return ReduceResult(state: next)
 
         case .hillClimbLoaded(let snapshot, let generation):
@@ -276,7 +287,11 @@ public struct HealthStudioReducer: MviReducer {
                 return ReduceResult(state: state)
             }
             next.isLoadingHillClimb = false
-            next.hillClimbError = HealthStudioFormat.translateErrorKo(code: code, fallback: message)
+            next.hillClimbError = HealthStudioFormat.translateErrorKo(
+                code: code,
+                fallback: message,
+                context: .hillClimb
+            )
             return ReduceResult(state: next)
 
         case .submitReproPlan(let draft):
@@ -284,12 +299,24 @@ public struct HealthStudioReducer: MviReducer {
                 return ReduceResult(state: next)
             }
             if next.reproCapabilityUnavailable {
-                next.reproCreateError = HealthStudioFormat.translateErrorKo(code: "capability_unavailable", fallback: "")
+                next.reproCreateError = HealthStudioFormat.translateErrorKo(
+                    code: "capability_unavailable",
+                    fallback: "",
+                    context: .createReproPlan
+                )
                 return ReduceResult(state: next)
             }
-            if next.sessionScope == .readonly {
-                next.reproCreateReadonlyBlocked = true
-                next.reproCreateError = HealthStudioFormat.translateErrorKo(code: "mobile_readonly", fallback: "")
+            guard next.sessionScope == .standard, !next.reproCreateReadonlyBlocked else {
+                if next.sessionScope == .readonly || next.reproCreateReadonlyBlocked {
+                    next.reproCreateReadonlyBlocked = true
+                    next.reproCreateError = HealthStudioFormat.translateErrorKo(
+                        code: "mobile_readonly",
+                        fallback: "",
+                        context: .createReproPlan
+                    )
+                } else {
+                    next.reproCreateError = "세션 권한을 확인하는 중입니다. 잠시 후 다시 시도해 주세요."
+                }
                 return ReduceResult(state: next)
             }
             switch ReproPlanDraftValidation.validate(draft) {
@@ -297,14 +324,21 @@ public struct HealthStudioReducer: MviReducer {
                 next.reproCreateError = validationError.messageKo
                 return ReduceResult(state: next)
             case .success(let validated):
+                next.reproCreateGeneration &+= 1
                 next.isSubmittingReproPlan = true
                 next.reproCreateError = nil
                 next.reproCreateReadonlyBlocked = false
                 next.lastCreatedPlanId = nil
-                return ReduceResult(state: next, effects: [.createReproPlan(validated)])
+                return ReduceResult(
+                    state: next,
+                    effects: [.createReproPlan(validated, generation: next.reproCreateGeneration)]
+                )
             }
 
-        case .reproPlanCreated(let plan):
+        case .reproPlanCreated(let plan, let generation):
+            guard generation == state.reproCreateGeneration else {
+                return ReduceResult(state: state)
+            }
             next.isSubmittingReproPlan = false
             next.reproCapabilityUnavailable = false
             next.reproCreateError = nil
@@ -331,7 +365,10 @@ public struct HealthStudioReducer: MviReducer {
                 effects: [.fetchReproRuns(limit: HealthStudioConstants.defaultListLimit, generation: next.reproRequestGeneration)]
             )
 
-        case .reproPlanCreateFailed(let code, let message):
+        case .reproPlanCreateFailed(let code, let message, let generation):
+            guard generation == state.reproCreateGeneration else {
+                return ReduceResult(state: state)
+            }
             next.isSubmittingReproPlan = false
             if code == "capability_unavailable" {
                 next.reproCapabilityUnavailable = true
@@ -339,7 +376,11 @@ public struct HealthStudioReducer: MviReducer {
             if Self.isReadonlyRefusal(code) {
                 next.reproCreateReadonlyBlocked = true
             }
-            next.reproCreateError = HealthStudioFormat.translateErrorKo(code: code, fallback: message)
+            next.reproCreateError = HealthStudioFormat.translateErrorKo(
+                code: code,
+                fallback: message,
+                context: .createReproPlan
+            )
             return ReduceResult(state: next)
 
         case .clearReproCreateFeedback:
@@ -350,6 +391,7 @@ public struct HealthStudioReducer: MviReducer {
         case .resetForConnectionChange:
             next.healthRequestGeneration &+= 1
             next.reproRequestGeneration &+= 1
+            next.reproCreateGeneration &+= 1
             next.hillClimbRequestGeneration &+= 1
             next.isLoadingHealth = false
             next.isLoadingRepro = false

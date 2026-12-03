@@ -189,7 +189,7 @@ public enum HealthStudioDtoMapper {
     public static func mapHealthSummary(_ dto: BotSkillHealthSummaryDTO) throws -> BotSkillHealthSummary {
         let mappedBots = try dto.bots.map { bot -> BotHealthEntry in
             guard let status = BotHealthStatus(rawValue: bot.healthStatus) else {
-                throw DomainError.networkFailure("알 수 없는 봇 건강 상태입니다: \(bot.healthStatus)")
+                throw DomainError.networkFailure("서버 응답의 봇 건강 상태 형식이 올바르지 않습니다.")
             }
             return BotHealthEntry(
                 botId: bot.botId,
@@ -261,13 +261,13 @@ public enum HealthStudioDtoMapper {
             throw DomainError.networkFailure("온콜 재현 계획은 완료 판정을 대체할 수 없습니다.")
         }
         guard let surface = ReproSurface(rawValue: dto.surface) else {
-            throw DomainError.networkFailure("알 수 없는 재현 대상 표면입니다: \(dto.surface)")
+            throw DomainError.networkFailure("서버 응답의 재현 대상 형식이 올바르지 않습니다.")
         }
         guard let severity = IncidentSeverity(rawValue: dto.severity) else {
-            throw DomainError.networkFailure("알 수 없는 장애 심각도입니다: \(dto.severity)")
+            throw DomainError.networkFailure("서버 응답의 심각도 형식이 올바르지 않습니다.")
         }
         guard let approvalStatus = ReproApprovalStatus(rawValue: dto.approvalStatus) else {
-            throw DomainError.networkFailure("알 수 없는 재현 승인 상태입니다: \(dto.approvalStatus)")
+            throw DomainError.networkFailure("서버 응답의 승인 상태 형식이 올바르지 않습니다.")
         }
         let signals = ParsedIncidentSignals(
             httpStatuses: dto.signals.httpStatuses,

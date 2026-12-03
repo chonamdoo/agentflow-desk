@@ -2,7 +2,6 @@ import AgentFlowDesignSystem
 import AgentFlowDomain
 import SwiftUI
 
-/// Bot/Skill Health, On-Call Auto-Repro, and Bounded Hill-Climb Studio view.
 public struct HealthStudioView: View {
     @Environment(\.colorScheme) private var colorScheme
     private let store: HealthStudioStore
@@ -447,7 +446,7 @@ public struct HealthStudioView: View {
     }
 
     private func reproDraftFormCard(state: HealthStudioState, palette: AgentFlowPalette) -> some View {
-        let formDisabled = state.isSubmittingReproPlan || state.reproCapabilityUnavailable || state.isReadonlySession
+        let formDisabled = state.isSubmittingReproPlan || !state.canCreateReproPlan
 
         return VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
             VStack(alignment: .leading, spacing: 3) {
@@ -558,12 +557,12 @@ public struct HealthStudioView: View {
                 .accessibilityIdentifier("oncall-repro-form-error")
             }
 
-            if let createdId = state.lastCreatedPlanId {
+            if state.lastCreatedPlanId != nil {
                 InlineNotice(
                     tone: .done,
                     icon: "checkmark.circle",
                     title: "재현 계획 초안이 저장되었습니다",
-                    detail: "계획 \(createdId)이(가) 승인 대기 목록에 추가되었습니다. Mac Desk에서 검토 후 승인할 수 있습니다."
+                    detail: "새 재현 계획 초안이 승인 대기 목록에 추가되었습니다. Mac Desk에서 검토 후 승인할 수 있습니다."
                 )
                 .accessibilityIdentifier("oncall-repro-form-success")
             }
@@ -845,7 +844,7 @@ private struct OncallReproPlanCard: View {
 
                 if let actor = plan.decisionActor, !actor.isEmpty {
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("처리 기록: \(actor)")
+                        Text("처리자: \(HealthStudioFormat.decisionActorLabelKo(actor))")
                             .font(AgentFlowFont.xxs.weight(.semibold))
                             .foregroundStyle(palette.fg2)
                         if let reason = plan.decisionReason, !reason.isEmpty {
@@ -918,6 +917,9 @@ private struct OncallReproPlanCard: View {
                 DisclosureGroup(isExpanded: $diagnosticsExpanded) {
                     VStack(alignment: .leading, spacing: 4) {
                         diagnosticRow("계획 ID", plan.planId, palette: palette)
+                        if let actor = plan.decisionActor, !actor.isEmpty {
+                            diagnosticRow("결정 주체", actor, palette: palette)
+                        }
                         diagnosticRow("사양 해시", plan.evidenceReceipt.specSha256, palette: palette)
                         diagnosticRow("유료 모델 호출", "\(plan.evidenceReceipt.paidLlmCalls)회", palette: palette)
                         diagnosticRow("검증 완료 범위", plan.evidenceReceipt.verifiedScope.joined(separator: ", "), palette: palette)

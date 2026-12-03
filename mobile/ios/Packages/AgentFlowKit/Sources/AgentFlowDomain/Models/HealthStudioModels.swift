@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 public enum HealthStudioConstants {
@@ -658,30 +659,49 @@ public enum ReproPlanDraftValidation {
             return .failure(.invalidTargetUrl)
         }
 
-        let totalBytes =
-            title.utf8.count
-            + summary.utf8.count
-            + (cleanErrorLog?.utf8.count ?? 0)
-            + baselineRef.utf8.count
-            + targetRef.utf8.count
-            + (cleanRoute?.utf8.count ?? 0)
-            + (cleanUrl?.utf8.count ?? 0)
-        guard totalBytes <= HealthStudioConstants.maxIncidentTextBytes else {
+        let candidate = CreateOncallReproPlanInput(
+            title: title,
+            incidentSummary: summary,
+            errorLog: cleanErrorLog,
+            surface: draft.surface,
+            baselineRef: baselineRef,
+            targetRef: targetRef,
+            affectedRoute: cleanRoute,
+            targetUrl: cleanUrl
+        )
+        guard serializedJsonByteCount(candidate) <= HealthStudioConstants.maxIncidentTextBytes else {
             return .failure(.payloadTooLarge)
         }
 
-        return .success(
-            CreateOncallReproPlanInput(
-                title: title,
-                incidentSummary: summary,
-                errorLog: cleanErrorLog,
-                surface: draft.surface,
-                baselineRef: baselineRef,
-                targetRef: targetRef,
-                affectedRoute: cleanRoute,
-                targetUrl: cleanUrl
-            )
+        return .success(candidate)
+    }
+
+    private struct EncodableDraftPayload: Encodable {
+        let title: String
+        let incidentSummary: String
+        let errorLog: String?
+        let surface: String
+        let baselineRef: String
+        let targetRef: String
+        let affectedRoute: String?
+        let targetUrl: String?
+    }
+
+    private static func serializedJsonByteCount(_ input: CreateOncallReproPlanInput) -> Int {
+        let payload = EncodableDraftPayload(
+            title: input.title,
+            incidentSummary: input.incidentSummary,
+            errorLog: input.errorLog,
+            surface: input.surface.rawValue,
+            baselineRef: input.baselineRef,
+            targetRef: input.targetRef,
+            affectedRoute: input.affectedRoute,
+            targetUrl: input.targetUrl
         )
+        if let data = try? JSONEncoder().encode(payload) {
+            return data.count
+        }
+        return HealthStudioConstants.maxIncidentTextBytes + 1
     }
 
     public static func isSafeGitRef(_ raw: String) -> Bool {
@@ -720,11 +740,17 @@ public enum ReproPlanDraftValidation {
         guard let components = URLComponents(string: trimmed),
               let scheme = components.scheme?.lowercased(),
               scheme == "http" || scheme == "https",
-              let host = components.host?.trimmingCharacters(in: CharacterSet(charactersIn: ".")).lowercased(),
-              !host.isEmpty else {
+              let rawHost = components.host else {
             return false
         }
-        if host == "localhost" || host == "127.0.0.1" || host == "::1" {
+        let unbracketed = rawHost.hasPrefix("[") && rawHost.hasSuffix("]")
+            ? String(rawHost.dropFirst().dropLast())
+            : rawHost
+        let host = unbracketed.trimmingCharacters(in: CharacterSet(charactersIn: ".")).lowercased()
+        guard !host.isEmpty else {
+            return false
+        }
+        if host == "localhost" {
             return true
         }
         if host == "metadata.google.internal"
@@ -734,19 +760,74 @@ public enum ReproPlanDraftValidation {
             || host.hasSuffix(".localhost") {
             return false
         }
-        if isBlockedIpv4(host) {
+        if let v6Blocked = checkIpv6Blocked(host) {
+            return !v6Blocked
+        }
+        if isNonStandardNumericIpLiteral(host) {
             return false
+        }
+        if let v4Blocked = checkIpv4Blocked(host) {
+            return !v4Blocked
         }
         return true
     }
 
-    private static func isBlockedIpv4(_ host: String) -> Bool {
-        let parts = host.split(separator: ".")
-        guard parts.count == 4 else { return false }
-        let octets = parts.compactMap { UInt8($0) }
-        guard octets.count == 4 else { return false }
-        let a = octets[0]
-        let b = octets[1]
+    private static func isNonStandardNumericIpLiteral(_ host: String) -> Bool {
+        let parts = host.split(separator: ".", omittingEmptySubsequences: false)
+        guard !parts.isEmpty, parts.count <= 4 else { return false }
+        let allNumericLike = parts.allSatisfy { part in
+            guard !part.isEmpty else { return false }
+            if part.hasPrefix("0x") {
+                return part.dropFirst(2).allSatisfy(\.isHexDigit) && part.count > 2
+            }
+            return part.allSatisfy(\.isNumber)
+        }
+        guard allNumericLike else { return false }
+        if parts.count < 4 {
+            return true
+        }
+        return parts.contains { part in
+            part.hasPrefix("0x") || (part.count > 1 && part.hasPrefix("0"))
+        }
+    }
+
+    private static func checkIpv4Blocked(_ host: String) -> Bool? {
+        var addr = in_addr()
+        guard host.withCString({ inet_pton(AF_INET, $0, &addr) }) == 1 else {
+            return nil
+        }
+        let raw = UInt32(bigEndian: addr.s_addr)
+        let a = UInt8((raw >> 24) & 0xff)
+        let b = UInt8((raw >> 16) & 0xff)
+        return isBlockedIpv4Octets(a: a, b: b)
+    }
+
+    private static func checkIpv6Blocked(_ host: String) -> Bool? {
+        var addr = in6_addr()
+        guard host.withCString({ inet_pton(AF_INET6, $0, &addr) }) == 1 else {
+            return nil
+        }
+        let bytes = withUnsafeBytes(of: addr) { Array($0) }
+        guard bytes.count == 16 else { return true }
+        let isLoopback = bytes[0..<15].allSatisfy { $0 == 0 } && bytes[15] == 1
+        if isLoopback {
+            return false
+        }
+        let isUnspecified = bytes.allSatisfy { $0 == 0 }
+        if isUnspecified {
+            return true
+        }
+        let isIpv4Mapped = bytes[0..<10].allSatisfy { $0 == 0 } && bytes[10] == 0xff && bytes[11] == 0xff
+        if isIpv4Mapped {
+            return isBlockedIpv4Octets(a: bytes[12], b: bytes[13])
+        }
+        let isMulticast = bytes[0] == 0xff
+        let isUniqueLocal = (bytes[0] & 0xfe) == 0xfc
+        let isLinkLocal = bytes[0] == 0xfe && (bytes[1] & 0xc0) == 0x80
+        return isMulticast || isUniqueLocal || isLinkLocal
+    }
+
+    private static func isBlockedIpv4Octets(a: UInt8, b: UInt8) -> Bool {
         if a == 127 { return false }
         if a == 10 || a == 0 { return true }
         if a == 169 && b == 254 { return true }
@@ -911,6 +992,13 @@ public struct HillClimbRunsSnapshot: Sendable, Equatable {
     }
 }
 
+public enum HealthStudioErrorContext: Sendable, Equatable {
+    case healthSummary
+    case reproRuns
+    case createReproPlan
+    case hillClimb
+}
+
 public enum HealthStudioFormat {
     public static func percent(_ ratio: Double?) -> String {
         guard let ratio, ratio.isFinite else { return "—" }
@@ -951,7 +1039,22 @@ public enum HealthStudioFormat {
         return "\(count)"
     }
 
-    public static func translateErrorKo(code: String?, fallback: String) -> String {
+    public static func decisionActorLabelKo(_ rawActor: String) -> String {
+        let trimmed = rawActor.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.hasPrefix("desktop_owner:") {
+            return "Mac Desk 소유자"
+        }
+        if trimmed.hasPrefix("ssh_attach:") {
+            return "원격 세션 소유자"
+        }
+        return "데스크톱 소유자"
+    }
+
+    public static func translateErrorKo(
+        code: String?,
+        fallback: String,
+        context: HealthStudioErrorContext = .createReproPlan
+    ) -> String {
         switch code {
         case "capability_unavailable":
             return "현재 확장 기능이 꺼져 있어 온콜 재현을 사용할 수 없습니다."
@@ -960,7 +1063,10 @@ public enum HealthStudioFormat {
         case "owner_approval_required", "desktop_owner_required":
             return "재현 계획 승인·거절은 Mac Desk 소유자 세션에서만 할 수 있습니다."
         case "mobile_readonly", "mobile_scope_denied", "mobile_forbidden", "forbidden", "http_403":
-            return "보기 전용으로 연결된 기기에서는 새 재현 계획을 만들 수 없습니다."
+            if context == .createReproPlan {
+                return "보기 전용으로 연결된 기기에서는 새 재현 계획을 만들 수 없습니다."
+            }
+            return "이 정보를 조회할 권한이 없습니다. 데스크톱에서 연결 권한을 확인해 주세요."
         case "invalid_git_ref":
             return "기준 커밋 또는 비교 대상 이름 형식이 올바르지 않습니다."
         case "invalid_target_url":
@@ -985,11 +1091,27 @@ public enum HealthStudioFormat {
             return "민감 정보가 남아 있어 안전을 위해 요청을 차단했습니다."
         case "unauthorized", "http_401":
             return "인증이 필요합니다. 데스크톱에서 다시 연결해 주세요."
+        case "http_503":
+            return "서버가 일시적으로 응답할 수 없습니다. 잠시 후 다시 시도해 주세요."
+        case "http_500", "http_502", "http_504":
+            return "서버에서 요청을 처리하지 못했습니다. 잠시 후 다시 시도해 주세요."
         default:
-            if let code, !code.isEmpty {
-                return UserFacingCopy.refusalMessageKo(code: code, fallback: fallback)
-            }
             let trimmed = fallback.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.hasPrefix("HTTP ") {
+                if trimmed == "HTTP 403" {
+                    return translateErrorKo(code: "http_403", fallback: "", context: context)
+                }
+                if trimmed == "HTTP 401" {
+                    return translateErrorKo(code: "http_401", fallback: "", context: context)
+                }
+                if trimmed == "HTTP 503" {
+                    return translateErrorKo(code: "http_503", fallback: "", context: context)
+                }
+                return "서버에서 요청을 처리하지 못했습니다. 잠시 후 다시 시도해 주세요."
+            }
+            if let code, !code.isEmpty {
+                return UserFacingCopy.refusalMessageKo(code: code, fallback: trimmed)
+            }
             return trimmed.isEmpty ? "요청을 처리하지 못했습니다. 잠시 후 다시 시도해 주세요." : trimmed
         }
     }

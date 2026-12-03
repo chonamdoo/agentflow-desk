@@ -3,7 +3,6 @@ import Factory
 import Foundation
 
 public extension AgentFlowAPIClient {
-    /// Fetches bot and skill health metrics for the requested rolling window (`1...90` days).
     func fetchBotSkillHealthSummary(
         baseURL: URL,
         days: Int,
@@ -18,7 +17,6 @@ public extension AgentFlowAPIClient {
         )
     }
 
-    /// Fetches persisted on-call sandbox repro plans.
     func fetchOncallReproRuns(
         baseURL: URL,
         limit: Int = HealthStudioConstants.defaultListLimit,
@@ -33,7 +31,6 @@ public extension AgentFlowAPIClient {
         )
     }
 
-    /// Creates a new read-only sandbox repro plan on the connected Desk server.
     func createOncallReproPlan(
         baseURL: URL,
         request: CreateOncallReproPlanRequestDTO,
@@ -47,7 +44,6 @@ public extension AgentFlowAPIClient {
         )
     }
 
-    /// Fetches bounded offline hill-climb skill evaluation runs.
     func fetchHillClimbRuns(
         baseURL: URL,
         limit: Int = HealthStudioConstants.defaultListLimit,
@@ -100,6 +96,13 @@ public final class LiveHealthStudioRepository: HealthStudioRepository, Sendable 
     }
 
     public func createOncallReproPlan(_ input: CreateOncallReproPlanInput) async throws -> OncallReproPlan {
+        let (profile, token) = try await activeContext()
+        guard profile.scope == .standard else {
+            throw DomainError.serverRefused(
+                code: "mobile_readonly",
+                message: "보기 전용으로 연결된 기기에서는 새 재현 계획을 만들 수 없습니다."
+            )
+        }
         let validated: CreateOncallReproPlanInput
         switch ReproPlanDraftValidation.validate(input) {
         case .success(let clean):
@@ -107,7 +110,6 @@ public final class LiveHealthStudioRepository: HealthStudioRepository, Sendable 
         case .failure(let error):
             throw DomainError.invalidInput(error.messageKo)
         }
-        let (profile, token) = try await activeContext()
         let envelope = try await apiClient.createOncallReproPlan(
             baseURL: profile.baseURL,
             request: CreateOncallReproPlanRequestDTO(from: validated),
