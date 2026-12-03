@@ -1,0 +1,20 @@
+schema_version = "af-arch-rules/1"
+
+[repo]
+default_branch = "main"
+
+[[rules]]
+id = "secret-prefix-ssot"
+kind = "check_adapter"
+mode = "blocking"
+enabled = true
+description = "비밀 접두사와 민감 키 표는 af-redact 한 곳에만 둔다"
+scope_globs = ["server-rs/crates/**/*.rs"]
+exclude_globs = ["server-rs/crates/af-redact/**"]
+command = [".agent-flow/checks/secret-prefix-ssot.sh"]
+timeout_sec = 30
+origin = "PR-2c"
+
+[rules.fixtures]
+positive = ".agent-flow/checks/fixtures/secret-prefix-ssot/positive"
+negative = ".agent-flow/checks/fixtures/secret-prefix-ssot/negative"
