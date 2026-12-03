@@ -904,25 +904,22 @@ pub async fn maybe_start_readonly_brief_mcp_for_bot_with_budget(
     )
     .await
     .ok()?;
-    shared_budget.mark_attached();
-    server.open();
     let claude_config_guard = match provider {
-        SupportedProvider::Claude => server.write_claude_mcp_config(&data_dir.join("tmp")).ok()?,
-        SupportedProvider::Codex | SupportedProvider::Agy => {
-            let attachment = server.to_attachment(None, None);
-            return Some(ActiveReadOnlyMcpSession {
-                server,
-                attachment,
-                _claude_config_guard: None,
-            });
+        SupportedProvider::Claude => {
+            Some(server.write_claude_mcp_config(&data_dir.join("tmp")).ok()?)
         }
+        SupportedProvider::Codex | SupportedProvider::Agy => None,
     };
-    let config_path = claude_config_guard.path().to_path_buf();
-    let attachment = server.to_attachment(Some(config_path), None);
+    let config_path = claude_config_guard
+        .as_ref()
+        .map(|guard| guard.path().to_path_buf());
+    let attachment = server.to_attachment(config_path, None);
+    server.open();
+    shared_budget.mark_attached();
     Some(ActiveReadOnlyMcpSession {
         server,
         attachment,
-        _claude_config_guard: Some(claude_config_guard),
+        _claude_config_guard: claude_config_guard,
     })
 }
 

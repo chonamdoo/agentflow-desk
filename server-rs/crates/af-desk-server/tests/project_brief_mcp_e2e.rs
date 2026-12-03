@@ -29,8 +29,8 @@ use af_desk_server::readonly_brief_mcp::{
     READONLY_BRIEF_TOOLS, ReadOnlyBriefMcpConfig, ReadOnlyBriefMcpServer, SealedAfRunReceipt,
     SourceError, SourceStatus, TOOL_GET_AF_RUNS, TOOL_GET_PROJECT_BRIEF, TOOL_GET_QA_STATUS,
     TOOL_LIST_INCOMPLETE_ITEMS, TempMcpConfigFile, TurnReadOnlyCallBudget,
-    maybe_start_readonly_brief_mcp_for_bot, persist_readonly_brief_turn_audit,
-    readonly_brief_tool_definitions,
+    maybe_start_readonly_brief_mcp_for_bot, maybe_start_readonly_brief_mcp_for_bot_with_budget,
+    persist_readonly_brief_turn_audit, readonly_brief_tool_definitions,
 };
 use af_desk_server::routes_batch3::Batch3State;
 use af_desk_server::routes_batch4::Batch4State;
@@ -2278,6 +2278,9 @@ if "ROOM_SINGLE_CALL" in prompt:
 elif "ROOM_ZERO_CALL" in prompt:
     assert url and token
     reply = "zero-call room brief ok"
+elif "ROOM_INELIGIBLE" in prompt:
+    assert url is None and token is None
+    reply = "ineligible room ok"
 elif "ROOM_DEEP_DRILL" in prompt and "REWRITTEN_DEEP_PASS2" not in prompt:
     assert url and token
     call_ro(url, token, "get_qa_status")
@@ -2300,6 +2303,7 @@ sys.stdout.write(json.dumps({"type": "item.completed", "item": {"type": "agent_m
         ("bot-room-single", "room-single", "single_pass"),
         ("bot-room-zero", "room-zero", "single_pass"),
         ("bot-room-deep", "room-deep", "rewrite_and_execute"),
+        ("bot-room-ineligible", "room-ineligible", "single_pass"),
     ] {
         let (st, created) = send_authed_api_request(
             port,
@@ -2349,6 +2353,7 @@ sys.stdout.write(json.dumps({"type": "item.completed", "item": {"type": "agent_m
         ("room-audit-single", "bot-room-single", "ROOM_SINGLE_CALL"),
         ("room-audit-zero", "bot-room-zero", "ROOM_ZERO_CALL"),
         ("room-audit-deep", "bot-room-deep", "ROOM_DEEP_DRILL"),
+        ("room-audit-ineligible", "bot-room-ineligible", "ROOM_INELIGIBLE"),
     ] {
         let (st, created_room) = send_authed_api_request(
             port,
@@ -2408,6 +2413,12 @@ sys.stdout.write(json.dumps({"type": "item.completed", "item": {"type": "agent_m
         .map(|l| serde_json::from_str(l).expect("parse room audit line"))
         .collect();
     assert_eq!(entries.len(), 3, "expected 3 room audit lines: {entries:?}");
+    assert!(
+        !entries
+            .iter()
+            .any(|e| e["botId"].as_str() == Some("bot-room-ineligible")),
+        "ineligible bot without project.read must not write an audit line: {entries:?}"
+    );
 
     let by_bot = |bot_id: &str| {
         entries
@@ -2461,4 +2472,137 @@ sys.stdout.write(json.dumps({"type": "item.completed", "item": {"type": "agent_m
 
     drop(server);
     let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn bot_chat_records_zero_call_audit_and_skips_ineligible_and_failed_claude_attach() {
+    let fixture = FixtureEnv::setup("bot-chat-zero-and-ineligible", 0, None);
+    let ineligible_bot_id = "bot-no-project-read";
+    fixture
+        .db
+        .with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO bots (bot_id, slug, display_name, kind, role, soul_sha256, state, autonomy_level, exec_tier, policy_epoch, created_at, updated_at) \
+                 VALUES (?1, 'no-read', 'No Read Bot', 'specialist', 'pm', ?2, 'active', 0, 1, 1, 1700000000000, 1700000000000)",
+                params![ineligible_bot_id, PAYLOAD_SHA],
+            )?;
+            for bot_id in [fixture.bot_id.as_str(), ineligible_bot_id] {
+                let pref = json!({ "harness": "codex", "model": "gpt-5.4" }).to_string();
+                let pref_key = format!("bot_provider_pref:{bot_id}");
+                conn.execute(
+                    "INSERT INTO desk_flags (key, value, updated_at) VALUES (?1, ?2, 1700000000000) \
+                     ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+                    params![pref_key, pref],
+                )?;
+            }
+            Ok(())
+        })
+        .expect("seed ineligible bot and provider prefs");
+
+    let fake_cli = fixture.root.join("fake-bot-zero-cli.py");
+    let script = r#"#!/usr/bin/env python3
+import json
+import os
+import sys
+
+argv = sys.argv[1:]
+url = None
+for item in argv:
+    if item.startswith("mcp_servers.afdesk_ro.url="):
+        url = json.loads(item.split("=", 1)[1])
+token = os.environ.get("AFDESK_RO_TOKEN")
+prompt = argv[-1] if argv else ""
+
+if "BOT_CHAT_ZERO_CALL" in prompt:
+    assert url and token
+    reply = "bot_chat zero-call ok"
+elif "BOT_CHAT_INELIGIBLE" in prompt:
+    assert url is None and token is None
+    reply = "bot_chat ineligible ok"
+else:
+    reply = "unexpected"
+
+sys.stdout.write(json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": reply}}) + "\n")
+"#;
+    write_executable(&fake_cli, script);
+
+    let state = Arc::new(Batch3State::default());
+    *state.test_provider_bin.lock().expect("lock") = Some(fake_cli);
+    let realtime = Arc::new(Batch4State::default());
+    let runtime = BotChatRuntime {
+        db: Arc::clone(&fixture.db),
+        state: Arc::clone(&state),
+        realtime: Arc::clone(&realtime),
+        data_dir: fixture.data_dir.clone(),
+    };
+
+    let registry = Arc::new(TurnOrderRegistry::default());
+    let (_, eligible_turn_opt) = prepare_bot_chat_turn_with_registry(
+        &fixture.db,
+        &fixture.bot_id,
+        &json!({ "content": "BOT_CHAT_ZERO_CALL", "idempotencyKey": "idem-bot-zero" }),
+        BotChatOrigin::Direct,
+        Arc::clone(&registry),
+    )
+    .expect("prepare eligible zero-call turn");
+    let eligible_turn = eligible_turn_opt.expect("eligible turn");
+    run_bot_turn_with_semaphore(&runtime, &eligible_turn, None, shared_bot_turn_semaphore())
+        .await
+        .expect("eligible zero-call turn succeeds");
+    assert!(eligible_turn.readonly_mcp_was_attached());
+    assert!(eligible_turn.readonly_mcp_audit_snapshot().is_empty());
+
+    let (_, ineligible_turn_opt) = prepare_bot_chat_turn_with_registry(
+        &fixture.db,
+        ineligible_bot_id,
+        &json!({ "content": "BOT_CHAT_INELIGIBLE", "idempotencyKey": "idem-bot-ineligible" }),
+        BotChatOrigin::Direct,
+        registry,
+    )
+    .expect("prepare ineligible turn");
+    let ineligible_turn = ineligible_turn_opt.expect("ineligible turn");
+    run_bot_turn_with_semaphore(
+        &runtime,
+        &ineligible_turn,
+        None,
+        shared_bot_turn_semaphore(),
+    )
+    .await
+    .expect("ineligible turn succeeds");
+    assert!(!ineligible_turn.readonly_mcp_was_attached());
+    assert!(ineligible_turn.readonly_mcp_audit_snapshot().is_empty());
+
+    let raw_audit = fs::read_to_string(fixture.data_dir.join(READONLY_BRIEF_AUDIT_LOG_FILE))
+        .expect("read bot_chat audit log");
+    let entries: Vec<Value> = raw_audit
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).expect("parse bot_chat audit line"))
+        .collect();
+    assert_eq!(entries.len(), 1, "expected exactly 1 bot_chat audit line: {entries:?}");
+    assert_eq!(entries[0]["source"], "bot_chat");
+    assert_eq!(entries[0]["botId"], fixture.bot_id);
+    assert_eq!(entries[0]["subtoolCallsServer"], json!(0));
+    assert_eq!(entries[0]["calls"], json!([]));
+
+    let blocked_data_dir = fixture.root.join("blocked-claude-tmp-data");
+    fs::create_dir_all(&blocked_data_dir).expect("mkdir blocked data dir");
+    fs::write(blocked_data_dir.join("tmp"), b"not-a-directory").expect("block tmp path");
+    let failed_budget = TurnReadOnlyCallBudget::default_budget();
+    let failed_session = maybe_start_readonly_brief_mcp_for_bot_with_budget(
+        Arc::clone(&fixture.db),
+        blocked_data_dir,
+        &fixture.bot_id,
+        SupportedProvider::Claude,
+        Some(failed_budget.clone()),
+    )
+    .await;
+    assert!(
+        failed_session.is_none(),
+        "Claude attachment must return None when tmp mcp config write fails"
+    );
+    assert!(
+        !failed_budget.was_attached(),
+        "failed Claude attachment must leave budget.was_attached() false"
+    );
 }
