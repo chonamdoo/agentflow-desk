@@ -1,0 +1,57 @@
+name: Feature Map Selectors CI
+
+on:
+  pull_request:
+    paths:
+      - "docs/qa/desk-feature-map.md"
+      - "skills/desk/control-desk/1.0.0/references/desk-feature-map.md"
+      - "tools/check-feature-map-selectors.py"
+      - "app/apps/web/src/**"
+      - "experiments/desk-gpui/crates/desk-gpui/src/**"
+      - "mobile/ios/**"
+      - "mobile/android/**"
+      - "server-rs/crates/af-desk-server/src/routes_wave0.rs"
+      - "server-rs/crates/af-desk-server/src/routes_*/**"
+      - "server-rs/crates/af-desk-server/src/qa_browser/routes.rs"
+      - "server-rs/crates/af-desk-server/src/skills_sync.rs"
+      - ".github/workflows/feature-map-selectors-ci.yml"
+  push:
+    branches:
+      - main
+    paths:
+      - "docs/qa/desk-feature-map.md"
+      - "skills/desk/control-desk/1.0.0/references/desk-feature-map.md"
+      - "tools/check-feature-map-selectors.py"
+      - "app/apps/web/src/**"
+      - "experiments/desk-gpui/crates/desk-gpui/src/**"
+      - "mobile/ios/**"
+      - "mobile/android/**"
+      - "server-rs/crates/af-desk-server/src/routes_wave0.rs"
+      - "server-rs/crates/af-desk-server/src/routes_*/**"
+      - "server-rs/crates/af-desk-server/src/qa_browser/routes.rs"
+      - "server-rs/crates/af-desk-server/src/skills_sync.rs"
+      - ".github/workflows/feature-map-selectors-ci.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  feature-map-selectors-gate:
+    name: Desk Feature Map Selector & Route Integrity
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+
+      - name: Verify Desk Feature Map selectors and routes
+        run: |
+          python3 -B -I tools/check-feature-map-selectors.py --repo-root .
+          python3 -B -I tools/check-feature-map-selectors.py --repo-root . --feature-map skills/desk/control-desk/1.0.0/references/desk-feature-map.md
+          python3 -B -I tools/check-feature-map-selectors.py --repo-root . --self-test

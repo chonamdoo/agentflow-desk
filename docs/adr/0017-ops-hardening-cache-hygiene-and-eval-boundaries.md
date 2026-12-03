@@ -189,3 +189,17 @@ Claude Opus 5.5 (`high`)와 Gemini 4 Neon (`high`)의 `main @ 4dd916d2` 기준 �
   - `af-arch-lint` Stage 9가 활성화되므로 `.agent-flow/arch-rules.toml` 규칙 변경이나 새 어댑터 추가 시 반드시 쌍 픽스처와 `--allow-policy-update` 절차를 거쳐야 한다.
   - `qa:node` 세션 바인딩과 `boot-hold` 확장 경로는 기존 테스트나 수동 호출에서 본문 `nodeId`만 보내던 느슨한 호출을 `403`/`409`로 거부하므로, 모든 QA 노드 클라이언트는 발급된 `qa:node` 베어러 토큰을 사용해야 한다.
   - `#171`, `#135`, `#195` Track C는 로컬 모의 실행으로 닫지 않으며, 외부 인프라·실기기·사람 승인 증거가 확보될 때까지 명시적 이연 상태를 유지한다.
+
+## 5. ADR-0002 삭제 전제(Unship / Deletable Harness) 경계
+
+본 ADR이 Wave A·Wave B에서 도입하는 모든 진단·QA·평가·린트·계측 구성 요소는 [ADR-0002](0002-deletable-harness-working-bots-and-rust-core.md)(`docs/adr/0002-deletable-harness-working-bots-and-rust-core.md`)의 **삭제 전제 하네스(Deletable Harness)** 원칙을 따른다. 어떤 구성 요소도 `af` 코어 원장 스키마·중단 의미론(`CONTRACTS.md` §0·§6)·`run.done` 완료 계약을 변경하거나 대체하지 않으며, 모델·런타임 역량이 성숙해 더 이상 필요 없어지면 아래 단일 이음새(removal seam)로 안전하게 제거(unship)할 수 있다.
+
+| 구성 요소 | 성격 | `af` 코어 원장 영향 | 깨끗한 제거 이음새 (Unship Seam) |
+| --- | --- | --- | --- |
+| `desk-doctor` (`server-rs/crates/af-desk-server/src/bin/desk-doctor.rs`, `af-desk-db/src/doctor_probe.rs`) | 읽기 전용 진단 바이너리 | 없음(쓰기 0건) | 바이너리·`doctor_probe` 모듈과 테스트 제거만으로 분리 가능; 서버 런타임·DB 스키마 무영향 |
+| `af-qa-node` (`server-rs/crates/af-qa-node/**`) | 독립 Mac QA 노드 CLI 크레이트 | 없음(`af_cli` 비의존) | `server-rs/Cargo.toml` 멤버 목록과 크레이트 디렉터리 삭제만으로 제거 가능; 서버·원장 무영향 |
+| `tools/skill-eval-loop/**` | 오프라인 유계 스킬 평가 하네스 | 없음(오프라인 도구) | `tools/skill-eval-loop/` 및 `tools/check-adr-ci.sh` Stage 10 호출 삭제만으로 제거 가능 |
+| `control-desk` + Feature Map (`skills/desk/control-desk/`, `docs/qa/desk-feature-map.md`, `tools/check-feature-map-selectors.py`, `.github/workflows/feature-map-selectors-ci.yml`) | 사용자 관점 QA 스킬·정적 셀렉터 검증 | 없음(증거 전용) | 번들 디렉터리·`skills/skills.lock.json` 항목·체커 스크립트·워크플로 제거만으로 분리 가능 |
+| `.agent-flow/checks/rust-module-graph.sh` + `.agent-flow/arch-rules.toml` 규칙 | `ADR-0014` 외부 모듈 경계 어댑터 | 없음(정적 검사) | 어댑터 파일과 규칙 항목 제거로 분리 가능; `af-arch-lint` 언어 중립 코어는 무변경 유지 |
+| `bot_skill_health` (`af-desk-db/src/bot_skill_health.rs`, `GET /api/bots/health-summary`) | 읽기 전용 원장 집계 API | 없음(읽기 전용) | 모듈·단일 GET 핸들러·테스트 제거만으로 분리 가능; 기존 테이블 스키마·쓰기 경로 무영향 |
+| `#210` 캐시 계측·프리픽스 위생 (`usage_ledger` 6컬럼, `providers/claude.rs` 스텝 파싱) | 선택적 관측 컬럼·프롬프트 배치 | 없음(`usage_ledger` 보조 열) | 추가 컬럼은 `NULL`/기본값 허용이므로 집계 참조 제거만으로 하위 호환 유지 |
