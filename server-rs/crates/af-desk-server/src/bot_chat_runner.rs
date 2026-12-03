@@ -766,15 +766,15 @@ pub fn resolve_bot_provider(
 }
 
 #[derive(Clone)]
-pub(crate) struct BotChatRuntime {
-    pub(crate) db: Arc<DeskDb>,
-    pub(crate) state: Arc<Batch3State>,
-    pub(crate) realtime: Arc<Batch4State>,
-    pub(crate) data_dir: PathBuf,
+pub struct BotChatRuntime {
+    pub db: Arc<DeskDb>,
+    pub state: Arc<Batch3State>,
+    pub realtime: Arc<Batch4State>,
+    pub data_dir: PathBuf,
 }
 
 #[derive(Clone)]
-pub(crate) enum BotChatOrigin {
+pub enum BotChatOrigin {
     Direct,
     Session {
         session_id: String,
@@ -857,7 +857,7 @@ pub(crate) fn prepare_bot_chat_turn(
     prepare_bot_chat_turn_with_registry(db, bot_id, body, origin, shared_turn_order_registry())
 }
 
-pub(crate) fn prepare_bot_chat_turn_with_registry(
+pub fn prepare_bot_chat_turn_with_registry(
     db: &DeskDb,
     bot_id: &str,
     body: &Value,
@@ -4490,6 +4490,7 @@ async fn persist_terminal_failure_with_retries(
     tool_events: Vec<Value>,
 ) -> bool {
     let mut content = initial_content;
+    let mut active_tool_events = tool_events;
     let mut used_safe_fallback = false;
     let mut attempt = 0usize;
     loop {
@@ -4498,7 +4499,7 @@ async fn persist_terminal_failure_with_retries(
             turn,
             BotMessagePhase::Failed,
             content.clone(),
-            tool_events.clone(),
+            active_tool_events.clone(),
         )
         .await
         {
@@ -4512,6 +4513,7 @@ async fn persist_terminal_failure_with_retries(
             {
                 used_safe_fallback = true;
                 content = "실행 실패 · 결과를 안전하게 저장할 수 없습니다.".to_string();
+                active_tool_events.clear();
             }
             Err(error)
                 if matches!(
@@ -4534,6 +4536,17 @@ async fn persist_terminal_failure_with_retries(
             }
         }
     }
+}
+
+pub async fn run_bot_turn_with_semaphore(
+    runtime: &BotChatRuntime,
+    turn: &BotChatTurn,
+    cancel: Option<&mut oneshot::Receiver<()>>,
+    semaphore: Arc<Semaphore>,
+) -> Result<String, (String, String)> {
+    execute_bot_turn_with_semaphore(runtime, turn, cancel, semaphore)
+        .await
+        .map_err(|err| (err.code.to_string(), err.message))
 }
 
 pub(crate) async fn execute_bot_turn_with_semaphore(
@@ -6797,5 +6810,70 @@ done
 
         drop(db);
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn secret_in_tool_events_fallback_clears_tool_events_and_persists_failed_phase() {
+        let migrations =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../app/apps/server/drizzle");
+        let db = Arc::new(DeskDb::open_in_memory(Some(&migrations)).expect("open db"));
+        db.create_bot(&json!({
+            "botId": "bot-secret-tool-ev",
+            "displayName": "Secret Fallback Bot",
+            "role": "researcher"
+        }))
+        .expect("create bot");
+        let registry = Arc::new(TurnOrderRegistry::new());
+        let (_, turn) = prepare_bot_chat_turn_with_registry(
+            &db,
+            "bot-secret-tool-ev",
+            &json!({
+                "conversationId": "conv-secret-fallback",
+                "content": "trigger failure"
+            }),
+            BotChatOrigin::Direct,
+            registry,
+        )
+        .expect("prepare turn");
+        let turn = turn.expect("turn");
+        let runtime = BotChatRuntime {
+            db: Arc::clone(&db),
+            state: Arc::new(Batch3State::default()),
+            realtime: Arc::new(Batch4State::default()),
+            data_dir: std::env::temp_dir(),
+        };
+        let leaked_tool_events = vec![json!({
+            "kind": "tool",
+            "name": "bash",
+            "detail": "Bearer sk-ant-api03-abcdefghijklmnopqrstuvwxyz0123456789ABCDEF"
+        })];
+
+        let persisted = persist_terminal_failure_with_retries(
+            &runtime,
+            &turn,
+            "실행 실패 · 일반 오류".to_string(),
+            leaked_tool_events,
+        )
+        .await;
+        assert!(persisted);
+        if let Some(ticket) = turn.ticket() {
+            ticket.mark_terminal_committed();
+            ticket.release_queue_slot();
+        }
+
+        let msgs = db
+            .list_bot_chat_messages("bot-secret-tool-ev", Some("conv-secret-fallback"))
+            .expect("list messages");
+        let assistant = msgs
+            .iter()
+            .find(|m| m["messageId"].as_str() == Some(&turn.message_id))
+            .expect("assistant message");
+        assert_eq!(assistant["phase"], "failed");
+        assert_eq!(assistant["isFinal"], true);
+        assert_eq!(
+            assistant["content"],
+            "실행 실패 · 결과를 안전하게 저장할 수 없습니다."
+        );
+        assert_eq!(assistant["toolEvents"], json!([]));
     }
 }

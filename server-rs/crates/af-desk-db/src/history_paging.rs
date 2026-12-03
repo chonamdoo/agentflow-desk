@@ -277,13 +277,49 @@ impl DeskDb {
                     code: "bot_not_found",
                     message: format!("No bot {bot_id}"),
                 })?;
-            if let Some(cid) = conv_filter
-                && is_purging(conn, "bot_conversation", cid)?
-            {
+            let effective_conversation_id: String = match conv_filter {
+                Some(cid) => cid.to_string(),
+                None => {
+                    let latest_paged: Option<String> = conn
+                        .query_row(
+                            "SELECT p.conversation_id
+                             FROM bot_page p
+                             WHERE p.bot_id = ?1
+                               AND NOT EXISTS (
+                                   SELECT 1 FROM history_purge hp
+                                   WHERE hp.kind = 'bot_conversation' AND hp.owner_id = p.conversation_id
+                               )
+                             ORDER BY p.page_seq DESC
+                             LIMIT 1",
+                            [&canonical_bot_id],
+                            |r| r.get(0),
+                        )
+                        .optional()?;
+                    match latest_paged {
+                        Some(cid) => cid,
+                        None => conn
+                            .query_row(
+                                "SELECT conversation_id FROM bot_conversations
+                                 WHERE bot_id = ?1
+                                   AND NOT EXISTS (
+                                       SELECT 1 FROM history_purge hp
+                                       WHERE hp.kind = 'bot_conversation' AND hp.owner_id = bot_conversations.conversation_id
+                                   )
+                                 ORDER BY updated_at DESC, conversation_id DESC
+                                 LIMIT 1",
+                                [&canonical_bot_id],
+                                |r| r.get::<_, String>(0),
+                            )
+                            .optional()?
+                            .unwrap_or_else(|| format!("conv-{canonical_bot_id}")),
+                    }
+                }
+            };
+            if is_purging(conn, "bot_conversation", &effective_conversation_id)? {
                 return Ok(json!({
                     "ok": true,
                     "botId": canonical_bot_id,
-                    "conversationId": cid,
+                    "conversationId": effective_conversation_id,
                     "messages": [],
                     "items": [],
                     "hasMore": false,
@@ -305,7 +341,7 @@ impl DeskDb {
                  FROM bot_page p
                  INNER JOIN bot_chat_messages m ON m.message_id = p.message_id
                  WHERE p.bot_id = ?1
-                   AND (?2 IS NULL OR p.conversation_id = ?2)
+                   AND p.conversation_id = ?2
                    AND (?3 IS NULL OR p.page_seq < ?3)
                    AND NOT EXISTS (
                        SELECT 1 FROM history_purge hp
@@ -316,7 +352,12 @@ impl DeskDb {
             )?;
             let mut rows = stmt
                 .query_map(
-                    params![canonical_bot_id, conv_filter, before_seq, fetch_limit],
+                    params![
+                        canonical_bot_id,
+                        effective_conversation_id,
+                        before_seq,
+                        fetch_limit
+                    ],
                     |r| {
                         let page_seq: i64 = r.get(0)?;
                         let phase_raw: String = r.get(8)?;
@@ -366,34 +407,6 @@ impl DeskDb {
                 Value::Null
             };
             let messages: Vec<Value> = rows.into_iter().map(|(_, item)| item).collect();
-            let effective_conversation_id = conv_filter
-                .map(ToString::to_string)
-                .or_else(|| {
-                    messages
-                        .last()
-                        .and_then(|msg| msg.get("conversationId"))
-                        .and_then(Value::as_str)
-                        .filter(|s| !s.trim().is_empty())
-                        .map(ToString::to_string)
-                })
-                .or_else(|| {
-                    conn.query_row(
-                        "SELECT conversation_id FROM bot_conversations
-                         WHERE bot_id = ?1
-                           AND NOT EXISTS (
-                               SELECT 1 FROM history_purge hp
-                               WHERE hp.kind = 'bot_conversation' AND hp.owner_id = bot_conversations.conversation_id
-                           )
-                         ORDER BY updated_at DESC, conversation_id DESC
-                         LIMIT 1",
-                        [&canonical_bot_id],
-                        |r| r.get::<_, String>(0),
-                    )
-                    .optional()
-                    .ok()
-                    .flatten()
-                })
-                .unwrap_or_else(|| format!("conv-{canonical_bot_id}"));
             Ok(json!({
                 "ok": true,
                 "botId": canonical_bot_id,

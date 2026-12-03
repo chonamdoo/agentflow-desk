@@ -140,8 +140,9 @@ fn a01_a04_placeholder_is_pending_and_monotonic_lifecycle_updates_phase_and_is_f
         })
         .expect("query bot.chat.message events");
     assert_eq!(events.len(), 4);
-    assert_eq!(events[0]["phase"], "done");
-    assert_eq!(events[0]["isFinal"], true);
+    assert_eq!(events[0]["messageId"], turn["userMessage"]["messageId"]);
+    assert!(events[0].get("phase").is_none());
+    assert!(events[0].get("isFinal").is_none());
     assert_eq!(events[1]["phase"], "pass1");
     assert_eq!(events[1]["isFinal"], false);
     assert_eq!(events[2]["phase"], "pass2");
@@ -441,9 +442,34 @@ fn a07_a08_host_controlled_turn_sets_done_and_paged_history_always_returns_effec
     let msgs = paged_without_filter["messages"].as_array().expect("msgs");
     assert_eq!(msgs.len(), 2);
     for msg in msgs {
+        assert_eq!(msg["conversationId"], "conv-custom-88");
         assert_eq!(msg["phase"], "done");
         assert_eq!(msg["isFinal"], true);
     }
+
+    db.persist_host_controlled_chat_turn(HostChatTurnInput {
+        bot_id: "bot-conv-eff",
+        conversation_id: "conv-newer-99",
+        client_message_id: Some("cmid-host-99"),
+        title: Some("Newer Turn"),
+        user_content: "Newer Q",
+        assistant_content: "Newer A",
+        tool_events: &[],
+    })
+    .expect("persist newer conversation turn");
+
+    let latest_only = db
+        .list_bot_chat_messages_page("bot-conv-eff", None, None, 20)
+        .expect("paged without filter selects latest conversation exclusively");
+    assert_eq!(latest_only["conversationId"], "conv-newer-99");
+    let latest_msgs = latest_only["messages"].as_array().expect("latest msgs");
+    assert_eq!(latest_msgs.len(), 2);
+    assert!(
+        latest_msgs
+            .iter()
+            .all(|m| m["conversationId"] == "conv-newer-99"),
+        "unfiltered paged history must not mix rows from older conversations"
+    );
 
     let dup_lookup = db
         .lookup_bot_chat_turn_duplicate("bot-conv-eff", "cmid-host-88")

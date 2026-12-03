@@ -3,13 +3,18 @@
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Barrier};
 use std::time::Duration;
 
 use af_desk_db::rusqlite::params;
 use af_desk_db::{BotMessagePhase, DeskDb};
 use af_desk_server::bot_chat_runner::turn_order::{TurnEnqueueMeta, TurnOrderRegistry};
+use af_desk_server::bot_chat_runner::{
+    BotChatOrigin, BotChatRuntime, prepare_bot_chat_turn_with_registry, run_bot_turn_with_semaphore,
+};
 use af_desk_server::config::{Config, HostMode};
+use af_desk_server::routes_batch3::Batch3State;
+use af_desk_server::routes_batch4::Batch4State;
 use af_desk_server::server::{RunningServer, spawn_server};
 use bytes::Bytes;
 use futures_util::StreamExt;
@@ -18,7 +23,7 @@ use http_body_util::{BodyExt, Full};
 use hyper_util::rt::TokioIo;
 use serde_json::{Value, json};
 use tokio::net::TcpStream;
-use tokio::sync::{Notify, Semaphore};
+use tokio::sync::Semaphore;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
@@ -219,21 +224,22 @@ async fn a01_a07_a08_deep_drill_emits_phase_and_is_final_across_ws_legacy_and_pa
                 continue;
             }
             let payload = &ev["payload"];
-            assert!(
-                payload.get("phase").and_then(Value::as_str).is_some(),
-                "every bot.chat.message WS event must carry phase: {payload}"
-            );
-            assert!(
-                payload.get("isFinal").and_then(Value::as_bool).is_some(),
-                "every bot.chat.message WS event must carry isFinal: {payload}"
-            );
             if payload["messageId"] == sent["userMessage"]["messageId"] {
-                assert_eq!(payload["phase"], "done");
-                assert_eq!(payload["isFinal"], true);
+                assert!(
+                    payload.get("phase").is_none() && payload.get("isFinal").is_none(),
+                    "user insert bot.chat.message event must keep minimal payload: {payload}"
+                );
                 saw_user_insert_event = true;
             } else if payload["messageId"].as_str() == Some(&assistant_id) {
-                let phase = payload["phase"].as_str().expect("phase").to_string();
-                let is_final = payload["isFinal"].as_bool().expect("isFinal");
+                let phase = payload
+                    .get("phase")
+                    .and_then(Value::as_str)
+                    .expect("assistant update WS event must carry phase")
+                    .to_string();
+                let is_final = payload
+                    .get("isFinal")
+                    .and_then(Value::as_bool)
+                    .expect("assistant update WS event must carry isFinal");
                 observed_assistant_phases.push((phase, is_final));
             }
         }
@@ -291,188 +297,165 @@ async fn a01_a07_a08_deep_drill_emits_phase_and_is_final_across_ws_legacy_and_pa
 }
 
 #[tokio::test]
-async fn a04_turn_order_registry_serializes_same_conversation_without_holding_semaphore() {
-    let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("open in-memory db");
+async fn a04_production_execute_bot_turn_waits_for_queue_before_acquiring_semaphore() {
+    let root = std::env::temp_dir().join(format!("phase-e2e-sem-{}", uuid::Uuid::new_v4()));
+    let data_dir = root.join("data");
+    fs::create_dir_all(&data_dir).expect("create data dir");
+    let started_a1 = root.join("started-a1.flag");
+    let release_a1 = root.join("release-a1.flag");
+    let order_log = root.join("exec-order.log");
+    let fake_cli = root.join("fake-provider.sh");
+    let script = format!(
+        "#!/bin/sh\n\
+         prompt=\"\"\n\
+         for arg in \"$@\"; do\n\
+           prompt=\"$arg\"\n\
+         done\n\
+         case \"$prompt\" in\n\
+           *\"CONV_A_TURN_2\"*)\n\
+             printf 'start:a2\\n' >> \"{}\"\n\
+             printf 'end:a2\\n' >> \"{}\"\n\
+             printf '%s\\n' '{{\"result\":\"answer a2\"}}'\n\
+             ;;\n\
+           *\"CONV_A_TURN_1\"*)\n\
+             printf 'start:a1\\n' >> \"{}\"\n\
+             touch \"{}\"\n\
+             while [ ! -f \"{}\" ]; do\n\
+               sleep 0.02\n\
+             done\n\
+             printf 'end:a1\\n' >> \"{}\"\n\
+             printf '%s\\n' '{{\"result\":\"answer a1\"}}'\n\
+             ;;\n\
+           *\"CONV_B_TURN_1\"*)\n\
+             printf 'start:b1\\n' >> \"{}\"\n\
+             printf 'end:b1\\n' >> \"{}\"\n\
+             printf '%s\\n' '{{\"result\":\"answer b1\"}}'\n\
+             ;;\n\
+           *)\n\
+             printf '%s\\n' '{{\"result\":\"fallback\"}}'\n\
+             ;;\n\
+         esac\n",
+        order_log.display(),
+        order_log.display(),
+        order_log.display(),
+        started_a1.display(),
+        release_a1.display(),
+        order_log.display(),
+        order_log.display(),
+        order_log.display(),
+    );
+    write_executable(&fake_cli, &script);
+
+    let db = Arc::new(
+        DeskDb::open(&data_dir.join("agentflow.db"), Some(&migrations_dir())).expect("open db"),
+    );
     db.create_bot(&json!({
-        "botId": "bot-order",
-        "displayName": "Order Bot",
-        "role": "researcher"
+        "botId": "bot-sem-order",
+        "slug": "bot-sem-order",
+        "displayName": "Sem Order Bot",
+        "role": "researcher",
+        "provider": "claude"
     }))
     .expect("create bot");
 
+    let state = Arc::new(Batch3State::default());
+    *state.test_provider_bin.lock().expect("lock provider bin") = Some(fake_cli);
+    let runtime = BotChatRuntime {
+        db: Arc::clone(&db),
+        state,
+        realtime: Arc::new(Batch4State::default()),
+        data_dir: data_dir.clone(),
+    };
+
     let registry = Arc::new(TurnOrderRegistry::new());
-    let mut tickets_conv_a = Vec::new();
-    for idx in 1..=3 {
-        let (_, ticket) = registry
-            .enqueue_with_commit(|| {
-                let res = db.upsert_bot_chat_turn_with_initial_content(
-                    "bot-order",
-                    &json!({
-                        "conversationId": "conv-a",
-                        "content": format!("turn {idx}")
-                    }),
-                    Some("생각 중…"),
-                )?;
-                let meta = TurnEnqueueMeta {
-                    conversation_id: res["conversationId"].as_str().expect("conv").to_owned(),
-                    user_seq: res["userMessage"]["seq"].as_i64().expect("seq"),
-                    assistant_message_id: res["assistantMessage"]["messageId"]
-                        .as_str()
-                        .expect("mid")
-                        .to_owned(),
-                    db: db.clone(),
-                };
-                Ok::<_, af_desk_db::DbError>((res, Some(meta)))
-            })
-            .expect("enqueue conv-a");
-        tickets_conv_a.push(ticket.expect("ticket"));
+    let (_, turn_a1) = prepare_bot_chat_turn_with_registry(
+        &db,
+        "bot-sem-order",
+        &json!({ "conversationId": "conv-a", "content": "CONV_A_TURN_1" }),
+        BotChatOrigin::Direct,
+        Arc::clone(&registry),
+    )
+    .expect("prepare a1");
+    let turn_a1 = turn_a1.expect("turn a1");
+
+    let (_, turn_a2) = prepare_bot_chat_turn_with_registry(
+        &db,
+        "bot-sem-order",
+        &json!({ "conversationId": "conv-a", "content": "CONV_A_TURN_2" }),
+        BotChatOrigin::Direct,
+        Arc::clone(&registry),
+    )
+    .expect("prepare a2");
+    let turn_a2 = turn_a2.expect("turn a2");
+
+    let (_, turn_b1) = prepare_bot_chat_turn_with_registry(
+        &db,
+        "bot-sem-order",
+        &json!({ "conversationId": "conv-b", "content": "CONV_B_TURN_1" }),
+        BotChatOrigin::Direct,
+        Arc::clone(&registry),
+    )
+    .expect("prepare b1");
+    let turn_b1 = turn_b1.expect("turn b1");
+
+    let semaphore = Arc::new(Semaphore::new(2));
+
+    let h_a1 = {
+        let rt = runtime.clone();
+        let sem = Arc::clone(&semaphore);
+        tokio::spawn(async move { run_bot_turn_with_semaphore(&rt, &turn_a1, None, sem).await })
+    };
+
+    let start_deadline = tokio::time::Instant::now() + TIMEOUT;
+    while !started_a1.exists() {
+        assert!(
+            tokio::time::Instant::now() < start_deadline,
+            "timed out waiting for conv-a turn 1 to enter provider"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
     }
 
-    let expected_seqs: Vec<i64> = tickets_conv_a.iter().map(|t| t.user_seq()).collect();
-    assert_eq!(registry.queue_snapshot("conv-a"), expected_seqs);
-
-    let (_, ticket_conv_b) = registry
-        .enqueue_with_commit(|| {
-            let res = db.upsert_bot_chat_turn_with_initial_content(
-                "bot-order",
-                &json!({
-                    "conversationId": "conv-b",
-                    "content": "independent turn"
-                }),
-                Some("생각 중…"),
-            )?;
-            let meta = TurnEnqueueMeta {
-                conversation_id: res["conversationId"].as_str().expect("conv").to_owned(),
-                user_seq: res["userMessage"]["seq"].as_i64().expect("seq"),
-                assistant_message_id: res["assistantMessage"]["messageId"]
-                    .as_str()
-                    .expect("mid")
-                    .to_owned(),
-                db: db.clone(),
-            };
-            Ok::<_, af_desk_db::DbError>((res, Some(meta)))
-        })
-        .expect("enqueue conv-b");
-    let ticket_conv_b = ticket_conv_b.expect("ticket b");
-
-    let semaphore = Arc::new(Semaphore::new(1));
-    let release_first = Arc::new(Notify::new());
-    let first_started = Arc::new(Notify::new());
-    let execution_order = Arc::new(Mutex::new(Vec::<(String, i64)>::new()));
-
-    let mut iter = tickets_conv_a.into_iter();
-    let t1 = iter.next().expect("t1");
-    let t2 = iter.next().expect("t2");
-    let t3 = iter.next().expect("t3");
-
-    let h1 = {
+    let h_a2 = {
+        let rt = runtime.clone();
         let sem = Arc::clone(&semaphore);
-        let started = Arc::clone(&first_started);
-        let release = Arc::clone(&release_first);
-        let log = Arc::clone(&execution_order);
-        let db1 = db.clone();
-        tokio::spawn(async move {
-            t1.wait_until_head().await;
-            started.notify_one();
-            release.notified().await;
-            let _permit = sem.acquire_owned().await.expect("permit 1");
-            log.lock()
-                .expect("lock")
-                .push(("conv-a".to_string(), t1.user_seq()));
-            db1.update_bot_chat_message_content_with_phase(
-                t1.assistant_message_id(),
-                "done 1",
-                BotMessagePhase::Done,
-            )
-            .expect("done 1");
-            t1.mark_terminal_committed();
-            t1.release_queue_slot();
-        })
+        tokio::spawn(async move { run_bot_turn_with_semaphore(&rt, &turn_a2, None, sem).await })
     };
 
-    first_started.notified().await;
-
-    let h2 = {
-        let sem = Arc::clone(&semaphore);
-        let log = Arc::clone(&execution_order);
-        let db2 = db.clone();
-        tokio::spawn(async move {
-            t2.wait_until_head().await;
-            let _permit = sem.acquire_owned().await.expect("permit 2");
-            log.lock()
-                .expect("lock")
-                .push(("conv-a".to_string(), t2.user_seq()));
-            db2.update_bot_chat_message_content_with_phase(
-                t2.assistant_message_id(),
-                "done 2",
-                BotMessagePhase::Done,
-            )
-            .expect("done 2");
-            t2.mark_terminal_committed();
-            t2.release_queue_slot();
-        })
-    };
-
-    let h3 = {
-        let sem = Arc::clone(&semaphore);
-        let log = Arc::clone(&execution_order);
-        let db3 = db.clone();
-        tokio::spawn(async move {
-            t3.wait_until_head().await;
-            let _permit = sem.acquire_owned().await.expect("permit 3");
-            log.lock()
-                .expect("lock")
-                .push(("conv-a".to_string(), t3.user_seq()));
-            db3.update_bot_chat_message_content_with_phase(
-                t3.assistant_message_id(),
-                "done 3",
-                BotMessagePhase::Done,
-            )
-            .expect("done 3");
-            t3.mark_terminal_committed();
-            t3.release_queue_slot();
-        })
-    };
-
-    tokio::task::yield_now().await;
-
-    let conv_b_completed = tokio::time::timeout(Duration::from_secs(2), async {
-        ticket_conv_b.wait_until_head().await;
-        let _permit = semaphore.clone().acquire_owned().await.expect("permit b");
-        execution_order
-            .lock()
-            .expect("lock")
-            .push(("conv-b".to_string(), ticket_conv_b.user_seq()));
-        db.update_bot_chat_message_content_with_phase(
-            ticket_conv_b.assistant_message_id(),
-            "done b",
-            BotMessagePhase::Done,
-        )
-        .expect("done b");
-        ticket_conv_b.mark_terminal_committed();
-        ticket_conv_b.release_queue_slot();
-    })
-    .await;
-    assert!(
-        conv_b_completed.is_ok(),
-        "queued conv-a turns must not hold provider semaphore permits while waiting"
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert_eq!(
+        semaphore.available_permits(),
+        1,
+        "queued conv-a turn 2 must NOT acquire the 2nd semaphore permit while waiting in TurnOrderRegistry"
     );
 
-    release_first.notify_one();
-    h1.await.expect("h1");
-    h2.await.expect("h2");
-    h3.await.expect("h3");
+    let b1_res = tokio::time::timeout(
+        Duration::from_secs(4),
+        run_bot_turn_with_semaphore(&runtime, &turn_b1, None, Arc::clone(&semaphore)),
+    )
+    .await
+    .expect("conv-b turn 1 must complete while conv-a turn 1 holds 1 permit and turn 2 is queued")
+    .expect("conv-b turn 1 succeeds");
+    assert_eq!(b1_res, "answer b1");
 
-    let conv_a_order: Vec<i64> = execution_order
-        .lock()
-        .expect("lock")
-        .iter()
-        .filter(|(c, _)| c == "conv-a")
-        .map(|(_, seq)| *seq)
+    fs::write(&release_a1, b"go").expect("release a1");
+    assert_eq!(h_a1.await.expect("join a1").expect("a1 ok"), "answer a1");
+    assert_eq!(h_a2.await.expect("join a2").expect("a2 ok"), "answer a2");
+
+    let lines: Vec<String> = fs::read_to_string(&order_log)
+        .expect("read log")
+        .lines()
+        .map(str::to_owned)
         .collect();
-    assert_eq!(conv_a_order, expected_seqs);
+    assert_eq!(
+        lines,
+        vec![
+            "start:a1", "start:b1", "end:b1", "end:a1", "start:a2", "end:a2"
+        ]
+    );
     assert!(registry.queue_snapshot("conv-a").is_empty());
     assert!(registry.queue_snapshot("conv-b").is_empty());
+
+    let _ = fs::remove_dir_all(&root);
 }
 
 #[tokio::test]
@@ -650,113 +633,122 @@ async fn a06_server_boot_reconciles_orphaned_open_rows_without_touching_terminal
 }
 
 #[tokio::test]
-async fn a04_concurrent_http_turns_on_same_conversation_execute_in_strict_user_seq_order() {
+async fn a04_concurrent_prepare_bot_chat_turn_commits_and_executes_in_strict_user_seq_order() {
     let root = std::env::temp_dir().join(format!("phase-e2e-serial-{}", uuid::Uuid::new_v4()));
-    fs::create_dir_all(&root).expect("create root");
+    let data_dir = root.join("data");
+    fs::create_dir_all(&data_dir).expect("create data dir");
     let order_log = root.join("exec-order.log");
+    let fake_cli = root.join("fake-provider.sh");
     let script = format!(
         "#!/bin/sh\n\
          prompt=\"\"\n\
          for arg in \"$@\"; do\n\
            prompt=\"$arg\"\n\
          done\n\
-         case \"$prompt\" in\n\
-           *\"TURN_TWO\"*)\n\
-             printf 'start:2\\n' >> \"{}\"\n\
-             printf 'end:2\\n' >> \"{}\"\n\
-             printf '%s\\n' '{{\"result\":\"answer two\"}}'\n\
-             ;;\n\
-           *\"TURN_ONE\"*)\n\
-             printf 'start:1\\n' >> \"{}\"\n\
-             sleep 0.25\n\
-             printf 'end:1\\n' >> \"{}\"\n\
-             printf '%s\\n' '{{\"result\":\"answer one\"}}'\n\
-             ;;\n\
-           *)\n\
-             printf '%s\\n' '{{\"result\":\"fallback\"}}'\n\
-             ;;\n\
-         esac\n",
-        order_log.display(),
-        order_log.display(),
+         tag=$(printf '%s' \"$prompt\" | grep -oE 'CONC_TAG_[0-9]+' | tail -n 1)\n\
+         printf 'start:%s\\n' \"$tag\" >> \"{}\"\n\
+         sleep 0.05\n\
+         printf 'end:%s\\n' \"$tag\" >> \"{}\"\n\
+         printf '{{\"result\":\"done %s\"}}\\n' \"$tag\"\n",
         order_log.display(),
         order_log.display(),
     );
-    let fixture = ServerFixture::start_with_script(root, &script).await;
+    write_executable(&fake_cli, &script);
 
-    let (st, created) = fixture
-        .request(
-            Method::POST,
-            "/api/bots",
-            json!({
-                "botId": "bot-serial-e2e",
-                "slug": "bot-serial-e2e",
-                "displayName": "Serial Bot",
-                "role": "researcher",
-                "provider": "claude"
-            }),
-        )
-        .await;
-    assert_eq!(st, StatusCode::CREATED, "{created}");
+    let db = Arc::new(
+        DeskDb::open(&data_dir.join("agentflow.db"), Some(&migrations_dir())).expect("open db"),
+    );
+    db.create_bot(&json!({
+        "botId": "bot-serial-e2e",
+        "slug": "bot-serial-e2e",
+        "displayName": "Serial Bot",
+        "role": "researcher",
+        "provider": "claude"
+    }))
+    .expect("create bot");
 
-    let (st1, resp1) = fixture
-        .request(
-            Method::POST,
-            "/api/bots/bot-serial-e2e/messages",
-            json!({
-                "conversationId": "conv-serial",
-                "content": "TURN_ONE"
-            }),
-        )
-        .await;
-    assert_eq!(st1, StatusCode::CREATED, "{resp1}");
-    let seq1 = resp1["userMessage"]["seq"].as_i64().expect("seq1");
+    let state = Arc::new(Batch3State::default());
+    *state.test_provider_bin.lock().expect("lock provider bin") = Some(fake_cli);
+    let runtime = BotChatRuntime {
+        db: Arc::clone(&db),
+        state,
+        realtime: Arc::new(Batch4State::default()),
+        data_dir: data_dir.clone(),
+    };
+    let registry = Arc::new(TurnOrderRegistry::new());
+    let turn_count = 4usize;
+    let barrier = Arc::new(Barrier::new(turn_count));
 
-    let (st2, resp2) = fixture
-        .request(
-            Method::POST,
-            "/api/bots/bot-serial-e2e/messages",
-            json!({
-                "conversationId": "conv-serial",
-                "content": "TURN_TWO"
-            }),
-        )
-        .await;
-    assert_eq!(st2, StatusCode::CREATED, "{resp2}");
-    let seq2 = resp2["userMessage"]["seq"].as_i64().expect("seq2");
-    assert!(seq1 < seq2, "expected seq1 < seq2, got {seq1} vs {seq2}");
-
-    let deadline = tokio::time::Instant::now() + TIMEOUT;
-    loop {
-        let (st, page) = fixture
-            .request(
-                Method::GET,
-                "/api/bots/bot-serial-e2e/messages?conversationId=conv-serial&limit=10",
-                Value::Null,
+    let mut prep_handles = Vec::with_capacity(turn_count);
+    for idx in 1..=turn_count {
+        let db_c = Arc::clone(&db);
+        let reg_c = Arc::clone(&registry);
+        let bar_c = Arc::clone(&barrier);
+        prep_handles.push(tokio::task::spawn_blocking(move || {
+            let tag = format!("CONC_TAG_{idx}");
+            bar_c.wait();
+            let (resp, turn) = prepare_bot_chat_turn_with_registry(
+                &db_c,
+                "bot-serial-e2e",
+                &json!({
+                    "conversationId": "conv-serial",
+                    "content": tag
+                }),
+                BotChatOrigin::Direct,
+                reg_c,
             )
-            .await;
-        assert_eq!(st, StatusCode::OK, "{page}");
-        let msgs = page["messages"].as_array().expect("messages");
-        let done_assistants = msgs
-            .iter()
-            .filter(|m| m["role"] == "assistant" && m["phase"] == "done" && m["isFinal"] == true)
-            .count();
-        if done_assistants == 2 {
-            break;
-        }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "timed out waiting for both serialized turns to complete: {page}"
-        );
-        tokio::time::sleep(Duration::from_millis(40)).await;
+            .expect("prepare concurrent turn");
+            let user_seq = resp["userMessage"]["seq"].as_i64().expect("user_seq");
+            (user_seq, tag, turn.expect("turn"))
+        }));
     }
 
-    let raw_log = fs::read_to_string(&order_log).expect("read execution order log");
-    let lines: Vec<&str> = raw_log.lines().collect();
+    let mut prepared = Vec::with_capacity(turn_count);
+    for h in prep_handles {
+        prepared.push(h.await.expect("join prepare"));
+    }
+
+    let mut sorted_by_seq: Vec<(i64, String)> = prepared
+        .iter()
+        .map(|(seq, tag, _)| (*seq, tag.clone()))
+        .collect();
+    sorted_by_seq.sort_by_key(|(seq, _)| *seq);
+    let expected_seqs: Vec<i64> = sorted_by_seq.iter().map(|(seq, _)| *seq).collect();
     assert_eq!(
-        lines,
-        vec!["start:1", "end:1", "start:2", "end:2"],
-        "second turn on same conversation must not start until first turn finishes"
+        registry.queue_snapshot("conv-serial"),
+        expected_seqs,
+        "TurnOrderRegistry queue order must strictly match committed user_seq order"
     );
 
-    fixture.finish().await;
+    let semaphore = Arc::new(Semaphore::new(4));
+    let mut exec_handles = Vec::with_capacity(turn_count);
+    for (_, _, turn) in prepared.into_iter().rev() {
+        let rt = runtime.clone();
+        let sem = Arc::clone(&semaphore);
+        exec_handles.push(tokio::spawn(async move {
+            run_bot_turn_with_semaphore(&rt, &turn, None, sem).await
+        }));
+    }
+
+    for h in exec_handles {
+        h.await.expect("join exec").expect("exec ok");
+    }
+
+    let mut expected_log = Vec::with_capacity(turn_count * 2);
+    for (_, tag) in &sorted_by_seq {
+        expected_log.push(format!("start:{tag}"));
+        expected_log.push(format!("end:{tag}"));
+    }
+    let actual_log: Vec<String> = fs::read_to_string(&order_log)
+        .expect("read log")
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(
+        actual_log, expected_log,
+        "concurrent turns on same conversation must execute non-overlappingly in strict user_seq order"
+    );
+    assert!(registry.queue_snapshot("conv-serial").is_empty());
+
+    let _ = fs::remove_dir_all(&root);
 }

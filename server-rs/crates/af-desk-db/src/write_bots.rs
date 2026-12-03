@@ -3417,13 +3417,7 @@ impl DeskDb {
                     tx,
                     None,
                     "bot.chat.message",
-                    &json!({
-                        "botId": bid,
-                        "conversationId": conv_id,
-                        "messageId": user_mid,
-                        "phase": BotMessagePhase::Done.as_str(),
-                        "isFinal": BotMessagePhase::Done.is_final()
-                    }),
+                    &json!({ "botId": bid, "conversationId": conv_id, "messageId": user_mid }),
                 )?;
                 Ok(json!({
                     "ok": true,
@@ -7083,13 +7077,7 @@ impl DeskDb {
                     tx,
                     None,
                     "bot.chat.message",
-                    &json!({
-                        "botId": bid,
-                        "conversationId": conversation_id,
-                        "messageId": user_mid,
-                        "phase": BotMessagePhase::Done.as_str(),
-                        "isFinal": BotMessagePhase::Done.is_final()
-                    }),
+                    &json!({ "botId": bid, "conversationId": conversation_id, "messageId": user_mid }),
                 )?;
                 Ok(json!({
                     "ok": true,

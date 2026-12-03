@@ -435,13 +435,13 @@ fn chain_pass_prevents_double_charge_and_tool_blobs_and_paging_work() {
         .expect("create bot");
     assert_eq!(bot["botId"], "bot-page-1");
     db.with_conn(|conn| {
-        for conv in ["conv-a", "conv-b"] {
+        for (conv, count) in [("conv-a", 3i64), ("conv-b", 6i64)] {
             conn.execute(
                 "INSERT INTO bot_conversations (conversation_id, bot_id, title, created_at, updated_at)
                  VALUES (?1, 'bot-page-1', ?1, 1000, 1000)",
                 [conv],
             )?;
-            for seq in 1..=3i64 {
+            for seq in 1..=count {
                 conn.execute(
                     "INSERT INTO bot_chat_messages (message_id, conversation_id, bot_id, seq, role, content, created_at)
                      VALUES (?1, ?2, 'bot-page-1', ?3, 'user', ?4, ?5)",
@@ -456,7 +456,10 @@ fn chain_pass_prevents_double_charge_and_tool_blobs_and_paging_work() {
     let p1 = db
         .list_bot_chat_messages_page("bot-page-1", None, None, 4)
         .expect("page 1");
-    assert_eq!(p1["messages"].as_array().expect("msgs").len(), 4);
+    assert_eq!(p1["conversationId"], "conv-b");
+    let p1_msgs = p1["messages"].as_array().expect("msgs");
+    assert_eq!(p1_msgs.len(), 4);
+    assert!(p1_msgs.iter().all(|m| m["conversationId"] == "conv-b"));
     assert_eq!(p1["hasMore"], true);
     let cursor1 = p1["nextBeforeSeq"]
         .as_str()
@@ -466,8 +469,23 @@ fn chain_pass_prevents_double_charge_and_tool_blobs_and_paging_work() {
     let p2 = db
         .list_bot_chat_messages_page("bot-page-1", None, Some(cursor1), 4)
         .expect("page 2");
-    assert_eq!(p2["messages"].as_array().expect("msgs").len(), 2);
+    assert_eq!(p2["conversationId"], "conv-b");
+    let p2_msgs = p2["messages"].as_array().expect("msgs");
+    assert_eq!(p2_msgs.len(), 2);
+    assert!(p2_msgs.iter().all(|m| m["conversationId"] == "conv-b"));
     assert_eq!(p2["hasMore"], false);
+
+    let conv_a_page = db
+        .list_bot_chat_messages_page("bot-page-1", Some("conv-a"), None, 10)
+        .expect("explicit conv-a page");
+    assert_eq!(conv_a_page["conversationId"], "conv-a");
+    assert_eq!(
+        conv_a_page["messages"]
+            .as_array()
+            .expect("conv-a msgs")
+            .len(),
+        3
+    );
 
     let _ = fs::remove_dir_all(root);
 }
