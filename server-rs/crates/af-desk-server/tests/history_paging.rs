@@ -4,7 +4,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use af_desk_db::DeskDb;
+use af_desk_db::{BotMessagePhase, DeskDb};
 use af_desk_db::history_paging::TOOL_OUTPUT_STORED_MAX_BYTES;
 use af_desk_db::write::now_millis;
 use af_desk_server::bot_chat_runner::{
@@ -368,8 +368,12 @@ async fn room_and_bot_cursor_paging_tool_output_blobs_and_verified_backups_work(
         "p".repeat(20_000)
     );
     assert!(
-        db.update_bot_chat_message_content(assistant_mid, &big_secret_prose)
-            .is_err(),
+        db.update_bot_chat_message_content(
+            assistant_mid,
+            &big_secret_prose,
+            BotMessagePhase::Pass1
+        )
+        .is_err(),
         "check_secret_verdict must reject >16KiB secret prose rather than silently spilling it"
     );
     let big_tool_events = vec![json!({
@@ -379,7 +383,7 @@ async fn room_and_bot_cursor_paging_tool_output_blobs_and_verified_backups_work(
     db.update_bot_chat_message_content_with_phase_and_tool_events(
         assistant_mid,
         "Clean assistant summary intact",
-        "completed",
+        BotMessagePhase::Done,
         &big_tool_events,
     )
     .expect("update assistant with oversized tool event");

@@ -20,6 +20,7 @@ pub mod settings;
 pub mod skill_release;
 pub mod storage_maintenance;
 pub mod tool_schema;
+pub mod types;
 pub mod validation;
 pub mod write;
 pub mod write_bots;
@@ -34,6 +35,7 @@ pub use migrate::{DbError, DeskDb};
 pub use models::*;
 pub use projection::ProjectionReader;
 pub use read::DEFAULT_USAGE_PRICES_AS_OF;
+pub use types::BotMessagePhase;
 pub use write::CreateQaRequestOutcome;
 pub use write_usage::{
     RecordRateLimitWindowInput, RecordTurnUsageInput, SessionUsageAttribution,

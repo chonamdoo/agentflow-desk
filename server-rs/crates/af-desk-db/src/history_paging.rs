@@ -4,6 +4,7 @@ use serde_json::{Value, json};
 
 use crate::migrate::{DbError, DeskDb};
 use crate::rooms::map_room_message_row;
+use crate::types::BotMessagePhase;
 use crate::validation::truncate_utf8_bytes;
 use crate::write::{new_uuid, now_millis, sha256_lower_hex, with_write_tx};
 
@@ -292,7 +293,7 @@ impl DeskDb {
             let mut stmt = conn.prepare(
                 "SELECT p.page_seq,
                         m.message_id, m.conversation_id, m.bot_id, m.seq, m.role, m.content,
-                        m.content_revision, m.client_message_id, m.linked_run_id,
+                        m.content_revision, m.phase, m.client_message_id, m.linked_run_id,
                         m.linked_approval_id, m.linked_project_id, m.status_code,
                         m.reason_code, m.tool_events_json, m.created_at,
                         (SELECT b.blob_id FROM tool_output_blobs b
@@ -318,9 +319,12 @@ impl DeskDb {
                     params![canonical_bot_id, conv_filter, before_seq, fetch_limit],
                     |r| {
                         let page_seq: i64 = r.get(0)?;
-                        let tools_raw: Option<String> = r.get(14)?;
-                        let blob_id: Option<String> = r.get(16)?;
-                        let blob_truncated: Option<i64> = r.get(17)?;
+                        let phase_raw: String = r.get(8)?;
+                        let is_final = BotMessagePhase::parse(&phase_raw)
+                            .is_some_and(BotMessagePhase::is_final);
+                        let tools_raw: Option<String> = r.get(15)?;
+                        let blob_id: Option<String> = r.get(17)?;
+                        let blob_truncated: Option<i64> = r.get(18)?;
                         Ok((
                             page_seq,
                             json!({
@@ -332,14 +336,16 @@ impl DeskDb {
                                 "role": r.get::<_, String>(5)?,
                                 "content": r.get::<_, String>(6)?,
                                 "contentRevision": r.get::<_, i64>(7)?,
-                                "clientMessageId": r.get::<_, Option<String>>(8)?,
-                                "linkedRunId": r.get::<_, Option<String>>(9)?,
-                                "linkedApprovalId": r.get::<_, Option<String>>(10)?,
-                                "linkedProjectId": r.get::<_, Option<String>>(11)?,
-                                "statusCode": r.get::<_, Option<String>>(12)?,
-                                "reasonCode": r.get::<_, Option<String>>(13)?,
+                                "phase": phase_raw,
+                                "isFinal": is_final,
+                                "clientMessageId": r.get::<_, Option<String>>(9)?,
+                                "linkedRunId": r.get::<_, Option<String>>(10)?,
+                                "linkedApprovalId": r.get::<_, Option<String>>(11)?,
+                                "linkedProjectId": r.get::<_, Option<String>>(12)?,
+                                "statusCode": r.get::<_, Option<String>>(13)?,
+                                "reasonCode": r.get::<_, Option<String>>(14)?,
                                 "toolEvents": parse_json_or(tools_raw, json!([])),
-                                "createdAt": r.get::<_, i64>(15)?,
+                                "createdAt": r.get::<_, i64>(16)?,
                                 "toolOutputBlobId": blob_id,
                                 "truncated": blob_id.is_some() || blob_truncated.unwrap_or(0) != 0,
                             }),
@@ -360,10 +366,38 @@ impl DeskDb {
                 Value::Null
             };
             let messages: Vec<Value> = rows.into_iter().map(|(_, item)| item).collect();
+            let effective_conversation_id = conv_filter
+                .map(ToString::to_string)
+                .or_else(|| {
+                    messages
+                        .last()
+                        .and_then(|msg| msg.get("conversationId"))
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.trim().is_empty())
+                        .map(ToString::to_string)
+                })
+                .or_else(|| {
+                    conn.query_row(
+                        "SELECT conversation_id FROM bot_conversations
+                         WHERE bot_id = ?1
+                           AND NOT EXISTS (
+                               SELECT 1 FROM history_purge hp
+                               WHERE hp.kind = 'bot_conversation' AND hp.owner_id = bot_conversations.conversation_id
+                           )
+                         ORDER BY updated_at DESC, conversation_id DESC
+                         LIMIT 1",
+                        [&canonical_bot_id],
+                        |r| r.get::<_, String>(0),
+                    )
+                    .optional()
+                    .ok()
+                    .flatten()
+                })
+                .unwrap_or_else(|| format!("conv-{canonical_bot_id}"));
             Ok(json!({
                 "ok": true,
                 "botId": canonical_bot_id,
-                "conversationId": conv_filter,
+                "conversationId": effective_conversation_id,
                 "messages": messages,
                 "items": messages,
                 "hasMore": has_more,

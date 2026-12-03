@@ -218,6 +218,9 @@ impl ServerState {
                 }
                 let migrations_dir = config.migrations_dir.clone();
                 let opened = DeskDb::open(&db_path, migrations_dir.as_deref())?;
+                if config.legacy_upstream.is_none() {
+                    let _ = opened.reconcile_orphaned_bot_messages_on_boot()?;
+                }
                 (Some(Arc::new(opened)), Some(dir.clone()))
             }
             None => (None, None),

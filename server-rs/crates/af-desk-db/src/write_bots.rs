@@ -25,6 +25,7 @@ use crate::read_bots::{
 use crate::settings::{is_known_provider_id, is_provider_disabled, normalize_provider_id};
 use crate::skill_release::{SkillReleaseBinding, lookup_reserved_host_tool};
 use crate::tool_schema::{builtin_tool_input_schema, validate_args};
+use crate::types::BotMessagePhase;
 use crate::write::{append_event_on_conn, new_uuid, now_millis, sha256_lower_hex, with_write_tx};
 
 pub const GENESIS_EVENT_SHA256: &str =
@@ -912,12 +913,30 @@ fn load_policy_snapshot_on_conn(
     Ok((snapshot, policy_epoch, binding_generation))
 }
 
+const BOOT_RECONCILE_FAILURE_CONTENT: &str = "실행 실패 · 서버 재시작으로 중단됨";
+
+pub fn reconcile_open_bot_messages_on_conn(conn: &Connection) -> Result<usize, DbError> {
+    let changed = conn.execute(
+        "UPDATE bot_chat_messages
+         SET content = CASE phase WHEN 'pending' THEN ?1 ELSE content END,
+             phase = 'failed',
+             reason_code = 'orphaned_on_boot',
+             content_revision = content_revision + 1
+         WHERE role = 'assistant'
+           AND phase NOT IN ('done', 'failed')",
+        [BOOT_RECONCILE_FAILURE_CONTENT],
+    )?;
+    Ok(changed)
+}
+
 fn update_bot_chat_message_on_conn(
     conn: &Connection,
     message_id: &str,
     content: &str,
+    phase: BotMessagePhase,
+    reason_code: Option<&str>,
     tool_events_json: Option<&str>,
-) -> Result<(String, String, i64), DbError> {
+) -> Result<(String, String, i64, BotMessagePhase), DbError> {
     check_secret_verdict(inspect_chat_markdown_for_persistence(content))?;
     let conv_id: String = conn
         .query_row(
@@ -962,21 +981,42 @@ fn update_bot_chat_message_on_conn(
         }
         None => None,
     };
-    conn.query_row(
-        "UPDATE bot_chat_messages
-         SET content = ?2,
-             tool_events_json = COALESCE(?3, tool_events_json),
-             content_revision = content_revision + 1
-         WHERE message_id = ?1 AND role = 'assistant'
-         RETURNING bot_id, conversation_id, content_revision",
-        params![message_id, content, spilled_tools_json.as_deref()],
-        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-    )
-    .optional()?
-    .ok_or_else(|| DbError::NotFound {
-        code: "bot_chat_message_not_found",
-        message: "Assistant message not found".to_string(),
-    })
+    let target_rank = i64::from(phase.rank());
+    let updated: Option<(String, String, i64, String)> = conn
+        .query_row(
+            "UPDATE bot_chat_messages
+             SET content = ?2,
+                 tool_events_json = COALESCE(?3, tool_events_json),
+                 phase = ?4,
+                 reason_code = COALESCE(?5, reason_code),
+                 content_revision = content_revision + 1
+             WHERE message_id = ?1
+               AND role = 'assistant'
+               AND phase NOT IN ('done', 'failed')
+               AND (CASE phase WHEN 'pending' THEN 0 WHEN 'pass1' THEN 1 ELSE 2 END) <= ?6
+             RETURNING bot_id, conversation_id, content_revision, phase",
+            params![
+                message_id,
+                content,
+                spilled_tools_json.as_deref(),
+                phase.as_str(),
+                reason_code,
+                target_rank
+            ],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .optional()?;
+    let Some((bot_id, conversation_id, content_revision, saved_phase_raw)) = updated else {
+        return Err(DbError::Conflict {
+            code: "bot_message_phase_conflict",
+            message: format!(
+                "Cannot transition bot message {message_id} to phase {}",
+                phase.as_str()
+            ),
+        });
+    };
+    let saved_phase = BotMessagePhase::parse(&saved_phase_raw).unwrap_or(phase);
+    Ok((bot_id, conversation_id, content_revision, saved_phase))
 }
 
 fn invalid_subagent_config(message: impl Into<String>) -> DbError {
@@ -3268,35 +3308,52 @@ impl DeskDb {
                                 message: format!("Conversation {stored_conv} is queued for purge"),
                             });
                         }
-                        let stored_reply: Option<(String, i64, String, Option<String>)> = tx
+                        let stored_reply: Option<(String, i64, String, Option<String>, String)> = tx
                             .query_row(
-                                "SELECT message_id, seq, content, tool_events_json FROM bot_chat_messages \
+                                "SELECT message_id, seq, content, tool_events_json, phase FROM bot_chat_messages \
                                  WHERE conversation_id = ?1 AND seq > ?2 AND role = 'assistant' \
                                  ORDER BY seq ASC LIMIT 1",
                                 params![stored_conv, user_seq],
-                                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
                             )
                             .optional()?;
-                        let (reply_id, reply_seq, reply_content, tool_events) = match stored_reply {
-                            Some((id, seq, content, ev_raw)) => {
+                        let (reply_id, reply_seq, reply_content, tool_events, reply_phase) = match stored_reply {
+                            Some((id, seq, content, ev_raw, phase_raw)) => {
                                 let evs = ev_raw
                                     .as_deref()
                                     .and_then(|s| serde_json::from_str::<Vec<Value>>(s).ok())
                                     .unwrap_or_default();
-                                (id, seq, content, evs)
+                                let phase = BotMessagePhase::parse(&phase_raw)
+                                    .unwrap_or(BotMessagePhase::Done);
+                                (id, seq, content, evs, phase)
                             }
-                            None => (format!("{mid}-reply"), user_seq + 1, String::new(), Vec::new()),
+                            None => (
+                                format!("{mid}-reply"),
+                                user_seq + 1,
+                                String::new(),
+                                Vec::new(),
+                                BotMessagePhase::Done,
+                            ),
                         };
                         return Ok(json!({
                             "ok": true,
                             "conversationId": stored_conv,
                             "duplicate": true,
-                            "userMessage": { "messageId": mid, "role": "user", "content": stored_content, "seq": user_seq },
+                            "userMessage": {
+                                "messageId": mid,
+                                "role": "user",
+                                "content": stored_content,
+                                "seq": user_seq,
+                                "phase": BotMessagePhase::Done.as_str(),
+                                "isFinal": BotMessagePhase::Done.is_final()
+                            },
                             "assistantMessage": {
                                 "messageId": reply_id,
                                 "role": "assistant",
                                 "content": reply_content,
                                 "seq": reply_seq,
+                                "phase": reply_phase.as_str(),
+                                "isFinal": reply_phase.is_final(),
                                 "toolEvents": tool_events
                             },
                             "toolEvents": tool_events,
@@ -3325,35 +3382,68 @@ impl DeskDb {
                 let user_mid = new_uuid();
                 let assistant_mid = new_uuid();
                 tx.execute(
-                    "INSERT INTO bot_chat_messages (message_id, conversation_id, bot_id, seq, role, content, client_message_id, created_at) \
-                     VALUES (?1, ?2, ?3, ?4, 'user', ?5, ?6, ?7)",
-                    params![user_mid, conv_id, bid, next_seq, content, client_msg_id, now],
+                    "INSERT INTO bot_chat_messages (message_id, conversation_id, bot_id, seq, role, content, client_message_id, phase, created_at) \
+                     VALUES (?1, ?2, ?3, ?4, 'user', ?5, ?6, ?7, ?8)",
+                    params![
+                        user_mid,
+                        conv_id,
+                        bid,
+                        next_seq,
+                        content,
+                        client_msg_id,
+                        BotMessagePhase::Done.as_str(),
+                        now
+                    ],
                 )?;
                 let reply = initial_assistant_content.map_or_else(
                     || format!("Queued for bot {bid}: {content}"),
                     str::to_owned,
                 );
                 tx.execute(
-                    "INSERT INTO bot_chat_messages (message_id, conversation_id, bot_id, seq, role, content, tool_events_json, created_at) \
-                     VALUES (?1, ?2, ?3, ?4, 'assistant', ?5, ?6, ?7)",
-                    params![assistant_mid, conv_id, bid, next_seq + 1, reply, initial_tool_events_json, now],
+                    "INSERT INTO bot_chat_messages (message_id, conversation_id, bot_id, seq, role, content, tool_events_json, phase, created_at) \
+                     VALUES (?1, ?2, ?3, ?4, 'assistant', ?5, ?6, ?7, ?8)",
+                    params![
+                        assistant_mid,
+                        conv_id,
+                        bid,
+                        next_seq + 1,
+                        reply,
+                        initial_tool_events_json,
+                        BotMessagePhase::Pending.as_str(),
+                        now
+                    ],
                 )?;
                 append_event_on_conn(
                     tx,
                     None,
                     "bot.chat.message",
-                    &json!({ "botId": bid, "conversationId": conv_id, "messageId": user_mid }),
+                    &json!({
+                        "botId": bid,
+                        "conversationId": conv_id,
+                        "messageId": user_mid,
+                        "phase": BotMessagePhase::Done.as_str(),
+                        "isFinal": BotMessagePhase::Done.is_final()
+                    }),
                 )?;
                 Ok(json!({
                     "ok": true,
                     "conversationId": conv_id,
                     "duplicate": false,
-                    "userMessage": { "messageId": user_mid, "role": "user", "content": content, "seq": next_seq },
+                    "userMessage": {
+                        "messageId": user_mid,
+                        "role": "user",
+                        "content": content,
+                        "seq": next_seq,
+                        "phase": BotMessagePhase::Done.as_str(),
+                        "isFinal": BotMessagePhase::Done.is_final()
+                    },
                     "assistantMessage": {
                         "messageId": assistant_mid,
                         "role": "assistant",
                         "content": reply,
                         "seq": next_seq + 1,
+                        "phase": BotMessagePhase::Pending.as_str(),
+                        "isFinal": BotMessagePhase::Pending.is_final(),
                         "toolEvents": initial_tool_events
                     },
                     "pendingApprovals": [],
@@ -3367,9 +3457,11 @@ impl DeskDb {
         &self,
         message_id: &str,
         content: &str,
+        phase: BotMessagePhase,
     ) -> Result<(), DbError> {
         self.with_conn(|conn| {
-            update_bot_chat_message_on_conn(conn, message_id, content, None).map(|_| ())
+            update_bot_chat_message_on_conn(conn, message_id, content, phase, None, None)
+                .map(|_| ())
         })
     }
 
@@ -3377,12 +3469,13 @@ impl DeskDb {
         &self,
         message_id: &str,
         content: &str,
-        phase: &str,
+        phase: BotMessagePhase,
     ) -> Result<(), DbError> {
-        self.update_bot_chat_message_content_with_phase_and_tool_events(
+        self.update_bot_chat_message_with_phase_reason_and_tool_events(
             message_id,
             content,
             phase,
+            None,
             &[],
         )
     }
@@ -3391,7 +3484,24 @@ impl DeskDb {
         &self,
         message_id: &str,
         content: &str,
-        phase: &str,
+        phase: BotMessagePhase,
+        tool_events: &[Value],
+    ) -> Result<(), DbError> {
+        self.update_bot_chat_message_with_phase_reason_and_tool_events(
+            message_id,
+            content,
+            phase,
+            None,
+            tool_events,
+        )
+    }
+
+    pub fn update_bot_chat_message_with_phase_reason_and_tool_events(
+        &self,
+        message_id: &str,
+        content: &str,
+        phase: BotMessagePhase,
+        reason_code: Option<&str>,
         tool_events: &[Value],
     ) -> Result<(), DbError> {
         let tool_events_json = (!tool_events.is_empty())
@@ -3399,15 +3509,18 @@ impl DeskDb {
             .transpose()?;
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
-                if phase != "failed" {
+                if phase != BotMessagePhase::Failed {
                     ensure_not_estopped_on_conn(tx)?;
                 }
-                let (bot_id, conversation_id, content_revision) = update_bot_chat_message_on_conn(
-                    tx,
-                    message_id,
-                    content,
-                    tool_events_json.as_deref(),
-                )?;
+                let (bot_id, conversation_id, content_revision, saved_phase) =
+                    update_bot_chat_message_on_conn(
+                        tx,
+                        message_id,
+                        content,
+                        phase,
+                        reason_code,
+                        tool_events_json.as_deref(),
+                    )?;
                 append_event_on_conn(
                     tx,
                     None,
@@ -3416,7 +3529,8 @@ impl DeskDb {
                         "botId": bot_id,
                         "conversationId": conversation_id,
                         "messageId": message_id,
-                        "phase": phase,
+                        "phase": saved_phase.as_str(),
+                        "isFinal": saved_phase.is_final(),
                         "contentRevision": content_revision,
                         "toolEvents": tool_events,
                     }),
@@ -3424,6 +3538,55 @@ impl DeskDb {
                 Ok(())
             })
         })
+    }
+
+    pub fn abandon_open_bot_message(
+        &self,
+        message_id: &str,
+        fallback_content: &str,
+    ) -> Result<bool, DbError> {
+        check_secret_verdict(inspect_chat_markdown_for_persistence(fallback_content))?;
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                let updated: Option<(String, String, i64)> = tx
+                    .query_row(
+                        "UPDATE bot_chat_messages
+                         SET content = CASE phase WHEN 'pending' THEN ?2 ELSE content END,
+                             phase = 'failed',
+                             reason_code = COALESCE(reason_code, 'abandoned'),
+                             content_revision = content_revision + 1
+                         WHERE message_id = ?1
+                           AND role = 'assistant'
+                           AND phase NOT IN ('done', 'failed')
+                         RETURNING bot_id, conversation_id, content_revision",
+                        params![message_id, fallback_content],
+                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                    )
+                    .optional()?;
+                let Some((bot_id, conversation_id, content_revision)) = updated else {
+                    return Ok(false);
+                };
+                append_event_on_conn(
+                    tx,
+                    None,
+                    "bot.chat.message",
+                    &json!({
+                        "botId": bot_id,
+                        "conversationId": conversation_id,
+                        "messageId": message_id,
+                        "phase": BotMessagePhase::Failed.as_str(),
+                        "isFinal": BotMessagePhase::Failed.is_final(),
+                        "contentRevision": content_revision,
+                        "toolEvents": [],
+                    }),
+                )?;
+                Ok(true)
+            })
+        })
+    }
+
+    pub fn reconcile_orphaned_bot_messages_on_boot(&self) -> Result<usize, DbError> {
+        self.with_conn(|conn| with_write_tx(conn, reconcile_open_bot_messages_on_conn))
     }
 
     pub fn upsert_bot_page(&self, bot_id: &str, body: &Value) -> Result<Value, DbError> {
@@ -6709,35 +6872,52 @@ impl DeskDb {
             let Some((mid, stored_conv, user_seq, stored_content)) = dup else {
                 return Ok(None);
             };
-            let stored_reply: Option<(String, i64, String, Option<String>)> = conn
+            let stored_reply: Option<(String, i64, String, Option<String>, String)> = conn
                 .query_row(
-                    "SELECT message_id, seq, content, tool_events_json FROM bot_chat_messages \
+                    "SELECT message_id, seq, content, tool_events_json, phase FROM bot_chat_messages \
                      WHERE conversation_id = ?1 AND seq > ?2 AND role = 'assistant' \
                      ORDER BY seq ASC LIMIT 1",
                     params![stored_conv, user_seq],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
                 )
                 .optional()?;
-            let (reply_id, reply_seq, reply_content, tool_events) = match stored_reply {
-                Some((id, seq, content, ev_raw)) => {
+            let (reply_id, reply_seq, reply_content, tool_events, reply_phase) = match stored_reply {
+                Some((id, seq, content, ev_raw, phase_raw)) => {
                     let evs = ev_raw
                         .as_deref()
                         .and_then(|s| serde_json::from_str::<Vec<Value>>(s).ok())
                         .unwrap_or_default();
-                    (id, seq, content, evs)
+                    let phase =
+                        BotMessagePhase::parse(&phase_raw).unwrap_or(BotMessagePhase::Done);
+                    (id, seq, content, evs, phase)
                 }
-                None => (format!("{mid}-reply"), user_seq + 1, String::new(), Vec::new()),
+                None => (
+                    format!("{mid}-reply"),
+                    user_seq + 1,
+                    String::new(),
+                    Vec::new(),
+                    BotMessagePhase::Done,
+                ),
             };
             Ok(Some(json!({
                 "ok": true,
                 "conversationId": stored_conv,
                 "duplicate": true,
-                "userMessage": { "messageId": mid, "role": "user", "content": stored_content, "seq": user_seq },
+                "userMessage": {
+                    "messageId": mid,
+                    "role": "user",
+                    "content": stored_content,
+                    "seq": user_seq,
+                    "phase": BotMessagePhase::Done.as_str(),
+                    "isFinal": BotMessagePhase::Done.is_final()
+                },
                 "assistantMessage": {
                     "messageId": reply_id,
                     "role": "assistant",
                     "content": reply_content,
                     "seq": reply_seq,
+                    "phase": reply_phase.as_str(),
+                    "isFinal": reply_phase.is_final(),
                     "toolEvents": tool_events
                 },
                 "pendingApprovals": []
@@ -6805,35 +6985,52 @@ impl DeskDb {
                                 message: format!("Conversation {stored_conv} is queued for purge"),
                             });
                         }
-                        let stored_reply: Option<(String, i64, String, Option<String>)> = tx
+                        let stored_reply: Option<(String, i64, String, Option<String>, String)> = tx
                             .query_row(
-                                "SELECT message_id, seq, content, tool_events_json FROM bot_chat_messages \
+                                "SELECT message_id, seq, content, tool_events_json, phase FROM bot_chat_messages \
                                  WHERE conversation_id = ?1 AND seq > ?2 AND role = 'assistant' \
                                  ORDER BY seq ASC LIMIT 1",
                                 params![stored_conv, user_seq],
-                                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
                             )
                             .optional()?;
-                        let (reply_id, reply_seq, reply_content, stored_evs) = match stored_reply {
-                            Some((id, seq, content, ev_raw)) => {
+                        let (reply_id, reply_seq, reply_content, stored_evs, reply_phase) = match stored_reply {
+                            Some((id, seq, content, ev_raw, phase_raw)) => {
                                 let evs = ev_raw
                                     .as_deref()
                                     .and_then(|s| serde_json::from_str::<Vec<Value>>(s).ok())
                                     .unwrap_or_default();
-                                (id, seq, content, evs)
+                                let phase = BotMessagePhase::parse(&phase_raw)
+                                    .unwrap_or(BotMessagePhase::Done);
+                                (id, seq, content, evs, phase)
                             }
-                            None => (format!("{mid}-reply"), user_seq + 1, String::new(), Vec::new()),
+                            None => (
+                                format!("{mid}-reply"),
+                                user_seq + 1,
+                                String::new(),
+                                Vec::new(),
+                                BotMessagePhase::Done,
+                            ),
                         };
                         return Ok(json!({
                             "ok": true,
                             "conversationId": stored_conv,
                             "duplicate": true,
-                            "userMessage": { "messageId": mid, "role": "user", "content": stored_content, "seq": user_seq },
+                            "userMessage": {
+                                "messageId": mid,
+                                "role": "user",
+                                "content": stored_content,
+                                "seq": user_seq,
+                                "phase": BotMessagePhase::Done.as_str(),
+                                "isFinal": BotMessagePhase::Done.is_final()
+                            },
                             "assistantMessage": {
                                 "messageId": reply_id,
                                 "role": "assistant",
                                 "content": reply_content,
                                 "seq": reply_seq,
+                                "phase": reply_phase.as_str(),
+                                "isFinal": reply_phase.is_final(),
                                 "toolEvents": stored_evs
                             },
                             "toolEvents": stored_evs,
@@ -6855,31 +7052,64 @@ impl DeskDb {
                 let user_mid = new_uuid();
                 let assistant_mid = new_uuid();
                 tx.execute(
-                    "INSERT INTO bot_chat_messages (message_id, conversation_id, bot_id, seq, role, content, client_message_id, created_at) \
-                     VALUES (?1, ?2, ?3, ?4, 'user', ?5, ?6, ?7)",
-                    params![user_mid, conversation_id, bid, next_seq, user_content, client_message_id, now],
+                    "INSERT INTO bot_chat_messages (message_id, conversation_id, bot_id, seq, role, content, client_message_id, phase, created_at) \
+                     VALUES (?1, ?2, ?3, ?4, 'user', ?5, ?6, ?7, ?8)",
+                    params![
+                        user_mid,
+                        conversation_id,
+                        bid,
+                        next_seq,
+                        user_content,
+                        client_message_id,
+                        BotMessagePhase::Done.as_str(),
+                        now
+                    ],
                 )?;
                 tx.execute(
-                    "INSERT INTO bot_chat_messages (message_id, conversation_id, bot_id, seq, role, content, tool_events_json, created_at) \
-                     VALUES (?1, ?2, ?3, ?4, 'assistant', ?5, ?6, ?7)",
-                    params![assistant_mid, conversation_id, bid, next_seq + 1, assistant_content, tool_events_json, now],
+                    "INSERT INTO bot_chat_messages (message_id, conversation_id, bot_id, seq, role, content, tool_events_json, phase, created_at) \
+                     VALUES (?1, ?2, ?3, ?4, 'assistant', ?5, ?6, ?7, ?8)",
+                    params![
+                        assistant_mid,
+                        conversation_id,
+                        bid,
+                        next_seq + 1,
+                        assistant_content,
+                        tool_events_json,
+                        BotMessagePhase::Done.as_str(),
+                        now
+                    ],
                 )?;
                 append_event_on_conn(
                     tx,
                     None,
                     "bot.chat.message",
-                    &json!({ "botId": bid, "conversationId": conversation_id, "messageId": user_mid }),
+                    &json!({
+                        "botId": bid,
+                        "conversationId": conversation_id,
+                        "messageId": user_mid,
+                        "phase": BotMessagePhase::Done.as_str(),
+                        "isFinal": BotMessagePhase::Done.is_final()
+                    }),
                 )?;
                 Ok(json!({
                     "ok": true,
                     "conversationId": conversation_id,
                     "duplicate": false,
-                    "userMessage": { "messageId": user_mid, "role": "user", "content": user_content, "seq": next_seq },
+                    "userMessage": {
+                        "messageId": user_mid,
+                        "role": "user",
+                        "content": user_content,
+                        "seq": next_seq,
+                        "phase": BotMessagePhase::Done.as_str(),
+                        "isFinal": BotMessagePhase::Done.is_final()
+                    },
                     "assistantMessage": {
                         "messageId": assistant_mid,
                         "role": "assistant",
                         "content": assistant_content,
                         "seq": next_seq + 1,
+                        "phase": BotMessagePhase::Done.as_str(),
+                        "isFinal": BotMessagePhase::Done.is_final(),
                         "toolEvents": tool_events
                     },
                     "toolEvents": tool_events,
@@ -7074,7 +7304,7 @@ mod bot_name_dedup_tests {
 
     use serde_json::json;
 
-    use crate::DeskDb;
+    use crate::{BotMessagePhase, DeskDb};
 
     fn open_temp_db() -> (PathBuf, DeskDb) {
         let dir = std::env::temp_dir().join(format!("af-bot-dedup-{}", uuid::Uuid::new_v4()));
@@ -7206,7 +7436,7 @@ mod bot_name_dedup_tests {
         db.update_bot_chat_message_content_with_phase_and_tool_events(
             &assistant_mid,
             "검색을 마쳤습니다.",
-            "done",
+            BotMessagePhase::Pass2,
             &tool_events,
         )
         .expect("persist tool events");
@@ -7214,7 +7444,7 @@ mod bot_name_dedup_tests {
         db.update_bot_chat_message_content_with_phase(
             &assistant_mid,
             "검색을 마쳤습니다. (최종)",
-            "done",
+            BotMessagePhase::Done,
         )
         .expect("empty follow-up phase preserves existing tool events");
 

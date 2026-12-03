@@ -2698,6 +2698,7 @@ async fn handle_bot_subroute(
                     {
                         pin_saved_attachments(ctx.db, conv_id, &saved_attachments).await;
                     }
+                    sync_db_events_and_notify(ctx.db, ctx.realtime).await;
                     spawn_bot_chat_turn(
                         BotChatRuntime {
                             db: ctx.db.clone(),

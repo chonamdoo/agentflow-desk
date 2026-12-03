@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 use crate::migrate::{DbError, DeskDb};
 use crate::projection::ProjectionReader;
 use crate::settings::{is_provider_disabled, normalize_provider_id, read_disabled_providers};
+use crate::types::BotMessagePhase;
 use crate::write::{now_millis, sha256_lower_hex};
 use crate::write_bots::{
     GENESIS_EVENT_SHA256, MAX_BOT_RUN_EVENT_PAYLOAD_BYTES, compute_bot_run_event_sha256,
@@ -1112,7 +1113,7 @@ impl DeskDb {
             let mut stmt = conn.prepare(
                 "SELECT message_id, conversation_id, bot_id, seq, role, content, client_message_id, \
                  linked_run_id, linked_approval_id, linked_project_id, status_code, reason_code, \
-                 tool_events_json, created_at, content_revision \
+                 tool_events_json, created_at, content_revision, phase \
                  FROM (
                      SELECT * FROM bot_chat_messages
                      WHERE bot_id = ?1 AND (?2 IS NULL OR conversation_id = ?2)
@@ -1123,6 +1124,9 @@ impl DeskDb {
             let rows = stmt
                 .query_map(params![bot_id, cid.as_deref()], |r| {
                     let tools_raw: Option<String> = r.get(12)?;
+                    let phase_raw: String = r.get(15)?;
+                    let is_final = BotMessagePhase::parse(&phase_raw)
+                        .is_some_and(BotMessagePhase::is_final);
                     Ok(json!({
                         "messageId": r.get::<_, String>(0)?,
                         "conversationId": r.get::<_, String>(1)?,
@@ -1138,7 +1142,9 @@ impl DeskDb {
                         "reasonCode": r.get::<_, Option<String>>(11)?,
                         "toolEvents": parse_json_or(tools_raw, json!([])),
                         "createdAt": r.get::<_, i64>(13)?,
-                        "contentRevision": r.get::<_, i64>(14)?
+                        "contentRevision": r.get::<_, i64>(14)?,
+                        "phase": phase_raw,
+                        "isFinal": is_final
                     }))
                 })?
                 .collect::<Result<Vec<_>, _>>()?;

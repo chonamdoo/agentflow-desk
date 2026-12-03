@@ -3,7 +3,7 @@
 use std::fs;
 use std::path::PathBuf;
 
-use af_desk_db::DeskDb;
+use af_desk_db::{BotMessagePhase, DeskDb};
 use af_desk_db::history_paging::{
     ChainPassReserveOutcome, TOOL_OUTPUT_PREVIEW_MAX_BYTES, TOOL_OUTPUT_STORED_MAX_BYTES,
     parse_decimal_cursor, parse_history_page_limit,
@@ -775,8 +775,8 @@ fn list_prior_bot_chat_messages_enforces_dc1_filter_and_revisions_emitted_consis
             [],
         )?;
         conn.execute(
-            "INSERT INTO bot_chat_messages (message_id, conversation_id, bot_id, seq, role, content, created_at)
-             VALUES ('m-normal-4', 'conv-dc1', 'bot-dc1-rev', 4, 'assistant', 'Normal assistant reply', 1004)",
+            "INSERT INTO bot_chat_messages (message_id, conversation_id, bot_id, seq, role, content, phase, created_at)
+             VALUES ('m-normal-4', 'conv-dc1', 'bot-dc1-rev', 4, 'assistant', 'Normal assistant reply', 'pending', 1004)",
             [],
         )?;
         Ok(())
@@ -792,14 +792,14 @@ fn list_prior_bot_chat_messages_enforces_dc1_filter_and_revisions_emitted_consis
     db.update_bot_chat_message_content_with_phase_and_tool_events(
         "m-normal-4",
         "Updated reply v1",
-        "streaming",
+        BotMessagePhase::Pass1,
         &[],
     )
     .expect("update v1");
     db.update_bot_chat_message_content_with_phase_and_tool_events(
         "m-normal-4",
         "Updated reply v2",
-        "completed",
+        BotMessagePhase::Done,
         &[],
     )
     .expect("update v2");

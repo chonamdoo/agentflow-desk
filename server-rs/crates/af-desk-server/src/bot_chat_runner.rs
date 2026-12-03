@@ -12,8 +12,9 @@ use af_desk_db::read_bots::{
 };
 use af_desk_db::write_sessions::ChatTurnModel;
 use af_desk_db::{
-    DbError, DeskDb, RateLimitWindowRecord, is_provider_disabled, normalize_provider_id,
-    read_disabled_providers, resolve_enabled_provider, truncate_preview_ellipsis,
+    BotMessagePhase, DbError, DeskDb, RateLimitWindowRecord, is_provider_disabled,
+    normalize_provider_id, read_disabled_providers, resolve_enabled_provider,
+    truncate_preview_ellipsis,
 };
 use af_redact::{
     SecretVerdict, inspect_chat_markdown_for_persistence, redact_sensitive_text_untruncated,
@@ -49,6 +50,15 @@ use crate::session_runner::{
     push_activity_event, resolve_agy_env_for_session,
 };
 use crate::turn_files::FileEvidence;
+
+#[path = "turn_order.rs"]
+pub mod turn_order;
+
+use self::turn_order::{
+    TurnEnqueueMeta, TurnOrderRegistry, TurnTicket, shared_turn_order_registry,
+};
+
+const TERMINAL_FAILURE_PERSIST_MAX_ATTEMPTS: usize = 3;
 
 /// Default maximum number of concurrent bot CLI executions allowed across the server.
 pub const DEFAULT_MAX_CONCURRENT_BOT_TURNS: usize = 4;
@@ -783,8 +793,7 @@ struct BotTurnModelOverride {
     effort: Option<String>,
 }
 
-#[derive(Clone)]
-pub(crate) struct BotChatTurn {
+pub struct BotChatTurn {
     pub(crate) model_selection: Option<ChatTurnModel>,
     pub(crate) effort_override: Option<String>,
     pub(crate) attachment_context: Option<String>,
@@ -797,6 +806,7 @@ pub(crate) struct BotChatTurn {
     estop_epoch: i64,
     trace: InvocationTrace,
     origin: BotChatOrigin,
+    ticket: Option<TurnTicket>,
 }
 
 impl BotChatTurn {
@@ -814,6 +824,28 @@ impl BotChatTurn {
             BotChatOrigin::Session { turn_id, .. } => turn_id,
         }
     }
+
+    pub fn ticket(&self) -> Option<&TurnTicket> {
+        self.ticket.as_ref()
+    }
+
+    fn clone_for_subagent(&self) -> Self {
+        Self {
+            model_selection: self.model_selection.clone(),
+            effort_override: self.effort_override.clone(),
+            attachment_context: self.attachment_context.clone(),
+            direct_cwd: self.direct_cwd.clone(),
+            bot: self.bot.clone(),
+            conversation_id: self.conversation_id.clone(),
+            message_id: self.message_id.clone(),
+            user_seq: self.user_seq,
+            prompt: self.prompt.clone(),
+            estop_epoch: self.estop_epoch,
+            trace: self.trace.clone(),
+            origin: self.origin.clone(),
+            ticket: None,
+        }
+    }
 }
 
 pub(crate) fn prepare_bot_chat_turn(
@@ -822,6 +854,16 @@ pub(crate) fn prepare_bot_chat_turn(
     body: &Value,
     origin: BotChatOrigin,
 ) -> Result<(Value, Option<BotChatTurn>), DbError> {
+    prepare_bot_chat_turn_with_registry(db, bot_id, body, origin, shared_turn_order_registry())
+}
+
+pub(crate) fn prepare_bot_chat_turn_with_registry(
+    db: &DeskDb,
+    bot_id: &str,
+    body: &Value,
+    origin: BotChatOrigin,
+    registry: Arc<TurnOrderRegistry>,
+) -> Result<(Value, Option<BotChatTurn>), DbError> {
     let bot = db.get_bot(bot_id)?;
     let (_, _, estop_epoch) = db.get_estop_state()?;
     let placeholder = if bot["executionMode"] == REWRITE_AND_EXECUTE {
@@ -829,10 +871,31 @@ pub(crate) fn prepare_bot_chat_turn(
     } else {
         SINGLE_PASS_PENDING
     };
-    let result = db.upsert_bot_chat_turn_with_initial_content(bot_id, body, Some(placeholder))?;
-    if result["duplicate"] == true {
+    let (result, ticket) = registry.enqueue_with_commit(|| {
+        let result =
+            db.upsert_bot_chat_turn_with_initial_content(bot_id, body, Some(placeholder))?;
+        if result["duplicate"] == true {
+            return Ok::<_, DbError>((result, None));
+        }
+        let meta = TurnEnqueueMeta {
+            conversation_id: result["conversationId"]
+                .as_str()
+                .expect("stored conversation id")
+                .to_owned(),
+            user_seq: result["userMessage"]["seq"]
+                .as_i64()
+                .expect("stored message sequence"),
+            assistant_message_id: result["assistantMessage"]["messageId"]
+                .as_str()
+                .expect("stored message id")
+                .to_owned(),
+            db: db.clone(),
+        };
+        Ok((result, Some(meta)))
+    })?;
+    let Some(ticket) = ticket else {
         return Ok((result, None));
-    }
+    };
     let trace = match &origin {
         BotChatOrigin::Direct => InvocationTrace::root(),
         BotChatOrigin::Session {
@@ -871,6 +934,7 @@ pub(crate) fn prepare_bot_chat_turn(
         estop_epoch,
         trace,
         origin,
+        ticket: Some(ticket),
     };
     Ok((result, Some(turn)))
 }
@@ -888,7 +952,7 @@ pub(crate) fn bot_db_error(err: DbError) -> CliTurnError {
 async fn publish_phase_with_tool_events(
     runtime: &BotChatRuntime,
     turn: &BotChatTurn,
-    phase: &'static str,
+    phase: BotMessagePhase,
     content: String,
     tool_events: Vec<Value>,
 ) -> Result<(), CliTurnError> {
@@ -910,7 +974,7 @@ async fn publish_phase_with_tool_events(
 async fn publish_phase(
     runtime: &BotChatRuntime,
     turn: &BotChatTurn,
-    phase: &'static str,
+    phase: BotMessagePhase,
     content: String,
 ) -> Result<(), CliTurnError> {
     publish_phase_with_tool_events(runtime, turn, phase, content, Vec::new()).await
@@ -3905,7 +3969,7 @@ async fn run_subagent_fanout_and_synthesis(
     for (idx, task_call) in req.tasks.into_iter().enumerate() {
         let sem = Arc::clone(&sem);
         let rt = runtime.clone();
-        let turn_owned = turn.clone();
+        let turn_owned = turn.clone_for_subagent();
         let pool_owned = pool.clone();
         let base_instructions = primary_cli.instructions.clone();
         let skill_events = primary_cli.skill_events.clone();
@@ -4223,7 +4287,13 @@ async fn run_bot_passes(
         return direct_pass_answer(&first_out, &pool.slots, tool_events, &display_name);
     }
 
-    publish_phase(runtime, turn, "pass1", PASS1_PENDING.to_string()).await?;
+    publish_phase(
+        runtime,
+        turn,
+        BotMessagePhase::Pass1,
+        PASS1_PENDING.to_string(),
+    )
+    .await?;
     let pass1_label = bot_progress_label(&display_name, "pass1");
     emit_bot_progress(
         runtime,
@@ -4266,7 +4336,13 @@ async fn run_bot_passes(
     let (rewritten, analysis) = prepare_rewrite(&pass1_out.text);
     *pass1 = Some(analysis);
     let analysis = pass1.as_deref().expect("completed rewrite");
-    publish_phase(runtime, turn, "pass2", combine_passes(analysis, "실행 중…")).await?;
+    publish_phase(
+        runtime,
+        turn,
+        BotMessagePhase::Pass2,
+        combine_passes(analysis, "실행 중…"),
+    )
+    .await?;
     let pass2_label = bot_progress_label(&display_name, "pass2");
     emit_bot_progress(
         runtime,
@@ -4384,21 +4460,117 @@ async fn acquire_bot_turn_permit(
     }
 }
 
+async fn wait_for_turn_order(
+    runtime: &BotChatRuntime,
+    turn: &BotChatTurn,
+    cancel: Option<&mut oneshot::Receiver<()>>,
+) -> Result<(), CliTurnError> {
+    let Some(ticket) = turn.ticket.as_ref() else {
+        return Ok(());
+    };
+    let cancelled = async {
+        if let Some(receiver) = cancel {
+            let _ = receiver.await;
+        } else {
+            pending::<()>().await;
+        }
+    };
+    tokio::select! {
+        biased;
+        _ = cancelled => Err(CliTurnError::new("turn_cancelled", "봇 실행이 취소되었습니다.")),
+        error = wait_for_bot_stop(runtime, turn) => Err(error),
+        _ = ticket.wait_until_head() => Ok(()),
+    }
+}
+
+async fn persist_terminal_failure_with_retries(
+    runtime: &BotChatRuntime,
+    turn: &BotChatTurn,
+    initial_content: String,
+    tool_events: Vec<Value>,
+) -> bool {
+    let mut content = initial_content;
+    let mut used_safe_fallback = false;
+    let mut attempt = 0usize;
+    loop {
+        match publish_phase_with_tool_events(
+            runtime,
+            turn,
+            BotMessagePhase::Failed,
+            content.clone(),
+            tool_events.clone(),
+        )
+        .await
+        {
+            Ok(()) => return true,
+            Err(error)
+                if !used_safe_fallback
+                    && matches!(
+                        error.code,
+                        "secret_detected" | "secret_inspection_indeterminate"
+                    ) =>
+            {
+                used_safe_fallback = true;
+                content = "실행 실패 · 결과를 안전하게 저장할 수 없습니다.".to_string();
+            }
+            Err(error)
+                if matches!(
+                    error.code,
+                    "bot_message_phase_conflict"
+                        | "bot_chat_message_not_found"
+                        | "conversation_not_found"
+                ) =>
+            {
+                return true;
+            }
+            Err(error) => {
+                attempt += 1;
+                if attempt < TERMINAL_FAILURE_PERSIST_MAX_ATTEMPTS {
+                    tokio::time::sleep(Duration::from_millis(25 * attempt as u64)).await;
+                } else {
+                    eprintln!("Failed to record bot chat failure: {}", error.code);
+                    return false;
+                }
+            }
+        }
+    }
+}
+
 pub(crate) async fn execute_bot_turn_with_semaphore(
     runtime: &BotChatRuntime,
     turn: &BotChatTurn,
     mut cancel: Option<&mut oneshot::Receiver<()>>,
     semaphore: Arc<Semaphore>,
 ) -> Result<String, CliTurnError> {
+    if let Some(ticket) = turn.ticket.as_ref() {
+        ticket.attach_realtime(Arc::clone(&runtime.realtime));
+    }
     let mut pass1 = None;
     let mut tool_events = Vec::new();
     let mut result: Result<_, CliTurnError> = async {
+        wait_for_turn_order(runtime, turn, cancel.as_deref_mut()).await?;
         let _permit =
             acquire_bot_turn_permit(runtime, turn, cancel.as_deref_mut(), &semaphore).await?;
-        let text = Box::pin(run_bot_passes(runtime, turn, cancel, &mut pass1, &mut tool_events)).await?;
+        let text = Box::pin(run_bot_passes(
+            runtime,
+            turn,
+            cancel,
+            &mut pass1,
+            &mut tool_events,
+        ))
+        .await?;
         check_bot_active(runtime, turn).await?;
-        publish_phase_with_tool_events(runtime, turn, "done", text.clone(), tool_events.clone())
-            .await?;
+        publish_phase_with_tool_events(
+            runtime,
+            turn,
+            BotMessagePhase::Done,
+            text.clone(),
+            tool_events.clone(),
+        )
+        .await?;
+        if let Some(ticket) = turn.ticket.as_ref() {
+            ticket.mark_terminal_committed();
+        }
         Ok(text)
     }
     .await;
@@ -4409,35 +4581,14 @@ pub(crate) async fn execute_bot_turn_with_semaphore(
             || format!("실행 실패 · {message}"),
             |analysis| combine_passes(analysis, &format!("실행 실패 · {message}")),
         );
-        let persisted = match publish_phase_with_tool_events(
-            runtime,
-            turn,
-            "failed",
-            content,
-            tool_events.clone(),
-        )
-        .await
+        if persist_terminal_failure_with_retries(runtime, turn, content, tool_events).await
+            && let Some(ticket) = turn.ticket.as_ref()
         {
-            Err(error)
-                if matches!(
-                    error.code,
-                    "secret_detected" | "secret_inspection_indeterminate"
-                ) =>
-            {
-                publish_phase_with_tool_events(
-                    runtime,
-                    turn,
-                    "failed",
-                    "실행 실패 · 결과를 안전하게 저장할 수 없습니다.".to_string(),
-                    tool_events,
-                )
-                .await
-            }
-            other => other,
-        };
-        if let Err(error) = persisted {
-            eprintln!("Failed to record bot chat failure: {}", error.code);
+            ticket.mark_terminal_committed();
         }
+    }
+    if let Some(ticket) = turn.ticket.as_ref() {
+        ticket.release_queue_slot();
     }
     result
 }
@@ -5264,6 +5415,7 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
             estop_epoch: 0,
             trace: InvocationTrace::root(),
             origin: BotChatOrigin::Direct,
+            ticket: None,
         };
         let target = find_direct_delegation_target(
             &turn,
