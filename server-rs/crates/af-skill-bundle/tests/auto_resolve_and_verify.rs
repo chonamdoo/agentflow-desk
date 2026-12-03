@@ -54,11 +54,15 @@ impl Drop for TempWorkspace {
 #[test]
 fn every_affinity_table_entry_matches_an_embedded_reviewed_release() {
     let releases = reviewed_releases().expect("reviewed releases");
-    assert_eq!(releases.len(), 74);
+    assert_eq!(releases.len(), 75);
     let embedded_ids: BTreeSet<&str> = releases.iter().map(|r| r.id.as_str()).collect();
     assert!(
         embedded_ids.contains("app-qa"),
         "Bundled app-qa skill missing from embedded skills.lock.json"
+    );
+    assert!(
+        embedded_ids.contains("control-desk"),
+        "Bundled control-desk skill missing from embedded skills.lock.json"
     );
     assert!(
         embedded_ids.contains("deep-research"),

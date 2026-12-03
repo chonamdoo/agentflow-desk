@@ -818,6 +818,42 @@
       ]
     },
     {
+      "id": "control-desk",
+      "tier": "desk",
+      "releases": [
+        {
+          "version": "1.0.0",
+          "source": {
+            "path": "skills/desk/control-desk/1.0.0",
+            "baseCommit": "8fbd4fc4082d099dd04f88d04cfb11d3723b80f8"
+          },
+          "files": [
+            {
+              "relPath": "SKILL.md",
+              "sha256": "261b50a98fbd1c1769bbd03c215618888171a79d72c9e479ef1444d6d908fe81",
+              "bytes": 6679
+            }
+          ],
+          "tree": {
+            "algo": "desk-tree-v1",
+            "sha256": "802bb6d41107efa15cf8515ff1d94e20284c7f221128090ab5c30a5cef7db174"
+          },
+          "body": {
+            "algo": "desk-body-v1",
+            "sha256": "787175139a74577459047fef0970d91a919a16751fc7e444622a997707dfc037",
+            "bytes": 6419
+          },
+          "toolPolicy": [],
+          "license": "MIT",
+          "provenance": {
+            "origin": "agentflow-desk",
+            "upstream": null
+          },
+          "revoked": false
+        }
+      ]
+    },
+    {
       "id": "dart-development-guide",
       "tier": "desk",
       "releases": [

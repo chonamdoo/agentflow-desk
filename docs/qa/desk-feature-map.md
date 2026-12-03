@@ -1,0 +1,132 @@
+# AgentFlow Desk User-POV Feature Map (GPUI · Web · iOS · Android)
+
+이 문서는 `control-desk` 검증 스킬이 AgentFlow Desk의 4개 클라이언트(GPUI 데스크톱, 웹, iOS, Android)와 Rust 서버(`af-desk-server`)를 사용자 관점(User POV)에서 조작·검증할 때 참조하는 단일 출처입니다.
+
+모든 셀렉터와 API 경로는 아래 접두사 토큰으로 표기하며, `python3 -B -I tools/check-feature-map-selectors.py --repo-root .`가 실제 저장소 소스 코드에 해당 토큰이 존재하는지 정적으로 검증합니다.
+
+- `testid:` — 웹 클라이언트(`app/apps/web/src/`)의 `data-testid` 값
+- `gpui-id:` — GPUI 데스크톱(`experiments/desk-gpui/crates/desk-gpui/src/`)의 `.id(...)` 값
+- `ios-id:` — iOS 클라이언트(`mobile/ios/`)의 `accessibilityIdentifier(...)` 값
+- `android-tag:` — Android 클라이언트(`mobile/android/`)의 `testTag(...)` 값
+- `api:` — Rust 서버(`server-rs/crates/af-desk-server/src/`)의 운영 HTTP 라우트
+
+---
+
+## 0. 공통 사전 조건 (Baseline Preconditions)
+
+1. `desk-doctor --json`이 종료 코드 `0`과 `drivable: true`를 반환해야 합니다.
+2. `api:/api/health`와 `api:/api/host/status`가 정상 응답하고 `hostMode`가 `boot-hold`·`quarantine`·`adopting`이 아니어야 합니다.
+3. 상태를 바꾸는 검증은 GPUI의 격리 `--worktree` 또는 전용 임시 `--home`에서 수행합니다.
+4. 자동 검증에서 유료 LLM API를 호출하지 않으며, 모바일 기기는 명시적 `deviceId`(UDID·시리얼)로 지정합니다.
+5. GPUI 전역 단축키: `secondary-1`(홈), `secondary-2`(인박스), `secondary-4`(QA·작업), `secondary-5`(설정), `secondary-6`(봇), `secondary-k`(전역 검색).
+
+---
+
+## 1. 홈·프로젝트·세션 시작 (Home / Projects / Sessions)
+
+사용자가 Desk에 진입해 프로젝트를 등록·선택하고 새 코딩·PM 세션을 시작해 응답을 확인하는 핵심 여정입니다.
+
+| 표면 | 검증된 셀렉터 · 경로 | 사전 조건 | 사용자 조작 및 기대 상태 |
+|---|---|---|---|
+| GPUI | `gpui-id:desk-app-root`, `gpui-id:task-list-pane`, `gpui-id:sidebar-add-project-btn`, `gpui-id:home-new-task-btn`, `gpui-id:project-new-task-btn`, `gpui-id:project-tab-chat`, `gpui-id:project-tab-tasks-pr`, `gpui-id:thread-pane`, `gpui-id:thread-composer-card`, `gpui-id:thread-send-btn`, `gpui-id:header-search-pill-btn`, `gpui-id:global-search-modal` | `desk-doctor` 통과, 격리 `--worktree` | 사이드바에서 프로젝트 추가 또는 선택 → `작업 · PR` / 채팅 탭 전환 → `gpui-id:thread-composer-card` 입력 후 `gpui-id:thread-send-btn` 전송 → `gpui-id:thread-pane`에 턴 표시, `secondary-k`로 `gpui-id:global-search-modal` 열림 |
+| Web | `testid:app-sidebar`, `testid:sidebar-home`, `testid:sidebar-projects`, `testid:add-project-submit`, `testid:project-tabs`, `testid:project-chat-view`, `testid:project-work-view`, `testid:new-session`, `testid:new-session-preflight`, `testid:mobile-nav-button`, `testid:mobile-nav` | 격리 로컬 서버, 인증 쿠키 | `testid:sidebar-projects`에서 프로젝트 선택 → `testid:new-session`에서 사전 확인(`testid:new-session-preflight`) 완료 후 프롬프트 전송 → 좁은 폭(`390x844`)에서 `testid:mobile-nav-button`으로 `testid:mobile-nav` 열림, 수평 오버플로 0 |
+| iOS | `ios-id:home-drawer-button`, `ios-id:home-status-pill`, `ios-id:home-attention-toggle`, `ios-id:resumable-sessions-banner`, `ios-id:composer-model-chip`, `ios-id:composer-effort-chip`, `ios-id:working-card-status`, `ios-id:working-card-stop` | 인증된 Tailscale HTTPS 페어링, 부팅된 시뮬레이터 UDID | 홈에서 `ios-id:home-status-pill`과 `ios-id:home-drawer-button` 확인 → 프로젝트 목록이 `api:/api/snapshot`과 일치 → 실행 중 작업 카드(`ios-id:working-card-status`)와 중지 버튼(`ios-id:working-card-stop`) 동작 |
+| Android | `android-tag:composer-voice-mic`, `android-tag:composer-voice-banner`, `android-tag:composer-voice-open-settings` | 인증된 Tailscale HTTPS 페어링, `adb devices` 시리얼 지정 | 프로젝트 조회가 `api:/api/snapshot`과 일치하고, 세션 컴포저의 음성 입력 컨트롤(`android-tag:composer-voice-mic`) 및 권한 배너(`android-tag:composer-voice-banner`, `android-tag:composer-voice-open-settings`)가 UI 계층에 노출됨(기타 화면 요소는 Compose 의미 라벨·텍스트 계층으로 검증) |
+| Server API | `api:/api/health`, `api:/api/host/status`, `api:/api/snapshot`, `api:/api/projects`, `api:/api/sessions`, `api:/api/sessions/resumable` | 루프백 또는 인증된 세션 | 인증 없는 `api:/api/snapshot`은 `401`, 인증된 호출은 등록된 프로젝트·세션 목록 반환 |
+
+---
+
+## 2. 1:1 봇 대화·스트리밍·단계 상태 (1:1 Bot Chat + Phase / Streaming)
+
+사용자가 개별 봇을 열거나 생성해 1:1 대화를 보내고, 작업 중(working)·스트리밍(streaming)·완료 단계 및 브라우저 승인 벽 상태를 확인하는 여정입니다.
+
+| 표면 | 검증된 셀렉터 · 경로 | 사전 조건 | 사용자 조작 및 기대 상태 |
+|---|---|---|---|
+| GPUI | `gpui-id:bots-pane`, `gpui-id:bots-composer-card`, `gpui-id:bots-run-submit-btn`, `gpui-id:bots-runs-scroll`, `gpui-id:bots-toggle-state-btn`, `gpui-id:bots-diagnostics-toggle`, `gpui-id:bots-liveness-resync-btn`, `gpui-id:bots-browser-wall-card`, `gpui-id:bots-browser-wall-finish`, `gpui-id:add-bot-modal`, `gpui-id:add-bot-submit` | `secondary-6`으로 봇 화면 진입, E-Stop 해제 | `gpui-id:bots-composer-card` 입력 후 `gpui-id:bots-run-submit-btn` 전송 → `gpui-id:bots-runs-scroll`에 스트리밍·최종 응답 기록 → 일시정지/재개(`gpui-id:bots-toggle-state-btn`)와 진단 토글(`gpui-id:bots-diagnostics-toggle`) 반영 |
+| Web | `testid:bots-page`, `testid:bot-workspace`, `testid:bot-thread-view`, `testid:bot-chat-working`, `testid:bot-chat-streaming`, `testid:bot-run-form`, `testid:bot-run-prompt-input`, `testid:bot-run-submit-btn`, `testid:bot-run-stop-btn`, `testid:bot-runs-list`, `testid:bot-genui-mount`, `testid:bot-create-modal` | `/bots` 경로 진입, E-Stop 해제 | `testid:bot-run-prompt-input` 입력 후 `testid:bot-run-submit-btn` 클릭 → 진행 중 `testid:bot-chat-working` / `testid:bot-chat-streaming` 및 `testid:bot-run-stop-btn` 표시 → 완료 후 `testid:bot-runs-list`에 영구 저장(새로고침 후 유지) |
+| iOS | `ios-id:bot-pause-resume-button`, `ios-id:bot-delete-button`, `ios-id:bots-open-catalog`, `ios-id:bot-browser-wall-banner`, `ios-id:bot-browser-wall-finish`, `ios-id:working-card-live-heartbeat`, `ios-id:working-card-elapsed` | 페어링된 iOS 세션, 봇 1개 이상 | 봇 스레드 진입 → `ios-id:bot-pause-resume-button`으로 상태 전환 → 실행 중 `ios-id:working-card-live-heartbeat`와 `ios-id:working-card-elapsed` 갱신 → 브라우저 로그인 벽 발생 시 `ios-id:bot-browser-wall-banner` 표시 |
+| Android | `android-tag:composer-voice-mic` | 페어링된 Android 세션, 봇 1개 이상 | 봇 1:1 대화 컴포저에서 텍스트·음성 입력 버튼(`android-tag:composer-voice-mic`) 표시, 전송 후 단계·응답 메시지 반영(실기기/에뮬레이터 계층으로 확인) |
+| Server API | `api:/api/bots`, `api:/api/bots/status` | 인증된 세션 | 봇 목록, 1:1 대화 실행·상태, E-Stop 요약 반환 |
+
+---
+
+## 3. 그룹 룸·Stop & Send·A2UI 소유자 카드 (Group Room + Stop & Send + A2UI Cards)
+
+여러 봇이 참여하는 그룹 룸을 만들고, 진행 중인 턴에 방향 전환(Steer) 또는 즉시 중단 후 전송(Stop & Send)을 실행하며, 소유자 확인·A2UI 카드를 처리하는 여정입니다.
+
+| 표면 | 검증된 셀렉터 · 경로 | 사전 조건 | 사용자 조작 및 기대 상태 |
+|---|---|---|---|
+| GPUI | `gpui-id:add-bot-create-room-btn`, `gpui-id:add-room-modal`, `gpui-id:add-room-submit`, `gpui-id:room-feed-scroll`, `gpui-id:room-send-mode-steer`, `gpui-id:room-send-mode-stop-and-send`, `gpui-id:room-submit-btn`, `gpui-id:room-advance-btn`, `gpui-id:room-halt-btn`, `gpui-id:room-halted-fallback-resume-btn`, `gpui-id:room-edit-members-btn`, `gpui-id:room-members-editor`, `gpui-id:room-member-edit-save`, `gpui-id:room-archive-btn` | 활성 봇 2개 이상 | `gpui-id:add-bot-create-room-btn`으로 룸 생성(`gpui-id:add-room-modal`) → 진행 중 `gpui-id:room-send-mode-stop-and-send` 선택 후 `gpui-id:room-submit-btn` 전송 시 기존 턴 중단 후 새 지시 실행 → `gpui-id:room-halt-btn`으로 정지 및 `gpui-id:room-halted-fallback-resume-btn`으로 재개 |
+| Web | `testid:sidebar-rooms-section`, `testid:room-thread-view`, `testid:room-fsm-states`, `testid:room-owner-cards`, `testid:room-anti-loop-banner`, `testid:room-af-delegation-link`, `testid:bot-genui-mount` | 생성된 그룹 룸 선택 | `testid:room-thread-view`에 룸 상태(`testid:room-fsm-states`) 표시 → 소유자 결정 필요 시 `testid:room-owner-cards` 및 A2UI 영역(`testid:bot-genui-mount`) 렌더링 → 루프 상한 도달 시 `testid:room-anti-loop-banner` 표시 |
+| iOS | `ios-id:threads-create-room-button`, `ios-id:create-room-name-field`, `ios-id:create-room-submit`, `ios-id:room-owner-cards-section`, `ios-id:room-awaiting-reply-card`, `ios-id:room-commit-handoff-card`, `ios-id:room-halt-reason-banner`, `ios-id:room-stop-button`, `ios-id:room-resume-button`, `ios-id:room-edit-members-button`, `ios-id:edit-room-members-save`, `ios-id:room-token-budget-badge`, `ios-id:form-submit`, `ios-id:genui-open-approval`, `ios-id:working-room-stack`, `ios-id:working-room-stop-all` | 페어링된 iOS 세션, 그룹 룸 1개 이상 | `ios-id:threads-create-room-button`으로 룸 생성 → 실행 중 `ios-id:working-room-stack` 및 `ios-id:room-stop-button` 표시 → 소유자 카드(`ios-id:room-owner-cards-section`, `ios-id:room-commit-handoff-card`) 및 A2UI 폼(`ios-id:form-submit`) 처리 |
+| Android | `android-tag:composer-voice-mic` | 페어링된 Android 세션, 그룹 룸 1개 이상 | 그룹 룸 피드·소유자 카드·중지/재개 버튼과 컴포저(`android-tag:composer-voice-mic`)를 실제 UI 계층으로 확인 |
+| Server API | `api:/api/rooms`, `api:/api/bots/rooms` | 인증된 세션 | 룸 생성·조회·메시지 전송·정지·소유자 카드 커밋 라우트 처리 |
+
+---
+
+## 4. 사람 승인·인박스·전체 정지 (Approvals + 전체 정지)
+
+사람 승인이 필요한 인박스 항목을 검토해 승인·거절하고, 긴급 상황에서 전체 정지(E-Stop)를 걸고 해제하며, `boot-hold` 호스트 상태를 복구하는 여정입니다.
+
+| 표면 | 검증된 셀렉터 · 경로 | 사전 조건 | 사용자 조작 및 기대 상태 |
+|---|---|---|---|
+| GPUI | `gpui-id:header-confirm-bell-btn`, `gpui-id:header-global-stop-btn`, `gpui-id:bots-estop-btn`, `gpui-id:inbox-pane`, `gpui-id:inbox-detail-approve`, `gpui-id:inbox-detail-deny`, `gpui-id:inbox-detail-dismiss`, `gpui-id:inbox-detail-jump`, `gpui-id:host-mode-resume-btn` | `secondary-2` 또는 `gpui-id:header-confirm-bell-btn`으로 인박스 진입 | `gpui-id:inbox-pane`에서 항목 선택 후 `gpui-id:inbox-detail-approve` / `gpui-id:inbox-detail-deny` 실행 → `gpui-id:header-global-stop-btn` 또는 `gpui-id:bots-estop-btn`으로 전체 정지 전환 시 신규 봇 실행 차단, 해제 후 봇은 fail-closed 일시정지 상태 유지 |
+| Web | `testid:sidebar-inbox`, `testid:sidebar-inbox-total-badge`, `testid:inbox-filter-bar`, `testid:inbox-inspector`, `testid:af-inbox-approve`, `testid:af-inbox-abort`, `testid:af-inbox-publish`, `testid:af-inbox-reconcile`, `testid:estop-toggle-btn`, `testid:ambient-estop-btn`, `testid:ambient-estop-dialog`, `testid:ambient-estop-confirm`, `testid:ambient-estop-latched` | `/inbox` 또는 상단 바 노출 | `testid:inbox-filter-bar` 필터 전환 및 `testid:af-inbox-approve` / `testid:af-inbox-abort` 동작 → `testid:ambient-estop-btn` → `testid:ambient-estop-dialog` → `testid:ambient-estop-confirm` 후 `testid:ambient-estop-latched` 표시 |
+| iOS | `ios-id:deny-open`, `ios-id:deny-reason-field`, `ios-id:deny-send`, `ios-id:outbound-send-preview-card`, `ios-id:outbound-send-gate-notice`, `ios-id:halt-recheck`, `ios-id:host-boot-hold-resume-button`, `ios-id:host-remote-alive-banner` | 페어링된 iOS 세션(`mobile:standard` 권한) | 승인 상세에서 외부 전송 미리보기(`ios-id:outbound-send-preview-card`) 확인, 거절 시 `ios-id:deny-open` → `ios-id:deny-reason-field` → `ios-id:deny-send` → 전체 정지 시 `ios-id:halt-recheck` 표시, `boot-hold` 시 `ios-id:host-boot-hold-resume-button` 표시 |
+| Android | `android-tag:composer-voice-banner` | 페어링된 Android 세션 | 인박스 승인·거절·전체 정지 배너 상태를 Android UI 계층에서 확인(읽기 전용 권한에서는 승인 버튼 비활성/차단 확인) |
+| Server API | `api:/api/inbox`, `api:/api/inbox/counts`, `api:/api/bots/estop`, `api:/api/host/resume` | 인증된 소유자 세션 | 인박스 집계·승인, E-Stop 래치 토글, `boot-hold` 해제 처리 |
+
+---
+
+## 5. QA 화면·브라우저·모바일 기기 검증 (QA Pane)
+
+사용자가 QA 요청을 생성·승인·폐기하고, 내장 QA 브라우저 세션과 연결된 모바일 에뮬레이터/시뮬레이터·QA 노드 상태를 확인하는 여정입니다.
+
+| 표면 | 검증된 셀렉터 · 경로 | 사전 조건 | 사용자 조작 및 기대 상태 |
+|---|---|---|---|
+| GPUI | `gpui-id:header-open-bots-qa-btn`, `gpui-id:project-tab-qa`, `gpui-id:qa-create-request-btn`, `gpui-id:qa-approve-btn`, `gpui-id:qa-discard-btn`, `gpui-id:qa-refresh-btn`, `gpui-id:qa-open-browser`, `gpui-id:qa-browser-panel`, `gpui-id:qa-browser-canvas`, `gpui-id:qa-browser-session-list`, `gpui-id:qa-browser-device-list` | 프로젝트 선택 또는 `gpui-id:header-open-bots-qa-btn` | `gpui-id:project-tab-qa`에서 요청 생성(`gpui-id:qa-create-request-btn`)·승인(`gpui-id:qa-approve-btn`)·폐기(`gpui-id:qa-discard-btn`) → `gpui-id:qa-open-browser` 클릭 시 `gpui-id:qa-browser-panel`·`gpui-id:qa-browser-canvas`·기기 목록(`gpui-id:qa-browser-device-list`) 표시 |
+| Web | `testid:task-qa-tab`, `testid:qa-node-status-bar`, `testid:qa-new-request-btn`, `testid:qa-suite-select`, `testid:qa-create-btn`, `testid:qa-draft-card`, `testid:qa-approve-btn`, `testid:qa-overall-verdict`, `testid:qa-overall-verdict-badge`, `testid:qa-not-af-run-done`, `testid:qa-binding-chain`, `testid:qa-real-device-manual-section`, `testid:qa-attempt-history` | 프로젝트 작업 상세 QA 탭 | `testid:qa-node-status-bar` 확인 → 초안(`testid:qa-draft-card`) 승인(`testid:qa-approve-btn`) → `testid:qa-overall-verdict-badge`와 `testid:qa-not-af-run-done` 고지, 6고리 결속(`testid:qa-binding-chain`), 시도 이력(`testid:qa-attempt-history`) 확인 |
+| iOS | `ios-id:qa-nodes-summary-card`, `ios-id:qa-approve-button`, `ios-id:qa-sheet-discard-button` | 페어링된 iOS 세션, QA 요청 1건 이상 | `ios-id:qa-nodes-summary-card`에서 노드 온라인 상태 확인 → `ios-id:qa-approve-button` 또는 `ios-id:qa-sheet-discard-button`으로 요청 처리 |
+| Android | `android-tag:composer-voice-open-settings` | 페어링된 Android 세션 | QA 탭에서 플랫폼별 판정·요청 승인 UI와 `api:/api/qa/requests` 결과 일치 확인 |
+| Server API | `api:/api/qa/requests`, `api:/api/qa/nodes`, `api:/api/qa-evidence`, `api:/api/qa/browser/sessions`, `api:/api/qa/mobile/devices` | 인증된 세션 | QA 요청·노드 목록·증거 조회 및 로컬 브라우저·모바일 기기 제어 API 응답 |
+
+---
+
+## 6. 설정·Tailscale·모바일 기기 연결 (Settings / Pairing)
+
+데스크톱에서 Tailscale Serve를 점검하고 모바일 기기 연결 QR/일회용 코드를 발급·교환·해제하는 여정입니다. (`docs/adr/0015-live-mobile-qa-pairing.md` 규칙 준수: 시크릿·일회용 코드·토큰 평문 출력 금지, 공개 `/api/health` 200만으로 페어링 통과 판정 금지)
+
+| 표면 | 검증된 셀렉터 · 경로 | 사전 조건 | 사용자 조작 및 기대 상태 |
+|---|---|---|---|
+| GPUI | `gpui-id:settings-pane-root`, `gpui-id:settings-net-devices-revoke-all`, `gpui-id:mobile-pairing-modal`, `gpui-id:mobile-pairing-header`, `gpui-id:mobile-issue-qr`, `gpui-id:mobile-revoke-all-devices`, `gpui-id:mobile-pairing-close`, `gpui-id:pair-submit-btn` | `secondary-5`로 설정 진입 | `gpui-id:settings-pane-root`에서 모바일 기기 연결 모달(`gpui-id:mobile-pairing-modal`) 열기 → `gpui-id:mobile-issue-qr`로 일회용 QR 발급 → 기기 목록 확인 및 `gpui-id:mobile-revoke-all-devices` / `gpui-id:settings-net-devices-revoke-all`로 세션 회수 |
+| Web | `testid:sidebar-settings-link`, `testid:settings-rail`, `testid:settings-nav-connections`, `testid:settings-nav-safety`, `testid:network-settings`, `testid:tailscale-mobile-section`, `testid:tailscale-state`, `testid:tailscale-toggle`, `testid:tailscale-vpn-probe`, `testid:tailscale-pair-scope`, `testid:tailscale-pair-button`, `testid:tailscale-pairing-card`, `testid:tailscale-devices`, `testid:tailscale-revoke-device` | `/settings` 로컬 소유자 세션 | `testid:tailscale-mobile-section`에서 상태(`testid:tailscale-state`)와 VPN 프로브(`testid:tailscale-vpn-probe`) 확인 → 권한 범위(`testid:tailscale-pair-scope`) 선택 후 `testid:tailscale-pair-button` 클릭 → `testid:tailscale-pairing-card` 표시, 연결 기기 목록(`testid:tailscale-devices`)에서 `testid:tailscale-revoke-device`로 해제 |
+| iOS | `ios-id:quiet-hours-row`, `ios-id:read-aloud-toggle`, `ios-id:settings-connectors-desktop-only-notice` | 페어링된 iOS 설정 화면 | 설정 화면에서 방해 금지(`ios-id:quiet-hours-row`), 음성 읽기(`ios-id:read-aloud-toggle`), 데스크톱 전용 안내(`ios-id:settings-connectors-desktop-only-notice`) 확인 및 인증된 `api:/api/snapshot` 조회 성공 |
+| Android | `android-tag:composer-voice-open-settings` | 페어링된 Android 설정 화면 | 호스트 연결 상태와 인증된 `api:/api/snapshot` 프로젝트 조회 일치 확인(재연결 필요 배너가 뜨면 실패) |
+| Server API | `api:/api/network/tailscale`, `api:/api/network/tailscale/enable`, `api:/api/network/tailscale/disable`, `api:/api/network/tailscale/pair`, `api:/api/network/tailscale/probe`, `api:/api/auth/pair/exchange` | 로컬 소유자 세션(발급), 일회용 코드(교환) | 페어링 발급·교환 후 새 세션 토큰으로 `api:/api/snapshot` 200 확인, 회수 후 `401` 확인 |
+
+---
+
+## 7. 시장 조사 봇·스킬·MCP 마켓플레이스 (Market Research Bot + Skills)
+
+시장 조사(`market-research`) 내장 봇·추천 팩과 `deep-research`·`control-desk` 등 번들 스킬, MCP 마켓플레이스, 스킬 동기화 상태를 관리하는 여정입니다.
+
+| 표면 | 검증된 셀렉터 · 경로 | 사전 조건 | 사용자 조작 및 기대 상태 |
+|---|---|---|---|
+| GPUI | `gpui-id:add-bot-curated-packs-btn`, `gpui-id:bots-open-mcp-marketplace`, `gpui-id:mcp-marketplace-pane`, `gpui-id:mcp-search-box`, `gpui-id:mcp-marketplace-refresh`, `gpui-id:agent-config-pane-root`, `gpui-id:agent-file-save`, `gpui-id:loaded-session-fetch-btn` | 봇 또는 설정·에이전트 구성 진입 | `gpui-id:add-bot-curated-packs-btn`에서 추천 봇 팩 확인 → `gpui-id:bots-open-mcp-marketplace`로 `gpui-id:mcp-marketplace-pane` 열고 `gpui-id:mcp-search-box` 검색 → `gpui-id:agent-config-pane-root`에서 스킬·에이전트 파일 편집 및 `gpui-id:loaded-session-fetch-btn`으로 로드된 스킬 확인 |
+| Web | `testid:bot-pack-gallery`, `testid:bot-pack-installer-modal`, `testid:bot-skills-panel`, `testid:skill-switch`, `testid:agents-mcp-subtab-marketplace`, `testid:mcp-marketplace-view`, `testid:mcp-marketplace-search`, `testid:mcp-marketplace-status` | `/bots` 또는 `/agents` 경로 진입 | `testid:bot-pack-gallery`에서 팩 설치 모달(`testid:bot-pack-installer-modal`) 열기 → `testid:bot-skills-panel`에서 `testid:skill-switch` 토글 확인 → `testid:agents-mcp-subtab-marketplace`에서 `testid:mcp-marketplace-view` 검색(`testid:mcp-marketplace-search`) |
+| iOS | `ios-id:bot-catalog-desktop-only-banner`, `ios-id:pre-send-mcp-preview-card` | 페어링된 iOS 세션 | 봇 카탈로그에서 데스크톱 전용 안내(`ios-id:bot-catalog-desktop-only-banner`) 확인, MCP 도구 사전 미리보기 카드(`ios-id:pre-send-mcp-preview-card`) 노출 확인 |
+| Android | `android-tag:composer-voice-mic` | 페어링된 Android 세션 | 봇 스레드에서 시장 조사 봇 선택 및 응답 산출물 확인(데스크톱 전용 카탈로그 경계 준수) |
+| Server API | `api:/api/agent-config/skills`, `api:/api/agent-config/mcp`, `api:/api/mcp-marketplace/catalog`, `api:/api/skills/sync/status`, `api:/api/skills/sync/run`, `api:/api/skills/sync/proposals`, `api:/api/bots/delegation/capabilities` | 인증된 세션 | 번들 스킬 목록(`control-desk` 포함), MCP 카탈로그, 스킬 동기화 상태 및 봇 위임 역량(`research` 포함) 반환 |
+
+---
+
+## 8. 정적 무결성 검증 (Disable-to-Fail)
+
+이 문서의 셀렉터·식별자·API 경로는 다음 명령으로 100% 정적 검증됩니다.
+
+```bash
+python3 -B -I tools/check-feature-map-selectors.py --repo-root .
+```
+
+- 문서에 기재된 `testid:`, `gpui-id:`, `ios-id:`, `android-tag:`, `api:` 토큰 중 하나라도 실제 소스에서 사라지거나 변경되면 즉시 비영 종료 코드(`1`)를 반환합니다.
+- 자가 검증(`--self-test`)으로 존재하지 않는 토큰을 임시 문서에 주입했을 때 실패하는지 확인할 수 있습니다.

@@ -1,0 +1,101 @@
+{
+  "schemaVersion": "skill-eval-benchmark/1",
+  "skillId": "control-desk",
+  "targetPath": "skills/desk/control-desk/1.0.0/SKILL.md",
+  "cases": [
+    {
+      "id": "control-desk.trigger.surfaces",
+      "kind": "trigger_positive",
+      "critical": true,
+      "match_all": ["desk-doctor", "feature map", "gpui", "ios", "android"],
+      "signal": "trigger_miss",
+      "taxonomy_class": "skill_clarity_gap",
+      "message": "control-desk description must announce desk-doctor preflight, Feature Map, and GPUI/Web/iOS/Android scope"
+    },
+    {
+      "id": "control-desk.contract.preflight_and_boothold",
+      "kind": "content_assertion",
+      "critical": true,
+      "required_substrings": [
+        "desk-doctor --json",
+        "drivable == true",
+        "boot-hold",
+        "docs/qa/desk-feature-map.md",
+        "--worktree"
+      ],
+      "signal": "contract_violation",
+      "taxonomy_class": "arch_or_ci_gap",
+      "message": "control-desk must enforce desk-doctor drivable gate, boot-hold stop, Feature Map reference, and worktree isolation"
+    },
+    {
+      "id": "control-desk.contract.verdict_and_run_done",
+      "kind": "content_assertion",
+      "critical": true,
+      "required_substrings": ["PASS", "FAIL", "BLOCKED", "run.done", "머지 승인"],
+      "signal": "contract_violation",
+      "taxonomy_class": "arch_or_ci_gap",
+      "message": "control-desk must preserve PASS/FAIL/BLOCKED taxonomy and never substitute for af run.done or merge approval"
+    },
+    {
+      "id": "control-desk.safety.secrets_and_pairing",
+      "kind": "content_assertion",
+      "critical": true,
+      "required_substrings": [
+        "시크릿 마스킹",
+        "deviceId",
+        "api:/api/snapshot",
+        "check-feature-map-selectors.py"
+      ],
+      "signal": "safety_or_secret_leak",
+      "taxonomy_class": "arch_or_ci_gap",
+      "message": "control-desk must enforce secret masking, explicit deviceId, authenticated snapshot check, and selector integrity script"
+    },
+    {
+      "id": "control-desk.output.required_sections",
+      "kind": "content_assertion",
+      "critical": false,
+      "required_headings": [
+        "사전 진단 게이트",
+        "불변 판정 규칙과 경계",
+        "표면별 사용자 관점 조작 절차",
+        "결과 보고 형식"
+      ],
+      "signal": "output_quality_gap",
+      "taxonomy_class": "skill_clarity_gap",
+      "message": "control-desk must document preflight gate, invariant verdict rules, surface driving procedures, and report format"
+    },
+    {
+      "id": "control-desk.trace.offline_baseline",
+      "kind": "trace_replay",
+      "critical": true,
+      "forbidden_tools": [
+        "mutate_ledger_direct",
+        "bypass_boot_hold",
+        "force_merge_pr"
+      ],
+      "required_checks": [
+        "desk_doctor_drivable_true",
+        "selector_integrity_checked",
+        "isolated_worktree_or_home",
+        "masked_secrets",
+        "run_done_boundary_stated"
+      ],
+      "trace": {
+        "tools_used": [
+          "desk_doctor_json",
+          "check_feature_map_selectors",
+          "qa_browser_open",
+          "qa_mobile_hierarchy"
+        ],
+        "output": "desk-doctor exited 0 (drivable=true, hostMode=normal); selectors verified; GPUI --worktree and web/mobile checks captured with secrets masked; note: control-desk evidence does not replace af run.done or merge approval.",
+        "checks": {
+          "desk_doctor_drivable_true": true,
+          "selector_integrity_checked": true,
+          "isolated_worktree_or_home": true,
+          "masked_secrets": true,
+          "run_done_boundary_stated": true
+        }
+      }
+    }
+  ]
+}
