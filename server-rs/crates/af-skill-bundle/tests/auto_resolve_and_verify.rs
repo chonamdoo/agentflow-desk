@@ -27,10 +27,8 @@ struct TempWorkspace {
 impl TempWorkspace {
     fn new(label: &str) -> Self {
         let id = SEQ.fetch_add(1, Ordering::Relaxed);
-        let root = std::env::temp_dir().join(format!(
-            "af-skill-auto-{label}-{}-{id}",
-            std::process::id()
-        ));
+        let root =
+            std::env::temp_dir().join(format!("af-skill-auto-{label}-{}-{id}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(&root).expect("create workspace");
         Self { root }
@@ -92,14 +90,33 @@ fn detects_and_resolves_kotlin_android_compose_workspace_for_coding_and_review()
     assert!(stacks.contains(&WorkspaceStack::Compose));
     assert!(stacks.contains(&WorkspaceStack::Gradle));
 
-    let coding = resolve_auto_skills(&ws.root, AutoSkillTaskKind::Coding, None, DEFAULT_MAX_AUTO_SKILLS)
-        .expect("resolve coding");
+    let coding = resolve_auto_skills(
+        &ws.root,
+        AutoSkillTaskKind::Coding,
+        None,
+        DEFAULT_MAX_AUTO_SKILLS,
+    )
+    .expect("resolve coding");
     let coding_ids: Vec<&str> = coding.skills.iter().map(|s| s.id.as_str()).collect();
-    assert!(coding_ids.contains(&"android-clean-architecture"), "{coding_ids:?}");
+    assert!(
+        coding_ids.contains(&"android-clean-architecture"),
+        "{coding_ids:?}"
+    );
     assert!(coding_ids.contains(&"android-guides"), "{coding_ids:?}");
-    assert!(coding_ids.contains(&"code-generation-discipline"), "{coding_ids:?}");
-    assert!(coding_ids.contains(&"comment-authoring-discipline"), "{coding_ids:?}");
-    assert!(coding.skills.iter().all(|s| !s.sha256.is_empty() && s.pinned_ref().contains("@sha256:")));
+    assert!(
+        coding_ids.contains(&"code-generation-discipline"),
+        "{coding_ids:?}"
+    );
+    assert!(
+        coding_ids.contains(&"comment-authoring-discipline"),
+        "{coding_ids:?}"
+    );
+    assert!(
+        coding
+            .skills
+            .iter()
+            .all(|s| !s.sha256.is_empty() && s.pinned_ref().contains("@sha256:"))
+    );
 
     let review = resolve_auto_skills(
         &ws.root,
@@ -109,25 +126,48 @@ fn detects_and_resolves_kotlin_android_compose_workspace_for_coding_and_review()
     )
     .expect("resolve review");
     let review_ids: Vec<&str> = review.skills.iter().map(|s| s.id.as_str()).collect();
-    assert!(review_ids.contains(&"android-code-review"), "{review_ids:?}");
+    assert!(
+        review_ids.contains(&"android-code-review"),
+        "{review_ids:?}"
+    );
     assert!(review_ids.contains(&"code-review"), "{review_ids:?}");
-    assert!(review_ids.contains(&"solid-architecture-review"), "{review_ids:?}");
+    assert!(
+        review_ids.contains(&"solid-architecture-review"),
+        "{review_ids:?}"
+    );
 }
 
 #[test]
 fn detects_and_resolves_rust_workspace_for_coding_and_review() {
     let ws = TempWorkspace::new("rust");
-    ws.write("Cargo.toml", "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n");
-    ws.write("src/lib.rs", "pub fn add(a: i32, b: i32) -> i32 { a + b }\n");
+    ws.write(
+        "Cargo.toml",
+        "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n",
+    );
+    ws.write(
+        "src/lib.rs",
+        "pub fn add(a: i32, b: i32) -> i32 { a + b }\n",
+    );
 
     let stacks = detect_workspace_stacks(&ws.root);
     assert_eq!(stacks, vec![WorkspaceStack::Rust]);
 
-    let coding = resolve_auto_skills(&ws.root, AutoSkillTaskKind::Coding, None, DEFAULT_MAX_AUTO_SKILLS)
-        .expect("resolve rust coding");
+    let coding = resolve_auto_skills(
+        &ws.root,
+        AutoSkillTaskKind::Coding,
+        None,
+        DEFAULT_MAX_AUTO_SKILLS,
+    )
+    .expect("resolve rust coding");
     let coding_ids: Vec<&str> = coding.skills.iter().map(|s| s.id.as_str()).collect();
-    assert!(coding_ids.contains(&"code-generation-discipline"), "{coding_ids:?}");
-    assert!(coding_ids.contains(&"comment-authoring-discipline"), "{coding_ids:?}");
+    assert!(
+        coding_ids.contains(&"code-generation-discipline"),
+        "{coding_ids:?}"
+    );
+    assert!(
+        coding_ids.contains(&"comment-authoring-discipline"),
+        "{coding_ids:?}"
+    );
     assert!(coding_ids.contains(&"codebase-design"), "{coding_ids:?}");
     assert!(coding_ids.contains(&"tdd"), "{coding_ids:?}");
 
@@ -140,7 +180,10 @@ fn detects_and_resolves_rust_workspace_for_coding_and_review() {
     .expect("resolve rust review");
     let review_ids: Vec<&str> = review.skills.iter().map(|s| s.id.as_str()).collect();
     assert!(review_ids.contains(&"code-review"), "{review_ids:?}");
-    assert!(review_ids.contains(&"solid-architecture-review"), "{review_ids:?}");
+    assert!(
+        review_ids.contains(&"solid-architecture-review"),
+        "{review_ids:?}"
+    );
     assert!(review_ids.contains(&"security-audit"), "{review_ids:?}");
 }
 
@@ -159,8 +202,13 @@ fn detects_and_resolves_react_native_expo_without_web_pollution() {
     assert!(stacks.contains(&WorkspaceStack::TypeScript));
     assert!(!stacks.contains(&WorkspaceStack::ReactWeb));
 
-    let res = resolve_auto_skills(&ws.root, AutoSkillTaskKind::Coding, None, DEFAULT_MAX_AUTO_SKILLS)
-        .expect("resolve rn");
+    let res = resolve_auto_skills(
+        &ws.root,
+        AutoSkillTaskKind::Coding,
+        None,
+        DEFAULT_MAX_AUTO_SKILLS,
+    )
+    .expect("resolve rn");
     let ids: Vec<&str> = res.skills.iter().map(|s| s.id.as_str()).collect();
     assert!(ids.contains(&"react-native-development-guide"), "{ids:?}");
     assert!(ids.contains(&"react-native-clean-architecture"), "{ids:?}");
@@ -174,7 +222,8 @@ fn detects_and_resolves_swift_ios_python_and_flutter_dart_workspaces() {
     let ios_ws = TempWorkspace::new("swift-ios");
     ios_ws.write("Package.swift", "// swift-tools-version: 5.9");
     fs::create_dir_all(ios_ws.root.join("App.xcodeproj")).expect("xcodeproj");
-    let ios_res = resolve_auto_skills(&ios_ws.root, AutoSkillTaskKind::Coding, None, 6).expect("ios");
+    let ios_res =
+        resolve_auto_skills(&ios_ws.root, AutoSkillTaskKind::Coding, None, 6).expect("ios");
     assert!(ios_res.detected_stacks.contains(&WorkspaceStack::Swift));
     assert!(ios_res.detected_stacks.contains(&WorkspaceStack::Ios));
     let ios_ids: Vec<&str> = ios_res.skills.iter().map(|s| s.id.as_str()).collect();
@@ -182,15 +231,23 @@ fn detects_and_resolves_swift_ios_python_and_flutter_dart_workspaces() {
 
     let py_ws = TempWorkspace::new("python");
     py_ws.write("pyproject.toml", "[project]\nname = \"api\"\n");
-    let py_res = resolve_auto_skills(&py_ws.root, AutoSkillTaskKind::Coding, None, 6).expect("python");
+    let py_res =
+        resolve_auto_skills(&py_ws.root, AutoSkillTaskKind::Coding, None, 6).expect("python");
     assert_eq!(py_res.detected_stacks, vec![WorkspaceStack::Python]);
     let py_ids: Vec<&str> = py_res.skills.iter().map(|s| s.id.as_str()).collect();
     assert!(py_ids.contains(&"python-development-guide"), "{py_ids:?}");
-    assert!(py_ids.contains(&"python-api-clean-architecture"), "{py_ids:?}");
+    assert!(
+        py_ids.contains(&"python-api-clean-architecture"),
+        "{py_ids:?}"
+    );
 
     let fl_ws = TempWorkspace::new("flutter");
-    fl_ws.write("pubspec.yaml", "name: demo\ndependencies:\n  flutter:\n    sdk: flutter\n");
-    let fl_res = resolve_auto_skills(&fl_ws.root, AutoSkillTaskKind::Coding, None, 6).expect("flutter");
+    fl_ws.write(
+        "pubspec.yaml",
+        "name: demo\ndependencies:\n  flutter:\n    sdk: flutter\n",
+    );
+    let fl_res =
+        resolve_auto_skills(&fl_ws.root, AutoSkillTaskKind::Coding, None, 6).expect("flutter");
     assert!(fl_res.detected_stacks.contains(&WorkspaceStack::Flutter));
     assert!(fl_res.detected_stacks.contains(&WorkspaceStack::Dart));
     let fl_ids: Vec<&str> = fl_res.skills.iter().map(|s| s.id.as_str()).collect();
@@ -198,24 +255,43 @@ fn detects_and_resolves_swift_ios_python_and_flutter_dart_workspaces() {
     assert!(fl_ids.contains(&"dart-development-guide"), "{fl_ids:?}");
 
     let dart_ws = TempWorkspace::new("pure-dart");
-    dart_ws.write("pubspec.yaml", "name: cli_tool\nenvironment:\n  sdk: '>=3.5.0 <4.0.0'\n");
-    let dart_res = resolve_auto_skills(&dart_ws.root, AutoSkillTaskKind::Coding, None, 6).expect("dart");
+    dart_ws.write(
+        "pubspec.yaml",
+        "name: cli_tool\nenvironment:\n  sdk: '>=3.5.0 <4.0.0'\n",
+    );
+    let dart_res =
+        resolve_auto_skills(&dart_ws.root, AutoSkillTaskKind::Coding, None, 6).expect("dart");
     assert_eq!(dart_res.detected_stacks, vec![WorkspaceStack::Dart]);
     let dart_ids: Vec<&str> = dart_res.skills.iter().map(|s| s.id.as_str()).collect();
     assert!(dart_ids.contains(&"dart-development-guide"), "{dart_ids:?}");
-    assert!(!dart_ids.contains(&"flutter-development-guide"), "{dart_ids:?}");
+    assert!(
+        !dart_ids.contains(&"flutter-development-guide"),
+        "{dart_ids:?}"
+    );
 }
 
 #[test]
 fn monorepo_resolution_is_strictly_bounded_by_count_and_byte_budget() {
     let ws = TempWorkspace::new("monorepo");
     ws.write("server/Cargo.toml", "[package]\nname = \"srv\"\n");
-    ws.write("android/build.gradle.kts", "plugins { id(\"com.android.application\") }\nandroidx.compose");
-    ws.write("mobile/package.json", r#"{"dependencies":{"react-native":"0.79.0","expo":"53.0.0"}}"#);
-    ws.write("web/package.json", r#"{"dependencies":{"react":"19.0.0","next":"15.0.0","tailwindcss":"4.0.0"}}"#);
+    ws.write(
+        "android/build.gradle.kts",
+        "plugins { id(\"com.android.application\") }\nandroidx.compose",
+    );
+    ws.write(
+        "mobile/package.json",
+        r#"{"dependencies":{"react-native":"0.79.0","expo":"53.0.0"}}"#,
+    );
+    ws.write(
+        "web/package.json",
+        r#"{"dependencies":{"react":"19.0.0","next":"15.0.0","tailwindcss":"4.0.0"}}"#,
+    );
     ws.write("ml/pyproject.toml", "[project]\nname = \"ml\"\n");
     ws.write("infra/cdk.json", "{}");
-    ws.write("node_modules/ignored/Cargo.toml", "[package]\nname = \"x\"\n");
+    ws.write(
+        "node_modules/ignored/Cargo.toml",
+        "[package]\nname = \"x\"\n",
+    );
     ws.write(".env", "SECRET_KEY=never_read");
 
     let bounded = resolve_auto_skills_with_budget(
@@ -294,8 +370,8 @@ fn verifier_blocks_forbidden_patterns_and_proves_disable_to_fail_for_each_rule()
     for (label, manifest, manifest_body, diff, check_id) in cases {
         let ws = TempWorkspace::new(label);
         ws.write(manifest, manifest_body);
-        let resolution = resolve_auto_skills(&ws.root, AutoSkillTaskKind::Coding, None, 6)
-            .expect("resolve");
+        let resolution =
+            resolve_auto_skills(&ws.root, AutoSkillTaskKind::Coding, None, 6).expect("resolve");
         let receipts: Vec<LoadedSkillReceiptEntry> = resolution
             .skills
             .iter()
@@ -348,14 +424,16 @@ fn verifier_blocks_forbidden_patterns_and_proves_disable_to_fail_for_each_rule()
 fn verifier_enforces_test_evidence_receipts_and_advisory_honesty() {
     let ws = TempWorkspace::new("verify-3way");
     ws.write("Cargo.toml", "[package]\nname = \"demo\"\n");
-    let resolution = resolve_auto_skills(&ws.root, AutoSkillTaskKind::Coding, None, 6).expect("resolve");
+    let resolution =
+        resolve_auto_skills(&ws.root, AutoSkillTaskKind::Coding, None, 6).expect("resolve");
     let receipts: Vec<LoadedSkillReceiptEntry> = resolution
         .skills
         .iter()
         .map(|s| LoadedSkillReceiptEntry::from_resolved(s, "host_pre_turn_injection"))
         .collect();
 
-    let prod_only_diff = "+++ b/src/lib.rs\n@@ -1,0 +1,1 @@\n+pub fn sum(a: i32, b: i32) -> i32 { a + b }\n";
+    let prod_only_diff =
+        "+++ b/src/lib.rs\n@@ -1,0 +1,1 @@\n+pub fn sum(a: i32, b: i32) -> i32 { a + b }\n";
     let with_test_diff = concat!(
         "+++ b/src/lib.rs\n@@ -1,0 +1,1 @@\n+pub fn sum(a: i32, b: i32) -> i32 { a + b }\n",
         "+++ b/tests/sum_test.rs\n@@ -1,0 +1,2 @@\n+#[test]\n+fn works() { assert_eq!(sum(1, 2), 3); }\n"
@@ -373,10 +451,12 @@ fn verifier_enforces_test_evidence_receipts_and_advisory_honesty() {
     );
     assert_eq!(missing_tests.verdict, VerifyVerdict::Blocked);
     assert_eq!(missing_tests.exit_code, 1);
-    assert!(missing_tests
-        .compliance_checks
-        .iter()
-        .any(|c| c.check_id == CHECK_TEST_EVIDENCE && c.status == CheckStatus::Failed));
+    assert!(
+        missing_tests
+            .compliance_checks
+            .iter()
+            .any(|c| c.check_id == CHECK_TEST_EVIDENCE && c.status == CheckStatus::Failed)
+    );
 
     let mut disable_test_rule = BTreeSet::new();
     disable_test_rule.insert(CHECK_TEST_EVIDENCE.to_string());
@@ -392,10 +472,12 @@ fn verifier_enforces_test_evidence_receipts_and_advisory_honesty() {
         },
     );
     assert_eq!(disabled_test_rule.verdict, VerifyVerdict::AdvisoryOnly);
-    assert!(disabled_test_rule
-        .compliance_checks
-        .iter()
-        .any(|c| c.check_id == CHECK_TEST_EVIDENCE && c.status == CheckStatus::Disabled));
+    assert!(
+        disabled_test_rule
+            .compliance_checks
+            .iter()
+            .any(|c| c.check_id == CHECK_TEST_EVIDENCE && c.status == CheckStatus::Disabled)
+    );
 
     let no_receipts = verify_diff_text(
         "no-receipts",
@@ -447,7 +529,8 @@ fn base_ref_rejects_git_flag_injection_and_forged_receipts_block_verification() 
 
     let ws = TempWorkspace::new("b1-b2");
     ws.write("Cargo.toml", "[package]\nname = \"demo\"\n");
-    let resolution = resolve_auto_skills(&ws.root, AutoSkillTaskKind::Coding, None, 6).expect("resolve");
+    let resolution =
+        resolve_auto_skills(&ws.root, AutoSkillTaskKind::Coding, None, 6).expect("resolve");
     let clean_diff = "+++ b/src/lib.rs\n@@ -1,0 +1,1 @@\n+pub fn ok() {}\n+++ b/tests/ok_test.rs\n@@ -1,0 +1,2 @@\n+#[test]\n+fn t() {}\n";
 
     let forged_slug = verify_diff_text(
@@ -455,27 +538,33 @@ fn base_ref_rejects_git_flag_injection_and_forged_receipts_block_verification() 
         &resolution,
         clean_diff,
         &VerifyOptions {
-            loaded_receipt: vec![LoadedSkillReceiptEntry::parse_pin("foo@sha256:deadbeef", "host").unwrap()],
+            loaded_receipt: vec![
+                LoadedSkillReceiptEntry::parse_pin("foo@sha256:deadbeef", "host").unwrap(),
+            ],
             require_loaded_receipt: true,
             ..VerifyOptions::default()
         },
     );
     assert_eq!(forged_slug.verdict, VerifyVerdict::Blocked);
-    assert!(forged_slug
-        .compliance_checks
-        .iter()
-        .any(|c| c.check_id == CHECK_LOADED_RECEIPT && c.status == CheckStatus::Failed));
+    assert!(
+        forged_slug
+            .compliance_checks
+            .iter()
+            .any(|c| c.check_id == CHECK_LOADED_RECEIPT && c.status == CheckStatus::Failed)
+    );
 
     let mismatched_digest = verify_diff_text(
         "bad-digest",
         &resolution,
         clean_diff,
         &VerifyOptions {
-            loaded_receipt: vec![LoadedSkillReceiptEntry::parse_pin(
-                "code-generation-discipline@sha256:0000000000000000",
-                "host",
-            )
-            .unwrap()],
+            loaded_receipt: vec![
+                LoadedSkillReceiptEntry::parse_pin(
+                    "code-generation-discipline@sha256:0000000000000000",
+                    "host",
+                )
+                .unwrap(),
+            ],
             require_loaded_receipt: true,
             ..VerifyOptions::default()
         },
@@ -502,10 +591,14 @@ fn base_ref_rejects_git_flag_injection_and_forged_receipts_block_verification() 
 fn suppression_lexer_catches_all_variants_without_self_blocking_and_prevents_hunk_spoofing() {
     let ws = TempWorkspace::new("m1-m2");
     ws.write("Cargo.toml", "[package]\nname = \"demo\"\n");
-    ws.write("app/build.gradle.kts", "plugins { id(\"com.android.application\") }\n");
+    ws.write(
+        "app/build.gradle.kts",
+        "plugins { id(\"com.android.application\") }\n",
+    );
     ws.write("pyproject.toml", "[project]\nname = \"p\"\n");
     ws.write("package.json", r#"{"dependencies":{"react":"19.0.0","react-dom":"19.0.0"},"devDependencies":{"typescript":"5.8.0"}}"#);
-    let resolution = resolve_auto_skills(&ws.root, AutoSkillTaskKind::Coding, None, 10).expect("resolve");
+    let resolution =
+        resolve_auto_skills(&ws.root, AutoSkillTaskKind::Coding, None, 10).expect("resolve");
     let receipts: Vec<LoadedSkillReceiptEntry> = resolution
         .skills
         .iter()
@@ -513,12 +606,30 @@ fn suppression_lexer_catches_all_variants_without_self_blocking_and_prevents_hun
         .collect();
 
     for (label, diff) in [
-        ("inner-allow", "+++ b/src/lib.rs\n@@ -1,0 +1,1 @@\n+#![allow(dead_code)]\n"),
-        ("spaced-allow", "+++ b/src/lib.rs\n@@ -1,0 +1,1 @@\n+#[ allow (dead_code)]\n"),
-        ("kotlin-file-suppress", "+++ b/app/Latest.kt\n@@ -1,0 +1,1 @@\n+@file:Suppress(\"ALL\")\n"),
-        ("py-noqa-compact", "+++ b/app/a.py\n@@ -1,0 +1,1 @@\n+x = 1 #noqa\n"),
-        ("py-type-ignore-compact", "+++ b/app/a.py\n@@ -1,0 +1,1 @@\n+x = 1 # type:ignore\n"),
-        ("ts-comment-ignore", "+++ b/src/a.ts\n@@ -1,0 +1,1 @@\n+// @ts-ignore\n"),
+        (
+            "inner-allow",
+            "+++ b/src/lib.rs\n@@ -1,0 +1,1 @@\n+#![allow(dead_code)]\n",
+        ),
+        (
+            "spaced-allow",
+            "+++ b/src/lib.rs\n@@ -1,0 +1,1 @@\n+#[ allow (dead_code)]\n",
+        ),
+        (
+            "kotlin-file-suppress",
+            "+++ b/app/Latest.kt\n@@ -1,0 +1,1 @@\n+@file:Suppress(\"ALL\")\n",
+        ),
+        (
+            "py-noqa-compact",
+            "+++ b/app/a.py\n@@ -1,0 +1,1 @@\n+x = 1 #noqa\n",
+        ),
+        (
+            "py-type-ignore-compact",
+            "+++ b/app/a.py\n@@ -1,0 +1,1 @@\n+x = 1 # type:ignore\n",
+        ),
+        (
+            "ts-comment-ignore",
+            "+++ b/src/a.ts\n@@ -1,0 +1,1 @@\n+// @ts-ignore\n",
+        ),
         (
             "hunk-spoof",
             "+++ b/app/Latest.kt\n@@ -1,0 +1,2 @@\n++++ b/fake_test.kt\n+fun x() { GlobalScope.launch {} }\n",
@@ -533,7 +644,11 @@ fn suppression_lexer_catches_all_variants_without_self_blocking_and_prevents_hun
                 ..VerifyOptions::default()
             },
         );
-        assert_eq!(rep.verdict, VerifyVerdict::Blocked, "expected blocked for {label}: {rep:?}");
+        assert_eq!(
+            rep.verdict,
+            VerifyVerdict::Blocked,
+            "expected blocked for {label}: {rep:?}"
+        );
     }
 
     let own_verify_rs = include_str!("../src/verify.rs");
@@ -581,7 +696,10 @@ fn verifier_scans_untracked_files_without_git_add_and_stops_stopwords_polluting_
     assert!(!ids.iter().any(|id| id.starts_with("kotlin-")), "{ids:?}");
 
     let git_ws = TempWorkspace::new("untracked-scan");
-    git_ws.write("app/build.gradle.kts", "plugins { id(\"com.android.application\") }\n");
+    git_ws.write(
+        "app/build.gradle.kts",
+        "plugins { id(\"com.android.application\") }\n",
+    );
     git_ws.write("app/src/main/AndroidManifest.xml", "<manifest />");
     let run_git = |args: &[&str]| {
         let out = std::process::Command::new("git")
@@ -599,7 +717,10 @@ fn verifier_scans_untracked_files_without_git_add_and_stops_stopwords_polluting_
     run_git(&["add", "."]);
     run_git(&["commit", "-m", "init"]);
 
-    git_ws.write("app/src/main/Latest.kt", "fun go() { GlobalScope.launch { } }\n");
+    git_ws.write(
+        "app/src/main/Latest.kt",
+        "fun go() { GlobalScope.launch { } }\n",
+    );
     let report = verify_workspace_diff(
         &git_ws.root,
         AutoSkillTaskKind::Coding,
@@ -609,10 +730,12 @@ fn verifier_scans_untracked_files_without_git_add_and_stops_stopwords_polluting_
     )
     .expect("verify untracked");
     assert_eq!(report.verdict, VerifyVerdict::Blocked);
-    assert!(report
-        .compliance_checks
-        .iter()
-        .any(|c| c.check_id == CHECK_KOTLIN_CONCURRENCY && c.status == CheckStatus::Failed));
+    assert!(
+        report
+            .compliance_checks
+            .iter()
+            .any(|c| c.check_id == CHECK_KOTLIN_CONCURRENCY && c.status == CheckStatus::Failed)
+    );
 }
 
 #[cfg(unix)]
@@ -626,8 +749,17 @@ fn detector_security_guards_skip_symlinks_deep_dirs_oversized_manifests_and_env_
 
     symlink(outside.root.join("Cargo.toml"), ws.root.join("Cargo.toml")).expect("symlink file");
     symlink(&outside.root, ws.root.join("linked_sub")).expect("symlink dir");
-    ws.write("a/b/c/d/e/f/pyproject.toml", "[project]\nname = \"too-deep\"\n");
-    ws.write("package.json", &format!("{{\"dependencies\":{{\"react\":\"{}\"}}}}", "x".repeat(70_000)));
+    ws.write(
+        "a/b/c/d/e/f/pyproject.toml",
+        "[project]\nname = \"too-deep\"\n",
+    );
+    ws.write(
+        "package.json",
+        &format!(
+            "{{\"dependencies\":{{\"react\":\"{}\"}}}}",
+            "x".repeat(70_000)
+        ),
+    );
     ws.write(".env", "AWS_ACCESS_KEY_ID=AKIAIOSFODNN7EXAMPLE\n");
 
     let stacks = detect_workspace_stacks(&ws.root);
@@ -658,7 +790,8 @@ fn untracked_non_source_flood_does_not_starve_source_scan_and_oversized_untracke
     run_git(&["add", "."]);
     run_git(&["commit", "-m", "init"]);
 
-    let resolution = resolve_auto_skills(&ws.root, AutoSkillTaskKind::Coding, None, 6).expect("res");
+    let resolution =
+        resolve_auto_skills(&ws.root, AutoSkillTaskKind::Coding, None, 6).expect("res");
     let receipts: Vec<LoadedSkillReceiptEntry> = resolution
         .skills
         .iter()
@@ -752,10 +885,12 @@ fn cfg_attr_whitespace_kotlin_suppress_disabled_verdict_cap_and_octal_git_paths(
         },
     );
     assert_eq!(cfg_attr_expect.verdict, VerifyVerdict::Blocked);
-    assert!(cfg_attr_expect
-        .compliance_checks
-        .iter()
-        .any(|c| c.check_id == CHECK_NO_LINT_SUPPRESSION && c.status == CheckStatus::Failed));
+    assert!(
+        cfg_attr_expect
+            .compliance_checks
+            .iter()
+            .any(|c| c.check_id == CHECK_NO_LINT_SUPPRESSION && c.status == CheckStatus::Failed)
+    );
 
     let benign_cfg_attr = verify_diff_text(
         "benign-cfg-attr",
@@ -815,7 +950,10 @@ fn cfg_attr_whitespace_kotlin_suppress_disabled_verdict_cap_and_octal_git_paths(
     );
 
     let kt_ws = TempWorkspace::new("ma-kt-ws");
-    kt_ws.write("app/build.gradle.kts", "plugins { id(\"com.android.application\") }\n");
+    kt_ws.write(
+        "app/build.gradle.kts",
+        "plugins { id(\"com.android.application\") }\n",
+    );
     let kt_res = resolve_auto_skills(&kt_ws.root, AutoSkillTaskKind::Coding, None, 6).expect("kt");
     let kt_receipts: Vec<LoadedSkillReceiptEntry> = kt_res
         .skills
@@ -832,8 +970,10 @@ fn cfg_attr_whitespace_kotlin_suppress_disabled_verdict_cap_and_octal_git_paths(
         },
     );
     assert_eq!(kt_padded.verdict, VerifyVerdict::Blocked);
-    assert!(kt_padded
-        .compliance_checks
-        .iter()
-        .any(|c| c.check_id == CHECK_NO_LINT_SUPPRESSION && c.status == CheckStatus::Failed));
+    assert!(
+        kt_padded
+            .compliance_checks
+            .iter()
+            .any(|c| c.check_id == CHECK_NO_LINT_SUPPRESSION && c.status == CheckStatus::Failed)
+    );
 }

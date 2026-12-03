@@ -21,9 +21,7 @@ use af_desk_server::providers::{
     ResolvedPermission, SupportedProvider, TurnInstructions, TurnRequest, TurnTransport,
     all_provider_dtos,
 };
-use af_desk_server::server::{
-    RunningServer, spawn_server_with_isolated_discovery,
-};
+use af_desk_server::server::{RunningServer, spawn_server_with_isolated_discovery};
 use af_desk_server::session_runner::{ToolProfile, TurnPermissionPolicy};
 use af_desk_server::setup_status::{SetupProbeEnv, login_command_spec};
 use http::{Method, Request, StatusCode};
@@ -415,7 +413,12 @@ async fn every_provider_injects_default_and_project_instructions() {
             routing: None,
             readonly_mcp: None,
         });
-        assert_instructions_delivered(provider, &first, false, DEFAULT_AGENTFLOW_INSTRUCTIONS_MD.trim());
+        assert_instructions_delivered(
+            provider,
+            &first,
+            false,
+            DEFAULT_AGENTFLOW_INSTRUCTIONS_MD.trim(),
+        );
         assert_instructions_delivered(provider, &first, false, proj_rule);
 
         let resume = provider.launch(&TurnRequest {
@@ -458,8 +461,13 @@ async fn every_provider_injects_default_and_project_instructions() {
 
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         let snap = loop {
-            let (snap_st, snap) =
-                http_req(port, Method::GET, &format!("/api/sessions/{sid}/snapshot"), None).await;
+            let (snap_st, snap) = http_req(
+                port,
+                Method::GET,
+                &format!("/api/sessions/{sid}/snapshot"),
+                None,
+            )
+            .await;
             assert_eq!(snap_st, StatusCode::OK);
             if snap["session"]["status"] == "idle" {
                 break snap;
@@ -497,7 +505,11 @@ fn assert_provider_permission_flags(
                 ToolProfile::NoTools => assert!(spec.args.windows(2).any(|w| w == ["--tools", ""])),
                 ToolProfile::ReadOnlyExplorer => match isolation {
                     IsolationScope::Session => {
-                        assert!(spec.args.windows(2).any(|w| w == ["--tools", "Read,Grep,Glob"]));
+                        assert!(
+                            spec.args
+                                .windows(2)
+                                .any(|w| w == ["--tools", "Read,Grep,Glob"])
+                        );
                         assert!(
                             !spec
                                 .args
@@ -521,17 +533,39 @@ fn assert_provider_permission_flags(
             }
             match policy {
                 TurnPermissionPolicy::ReadOnly | TurnPermissionPolicy::Supervised => {
-                    assert!(!spec.args.iter().any(|a| a == "--dangerously-skip-permissions"));
-                    assert!(!spec.args.windows(2).any(|w| w == ["--permission-mode", "acceptEdits"]));
+                    assert!(
+                        !spec
+                            .args
+                            .iter()
+                            .any(|a| a == "--dangerously-skip-permissions")
+                    );
+                    assert!(
+                        !spec
+                            .args
+                            .windows(2)
+                            .any(|w| w == ["--permission-mode", "acceptEdits"])
+                    );
                 }
                 TurnPermissionPolicy::UnattendedReject => {
-                    assert!(spec.args.windows(2).any(|w| w == ["--permission-mode", "dontAsk"]));
+                    assert!(
+                        spec.args
+                            .windows(2)
+                            .any(|w| w == ["--permission-mode", "dontAsk"])
+                    );
                 }
                 TurnPermissionPolicy::WorkspaceAutoEdit => {
-                    assert!(spec.args.windows(2).any(|w| w == ["--permission-mode", "acceptEdits"]));
+                    assert!(
+                        spec.args
+                            .windows(2)
+                            .any(|w| w == ["--permission-mode", "acceptEdits"])
+                    );
                 }
                 TurnPermissionPolicy::FullBypass => {
-                    assert!(spec.args.iter().any(|a| a == "--dangerously-skip-permissions"));
+                    assert!(
+                        spec.args
+                            .iter()
+                            .any(|a| a == "--dangerously-skip-permissions")
+                    );
                 }
             }
         }
@@ -542,26 +576,53 @@ fn assert_provider_permission_flags(
             );
             match profile {
                 ToolProfile::NoTools | ToolProfile::ReadOnlyExplorer => {
-                    assert!(spec.args.windows(2).any(|w| w == ["--sandbox", "read-only"]));
+                    assert!(
+                        spec.args
+                            .windows(2)
+                            .any(|w| w == ["--sandbox", "read-only"])
+                    );
                 }
                 ToolProfile::WriteWorker => {
-                    assert!(!spec.args.windows(2).any(|w| w == ["--sandbox", "read-only"]));
+                    assert!(
+                        !spec
+                            .args
+                            .windows(2)
+                            .any(|w| w == ["--sandbox", "read-only"])
+                    );
                 }
             }
             match policy {
                 TurnPermissionPolicy::ReadOnly | TurnPermissionPolicy::Supervised => {
-                    assert!(!spec.args.iter().any(|a| a == "--dangerously-bypass-approvals-and-sandbox"));
-                    assert!(!spec.args.iter().any(|a| a.contains("sandbox_mode=\"workspace-write\"")));
+                    assert!(
+                        !spec
+                            .args
+                            .iter()
+                            .any(|a| a == "--dangerously-bypass-approvals-and-sandbox")
+                    );
+                    assert!(
+                        !spec
+                            .args
+                            .iter()
+                            .any(|a| a.contains("sandbox_mode=\"workspace-write\""))
+                    );
                 }
                 TurnPermissionPolicy::UnattendedReject => {
                     assert!(spec.args.iter().any(|a| a == "approval_policy=\"never\""));
                 }
                 TurnPermissionPolicy::WorkspaceAutoEdit => {
-                    assert!(spec.args.iter().any(|a| a == "sandbox_mode=\"workspace-write\""));
+                    assert!(
+                        spec.args
+                            .iter()
+                            .any(|a| a == "sandbox_mode=\"workspace-write\"")
+                    );
                     assert!(spec.args.iter().any(|a| a == "approval_policy=\"never\""));
                 }
                 TurnPermissionPolicy::FullBypass => {
-                    assert!(spec.args.iter().any(|a| a == "--dangerously-bypass-approvals-and-sandbox"));
+                    assert!(
+                        spec.args
+                            .iter()
+                            .any(|a| a == "--dangerously-bypass-approvals-and-sandbox")
+                    );
                 }
             }
         }
@@ -810,7 +871,10 @@ fn permission_matrix_matches_adr_0012_option1() {
 
 #[test]
 fn unattended_non_full_never_prompts() {
-    let empty_instructions = TurnInstructions::compose(None, EffectiveInstructions::load(Path::new("/nonexistent-conformance"), None));
+    let empty_instructions = TurnInstructions::compose(
+        None,
+        EffectiveInstructions::load(Path::new("/nonexistent-conformance"), None),
+    );
     let env = AccountRuntimeEnv::default();
 
     for provider in SupportedProvider::ALL {
@@ -841,7 +905,9 @@ fn unattended_non_full_never_prompts() {
             match provider {
                 SupportedProvider::Claude => {
                     assert!(
-                        spec.args.windows(2).any(|w| w == ["--permission-mode", "dontAsk"]),
+                        spec.args
+                            .windows(2)
+                            .any(|w| w == ["--permission-mode", "dontAsk"]),
                         "unattended claude must include --permission-mode dontAsk"
                     );
                 }
@@ -866,7 +932,8 @@ fn unattended_non_full_never_prompts() {
                             { "optionId": "reject", "kind": "reject_once" }
                         ]
                     });
-                    let edit_res = permission_outcome_for_policy(perm.profile(), perm.policy(), &edit_req);
+                    let edit_res =
+                        permission_outcome_for_policy(perm.profile(), perm.policy(), &edit_req);
                     assert_eq!(edit_res["outcome"], "selected");
                     assert_eq!(edit_res["optionId"], "reject");
 
@@ -877,11 +944,13 @@ fn unattended_non_full_never_prompts() {
                             { "optionId": "reject", "kind": "reject_once" }
                         ]
                     });
-                    let int_res =
-                        permission_outcome_for_policy(perm.profile(), perm.policy(), &interaction_req);
+                    let int_res = permission_outcome_for_policy(
+                        perm.profile(),
+                        perm.policy(),
+                        &interaction_req,
+                    );
                     assert!(
-                        int_res["optionId"] == "reject"
-                            || int_res["outcome"] == "cancelled",
+                        int_res["optionId"] == "reject" || int_res["outcome"] == "cancelled",
                         "unattended interaction must reject or cancel immediately: {int_res}"
                     );
                 }
@@ -894,8 +963,13 @@ async fn wait_for_session_idle_and_slot_release(srv: &RunningServer, sid: &str) 
     let port = srv.port();
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     loop {
-        let (st, snap) =
-            http_req(port, Method::GET, &format!("/api/sessions/{sid}/snapshot"), None).await;
+        let (st, snap) = http_req(
+            port,
+            Method::GET,
+            &format!("/api/sessions/{sid}/snapshot"),
+            None,
+        )
+        .await;
         assert_eq!(st, StatusCode::OK);
         let status = snap["session"]["status"].as_str().unwrap_or("");
         if status != "running" && status != "starting" && srv.active_turn_count() == 0 {
@@ -941,9 +1015,10 @@ async fn cancel_and_terminal_paths_release_active_turn_slot() {
 
         let pid_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         let (child_pid, grandchild_pid) = loop {
-            if let (Ok(raw_child), Ok(raw_gc)) =
-                (fs::read_to_string(&slow_pid), fs::read_to_string(&slow_gc_pid))
-            {
+            if let (Ok(raw_child), Ok(raw_gc)) = (
+                fs::read_to_string(&slow_pid),
+                fs::read_to_string(&slow_gc_pid),
+            ) {
                 let c = raw_child.trim().to_string();
                 let g = raw_gc.trim().to_string();
                 if !c.is_empty() && !g.is_empty() {
@@ -1038,7 +1113,10 @@ async fn cancel_and_terminal_paths_release_active_turn_slot() {
         )
         .await;
         assert_eq!(st, StatusCode::CREATED);
-        let ok_sid = ok_created["sessionId"].as_str().expect("ok sid").to_string();
+        let ok_sid = ok_created["sessionId"]
+            .as_str()
+            .expect("ok sid")
+            .to_string();
         let ok_snap = wait_for_session_idle_and_slot_release(&srv, &ok_sid).await;
         assert_eq!(ok_snap["session"]["status"], "idle");
         assert_eq!(srv.active_turn_count(), 0);
@@ -1058,7 +1136,10 @@ async fn cancel_and_terminal_paths_release_active_turn_slot() {
         )
         .await;
         assert_eq!(st, StatusCode::CREATED);
-        let fail_sid = fail_created["sessionId"].as_str().expect("fail sid").to_string();
+        let fail_sid = fail_created["sessionId"]
+            .as_str()
+            .expect("fail sid")
+            .to_string();
         let fail_snap = wait_for_session_idle_and_slot_release(&srv, &fail_sid).await;
         assert_eq!(fail_snap["session"]["status"], "idle");
         assert_eq!(fail_snap["turns"][0]["status"], "failed");
@@ -1086,7 +1167,10 @@ async fn cancel_and_terminal_paths_release_active_turn_slot() {
         assert_eq!(missing_snap["session"]["status"], "idle");
         assert_eq!(missing_snap["turns"][0]["status"], "failed");
         assert_eq!(missing_snap["items"][1]["item"]["kind"], "error");
-        assert_eq!(missing_snap["items"][1]["item"]["error"]["code"], "cli_spawn_failed");
+        assert_eq!(
+            missing_snap["items"][1]["item"]["error"]["code"],
+            "cli_spawn_failed"
+        );
         assert_eq!(srv.active_turn_count(), 0);
     }
 
@@ -1103,7 +1187,8 @@ fn cli_sync_rejects_symlinks_for_every_spec() {
         let target_arg = vec![provider.id().to_string()];
 
         let skip_root = unique_temp_dir("sync-skip");
-        let skipped = sync_instructions_to_installed_clis("Rule A\n", &skip_root, Some(&target_arg));
+        let skipped =
+            sync_instructions_to_installed_clis("Rule A\n", &skip_root, Some(&target_arg));
         assert_eq!(skipped.len(), 1);
         assert_eq!(skipped[0].status, "skipped");
         assert!(!skip_root.join(spec.user_dir).exists());
@@ -1123,8 +1208,11 @@ fn cli_sync_rejects_symlinks_for_every_spec() {
         let outside_file = sym_file_root.join("outside.md");
         fs::write(&outside_file, "keep-untouched").expect("outside file");
         fs::create_dir_all(sym_file_root.join(spec.user_dir)).expect("cli dir");
-        symlink(&outside_file, sym_file_root.join(spec.user_dir).join(spec.file_name))
-            .expect("symlink file");
+        symlink(
+            &outside_file,
+            sym_file_root.join(spec.user_dir).join(spec.file_name),
+        )
+        .expect("symlink file");
         let sym_file_outcomes =
             sync_instructions_to_installed_clis("Rule C\n", &sym_file_root, Some(&target_arg));
         assert_eq!(sym_file_outcomes[0].status, "error");
@@ -1159,7 +1247,10 @@ fn cli_sync_rejects_symlinks_for_every_spec() {
             fs::read_to_string(backup_path).expect("read backup"),
             "prior-content\n"
         );
-        assert_eq!(fs::read_to_string(&target_file).expect("read synced"), "Rule D\n");
+        assert_eq!(
+            fs::read_to_string(&target_file).expect("read synced"),
+            "Rule D\n"
+        );
         let leftover_tmp = fs::read_dir(&cli_dir)
             .expect("read cli dir")
             .filter_map(Result::ok)
@@ -1181,11 +1272,26 @@ fn cli_sync_rejects_symlinks_for_every_spec() {
 
 #[tokio::test]
 async fn descriptor_snapshot_setup_ids_are_consistent() {
-    assert_eq!(SupportedProvider::from_id("claude"), Ok(SupportedProvider::Claude));
-    assert_eq!(SupportedProvider::from_id("claude-code"), Ok(SupportedProvider::Claude));
-    assert_eq!(SupportedProvider::from_id("codex"), Ok(SupportedProvider::Codex));
-    assert_eq!(SupportedProvider::from_id("agy"), Ok(SupportedProvider::Agy));
-    assert_eq!(SupportedProvider::from_id("antigravity"), Ok(SupportedProvider::Agy));
+    assert_eq!(
+        SupportedProvider::from_id("claude"),
+        Ok(SupportedProvider::Claude)
+    );
+    assert_eq!(
+        SupportedProvider::from_id("claude-code"),
+        Ok(SupportedProvider::Claude)
+    );
+    assert_eq!(
+        SupportedProvider::from_id("codex"),
+        Ok(SupportedProvider::Codex)
+    );
+    assert_eq!(
+        SupportedProvider::from_id("agy"),
+        Ok(SupportedProvider::Agy)
+    );
+    assert_eq!(
+        SupportedProvider::from_id("antigravity"),
+        Ok(SupportedProvider::Agy)
+    );
     for invalid in ["gemini", "cursor", "opencode", "unknown", ""] {
         assert!(
             SupportedProvider::from_id(invalid).is_err(),
@@ -1219,14 +1325,20 @@ async fn descriptor_snapshot_setup_ids_are_consistent() {
     let (snap_st, snapshot) = http_req(port, Method::GET, "/api/snapshot", None).await;
     assert_eq!(snap_st, StatusCode::OK);
     let snapshot_providers = snapshot["providers"].as_array().expect("providers array");
-    let all_ids: Vec<&str> = SupportedProvider::ALL.into_iter().map(SupportedProvider::id).collect();
+    let all_ids: Vec<&str> = SupportedProvider::ALL
+        .into_iter()
+        .map(SupportedProvider::id)
+        .collect();
     let snap_ids: Vec<&str> = snapshot_providers
         .iter()
         .filter_map(|p| p["id"].as_str())
         .collect();
     assert_eq!(snap_ids, all_ids);
 
-    for (provider, dto) in SupportedProvider::ALL.into_iter().zip(snapshot_providers.iter()) {
+    for (provider, dto) in SupportedProvider::ALL
+        .into_iter()
+        .zip(snapshot_providers.iter())
+    {
         let desc = provider.descriptor();
         assert_eq!(dto["displayName"], desc.display_name);
         assert_eq!(dto["setupLabel"], desc.setup.label);
@@ -1240,7 +1352,9 @@ async fn descriptor_snapshot_setup_ids_are_consistent() {
         );
         assert_eq!(
             dto["configRoot"],
-            desc.config_root.map(|_| json!(desc.id)).unwrap_or(Value::Null)
+            desc.config_root
+                .map(|_| json!(desc.id))
+                .unwrap_or(Value::Null)
         );
     }
 
@@ -1295,7 +1409,10 @@ async fn descriptor_snapshot_setup_ids_are_consistent() {
     )
     .await;
     assert_eq!(af_agy_st, StatusCode::BAD_REQUEST);
-    assert_eq!(af_agy_body["error"]["code"], "unsupported_af_coding_provider");
+    assert_eq!(
+        af_agy_body["error"]["code"],
+        "unsupported_af_coding_provider"
+    );
 
     let (af_legacy_st, af_legacy_body) = http_req(
         port,

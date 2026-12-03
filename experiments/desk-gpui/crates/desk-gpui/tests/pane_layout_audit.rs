@@ -44,10 +44,10 @@ mod features {
 mod remote_attach;
 #[path = "../src/schedule_pane.rs"]
 mod schedule_pane;
-#[path = "support/send_recovery_layout.rs"]
-mod send_recovery_layout;
 #[path = "../src/selectable_text.rs"]
 mod selectable_text;
+#[path = "support/send_recovery_layout.rs"]
+mod send_recovery_layout;
 #[path = "../src/settings_pane.rs"]
 mod settings_pane;
 #[path = "../src/surface_state.rs"]
@@ -82,7 +82,8 @@ mod backend {
     pub fn is_allowed_local_browser_url(raw: &str) -> bool {
         let trimmed = raw.trim();
         !trimmed.is_empty()
-            && (trimmed.starts_with("http://127.0.0.1:") || trimmed.starts_with("http://localhost:"))
+            && (trimmed.starts_with("http://127.0.0.1:")
+                || trimmed.starts_with("http://localhost:"))
     }
 }
 
@@ -123,10 +124,14 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
+use desk_protocol::qa_browser::{
+    QaBrowserConsoleEntry, QaBrowserDiagnostics, QaBrowserSessionSummary,
+    QaBrowserSessionsResponse, QaMobileDevice, QaMobileDevicesResponse,
+};
 use desk_protocol::{
     AbortTarget, AccountAuthState, AccountQuotaSnapshot, ActiveComputerSessionDto,
-    AutoFailoverScopes, ComputerStatusDto, FailoverModelRef, HostCompatibility,
-    HostDeploymentKind, McpCatalogEntry, McpMarketplaceCatalogResponse, McpMarketplaceCategory,
+    AutoFailoverScopes, ComputerStatusDto, FailoverModelRef, HostCompatibility, HostDeploymentKind,
+    McpCatalogEntry, McpMarketplaceCatalogResponse, McpMarketplaceCategory,
     McpMarketplaceHostCompat, McpMarketplaceHostKind, McpMarketplaceInstallView,
     McpMarketplaceRiskTier, McpMarketplaceTransport, McpMarketplaceTrustTier, McpServerSpec,
     ProfileIsolation, ProviderAccount, ProviderAccountAuthMode, ProviderAccountStatus,
@@ -134,14 +139,10 @@ use desk_protocol::{
     QaRequestState, RoomDetail, RoomMemberRef, RoomMessage, RoomProgressEvent, RoomSummary,
     ScheduleCalendarResponse, ScheduleOccurrenceItem, ScheduleRoutineItem, ScheduleUpcomingItem,
 };
-use desk_protocol::qa_browser::{
-    QaBrowserConsoleEntry, QaBrowserDiagnostics, QaBrowserSessionSummary,
-    QaBrowserSessionsResponse, QaMobileDevice, QaMobileDevicesResponse,
-};
 use gpui::{
-    AnyElement, App, AppContext, Application, AvailableSpace, Bounds, Context, Entity,
-    IntoElement, ParentElement, Pixels, Render, Styled, Window, WindowBounds, WindowOptions,
-    canvas, div, point, px, size,
+    AnyElement, App, AppContext, Application, AvailableSpace, Bounds, Context, Entity, IntoElement,
+    ParentElement, Pixels, Render, Styled, Window, WindowBounds, WindowOptions, canvas, div, point,
+    px, size,
 };
 use image::{ExtendedColorType, ImageEncoder, codecs::png::PngEncoder};
 
@@ -163,20 +164,18 @@ use crate::provider_accounts_view::{
     ProviderAccountsViewState, render_provider_accounts_settings_observed,
 };
 use crate::schedule_pane::{SchedulePane, SchedulePaneCallbacks};
-use crate::settings_pane::{
-    SettingsLayoutProbe, SettingsPane, SettingsPaneCallbacks, SettingsTab,
-};
+use crate::settings_pane::{SettingsLayoutProbe, SettingsPane, SettingsPaneCallbacks, SettingsTab};
 use crate::surface_state::{PinnedAbortEntry, RequestBanner};
-use crate::ui_components::factory_stop::FactoryStopControl;
 use crate::task_pane::{
     BotSidebarItem, RoomSidebarItem, SidebarCallbacks, TaskListPane, TaskSessionItem,
 };
 use crate::theme::{ThemeMode, ThemePalette};
 use crate::thread_pane::{ThreadItemView, ThreadPane, ThreadRoleKind};
+use crate::ui_components::factory_stop::FactoryStopControl;
 use crate::working_card::{
     WorkingBotIdentity, WorkingCardData, WorkingDetails, WorkingHeaderKind, WorkingNote,
-    WorkingNoteKind, WorkingRoomData, WorkingRoomEntry, WorkingStage, WorkingStep,
-    WorkingStepKind, WorkingStepStatus, WorkingVisualState, render_working_room_observed,
+    WorkingNoteKind, WorkingRoomData, WorkingRoomEntry, WorkingStage, WorkingStep, WorkingStepKind,
+    WorkingStepStatus, WorkingVisualState, render_working_room_observed,
 };
 
 type ProbeMap = Arc<Mutex<BTreeMap<&'static str, Bounds<Pixels>>>>;
@@ -202,11 +201,7 @@ fn bottom_of(b: Bounds<Pixels>) -> f32 {
     px_f(b.origin.y) + px_f(b.size.height)
 }
 
-fn check_no_vertical_crush(
-    label: &str,
-    b: Bounds<Pixels>,
-    failures: &mut Vec<String>,
-) {
+fn check_no_vertical_crush(label: &str, b: Bounds<Pixels>, failures: &mut Vec<String>) {
     let w = px_f(b.size.width);
     let h = px_f(b.size.height);
     if w < 28.0 && h > 44.0 {
@@ -226,14 +221,12 @@ fn check_probe_no_vertical_crush(
     }
 }
 
-fn prepaint_sized(
-    element: AnyElement,
-    width: f32,
-    height: f32,
-    window: &mut Window,
-    cx: &mut App,
-) {
-    let mut root = div().w(px(width)).h(px(height)).child(element).into_any_element();
+fn prepaint_sized(element: AnyElement, width: f32, height: f32, window: &mut Window, cx: &mut App) {
+    let mut root = div()
+        .w(px(width))
+        .h(px(height))
+        .child(element)
+        .into_any_element();
     root.prepaint_as_root(
         point(px(0.0), px(0.0)),
         size(
@@ -417,10 +410,14 @@ fn measure_qa_browser_and_diff(
     let (qa_top, qa_canvas, qa_input, qa_drawer, dev_box, dev_inner) = (
         bmap.get("qa-browser-top").copied().unwrap_or_default(),
         bmap.get("qa-browser-canvas").copied().unwrap_or_default(),
-        bmap.get("qa-browser-input-row").copied().unwrap_or_default(),
+        bmap.get("qa-browser-input-row")
+            .copied()
+            .unwrap_or_default(),
         bmap.get("qa-browser-drawer").copied().unwrap_or_default(),
         bmap.get("qa-device-list-box").copied().unwrap_or_default(),
-        bmap.get("qa-device-list-inner").copied().unwrap_or_default(),
+        bmap.get("qa-device-list-inner")
+            .copied()
+            .unwrap_or_default(),
     );
 
     println!(
@@ -474,11 +471,7 @@ fn rects_overlap(a: Bounds<Pixels>, b: Bounds<Pixels>) -> bool {
     ax0 < bx1 - EPS && bx0 < ax1 - EPS && ay0 < by1 - EPS && by0 < ay1 - EPS
 }
 
-fn measure_qa_mobile_device_rows(
-    window: &mut Window,
-    cx: &mut App,
-    failures: &mut Vec<String>,
-) {
+fn measure_qa_mobile_device_rows(window: &mut Window, cx: &mut App, failures: &mut Vec<String>) {
     let panel_w = DIFF_W;
     let panel_h = 756.0;
     let keys = [
@@ -493,8 +486,10 @@ fn measure_qa_mobile_device_rows(
         "qa-device-row-3-label",
         "qa-device-row-3-boot",
     ];
-    let mut maps: Vec<(ThemeMode, std::collections::BTreeMap<&'static str, Bounds<Pixels>>)> =
-        Vec::new();
+    let mut maps: Vec<(
+        ThemeMode,
+        std::collections::BTreeMap<&'static str, Bounds<Pixels>>,
+    )> = Vec::new();
 
     for theme in [ThemeMode::Dark, ThemeMode::Light] {
         let probe = new_probe();
@@ -566,12 +561,30 @@ fn measure_qa_mobile_device_rows(
         let r1 = bmap.get("qa-device-row-1").copied().unwrap_or_default();
         let r2 = bmap.get("qa-device-row-2").copied().unwrap_or_default();
         let r3 = bmap.get("qa-device-row-3").copied().unwrap_or_default();
-        let r2_badge = bmap.get("qa-device-row-2-badge").copied().unwrap_or_default();
-        let r2_label = bmap.get("qa-device-row-2-label").copied().unwrap_or_default();
-        let r2_boot = bmap.get("qa-device-row-2-boot").copied().unwrap_or_default();
-        let r3_badge = bmap.get("qa-device-row-3-badge").copied().unwrap_or_default();
-        let r3_label = bmap.get("qa-device-row-3-label").copied().unwrap_or_default();
-        let r3_boot = bmap.get("qa-device-row-3-boot").copied().unwrap_or_default();
+        let r2_badge = bmap
+            .get("qa-device-row-2-badge")
+            .copied()
+            .unwrap_or_default();
+        let r2_label = bmap
+            .get("qa-device-row-2-label")
+            .copied()
+            .unwrap_or_default();
+        let r2_boot = bmap
+            .get("qa-device-row-2-boot")
+            .copied()
+            .unwrap_or_default();
+        let r3_badge = bmap
+            .get("qa-device-row-3-badge")
+            .copied()
+            .unwrap_or_default();
+        let r3_label = bmap
+            .get("qa-device-row-3-label")
+            .copied()
+            .unwrap_or_default();
+        let r3_boot = bmap
+            .get("qa-device-row-3-boot")
+            .copied()
+            .unwrap_or_default();
 
         println!(
             "[qa_mobile_devices] ({theme:?}) box=({:.1}x{:.1} r={:.1}) | r0_android=({:.1}x{:.1}) r1_ios=({:.1}x{:.1}) r2_booting=({:.1}x{:.1} boot={:.1}x{:.1}) r3_shutdown=({:.1}x{:.1} boot={:.1}x{:.1})",
@@ -792,7 +805,10 @@ fn measure_bots_pane(
     let hero_act = map.get("bots-hero-actions").copied().unwrap_or_default();
     let comp_card = map.get("bots-composer-card").copied().unwrap_or_default();
     let comp_hints = map.get("bots-composer-hints").copied().unwrap_or_default();
-    let comp_acts = map.get("bots-composer-actions").copied().unwrap_or_default();
+    let comp_acts = map
+        .get("bots-composer-actions")
+        .copied()
+        .unwrap_or_default();
     let picker_b = bots_pane
         .read(cx)
         .model_picker_trigger_bounds
@@ -836,17 +852,22 @@ fn measure_bots_pane(
             ("tool", "WebSearch", None),
             ("skill", "bug-reproduction", None),
             ("bot", "딥 드릴", None),
-            ("tool", "mcp_very_long_tool_name_without_spaces_0123456789abcdef", None),
+            (
+                "tool",
+                "mcp_very_long_tool_name_without_spaces_0123456789abcdef",
+                None,
+            ),
         ],
         ThemePalette::for_mode(theme),
     ) {
         let s_kids: Rc<RefCell<Vec<Bounds<Pixels>>>> = Rc::new(RefCell::new(Vec::new()));
         let s_cap = Rc::clone(&s_kids);
-        let strip_wrap = div()
-            .w(px(strip_w))
-            .child(strip_el.on_children_prepainted(move |children, _, _| {
-                *s_cap.borrow_mut() = children;
-            }));
+        let strip_wrap =
+            div()
+                .w(px(strip_w))
+                .child(strip_el.on_children_prepainted(move |children, _, _| {
+                    *s_cap.borrow_mut() = children;
+                }));
         prepaint_sized(strip_wrap.into_any_element(), strip_w, 200.0, window, cx);
         let kids = s_kids.borrow();
         let max_pill_r = kids.iter().map(|b| right_of(*b)).fold(0.0f32, f32::max);
@@ -911,7 +932,10 @@ fn measure_bots_pane(
             failures,
         );
         let c_center = cmap.get("bots-body-first").copied().unwrap_or_default();
-        let banner = cmap.get("bots-computer-banner").copied().unwrap_or_default();
+        let banner = cmap
+            .get("bots-computer-banner")
+            .copied()
+            .unwrap_or_default();
         let info = cmap
             .get("bots-computer-banner-info")
             .copied()
@@ -1006,16 +1030,29 @@ fn measure_bots_pane(
             );
         });
         prepaint_sized(
-            div().w(px(pane_w)).h(px(pane_h)).child(bots_pane.clone()).into_any_element(),
+            div()
+                .w(px(pane_w))
+                .h(px(pane_h))
+                .child(bots_pane.clone())
+                .into_any_element(),
             pane_w,
             pane_h,
             window,
             cx,
         );
         let smap = probe.lock().expect("sprobe").clone();
-        let s_card = smap.get("bots-stream-msg-card").copied().unwrap_or_default();
-        let s_hdr = smap.get("bots-stream-msg-header").copied().unwrap_or_default();
-        let s_body = smap.get("bots-stream-msg-body").copied().unwrap_or_default();
+        let s_card = smap
+            .get("bots-stream-msg-card")
+            .copied()
+            .unwrap_or_default();
+        let s_hdr = smap
+            .get("bots-stream-msg-header")
+            .copied()
+            .unwrap_or_default();
+        let s_body = smap
+            .get("bots-stream-msg-body")
+            .copied()
+            .unwrap_or_default();
         let card_w = px_f(s_card.size.width);
         let card_inner_w = (card_w - 34.0).max(1.0);
         let body_w = px_f(s_body.size.width);
@@ -1068,15 +1105,25 @@ fn measure_bots_pane(
         );
     });
     prepaint_sized(
-        div().w(px(pane_w)).h(px(pane_h)).child(bots_pane.clone()).into_any_element(),
+        div()
+            .w(px(pane_w))
+            .h(px(pane_h))
+            .child(bots_pane.clone())
+            .into_any_element(),
         pane_w,
         pane_h,
         window,
         cx,
     );
     let fmap = probe.lock().expect("fprobe").clone();
-    let f_card = fmap.get("bots-stream-msg-card").copied().unwrap_or_default();
-    let f_body = fmap.get("bots-stream-msg-body").copied().unwrap_or_default();
+    let f_card = fmap
+        .get("bots-stream-msg-card")
+        .copied()
+        .unwrap_or_default();
+    let f_body = fmap
+        .get("bots-stream-msg-body")
+        .copied()
+        .unwrap_or_default();
     let final_body_w = px_f(f_body.size.width);
     if let Some(first_w) = first_stream_body_w
         && (first_w - final_body_w).abs() > EPS
@@ -1160,7 +1207,10 @@ fn measure_bots_pane(
     let r_sub = rmap.get("bots-room-submit").copied().unwrap_or_default();
     let r_card = rmap.get("bots-room-msg-card").copied().unwrap_or_default();
     let r_meta = rmap.get("bots-room-msg-meta").copied().unwrap_or_default();
-    let r_summary = rmap.get("bots-room-msg-summary").copied().unwrap_or_default();
+    let r_summary = rmap
+        .get("bots-room-msg-summary")
+        .copied()
+        .unwrap_or_default();
     let r_text = rmap.get("bots-room-msg-text").copied().unwrap_or_default();
     let r_wk_stop = rmap.get("wk-room-stop-all").copied().unwrap_or_default();
     let r_card_w = px_f(r_card.size.width);
@@ -1360,15 +1410,12 @@ fn measure_thread_pane(
     let probe = new_probe();
 
     let thread_pane = cx.new(|cx| {
-        let mut pane = ThreadPane::new(
-            cx,
-            Arc::new(|_| {}),
-            Arc::new(|| {}),
-            Arc::new(|| {}),
-        );
+        let mut pane = ThreadPane::new(cx, Arc::new(|_| {}), Arc::new(|| {}), Arc::new(|| {}));
         pane.theme_mode = theme;
         pane.show_header = true;
-        pane.session_title = "매우 긴 한국어 작업 대화 제목이 상태 배지를 화면 밖으로 밀어내지 않아야 합니다".to_string();
+        pane.session_title =
+            "매우 긴 한국어 작업 대화 제목이 상태 배지를 화면 밖으로 밀어내지 않아야 합니다"
+                .to_string();
         pane.session_status = "running".to_string();
         pane.layout_probe = Some(Arc::clone(&probe));
         pane.set_model_picker_state(sample_picker_providers(), None, false, cx);
@@ -1380,8 +1427,14 @@ fn measure_thread_pane(
     check_probe_no_vertical_crush(&format!("thread_pane {win_w}x{win_h}"), &map, failures);
     let hdr_title = map.get("thread-header-title").copied().unwrap_or_default();
     let hdr_badge = map.get("thread-header-badge").copied().unwrap_or_default();
-    let comp_hints = map.get("thread-composer-hints").copied().unwrap_or_default();
-    let comp_acts = map.get("thread-composer-actions").copied().unwrap_or_default();
+    let comp_hints = map
+        .get("thread-composer-hints")
+        .copied()
+        .unwrap_or_default();
+    let comp_acts = map
+        .get("thread-composer-actions")
+        .copied()
+        .unwrap_or_default();
     let send_btn = map.get("thread-send-btn").copied().unwrap_or_default();
 
     println!(
@@ -1447,18 +1500,31 @@ fn measure_thread_continuity(
     draw(window, cx);
     let list = pane.read(cx).transcript_probe().0.clone();
     assert_eq!(list.logical_scroll_top().item_ix, 30);
-    list.scroll_to(gpui::ListOffset { item_ix: 8, offset_in_item: px(11.) });
+    list.scroll_to(gpui::ListOffset {
+        item_ix: 8,
+        offset_in_item: px(11.),
+    });
     draw(window, cx);
-    let before = list.bounds_for_item(8).expect("visible anchor before update");
+    let before = list
+        .bounds_for_item(8)
+        .expect("visible anchor before update");
     rows.splice(0..0, [message(-2), message(-1)]);
     refresh(cx, &rows);
     draw(window, cx);
-    assert!(pane.read(cx).transcript_probe().1.is_none(), "history is not unread");
-    rows[2].body.push_str("\n\n긴 문단이 추가되어 이전 메시지 높이가 바뀝니다.");
+    assert!(
+        pane.read(cx).transcript_probe().1.is_none(),
+        "history is not unread"
+    );
+    rows[2]
+        .body
+        .push_str("\n\n긴 문단이 추가되어 이전 메시지 높이가 바뀝니다.");
     rows[31].body.push_str(" 이어지는 답변");
     refresh(cx, &rows);
     draw(window, cx);
-    assert!(pane.read(cx).transcript_probe().1.is_none(), "tokens are not messages");
+    assert!(
+        pane.read(cx).transcript_probe().1.is_none(),
+        "tokens are not messages"
+    );
     pane.update(cx, |pane, cx| {
         pane.open_search(window, cx);
         gpui::EntityInputHandler::replace_text_in_range(pane, None, "메시지 30", window, cx);
@@ -1471,7 +1537,9 @@ fn measure_thread_continuity(
     assert_eq!(pane.read(cx).transcript_probe().0.item_count(), 1);
     pane.update(cx, |pane, cx| pane.close_search(cx));
     draw(window, cx);
-    let after = list.bounds_for_item(10).expect("same visible anchor after insert");
+    let after = list
+        .bounds_for_item(10)
+        .expect("same visible anchor after insert");
     assert_eq!(list.logical_scroll_top().item_ix, 10);
     assert!((px_f(before.top()) - px_f(after.top())).abs() <= EPS);
     assert_eq!(pane.read(cx).transcript_probe().1, Some("message-30"));
@@ -1489,38 +1557,70 @@ fn measure_thread_continuity(
     };
     println!(
         "[thread continuity] {width}x{height} {:?}: anchor {:.1} → {:.1}, viewport bottom {:.1}, jump top {:.1}",
-        pane.read(cx).theme_mode, px_f(before.top()), px_f(after.top()),
-        bottom_of(viewport), px_f(jump.top()),
+        pane.read(cx).theme_mode,
+        px_f(before.top()),
+        px_f(after.top()),
+        bottom_of(viewport),
+        px_f(jump.top()),
     );
     assert!(viewport.size.height > px(0.) && jump.size.height > px(0.));
-    assert!(bottom_of(viewport) <= px_f(jump.top()) + EPS, "jump covers transcript");
+    assert!(
+        bottom_of(viewport) <= px_f(jump.top()) + EPS,
+        "jump covers transcript"
+    );
     rows.remove(10);
     rows.extend((31..51).map(message));
     refresh(cx, &rows);
     draw(window, cx);
     let top = list.logical_scroll_top();
-    assert_eq!(rows[top.item_ix].id, "message-9", "fold should retain next visible row");
+    assert_eq!(
+        rows[top.item_ix].id, "message-9",
+        "fold should retain next visible row"
+    );
     assert_eq!(top.offset_in_item, px(0.));
     assert_eq!(pane.read(cx).transcript_probe().1, Some("message-30"));
     let unread_ix = rows.iter().position(|row| row.id == "message-30").unwrap();
-    let unread_top = gpui::ListOffset { item_ix: unread_ix, offset_in_item: px(0.) };
+    let unread_top = gpui::ListOffset {
+        item_ix: unread_ix,
+        offset_in_item: px(0.),
+    };
     list.scroll_to(unread_top);
     draw(window, cx);
-    let marked_height = list.bounds_for_item(unread_ix).expect("visible unread row").size.height;
-    list.scroll_to(gpui::ListOffset { item_ix: list.item_count(), offset_in_item: px(0.) });
+    let marked_height = list
+        .bounds_for_item(unread_ix)
+        .expect("visible unread row")
+        .size
+        .height;
+    list.scroll_to(gpui::ListOffset {
+        item_ix: list.item_count(),
+        offset_in_item: px(0.),
+    });
     draw(window, cx);
     assert!(pane.read(cx).transcript_probe().1.is_none());
     assert!(!probe.lock().unwrap().contains_key("thread-jump"));
     list.scroll_to(unread_top);
     draw(window, cx);
-    let read_height = list.bounds_for_item(unread_ix).expect("visible read row").size.height;
-    assert!(marked_height > read_height, "unread divider must add visible height");
-    list.scroll_to(gpui::ListOffset { item_ix: list.item_count(), offset_in_item: px(0.) });
+    let read_height = list
+        .bounds_for_item(unread_ix)
+        .expect("visible read row")
+        .size
+        .height;
+    assert!(
+        marked_height > read_height,
+        "unread divider must add visible height"
+    );
+    list.scroll_to(gpui::ListOffset {
+        item_ix: list.item_count(),
+        offset_in_item: px(0.),
+    });
     rows.push(message(51));
     refresh(cx, &rows);
     draw(window, cx);
     assert_eq!(list.logical_scroll_top().item_ix, list.item_count());
-    list.scroll_to(gpui::ListOffset { item_ix: 4, offset_in_item: px(5.) });
+    list.scroll_to(gpui::ListOffset {
+        item_ix: 4,
+        offset_in_item: px(5.),
+    });
     rows.extend([message(52), message(53)]);
     refresh(cx, &rows);
     assert_eq!(pane.read(cx).transcript_probe().1, Some("message-52"));
@@ -1559,16 +1659,28 @@ fn measure_turn_diff(window: &mut Window, cx: &mut App, failures: &mut Vec<Strin
             };
             let probe = new_probe();
             let pane = cx.new(|cx| {
-                let mut pane = ThreadPane::new(cx, Arc::new(|_| {}), Arc::new(|| {}), Arc::new(|| {}));
+                let mut pane =
+                    ThreadPane::new(cx, Arc::new(|_| {}), Arc::new(|| {}), Arc::new(|| {}));
                 pane.layout_probe = Some(probe.clone());
                 pane.session_id = Some("session".into());
-                pane.set_items("session".into(), vec![ThreadItemView {
-                    id: message.id, badge: "에이전트".into(), role_kind: ThreadRoleKind::Assistant,
-                    body: message.text, meta: None, file_evidence: message.file_evidence,
-                }]);
+                pane.set_items(
+                    "session".into(),
+                    vec![ThreadItemView {
+                        id: message.id,
+                        badge: "에이전트".into(),
+                        role_kind: ThreadRoleKind::Assistant,
+                        body: message.text,
+                        meta: None,
+                        file_evidence: message.file_evidence,
+                    }],
+                );
                 pane
             });
-            for phase in if count == 0 { &["missing"][..] } else { &["compact", "expanded", "collapsed"][..] } {
+            for phase in if count == 0 {
+                &["missing"][..]
+            } else {
+                &["compact", "expanded", "collapsed"][..]
+            } {
                 if *phase == "expanded" || *phase == "collapsed" {
                     pane.update(cx, |p, cx| p.toggle_file_record(0, "history", cx));
                 }
@@ -1581,19 +1693,34 @@ fn measure_turn_diff(window: &mut Window, cx: &mut App, failures: &mut Vec<Strin
                     continue;
                 };
                 let details = map.get("file-details").copied();
-                println!("{case} summary={summary:?} details={details:?} title={:?} state={:?} patch={:?}",
-                    map.get("file-summary-text"), map.get("file-state-text"), map.get("file-patch-text"));
-                if right_of(summary) > right_of(outer) + EPS || summary.origin.x < outer.origin.x
-                    || px_f(summary.size.width) < 64.0 || px_f(summary.size.height) > 40.0
-                    || px_f(summary.size.height) < 12.0 || details.is_some() != (*phase == "expanded")
+                println!(
+                    "{case} summary={summary:?} details={details:?} title={:?} state={:?} patch={:?}",
+                    map.get("file-summary-text"),
+                    map.get("file-state-text"),
+                    map.get("file-patch-text")
+                );
+                if right_of(summary) > right_of(outer) + EPS
+                    || summary.origin.x < outer.origin.x
+                    || px_f(summary.size.width) < 64.0
+                    || px_f(summary.size.height) > 40.0
+                    || px_f(summary.size.height) < 12.0
+                    || details.is_some() != (*phase == "expanded")
                 {
-                    failures.push(format!("{case}: unexpected compact size or disclosure state"));
+                    failures.push(format!(
+                        "{case}: unexpected compact size or disclosure state"
+                    ));
                 }
                 check_probe_no_vertical_crush(&case, &map, failures);
-                if count == 0 { continue; }
-                let title = map.get("file-summary-text").expect("missing disclosure text");
-                if px_f(title.size.width) < 64.0 || px_f(title.size.height) > 28.0
-                    || right_of(*title) > right_of(summary) + EPS {
+                if count == 0 {
+                    continue;
+                }
+                let title = map
+                    .get("file-summary-text")
+                    .expect("missing disclosure text");
+                if px_f(title.size.width) < 64.0
+                    || px_f(title.size.height) > 28.0
+                    || right_of(*title) > right_of(summary) + EPS
+                {
                     failures.push(format!("{case}: clipped disclosure text"));
                 }
                 if let Some(details) = details {
@@ -1602,8 +1729,10 @@ fn measure_turn_diff(window: &mut Window, cx: &mut App, failures: &mut Vec<Strin
                     if px_f(details.size.height) < count as f32 * 54.0
                         || px_f(details.origin.y) < bottom_of(summary) - EPS
                         || right_of(details) > right_of(outer) + EPS
-                        || px_f(state.size.width) < 64.0 || px_f(state.size.height) > 28.0
-                        || px_f(patch.size.width) < 100.0 || px_f(patch.size.height) > 144.0
+                        || px_f(state.size.width) < 64.0
+                        || px_f(state.size.height) > 28.0
+                        || px_f(patch.size.width) < 100.0
+                        || px_f(patch.size.height) > 144.0
                         || (width == 320.0 && px_f(patch.size.height) < 32.0)
                         || bottom_of(*patch) > bottom_of(details) + EPS
                         || right_of(*patch) > right_of(details) + EPS
@@ -1657,7 +1786,8 @@ fn measure_task_pane(
         pane.layout_probe = Some(Arc::clone(&probe));
         pane.sessions = vec![TaskSessionItem {
             id: "s-1".to_string(),
-            title: "아주 긴 작업 제목이 사이드바 상태 배지를 오른쪽 밖으로 밀어내는지 실측".to_string(),
+            title: "아주 긴 작업 제목이 사이드바 상태 배지를 오른쪽 밖으로 밀어내는지 실측"
+                .to_string(),
             status: "running".to_string(),
             project_id: Some("p-1".to_string()),
         }];
@@ -1732,7 +1862,11 @@ fn measure_task_pane(
             max_hops: 6,
             member_count: 3,
             standup_next_index: 3,
-            member_avatars: vec![("b3".into(), None), ("b4".into(), None), ("b5".into(), None)],
+            member_avatars: vec![
+                ("b3".into(), None),
+                ("b4".into(), None),
+                ("b5".into(), None),
+            ],
         },
         RoomSidebarItem {
             room_id: "r2".into(),
@@ -1754,7 +1888,11 @@ fn measure_task_pane(
             max_hops: 6,
             member_count: 3,
             standup_next_index: 0,
-            member_avatars: vec![("b1".into(), None), ("b2".into(), None), ("b8".into(), None)],
+            member_avatars: vec![
+                ("b1".into(), None),
+                ("b2".into(), None),
+                ("b8".into(), None),
+            ],
         },
     ];
 
@@ -1771,7 +1909,11 @@ fn measure_task_pane(
             pane.sessions.clear();
             pane.layout_probe = Some(Arc::clone(&sep_probe));
             pane.bots = sample_bots.clone();
-            pane.rooms = if empty_rooms { Vec::new() } else { sample_rooms.clone() };
+            pane.rooms = if empty_rooms {
+                Vec::new()
+            } else {
+                sample_rooms.clone()
+            };
             pane.bots_section_collapsed = collapsed;
             pane.rooms_section_collapsed = collapsed;
             pane.bots_overflow_expanded = false;
@@ -1782,11 +1924,20 @@ fn measure_task_pane(
         let bots_hdr = smap.get("sidebar-bots-header").copied().unwrap_or_default();
         let bots_title = smap.get("sidebar-bots-title").copied().unwrap_or_default();
         let add_bot = smap.get("sidebar-add-bot-btn").copied().unwrap_or_default();
-        let rooms_hdr = smap.get("sidebar-rooms-header").copied().unwrap_or_default();
+        let rooms_hdr = smap
+            .get("sidebar-rooms-header")
+            .copied()
+            .unwrap_or_default();
         let rooms_title = smap.get("sidebar-rooms-title").copied().unwrap_or_default();
-        let create_room = smap.get("sidebar-create-room-btn").copied().unwrap_or_default();
+        let create_room = smap
+            .get("sidebar-create-room-btn")
+            .copied()
+            .unwrap_or_default();
         let footer = smap.get("sidebar-footer").copied().unwrap_or_default();
-        let scroll_vp = smap.get("sidebar-scroll-viewport").copied().unwrap_or_default();
+        let scroll_vp = smap
+            .get("sidebar-scroll-viewport")
+            .copied()
+            .unwrap_or_default();
 
         println!(
             "[task_pane_sections] {w:.0}x{h:.0} collapsed={collapsed} empty_rooms={empty_rooms} ({theme:?}): bots_hdr=({:.1}..{:.1}) rooms_hdr=({:.1}..{:.1}) add_bot_r={:.1} create_room_r={:.1} scroll_b={:.1} footer_t={:.1}",
@@ -1807,7 +1958,9 @@ fn measure_task_pane(
                 bottom_of(bots_hdr)
             ));
         }
-        if right_of(add_bot) > right_of(box_outer) + EPS || right_of(create_room) > right_of(box_outer) + EPS {
+        if right_of(add_bot) > right_of(box_outer) + EPS
+            || right_of(create_room) > right_of(box_outer) + EPS
+        {
             failures.push(format!(
                 "task_pane_sections {w:.0}x{h:.0} ({theme:?}): + button overflows sidebar outer {:.1}",
                 right_of(box_outer)
@@ -1842,7 +1995,10 @@ fn measure_task_pane(
             }
         } else {
             let b0_title = smap.get("sidebar-bot-0-title").copied().unwrap_or_default();
-            let b0_trail = smap.get("sidebar-bot-0-trailing").copied().unwrap_or_default();
+            let b0_trail = smap
+                .get("sidebar-bot-0-trailing")
+                .copied()
+                .unwrap_or_default();
             if right_of(b0_title) > px_f(b0_trail.origin.x) + EPS {
                 failures.push(format!(
                     "task_pane_sections {w:.0}x{h:.0} ({theme:?}): bot-0 title {:.1} overlaps trailing {:.1}",
@@ -1851,8 +2007,14 @@ fn measure_task_pane(
                 ));
             }
             if !empty_rooms {
-                let r0_title = smap.get("sidebar-room-0-title").copied().unwrap_or_default();
-                let r0_trail = smap.get("sidebar-room-0-trailing").copied().unwrap_or_default();
+                let r0_title = smap
+                    .get("sidebar-room-0-title")
+                    .copied()
+                    .unwrap_or_default();
+                let r0_trail = smap
+                    .get("sidebar-room-0-trailing")
+                    .copied()
+                    .unwrap_or_default();
                 if right_of(r0_title) > px_f(r0_trail.origin.x) + EPS {
                     failures.push(format!(
                         "task_pane_sections {w:.0}x{h:.0} ({theme:?}): room-0 title {:.1} overlaps trailing {:.1}",
@@ -1993,7 +2155,8 @@ fn measure_working_room_late(
             on_stop_all: Some(Arc::new(|_| {})),
         };
 
-        let late_el = render_working_room_observed(&late_room, palette, Some(Arc::clone(&late_probe)));
+        let late_el =
+            render_working_room_observed(&late_room, palette, Some(Arc::clone(&late_probe)));
         let late_slot: Rc<RefCell<Option<Bounds<Pixels>>>> = Rc::new(RefCell::new(None));
         let late_cap = Rc::clone(&late_slot);
         let container_w = (pane_w - SIDEBAR_W).max(320.0);
@@ -2157,8 +2320,14 @@ fn measure_schedule_pane(
 
     let outer = prepaint_entity_in_window(schedule_pane, pane_w, pane_h, window, cx);
     let map = probe.lock().expect("probe").clone();
-    let cal_col = map.get("schedule-calendar-col").copied().unwrap_or_default();
-    let up_col = map.get("schedule-upcoming-sidebar").copied().unwrap_or_default();
+    let cal_col = map
+        .get("schedule-calendar-col")
+        .copied()
+        .unwrap_or_default();
+    let up_col = map
+        .get("schedule-upcoming-sidebar")
+        .copied()
+        .unwrap_or_default();
     let week_col0 = map.get("schedule-week-col-0").copied().unwrap_or_default();
 
     println!(
@@ -2503,7 +2672,11 @@ fn measure_qa_marketplace_media_accounts_banners(
         cx,
     );
     let amap = acct_probe.lock().expect("aprobe").clone();
-    check_probe_no_vertical_crush(&format!("provider_accounts {win_w}x{win_h}"), &amap, failures);
+    check_probe_no_vertical_crush(
+        &format!("provider_accounts {win_w}x{win_h}"),
+        &amap,
+        failures,
+    );
     let acct_info = amap.get("acct-row-0-info").copied().unwrap_or_default();
     let acct_acts = amap.get("acct-row-0-actions").copied().unwrap_or_default();
     let acct_outer = acct_slot.borrow().unwrap_or_default();
@@ -2578,7 +2751,8 @@ fn measure_qa_marketplace_media_accounts_banners(
             install_id: "inst-1".to_string(),
             catalog_id: "cat-1".to_string(),
             name: "long-mcp-server".to_string(),
-            title_ko: "아주 긴 MCP 서버 제목이 테스트·켜기·설정·제거 버튼을 밀어내지 않는지 확인".to_string(),
+            title_ko: "아주 긴 MCP 서버 제목이 테스트·켜기·설정·제거 버튼을 밀어내지 않는지 확인"
+                .to_string(),
             publisher: "AgentFlow".to_string(),
             trust_tier: McpMarketplaceTrustTier::VerifiedOfficial,
             category: McpMarketplaceCategory::DevCode,
@@ -2590,7 +2764,8 @@ fn measure_qa_marketplace_media_accounts_banners(
                 command: "npx".to_string(),
                 args: vec![
                     "-y".to_string(),
-                    "@very-long-scope/mcp-server-with-extremely-long-package-name@1.2.3".to_string(),
+                    "@very-long-scope/mcp-server-with-extremely-long-package-name@1.2.3"
+                        .to_string(),
                 ],
                 env: None,
                 cwd: None,
@@ -2721,10 +2896,7 @@ fn measure_settings_computer_control(
         let content = pane.update(cx, |p, cx| {
             p.render_pane_content(ThemePalette::for_mode(theme), true, true, cx)
         });
-        let measured = div()
-            .w_full()
-            .max_w(px(760.0))
-            .child(content);
+        let measured = div().w_full().max_w(px(760.0)).child(content);
         let wrapper = div()
             .w(px(container_w))
             .px(px(24.0))
@@ -2862,7 +3034,11 @@ fn run_audit(window: &mut Window, cx: &mut App) -> Vec<String> {
     if std::env::args().skip(1).any(|arg| arg == "turn_diff") {
         return failures;
     }
-    let viewports = [(900.0f32, 640.0f32), (1024.0f32, 700.0f32), (1280.0f32, 800.0f32)];
+    let viewports = [
+        (900.0f32, 640.0f32),
+        (1024.0f32, 700.0f32),
+        (1280.0f32, 800.0f32),
+    ];
     let themes = [ThemeMode::Dark, ThemeMode::Light];
     let thread_only = std::env::args().any(|arg| arg == "--thread-continuity");
 
@@ -2912,7 +3088,11 @@ impl Render for AuditRoot {
         canvas(
             |_bounds, window, cx| {
                 if std::env::args().any(|arg| arg == "workflow_progress") {
-                    if catch_unwind(AssertUnwindSafe(|| workflow_progress_layout::run(window, cx))).is_err() {
+                    if catch_unwind(AssertUnwindSafe(|| {
+                        workflow_progress_layout::run(window, cx)
+                    }))
+                    .is_err()
+                    {
                         std::process::exit(1);
                     }
                     return;

@@ -150,10 +150,13 @@ pub fn resolve_effective_step_model_with_registry(
             .as_ref()
             .and_then(|d| d.provider.as_deref())
             .is_some_and(|p| p == step_provider);
-        let model = ov
-            .model
-            .clone()
-            .or_else(|| if same_provider { wf_norm.as_ref().and_then(|d| d.model.clone()) } else { None });
+        let model = ov.model.clone().or_else(|| {
+            if same_provider {
+                wf_norm.as_ref().and_then(|d| d.model.clone())
+            } else {
+                None
+            }
+        });
         let effort = ov.effort.clone().or_else(|| {
             if same_provider && ov.model.is_none() {
                 wf_norm.as_ref().and_then(|d| d.effort.clone())
@@ -305,12 +308,16 @@ impl AfWorkflowModelDefault {
         if norm.provider.is_none() && norm.model.is_none() {
             return Some(base);
         }
-        let with_effort =
-            if let Some(eff) = norm.effort.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                format!("{base} · {}", effort_label_ko(eff))
-            } else {
-                base
-            };
+        let with_effort = if let Some(eff) = norm
+            .effort
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            format!("{base} · {}", effort_label_ko(eff))
+        } else {
+            base
+        };
         if norm.steps.is_empty() {
             Some(with_effort)
         } else {
@@ -445,8 +452,7 @@ pub fn resolve_af_models_for_provider(
     let target_norm = normalize_af_provider_id(registry, provider_id);
     if let Some(found) = providers.iter().find(|p| {
         p.id.eq_ignore_ascii_case(provider_id.trim())
-            || (target_norm.is_some()
-                && normalize_af_provider_id(registry, &p.id) == target_norm)
+            || (target_norm.is_some() && normalize_af_provider_id(registry, &p.id) == target_norm)
     }) {
         return found
             .models
@@ -1144,7 +1150,10 @@ pub fn parse_v2_composition_yaml(raw: &str) -> Result<AfV2GraphDraft, String> {
     for (line_no, raw_line) in raw.lines().enumerate() {
         let indent = raw_line.bytes().take_while(|b| *b == b' ').count();
         if raw_line.starts_with('\t') {
-            return Err(format!("{}번째 줄에 탭 문자가 포함되어 있습니다.", line_no + 1));
+            return Err(format!(
+                "{}번째 줄에 탭 문자가 포함되어 있습니다.",
+                line_no + 1
+            ));
         }
         let stripped = strip_yaml_comment(raw_line);
         let trimmed = stripped.trim();
@@ -1179,9 +1188,9 @@ pub fn parse_v2_composition_yaml(raw: &str) -> Result<AfV2GraphDraft, String> {
                 }
                 "version" => {
                     let scalar = unquote_yaml_scalar(v)?;
-                    version = scalar
-                        .parse::<u32>()
-                        .map_err(|_| format!("{}번째 줄의 버전 값이 숫자가 아닙니다.", line_no + 1))?;
+                    version = scalar.parse::<u32>().map_err(|_| {
+                        format!("{}번째 줄의 버전 값이 숫자가 아닙니다.", line_no + 1)
+                    })?;
                     section = Section::Top;
                 }
                 "kind" => {
@@ -1240,12 +1249,18 @@ pub fn parse_v2_composition_yaml(raw: &str) -> Result<AfV2GraphDraft, String> {
                 extra_top_lines.push(raw_line.to_string());
             }
             Section::Top => {
-                return Err(format!("{}번째 줄의 들여쓰기 위치가 올바르지 않습니다.", line_no + 1));
+                return Err(format!(
+                    "{}번째 줄의 들여쓰기 위치가 올바르지 않습니다.",
+                    line_no + 1
+                ));
             }
             Section::Nodes => {
                 if indent <= 2 {
                     let (node_id, val) = split_yaml_kv(trimmed).ok_or_else(|| {
-                        format!("{}번째 줄의 단계 정의 형식이 올바르지 않습니다.", line_no + 1)
+                        format!(
+                            "{}번째 줄의 단계 정의 형식이 올바르지 않습니다.",
+                            line_no + 1
+                        )
                     })?;
                     let node_id = unquote_yaml_scalar(node_id)?;
                     if val.starts_with('{') {
@@ -1281,7 +1296,10 @@ pub fn parse_v2_composition_yaml(raw: &str) -> Result<AfV2GraphDraft, String> {
                         format!("{}번째 줄의 단계 속성에 상위 단계가 없습니다.", line_no + 1)
                     })?;
                     let (fk, fv) = split_yaml_kv(trimmed).ok_or_else(|| {
-                        format!("{}번째 줄의 단계 속성 형식이 올바르지 않습니다.", line_no + 1)
+                        format!(
+                            "{}번째 줄의 단계 속성 형식이 올바르지 않습니다.",
+                            line_no + 1
+                        )
                     })?;
                     apply_node_field(&mut nodes[idx], fk, fv, line_no + 1)?;
                 }
@@ -1289,7 +1307,10 @@ pub fn parse_v2_composition_yaml(raw: &str) -> Result<AfV2GraphDraft, String> {
             Section::Routes => {
                 if indent <= 2 {
                     let (from_id, val) = split_yaml_kv(trimmed).ok_or_else(|| {
-                        format!("{}번째 줄의 연결 정의 형식이 올바르지 않습니다.", line_no + 1)
+                        format!(
+                            "{}번째 줄의 연결 정의 형식이 올바르지 않습니다.",
+                            line_no + 1
+                        )
                     })?;
                     let from_id = unquote_yaml_scalar(from_id)?;
                     if val.starts_with('{') {
@@ -1316,7 +1337,10 @@ pub fn parse_v2_composition_yaml(raw: &str) -> Result<AfV2GraphDraft, String> {
                         format!("{}번째 줄의 연결 항목에 출발 단계가 없습니다.", line_no + 1)
                     })?;
                     let (rk, rv) = split_yaml_kv(trimmed).ok_or_else(|| {
-                        format!("{}번째 줄의 연결 항목 형식이 올바르지 않습니다.", line_no + 1)
+                        format!(
+                            "{}번째 줄의 연결 항목 형식이 올바르지 않습니다.",
+                            line_no + 1
+                        )
                     })?;
                     push_route_entry(
                         &mut routes,
@@ -1353,7 +1377,10 @@ pub fn parse_v2_composition_yaml(raw: &str) -> Result<AfV2GraphDraft, String> {
                         );
                     } else if !rest.is_empty() {
                         let (ek, ev) = split_yaml_kv(rest).ok_or_else(|| {
-                            format!("{}번째 줄의 연결 항목 형식이 올바르지 않습니다.", line_no + 1)
+                            format!(
+                                "{}번째 줄의 연결 항목 형식이 올바르지 않습니다.",
+                                line_no + 1
+                            )
                         })?;
                         match ek {
                             "from" => current_edge_from = Some(unquote_yaml_scalar(ev)?),
@@ -1364,7 +1391,10 @@ pub fn parse_v2_composition_yaml(raw: &str) -> Result<AfV2GraphDraft, String> {
                     }
                 } else {
                     let (ek, ev) = split_yaml_kv(trimmed).ok_or_else(|| {
-                        format!("{}번째 줄의 연결 항목 형식이 올바르지 않습니다.", line_no + 1)
+                        format!(
+                            "{}번째 줄의 연결 항목 형식이 올바르지 않습니다.",
+                            line_no + 1
+                        )
                     })?;
                     match ek {
                         "from" => current_edge_from = Some(unquote_yaml_scalar(ev)?),
@@ -1620,7 +1650,11 @@ fn strip_yaml_comment(line: &str) -> &str {
             if i == 0 || bytes[i - 1] != b'\\' {
                 in_double = !in_double;
             }
-        } else if b == b'#' && !in_single && !in_double && (i == 0 || bytes[i - 1].is_ascii_whitespace()) {
+        } else if b == b'#'
+            && !in_single
+            && !in_double
+            && (i == 0 || bytes[i - 1].is_ascii_whitespace())
+        {
             return &line[..i];
         }
         i += 1;
@@ -1721,7 +1755,9 @@ fn split_flow_items(inner: &str, line_num: usize) -> Result<Vec<String>, String>
         }
     }
     if in_single || in_double || depth_brace != 0 || depth_bracket != 0 {
-        return Err(format!("{line_num}번째 줄의 따옴표나 괄호가 닫히지 않았습니다."));
+        return Err(format!(
+            "{line_num}번째 줄의 따옴표나 괄호가 닫히지 않았습니다."
+        ));
     }
     let tail = inner[start..].trim();
     if !tail.is_empty() {
@@ -1837,7 +1873,10 @@ edges:
     fn rejects_invalid_yaml_to_prevent_form_overwrite() {
         assert!(parse_v2_composition_yaml("").is_err());
         assert!(parse_v2_composition_yaml("id: bad\nnodes:\n  work: {kind: spec").is_err());
-        assert!(parse_v2_composition_yaml("version: notanumber\nid: x\nnodes:\n  s: {kind: spec}").is_err());
+        assert!(
+            parse_v2_composition_yaml("version: notanumber\nid: x\nnodes:\n  s: {kind: spec}")
+                .is_err()
+        );
     }
 
     #[test]
@@ -2138,7 +2177,11 @@ edges:
             resolve_af_models_for_provider(&empty_registry, &providers_with_virtual, "claude");
         assert_eq!(claude_models.len(), 1);
         assert_eq!(claude_models[0].id, "opus");
-        assert!(!claude_models.iter().any(|m| m.id.eq_ignore_ascii_case("default")));
+        assert!(
+            !claude_models
+                .iter()
+                .any(|m| m.id.eq_ignore_ascii_case("default"))
+        );
 
         let codex_models =
             resolve_af_models_for_provider(&empty_registry, &providers_with_virtual, "codex");
@@ -2272,7 +2315,12 @@ edges:
                     label: "Gemini 4 Neon (High)".to_string(),
                     resolved_id: None,
                     description: None,
-                    efforts: vec!["low".to_string(), "medium".to_string(), "high".to_string(), "ultra".to_string()],
+                    efforts: vec![
+                        "low".to_string(),
+                        "medium".to_string(),
+                        "high".to_string(),
+                        "ultra".to_string(),
+                    ],
                     default_effort: Some("high".to_string()),
                     is_default: true,
                 }],
@@ -2336,15 +2384,20 @@ edges:
             Some(&wf),
         );
         let round_trip = parse_workflow_defaults_from_settings(&registry, &patch);
-        let parsed = lookup_workflow_default(&round_trip, "core-stage1").expect("round-trip default");
+        let parsed =
+            lookup_workflow_default(&round_trip, "core-stage1").expect("round-trip default");
 
         assert_eq!(parsed.provider.as_deref(), Some("claude"));
         assert_eq!(
-            parsed.badge_label_with_providers_ko(&registry, &[]).as_deref(),
+            parsed
+                .badge_label_with_providers_ko(&registry, &[])
+                .as_deref(),
             Some("Claude · opus-5-5")
         );
         assert_eq!(
-            parsed.summary_label_with_providers_ko(&registry, &[]).as_deref(),
+            parsed
+                .summary_label_with_providers_ko(&registry, &[])
+                .as_deref(),
             Some("Claude · opus-5-5 · 중간 (+3단계)")
         );
         assert_eq!(

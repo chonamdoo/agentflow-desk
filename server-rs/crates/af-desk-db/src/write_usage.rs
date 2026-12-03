@@ -345,7 +345,10 @@ fn apply_codex_cumulative_delta(
         {
             baseline = CumulativeTokenCounts::default();
         }
-        let delta_raw_in = non_neg_delta(cur_raw_in, baseline.input_tokens + baseline.cache_read_tokens);
+        let delta_raw_in = non_neg_delta(
+            cur_raw_in,
+            baseline.input_tokens + baseline.cache_read_tokens,
+        );
         let delta_cr =
             non_neg_delta(cur.cache_read_tokens, baseline.cache_read_tokens).min(delta_raw_in);
         let delta_inp = delta_raw_in - delta_cr;
@@ -361,7 +364,9 @@ fn apply_codex_cumulative_delta(
             cache_write_tokens: baseline.cache_write_tokens.max(cur.cache_write_tokens),
             reasoning_tokens: baseline.reasoning_tokens.max(cur.reasoning_tokens),
         };
-        (delta_inp, delta_outp, delta_cr, delta_cw, delta_reas, next_last)
+        (
+            delta_inp, delta_outp, delta_cr, delta_cw, delta_reas, next_last,
+        )
     } else {
         let next_last = CumulativeTokenCounts {
             input_tokens: baseline.input_tokens + cur.input_tokens,
@@ -493,14 +498,8 @@ fn record_turn_usage_on_conn(
             }
         }
     };
-    let idle_gap_ms = resolve_turn_idle_gap_ms(
-        conn,
-        session_id,
-        thread_id,
-        turn_id,
-        &ts,
-        input.idle_gap_ms,
-    )?;
+    let idle_gap_ms =
+        resolve_turn_idle_gap_ms(conn, session_id, thread_id, turn_id, &ts, input.idle_gap_ms)?;
     let prefix_sha256 =
         non_empty_trimmed(input.prefix_sha256.as_deref()).map(|s| s.to_ascii_lowercase());
     let peak_context_tokens = input.peak_context_tokens.filter(|&v| v >= 0);
@@ -578,14 +577,13 @@ fn upsert_rate_limit_window_on_conn(
     input: &RecordRateLimitWindowInput,
 ) -> Result<(), DbError> {
     let provider = normalize_ledger_provider(&input.provider);
-    let account_id = non_empty_trimmed(Some(&input.account_id))
-        .unwrap_or_else(|| format!("default:{provider}"));
-    let window_id = non_empty_trimmed(Some(&input.window_id)).ok_or_else(|| {
-        DbError::InvalidInput {
+    let account_id =
+        non_empty_trimmed(Some(&input.account_id)).unwrap_or_else(|| format!("default:{provider}"));
+    let window_id =
+        non_empty_trimmed(Some(&input.window_id)).ok_or_else(|| DbError::InvalidInput {
             code: "invalid_rate_limit_window",
             message: "window_id is required".to_string(),
-        }
-    })?;
+        })?;
     let status = non_empty_trimmed(Some(&input.status)).unwrap_or_else(|| "ok".to_string());
     let observed_at = non_empty_trimmed(input.observed_at.as_deref()).unwrap_or_else(now_iso);
     let next_resets_at = non_empty_trimmed(input.resets_at.as_deref());
@@ -600,7 +598,9 @@ fn upsert_rate_limit_window_on_conn(
     }
     let prev = load_stored_window(conn, &account_id, &window_id)?;
     let same_period = prev.as_ref().filter(|old| {
-        old.resets_at.as_deref().zip(next_resets_at.as_deref())
+        old.resets_at
+            .as_deref()
+            .zip(next_resets_at.as_deref())
             .is_some_and(|(old, new)| same_reset(old, new))
     });
     let (used_percent, used_percent_at) =
@@ -745,7 +745,13 @@ impl DeskDb {
 
     /// A manual account read is a complete snapshot of the ordinary meter, not a turn event.
     /// Keep prior windows as stale when the provider omits them or the read fails.
-    pub fn apply_codex_quota_probe(&self, account: &str, generation: i64, started: &str, limits: Vec<RecordRateLimitWindowInput>) -> Result<bool, DbError> {
+    pub fn apply_codex_quota_probe(
+        &self,
+        account: &str,
+        generation: i64,
+        started: &str,
+        limits: Vec<RecordRateLimitWindowInput>,
+    ) -> Result<bool, DbError> {
         self.with_write_tx(|tx| {
             let current: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM codex_quota_probes
                 WHERE account_id = ?1 AND generation = ?2)", params![account, generation], |row| row.get(0))?;
@@ -881,17 +887,16 @@ mod tests {
     fn upsert_rate_limit_window_preserves_percent_while_reset_is_future() {
         let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("db");
         let base = Utc::now();
-        let future_reset_a = (base + Duration::hours(3))
-            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let future_reset_a =
+            (base + Duration::hours(3)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
         let future_reset_b = (base + Duration::hours(3) + Duration::seconds(60))
             .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
-        let future_reset_next = (base + Duration::hours(8))
-            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let future_reset_next =
+            (base + Duration::hours(8)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
         let obs_1 = base.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
-        let obs_2 = (base + Duration::hours(1))
-            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
-        let obs_after = (base + Duration::hours(2))
-            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let obs_2 = (base + Duration::hours(1)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let obs_after =
+            (base + Duration::hours(2)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
 
         db.upsert_rate_limit_window(RecordRateLimitWindowInput {
             account_id: "default:claude".to_string(),
@@ -921,7 +926,10 @@ mod tests {
         assert_eq!(limits.windows.len(), 1);
         assert_eq!(limits.windows[0].status, "limited");
         assert_eq!(limits.windows[0].used_percent, Some(67.5));
-        assert_eq!(limits.windows[0].used_percent_at.as_deref(), Some(obs_1.as_str()));
+        assert_eq!(
+            limits.windows[0].used_percent_at.as_deref(),
+            Some(obs_1.as_str())
+        );
         assert_eq!(
             limits.windows[0].resets_at.as_deref(),
             Some(future_reset_a.as_str())
@@ -951,11 +959,24 @@ mod tests {
         let observed = "2026-12-01T00:00:00Z";
         let older = db.begin_codex_quota_probe(id).unwrap();
         let newer = db.begin_codex_quota_probe(id).unwrap();
-        assert!(db.apply_codex_quota_probe(id, newer, observed, vec![]).unwrap());
-        let weekly = RecordRateLimitWindowInput { account_id: id.into(), provider: "codex".into(),
-            window_id: "weekly".into(), status: "ok".into(), used_percent: Some(1.0),
-            resets_at: None, observed_at: Some(observed.into()), session_id: None };
-        assert!(!db.apply_codex_quota_probe(id, older, observed, vec![weekly]).unwrap());
+        assert!(
+            db.apply_codex_quota_probe(id, newer, observed, vec![])
+                .unwrap()
+        );
+        let weekly = RecordRateLimitWindowInput {
+            account_id: id.into(),
+            provider: "codex".into(),
+            window_id: "weekly".into(),
+            status: "ok".into(),
+            used_percent: Some(1.0),
+            resets_at: None,
+            observed_at: Some(observed.into()),
+            session_id: None,
+        };
+        assert!(
+            !db.apply_codex_quota_probe(id, older, observed, vec![weekly])
+                .unwrap()
+        );
         assert!(db.usage_limits().unwrap().windows.is_empty());
     }
 
@@ -1230,14 +1251,15 @@ mod tests {
         )
         .expect("legacy resume turn");
 
-        let leg_csv = db
-            .usage_csv("2026-11-30", "2026-11-30", None)
-            .expect("csv");
+        let leg_csv = db.usage_csv("2026-11-30", "2026-11-30", None).expect("csv");
         let leg3_row = leg_csv
             .lines()
             .find(|l| l.contains("leg-3"))
             .expect("leg-3 row");
-        assert!(leg3_row.contains(",30,20,0,0,0,"), "expected delta 30+20=50 in {leg3_row}");
+        assert!(
+            leg3_row.contains(",30,20,0,0,0,"),
+            "expected delta 30+20=50 in {leg3_row}"
+        );
     }
 
     #[test]
@@ -1304,9 +1326,7 @@ mod tests {
         )
         .expect("turn 2");
 
-        let csv = db
-            .usage_csv("2026-11-30", "2026-11-30", None)
-            .expect("csv");
+        let csv = db.usage_csv("2026-11-30", "2026-11-30", None).expect("csv");
         let r2_row = csv.lines().find(|l| l.contains("r-2")).expect("r-2 row");
         assert!(
             r2_row.contains(",60,25,0,0,0,"),
@@ -1391,15 +1411,16 @@ mod tests {
                 )
             })
             .expect("apply turn 2");
-        assert!(recorded2, "resumed turn with small positive delta must not be dropped");
+        assert!(
+            recorded2,
+            "resumed turn with small positive delta must not be dropped"
+        );
         assert_eq!(turn2.input_tokens, 5);
         assert_eq!(turn2.output_tokens, 1);
         assert_eq!(turn2.reasoning_tokens, 0);
         db.record_turn_usage(turn2).expect("record turn 2");
 
-        let csv = db
-            .usage_csv("2026-11-30", "2026-11-30", None)
-            .expect("csv");
+        let csv = db.usage_csv("2026-11-30", "2026-11-30", None).expect("csv");
         let r2_row = csv.lines().find(|l| l.contains("rs-2")).expect("rs-2 row");
         assert!(
             r2_row.contains(",5,1,0,0,0,"),

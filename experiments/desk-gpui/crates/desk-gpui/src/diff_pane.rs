@@ -413,7 +413,9 @@ impl DiffPane {
         for entry in &list.entries {
             if entry.kind == "dir" {
                 let norm = normalize_path(&entry.path);
-                if !norm.is_empty() && !norm.contains('/') && self.seen_root_dirs.insert(norm.clone())
+                if !norm.is_empty()
+                    && !norm.contains('/')
+                    && self.seen_root_dirs.insert(norm.clone())
                 {
                     self.expanded_dirs.insert(norm);
                 }
@@ -618,7 +620,12 @@ impl DiffPane {
         self.sync_workbench_git(cx);
     }
 
-    pub fn set_inspector_context(&mut self, visible: bool, project: Option<&str>, cx: &mut Context<Self>) {
+    pub fn set_inspector_context(
+        &mut self,
+        visible: bool,
+        project: Option<&str>,
+        cx: &mut Context<Self>,
+    ) {
         self.inspector_visible = visible;
         if self.browser_project.as_deref() != project {
             self.browser_project = project.map(str::to_owned);
@@ -627,8 +634,14 @@ impl DiffPane {
         self.sync_workbench_git(cx);
     }
 
-    pub fn apply_browser_update(&mut self, id: u64, result: Result<BrowserUpdate, String>, cx: &mut Context<Self>) {
-        self.browser.update(cx, |browser, cx| browser.apply_update(id, result, cx));
+    pub fn apply_browser_update(
+        &mut self,
+        id: u64,
+        result: Result<BrowserUpdate, String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.browser
+            .update(cx, |browser, cx| browser.apply_update(id, result, cx));
     }
 
     fn sync_browser(&self, cx: &mut Context<Self>) {
@@ -674,7 +687,8 @@ impl DiffPane {
         self.error_message = None;
         self.files_error = None;
         (self.callbacks.on_refresh_all)(self.scope, self.selected_turn_id.clone());
-        if let (Some(sid), Some(path)) = (self.session_id.clone(), self.selected_file_path.clone()) {
+        if let (Some(sid), Some(path)) = (self.session_id.clone(), self.selected_file_path.clone())
+        {
             self.file_loading = true;
             self.file_error = None;
             (self.callbacks.on_read_file)(sid, path);
@@ -1203,10 +1217,7 @@ fn path_basename(path: &str) -> Option<&str> {
     if trimmed.is_empty() {
         return None;
     }
-    trimmed
-        .rsplit(['/', '\\'])
-        .next()
-        .filter(|s| !s.is_empty())
+    trimmed.rsplit(['/', '\\']).next().filter(|s| !s.is_empty())
 }
 
 fn expand_ancestors(expanded_dirs: &mut HashSet<String>, path: &str) {
@@ -1297,8 +1308,7 @@ pub fn summarize_git_status(
         ..Default::default()
     };
     if let Some(status) = git_status {
-        summary.has_branch =
-            status.branch.is_some() || status.ahead > 0 || status.behind > 0;
+        summary.has_branch = status.branch.is_some() || status.ahead > 0 || status.behind > 0;
         summary.ahead = status.ahead;
         summary.behind = status.behind;
         for gf in &status.files {
@@ -1914,7 +1924,8 @@ impl Render for DiffPane {
             );
         }
 
-        let show_status_strip = matches!(self.active_tab, InspectorTab::Files | InspectorTab::Changes);
+        let show_status_strip =
+            matches!(self.active_tab, InspectorTab::Files | InspectorTab::Changes);
         let tree_count = if self.active_tab == InspectorTab::Files {
             self.tree_rows().len()
         } else {
@@ -1926,7 +1937,12 @@ impl Render for DiffPane {
                 if self.selected_file_path.is_some() {
                     workspace_body.child(self.render_file_viewer(palette, cx))
                 } else {
-                    workspace_body.child(self.render_files_explorer(window, palette, &changed_files, cx))
+                    workspace_body.child(self.render_files_explorer(
+                        window,
+                        palette,
+                        &changed_files,
+                        cx,
+                    ))
                 }
             }
             InspectorTab::Browser => workspace_body.child(
@@ -1941,18 +1957,16 @@ impl Render for DiffPane {
                     .child(self.browser.clone()),
             ),
             InspectorTab::Workbench => workspace_body.child(self.workbench_git.clone()),
-            InspectorTab::Changes => {
-                workspace_body.child(self.render_changes_tab(
-                    window,
-                    palette,
-                    active_bg,
-                    active_fg,
-                    file_count,
-                    row_count,
-                    split_row_count,
-                    cx,
-                ))
-            }
+            InspectorTab::Changes => workspace_body.child(self.render_changes_tab(
+                window,
+                palette,
+                active_bg,
+                active_fg,
+                file_count,
+                row_count,
+                split_row_count,
+                cx,
+            )),
         };
 
         if show_status_strip {
@@ -2337,10 +2351,16 @@ impl DiffPane {
             (InspectorTab::Files, "inspector-tab-files", "폴더"),
             (InspectorTab::Changes, "inspector-tab-changes", "변경"),
             (InspectorTab::Browser, "inspector-tab-browser", "브라우저"),
-            (InspectorTab::Workbench, "inspector-tab-workbench", "Git · 터미널"),
-        ].map(|(tab, id, label)| {
+            (
+                InspectorTab::Workbench,
+                "inspector-tab-workbench",
+                "Git · 터미널",
+            ),
+        ]
+        .map(|(tab, id, label)| {
             let selected = self.active_tab == tab;
-            div().id(id)
+            div()
+                .id(id)
                 .flex_1()
                 .min_w_0()
                 .h(px(22.0))
@@ -2354,31 +2374,48 @@ impl DiffPane {
                 .gap_1()
                 .cursor_pointer()
                 .text_size(px(type_scale::XS2))
-                .font_weight(if selected { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
-                .bg(if selected { rgb(palette.s2) } else { crate::theme::transparent() })
+                .font_weight(if selected {
+                    FontWeight::SEMIBOLD
+                } else {
+                    FontWeight::MEDIUM
+                })
+                .bg(if selected {
+                    rgb(palette.s2)
+                } else {
+                    crate::theme::transparent()
+                })
                 .text_color(rgb(if selected { palette.fg } else { palette.fg3 }))
-                .when(!selected, |button| button.hover(|style| style.bg(rgb(palette.s1)).text_color(rgb(palette.fg2))))
+                .when(!selected, |button| {
+                    button.hover(|style| style.bg(rgb(palette.s1)).text_color(rgb(palette.fg2)))
+                })
                 .on_click(cx.listener(move |this, _, _, cx| this.set_tab(tab, cx)))
                 .child(label)
-                .when(tab == InspectorTab::Changes && changed_count > 0, |button| {
-                    button.child(
-                        div()
-                            .flex_shrink_0()
-                            .px_1()
-                            .py(px(0.5))
-                            .rounded_full()
-                            .bg(palette.tint_bg(palette.needs))
-                            .border_1()
-                            .border_color(palette.tint_border(palette.needs))
-                            .font_family(MONO_FONT_FAMILY)
-                            .text_size(px(type_scale::XS3))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(palette.needs))
-                            .child(format_badge_count(changed_count)),
-                    )
-                })
+                .when(
+                    tab == InspectorTab::Changes && changed_count > 0,
+                    |button| {
+                        button.child(
+                            div()
+                                .flex_shrink_0()
+                                .px_1()
+                                .py(px(0.5))
+                                .rounded_full()
+                                .bg(palette.tint_bg(palette.needs))
+                                .border_1()
+                                .border_color(palette.tint_border(palette.needs))
+                                .font_family(MONO_FONT_FAMILY)
+                                .text_size(px(type_scale::XS3))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(palette.needs))
+                                .child(format_badge_count(changed_count)),
+                        )
+                    },
+                )
         });
-        div().flex().items_center().gap_1().p(px(2.0))
+        div()
+            .flex()
+            .items_center()
+            .gap_1()
+            .p(px(2.0))
             .rounded(px(radius::MD))
             .bg(rgb(palette.sunk))
             .border_1()
@@ -2396,7 +2433,8 @@ impl DiffPane {
         let query = self.filter_composer.text().to_string();
         let has_query = !query.trim().is_empty();
         let is_focused = self.focus_handle.is_focused(window);
-        let filter_active = is_focused && self.filter_focused && self.active_tab == InspectorTab::Files;
+        let filter_active =
+            is_focused && self.filter_focused && self.active_tab == InspectorTab::Files;
         let filter_caret_visible = CursorBlink::sync(
             self,
             |v| &mut v.cursor_blink,
@@ -2434,16 +2472,22 @@ impl DiffPane {
                 12.0,
                 Hsla::from(rgb(palette.fg4)),
             ))
-            .child(div().flex_1().min_w_0().overflow_hidden().child(FileFilterHook {
-                pane: cx.entity().clone(),
-                palette,
-                placeholder: "파일 찾기",
-                text: query,
-                selected: self.filter_composer.selected_range(),
-                marked: self.filter_composer.marked_range(),
-                focused: filter_active,
-                caret_visible: filter_caret_visible,
-            }))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .child(FileFilterHook {
+                        pane: cx.entity().clone(),
+                        palette,
+                        placeholder: "파일 찾기",
+                        text: query,
+                        selected: self.filter_composer.selected_range(),
+                        marked: self.filter_composer.marked_range(),
+                        focused: filter_active,
+                        caret_visible: filter_caret_visible,
+                    }),
+            )
             .when(has_query, |d| {
                 d.child(
                     div()
@@ -2580,7 +2624,8 @@ impl DiffPane {
         }
 
         if !changed_files.is_empty() {
-            container = container.child(self.render_changed_summary_card(palette, changed_files, cx));
+            container =
+                container.child(self.render_changed_summary_card(palette, changed_files, cx));
         }
 
         let tree_rows = self.tree_rows();
@@ -2624,19 +2669,17 @@ impl DiffPane {
                 uniform_list(
                     "workspace-file-tree",
                     tree_count,
-                    cx.processor(
-                        move |_this: &mut Self, range: Range<usize>, _window, cx| {
-                            let mut items = Vec::with_capacity(range.len());
-                            for ix in range {
-                                let Some(row) = tree_rows.get(ix) else {
-                                    continue;
-                                };
-                                let is_highlighted = highlighted.contains(&row.path);
-                                items.push(render_tree_row(ix, row, is_highlighted, palette, cx));
-                            }
-                            items
-                        },
-                    ),
+                    cx.processor(move |_this: &mut Self, range: Range<usize>, _window, cx| {
+                        let mut items = Vec::with_capacity(range.len());
+                        for ix in range {
+                            let Some(row) = tree_rows.get(ix) else {
+                                continue;
+                            };
+                            let is_highlighted = highlighted.contains(&row.path);
+                            items.push(render_tree_row(ix, row, is_highlighted, palette, cx));
+                        }
+                        items
+                    }),
                 )
                 .track_scroll(self.tree_scroll.clone())
                 .pb(px(24.0))
@@ -3102,11 +3145,7 @@ impl DiffPane {
                 } else {
                     crate::theme::transparent()
                 })
-                .text_color(if active {
-                    active_fg
-                } else {
-                    rgb(palette.fg3)
-                })
+                .text_color(if active { active_fg } else { rgb(palette.fg3) })
                 .hover(|s| {
                     if active {
                         s
@@ -3424,16 +3463,22 @@ impl DiffPane {
                     12.0,
                     Hsla::from(rgb(palette.fg4)),
                 ))
-                .child(div().flex_1().min_w_0().overflow_hidden().child(FileFilterHook {
-                    pane: cx.entity().clone(),
-                    palette,
-                    placeholder: "변경 파일 필터…",
-                    text: query,
-                    selected: self.changes_filter_composer.selected_range(),
-                    marked: self.changes_filter_composer.marked_range(),
-                    focused: filter_active,
-                    caret_visible: filter_caret_visible,
-                }))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .child(FileFilterHook {
+                            pane: cx.entity().clone(),
+                            palette,
+                            placeholder: "변경 파일 필터…",
+                            text: query,
+                            selected: self.changes_filter_composer.selected_range(),
+                            marked: self.changes_filter_composer.marked_range(),
+                            focused: filter_active,
+                            caret_visible: filter_caret_visible,
+                        }),
+                )
                 .when(has_query, |d| {
                     d.child(
                         div()
@@ -3495,10 +3540,7 @@ impl DiffPane {
                             "diff-files-list",
                             filtered_count,
                             cx.processor(
-                                move |this: &mut Self,
-                                      range: Range<usize>,
-                                      _window,
-                                      cx| {
+                                move |this: &mut Self, range: Range<usize>, _window, cx| {
                                     let mut items = Vec::with_capacity(range.len());
                                     for row_ix in range {
                                         let Some(&orig_ix) = filtered_indices.get(row_ix) else {
@@ -3533,18 +3575,16 @@ impl DiffPane {
             DiffViewMode::Unified => uniform_list(
                 "diff-lines-list",
                 row_count,
-                cx.processor(
-                    move |this: &mut Self, range: Range<usize>, _window, _cx| {
-                        let mut items = Vec::with_capacity(range.len());
-                        for ix in range {
-                            let Some(row) = this.rows.get(ix) else {
-                                continue;
-                            };
-                            items.push(render_virtual_row(ix, row, palette));
-                        }
-                        items
-                    },
-                ),
+                cx.processor(move |this: &mut Self, range: Range<usize>, _window, _cx| {
+                    let mut items = Vec::with_capacity(range.len());
+                    for ix in range {
+                        let Some(row) = this.rows.get(ix) else {
+                            continue;
+                        };
+                        items.push(render_virtual_row(ix, row, palette));
+                    }
+                    items
+                }),
             )
             .track_scroll(self.lines_scroll.clone())
             .pb(px(28.0))
@@ -3552,18 +3592,16 @@ impl DiffPane {
             DiffViewMode::Split => uniform_list(
                 "diff-split-lines-list",
                 split_row_count,
-                cx.processor(
-                    move |this: &mut Self, range: Range<usize>, _window, _cx| {
-                        let mut items = Vec::with_capacity(range.len());
-                        for ix in range {
-                            let Some(row) = this.split_rows.get(ix) else {
-                                continue;
-                            };
-                            items.push(render_split_row(ix, row, palette));
-                        }
-                        items
-                    },
-                ),
+                cx.processor(move |this: &mut Self, range: Range<usize>, _window, _cx| {
+                    let mut items = Vec::with_capacity(range.len());
+                    for ix in range {
+                        let Some(row) = this.split_rows.get(ix) else {
+                            continue;
+                        };
+                        items.push(render_split_row(ix, row, palette));
+                    }
+                    items
+                }),
             )
             .track_scroll(self.lines_scroll.clone())
             .pb(px(28.0))
@@ -3694,7 +3732,11 @@ fn render_tree_row(
     div().h(px(26.0)).w_full().px(px(4.0)).child(inner)
 }
 
-fn render_code_line_row(ix: usize, line: &str, palette: &'static ThemePalette) -> gpui::Stateful<gpui::Div> {
+fn render_code_line_row(
+    ix: usize,
+    line: &str,
+    palette: &'static ThemePalette,
+) -> gpui::Stateful<gpui::Div> {
     div()
         .id(("viewer-line", ix))
         .h(px(20.0))
@@ -3736,7 +3778,13 @@ fn render_markdown_preview(
     scroll_handle: &ScrollHandle,
 ) -> gpui::Stateful<gpui::Div> {
     let blocks = parse_message_blocks(content);
-    let mut body = div().w_full().flex().flex_col().gap_2p5().p_3().pb(px(36.0));
+    let mut body = div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .gap_2p5()
+        .p_3()
+        .pb(px(36.0));
     let code_bg = palette.tint_bg(palette.ember);
 
     for (b_ix, block) in blocks.into_iter().enumerate() {
@@ -3755,7 +3803,12 @@ fn render_markdown_preview(
                                 .line_height(px(20.0))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(rgb(palette.fg))
-                                .child(render_inline_markdown(h3, palette, rgb(palette.fg), code_bg)),
+                                .child(render_inline_markdown(
+                                    h3,
+                                    palette,
+                                    rgb(palette.fg),
+                                    code_bg,
+                                )),
                         );
                     } else if let Some(h2) = trimmed.strip_prefix("## ") {
                         body = body.child(
@@ -3766,7 +3819,12 @@ fn render_markdown_preview(
                                 .line_height(px(22.0))
                                 .font_weight(FontWeight::BOLD)
                                 .text_color(rgb(palette.fg))
-                                .child(render_inline_markdown(h2, palette, rgb(palette.fg), code_bg)),
+                                .child(render_inline_markdown(
+                                    h2,
+                                    palette,
+                                    rgb(palette.fg),
+                                    code_bg,
+                                )),
                         );
                     } else if let Some(h1) = trimmed.strip_prefix("# ") {
                         body = body.child(
@@ -3780,7 +3838,12 @@ fn render_markdown_preview(
                                 .line_height(px(24.0))
                                 .font_weight(FontWeight::BOLD)
                                 .text_color(rgb(palette.fg))
-                                .child(render_inline_markdown(h1, palette, rgb(palette.fg), code_bg)),
+                                .child(render_inline_markdown(
+                                    h1,
+                                    palette,
+                                    rgb(palette.fg),
+                                    code_bg,
+                                )),
                         );
                     } else if let Some(quote) = trimmed.strip_prefix("> ") {
                         body = body.child(
@@ -4375,12 +4438,7 @@ fn render_virtual_row(
 
 fn render_split_cell(cell: &SplitSideCell, palette: &'static ThemePalette) -> gpui::Div {
     let (bg, fg, sign_fg, prefix): (Rgba, Rgba, Rgba, &str) = match cell.kind {
-        SplitCellKind::Empty => (
-            rgb(palette.s1),
-            rgb(palette.fg4),
-            rgb(palette.fg4),
-            " ",
-        ),
+        SplitCellKind::Empty => (rgb(palette.s1), rgb(palette.fg4), rgb(palette.fg4), " "),
         SplitCellKind::Addition => (
             rgba(palette.diff_add_bg),
             rgb(palette.diff_add),
@@ -4393,18 +4451,8 @@ fn render_split_cell(cell: &SplitSideCell, palette: &'static ThemePalette) -> gp
             rgb(palette.diff_del),
             "−",
         ),
-        SplitCellKind::NoNewlineMeta => (
-            rgb(palette.s1),
-            rgb(palette.fg3),
-            rgb(palette.fg4),
-            "\\",
-        ),
-        SplitCellKind::Context => (
-            rgb(palette.sunk),
-            rgb(palette.fg2),
-            rgb(palette.fg4),
-            " ",
-        ),
+        SplitCellKind::NoNewlineMeta => (rgb(palette.s1), rgb(palette.fg3), rgb(palette.fg4), "\\"),
+        SplitCellKind::Context => (rgb(palette.sunk), rgb(palette.fg2), rgb(palette.fg4), " "),
     };
     let num_text = cell
         .line_number
@@ -4708,8 +4756,14 @@ mod tests {
         let empty = has_no_workspace_state(false, false, false, false, false);
         assert_eq!(InspectorTab::Browser.body(empty), InspectorBody::Browser);
         assert_eq!(InspectorTab::Browser.body(!empty), InspectorBody::Browser);
-        assert_eq!(InspectorTab::Workbench.body(empty), InspectorBody::Workbench);
-        assert_eq!(InspectorTab::Workbench.body(!empty), InspectorBody::Workbench);
+        assert_eq!(
+            InspectorTab::Workbench.body(empty),
+            InspectorBody::Workbench
+        );
+        assert_eq!(
+            InspectorTab::Workbench.body(!empty),
+            InspectorBody::Workbench
+        );
         for tab in [InspectorTab::Files, InspectorTab::Changes] {
             assert_eq!(tab.body(empty), InspectorBody::Empty);
             assert_eq!(tab.body(!empty), InspectorBody::Workspace);
@@ -4797,7 +4851,10 @@ mod tests {
         let (split, offsets) = build_split_rows(&rows, 2);
         assert_eq!(offsets, vec![0, 5]);
         assert_eq!(split.len(), 7);
-        assert!(matches!(split[0], SplitDiffRow::FileHeader { file_index: 0, .. }));
+        assert!(matches!(
+            split[0],
+            SplitDiffRow::FileHeader { file_index: 0, .. }
+        ));
         assert!(matches!(split[1], SplitDiffRow::HunkHeader { .. }));
         match &split[2] {
             SplitDiffRow::Pair { left, right } => {
@@ -4826,8 +4883,14 @@ mod tests {
             }
             other => panic!("expected empty/add pair, got {other:?}"),
         }
-        assert!(matches!(split[5], SplitDiffRow::FileHeader { file_index: 1, .. }));
-        assert!(matches!(split[6], SplitDiffRow::BinaryNotice { file_index: 1, .. }));
+        assert!(matches!(
+            split[5],
+            SplitDiffRow::FileHeader { file_index: 1, .. }
+        ));
+        assert!(matches!(
+            split[6],
+            SplitDiffRow::BinaryNotice { file_index: 1, .. }
+        ));
     }
 
     #[test]

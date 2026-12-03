@@ -827,8 +827,11 @@ fn build_repro_plan(req: ReproPlanRequest) -> Result<OncallReproPlan, OncallErro
     ]
     .join("\n");
 
-    let signals =
-        parse_incident_signals(&combined_text, affected_route.as_deref(), &explicit_selectors);
+    let signals = parse_incident_signals(
+        &combined_text,
+        affected_route.as_deref(),
+        &explicit_selectors,
+    );
     let surface = req
         .surface
         .unwrap_or_else(|| infer_surface(&combined_text, &signals));
@@ -1444,7 +1447,10 @@ fn save_repro_runs(data_dir: &Path, runs: &[OncallReproPlan]) -> Result<(), Onca
         )
     })?;
     let target = repro_store_path(data_dir);
-    let tmp = dir.join(format!(".{REPRO_RUNS_FILE}.{}.tmp", Uuid::new_v4().simple()));
+    let tmp = dir.join(format!(
+        ".{REPRO_RUNS_FILE}.{}.tmp",
+        Uuid::new_v4().simple()
+    ));
     fs::write(&tmp, format!("{encoded}\n")).map_err(|err| {
         OncallError::internal(
             "repro_store_write_failed",
@@ -1543,8 +1549,10 @@ mod tests {
 
     #[test]
     fn parse_incident_signals_handles_korean_utf8_boundaries_and_ignores_redaction_hashes() {
-        let text = "가나다라마바사아자 503 오류 발생 [REDACTED sha256:9adbc1234567] commit 3d4212576";
-        let signals = parse_incident_signals(text, Some("/bots"), &["testid:bots-page".to_string()]);
+        let text =
+            "가나다라마바사아자 503 오류 발생 [REDACTED sha256:9adbc1234567] commit 3d4212576";
+        let signals =
+            parse_incident_signals(text, Some("/bots"), &["testid:bots-page".to_string()]);
         assert!(signals.http_statuses.contains(&503));
         assert!(signals.candidate_refs.contains(&"3d4212576".to_string()));
         assert!(!signals.candidate_refs.contains(&"9adbc1234567".to_string()));

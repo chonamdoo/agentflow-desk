@@ -12,10 +12,10 @@ use crate::models::{
     ActivitySummary, ArchivedSessionsPage, ArtifactRecord, AutomationRecord, AutomationRunRecord,
     EventRecord, InboxCounts, InboxItemRecord, ItemRecord, ProjectExecution, ProjectRecord,
     QueuedMessageRecord, RateLimitWindowRecord, RateLimitsResponse, ResumableSessionItem,
-    RunnerRecord, SessionRecord,
-    SessionSnapshotResponse, ThreadItemsPage, ThreadRecord, TokenCountsSummary,
-    TranscriptSearchHit, TranscriptSearchResponse, TurnRecord, UsageBucket, UsageBudgetsResponse,
-    UsageProjectSummary, UsageReportResponse, UsageSessionSummary, UsageSettingsResponse,
+    RunnerRecord, SessionRecord, SessionSnapshotResponse, ThreadItemsPage, ThreadRecord,
+    TokenCountsSummary, TranscriptSearchHit, TranscriptSearchResponse, TurnRecord, UsageBucket,
+    UsageBudgetsResponse, UsageProjectSummary, UsageReportResponse, UsageSessionSummary,
+    UsageSettingsResponse,
 };
 use crate::settings::{normalize_provider_id, read_usage_settings_json};
 
@@ -1605,11 +1605,8 @@ impl DeskDb {
         to: Option<&str>,
         tz_offset_minutes: i32,
     ) -> Result<UsageSessionSummary, DbError> {
-        let range = resolve_usage_date_range(
-            from.unwrap_or(""),
-            to.unwrap_or(""),
-            tz_offset_minutes,
-        )?;
+        let range =
+            resolve_usage_date_range(from.unwrap_or(""), to.unwrap_or(""), tz_offset_minutes)?;
         self.with_conn(|conn| {
             let overrides = load_price_overrides(self.data_dir());
             let mut totals = empty_totals();
@@ -1783,7 +1780,9 @@ impl DeskDb {
 
     pub fn usage_budgets(&self, data_dir: Option<&Path>) -> UsageBudgetsResponse {
         self.usage_budgets_with_tz(data_dir, 0)
-            .unwrap_or(UsageBudgetsResponse { budgets: Vec::new() })
+            .unwrap_or(UsageBudgetsResponse {
+                budgets: Vec::new(),
+            })
     }
 
     pub fn usage_budgets_with_tz(
@@ -1801,22 +1800,23 @@ impl DeskDb {
             .cloned()
             .unwrap_or_default();
         if raw_budgets.is_empty() {
-            return Ok(UsageBudgetsResponse { budgets: Vec::new() });
+            return Ok(UsageBudgetsResponse {
+                budgets: Vec::new(),
+            });
         }
 
         let today_local = Utc::now().with_timezone(&offset).date_naive();
         let tomorrow_local = today_local + Duration::days(1);
-        let month_start_local =
-            NaiveDate::from_ymd_opt(today_local.year(), today_local.month(), 1)
-                .unwrap_or(today_local);
+        let month_start_local = NaiveDate::from_ymd_opt(today_local.year(), today_local.month(), 1)
+            .unwrap_or(today_local);
         let daily_start_str = today_local.format("%Y-%m-%d").to_string();
         let monthly_start_str = month_start_local.format("%Y-%m-%d").to_string();
 
         let daily_start_utc = local_midnight_utc(today_local, offset)?;
         let monthly_start_utc = local_midnight_utc(month_start_local, offset)?;
         let tomorrow_start_utc = local_midnight_utc(tomorrow_local, offset)?;
-        let prefilter_from =
-            (monthly_start_utc - Duration::days(1)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let prefilter_from = (monthly_start_utc - Duration::days(1))
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
         let prefilter_to = (tomorrow_start_utc + Duration::days(1))
             .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
 
@@ -2174,10 +2174,12 @@ fn parse_tz_offset(tz_offset_minutes: i32) -> Result<FixedOffset, DbError> {
 }
 
 fn local_midnight_utc(date: NaiveDate, offset: FixedOffset) -> Result<DateTime<Utc>, DbError> {
-    let ndt = date.and_hms_opt(0, 0, 0).ok_or_else(|| DbError::InvalidInput {
-        code: "invalid_datetime",
-        message: "Invalid calendar date".to_string(),
-    })?;
+    let ndt = date
+        .and_hms_opt(0, 0, 0)
+        .ok_or_else(|| DbError::InvalidInput {
+            code: "invalid_datetime",
+            message: "Invalid calendar date".to_string(),
+        })?;
     offset
         .from_local_datetime(&ndt)
         .earliest()
@@ -2196,10 +2198,11 @@ fn parse_bound_datetime(
     let trimmed = raw.trim();
     crate::validation::validate_strict_datetime(trimmed)?;
     if trimmed.len() == 10 && !trimmed.contains(['T', 't', ' ']) {
-        let date = NaiveDate::parse_from_str(trimmed, "%Y-%m-%d").map_err(|_| DbError::InvalidInput {
-            code: "invalid_datetime",
-            message: format!("Invalid date '{trimmed}'"),
-        })?;
+        let date =
+            NaiveDate::parse_from_str(trimmed, "%Y-%m-%d").map_err(|_| DbError::InvalidInput {
+                code: "invalid_datetime",
+                message: format!("Invalid date '{trimmed}'"),
+            })?;
         if is_end {
             let next_date = date.succ_opt().ok_or_else(|| DbError::InvalidInput {
                 code: "invalid_datetime",
@@ -2212,7 +2215,12 @@ fn parse_bound_datetime(
     if let Ok(dt) = DateTime::parse_from_rfc3339(trimmed) {
         return Ok((dt.with_timezone(&Utc), false));
     }
-    for fmt in ["%Y-%m-%dT%H:%M:%S", "%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M", "%Y-%m-%d %H:%M"] {
+    for fmt in [
+        "%Y-%m-%dT%H:%M:%S",
+        "%Y-%m-%d %H:%M:%S",
+        "%Y-%m-%dT%H:%M",
+        "%Y-%m-%d %H:%M",
+    ] {
         if let Ok(ndt) = NaiveDateTime::parse_from_str(trimmed, fmt)
             && let Some(local_dt) = offset.from_local_datetime(&ndt).earliest()
         {
@@ -2256,21 +2264,25 @@ pub(crate) fn parse_ledger_ts_utc(raw: &str) -> Option<DateTime<Utc>> {
     if let Ok(dt) = DateTime::parse_from_rfc3339(trimmed) {
         return Some(dt.with_timezone(&Utc));
     }
-    for fmt in ["%Y-%m-%dT%H:%M:%S", "%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M", "%Y-%m-%d %H:%M"] {
+    for fmt in [
+        "%Y-%m-%dT%H:%M:%S",
+        "%Y-%m-%d %H:%M:%S",
+        "%Y-%m-%dT%H:%M",
+        "%Y-%m-%d %H:%M",
+    ] {
         if let Ok(ndt) = NaiveDateTime::parse_from_str(trimmed, fmt) {
             return Some(Utc.from_utc_datetime(&ndt));
         }
     }
     if let Ok(date) = NaiveDate::parse_from_str(trimmed, "%Y-%m-%d") {
-        return date.and_hms_opt(0, 0, 0).map(|ndt| Utc.from_utc_datetime(&ndt));
+        return date
+            .and_hms_opt(0, 0, 0)
+            .map(|ndt| Utc.from_utc_datetime(&ndt));
     }
     None
 }
 
-fn build_usage_where(
-    range: &UsageDateRange,
-    project_id: Option<&str>,
-) -> (String, Vec<SqlValue>) {
+fn build_usage_where(range: &UsageDateRange, project_id: Option<&str>) -> (String, Vec<SqlValue>) {
     let mut clauses = Vec::new();
     let mut args: Vec<SqlValue> = Vec::new();
     if let Some(start) = range.start_utc {
@@ -2285,7 +2297,10 @@ fn build_usage_where(
     }
     if let Some(pid) = project_id.map(str::trim).filter(|s| !s.is_empty()) {
         if pid == "unassigned" {
-            clauses.push("(project_id IS NULL OR TRIM(project_id) = '' OR project_id = 'unassigned')".to_string());
+            clauses.push(
+                "(project_id IS NULL OR TRIM(project_id) = '' OR project_id = 'unassigned')"
+                    .to_string(),
+            );
         } else {
             args.push(SqlValue::Text(pid.to_string()));
             clauses.push(format!("project_id = ?{}", args.len()));
@@ -2335,60 +2350,300 @@ pub(crate) struct ModelPriceRate {
 }
 
 const BUNDLED_MODEL_PRICES: &[(&str, &str, &str, f64, f64, f64, f64)] = &[
-    ("claude", "claude-fable-5-2", "Fable 5.2", 8.0, 40.0, 0.2, 10.0),
-    ("claude", "claude-fable-5-1", "Fable 5.1", 10.0, 50.0, 0.25, 12.5),
+    (
+        "claude",
+        "claude-fable-5-2",
+        "Fable 5.2",
+        8.0,
+        40.0,
+        0.2,
+        10.0,
+    ),
+    (
+        "claude",
+        "claude-fable-5-1",
+        "Fable 5.1",
+        10.0,
+        50.0,
+        0.25,
+        12.5,
+    ),
     ("claude", "claude-fable-5", "Fable 5", 10.0, 50.0, 1.0, 12.5),
     ("claude", "claude-opus-5-5", "Opus 5.5", 4.0, 20.0, 0.2, 5.0),
     ("claude", "claude-opus-5", "Opus 5", 5.0, 25.0, 0.5, 6.25),
-    ("claude", "claude-opus-4-8", "Opus 4.8", 5.0, 25.0, 0.5, 6.25),
-    ("claude", "claude-opus-4-7", "Opus 4.7", 5.0, 25.0, 0.5, 6.25),
-    ("claude", "claude-opus-4-6", "Opus 4.6", 5.0, 25.0, 0.5, 6.25),
-    ("claude", "claude-opus-4-5", "Opus 4.5", 5.0, 25.0, 0.5, 6.25),
-    ("claude", "claude-opus-4-1", "Opus 4.1", 15.0, 75.0, 1.5, 18.75),
+    (
+        "claude",
+        "claude-opus-4-8",
+        "Opus 4.8",
+        5.0,
+        25.0,
+        0.5,
+        6.25,
+    ),
+    (
+        "claude",
+        "claude-opus-4-7",
+        "Opus 4.7",
+        5.0,
+        25.0,
+        0.5,
+        6.25,
+    ),
+    (
+        "claude",
+        "claude-opus-4-6",
+        "Opus 4.6",
+        5.0,
+        25.0,
+        0.5,
+        6.25,
+    ),
+    (
+        "claude",
+        "claude-opus-4-5",
+        "Opus 4.5",
+        5.0,
+        25.0,
+        0.5,
+        6.25,
+    ),
+    (
+        "claude",
+        "claude-opus-4-1",
+        "Opus 4.1",
+        15.0,
+        75.0,
+        1.5,
+        18.75,
+    ),
     ("claude", "claude-opus-4", "Opus 4", 15.0, 75.0, 1.5, 18.75),
-    ("claude", "claude-sonnet-5-5", "Sonnet 5.5", 2.0, 10.0, 0.1, 2.5),
+    (
+        "claude",
+        "claude-sonnet-5-5",
+        "Sonnet 5.5",
+        2.0,
+        10.0,
+        0.1,
+        2.5,
+    ),
     ("claude", "claude-sonnet-5", "Sonnet 5", 2.0, 10.0, 0.2, 2.5),
-    ("claude", "claude-sonnet-4-6", "Sonnet 4.6", 3.0, 15.0, 0.3, 3.75),
-    ("claude", "claude-sonnet-4-5", "Sonnet 4.5", 3.0, 15.0, 0.3, 3.75),
-    ("claude", "claude-haiku-5-5", "Haiku 5.5", 0.1, 0.5, 0.01, 0.125),
-    ("claude", "claude-haiku-4-5", "Haiku 4.5", 1.0, 5.0, 0.1, 1.25),
+    (
+        "claude",
+        "claude-sonnet-4-6",
+        "Sonnet 4.6",
+        3.0,
+        15.0,
+        0.3,
+        3.75,
+    ),
+    (
+        "claude",
+        "claude-sonnet-4-5",
+        "Sonnet 4.5",
+        3.0,
+        15.0,
+        0.3,
+        3.75,
+    ),
+    (
+        "claude",
+        "claude-haiku-5-5",
+        "Haiku 5.5",
+        0.1,
+        0.5,
+        0.01,
+        0.125,
+    ),
+    (
+        "claude",
+        "claude-haiku-4-5",
+        "Haiku 4.5",
+        1.0,
+        5.0,
+        0.1,
+        1.25,
+    ),
     ("claude", "fable", "Fable (latest)", 8.0, 40.0, 0.2, 10.0),
     ("claude", "opus", "Opus (latest)", 4.0, 20.0, 0.2, 5.0),
     ("claude", "sonnet", "Sonnet (latest)", 2.0, 10.0, 0.1, 2.5),
     ("claude", "haiku", "Haiku (latest)", 0.1, 0.5, 0.01, 0.125),
-    ("codex", "gpt-6.2-astra", "GPT-6.2 Astra", 8.0, 40.0, 0.4, 10.0),
+    (
+        "codex",
+        "gpt-6.2-astra",
+        "GPT-6.2 Astra",
+        8.0,
+        40.0,
+        0.4,
+        10.0,
+    ),
     ("codex", "gpt-6.2-sol", "GPT-6.2 Sol", 2.0, 10.0, 0.1, 2.5),
     ("codex", "gpt-6.1-sol", "GPT-6.1 Sol", 2.0, 10.0, 0.1, 2.5),
-    ("codex", "gpt-6.1-terra", "GPT-6.1 Terra", 1.0, 5.0, 0.05, 1.25),
+    (
+        "codex",
+        "gpt-6.1-terra",
+        "GPT-6.1 Terra",
+        1.0,
+        5.0,
+        0.05,
+        1.25,
+    ),
     ("codex", "gpt-6-sol", "GPT-6 Sol", 2.0, 10.0, 0.2, 2.5),
     ("codex", "gpt-6-astra", "GPT-6 Astra", 10.0, 50.0, 1.0, 12.5),
     ("codex", "gpt-6-luna", "GPT-6 Luna", 0.1, 0.5, 0.01, 0.125),
     ("codex", "gpt-5.6-sol", "GPT-5.6 Sol", 4.0, 20.0, 0.4, 5.0),
-    ("codex", "gpt-5.6-terra", "GPT-5.6 Terra", 2.0, 12.0, 0.2, 2.5),
-    ("codex", "gpt-5.6-luna", "GPT-5.6 Luna", 0.2, 1.2, 0.02, 0.25),
+    (
+        "codex",
+        "gpt-5.6-terra",
+        "GPT-5.6 Terra",
+        2.0,
+        12.0,
+        0.2,
+        2.5,
+    ),
+    (
+        "codex",
+        "gpt-5.6-luna",
+        "GPT-5.6 Luna",
+        0.2,
+        1.2,
+        0.02,
+        0.25,
+    ),
     ("codex", "gpt-5.5", "GPT-5.5", 5.0, 30.0, 0.5, 5.0),
     ("codex", "gpt-5.4", "GPT-5.4", 2.5, 15.0, 0.25, 2.5),
-    ("codex", "gpt-5.4-mini", "GPT-5.4 mini", 0.75, 4.5, 0.075, 0.75),
-    ("codex", "gpt-5.3-codex", "GPT-5.3 Codex", 1.75, 14.0, 0.175, 1.75),
-    ("codex", "gpt-5.2-codex", "GPT-5.2 Codex", 1.75, 14.0, 0.175, 1.75),
+    (
+        "codex",
+        "gpt-5.4-mini",
+        "GPT-5.4 mini",
+        0.75,
+        4.5,
+        0.075,
+        0.75,
+    ),
+    (
+        "codex",
+        "gpt-5.3-codex",
+        "GPT-5.3 Codex",
+        1.75,
+        14.0,
+        0.175,
+        1.75,
+    ),
+    (
+        "codex",
+        "gpt-5.2-codex",
+        "GPT-5.2 Codex",
+        1.75,
+        14.0,
+        0.175,
+        1.75,
+    ),
     ("codex", "gpt-5.2", "GPT-5.2", 1.75, 14.0, 0.175, 1.75),
-    ("codex", "gpt-5.1-codex-max", "GPT-5.1 Codex Max", 1.25, 10.0, 0.125, 1.25),
-    ("codex", "gpt-5.1-codex-mini", "GPT-5.1 Codex mini", 0.25, 2.0, 0.025, 0.25),
-    ("codex", "gpt-5.1-codex", "GPT-5.1 Codex", 1.25, 10.0, 0.125, 1.25),
+    (
+        "codex",
+        "gpt-5.1-codex-max",
+        "GPT-5.1 Codex Max",
+        1.25,
+        10.0,
+        0.125,
+        1.25,
+    ),
+    (
+        "codex",
+        "gpt-5.1-codex-mini",
+        "GPT-5.1 Codex mini",
+        0.25,
+        2.0,
+        0.025,
+        0.25,
+    ),
+    (
+        "codex",
+        "gpt-5.1-codex",
+        "GPT-5.1 Codex",
+        1.25,
+        10.0,
+        0.125,
+        1.25,
+    ),
     ("codex", "gpt-5.1", "GPT-5.1", 1.25, 10.0, 0.125, 1.25),
-    ("codex", "gpt-5-codex", "GPT-5 Codex", 1.25, 10.0, 0.125, 1.25),
+    (
+        "codex",
+        "gpt-5-codex",
+        "GPT-5 Codex",
+        1.25,
+        10.0,
+        0.125,
+        1.25,
+    ),
     ("codex", "gpt-5-mini", "GPT-5 mini", 0.25, 2.0, 0.025, 0.25),
     ("codex", "gpt-5", "GPT-5", 1.25, 10.0, 0.125, 1.25),
     ("codex", "o3", "o3", 2.0, 8.0, 0.5, 2.0),
     ("codex", "o4-mini", "o4-mini", 1.1, 4.4, 0.275, 1.1),
-    ("gemini", "gemini-5-pro", "Gemini 5 Pro", 1.25, 10.0, 0.125, 0.0),
-    ("gemini", "gemini-4-neon", "Gemini 4 Neon", 1.25, 10.0, 0.125, 0.0),
-    ("gemini", "gemini-4-flash", "Gemini 4 Flash", 0.3, 2.5, 0.03, 0.0),
-    ("gemini", "gemini-4-draft", "Gemini 4 Draft", 0.3, 2.5, 0.03, 0.0),
+    (
+        "gemini",
+        "gemini-5-pro",
+        "Gemini 5 Pro",
+        1.25,
+        10.0,
+        0.125,
+        0.0,
+    ),
+    (
+        "gemini",
+        "gemini-4-neon",
+        "Gemini 4 Neon",
+        1.25,
+        10.0,
+        0.125,
+        0.0,
+    ),
+    (
+        "gemini",
+        "gemini-4-flash",
+        "Gemini 4 Flash",
+        0.3,
+        2.5,
+        0.03,
+        0.0,
+    ),
+    (
+        "gemini",
+        "gemini-4-draft",
+        "Gemini 4 Draft",
+        0.3,
+        2.5,
+        0.03,
+        0.0,
+    ),
     ("gemini", "gemini-4", "Gemini 4", 1.25, 10.0, 0.125, 0.0),
-    ("gemini", "gemini-3.8-flash", "Gemini 3.8 Flash", 0.3, 2.5, 0.03, 0.0),
-    ("gemini", "gemini-2.5-pro", "Gemini 2.5 Pro", 1.25, 10.0, 0.125, 0.0),
-    ("gemini", "gemini-2.5-flash", "Gemini 2.5 Flash", 0.3, 2.5, 0.03, 0.0),
+    (
+        "gemini",
+        "gemini-3.8-flash",
+        "Gemini 3.8 Flash",
+        0.3,
+        2.5,
+        0.03,
+        0.0,
+    ),
+    (
+        "gemini",
+        "gemini-2.5-pro",
+        "Gemini 2.5 Pro",
+        1.25,
+        10.0,
+        0.125,
+        0.0,
+    ),
+    (
+        "gemini",
+        "gemini-2.5-flash",
+        "Gemini 2.5 Flash",
+        0.3,
+        2.5,
+        0.03,
+        0.0,
+    ),
 ];
 
 pub(crate) fn load_price_overrides(data_dir: Option<&Path>) -> Vec<ModelPriceRate> {
@@ -2489,14 +2744,16 @@ fn match_price_in_list(
 fn bundled_price_rates() -> Vec<ModelPriceRate> {
     BUNDLED_MODEL_PRICES
         .iter()
-        .map(|(provider, model, _, inp, outp, read, write)| ModelPriceRate {
-            provider: (*provider).to_string(),
-            model: (*model).to_string(),
-            input_per_m_tok: *inp,
-            output_per_m_tok: *outp,
-            cache_read_per_m_tok: *read,
-            cache_write_per_m_tok: *write,
-        })
+        .map(
+            |(provider, model, _, inp, outp, read, write)| ModelPriceRate {
+                provider: (*provider).to_string(),
+                model: (*model).to_string(),
+                input_per_m_tok: *inp,
+                output_per_m_tok: *outp,
+                cache_read_per_m_tok: *read,
+                cache_write_per_m_tok: *write,
+            },
+        )
         .collect()
 }
 
@@ -2568,8 +2825,8 @@ fn resolve_turn_cost_details(
     input: &TurnCostInput<'_>,
     overrides: &[ModelPriceRate],
 ) -> (f64, &'static str) {
-    let billable_output =
-        input.output_tokens.max(0) + additive_reasoning_tokens(input.provider, input.reasoning_tokens);
+    let billable_output = input.output_tokens.max(0)
+        + additive_reasoning_tokens(input.provider, input.reasoning_tokens);
     let cw_1h = input.cache_write_1h_tokens.max(0);
     let cw_total = input.cache_write_tokens.max(0);
     let cw_5m = if cw_1h > 0 {
@@ -2611,7 +2868,10 @@ fn resolve_turn_cost_details(
     ((usd * 1e9).round() / 1e9, "estimated")
 }
 
-pub(crate) fn resolve_turn_cost_usd(input: &TurnCostInput<'_>, overrides: &[ModelPriceRate]) -> f64 {
+pub(crate) fn resolve_turn_cost_usd(
+    input: &TurnCostInput<'_>,
+    overrides: &[ModelPriceRate],
+) -> f64 {
     resolve_turn_cost_details(input, overrides).0
 }
 
@@ -2762,7 +3022,10 @@ mod tests {
             .expect("sess utc");
         assert_eq!(sess_utc.turns, 0);
 
-        assert!(db.usage_report_with_tz("2026-11-30", "2026-11-30", None, 900).is_err());
+        assert!(
+            db.usage_report_with_tz("2026-11-30", "2026-11-30", None, 900)
+                .is_err()
+        );
 
         drop(db);
         let _ = fs::remove_dir_all(&dir);
@@ -2772,24 +3035,39 @@ mod tests {
     fn legacy_codex_cache_creation_counts_as_input_once() {
         let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("db");
         db.record_turn_usage(RecordTurnUsageInput {
-            session_id: "legacy".into(), turn_id: "one".into(), thread_id: "thread".into(),
-            project_id: None, provider: "codex".into(), account_id: None, model: "gpt-5.5".into(),
-            role: "agent".into(), source: "user".into(), automation_id: None,
-            input_tokens: 1_000, output_tokens: 0, cache_read_tokens: 0, cache_write_tokens: 1_000,
-            reasoning_tokens: 0, reported_cost_usd: None, ts: Some("2026-11-30T12:00:00Z".into()),
+            session_id: "legacy".into(),
+            turn_id: "one".into(),
+            thread_id: "thread".into(),
+            project_id: None,
+            provider: "codex".into(),
+            account_id: None,
+            model: "gpt-5.5".into(),
+            role: "agent".into(),
+            source: "user".into(),
+            automation_id: None,
+            input_tokens: 1_000,
+            output_tokens: 0,
+            cache_read_tokens: 0,
+            cache_write_tokens: 1_000,
+            reasoning_tokens: 0,
+            reported_cost_usd: None,
+            ts: Some("2026-11-30T12:00:00Z".into()),
             ..Default::default()
-        }).expect("record turn");
-        let csv = db.usage_csv_with_tz("2026-11-30", "2026-11-30", None, 0).expect("export");
+        })
+        .expect("record turn");
+        let csv = db
+            .usage_csv_with_tz("2026-11-30", "2026-11-30", None, 0)
+            .expect("export");
         assert!(csv.contains(",0,0,0,1000,0,,0.005000,estimated"));
     }
 
     #[test]
     fn usage_limits_marks_past_reset_as_expired_while_preserving_observed_metadata() {
         let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("db");
-        let past_reset = (Utc::now() - Duration::minutes(15))
-            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
-        let obs = (Utc::now() - Duration::hours(1))
-            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let past_reset =
+            (Utc::now() - Duration::minutes(15)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let obs =
+            (Utc::now() - Duration::hours(1)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
         db.upsert_rate_limit_window(RecordRateLimitWindowInput {
             account_id: "default:claude".to_string(),
             provider: "claude".to_string(),
@@ -2806,7 +3084,10 @@ mod tests {
         assert_eq!(limits.windows.len(), 1);
         assert_eq!(limits.windows[0].status, "expired");
         assert_eq!(limits.windows[0].used_percent, Some(100.0));
-        assert_eq!(limits.windows[0].resets_at.as_deref(), Some(past_reset.as_str()));
+        assert_eq!(
+            limits.windows[0].resets_at.as_deref(),
+            Some(past_reset.as_str())
+        );
         assert_eq!(limits.windows[0].observed_at, obs);
     }
 
@@ -2818,8 +3099,7 @@ mod tests {
         let today = Utc::now().format("%Y-%m-%d").to_string();
         let now_ts = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
         let month_day = if Utc::now().day() > 1 {
-            (Utc::now() - Duration::days(1))
-                .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+            (Utc::now() - Duration::days(1)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
         } else {
             now_ts.clone()
         };

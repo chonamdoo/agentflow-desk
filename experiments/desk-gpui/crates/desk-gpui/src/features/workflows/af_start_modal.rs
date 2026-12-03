@@ -205,7 +205,8 @@ impl AfStartModalState {
     }
 
     pub fn apply_workflow_default_for_selected(&mut self) {
-        let saved = lookup_workflow_default(&self.workflow_defaults, &self.selected_selector).cloned();
+        let saved =
+            lookup_workflow_default(&self.workflow_defaults, &self.selected_selector).cloned();
         if let Some(def) = saved.filter(|d| !d.is_empty()) {
             self.provider_choice = def
                 .provider
@@ -502,8 +503,9 @@ impl AfStartModalState {
             Err(err) => {
                 self.validation_error_ko = None;
                 self.refusal_banner = Some(StartRefusalBannerKo {
-                    summary_ko: "작업을 시작하지 못했습니다. 연결 상태와 프로젝트 설정을 확인해 주세요."
-                        .to_string(),
+                    summary_ko:
+                        "작업을 시작하지 못했습니다. 연결 상태와 프로젝트 설정을 확인해 주세요."
+                            .to_string(),
                     action_label_ko: None,
                     action_kind: StartRefusalActionKind::None,
                     finding_summaries_ko: Vec::new(),
@@ -995,12 +997,7 @@ impl Render for AfStartTaskModal {
         let on_open_tasks_pr = self.callbacks.on_open_tasks_pr.clone();
         let project_id = self.state.project_id.clone();
 
-        let mut body_col = div()
-            .w_full()
-            .flex()
-            .flex_col()
-            .gap(px(12.0))
-            .py(px(8.0));
+        let mut body_col = div().w_full().flex().flex_col().gap(px(12.0)).py(px(8.0));
 
         if let Some(err) = &self.state.validation_error_ko {
             body_col = body_col.child(
@@ -1299,7 +1296,11 @@ impl Render for AfStartTaskModal {
                         .px(px(9.0))
                         .py(px(4.0))
                         .rounded(px(radius::MD))
-                        .bg(if active { rgb(palette.s3) } else { rgb(palette.s2) })
+                        .bg(if active {
+                            rgb(palette.s3)
+                        } else {
+                            rgb(palette.s2)
+                        })
                         .border_1()
                         .border_color(if active {
                             palette.active_border()
@@ -1344,7 +1345,11 @@ impl Render for AfStartTaskModal {
                         .px(px(9.0))
                         .py(px(4.0))
                         .rounded(px(radius::MD))
-                        .bg(if active { rgb(palette.s3) } else { rgb(palette.s2) })
+                        .bg(if active {
+                            rgb(palette.s3)
+                        } else {
+                            rgb(palette.s2)
+                        })
                         .border_1()
                         .border_color(if active {
                             palette.active_border()
@@ -1407,7 +1412,11 @@ impl Render for AfStartTaskModal {
                     .px(px(10.0))
                     .py(px(4.5))
                     .rounded(px(radius::MD))
-                    .bg(if active { rgb(palette.s3) } else { rgb(palette.s2) })
+                    .bg(if active {
+                        rgb(palette.s3)
+                    } else {
+                        rgb(palette.s2)
+                    })
                     .border_1()
                     .border_color(if active {
                         palette.active_border()
@@ -1415,7 +1424,11 @@ impl Render for AfStartTaskModal {
                         rgba(palette.line)
                     })
                     .text_size(px(11.0))
-                    .text_color(if active { rgb(palette.fg) } else { rgb(palette.fg2) })
+                    .text_color(if active {
+                        rgb(palette.fg)
+                    } else {
+                        rgb(palette.fg2)
+                    })
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.state.select_provider(choice.clone());
@@ -1493,8 +1506,8 @@ impl Render for AfStartTaskModal {
             .picker_providers
             .iter()
             .find(|p| p.id.eq_ignore_ascii_case(&active_provider_id));
-        let discovery_status_ko = active_provider_info.and_then(|p| {
-            match p.discovery_status.as_deref() {
+        let discovery_status_ko =
+            active_provider_info.and_then(|p| match p.discovery_status.as_deref() {
                 Some("failed") => Some(
                     p.discovery_error
                         .clone()
@@ -1502,8 +1515,7 @@ impl Render for AfStartTaskModal {
                 ),
                 Some("pending") => Some("CLI에서 모델 목록을 조회하는 중입니다...".to_string()),
                 _ => None,
-            }
-        });
+            });
         let has_custom_selected_model = self.state.selected_model.as_deref().is_some_and(|mid| {
             !available_models
                 .iter()
@@ -1564,7 +1576,11 @@ impl Render for AfStartTaskModal {
                     .px(px(10.0))
                     .py(px(4.5))
                     .rounded(px(radius::MD))
-                    .bg(if active { rgb(palette.s3) } else { rgb(palette.s2) })
+                    .bg(if active {
+                        rgb(palette.s3)
+                    } else {
+                        rgb(palette.s2)
+                    })
                     .border_1()
                     .border_color(if active {
                         palette.active_border()
@@ -1572,7 +1588,11 @@ impl Render for AfStartTaskModal {
                         rgba(palette.line)
                     })
                     .text_size(px(11.0))
-                    .text_color(if active { rgb(palette.fg) } else { rgb(palette.fg2) })
+                    .text_color(if active {
+                        rgb(palette.fg)
+                    } else {
+                        rgb(palette.fg2)
+                    })
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.state.select_model(Some(model_id.clone()));
@@ -1680,7 +1700,11 @@ impl Render for AfStartTaskModal {
                         .px(px(10.0))
                         .py(px(4.5))
                         .rounded(px(radius::MD))
-                        .bg(if active { rgb(palette.s3) } else { rgb(palette.s2) })
+                        .bg(if active {
+                            rgb(palette.s3)
+                        } else {
+                            rgb(palette.s2)
+                        })
                         .border_1()
                         .border_color(if active {
                             palette.active_border()
@@ -1688,7 +1712,11 @@ impl Render for AfStartTaskModal {
                             rgba(palette.line)
                         })
                         .text_size(px(11.0))
-                        .text_color(if active { rgb(palette.fg) } else { rgb(palette.fg2) })
+                        .text_color(if active {
+                            rgb(palette.fg)
+                        } else {
+                            rgb(palette.fg2)
+                        })
                         .cursor_pointer()
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.state.select_effort(Some(eff_val.clone()));
@@ -1875,7 +1903,11 @@ mod tests {
     fn start_modal_builds_af_start_request_with_selected_composition_and_provider() {
         let mut state = AfStartModalState::default();
         state.set_registry(sample_af_start_registry(false));
-        state.reset_for_project("proj-1".to_string(), "Desk".to_string(), "codex".to_string());
+        state.reset_for_project(
+            "proj-1".to_string(),
+            "Desk".to_string(),
+            "codex".to_string(),
+        );
         state
             .title_composer
             .replace_text_in_range(None, "커스텀 흐름 적용");
@@ -1898,7 +1930,11 @@ mod tests {
     fn start_modal_surfaces_422_and_409_refusal_banners_with_collapsed_diagnostics() {
         let mut state = AfStartModalState::default();
         state.set_registry(sample_af_start_registry(false));
-        state.reset_for_project("proj-1".to_string(), "Desk".to_string(), "claude".to_string());
+        state.reset_for_project(
+            "proj-1".to_string(),
+            "Desk".to_string(),
+            "claude".to_string(),
+        );
 
         let closed = state.apply_start_result(Ok(AfStartRunOutcome::Refused {
             status: 422,
@@ -2014,9 +2050,15 @@ mod tests {
 
         let mut state = AfStartModalState::default();
         state.set_registry(sample_af_start_registry(false));
-        state.reset_for_project("proj-1".to_string(), "Desk".to_string(), "claude".to_string());
+        state.reset_for_project(
+            "proj-1".to_string(),
+            "Desk".to_string(),
+            "claude".to_string(),
+        );
         state.set_picker_providers(providers);
-        state.title_composer.replace_text_in_range(None, "모델 지정 테스트");
+        state
+            .title_composer
+            .replace_text_in_range(None, "모델 지정 테스트");
 
         assert!(state.available_efforts().is_empty());
 
@@ -2024,7 +2066,9 @@ mod tests {
         assert!(!state.available_efforts().is_empty());
         state.selected_effort = Some("high".to_string());
 
-        let req = state.build_request().expect("valid request with model+effort");
+        let req = state
+            .build_request()
+            .expect("valid request with model+effort");
         assert_eq!(req.provider, "claude");
         assert_eq!(req.model.as_deref(), Some("worker=opus"));
         assert_eq!(req.effort.as_deref(), Some("worker=high"));
@@ -2080,9 +2124,15 @@ mod tests {
 
         let mut state = AfStartModalState::default();
         state.set_registry(sample_af_start_registry(false));
-        state.reset_for_project("proj-1".to_string(), "Desk".to_string(), "claude".to_string());
+        state.reset_for_project(
+            "proj-1".to_string(),
+            "Desk".to_string(),
+            "claude".to_string(),
+        );
         state.sync_workflow_defaults(defaults);
-        state.title_composer.replace_text_in_range(None, "기본 모델 자동 적용");
+        state
+            .title_composer
+            .replace_text_in_range(None, "기본 모델 자동 적용");
 
         assert_eq!(
             state.provider_choice,
@@ -2092,7 +2142,9 @@ mod tests {
         assert_eq!(state.selected_effort.as_deref(), Some("high"));
         assert_eq!(state.model_source, AfStartModelSource::WorkflowDefault);
 
-        let req1 = state.build_request().expect("request with core-stage1 default");
+        let req1 = state
+            .build_request()
+            .expect("request with core-stage1 default");
         assert_eq!(req1.provider, "claude");
         assert_eq!(req1.model.as_deref(), Some("worker=opus"));
         assert_eq!(req1.effort.as_deref(), Some("worker=high"));
@@ -2111,7 +2163,9 @@ mod tests {
         assert_eq!(state.selected_effort, None);
         assert_eq!(state.model_source, AfStartModelSource::WorkflowDefault);
 
-        let req2 = state.build_request().expect("request with provider-only workflow default");
+        let req2 = state
+            .build_request()
+            .expect("request with provider-only workflow default");
         assert_eq!(req2.provider, "codex");
         assert_eq!(req2.model, None);
         assert_eq!(req2.effort, None);
@@ -2202,10 +2256,16 @@ mod tests {
 
         let mut state = AfStartModalState::default();
         state.set_registry(sample_af_start_registry(true));
-        state.reset_for_project("proj-1".to_string(), "Desk".to_string(), "claude".to_string());
+        state.reset_for_project(
+            "proj-1".to_string(),
+            "Desk".to_string(),
+            "claude".to_string(),
+        );
         state.set_picker_providers(providers);
         state.sync_workflow_defaults(defaults);
-        state.title_composer.replace_text_in_range(None, "흐름별 전환 테스트");
+        state
+            .title_composer
+            .replace_text_in_range(None, "흐름별 전환 테스트");
 
         assert!(!state.available_models().iter().any(|m| m.id == "default"));
         assert_eq!(
@@ -2251,7 +2311,9 @@ mod tests {
         assert!(!choices.contains(&AfStartProviderChoice::Provider("disabled_cli".to_string())));
 
         state.select_provider(AfStartProviderChoice::Provider("acme".to_string()));
-        let req_fourth = state.build_request().expect("fourth coding delegation provider");
+        let req_fourth = state
+            .build_request()
+            .expect("fourth coding delegation provider");
         assert_eq!(req_fourth.provider, "acme");
 
         state.select_provider(AfStartProviderChoice::Provider("disabled_cli".to_string()));
@@ -2262,7 +2324,9 @@ mod tests {
 
         let mut empty_state = AfStartModalState::default();
         empty_state.reset_for_project("proj-1".to_string(), "Desk".to_string(), String::new());
-        empty_state.title_composer.replace_text_in_range(None, "빈 프로바이더 차단");
+        empty_state
+            .title_composer
+            .replace_text_in_range(None, "빈 프로바이더 차단");
         assert!(empty_state.build_request().is_err());
     }
 }

@@ -157,12 +157,12 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
                 ctx.skip_csp,
             ))
         }
-        "/settings" => {
-            Some(match try_read_settings_json(ctx.data_dir) {
-                Ok(settings) => json_response_opts(StatusCode::OK, &settings, ctx.csp_host, ctx.skip_csp),
-                Err(err) => db_error_response(err, ctx),
-            })
-        }
+        "/settings" => Some(match try_read_settings_json(ctx.data_dir) {
+            Ok(settings) => {
+                json_response_opts(StatusCode::OK, &settings, ctx.csp_host, ctx.skip_csp)
+            }
+            Err(err) => db_error_response(err, ctx),
+        }),
         _ => None,
     }
 }

@@ -46,11 +46,11 @@ use crate::routes_batch3::{ActiveTurnHandle, Batch3State};
 use crate::routes_batch4::{Batch4State, sync_db_events_and_notify};
 use crate::turn_files::FileEvidence;
 
+pub(crate) use crate::providers::drivers::append_capped_chunk;
 pub use crate::providers::drivers::{
     build_enriched_path, build_enriched_path_with_system_dirs, finalize_capped_stream_bytes,
     is_safe_child_pgid,
 };
-pub(crate) use crate::providers::drivers::append_capped_chunk;
 
 const DEFAULT_TURN_TIMEOUT_SECS: u64 = 3600;
 const DEFAULT_INACTIVITY_TIMEOUT_SECS: u64 = 600;
@@ -212,9 +212,7 @@ pub(crate) fn is_unattended_session(session: &SessionRecord) -> bool {
             .unwrap_or_default(),
         _ => "",
     };
-    !kind.is_empty()
-        && !kind.eq_ignore_ascii_case("human")
-        && !kind.eq_ignore_ascii_case("user")
+    !kind.is_empty() && !kind.eq_ignore_ascii_case("human") && !kind.eq_ignore_ascii_case("user")
 }
 
 /// Resolves the effective tool profile using an explicitly resolved effective autonomy level.
@@ -275,8 +273,10 @@ pub struct CliInvocation {
 impl CliInvocation {
     /// Attaches invocation trace environment variables for child-process lifecycle correlation.
     pub fn with_trace(mut self, trace: &InvocationTrace) -> Self {
-        self.env
-            .insert("AFDESK_INVOCATION_ID".to_string(), trace.invocation_id.clone());
+        self.env.insert(
+            "AFDESK_INVOCATION_ID".to_string(),
+            trace.invocation_id.clone(),
+        );
         if let Some(parent_id) = trace.parent_invocation_id.as_deref() {
             self.env.insert(
                 "AFDESK_PARENT_INVOCATION_ID".to_string(),
@@ -329,15 +329,21 @@ impl CliUsageSnapshot {
     }
 
     pub fn api_request_count(&self) -> Option<i64> {
-        self.cache_metrics.as_deref().and_then(|m| m.api_request_count)
+        self.cache_metrics
+            .as_deref()
+            .and_then(|m| m.api_request_count)
     }
 
     pub fn last_context_tokens(&self) -> Option<i64> {
-        self.cache_metrics.as_deref().and_then(|m| m.last_context_tokens)
+        self.cache_metrics
+            .as_deref()
+            .and_then(|m| m.last_context_tokens)
     }
 
     pub fn peak_context_tokens(&self) -> Option<i64> {
-        self.cache_metrics.as_deref().and_then(|m| m.peak_context_tokens)
+        self.cache_metrics
+            .as_deref()
+            .and_then(|m| m.peak_context_tokens)
     }
 
     pub fn cache_write_5m_tokens(&self) -> Option<i64> {
@@ -415,9 +421,16 @@ pub fn resolve_provider_binary_with_system_dirs(
     env_path: Option<&str>,
     system_dirs: &[&Path],
 ) -> Option<PathBuf> {
-    SupportedProvider::from_id(provider).ok().and_then(|official| {
-        drivers::resolve_provider_binary_with_system_dirs(official, home_dir, env_path, system_dirs)
-    })
+    SupportedProvider::from_id(provider)
+        .ok()
+        .and_then(|official| {
+            drivers::resolve_provider_binary_with_system_dirs(
+                official,
+                home_dir,
+                env_path,
+                system_dirs,
+            )
+        })
 }
 
 fn sanitize_inline_field(raw: &str) -> String {
@@ -478,12 +491,10 @@ fn format_registered_projects(projects: &[(String, String)]) -> String {
     }
 }
 
-const AGENTFLOW_TOOL_BOUNDARY_INSTRUCTION: &str =
-    "Never invoke external browsers (such as ego-browser) or external orchestrators (such as Orca, OpenBot, CodeDen, or Ego) behind AgentFlow's back. \
+const AGENTFLOW_TOOL_BOUNDARY_INSTRUCTION: &str = "Never invoke external browsers (such as ego-browser) or external orchestrators (such as Orca, OpenBot, CodeDen, or Ego) behind AgentFlow's back. \
      When web/UI preview or screenshot verification is needed, use AgentFlow's built-in QA browser panel or emit markdown image/HTML references so AgentFlow displays them inline and in its right-side preview panel.";
 
-const AGENTFLOW_NAMING_INSTRUCTION: &str =
-    "Always refer to the platform and its workflows as \"AgentFlow\" in user-facing responses—never use internal abbreviations like \"af\".";
+const AGENTFLOW_NAMING_INSTRUCTION: &str = "Always refer to the platform and its workflows as \"AgentFlow\" in user-facing responses—never use internal abbreviations like \"af\".";
 
 #[cfg(test)]
 use crate::providers::claude::CLAUDE_SESSION_ISOLATION_ARGS;
@@ -610,11 +621,16 @@ pub fn compute_static_prefix_sha256(static_system_prompt: Option<&str>) -> Optio
 
 fn conversation_message(item: &Value) -> Option<(&'static str, &str)> {
     let (speaker, text) = match item.get("kind")?.as_str()? {
-        "user_message" => ("User", item.pointer("/input/text").or_else(|| item.get("text"))?),
+        "user_message" => (
+            "User",
+            item.pointer("/input/text").or_else(|| item.get("text"))?,
+        ),
         "assistant_message" => ("Assistant", item.get("text")?),
         _ => return None,
     };
-    let text = text.as_str()?.trim_matches(|ch: char| ch.is_whitespace() || ch == '\0');
+    let text = text
+        .as_str()?
+        .trim_matches(|ch: char| ch.is_whitespace() || ch == '\0');
     (!text.is_empty()).then_some((speaker, text))
 }
 
@@ -707,8 +723,13 @@ pub(crate) fn format_conversation_handoff<'a, T: Eq + Hash>(
 #[cfg(test)]
 fn session_needs_role_prompt(provider: &str, resume_token: Option<&str>) -> bool {
     let has_resume = resume_token.map(str::trim).is_some_and(|s| !s.is_empty());
-    SupportedProvider::from_id(provider)
-        .is_ok_and(|official| official.descriptor().instructions.channel.needs_role_prompt(has_resume))
+    SupportedProvider::from_id(provider).is_ok_and(|official| {
+        official
+            .descriptor()
+            .instructions
+            .channel
+            .needs_role_prompt(has_resume)
+    })
 }
 
 /// Builds the CLI argument vector and environment overrides for a single provider turn without a role system prompt.
@@ -862,7 +883,8 @@ fn resolve_entry_with_base(
         };
     };
 
-    let explicit_provider = normalize_workflow_provider(obj.get("provider").and_then(Value::as_str));
+    let explicit_provider =
+        normalize_workflow_provider(obj.get("provider").and_then(Value::as_str));
     let provider = explicit_provider
         .clone()
         .unwrap_or_else(|| base.provider.clone());
@@ -903,7 +925,10 @@ pub fn resolve_workflow_models(
     flow_key: &str,
     step_ids: &[String],
     fallback_provider: Option<&str>,
-) -> (ResolvedWorkflowStepModel, BTreeMap<String, ResolvedWorkflowStepModel>) {
+) -> (
+    ResolvedWorkflowStepModel,
+    BTreeMap<String, ResolvedWorkflowStepModel>,
+) {
     let fallback = ResolvedWorkflowStepModel {
         provider: normalize_workflow_provider(fallback_provider)
             .unwrap_or_else(|| SupportedProvider::ALL[0].id().to_string()),
@@ -1079,10 +1104,7 @@ fn extract_tool_entry_from_object(obj: &Value, out: &mut Vec<Value>) {
         .get("name")
         .or_else(|| obj.get("tool"))
         .or_else(|| obj.get("toolName"))
-        .or_else(|| {
-            obj.get("function")
-                .and_then(|func| func.get("name"))
-        })
+        .or_else(|| obj.get("function").and_then(|func| func.get("name")))
         .and_then(Value::as_str);
     let Some(name) = name else {
         return;
@@ -1091,10 +1113,7 @@ fn extract_tool_entry_from_object(obj: &Value, out: &mut Vec<Value>) {
         .get("input")
         .or_else(|| obj.get("arguments"))
         .or_else(|| obj.get("args"))
-        .or_else(|| {
-            obj.get("function")
-                .and_then(|func| func.get("arguments"))
-        });
+        .or_else(|| obj.get("function").and_then(|func| func.get("arguments")));
     if name.eq_ignore_ascii_case("Skill") {
         let skill_name = input
             .and_then(|i| i.get("skill").or_else(|| i.get("name")))
@@ -1161,10 +1180,7 @@ pub(crate) fn extract_claude_or_agy_tool_events(val: &Value, out: &mut Vec<Value
 pub(crate) fn extract_codex_item_tool_event(item: &Value, out: &mut Vec<Value>) {
     match item.get("type").and_then(Value::as_str) {
         Some("command_execution") => {
-            let detail = item
-                .get("command")
-                .and_then(Value::as_str)
-                .unwrap_or("");
+            let detail = item.get("command").and_then(Value::as_str).unwrap_or("");
             push_activity_event(out, "tool", "command_execution", detail);
         }
         Some("mcp_tool_call") => {
@@ -1213,9 +1229,12 @@ pub fn parse_cli_output(provider: &str, stdout: &str) -> ParsedCliOutput {
             false,
             None,
         ),
-        Ok(SupportedProvider::Codex) => {
-            drivers::parse_captured_output_for_dialect(StreamDialect::CodexJsonl, stdout, false, None)
-        }
+        Ok(SupportedProvider::Codex) => drivers::parse_captured_output_for_dialect(
+            StreamDialect::CodexJsonl,
+            stdout,
+            false,
+            None,
+        ),
         Ok(SupportedProvider::Agy) => parse_agy_captured_output(stdout, false, None),
         Err(_) => ParsedCliOutput {
             text: stdout.trim().to_string(),
@@ -1281,7 +1300,11 @@ fn normalize_codex_window_id(window_minutes: Option<i64>, fallback: &str) -> Str
     }
 }
 
-fn normalize_rate_limit_status(raw: Option<&str>, used_percent: Option<f64>, reached: bool) -> String {
+fn normalize_rate_limit_status(
+    raw: Option<&str>,
+    used_percent: Option<f64>,
+    reached: bool,
+) -> String {
     if reached {
         return "limited".into();
     }
@@ -1302,7 +1325,10 @@ fn normalize_rate_limit_status(raw: Option<&str>, used_percent: Option<f64>, rea
     }
 }
 
-pub(crate) fn upsert_rate_limit_entry(out: &mut Vec<CliRateLimitWindow>, entry: CliRateLimitWindow) {
+pub(crate) fn upsert_rate_limit_entry(
+    out: &mut Vec<CliRateLimitWindow>,
+    entry: CliRateLimitWindow,
+) {
     if let Some(existing) = out.iter_mut().find(|w| w.window_id == entry.window_id) {
         *existing = entry;
     } else {
@@ -1379,31 +1405,43 @@ pub(crate) fn parse_generic_rate_limits(container: &Value, out: &mut Vec<CliRate
     let reached = obj
         .get("rate_limit_reached_type")
         .or_else(|| obj.get("rateLimitReachedType"));
-    if reached.and_then(Value::as_str).is_some_and(|r| !matches!(r, "primary" | "secondary") || !obj.get(r).is_some_and(Value::is_object))
-        || obj.get("spendControlReached").and_then(Value::as_bool) == Some(true)
+    if reached.and_then(Value::as_str).is_some_and(|r| {
+        !matches!(r, "primary" | "secondary") || !obj.get(r).is_some_and(Value::is_object)
+    }) || obj.get("spendControlReached").and_then(Value::as_bool) == Some(true)
     {
-        upsert_rate_limit_entry(out, CliRateLimitWindow {
-            window_id: "account".into(), status: "restricted".into(),
-            used_percent: None, resets_at: None,
-        });
+        upsert_rate_limit_entry(
+            out,
+            CliRateLimitWindow {
+                window_id: "account".into(),
+                status: "restricted".into(),
+                used_percent: None,
+                resets_at: None,
+            },
+        );
     }
     for slot in ["primary", "secondary"] {
         if let Some(w) = obj.get(slot).filter(|v| v.is_object()) {
-            let used_percent = json_f64(w, &["used_percent", "usedPercent"])
-                .map(|p| p.clamp(0.0, 100.0));
+            let used_percent =
+                json_f64(w, &["used_percent", "usedPercent"]).map(|p| p.clamp(0.0, 100.0));
             let window_minutes = json_i64(
                 w,
-                &["window_minutes", "windowDurationMins", "window_duration_mins"],
+                &[
+                    "window_minutes",
+                    "windowDurationMins",
+                    "window_duration_mins",
+                ],
             );
             let window_id = non_empty_trimmed(w.get("window_id"))
                 .or_else(|| non_empty_trimmed(w.get("windowId")))
                 .or_else(|| non_empty_trimmed(w.get("id")))
                 .unwrap_or_else(|| normalize_codex_window_id(window_minutes, slot));
             let raw_status = non_empty_trimmed(w.get("status"));
-            let status =
-                normalize_rate_limit_status(raw_status.as_deref(), used_percent, reached.and_then(Value::as_str) == Some(slot));
-            let resets_at =
-                parse_resets_at_value(w.get("resets_at").or_else(|| w.get("resetsAt")));
+            let status = normalize_rate_limit_status(
+                raw_status.as_deref(),
+                used_percent,
+                reached.and_then(Value::as_str) == Some(slot),
+            );
+            let resets_at = parse_resets_at_value(w.get("resets_at").or_else(|| w.get("resetsAt")));
             upsert_rate_limit_entry(
                 out,
                 CliRateLimitWindow {
@@ -1427,8 +1465,7 @@ pub(crate) fn parse_generic_rate_limits(container: &Value, out: &mut Vec<CliRate
                 .map(|p| p.clamp(0.0, 100.0));
             let raw_status = non_empty_trimmed(w.get("status"));
             let status = normalize_rate_limit_status(raw_status.as_deref(), used_percent, false);
-            let resets_at =
-                parse_resets_at_value(w.get("resets_at").or_else(|| w.get("resetsAt")));
+            let resets_at = parse_resets_at_value(w.get("resets_at").or_else(|| w.get("resetsAt")));
             upsert_rate_limit_entry(
                 out,
                 CliRateLimitWindow {
@@ -1458,7 +1495,8 @@ pub(crate) fn collect_rate_limits_from_value(val: &Value, out: &mut Vec<CliRateL
         val.get("payload"),
         val.get("msg"),
         val.get("info"),
-        val.get("params").filter(|_| val["method"] == "account/rateLimits/updated"),
+        val.get("params")
+            .filter(|_| val["method"] == "account/rateLimits/updated"),
     ]
     .into_iter()
     .flatten()
@@ -1531,15 +1569,12 @@ fn extract_clean_json_error_message(val: &Value) -> Option<String> {
 
 fn find_structured_error_object(raw: &str) -> Option<Value> {
     let objects = parse_json_objects_rev(raw);
-    if let Some(with_msg) = objects
-        .iter()
-        .find(|obj| json_object_has_error_signal(obj) && extract_clean_json_error_message(obj).is_some())
-    {
+    if let Some(with_msg) = objects.iter().find(|obj| {
+        json_object_has_error_signal(obj) && extract_clean_json_error_message(obj).is_some()
+    }) {
         return Some(with_msg.clone());
     }
-    objects
-        .into_iter()
-        .find(json_object_has_error_signal)
+    objects.into_iter().find(json_object_has_error_signal)
 }
 
 fn collect_error_tags(val: &Value) -> Vec<String> {
@@ -1616,11 +1651,7 @@ fn provider_display_label(provider: &str) -> &str {
         return official.descriptor().display_name;
     }
     let trimmed = provider.trim();
-    if trimmed.is_empty() {
-        "CLI"
-    } else {
-        trimmed
-    }
+    if trimmed.is_empty() { "CLI" } else { trimmed }
 }
 
 fn provider_switch_alternatives(provider: &str) -> String {
@@ -1634,7 +1665,8 @@ fn provider_switch_alternatives(provider: &str) -> String {
 }
 
 fn provider_login_hint(provider: &str) -> &'static str {
-    SupportedProvider::from_id(provider).map_or("CLI 로그인", |p| p.descriptor().setup.login_command)
+    SupportedProvider::from_id(provider)
+        .map_or("CLI 로그인", |p| p.descriptor().setup.login_command)
 }
 
 pub(crate) fn format_usage_limit_message(provider: &str, human_reason: &str) -> String {
@@ -1717,13 +1749,15 @@ fn classify_error_from_parts(
             .is_some_and(text_indicates_rate_limit);
 
     if is_rate_limit {
-        let reason = human_reason
-            .unwrap_or_else(|| "요청 또는 사용량 한도를 초과했습니다".to_string());
+        let reason =
+            human_reason.unwrap_or_else(|| "요청 또는 사용량 한도를 초과했습니다".to_string());
         let msg = format_usage_limit_message(provider, &reason);
         return CliTurnError {
             code: "usage_limit_reached",
             message: truncate_utf8_chars(&msg, MAX_ERROR_MESSAGE_CHARS).to_string(),
-            resets_at: reason.split_once(" · resets ").and_then(|(_, hint)| reset_hint(hint)),
+            resets_at: reason
+                .split_once(" · resets ")
+                .and_then(|(_, hint)| reset_hint(hint)),
             usage: None,
         };
     }
@@ -1743,8 +1777,8 @@ fn classify_error_from_parts(
             .is_some_and(text_indicates_auth_error);
 
     if is_auth {
-        let reason = human_reason
-            .unwrap_or_else(|| "인증이 만료되었거나 로그인이 필요합니다".to_string());
+        let reason =
+            human_reason.unwrap_or_else(|| "인증이 만료되었거나 로그인이 필요합니다".to_string());
         let msg = format_auth_required_message(provider, &reason);
         return CliTurnError {
             code: "auth_required",
@@ -1755,8 +1789,7 @@ fn classify_error_from_parts(
     }
 
     let label = provider_display_label(provider);
-    let reason = human_reason
-        .unwrap_or_else(|| format!("{label} CLI 실행 중 오류가 발생했습니다"));
+    let reason = human_reason.unwrap_or_else(|| format!("{label} CLI 실행 중 오류가 발생했습니다"));
     CliTurnError {
         code: fallback_code,
         message: truncate_utf8_chars(&reason, MAX_ERROR_MESSAGE_CHARS).to_string(),
@@ -1788,9 +1821,7 @@ pub(crate) fn classify_cli_turn_error(
 
     if let Some((err_obj, alt_stream)) = structured {
         let raw_direct = extract_direct_json_error_message(&err_obj);
-        let embedded = raw_direct
-            .as_deref()
-            .and_then(unwrap_embedded_json_object);
+        let embedded = raw_direct.as_deref().and_then(unwrap_embedded_json_object);
         let mut human_reason = extract_clean_json_error_message(&err_obj);
         if human_reason.is_none()
             && !alt_stream.is_empty()
@@ -1810,7 +1841,9 @@ pub(crate) fn classify_cli_turn_error(
         }
 
         let resets_at = structured_reset_hint(&err_obj).or_else(|| {
-            embedded.as_ref().and_then(|(_, nested)| structured_reset_hint(nested))
+            embedded
+                .as_ref()
+                .and_then(|(_, nested)| structured_reset_hint(nested))
         });
         return classify_error_from_parts(
             provider,
@@ -1849,14 +1882,7 @@ pub(crate) fn classify_cli_turn_error(
         .with_reset_hint(structured_reset_hint(&nested));
     }
 
-    classify_error_from_parts(
-        provider,
-        Some(plain),
-        None,
-        None,
-        &[],
-        "cli_exit_nonzero",
-    )
+    classify_error_from_parts(provider, Some(plain), None, None, &[], "cli_exit_nonzero")
 }
 
 async fn drain_next_queued_turn(
@@ -1958,7 +1984,6 @@ pub(crate) fn pgid_reap_grace_duration() -> Duration {
     millis.map_or(DEFAULT_PGID_REAP_GRACE, Duration::from_millis)
 }
 
-
 pub(crate) type UsageSnapshotSink = Arc<std::sync::Mutex<Option<CliUsageSnapshot>>>;
 pub(crate) type FileEvidenceSink = Arc<std::sync::Mutex<FileEvidence>>;
 
@@ -1982,7 +2007,6 @@ impl CliProgressSignal {
         has_output: false,
     };
 }
-
 
 pub(crate) fn emit_turn_progress(
     realtime: &Batch4State,
@@ -2078,13 +2102,13 @@ pub(crate) async fn resolve_session_account_isolation(
         };
         Ok((d.list_provider_accounts()?, selected))
     })
-        .await
-        .map_err(|err| {
-            CliTurnError::new(
-                "account_lookup_failed",
-                format!("Failed to load provider accounts: {err}"),
-            )
-        })?;
+    .await
+    .map_err(|err| {
+        CliTurnError::new(
+            "account_lookup_failed",
+            format!("Failed to load provider accounts: {err}"),
+        )
+    })?;
     let subscription_only = selected.is_some();
     if let Some(selected) = &selected
         && (selected.provider != norm_provider || selected.account_id.as_deref() != account_id)
@@ -2137,7 +2161,13 @@ pub(crate) async fn resolve_session_account_isolation(
     let env = if desc.account_env.profile_dir == ProfileDirEnv::AgyHome {
         let home_dir = resolve_user_home_dir(data_dir);
         let env_agy_home = std::env::var("AGY_HOME").ok();
-        resolve_agy_account_env(data_dir, &home_dir, env_agy_home.as_deref(), matched.as_ref()).env
+        resolve_agy_account_env(
+            data_dir,
+            &home_dir,
+            env_agy_home.as_deref(),
+            matched.as_ref(),
+        )
+        .env
     } else if let Some(ref acc) = matched
         && acc.get("profileIsolation").and_then(Value::as_str) == Some("isolated_dir")
     {
@@ -2175,9 +2205,16 @@ pub(crate) async fn resolve_agy_env_for_session(
     let accounts = run_db(db, |d| d.list_provider_accounts())
         .await
         .unwrap_or_default();
-    let matched = select_active_account_for_provider(&accounts, SupportedProvider::Agy.id(), account_id);
+    let matched =
+        select_active_account_for_provider(&accounts, SupportedProvider::Agy.id(), account_id);
     let env_agy_home = std::env::var("AGY_HOME").ok();
-    resolve_agy_account_env(data_dir, home_dir, env_agy_home.as_deref(), matched.as_ref()).env
+    resolve_agy_account_env(
+        data_dir,
+        home_dir,
+        env_agy_home.as_deref(),
+        matched.as_ref(),
+    )
+    .env
 }
 
 async fn resolve_session_project_metadata(
@@ -2276,7 +2313,12 @@ pub fn infer_session_auto_skills_policy(
     let mode_off = meta_obj
         .and_then(|m| m.get("autoSkillsMode"))
         .and_then(Value::as_str)
-        .is_some_and(|mode| matches!(mode.trim().to_ascii_lowercase().as_str(), "off" | "disabled" | "pinned_only"));
+        .is_some_and(|mode| {
+            matches!(
+                mode.trim().to_ascii_lowercase().as_str(),
+                "off" | "disabled" | "pinned_only"
+            )
+        });
 
     let enabled = if role_lower == "orchestrator" || explicit_disable || mode_off {
         false
@@ -2410,9 +2452,9 @@ pub async fn prepare_session_turn_context(
         let data_dir_owned = data_dir.to_path_buf();
         let settings = read_settings_json(data_dir);
         let turn_policy = infer_session_auto_skills_policy(session, &settings, Some(prompt));
-        let static_policy =
-            (inst_policy.channel == crate::providers::InstructionChannel::SystemPromptEveryTurn)
-                .then(|| infer_session_auto_skills_policy(session, &settings, None));
+        let static_policy = (inst_policy.channel
+            == crate::providers::InstructionChannel::SystemPromptEveryTurn)
+            .then(|| infer_session_auto_skills_policy(session, &settings, None));
         tokio::task::spawn_blocking(move || {
             let turn_inj =
                 resolve_workspace_auto_skills_injection(&data_dir_owned, &dir, &turn_policy);
@@ -2493,8 +2535,8 @@ pub async fn prepare_session_turn_context(
             .as_ref()
             .map(|s| skill_receipt_set_fingerprint(&s.loaded_receipt));
         let turn_differs_from_static = static_fp.as_deref() != Some(current_fp.as_str());
-        let reminder_section =
-            (!turn_differs_from_static && has_resume).then(|| resumed_skill_reminder_section(&injection));
+        let reminder_section = (!turn_differs_from_static && has_resume)
+            .then(|| resumed_skill_reminder_section(&injection));
         let skill_prefix = if turn_differs_from_static {
             Some(injection.prompt_section.as_str())
         } else {
@@ -2554,14 +2596,9 @@ pub async fn resolve_session_turn_instructions_with_receipts(
     cwd: &str,
     turn_prompt: Option<&str>,
 ) -> (TurnInstructions, Vec<LoadedSkillReceiptEntry>) {
-    let prepared = prepare_session_turn_context(
-        db,
-        data_dir,
-        session,
-        cwd,
-        turn_prompt.unwrap_or_default(),
-    )
-    .await;
+    let prepared =
+        prepare_session_turn_context(db, data_dir, session, cwd, turn_prompt.unwrap_or_default())
+            .await;
     (prepared.instructions, prepared.loaded_receipt)
 }
 
@@ -2650,7 +2687,10 @@ impl SessionTurn<'_> {
 }
 
 #[cfg(test)]
-pub(crate) fn capture_test_cli_stream(provider: &str, stdout: &str) -> (ParsedCliOutput, Option<Value>) {
+pub(crate) fn capture_test_cli_stream(
+    provider: &str,
+    stdout: &str,
+) -> (ParsedCliOutput, Option<Value>) {
     let sink = FileEvidenceSink::default();
     let mut tracker = match SupportedProvider::from_id(provider) {
         Ok(SupportedProvider::Claude) => {
@@ -2690,7 +2730,9 @@ pub(crate) fn capture_test_cli_stream(provider: &str, stdout: &str) -> (ParsedCl
             false,
             Some(files.is_some()),
         ),
-        Ok(SupportedProvider::Agy) => parse_agy_captured_output(stdout, false, Some(files.is_some())),
+        Ok(SupportedProvider::Agy) => {
+            parse_agy_captured_output(stdout, false, Some(files.is_some()))
+        }
         Err(_) => unreachable!(),
     };
     (parsed, files)
@@ -2707,8 +2749,7 @@ mod file_stream_tests {
     #[test]
     fn turn_diff_unframed_recovery_never_attributes_a_nested_file_event() {
         let sink = FileEvidenceSink::default();
-        let mut tracker =
-            StreamingUsageTracker::new(StreamDialect::CodexJsonl, None);
+        let mut tracker = StreamingUsageTracker::new(StreamDialect::CodexJsonl, None);
         tracker.file_sink = Some(sink.clone());
         tracker.feed_bytes(b"{\"envelope\":[\n");
         let mut fragment = vec![b'x'; MAX_USAGE_MULTILINE_BYTES];
@@ -2716,7 +2757,9 @@ mod file_stream_tests {
         tracker.feed_bytes(&fragment);
         tracker.feed_bytes(br#"{"type":"item.completed","item":{"type":"file_change","status":"completed","changes":[{"path":"not-attributable","kind":"add"}]}}"#);
         drop(tracker);
-        let evidence = std::mem::take(&mut *sink.lock().unwrap()).finish(false).unwrap();
+        let evidence = std::mem::take(&mut *sink.lock().unwrap())
+            .finish(false)
+            .unwrap();
         assert_eq!(evidence, serde_json::json!({"files":[],"truncated":true}));
     }
 
@@ -2724,7 +2767,8 @@ mod file_stream_tests {
         serde_json::json!({
             "type":"item.completed","item":{"id":path,"type":"file_change","status":"completed",
             "changes":[{"path":path,"kind":"add"}]}
-        }).to_string()
+        })
+        .to_string()
     }
 
     #[test]
@@ -2734,20 +2778,23 @@ mod file_stream_tests {
             (b"{\n  \"padding\":\"".as_slice(), MAX_USAGE_MULTILINE_BYTES),
         ] {
             let sink = FileEvidenceSink::default();
-            let mut tracker =
-                StreamingUsageTracker::new(StreamDialect::CodexJsonl, None);
+            let mut tracker = StreamingUsageTracker::new(StreamDialect::CodexJsonl, None);
             tracker.file_sink = Some(sink.clone());
             tracker.feed_bytes(format!("{}\n", file_event("before.rs")).as_bytes());
             tracker.feed_bytes(prefix);
             let fill = [b'x'; 8192];
-            for _ in 0..=cap / fill.len() { tracker.feed_bytes(&fill); }
+            for _ in 0..=cap / fill.len() {
+                tracker.feed_bytes(&fill);
+            }
             tracker.feed_bytes(b"\\");
             tracker.feed_bytes(b"\"}]\", \"nested\": [\n");
             tracker.feed_bytes(file_event("not-top-level.rs").as_bytes());
             tracker.feed_bytes(b"\n]}\n");
             tracker.feed_bytes(file_event("after.rs").as_bytes());
             tracker.finish();
-            let evidence = std::mem::take(&mut *sink.lock().unwrap()).finish(false).unwrap();
+            let evidence = std::mem::take(&mut *sink.lock().unwrap())
+                .finish(false)
+                .unwrap();
             assert_eq!(evidence["truncated"], true);
             let files = evidence["files"].as_array().unwrap();
             assert_eq!(files.len(), 2);
@@ -2758,15 +2805,19 @@ mod file_stream_tests {
 
     #[test]
     fn turn_diff_dropped_partial_record_marks_prior_evidence_incomplete() {
-        for partial in [b"{\"type\":\"item.".as_slice(), b"[  {\"type\":\"item.".as_slice()] {
+        for partial in [
+            b"{\"type\":\"item.".as_slice(),
+            b"[  {\"type\":\"item.".as_slice(),
+        ] {
             let sink = FileEvidenceSink::default();
-            let mut tracker =
-                StreamingUsageTracker::new(StreamDialect::CodexJsonl, None);
+            let mut tracker = StreamingUsageTracker::new(StreamDialect::CodexJsonl, None);
             tracker.file_sink = Some(sink.clone());
             tracker.feed_bytes(format!("{}\n", file_event("applied.rs")).as_bytes());
             tracker.feed_bytes(partial);
             drop(tracker);
-            let evidence = std::mem::take(&mut *sink.lock().unwrap()).finish(false).unwrap();
+            let evidence = std::mem::take(&mut *sink.lock().unwrap())
+                .finish(false)
+                .unwrap();
             assert_eq!(evidence["truncated"], true);
             assert_eq!(evidence["files"].as_array().unwrap().len(), 1);
             assert_eq!(evidence["files"][0]["state"], "applied");
@@ -2777,19 +2828,27 @@ mod file_stream_tests {
     fn claude_stream_recovers_the_terminal_record_after_impossible_json_openers() {
         let answer = br#"{"type":"result","result":"final answer","session_id":"current"}"#;
         for diagnostic in [
-            "[INFO", "[2026-11-30", "[true false", "[tru", "[\"unterminated", "{bad",
+            "[INFO",
+            "[2026-11-30",
+            "[true false",
+            "[tru",
+            "[\"unterminated",
+            "{bad",
         ] {
             let stream = [diagnostic.as_bytes(), b"\n", answer].concat();
             for split in 0..=stream.len() {
-                let mut tracker = StreamingUsageTracker::new(
-                    StreamDialect::ClaudeStreamJson,
-                    None,
-                );
+                let mut tracker = StreamingUsageTracker::new(StreamDialect::ClaudeStreamJson, None);
                 tracker.feed_bytes(&stream[..split]);
                 tracker.feed_bytes(&stream[split..]);
                 tracker.flush_remaining();
-                let result = tracker.claude_terminal.as_ref().expect("terminal record at EOF");
-                assert_eq!(result["result"], "final answer", "{diagnostic}, split {split}");
+                let result = tracker
+                    .claude_terminal
+                    .as_ref()
+                    .expect("terminal record at EOF");
+                assert_eq!(
+                    result["result"], "final answer",
+                    "{diagnostic}, split {split}"
+                );
                 assert_eq!(result["session_id"], "current");
             }
         }
@@ -2797,45 +2856,89 @@ mod file_stream_tests {
 
     #[test]
     fn claude_stream_only_accepts_a_pretty_array_result_after_its_envelope_closes() {
-        let mut tracker = StreamingUsageTracker::new(
-            StreamDialect::ClaudeStreamJson,
-            None,
-        );
+        let mut tracker = StreamingUsageTracker::new(StreamDialect::ClaudeStreamJson, None);
         for byte in br#"[ true, 1.5e-2, null,
             {"nested": [
                 {"type":"result","result":"not top level"}
             ]},
             {"type":"result","result":"array answer"}
-        "#.chunks(1) {
+        "#
+        .chunks(1)
+        {
             tracker.feed_bytes(byte);
         }
         assert!(tracker.claude_terminal.is_none());
         tracker.feed_bytes(b"]\n");
-        assert_eq!(tracker.claude_terminal.as_ref().unwrap()["result"], "array answer");
+        assert_eq!(
+            tracker.claude_terminal.as_ref().unwrap()["result"],
+            "array answer"
+        );
     }
 
     #[cfg(unix)]
     #[tokio::test]
     async fn claude_terminal_answer_fields_require_a_successful_result_record() {
         let cli = super::ProviderCli {
-            binary: "/bin/sh".into(), path: "/bin".into(), cwd: std::env::temp_dir(),
+            binary: "/bin/sh".into(),
+            path: "/bin".into(),
+            cwd: std::env::temp_dir(),
         };
         for (record, exit, expected) in [
-            (r#"{"type":"result","response":"response answer"}"#, "0", Some("response answer")),
-            (r#"{"type":"result","text":"text answer"}"#, "0", Some("text answer")),
-            ("[INFO\n{\"type\":\"result\",\"result\":\"after diagnostic\"}", "0", Some("after diagnostic")),
+            (
+                r#"{"type":"result","response":"response answer"}"#,
+                "0",
+                Some("response answer"),
+            ),
+            (
+                r#"{"type":"result","text":"text answer"}"#,
+                "0",
+                Some("text answer"),
+            ),
+            (
+                "[INFO\n{\"type\":\"result\",\"result\":\"after diagnostic\"}",
+                "0",
+                Some("after diagnostic"),
+            ),
             (r#"{"type":"assistant","text":"tool output"}"#, "0", None),
-            (r#"{"type":"tool_result","response":"private output"}"#, "0", None),
-            ("{\n\"tool_output\": [\n{\"type\":\"result\",\"response\":\"nested tool output\"}\n]}", "0", None),
-            (r#"{"type":"result","is_error":true,"response":"not an answer"}"#, "0", None),
-            (r#"{"type":"result","subtype":"error_max_turns","text":"not an answer"}"#, "0", None),
-            (r#"{"type":"result","status":"failed","response":"not an answer"}"#, "0", None),
+            (
+                r#"{"type":"tool_result","response":"private output"}"#,
+                "0",
+                None,
+            ),
+            (
+                "{\n\"tool_output\": [\n{\"type\":\"result\",\"response\":\"nested tool output\"}\n]}",
+                "0",
+                None,
+            ),
+            (
+                r#"{"type":"result","is_error":true,"response":"not an answer"}"#,
+                "0",
+                None,
+            ),
+            (
+                r#"{"type":"result","subtype":"error_max_turns","text":"not an answer"}"#,
+                "0",
+                None,
+            ),
+            (
+                r#"{"type":"result","status":"failed","response":"not an answer"}"#,
+                "0",
+                None,
+            ),
             (r#"{"type":"result","text":"nonzero exit"}"#, "17", None),
         ] {
             let spawn = crate::providers::ProcessSpec {
-                args: ["-c", r#"printf '%s\n' "$1"; exit "$2""#, "fixture", record, exit]
-                    .map(str::to_owned).into(),
-                env: Default::default(), env_remove: Vec::new(),
+                args: [
+                    "-c",
+                    r#"printf '%s\n' "$1"; exit "$2""#,
+                    "fixture",
+                    record,
+                    exit,
+                ]
+                .map(str::to_owned)
+                .into(),
+                env: Default::default(),
+                env_remove: Vec::new(),
             };
             let actual = crate::providers::drivers::run_one_shot(
                 &cli,
@@ -2851,7 +2954,8 @@ mod file_stream_tests {
                     cancel_rx: None,
                 },
                 |_| {},
-            ).await;
+            )
+            .await;
             if let Some(answer) = expected {
                 assert_eq!(actual.unwrap().parsed.text, answer);
             } else {
@@ -2862,13 +2966,22 @@ mod file_stream_tests {
 }
 
 async fn persist_interrupted_files(
-    db: &Arc<DeskDb>, realtime: &Arc<Batch4State>, turn: &SessionTurn<'_>, files: Option<Value>,
+    db: &Arc<DeskDb>,
+    realtime: &Arc<Batch4State>,
+    turn: &SessionTurn<'_>,
+    files: Option<Value>,
 ) {
-    let Some(files) = files else { return; };
+    let Some(files) = files else {
+        return;
+    };
     let sid = turn.session.id.clone();
     let tid = turn.thread_id.to_owned();
     let trid = turn.turn_id.to_owned();
-    if let Err(err) = run_db(db, move |d| d.record_interrupted_turn_files(&sid, &tid, &trid, files)).await {
+    if let Err(err) = run_db(db, move |d| {
+        d.record_interrupted_turn_files(&sid, &tid, &trid, files)
+    })
+    .await
+    {
         eprintln!("Failed to record interrupted turn file activity: {err}");
     }
     sync_db_events_and_notify(db, realtime).await;
@@ -2891,8 +3004,11 @@ async fn fail_turn_and_notify(
     let limit_payload = (turn.emit_native_provider_limit && code == "usage_limit_reached")
         .then(|| turn.limit_reached_payload(&msg_owned, resets_at));
     if let Err(err) = run_db(db, move |d| {
-        let failed = d.fail_session_turn(&sid, &tid, &trid, &code_owned, &msg_owned, file_evidence)?;
-        if failed["ok"] == true && let Some(payload) = limit_payload {
+        let failed =
+            d.fail_session_turn(&sid, &tid, &trid, &code_owned, &msg_owned, file_evidence)?;
+        if failed["ok"] == true
+            && let Some(payload) = limit_payload
+        {
             d.append_event(Some(&sid), "provider.limit_reached", &payload)?;
         }
         Ok(())
@@ -2916,7 +3032,14 @@ async fn complete_turn_and_notify(
     let tid = turn.thread_id.to_string();
     let trid = turn.turn_id.to_string();
     if let Err(err) = run_db(db, move |d| {
-        d.complete_session_turn(&sid, &tid, &trid, &text, resume_token.as_deref(), file_evidence)
+        d.complete_session_turn(
+            &sid,
+            &tid,
+            &trid,
+            &text,
+            resume_token.as_deref(),
+            file_evidence,
+        )
     })
     .await
     {
@@ -3033,7 +3156,10 @@ async fn route_session_bot_mention(
                 return false;
             }
         }
-        Err(_) => Err(CliTurnError::new("bot_lookup_failed", "봇 목록을 읽을 수 없습니다.")),
+        Err(_) => Err(CliTurnError::new(
+            "bot_lookup_failed",
+            "봇 목록을 읽을 수 없습니다.",
+        )),
     };
     let session_lock = runtime.state.session_lock(&turn.session.id);
     let _session_guard = session_lock.lock().await;
@@ -3189,7 +3315,8 @@ pub(crate) async fn persist_usage_snapshot(
     let Some(snapshot) = snapshot.cloned() else {
         return;
     };
-    let norm_provider = normalize_provider_id(&target.provider.trim().to_ascii_lowercase()).to_string();
+    let norm_provider =
+        normalize_provider_id(&target.provider.trim().to_ascii_lowercase()).to_string();
     let provider = if norm_provider.is_empty() {
         "unknown".to_string()
     } else {
@@ -3551,47 +3678,60 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .unwrap_or(session.cwd.as_str());
-        let cli = match ProviderCli::resolve(
-            &state,
-            provider,
-            &data_dir,
-            Path::new(preferred_cwd),
-        ) {
+        let cli = match ProviderCli::resolve(&state, provider, &data_dir, Path::new(preferred_cwd))
+        {
             Ok(cli) => cli,
             Err(error) => {
                 let session_lock = state.session_lock(&session.id);
                 let _session_guard = session_lock.lock().await;
                 if !finish_active_turn_handle(&state, &session.id, &turn_id, &mut cancel_rx) {
-                    fail_turn_and_notify(&db, &realtime, &turn, error.code, &error.message, None, None)
-                        .await;
+                    fail_turn_and_notify(
+                        &db,
+                        &realtime,
+                        &turn,
+                        error.code,
+                        &error.message,
+                        None,
+                        None,
+                    )
+                    .await;
                     drain_next_queued_turn(&db, &state, &realtime, &data_dir, &session.id).await;
                 }
                 return;
             }
         };
 
-        let (account_env, account_env_remove, resolved_account_id) = match resolve_session_account_isolation(
-            &db,
-            &data_dir,
-            provider.id(),
-            session.account_id.as_deref(),
-            Some((&session.id, &turn_id)),
-        )
-        .await
-        {
-            Ok(pair) => pair,
-            Err(error) => {
-                let session_lock = state.session_lock(&session.id);
-                let _session_guard = session_lock.lock().await;
-                if finish_active_turn_handle(&state, &session.id, &turn_id, &mut cancel_rx) {
+        let (account_env, account_env_remove, resolved_account_id) =
+            match resolve_session_account_isolation(
+                &db,
+                &data_dir,
+                provider.id(),
+                session.account_id.as_deref(),
+                Some((&session.id, &turn_id)),
+            )
+            .await
+            {
+                Ok(pair) => pair,
+                Err(error) => {
+                    let session_lock = state.session_lock(&session.id);
+                    let _session_guard = session_lock.lock().await;
+                    if finish_active_turn_handle(&state, &session.id, &turn_id, &mut cancel_rx) {
+                        return;
+                    }
+                    fail_turn_and_notify(
+                        &db,
+                        &realtime,
+                        &turn,
+                        error.code,
+                        &error.message,
+                        None,
+                        None,
+                    )
+                    .await;
+                    drain_next_queued_turn(&db, &state, &realtime, &data_dir, &session.id).await;
                     return;
                 }
-                fail_turn_and_notify(&db, &realtime, &turn, error.code, &error.message, None, None)
-                    .await;
-                drain_next_queued_turn(&db, &state, &realtime, &data_dir, &session.id).await;
-                return;
-            }
-        };
+            };
 
         let prepared_turn =
             prepare_session_turn_context(&db, &data_dir, &session, preferred_cwd, &prompt).await;
@@ -3604,7 +3744,10 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
             })
             .await;
             if let Ok(Err(err)) = persist_res {
-                eprintln!("session skill receipt persistence failed for {}: {err}", session.id);
+                eprintln!(
+                    "session skill receipt persistence failed for {}: {err}",
+                    session.id
+                );
             }
         }
         let instructions = prepared_turn.instructions;
@@ -3689,15 +3832,14 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
             };
             let activity_for_progress = Arc::clone(&activity_sink);
             let mut cli_fut = std::pin::pin!(run_turn(&cli, &transport, handles, |signal| {
-                let active_label = activity_for_progress
-                    .lock()
-                    .ok()
-                    .and_then(|g| g.clone());
+                let active_label = activity_for_progress.lock().ok().and_then(|g| g.clone());
                 emit_turn_progress(
                     &realtime,
                     &session.id,
                     &turn_id,
-                    active_label.as_deref().unwrap_or(NORMAL_TURN_PROGRESS_LABEL),
+                    active_label
+                        .as_deref()
+                        .unwrap_or(NORMAL_TURN_PROGRESS_LABEL),
                     Some("running"),
                     signal,
                     Some(&trace),
@@ -3841,7 +3983,10 @@ mod tests {
     use crate::agy_acp::{AGY_ACP_ARGS, AcpTurnPlan};
 
     fn acp_plan(invocation: &CliInvocation) -> &AcpTurnPlan {
-        let plan = invocation.acp_turn.as_ref().expect("agy turn runs over ACP");
+        let plan = invocation
+            .acp_turn
+            .as_ref()
+            .expect("agy turn runs over ACP");
         let mut expected_args: Vec<&str> = AGY_ACP_ARGS.to_vec();
         if matches!(
             plan.tool_profile,
@@ -3894,8 +4039,14 @@ mod tests {
         let expected: Vec<_> = (1..13)
             .map(|turn| format!("User: question-{turn:02}\nAssistant: answer-{turn:02}"))
             .collect();
-        assert_eq!(handoff, format!("[Previous Conversation Handoff]\n{}", expected.join("\n")));
-        assert_eq!(build_conversation_handoff_context(&items[28..30], &[], "13"), None);
+        assert_eq!(
+            handoff,
+            format!("[Previous Conversation Handoff]\n{}", expected.join("\n"))
+        );
+        assert_eq!(
+            build_conversation_handoff_context(&items[28..30], &[], "13"),
+            None
+        );
     }
 
     #[test]
@@ -3938,7 +4089,12 @@ mod tests {
             let prompt = prompts.iter().find(|arg| arg.contains(handoff)).unwrap();
             assert!(prompt.ends_with("\n\n[User Message]\ncurrent"));
             if provider == "claude" {
-                assert!(fresh.args.windows(2).any(|args| args == ["--append-system-prompt", "role instructions"]));
+                assert!(
+                    fresh
+                        .args
+                        .windows(2)
+                        .any(|args| args == ["--append-system-prompt", "role instructions"])
+                );
             } else {
                 assert!(prompt.starts_with("[Role & Workspace Context]\nrole instructions\n\n"));
             }
@@ -3948,7 +4104,11 @@ mod tests {
                     resume_token: Some(token),
                     ..input
                 });
-                assert!(invocation_prompts(&resumed).iter().all(|arg| !arg.contains(handoff)));
+                assert!(
+                    invocation_prompts(&resumed)
+                        .iter()
+                        .all(|arg| !arg.contains(handoff))
+                );
                 if provider == "agy" {
                     let fallback = resumed
                         .acp_turn
@@ -3957,8 +4117,12 @@ mod tests {
                     if token.is_empty() {
                         assert_eq!(fallback, None);
                     } else {
-                        let fallback = fallback.expect("agy resume keeps a handoff fallback prompt");
-                        assert!(fallback.starts_with("[Role & Workspace Context]\nrole instructions\n\n"));
+                        let fallback =
+                            fallback.expect("agy resume keeps a handoff fallback prompt");
+                        assert!(
+                            fallback
+                                .starts_with("[Role & Workspace Context]\nrole instructions\n\n")
+                        );
                         assert!(fallback.contains(handoff));
                         assert!(fallback.ends_with("\n\n[User Message]\ncurrent"));
                     }
@@ -4007,16 +4171,13 @@ mod tests {
             Some("low"),
             None,
         );
-        assert_eq!(acp_plan(&alias).model.as_deref(), Some("gemini-5-pro-xhigh"));
-
-        let default_with_effort = build_cli_invocation(
-            "agy",
-            "solve",
-            None,
-            Some("default"),
-            Some("high"),
-            None,
+        assert_eq!(
+            acp_plan(&alias).model.as_deref(),
+            Some("gemini-5-pro-xhigh")
         );
+
+        let default_with_effort =
+            build_cli_invocation("agy", "solve", None, Some("default"), Some("high"), None);
         let default_plan = acp_plan(&default_with_effort);
         assert_eq!(default_plan.model, None);
         assert_eq!(default_plan.effort.as_deref(), Some("high"));
@@ -4083,8 +4244,7 @@ mod tests {
             )
         );
 
-        let agy_default =
-            build_cli_invocation("agy", "hello", None, Some("default"), None, None);
+        let agy_default = build_cli_invocation("agy", "hello", None, Some("default"), None, None);
         assert_eq!(acp_plan(&agy_default).model, None);
 
         let codex_default_effort =
@@ -4191,7 +4351,9 @@ mod tests {
         for prompt in [&pm, &orch] {
             assert!(!prompt.contains("`af`"));
             assert!(prompt.contains("Never invoke external browsers (such as ego-browser)"));
-            assert!(prompt.contains("external orchestrators (such as Orca, OpenBot, CodeDen, or Ego)"));
+            assert!(
+                prompt.contains("external orchestrators (such as Orca, OpenBot, CodeDen, or Ego)")
+            );
             assert!(prompt.contains("AgentFlow's built-in QA browser panel"));
             assert!(prompt.contains("markdown image/HTML references"));
             assert!(prompt.contains("right-side preview panel"));
@@ -4286,7 +4448,13 @@ mod tests {
         assert_eq!(
             claude_fresh.args,
             with_slice(
-                &["-p", "너 pm역할하는거지?", "--output-format", "stream-json", "--verbose"],
+                &[
+                    "-p",
+                    "너 pm역할하는거지?",
+                    "--output-format",
+                    "stream-json",
+                    "--verbose"
+                ],
                 CLAUDE_SESSION_ISOLATION_ARGS,
                 &["--append-system-prompt", rp.as_str()],
             )
@@ -4307,7 +4475,13 @@ mod tests {
         assert_eq!(
             claude_resume.args,
             with_slice(
-                &["-p", "후속 질문", "--output-format", "stream-json", "--verbose"],
+                &[
+                    "-p",
+                    "후속 질문",
+                    "--output-format",
+                    "stream-json",
+                    "--verbose"
+                ],
                 CLAUDE_SESSION_ISOLATION_ARGS,
                 &[
                     "--append-system-prompt",
@@ -4398,7 +4572,11 @@ mod tests {
         assert_eq!(agy_resume_plan.resume_session_id.as_deref(), Some("conv-9"));
         assert_eq!(
             agy_resume_plan.fallback_prompt.as_deref(),
-            Some(expected_prefixed.replace("너 pm역할하는거지?", "후속 질문").as_str())
+            Some(
+                expected_prefixed
+                    .replace("너 pm역할하는거지?", "후속 질문")
+                    .as_str()
+            )
         );
 
         let claude_blank_role = build_cli_turn_invocation(&CliTurnInvocationInput {
@@ -4413,10 +4591,12 @@ mod tests {
             tool_profile: ToolProfile::WriteWorker,
             permission_policy: TurnPermissionPolicy::WorkspaceAutoEdit,
         });
-        assert!(!claude_blank_role
-            .args
-            .iter()
-            .any(|a| a == "--append-system-prompt"));
+        assert!(
+            !claude_blank_role
+                .args
+                .iter()
+                .any(|a| a == "--append-system-prompt")
+        );
     }
 
     #[test]
@@ -4459,7 +4639,12 @@ mod tests {
                 "inspect repo",
             ]
         );
-        assert!(!codex.args.iter().any(|arg| arg == "--sandbox" || arg == "--ephemeral"));
+        assert!(
+            !codex
+                .args
+                .iter()
+                .any(|arg| arg == "--sandbox" || arg == "--ephemeral")
+        );
 
         let claude = build_cli_invocation("claude", "inspect repo", None, None, None, None);
         assert_eq!(
@@ -4476,10 +4661,9 @@ mod tests {
             ]
         );
         assert!(
-            !claude
-                .args
-                .iter()
-                .any(|arg| arg == "--tools" || arg == "--no-session-persistence" || arg == "--bare")
+            !claude.args.iter().any(|arg| arg == "--tools"
+                || arg == "--no-session-persistence"
+                || arg == "--bare")
         );
 
         let agy = build_cli_invocation("agy", "inspect repo", None, None, None, None);
@@ -4578,7 +4762,13 @@ mod tests {
         assert_eq!(
             review_inv.args,
             with_slice(
-                &["-p", "run review", "--output-format", "stream-json", "--verbose"],
+                &[
+                    "-p",
+                    "run review",
+                    "--output-format",
+                    "stream-json",
+                    "--verbose"
+                ],
                 CLAUDE_SESSION_ISOLATION_ARGS,
                 &["--model", "opus", "--effort", "high"],
             )
@@ -4631,8 +4821,8 @@ printf '%s\\n' '{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\
         };
         let empty_instructions = crate::providers::TurnInstructions::empty();
         let empty_env = crate::providers::AccountRuntimeEnv::default();
-        let transport = crate::providers::SupportedProvider::Codex.launch(
-            &crate::providers::TurnRequest {
+        let transport =
+            crate::providers::SupportedProvider::Codex.launch(&crate::providers::TurnRequest {
                 prompt: "ping",
                 resume_token: None,
                 model: None,
@@ -4648,8 +4838,7 @@ printf '%s\\n' '{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\
                 account_env: &empty_env,
                 routing: None,
                 readonly_mcp: None,
-            },
-        );
+            });
         let signals = Arc::new(Mutex::new(Vec::new()));
         let sink = Arc::clone(&signals);
         let output = crate::providers::drivers::run_turn(
@@ -4714,8 +4903,8 @@ printf '%s\\n' '{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\
         };
         let empty_instructions = crate::providers::TurnInstructions::empty();
         let empty_env = crate::providers::AccountRuntimeEnv::default();
-        let transport = crate::providers::SupportedProvider::Codex.launch(
-            &crate::providers::TurnRequest {
+        let transport =
+            crate::providers::SupportedProvider::Codex.launch(&crate::providers::TurnRequest {
                 prompt: "hang",
                 resume_token: None,
                 model: None,
@@ -4731,8 +4920,7 @@ printf '%s\\n' '{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\
                 account_env: &empty_env,
                 routing: None,
                 readonly_mcp: None,
-            },
-        );
+            });
         let ticks = std::sync::Arc::new(AtomicUsize::new(0));
         let sink = std::sync::Arc::clone(&ticks);
 
@@ -4756,7 +4944,10 @@ printf '%s\\n' '{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\
         }
 
         let count_at_cancel = ticks.load(Ordering::Relaxed);
-        assert!(count_at_cancel >= 1, "expected at least one heartbeat before cancel");
+        assert!(
+            count_at_cancel >= 1,
+            "expected at least one heartbeat before cancel"
+        );
         tokio::time::sleep(std::time::Duration::from_millis(90)).await;
         assert_eq!(
             ticks.load(Ordering::Relaxed),
@@ -4808,7 +4999,10 @@ done
 
     const ACP_NEW_SESSION_OK: &str = r#"{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"acp-new-1","configOptions":[{"id":"model","options":[{"value":"gemini-4-neon"}]},{"id":"thought_level","options":[{"value":"low"},{"value":"high"}]}]}}"#;
 
-    fn write_acp_mock(dir: &std::path::Path, new_session_reply: &str) -> (std::path::PathBuf, std::path::PathBuf) {
+    fn write_acp_mock(
+        dir: &std::path::Path,
+        new_session_reply: &str,
+    ) -> (std::path::PathBuf, std::path::PathBuf) {
         use std::os::unix::fs::PermissionsExt;
         let log = dir.join("acp.log");
         let script = dir.join("agy");
@@ -4892,7 +5086,11 @@ done
         assert_eq!(usage_sink.lock().expect("sink").as_ref(), Some(&usage));
         let recorded = signals.lock().expect("signals").clone();
         assert!(recorded.iter().any(|signal| signal.heartbeat));
-        assert!(recorded.iter().any(|signal| signal.has_output && !signal.heartbeat));
+        assert!(
+            recorded
+                .iter()
+                .any(|signal| signal.has_output && !signal.heartbeat)
+        );
 
         let transcript = std::fs::read_to_string(&log).expect("acp log");
         assert!(transcript.contains("ARGS acp --stdio --process-per-session\n"));
@@ -4901,9 +5099,7 @@ done
         let methods: Vec<&str> = transcript
             .lines()
             .filter_map(|line| line.strip_prefix("RPC "))
-            .filter_map(|line| {
-                line.split("\"method\":\"").nth(1)?.split('"').next()
-            })
+            .filter_map(|line| line.split("\"method\":\"").nth(1)?.split('"').next())
             .collect();
         assert_eq!(
             methods,
@@ -4917,8 +5113,13 @@ done
                 "session/close",
             ]
         );
-        assert!(transcript.contains(r#""configId":"model","sessionId":"acp-new-1","value":"gemini-4-neon""#)
-            || transcript.contains(r#""sessionId":"acp-new-1","configId":"model","value":"gemini-4-neon""#));
+        assert!(
+            transcript
+                .contains(r#""configId":"model","sessionId":"acp-new-1","value":"gemini-4-neon""#)
+                || transcript.contains(
+                    r#""sessionId":"acp-new-1","configId":"model","value":"gemini-4-neon""#
+                )
+        );
         assert!(transcript.contains(r#""value":"high""#));
         let prompt_line = transcript
             .lines()
@@ -4926,8 +5127,12 @@ done
             .expect("prompt rpc");
         assert!(prompt_line.contains("[Previous Conversation Handoff]"));
         assert!(prompt_line.contains("후속 질문"));
-        assert!(transcript.contains(r#"RPC {"id":77,"jsonrpc":"2.0","result":{"outcome":{"outcome":"cancelled"}}}"#)
-            || transcript.contains(r#""id":77"#) && transcript.contains(r#""outcome":"cancelled""#));
+        assert!(
+            transcript.contains(
+                r#"RPC {"id":77,"jsonrpc":"2.0","result":{"outcome":{"outcome":"cancelled"}}}"#
+            ) || transcript.contains(r#""id":77"#)
+                && transcript.contains(r#""outcome":"cancelled""#)
+        );
         std::fs::remove_dir_all(dir).expect("cleanup temp dir");
     }
 
@@ -4996,8 +5201,8 @@ done
     fn provider_cli_fails_closed_for_agy_without_an_acp_plan() {
         let empty_instructions = crate::providers::TurnInstructions::empty();
         let empty_env = crate::providers::AccountRuntimeEnv::default();
-        let transport = crate::providers::SupportedProvider::Agy.launch(
-            &crate::providers::TurnRequest {
+        let transport =
+            crate::providers::SupportedProvider::Agy.launch(&crate::providers::TurnRequest {
                 prompt: "hello",
                 resume_token: None,
                 model: None,
@@ -5013,10 +5218,18 @@ done
                 account_env: &empty_env,
                 routing: None,
                 readonly_mcp: None,
-            },
+            });
+        assert!(
+            transport.is_acp(),
+            "agy launch must always construct an ACP plan"
         );
-        assert!(transport.is_acp(), "agy launch must always construct an ACP plan");
-        assert!(!transport.spawn_spec().args.iter().any(|a| a == "-p" || a == "--print"));
+        assert!(
+            !transport
+                .spawn_spec()
+                .args
+                .iter()
+                .any(|a| a == "-p" || a == "--print")
+        );
     }
 
     #[test]
@@ -5074,13 +5287,18 @@ done
 
     #[test]
     fn finalize_capped_stream_bytes_preserves_utf8_boundaries_and_bounds_length() {
-        let uncut = super::finalize_capped_stream_bytes("안녕하세요".as_bytes(), 64, false, "stdout");
+        let uncut =
+            super::finalize_capped_stream_bytes("안녕하세요".as_bytes(), 64, false, "stdout");
         assert_eq!(uncut, "안녕하세요");
 
         let repeated = "가".repeat(64);
         let cap = 64;
         let capped = super::finalize_capped_stream_bytes(repeated.as_bytes(), cap, true, "stdout");
-        assert!(capped.len() <= cap, "capped len {} exceeded {cap}", capped.len());
+        assert!(
+            capped.len() <= cap,
+            "capped len {} exceeded {cap}",
+            capped.len()
+        );
         assert!(capped.ends_with("\n[stdout truncated at 64 bytes]"));
         assert!(!capped.contains('\u{FFFD}'));
     }
@@ -5208,7 +5426,10 @@ done
             tool_profile: ToolProfile::ReadOnlyExplorer,
             permission_policy: TurnPermissionPolicy::ReadOnly,
         });
-        assert_eq!(acp_plan(&agy_ro).tool_profile, ToolProfile::ReadOnlyExplorer);
+        assert_eq!(
+            acp_plan(&agy_ro).tool_profile,
+            ToolProfile::ReadOnlyExplorer
+        );
         assert!(agy_ro.args.iter().any(|arg| arg == "--sandbox"));
     }
 
@@ -5216,8 +5437,8 @@ done
     async fn agy_acp_cumulative_cost_tracks_deltas_and_skips_unknown_resume_baseline() {
         let dir = std::env::temp_dir().join(format!("af-acp-cost-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).expect("temp dir");
-        let migrations =
-            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../app/apps/server/drizzle");
+        let migrations = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../app/apps/server/drizzle");
         let db = std::sync::Arc::new(
             af_desk_db::DeskDb::open(&dir.join("test.sqlite"), Some(&migrations)).expect("db"),
         );
@@ -5343,7 +5564,11 @@ done
                 Ok(out)
             })
             .expect("query ledger");
-        assert_eq!(rows.len(), 4, "expected turn-1, turn-2 (deduped), turn-3 (no cost), turn-4 (delta from turn-3): {rows:?}");
+        assert_eq!(
+            rows.len(),
+            4,
+            "expected turn-1, turn-2 (deduped), turn-3 (no cost), turn-4 (delta from turn-3): {rows:?}"
+        );
         assert_eq!(rows[0].0, "turn-1");
         assert!((rows[0].2.unwrap_or_default() - 0.10).abs() < 1e-9);
         assert_eq!(rows[1].0, "turn-2");
@@ -5360,8 +5585,8 @@ done
     async fn agy_acp_cumulative_cost_stays_monotonic_across_late_cancelled_turn() {
         let dir = std::env::temp_dir().join(format!("af-acp-mono-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).expect("temp dir");
-        let migrations =
-            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../app/apps/server/drizzle");
+        let migrations = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../app/apps/server/drizzle");
         let db = std::sync::Arc::new(
             af_desk_db::DeskDb::open(&dir.join("test.sqlite"), Some(&migrations)).expect("db"),
         );
@@ -5432,7 +5657,10 @@ done
         assert_eq!(rows[2].1, None);
         assert!((rows[3].1.unwrap_or_default() - 0.10).abs() < 1e-9);
         let total: f64 = rows.iter().filter_map(|(_, cost)| *cost).sum();
-        assert!((total - 0.40).abs() < 1e-9, "expected sum 0.40, got {total}");
+        assert!(
+            (total - 0.40).abs() < 1e-9,
+            "expected sum 0.40, got {total}"
+        );
         std::fs::remove_dir_all(dir).expect("cleanup");
     }
 
@@ -5440,8 +5668,8 @@ done
     async fn agy_acp_stale_turn_resave_preserves_ledger_cost_and_totals_cleanly() {
         let dir = std::env::temp_dir().join(format!("af-acp-resave-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).expect("temp dir");
-        let migrations =
-            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../app/apps/server/drizzle");
+        let migrations = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../app/apps/server/drizzle");
         let db = std::sync::Arc::new(
             af_desk_db::DeskDb::open(&dir.join("test.sqlite"), Some(&migrations)).expect("db"),
         );
@@ -5515,7 +5743,10 @@ done
             );
         }
         let total: f64 = rows.iter().filter_map(|(_, cost)| *cost).sum();
-        assert!((total - 0.40).abs() < 1e-9, "expected sum 0.40, got {total}");
+        assert!(
+            (total - 0.40).abs() < 1e-9,
+            "expected sum 0.40, got {total}"
+        );
         std::fs::remove_dir_all(dir).expect("cleanup");
     }
 
@@ -5523,8 +5754,8 @@ done
     async fn resolve_role_prompt_preserves_pm_instructions_for_agy_resume_fallback() {
         let dir = std::env::temp_dir().join(format!("af-acp-role-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).expect("temp dir");
-        let migrations =
-            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../app/apps/server/drizzle");
+        let migrations = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../app/apps/server/drizzle");
         let db = std::sync::Arc::new(
             af_desk_db::DeskDb::open(&dir.join("test.sqlite"), Some(&migrations)).expect("db"),
         );
@@ -5578,16 +5809,16 @@ done
     }
 
     #[tokio::test]
-    async fn orchestrator_and_pm_system_prompt_stay_byte_identical_across_dates_and_project_changes() {
+    async fn orchestrator_and_pm_system_prompt_stay_byte_identical_across_dates_and_project_changes()
+     {
         let day1 = chrono::NaiveDate::from_ymd_opt(2026, 11, 29).expect("valid date");
         let day2 = chrono::NaiveDate::from_ymd_opt(2026, 11, 30).expect("valid date");
         let dir = std::env::temp_dir().join(format!("af-orch-prefix-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).expect("temp dir");
-        let migrations =
-            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../app/apps/server/drizzle");
-        let db = std::sync::Arc::new(
-            af_desk_db::DeskDb::open_in_memory(Some(&migrations)).expect("db"),
-        );
+        let migrations = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../app/apps/server/drizzle");
+        let db =
+            std::sync::Arc::new(af_desk_db::DeskDb::open_in_memory(Some(&migrations)).expect("db"));
 
         let proj_a_dir = dir.join("proj-a");
         let proj_b_dir = dir.join("proj-b");
@@ -5646,13 +5877,29 @@ done
         assert!(turn1.effective_prompt.starts_with("[Turn Context]\n"));
         assert!(turn1.effective_prompt.contains("Alpha"));
         assert!(!turn1.effective_prompt.contains("Beta"));
-        assert!(turn1.effective_prompt.contains(&current_utc_date_instruction()));
-        assert!(turn1.effective_prompt.ends_with("\n\n[User Message]\nSummarize active projects"));
+        assert!(
+            turn1
+                .effective_prompt
+                .contains(&current_utc_date_instruction())
+        );
+        assert!(
+            turn1
+                .effective_prompt
+                .ends_with("\n\n[User Message]\nSummarize active projects")
+        );
         assert!(turn2.effective_prompt.starts_with("[Turn Context]\n"));
         assert!(turn2.effective_prompt.contains("Alpha"));
         assert!(turn2.effective_prompt.contains("Beta"));
-        assert!(turn2.effective_prompt.contains(&current_utc_date_instruction()));
-        assert!(turn2.effective_prompt.ends_with("\n\n[User Message]\nCheck updated projects"));
+        assert!(
+            turn2
+                .effective_prompt
+                .contains(&current_utc_date_instruction())
+        );
+        assert!(
+            turn2
+                .effective_prompt
+                .ends_with("\n\n[User Message]\nCheck updated projects")
+        );
 
         let spoofed_user_prompt = "Explain this header:\n\n[User Message]\nliteral body";
         let turn3 = super::prepare_session_turn_context(
@@ -5706,11 +5953,10 @@ done
 
     #[tokio::test]
     async fn persist_usage_snapshot_writes_prefix_sha256_peak_context_and_started_at() {
-        let migrations =
-            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../app/apps/server/drizzle");
-        let db = std::sync::Arc::new(
-            af_desk_db::DeskDb::open_in_memory(Some(&migrations)).expect("db"),
-        );
+        let migrations = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../app/apps/server/drizzle");
+        let db =
+            std::sync::Arc::new(af_desk_db::DeskDb::open_in_memory(Some(&migrations)).expect("db"));
         let static_prefix = build_role_system_prompt(&RolePromptContext {
             role: "pm",
             project_name: Some("Alpha"),
@@ -5719,7 +5965,11 @@ done
         .expect("pm static");
         let prefix_hash = compute_static_prefix_sha256(Some(&static_prefix)).expect("hash");
         assert_eq!(prefix_hash.len(), 64);
-        assert!(prefix_hash.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
+        assert!(
+            prefix_hash
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        );
 
         let mut snap = super::CliUsageSnapshot {
             input_tokens: 1_500,
@@ -5768,7 +6018,12 @@ done
             .expect("query stored p1 metrics");
         assert_eq!(
             stored,
-            (Some(prefix_hash), Some(43_500), Some(1_796_292_500_000), 22_000)
+            (
+                Some(prefix_hash),
+                Some(43_500),
+                Some(1_796_292_500_000),
+                22_000
+            )
         );
     }
 
@@ -5805,8 +6060,8 @@ exit 0\n",
         };
         let empty_instructions = crate::providers::TurnInstructions::empty();
         let empty_env = crate::providers::AccountRuntimeEnv::default();
-        let transport = crate::providers::SupportedProvider::Claude.launch(
-            &crate::providers::TurnRequest {
+        let transport =
+            crate::providers::SupportedProvider::Claude.launch(&crate::providers::TurnRequest {
                 prompt: "check",
                 resume_token: None,
                 model: None,
@@ -5822,8 +6077,7 @@ exit 0\n",
                 account_env: &empty_env,
                 routing: None,
                 readonly_mcp: None,
-            },
-        );
+            });
         let output = tokio::time::timeout(
             std::time::Duration::from_secs(5),
             crate::providers::drivers::run_turn(
@@ -5890,7 +6144,10 @@ printf '%s\\n' \"$!\" > \"{}\"\n\
             {
                 break pid;
             }
-            assert!(tokio::time::Instant::now() < wait_deadline, "trapped pid file timeout");
+            assert!(
+                tokio::time::Instant::now() < wait_deadline,
+                "trapped pid file timeout"
+            );
             tokio::time::sleep(std::time::Duration::from_millis(15)).await;
         };
         assert!(crate::lock::is_pid_alive(trapped_pid));
@@ -5997,14 +6254,21 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
         let parsed = crate::providers::claude::parse_claude_output(&stdout, terminal.as_ref());
         assert_eq!(parsed.text, "actual final");
         assert_eq!(parsed.resume_token.as_deref(), Some("late"));
-        let files = std::mem::take(&mut *file_sink.lock().unwrap()).finish(false).unwrap();
+        let files = std::mem::take(&mut *file_sink.lock().unwrap())
+            .finish(false)
+            .unwrap();
         assert_eq!(files["files"].as_array().unwrap().len(), 1);
         assert_eq!(files["files"][0]["path"], "late.rs");
         assert_eq!(files["files"][0]["state"], "applied");
         assert!(files["files"][0].get("patch").is_none());
         let usage = usage.unwrap();
         assert_eq!(usage.reported_cost_usd, Some(0.25));
-        assert!(usage.rate_limits.iter().any(|w| w.window_id == "5h" && w.used_percent == Some(37.0)));
+        assert!(
+            usage
+                .rate_limits
+                .iter()
+                .any(|w| w.window_id == "5h" && w.used_percent == Some(37.0))
+        );
         let stderr_text = String::from_utf8(stderr).expect("valid utf8 stderr");
         assert!(stderr_text.len() <= super::MAX_CLI_STDERR_BYTES);
         assert!(stderr_text.contains("[stderr truncated at 65536 bytes]"));
@@ -6140,7 +6404,8 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
             r#"  {"type":"done"}"#,
             "\n]\n",
         );
-        let snap = super::extract_cli_usage_snapshot("claude", stream).expect("array usage captured");
+        let snap =
+            super::extract_cli_usage_snapshot("claude", stream).expect("array usage captured");
         assert_eq!(snap.input_tokens, 50);
         assert_eq!(snap.output_tokens, 10);
     }
@@ -6166,7 +6431,11 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
         let t2_id = t2["turnId"].as_str().expect("t2 id").to_string();
 
         let t3 = db
-            .append_session_turn_message(&sess.id, "messages", &json!({ "text": "third queued prompt" }))
+            .append_session_turn_message(
+                &sess.id,
+                "messages",
+                &json!({ "text": "third queued prompt" }),
+            )
             .expect("t3 queued");
         assert_eq!(t3["status"], "queued");
         let t3_id = t3["turnId"].as_str().expect("t3 id").to_string();
@@ -6182,7 +6451,12 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
         let item_order: Vec<(&str, &str)> = snap
             .items
             .iter()
-            .map(|rec| (rec.turn_id.as_str(), rec.item["kind"].as_str().unwrap_or("")))
+            .map(|rec| {
+                (
+                    rec.turn_id.as_str(),
+                    rec.item["kind"].as_str().unwrap_or(""),
+                )
+            })
             .collect();
         assert_eq!(
             item_order,
@@ -6367,26 +6641,34 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
     fn codex_startup_timeout_ordering_and_validation() {
         assert!(super::CODEX_CLIENT_STARTUP_TIMEOUT > super::CODEX_SERVER_STARTUP_TIMEOUT);
         assert!(super::turn_timeout_duration() > super::CODEX_CLIENT_STARTUP_TIMEOUT);
-        assert!(super::validate_codex_startup_timeouts(
-            super::CODEX_CLIENT_STARTUP_TIMEOUT,
-            super::CODEX_SERVER_STARTUP_TIMEOUT,
-        )
-        .is_ok());
-        assert!(super::validate_codex_startup_timeouts(
-            std::time::Duration::from_secs(15),
-            std::time::Duration::from_secs(15),
-        )
-        .is_err());
-        assert!(super::validate_codex_startup_timeouts(
-            std::time::Duration::from_secs(10),
-            std::time::Duration::from_secs(15),
-        )
-        .is_err());
-        assert!(super::validate_codex_startup_timeouts(
-            std::time::Duration::ZERO,
-            std::time::Duration::from_secs(15),
-        )
-        .is_err());
+        assert!(
+            super::validate_codex_startup_timeouts(
+                super::CODEX_CLIENT_STARTUP_TIMEOUT,
+                super::CODEX_SERVER_STARTUP_TIMEOUT,
+            )
+            .is_ok()
+        );
+        assert!(
+            super::validate_codex_startup_timeouts(
+                std::time::Duration::from_secs(15),
+                std::time::Duration::from_secs(15),
+            )
+            .is_err()
+        );
+        assert!(
+            super::validate_codex_startup_timeouts(
+                std::time::Duration::from_secs(10),
+                std::time::Duration::from_secs(15),
+            )
+            .is_err()
+        );
+        assert!(
+            super::validate_codex_startup_timeouts(
+                std::time::Duration::ZERO,
+                std::time::Duration::from_secs(15),
+            )
+            .is_err()
+        );
     }
 
     #[cfg(unix)]
@@ -6564,7 +6846,8 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
             }
         }
 
-        let dir = std::env::temp_dir().join(format!("af-claude-no-mcp-argv-{}", uuid::Uuid::new_v4()));
+        let dir =
+            std::env::temp_dir().join(format!("af-claude-no-mcp-argv-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).expect("temp dir");
         let argv_log = dir.join("argv.log");
         let cli = dir.join("fake-claude");
@@ -6576,11 +6859,10 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
             ),
         )
         .expect("write cli");
-        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755))
-            .expect("chmod cli");
+        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).expect("chmod cli");
 
-        let migrations =
-            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../app/apps/server/drizzle");
+        let migrations = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../app/apps/server/drizzle");
         let db = std::sync::Arc::new(
             af_desk_db::DeskDb::open(&dir.join("desk.sqlite"), Some(&migrations)).expect("db"),
         );
@@ -6649,8 +6931,8 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
 
         let dir = std::env::temp_dir().join(format!("af-unattended-perm-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).expect("temp dir");
-        let migrations =
-            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../app/apps/server/drizzle");
+        let migrations = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../app/apps/server/drizzle");
         let db = std::sync::Arc::new(
             af_desk_db::DeskDb::open(&dir.join("desk.sqlite"), Some(&migrations)).expect("db"),
         );
@@ -6762,7 +7044,11 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
         let realtime = std::sync::Arc::new(crate::routes_batch4::Batch4State::default());
 
         let turn_val = db
-            .append_session_turn_message(&unattended_sess.id, "messages", &json!({ "text": "run nightly" }))
+            .append_session_turn_message(
+                &unattended_sess.id,
+                "messages",
+                &json!({ "text": "run nightly" }),
+            )
             .expect("append turn");
         let thread_id = turn_val["threadId"].as_str().expect("tid").to_string();
         let turn_id = turn_val["turnId"].as_str().expect("trid").to_string();
@@ -6785,13 +7071,19 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
             if loaded.status == "idle" {
                 break;
             }
-            assert!(tokio::time::Instant::now() < deadline, "unattended turn hung");
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "unattended turn hung"
+            );
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
 
         let transcript = std::fs::read_to_string(&rpc_log).expect("read rpc log");
         assert!(transcript.contains(r#""optionId":"no""#), "{transcript}");
-        assert!(transcript.contains(r#""outcome":"cancelled""#), "{transcript}");
+        assert!(
+            transcript.contains(r#""outcome":"cancelled""#),
+            "{transcript}"
+        );
         assert!(!transcript.contains(r#""optionId":"yes""#), "{transcript}");
 
         drop(db);
@@ -6805,8 +7097,8 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
 
         let dir = std::env::temp_dir().join(format!("af-cancel-timeout-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).expect("temp dir");
-        let migrations =
-            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../app/apps/server/drizzle");
+        let migrations = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../app/apps/server/drizzle");
         let db = std::sync::Arc::new(
             af_desk_db::DeskDb::open(&dir.join("desk.sqlite"), Some(&migrations)).expect("db"),
         );
@@ -6869,7 +7161,10 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
 
         let wait_started = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
         while !prompt_started.exists() || !pid_file.exists() {
-            assert!(tokio::time::Instant::now() < wait_started, "mock did not reach prompt");
+            assert!(
+                tokio::time::Instant::now() < wait_started,
+                "mock did not reach prompt"
+            );
             tokio::time::sleep(std::time::Duration::from_millis(15)).await;
         }
         let pid: u32 = std::fs::read_to_string(&pid_file)
@@ -6903,11 +7198,11 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
 
     #[test]
     fn permission_policy_matrix_covers_read_only_unattended_supervised_auto_and_full_across_providers()
-    {
+     {
         let dir = std::env::temp_dir().join(format!("af-perm-matrix-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).expect("temp dir");
-        let migrations =
-            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../app/apps/server/drizzle");
+        let migrations = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../app/apps/server/drizzle");
         let db = af_desk_db::DeskDb::open(&dir.join("desk.sqlite"), Some(&migrations)).expect("db");
 
         let (ro_sess, _) = db
@@ -6992,8 +7287,18 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
             tool_profile: ToolProfile::WriteWorker,
             permission_policy: TurnPermissionPolicy::WorkspaceAutoEdit,
         });
-        assert!(claude_auto.args.windows(2).any(|w| w == ["--permission-mode", "acceptEdits"]));
-        assert!(!claude_auto.args.iter().any(|a| a == "--dangerously-skip-permissions"));
+        assert!(
+            claude_auto
+                .args
+                .windows(2)
+                .any(|w| w == ["--permission-mode", "acceptEdits"])
+        );
+        assert!(
+            !claude_auto
+                .args
+                .iter()
+                .any(|a| a == "--dangerously-skip-permissions")
+        );
 
         let claude_full = build_cli_turn_invocation(&CliTurnInvocationInput {
             provider: "claude",
@@ -7007,7 +7312,12 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
             tool_profile: ToolProfile::WriteWorker,
             permission_policy: TurnPermissionPolicy::FullBypass,
         });
-        assert!(claude_full.args.iter().any(|a| a == "--dangerously-skip-permissions"));
+        assert!(
+            claude_full
+                .args
+                .iter()
+                .any(|a| a == "--dangerously-skip-permissions")
+        );
 
         let claude_sup = build_cli_turn_invocation(&CliTurnInvocationInput {
             provider: "claude",
@@ -7021,7 +7331,12 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
             tool_profile: ToolProfile::WriteWorker,
             permission_policy: TurnPermissionPolicy::Supervised,
         });
-        assert!(!claude_sup.args.iter().any(|a| a == "--permission-mode" || a == "--dangerously-skip-permissions"));
+        assert!(
+            !claude_sup
+                .args
+                .iter()
+                .any(|a| a == "--permission-mode" || a == "--dangerously-skip-permissions")
+        );
 
         let codex_auto = build_cli_turn_invocation(&CliTurnInvocationInput {
             provider: "codex",
@@ -7035,8 +7350,18 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
             tool_profile: ToolProfile::WriteWorker,
             permission_policy: TurnPermissionPolicy::WorkspaceAutoEdit,
         });
-        assert!(codex_auto.args.windows(2).any(|w| w == ["-c", "sandbox_mode=\"workspace-write\""]));
-        assert!(codex_auto.args.windows(2).any(|w| w == ["-c", "approval_policy=\"never\""]));
+        assert!(
+            codex_auto
+                .args
+                .windows(2)
+                .any(|w| w == ["-c", "sandbox_mode=\"workspace-write\""])
+        );
+        assert!(
+            codex_auto
+                .args
+                .windows(2)
+                .any(|w| w == ["-c", "approval_policy=\"never\""])
+        );
         assert!(!codex_auto.args.iter().any(|a| a == "--full-auto"));
         assert_eq!(codex_auto.args.last().map(String::as_str), Some("edit"));
 
@@ -7052,7 +7377,12 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
             tool_profile: ToolProfile::WriteWorker,
             permission_policy: TurnPermissionPolicy::FullBypass,
         });
-        assert!(codex_full.args.iter().any(|a| a == "--dangerously-bypass-approvals-and-sandbox"));
+        assert!(
+            codex_full
+                .args
+                .iter()
+                .any(|a| a == "--dangerously-bypass-approvals-and-sandbox")
+        );
         assert_eq!(codex_full.args.last().map(String::as_str), Some("edit"));
 
         let agy_full = build_cli_turn_invocation(&CliTurnInvocationInput {
@@ -7067,7 +7397,10 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
             tool_profile: ToolProfile::WriteWorker,
             permission_policy: TurnPermissionPolicy::FullBypass,
         });
-        assert_eq!(acp_plan(&agy_full).permission_policy, TurnPermissionPolicy::FullBypass);
+        assert_eq!(
+            acp_plan(&agy_full).permission_policy,
+            TurnPermissionPolicy::FullBypass
+        );
         assert!(!agy_full.args.iter().any(|a| a == "--sandbox"));
 
         let agy_ro_clamped = build_cli_turn_invocation(&CliTurnInvocationInput {
@@ -7082,7 +7415,10 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
             tool_profile: ToolProfile::ReadOnlyExplorer,
             permission_policy: TurnPermissionPolicy::FullBypass,
         });
-        assert_eq!(acp_plan(&agy_ro_clamped).permission_policy, TurnPermissionPolicy::ReadOnly);
+        assert_eq!(
+            acp_plan(&agy_ro_clamped).permission_policy,
+            TurnPermissionPolicy::ReadOnly
+        );
         assert!(agy_ro_clamped.args.iter().any(|a| a == "--sandbox"));
 
         drop(db);
@@ -7107,8 +7443,8 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
         )
         .expect("write project instructions");
 
-        let migrations =
-            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../app/apps/server/drizzle");
+        let migrations = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../app/apps/server/drizzle");
         let db = std::sync::Arc::new(
             af_desk_db::DeskDb::open(&data_dir.join("desk.sqlite"), Some(&migrations)).expect("db"),
         );
@@ -7131,16 +7467,15 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
             .expect("append user message");
         let turn_id = turn["turnId"].as_str().expect("turn id").to_string();
 
-        let resolved = super::resolve_role_prompt_for_session(
-            &db,
-            &data_dir,
-            &worker_sess,
-            &worker_sess.cwd,
-        )
-        .await
-        .expect("unified instructions injected for worker");
+        let resolved =
+            super::resolve_role_prompt_for_session(&db, &data_dir, &worker_sess, &worker_sess.cwd)
+                .await
+                .expect("unified instructions injected for worker");
         assert!(resolved.contains("[Global Instructions]\nAlways run clippy before finishing."));
-        assert!(resolved.contains("[Project Instructions]\nKeep changes strictly within project scope."));
+        assert!(
+            resolved
+                .contains("[Project Instructions]\nKeep changes strictly within project scope.")
+        );
 
         let claude_inv = build_cli_turn_invocation(&CliTurnInvocationInput {
             provider: "claude",
@@ -7217,8 +7552,8 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
         let project_dir = root.join("project");
         std::fs::create_dir_all(&data_dir).expect("mkdir data");
         std::fs::create_dir_all(&project_dir).expect("mkdir project");
-        let migrations =
-            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../app/apps/server/drizzle");
+        let migrations = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../app/apps/server/drizzle");
         let db = std::sync::Arc::new(
             af_desk_db::DeskDb::open(&data_dir.join("agentflow.db"), Some(&migrations))
                 .expect("open db"),
@@ -7438,8 +7773,8 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
         let project_dir = root.join("project");
         std::fs::create_dir_all(&data_dir).expect("mkdir data");
         std::fs::create_dir_all(&project_dir).expect("mkdir project");
-        let migrations =
-            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../app/apps/server/drizzle");
+        let migrations = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../app/apps/server/drizzle");
         let db = std::sync::Arc::new(
             af_desk_db::DeskDb::open(&data_dir.join("agentflow.db"), Some(&migrations))
                 .expect("open db"),
@@ -7464,13 +7799,18 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
             }),
         )
         .expect("resolve human session");
-        let (human_sess, _) = db.create_session(&resolved_body).expect("create human session");
+        let (human_sess, _) = db
+            .create_session(&resolved_body)
+            .expect("create human session");
         let (forked_sess, _) = db
             .fork_session(&human_sess.id, &json!({}))
             .expect("fork inherited session");
 
-        db.patch_settings_json(&data_dir, &json!({ "autonomy": { "default": "read_only" } }))
-            .expect("patch global read_only");
+        db.patch_settings_json(
+            &data_dir,
+            &json!({ "autonomy": { "default": "read_only" } }),
+        )
+        .expect("patch global read_only");
         for sess in [&human_sess, &forked_sess] {
             let eff = super::load_effective_session_autonomy(&db, &data_dir, sess).await;
             assert_eq!(eff, "read_only");

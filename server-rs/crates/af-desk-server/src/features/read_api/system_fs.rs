@@ -3,8 +3,8 @@ use std::path::{Component, Path, PathBuf};
 
 use af_desk_db::DbError;
 use bytes::Bytes;
-use http::header::{CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_TYPE};
 use http::StatusCode;
+use http::header::{CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_TYPE};
 use http_body_util::Full;
 use hyper::Response;
 use serde_json::{Value, json};
@@ -40,8 +40,7 @@ const FORBIDDEN_CONFIG_FILENAMES: &[&str] = &[
     "id_ecdsa",
 ];
 
-const FORBIDDEN_CONFIG_EXTENSIONS: &[&str] =
-    &[".pem", ".key", ".p12", ".pfx", ".keystore", ".jks"];
+const FORBIDDEN_CONFIG_EXTENSIONS: &[&str] = &[".pem", ".key", ".p12", ".pfx", ".keystore", ".jks"];
 
 const FORBIDDEN_CONFIG_DIR_SEGMENTS: &[&str] = &[".agent-flow", ".ssh", ".aws"];
 
@@ -281,7 +280,9 @@ fn serve_artifact_file(
             ctx.skip_csp,
         );
     }
-    let normalized_artifact_rel = rel_or_abs.trim_start_matches(['/', '\\']).replace('\\', "/");
+    let normalized_artifact_rel = rel_or_abs
+        .trim_start_matches(['/', '\\'])
+        .replace('\\', "/");
     if is_forbidden_config_relative_path(Path::new(&normalized_artifact_rel)) {
         return json_error_opts(
             StatusCode::FORBIDDEN,
@@ -525,7 +526,10 @@ async fn read_config_file(
     let canon_base = resolve_path_for_guard(&base_dir);
     if is_daemon_state_path(&resolved, ctx.data_dir, &home)
         && !canon_base.starts_with(resolve_path_for_guard(ctx.data_dir))
-        && resolved.strip_prefix(&canon_base).ok().is_none_or(is_forbidden_config_relative_path)
+        && resolved
+            .strip_prefix(&canon_base)
+            .ok()
+            .is_none_or(is_forbidden_config_relative_path)
     {
         return json_error_opts(
             StatusCode::FORBIDDEN,

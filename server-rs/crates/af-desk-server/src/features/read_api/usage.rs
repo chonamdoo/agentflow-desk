@@ -156,7 +156,11 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
 pub(crate) fn parse_tz_offset_query(
     q: &std::collections::BTreeMap<String, String>,
 ) -> Result<i32, DbError> {
-    let Some(raw) = q.get("tzOffsetMinutes").map(|s| s.trim()).filter(|s| !s.is_empty()) else {
+    let Some(raw) = q
+        .get("tzOffsetMinutes")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+    else {
         return Ok(0);
     };
     let parsed = raw.parse::<i32>().map_err(|_| DbError::InvalidInput {
@@ -180,7 +184,9 @@ pub(crate) fn default_usage_date_range(
     let offset = FixedOffset::east_opt(tz_offset_minutes.clamp(-840, 840) * 60)
         .unwrap_or_else(|| FixedOffset::east_opt(0).expect("utc offset"));
     let local_now = Utc::now().with_timezone(&offset).date_naive();
-    let default_from = (local_now - Duration::days(30)).format("%Y-%m-%d").to_string();
+    let default_from = (local_now - Duration::days(30))
+        .format("%Y-%m-%d")
+        .to_string();
     let default_to = local_now.format("%Y-%m-%d").to_string();
     let from_val = from
         .map(str::trim)

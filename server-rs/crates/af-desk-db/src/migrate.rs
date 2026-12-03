@@ -55,9 +55,7 @@ impl DeskDb {
             fs::create_dir_all(parent)?;
         }
         let conn = Connection::open(db_path)?;
-        let data_dir = db_path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty());
+        let data_dir = db_path.parent().filter(|p| !p.as_os_str().is_empty());
         init_connection(&conn, migrations_dir, data_dir)?;
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
@@ -477,7 +475,13 @@ fn ensure_qa_and_room_schema(conn: &Connection) -> Result<(), DbError> {
     )?;
 
     let mut node_cols = table_columns(conn, "qa_nodes")?;
-    add_column_if_missing(conn, &mut node_cols, "qa_nodes", "last_seen_mono_ms", "INTEGER")?;
+    add_column_if_missing(
+        conn,
+        &mut node_cols,
+        "qa_nodes",
+        "last_seen_mono_ms",
+        "INTEGER",
+    )?;
     add_column_if_missing(
         conn,
         &mut node_cols,

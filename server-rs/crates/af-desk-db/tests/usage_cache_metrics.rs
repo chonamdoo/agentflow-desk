@@ -10,11 +10,7 @@ fn migrations_dir() -> PathBuf {
 
 fn csv_header_and_rows(csv: &str) -> (Vec<&str>, Vec<Vec<&str>>) {
     let mut lines = csv.lines();
-    let header: Vec<&str> = lines
-        .next()
-        .expect("csv header")
-        .split(',')
-        .collect();
+    let header: Vec<&str> = lines.next().expect("csv header").split(',').collect();
     let rows = lines
         .filter(|line| !line.trim().is_empty())
         .map(|line| line.split(',').collect())
@@ -434,7 +430,8 @@ fn usage_ledger_upgrades_pre_migration_db_and_preserves_legacy_rows_and_upsert_i
         db.close().expect("close pre-migration db");
     }
 
-    let upgraded = DeskDb::open(&db_path, Some(&migrations_dir())).expect("upgrade pre-migration db");
+    let upgraded =
+        DeskDb::open(&db_path, Some(&migrations_dir())).expect("upgrade pre-migration db");
     upgraded
         .record_turn_usage(RecordTurnUsageInput {
             session_id: "s-upgraded".to_string(),

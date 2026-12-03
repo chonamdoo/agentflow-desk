@@ -3,9 +3,7 @@ use std::sync::Arc;
 use af_desk_db::DeskDb;
 use af_desk_db::write::sha256_lower_hex;
 use af_desk_db::write_bots::canonical_json_string;
-use af_desk_db::write_realtime::{
-    RunnerBotMeta, RunnerCommitOutcome, RunnerStructuredEventInput,
-};
+use af_desk_db::write_realtime::{RunnerBotMeta, RunnerCommitOutcome, RunnerStructuredEventInput};
 use af_redact::{SecretVerdict, inspect_json_for_persistence};
 use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};

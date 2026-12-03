@@ -126,7 +126,8 @@ async fn drain_ws_events_to_head(
     cursor_seq: &mut i64,
     progress_gate: &mut TerminalProgressGate,
 ) -> Result<(), ()> {
-    let Ok((target, min_seq)) = run_db(db, |d| Ok((d.head_seq()?, d.min_event_seq()?))).await else {
+    let Ok((target, min_seq)) = run_db(db, |d| Ok((d.head_seq()?, d.min_event_seq()?))).await
+    else {
         return Ok(());
     };
 
@@ -360,9 +361,12 @@ async fn resolve_pty_ready_payload(
     let is_agy_provider_str = |raw: &str| SupportedProvider::from_id(raw) == Ok(agy_provider);
 
     let is_agy_requested = requested_provider_enum == Some(agy_provider)
-        || requested_account_id
-            .as_deref()
-            .is_some_and(|aid| agy_provider.descriptor().setup.matches_legacy_account_alias(aid))
+        || requested_account_id.as_deref().is_some_and(|aid| {
+            agy_provider
+                .descriptor()
+                .setup
+                .matches_legacy_account_alias(aid)
+        })
         || requested_exact
             .and_then(|acc| acc.get("providerKind").and_then(Value::as_str))
             .is_some_and(is_agy_provider_str);
@@ -383,10 +387,12 @@ async fn resolve_pty_ready_payload(
     };
 
     let matched_account: Option<&Value> = if use_agy {
-        if requested_account_id
-            .as_deref()
-            .is_some_and(|aid| agy_provider.descriptor().setup.matches_legacy_account_alias(aid))
-        {
+        if requested_account_id.as_deref().is_some_and(|aid| {
+            agy_provider
+                .descriptor()
+                .setup
+                .matches_legacy_account_alias(aid)
+        }) {
             None
         } else if let Some(acc) = requested_exact
             && acc
@@ -430,9 +436,12 @@ async fn resolve_pty_ready_payload(
         .map(ToString::to_string)
         .or_else(|| {
             if use_agy
-                && requested_account_id
-                    .as_deref()
-                    .is_some_and(|aid| agy_provider.descriptor().setup.matches_legacy_account_alias(aid))
+                && requested_account_id.as_deref().is_some_and(|aid| {
+                    agy_provider
+                        .descriptor()
+                        .setup
+                        .matches_legacy_account_alias(aid)
+                })
             {
                 requested_account_id.clone()
             } else {
@@ -444,9 +453,7 @@ async fn resolve_pty_ready_payload(
     }
 
     if use_agy {
-        let effective_data_dir = data_dir
-            .cloned()
-            .unwrap_or_else(std::env::temp_dir);
+        let effective_data_dir = data_dir.cloned().unwrap_or_else(std::env::temp_dir);
         let home_dir = resolve_user_home_dir(&effective_data_dir);
         let env_agy_home = std::env::var("AGY_HOME").ok();
         let resolved = resolve_agy_account_env(

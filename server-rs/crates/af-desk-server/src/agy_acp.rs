@@ -1378,7 +1378,9 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
                     } else {
                         select_permission(params, &REJECT_ONCE_ONLY)
                     }
-                } else if self.is_routing_permission(params) || self.is_readonly_mcp_permission(params) {
+                } else if self.is_routing_permission(params)
+                    || self.is_readonly_mcp_permission(params)
+                {
                     select_permission(params, &ALLOW_ONCE_OR_REJECT_ONCE)
                 } else {
                     permission_outcome_for_policy(self.tool_profile, self.permission_policy, params)
@@ -5336,8 +5338,14 @@ done
             "/goal keep raw user slash"
         );
         let guarded_turn_ctx = guard_non_user_slash_commands(resumed_turn_context);
-        assert!(guarded_turn_ctx.contains("Alpha (`/workspace`)"), "{guarded_turn_ctx}");
-        assert!(guarded_turn_ctx.contains("Beta (`/plan`)"), "{guarded_turn_ctx}");
+        assert!(
+            guarded_turn_ctx.contains("Alpha (`/workspace`)"),
+            "{guarded_turn_ctx}"
+        );
+        assert!(
+            guarded_turn_ctx.contains("Beta (`/plan`)"),
+            "{guarded_turn_ctx}"
+        );
         assert!(
             guarded_turn_ctx.contains("role=code `/plan` reviewer"),
             "{guarded_turn_ctx}"
@@ -5358,7 +5366,10 @@ done
             "{fresh_with_turn_context}"
         );
         let guarded_fresh = guard_non_user_slash_commands(&fresh_with_turn_context);
-        assert!(guarded_fresh.contains("Alpha (`/workspace`)"), "{guarded_fresh}");
+        assert!(
+            guarded_fresh.contains("Alpha (`/workspace`)"),
+            "{guarded_fresh}"
+        );
         assert!(
             guarded_fresh.contains("role=code `/plan` reviewer"),
             "{guarded_fresh}"

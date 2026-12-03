@@ -39,18 +39,16 @@ use crate::boot_hold::{
 };
 use crate::computer_use::ComputerUseManager;
 use crate::config::{Config, HostMode};
+use crate::hill_climb_runs::{HillClimbContext, try_handle_hill_climb_runs};
 use crate::http1::{
     BoxBody, ChunkSizeTracker, ChunkSizeWatch, HEADER_READ_TIMEOUT, MAX_HEADER_BYTES, MAX_HEADERS,
     PreResponse1xx, boxed_response, drain_early_body, drain_early_body_bytes, drain_get_head_body,
     empty_boxed_response, empty_status_response, has_unsupported_transfer_encoding,
     is_valid_http_host, parse_content_length_header, payload_too_large_response, read_bounded_body,
 };
-use crate::hill_climb_runs::{HillClimbContext, try_handle_hill_climb_runs};
 use crate::lock::DeskServerLock;
 use crate::model_discovery::{ModelDiscoveryCache, ProvidersUpdatedNotifier};
-use crate::oncall_repro::{
-    OncallReproContext, is_oncall_repro_disabled, try_handle_oncall_repro,
-};
+use crate::oncall_repro::{OncallReproContext, is_oncall_repro_disabled, try_handle_oncall_repro};
 use crate::proxy::{
     ForwardOutcome, ProxyForwardOpts, UpstreamTarget, WsTunnel, WsUpgradeOpts,
     forward_request_outcome, forward_websocket_upgrade, is_websocket_upgrade, not_found_response,
@@ -227,10 +225,10 @@ impl ServerState {
                 if config.legacy_upstream.is_none() {
                     let _ = opened.reconcile_orphaned_bot_messages_on_boot()?;
                     if config.host_mode == HostMode::Normal
-                        && let Err(err) = crate::routes_batch3::bots_platform::backfill_default_bot_skills_on_boot(
-                            &opened,
-                            dir,
-                        )
+                        && let Err(err) =
+                            crate::routes_batch3::bots_platform::backfill_default_bot_skills_on_boot(
+                                &opened, dir,
+                            )
                     {
                         eprintln!("Default bot skill backfill warning: {err}");
                     }
@@ -240,16 +238,17 @@ impl ServerState {
             None => (None, None),
         };
         if let Some(ref cred) = publish_credential {
-            let validation = (|| -> Result<(), crate::publish_credential::PublishCredentialError> {
-                let mut runtime_roots = Vec::new();
-                if let Some(ref opened_db) = db {
-                    runtime_roots.extend(collect_db_forbidden_roots(opened_db)?);
-                }
-                if let Some(ref dir) = data_dir {
-                    runtime_roots.extend(collect_projection_forbidden_roots(dir)?);
-                }
-                cred.assert_paths_allowed(&runtime_roots)
-            })();
+            let validation =
+                (|| -> Result<(), crate::publish_credential::PublishCredentialError> {
+                    let mut runtime_roots = Vec::new();
+                    if let Some(ref opened_db) = db {
+                        runtime_roots.extend(collect_db_forbidden_roots(opened_db)?);
+                    }
+                    if let Some(ref dir) = data_dir {
+                        runtime_roots.extend(collect_projection_forbidden_roots(dir)?);
+                    }
+                    cred.assert_paths_allowed(&runtime_roots)
+                })();
             if let Err(err) = validation {
                 if let Some(ref opened_db) = db {
                     let _ = opened_db.close();
@@ -356,11 +355,11 @@ impl ServerState {
                 tokio::spawn(async move {
                     let fetch_accounts = || async {
                         match &warmup_db {
-                            Some(db_arc) => crate::routes_batch1::run_db(db_arc, |d| {
-                                d.list_provider_accounts()
-                            })
-                            .await
-                            .unwrap_or_default(),
+                            Some(db_arc) => {
+                                crate::routes_batch1::run_db(db_arc, |d| d.list_provider_accounts())
+                                    .await
+                                    .unwrap_or_default()
+                            }
                             None => Vec::new(),
                         }
                     };
@@ -695,7 +694,10 @@ impl RunningServer {
 
     /// Overrides reported free disk bytes on the server `DiskGuard` for isolated storage tests.
     pub fn set_test_disk_free_bytes(&self, bytes: Option<u64>) {
-        self.state.batch3_state.disk_guard.set_override_free_bytes(bytes);
+        self.state
+            .batch3_state
+            .disk_guard
+            .set_override_free_bytes(bytes);
     }
 
     pub async fn set_test_qa_browser_bin(&self, bin: PathBuf) {
@@ -1123,8 +1125,7 @@ pub fn dispatch_accepted_stream_with_mode<S: AsyncRead + AsyncWrite + Unpin + Se
     let conn_state = Arc::clone(state);
     join_set.spawn(async move {
         let _permit = permit;
-        handle_connection_with_mode(stream, peer_ip, conn_state, conn_shutdown, ingress_mode)
-            .await;
+        handle_connection_with_mode(stream, peer_ip, conn_state, conn_shutdown, ingress_mode).await;
     });
 }
 
@@ -2707,9 +2708,7 @@ async fn dispatch_authenticated(
         ));
     }
 
-    if !proxy_only
-        && let Some(data_dir) = state.data_dir.as_ref()
-    {
+    if !proxy_only && let Some(data_dir) = state.data_dir.as_ref() {
         if let Some(resp) = try_handle_hill_climb_runs(
             &parts.method,
             &decoded_path,

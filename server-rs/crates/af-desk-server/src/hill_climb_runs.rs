@@ -312,12 +312,20 @@ fn parse_hill_climb_run_value(path: &Path, val: &Value) -> Option<HillClimbRunSu
     let max_rounds = obj
         .get("maxRounds")
         .and_then(Value::as_u64)
-        .map(|v| u32::try_from(v).unwrap_or(u32::MAX).clamp(1, MAX_HILL_ROUNDS_CAP))
+        .map(|v| {
+            u32::try_from(v)
+                .unwrap_or(u32::MAX)
+                .clamp(1, MAX_HILL_ROUNDS_CAP)
+        })
         .unwrap_or(MAX_HILL_ROUNDS_CAP);
     let rounds_executed = obj
         .get("roundsExecuted")
         .and_then(Value::as_u64)
-        .map(|v| u32::try_from(v).unwrap_or(u32::MAX).min(MAX_HILL_ROUNDS_CAP))
+        .map(|v| {
+            u32::try_from(v)
+                .unwrap_or(u32::MAX)
+                .min(MAX_HILL_ROUNDS_CAP)
+        })
         .unwrap_or(0);
     let cumulative_rounds_used = obj
         .get("cumulativeRoundsUsed")

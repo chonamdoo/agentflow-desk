@@ -27,7 +27,9 @@ struct MockHealthStudioState {
 }
 
 async fn spawn_mock_server(state: Arc<Mutex<MockHealthStudioState>>) -> String {
-    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind loopback");
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind loopback");
     let addr = listener.local_addr().expect("local addr");
     let url = format!("http://127.0.0.1:{}", addr.port());
 
@@ -359,7 +361,10 @@ async fn health_studio_client_roundtrips_all_five_endpoints_and_clamps_window_da
         ReproApprovalStatusDto::ApprovedForSandbox
     );
 
-    let hill = client.get_hill_climb_runs(999).await.expect("hill climb runs");
+    let hill = client
+        .get_hill_climb_runs(999)
+        .await
+        .expect("hill climb runs");
     assert_eq!(hill.hard_max_rounds_cap, 3);
     assert_eq!(hill.runs[0].paid_llm_calls, 0);
     assert!(hill.runs[0].requires_owner_approval_to_swap_pin);

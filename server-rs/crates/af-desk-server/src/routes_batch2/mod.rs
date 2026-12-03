@@ -297,12 +297,16 @@ impl Batch2State {
 
         let trimmed_code = input.code.trim();
         if !trimmed_code.starts_with("afp_") || trimmed_code.len() <= 4 {
-            return Err(PairExchangeTxError::Exchange(PairExchangeError::InvalidCode));
+            return Err(PairExchangeTxError::Exchange(
+                PairExchangeError::InvalidCode,
+            ));
         }
         if let Some(ref req_scope) = input.requested_scope
             && !is_valid_pair_scope(req_scope)
         {
-            return Err(PairExchangeTxError::Exchange(PairExchangeError::ScopeDenied));
+            return Err(PairExchangeTxError::Exchange(
+                PairExchangeError::ScopeDenied,
+            ));
         }
         let candidate_digest = sha256_digest(trimmed_code.as_bytes());
         let now = Instant::now();
@@ -316,7 +320,9 @@ impl Batch2State {
             allowed_platforms,
         ) = {
             let Ok(mut map) = self.pair_codes.lock() else {
-                return Err(PairExchangeTxError::Exchange(PairExchangeError::InvalidCode));
+                return Err(PairExchangeTxError::Exchange(
+                    PairExchangeError::InvalidCode,
+                ));
             };
             map.retain(|_, g| g.expires_at > now);
             let matched_key = map
@@ -324,20 +330,28 @@ impl Batch2State {
                 .find(|(_, g)| bool::from(g.code_digest.ct_eq(&candidate_digest)))
                 .map(|(k, _)| k.clone());
             let Some(key) = matched_key else {
-                return Err(PairExchangeTxError::Exchange(PairExchangeError::InvalidCode));
+                return Err(PairExchangeTxError::Exchange(
+                    PairExchangeError::InvalidCode,
+                ));
             };
             let Some(grant) = map.get(&key) else {
-                return Err(PairExchangeTxError::Exchange(PairExchangeError::InvalidCode));
+                return Err(PairExchangeTxError::Exchange(
+                    PairExchangeError::InvalidCode,
+                ));
             };
             if let Some(ref env) = input.env
                 && env != &grant.environment_id
             {
-                return Err(PairExchangeTxError::Exchange(PairExchangeError::InvalidCode));
+                return Err(PairExchangeTxError::Exchange(
+                    PairExchangeError::InvalidCode,
+                ));
             }
             if let Some(ref host) = input.host
                 && !hosts_match(&grant.bound_host, host)
             {
-                return Err(PairExchangeTxError::Exchange(PairExchangeError::InvalidCode));
+                return Err(PairExchangeTxError::Exchange(
+                    PairExchangeError::InvalidCode,
+                ));
             }
             let effective_scope = match input.requested_scope {
                 Some(ref req_scope) => {
@@ -420,9 +434,7 @@ impl Batch2State {
         let expires_instant =
             now + Duration::from_secs((MOBILE_SESSION_DAYS as u64) * 24 * 60 * 60);
 
-        let bounded_biometric_key = input
-            .biometric_public_key
-            .filter(|k| k.len() <= 4096);
+        let bounded_biometric_key = input.biometric_public_key.filter(|k| k.len() <= 4096);
         let mut device_record = json!({
             "id": session_id,
             "tokenHash": token_hash_hex,
@@ -763,7 +775,10 @@ pub fn normalize_pair_scope(scope: &str) -> &'static str {
 
 pub fn is_loopback_bound_host(host: &str) -> bool {
     let (hostname, _) = split_authority(host);
-    matches!(hostname.as_str(), "127.0.0.1" | "[::1]" | "::1" | "localhost")
+    matches!(
+        hostname.as_str(),
+        "127.0.0.1" | "[::1]" | "::1" | "localhost"
+    )
 }
 
 pub fn hosts_match(bound_host: &str, request_host: &str) -> bool {
@@ -1017,11 +1032,26 @@ mod tests {
 
     #[test]
     fn normalize_pair_host_drops_default_ports_only() {
-        assert_eq!(normalize_pair_host("http://127.0.0.1:80/"), "http://127.0.0.1");
-        assert_eq!(normalize_pair_host("http://127.0.0.1:4327"), "http://127.0.0.1:4327");
-        assert_eq!(normalize_pair_host("https://Desk.example:443"), "https://desk.example");
-        assert_eq!(normalize_pair_host("https://desk.example:80"), "https://desk.example:80");
-        assert_eq!(normalize_pair_host("http://[::1]:4327/"), "http://[::1]:4327");
+        assert_eq!(
+            normalize_pair_host("http://127.0.0.1:80/"),
+            "http://127.0.0.1"
+        );
+        assert_eq!(
+            normalize_pair_host("http://127.0.0.1:4327"),
+            "http://127.0.0.1:4327"
+        );
+        assert_eq!(
+            normalize_pair_host("https://Desk.example:443"),
+            "https://desk.example"
+        );
+        assert_eq!(
+            normalize_pair_host("https://desk.example:80"),
+            "https://desk.example:80"
+        );
+        assert_eq!(
+            normalize_pair_host("http://[::1]:4327/"),
+            "http://[::1]:4327"
+        );
     }
 
     #[test]

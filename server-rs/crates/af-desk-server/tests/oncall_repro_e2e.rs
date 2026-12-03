@@ -203,7 +203,11 @@ async fn oncall_repro_plan_handles_korean_utf8_redacts_secrets_and_gates_owner_a
         Some(&incident_body),
     )
     .await;
-    assert_eq!(st_create, StatusCode::CREATED, "create failed: {raw_create}");
+    assert_eq!(
+        st_create,
+        StatusCode::CREATED,
+        "create failed: {raw_create}"
+    );
     assert!(!raw_create.contains(api_key_canary));
     assert!(!raw_create.contains(bearer_canary));
     assert!(!raw_create.contains(url_secret_canary));
@@ -458,14 +462,8 @@ async fn oncall_repro_rejects_invalid_inputs_ssrf_json_leak_methods_and_scopes()
     assert_eq!(st_method, StatusCode::METHOD_NOT_ALLOWED);
     assert_eq!(method_body["error"]["code"], "method_not_allowed");
 
-    let (st_prefix, _, _) = send_request_raw(
-        port,
-        "GET",
-        "/api/oncallrepro-runs",
-        Some(TEST_TOKEN),
-        None,
-    )
-    .await;
+    let (st_prefix, _, _) =
+        send_request_raw(port, "GET", "/api/oncallrepro-runs", Some(TEST_TOKEN), None).await;
     assert_eq!(st_prefix, StatusCode::NOT_FOUND);
 
     let repo_path = root.join("repo");

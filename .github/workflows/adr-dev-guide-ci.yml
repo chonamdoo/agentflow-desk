@@ -53,7 +53,7 @@ jobs:
           pnpm install --frozen-lockfile
           pnpm --filter @codeden/providers build
 
-      - name: Run 8-stage ADR Development Guide CI gate
+      - name: Run 10-stage ADR Development Guide CI gate
         env:
           CI: "true"
           BASE_REF: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}
@@ -61,4 +61,8 @@ jobs:
           if [ -z "${BASE_REF:-}" ] || [ "$BASE_REF" = "0000000000000000000000000000000000000000" ]; then
             BASE_REF="origin/main"
           fi
-          bash tools/check-adr-ci.sh --base "$BASE_REF"
+          if [ "${{ github.event_name }}" = "push" ] && [ "${{ github.ref }}" = "refs/heads/main" ]; then
+            bash tools/check-adr-ci.sh --base "$BASE_REF" --allow-policy-update
+          else
+            bash tools/check-adr-ci.sh --base "$BASE_REF"
+          fi

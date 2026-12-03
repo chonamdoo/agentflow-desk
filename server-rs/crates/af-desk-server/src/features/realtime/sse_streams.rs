@@ -27,7 +27,11 @@ pub struct AgUiCursor {
 
 /// Encodes a dual-namespace AG-UI SSE cursor (`r:<run_rowid>,g:<global_seq>`).
 pub fn format_ag_ui_cursor(cursor: AgUiCursor) -> String {
-    format!("r:{},g:{}", cursor.run_rowid.max(0), cursor.global_seq.max(0))
+    format!(
+        "r:{},g:{}",
+        cursor.run_rowid.max(0),
+        cursor.global_seq.max(0)
+    )
 }
 
 /// Encodes a global-namespace SSE cursor (`g:<global_seq>`).
@@ -235,13 +239,9 @@ async fn drain_ag_ui_run_events(
                 "payload": ev.payload,
                 "at": ev.at
             });
-            tx.send(format_sse_event(
-                Some(&id_str),
-                Some(&ev.event_type),
-                &data,
-            ))
-            .await
-            .map_err(|_| ())?;
+            tx.send(format_sse_event(Some(&id_str), Some(&ev.event_type), &data))
+                .await
+                .map_err(|_| ())?;
             cursor.run_rowid = ev.rowid;
         }
         if page_len < EVENT_DRAIN_PAGE_SIZE {
@@ -580,11 +580,10 @@ pub async fn handle_computer_stream(
     let mut db_rx = ctx.realtime.db_notify_tx.subscribe();
     let mut computer_rx = ctx.computer_use.subscribe_updates();
 
-    let (global_head, global_estop) = run_db(ctx.db, |db| {
-        Ok((db.head_seq()?, db.is_estop_active()?))
-    })
-    .await
-    .unwrap_or((0, true));
+    let (global_head, global_estop) =
+        run_db(ctx.db, |db| Ok((db.head_seq()?, db.is_estop_active()?)))
+            .await
+            .unwrap_or((0, true));
 
     let bot_state = bot
         .get("state")
@@ -644,16 +643,9 @@ pub async fn handle_computer_stream(
         }
 
         let current_head = run_db(&db, |d| d.head_seq()).await.unwrap_or(global_seq);
-        if drain_computer_global_events(
-            &tx,
-            &db,
-            &target_bot,
-            &mut global_seq,
-            current_head,
-            false,
-        )
-        .await
-        .is_err()
+        if drain_computer_global_events(&tx, &db, &target_bot, &mut global_seq, current_head, false)
+            .await
+            .is_err()
         {
             return;
         }
@@ -848,12 +840,18 @@ mod tests {
             global_seq: 900,
         });
         assert_eq!(encoded, "r:12,g:900");
-        assert_eq!(parse_namespaced_cursor(&encoded), Some((Some(12), Some(900))));
+        assert_eq!(
+            parse_namespaced_cursor(&encoded),
+            Some((Some(12), Some(900)))
+        );
 
         assert_eq!(parse_namespaced_cursor("500"), Some((None, Some(500))));
         assert_eq!(parse_namespaced_cursor("r:7"), Some((Some(7), None)));
         assert_eq!(parse_namespaced_cursor("run:9"), Some((Some(9), None)));
-        assert_eq!(parse_namespaced_cursor(&format_global_cursor(42)), Some((None, Some(42))));
+        assert_eq!(
+            parse_namespaced_cursor(&format_global_cursor(42)),
+            Some((None, Some(42)))
+        );
         assert_eq!(parse_namespaced_cursor("   "), None);
         assert_eq!(parse_namespaced_cursor("invalid"), None);
     }

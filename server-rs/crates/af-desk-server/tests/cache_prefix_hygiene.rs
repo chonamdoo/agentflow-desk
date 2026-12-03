@@ -34,7 +34,11 @@ fn cli_flag_value<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
         .map(|w| w[1].as_str())
 }
 
-fn claude_launch_args(prompt: &str, instructions: &TurnInstructions, resume: Option<&str>) -> Vec<String> {
+fn claude_launch_args(
+    prompt: &str,
+    instructions: &TurnInstructions,
+    resume: Option<&str>,
+) -> Vec<String> {
     let env = AccountRuntimeEnv::default();
     let transport = ClaudeAdapter.launch(&TurnRequest {
         prompt,
@@ -140,8 +144,14 @@ fn room_role_prompt_is_byte_identical_across_consecutive_hops_and_budget_lives_a
 
     let user1 = cli_flag_value(&args_hop1, "-p").expect("user1");
     let user2 = cli_flag_value(&args_hop2, "-p").expect("user2");
-    assert!(user1.ends_with("[Room Turn Budget]\nremaining hops: 5"), "{user1}");
-    assert!(user2.ends_with("[Room Turn Budget]\nremaining hops: 4"), "{user2}");
+    assert!(
+        user1.ends_with("[Room Turn Budget]\nremaining hops: 5"),
+        "{user1}"
+    );
+    assert!(
+        user2.ends_with("[Room Turn Budget]\nremaining hops: 4"),
+        "{user2}"
+    );
 }
 
 #[tokio::test]
@@ -151,8 +161,11 @@ async fn resumed_claude_session_keeps_append_system_prompt_byte_identical_when_t
     let workspace = root.join("workspace");
     fs::create_dir_all(&data_dir).expect("data dir");
     fs::create_dir_all(workspace.join("app/src/main")).expect("workspace dir");
-    fs::write(workspace.join("build.gradle.kts"), "plugins { id(\"com.android.application\") }\n")
-        .expect("gradle");
+    fs::write(
+        workspace.join("build.gradle.kts"),
+        "plugins { id(\"com.android.application\") }\n",
+    )
+    .expect("gradle");
     fs::write(workspace.join("app/src/main/Main.kt"), "fun main() {}\n").expect("kotlin");
 
     let db = Arc::new(DeskDb::open_in_memory(Some(&migrations_dir())).expect("db"));
@@ -203,7 +216,9 @@ async fn resumed_claude_session_keeps_append_system_prompt_byte_identical_when_t
         turn1.effective_prompt
     );
     assert!(
-        turn1.effective_prompt.contains(&current_utc_date_instruction()),
+        turn1
+            .effective_prompt
+            .contains(&current_utc_date_instruction()),
         "{}",
         turn1.effective_prompt
     );

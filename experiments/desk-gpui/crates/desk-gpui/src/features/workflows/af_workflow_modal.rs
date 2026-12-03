@@ -24,14 +24,13 @@ use crate::theme::{
 use super::af_workflow_codec::{
     ACTIVE_RUN_IMMUTABILITY_NOTICE_KO, AfStageKind, AfStepModelOverride, AfV2GraphDraft,
     AfWorkflowModelDefault, BUILTIN_APPROVAL_LOCK_NOTICE_KO, EffectiveStepModel,
-    MODEL_PRIORITY_SUMMARY_KO, RoundsMaxValue, YAML_INVALID_FORM_LOCK_KO,
-    af_provider_display_name, af_provider_scope_hint_ko, available_af_efforts_for_model,
-    builtin_flow_label_ko, clamp_af_effort_for_model, clone_template_yaml_with_id,
-    fallback_builtin_template_yaml, format_finding_diagnostic_line, format_finding_summary_ko,
-    format_route_key_ko, format_route_target_ko, lookup_workflow_default,
-    normalize_af_provider_id, normalize_workflow_default_key, parse_v2_composition_yaml,
-    resolve_af_models_for_provider, resolve_effective_step_model_with_registry,
-    serialize_v2_composition_yaml,
+    MODEL_PRIORITY_SUMMARY_KO, RoundsMaxValue, YAML_INVALID_FORM_LOCK_KO, af_provider_display_name,
+    af_provider_scope_hint_ko, available_af_efforts_for_model, builtin_flow_label_ko,
+    clamp_af_effort_for_model, clone_template_yaml_with_id, fallback_builtin_template_yaml,
+    format_finding_diagnostic_line, format_finding_summary_ko, format_route_key_ko,
+    format_route_target_ko, lookup_workflow_default, normalize_af_provider_id,
+    normalize_workflow_default_key, parse_v2_composition_yaml, resolve_af_models_for_provider,
+    resolve_effective_step_model_with_registry, serialize_v2_composition_yaml,
 };
 
 const YAML_GUTTER_WIDTH_PX: f32 = 40.0;
@@ -89,7 +88,8 @@ pub struct AfWorkflowModalCallbacks {
     pub on_save: Arc<dyn Fn(AfWorkflowSave, AfSaveCompositionRequest) + Send + Sync>,
     pub on_delete: Arc<dyn Fn(String, String) + Send + Sync>,
     pub on_install_kit: Arc<dyn Fn(String) + Send + Sync>,
-    pub on_save_model_default: Arc<dyn Fn(u64, String, Option<AfWorkflowModelDefault>) + Send + Sync>,
+    pub on_save_model_default:
+        Arc<dyn Fn(u64, String, Option<AfWorkflowModelDefault>) + Send + Sync>,
     pub on_apply_all_model_defaults:
         Arc<dyn Fn(u64, Vec<String>, Option<AfWorkflowModelDefault>) + Send + Sync>,
     pub on_close: Arc<dyn Fn() + Send + Sync>,
@@ -587,7 +587,9 @@ impl AfWorkflowModalState {
                     .to_string(),
             );
         }
-        let norm = self.draft_model_default().normalized_with_registry(&self.registry);
+        let norm = self
+            .draft_model_default()
+            .normalized_with_registry(&self.registry);
         if norm.is_empty() {
             Ok((key, None))
         } else {
@@ -732,9 +734,17 @@ impl AfWorkflowModalState {
             return;
         }
         if let Some(id) = &self.selected_id
-            && let Some(item) = self.customs.iter().chain(&self.builtins).find(|item| &item.id == id)
+            && let Some(item) = self
+                .customs
+                .iter()
+                .chain(&self.builtins)
+                .find(|item| &item.id == id)
         {
-            if load_editor || (!self.editor_modified && !self.model_default_dirty && item.sha256 != self.expected_sha256) {
+            if load_editor
+                || (!self.editor_modified
+                    && !self.model_default_dirty
+                    && item.sha256 != self.expected_sha256)
+            {
                 self.load_composition_item(&item.clone());
             }
             return;
@@ -765,7 +775,8 @@ impl AfWorkflowModalState {
         self.selected_is_new_draft = false;
         self.expected_sha256 = item.sha256.clone();
         self.custom_id_composer.clear();
-        self.custom_id_composer.replace_text_in_range(None, &item.id);
+        self.custom_id_composer
+            .replace_text_in_range(None, &item.id);
         let raw_yaml = item
             .yaml
             .clone()
@@ -804,22 +815,21 @@ impl AfWorkflowModalState {
     pub fn clone_builtin_template(&mut self, builtin_id: &str) {
         self.leave_save_target();
         self.loading = false;
-        let inherited_model = if self.selected_is_builtin
-            && self.selected_id.as_deref() == Some(builtin_id)
-        {
-            Some(
-                AfWorkflowModelDefault {
-                    provider: self.model_default_provider.clone(),
-                    model: self.model_default_model.clone(),
-                    effort: self.model_default_effort.clone(),
-                    steps: self.model_default_steps.clone(),
-                }
-                .normalized_with_registry(&self.registry),
-            )
-            .filter(|d| !d.is_empty())
-        } else {
-            lookup_workflow_default(&self.workflow_defaults, builtin_id).cloned()
-        };
+        let inherited_model =
+            if self.selected_is_builtin && self.selected_id.as_deref() == Some(builtin_id) {
+                Some(
+                    AfWorkflowModelDefault {
+                        provider: self.model_default_provider.clone(),
+                        model: self.model_default_model.clone(),
+                        effort: self.model_default_effort.clone(),
+                        steps: self.model_default_steps.clone(),
+                    }
+                    .normalized_with_registry(&self.registry),
+                )
+                .filter(|d| !d.is_empty())
+            } else {
+                lookup_workflow_default(&self.workflow_defaults, builtin_id).cloned()
+            };
         let base_yaml = self
             .builtins
             .iter()
@@ -1194,8 +1204,8 @@ impl AfWorkflowModalState {
             } else if !matches!(new_kind, AfStageKind::AgentStep) {
                 node.prompt_ref = None;
             }
-            node.scope =
-                matches!(new_kind, AfStageKind::Verify | AfStageKind::Review).then(|| "run".to_string());
+            node.scope = matches!(new_kind, AfStageKind::Verify | AfStageKind::Review)
+                .then(|| "run".to_string());
             node.min_approvals = matches!(new_kind, AfStageKind::Review).then_some(2);
             node.disposition = matches!(new_kind, AfStageKind::Done).then(|| "pr".to_string());
             graph.ensure_default_routes_for(&node_id, &new_kind);
@@ -1263,13 +1273,14 @@ impl AfWorkflowModalState {
 
     pub fn begin_save(&mut self) -> Result<(AfWorkflowSave, AfSaveCompositionRequest), String> {
         if self.selected_is_builtin {
-            return Err("내장 흐름은 읽기 전용입니다. 먼저 복제해 새 이름으로 저장해 주세요.".to_string());
+            return Err(
+                "내장 흐름은 읽기 전용입니다. 먼저 복제해 새 이름으로 저장해 주세요.".to_string(),
+            );
         }
         self.custom_id_composer.unmark_text();
         let raw_id = self.custom_id_composer.text().trim().to_string();
         let clean_id = validate_composition_id(&raw_id).map_err(|_| {
-            "흐름 이름은 영문 소문자·숫자·하이픈만 사용할 수 있습니다 (예: two-phase)."
-                .to_string()
+            "흐름 이름은 영문 소문자·숫자·하이픈만 사용할 수 있습니다 (예: two-phase).".to_string()
         })?;
         if matches!(
             clean_id.as_str(),
@@ -1281,7 +1292,10 @@ impl AfWorkflowModalState {
                 | "parallel"
                 | "orchestrate"
         ) {
-            return Err("내장 흐름과 같은 이름은 사용할 수 없습니다. 다른 이름을 입력해 주세요.".to_string());
+            return Err(
+                "내장 흐름과 같은 이름은 사용할 수 없습니다. 다른 이름을 입력해 주세요."
+                    .to_string(),
+            );
         }
         let yaml = self.current_yaml_for_io();
         if yaml.trim().is_empty() {
@@ -1338,8 +1352,9 @@ impl AfWorkflowModalState {
             }
             Err(err) => {
                 self.status_notice_ko = None;
-                self.error_notice_ko =
-                    Some("작업 흐름 검사를 실행하지 못했습니다. 잠시 후 다시 시도해 주세요.".to_string());
+                self.error_notice_ko = Some(
+                    "작업 흐름 검사를 실행하지 못했습니다. 잠시 후 다시 시도해 주세요.".to_string(),
+                );
                 self.raw_diagnostic_detail = Some(err);
             }
         }
@@ -1352,7 +1367,8 @@ impl AfWorkflowModalState {
         result: Result<desk_protocol::AfSaveCompositionOutcome, String>,
         default_error: Option<String>,
     ) -> bool {
-        if self.connection != save.connection || self.project_id != project_id
+        if self.connection != save.connection
+            || self.project_id != project_id
             || self.pending_save != Some(save.sequence)
         {
             return false;
@@ -1397,11 +1413,13 @@ impl AfWorkflowModalState {
                         "'{}' 흐름을 저장했지만 검사 오류가 남아 있습니다.",
                         saved.id
                     ));
-                    self.error_notice_ko = saved.check.errors.first().map(format_finding_summary_ko);
+                    self.error_notice_ko =
+                        saved.check.errors.first().map(format_finding_summary_ko);
                 }
                 self.check_result = Some(saved.check);
                 if let Some(error) = default_error {
-                    self.error_notice_ko = Some("흐름은 저장했지만 기본 모델을 저장하지 못했습니다.".into());
+                    self.error_notice_ko =
+                        Some("흐름은 저장했지만 기본 모델을 저장하지 못했습니다.".into());
                     self.raw_diagnostic_detail = Some(error);
                 }
                 true
@@ -1426,8 +1444,10 @@ impl AfWorkflowModalState {
             Err(err) => {
                 self.editor_modified = true;
                 self.status_notice_ko = None;
-                self.error_notice_ko =
-                    Some("작업 흐름을 저장하지 못했습니다. 아래 문제 해결 정보를 확인해 주세요.".to_string());
+                self.error_notice_ko = Some(
+                    "작업 흐름을 저장하지 못했습니다. 아래 문제 해결 정보를 확인해 주세요."
+                        .to_string(),
+                );
                 self.raw_diagnostic_detail = Some(err);
                 false
             }
@@ -1560,7 +1580,9 @@ impl AfWorkflowModal {
             let rel_x = (ev.position.x - text_left).max(px(0.0));
             line.shaped.closest_index_for_x(rel_x).min(line.clean_len)
         };
-        self.state.yaml_composer.set_cursor_utf8(line.byte_start + col);
+        self.state
+            .yaml_composer
+            .set_cursor_utf8(line.byte_start + col);
         cx.notify();
     }
 
@@ -1618,7 +1640,11 @@ impl AfWorkflowModal {
             Ok((key, value)) => {
                 self.state.model_default_in_flight =
                     self.state.model_default_in_flight.saturating_add(1);
-                (self.callbacks.on_save_model_default)(self.state.connection, key.clone(), value.clone());
+                (self.callbacks.on_save_model_default)(
+                    self.state.connection,
+                    key.clone(),
+                    value.clone(),
+                );
                 self.state.apply_model_default_saved_locally(&key, value);
                 cx.notify();
             }
@@ -1633,8 +1659,7 @@ impl AfWorkflowModal {
         let Some(key) = self.state.selected_flow_default_key() else {
             return;
         };
-        self.state.model_default_in_flight =
-            self.state.model_default_in_flight.saturating_add(1);
+        self.state.model_default_in_flight = self.state.model_default_in_flight.saturating_add(1);
         (self.callbacks.on_save_model_default)(self.state.connection, key.clone(), None);
         self.state.apply_model_default_saved_locally(&key, None);
         cx.notify();
@@ -1642,9 +1667,12 @@ impl AfWorkflowModal {
 
     fn trigger_apply_all_model_defaults(&mut self, cx: &mut Context<Self>) {
         let (keys, value) = self.state.build_apply_all_model_defaults_payload();
-        self.state.model_default_in_flight =
-            self.state.model_default_in_flight.saturating_add(1);
-        (self.callbacks.on_apply_all_model_defaults)(self.state.connection, keys.clone(), value.clone());
+        self.state.model_default_in_flight = self.state.model_default_in_flight.saturating_add(1);
+        (self.callbacks.on_apply_all_model_defaults)(
+            self.state.connection,
+            keys.clone(),
+            value.clone(),
+        );
         self.state
             .apply_model_defaults_saved_all_locally(&keys, value);
         cx.notify();
@@ -1753,12 +1781,7 @@ impl AfWorkflowModal {
         }
     }
 
-    fn on_paste(
-        &mut self,
-        _: &AfWorkflowModalPaste,
-        _window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn on_paste(&mut self, _: &AfWorkflowModalPaste, _window: &mut Window, cx: &mut Context<Self>) {
         if self.state.selected_is_builtin {
             return;
         }
@@ -2174,7 +2197,8 @@ impl gpui::Element for AfYamlEditorHook {
                 let x = bounds.left()
                     + px(YAML_GUTTER_WIDTH_PX + YAML_TEXT_PAD_X_PX)
                     + shaped.x_for_index(col);
-                let y = bounds.top() + px(YAML_TOP_PAD_PX) + px(line_idx as f32 * YAML_LINE_HEIGHT_PX);
+                let y =
+                    bounds.top() + px(YAML_TOP_PAD_PX) + px(line_idx as f32 * YAML_LINE_HEIGHT_PX);
                 caret_pos = Some(gpui::point(x, y));
             }
             line_metrics.push(YamlLineMetrics {
@@ -2235,7 +2259,12 @@ impl gpui::Element for AfYamlEditorHook {
         {
             let y = bounds.top() + px(YAML_TOP_PAD_PX) + px(idx as f32 * YAML_LINE_HEIGHT_PX);
             let num_x = (gutter_right - num_line.width).max(bounds.left() + px(4.0));
-            let _ = num_line.paint(gpui::point(num_x, y + px(1.0)), px(YAML_LINE_HEIGHT_PX), window, cx);
+            let _ = num_line.paint(
+                gpui::point(num_x, y + px(1.0)),
+                px(YAML_LINE_HEIGHT_PX),
+                window,
+                cx,
+            );
             let _ = line.paint(gpui::point(text_x, y), px(YAML_LINE_HEIGHT_PX), window, cx);
         }
         if self.is_active
@@ -2373,7 +2402,10 @@ fn tokenize_yaml_line(
         let start = idx;
         while idx < line.len() {
             let c = line[idx..].chars().next().unwrap_or(' ');
-            if matches!(c, ' ' | '\t' | '\r' | '{' | '}' | '[' | ']' | ',' | '\'' | '"') {
+            if matches!(
+                c,
+                ' ' | '\t' | '\r' | '{' | '}' | '[' | ']' | ',' | '\'' | '"'
+            ) {
                 break;
             }
             if c == ':' {
@@ -2607,7 +2639,10 @@ impl Render for AfWorkflowModal {
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 if !this.state.project_id.is_empty() {
                                     this.state.loading = true;
-                                    on_refresh(this.state.connection, this.state.project_id.clone());
+                                    on_refresh(
+                                        this.state.connection,
+                                        this.state.project_id.clone(),
+                                    );
                                     cx.notify();
                                 }
                             }))
@@ -2777,13 +2812,19 @@ impl Render for AfWorkflowModal {
             .flex_col()
             .gap(px(8.0));
 
-        let mut builtin_row = div().w_full().flex().flex_wrap().items_center().gap(px(6.0)).child(
-            div()
-                .text_size(px(10.5))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(rgb(palette.fg3))
-                .child("내장 흐름 (읽기 전용)"),
-        );
+        let mut builtin_row = div()
+            .w_full()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(6.0))
+            .child(
+                div()
+                    .text_size(px(10.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(palette.fg3))
+                    .child("내장 흐름 (읽기 전용)"),
+            );
         if self.state.selected_is_builtin
             && let Some(cur_builtin) = self.state.selected_id.clone()
         {
@@ -2809,15 +2850,15 @@ impl Render for AfWorkflowModal {
             );
         }
         for (idx, item) in self.state.builtins.iter().cloned().enumerate() {
-            let active =
-                self.state.selected_is_builtin && self.state.selected_id.as_deref() == Some(item.id.as_str());
-            let model_badge = lookup_workflow_default(&self.state.workflow_defaults, &item.selector)
-                .and_then(|d| {
-                    d.badge_label_with_providers_ko(
-                        &self.state.registry,
-                        &self.state.picker_providers,
-                    )
-                });
+            let active = self.state.selected_is_builtin
+                && self.state.selected_id.as_deref() == Some(item.id.as_str());
+            let model_badge = lookup_workflow_default(
+                &self.state.workflow_defaults,
+                &item.selector,
+            )
+            .and_then(|d| {
+                d.badge_label_with_providers_ko(&self.state.registry, &self.state.picker_providers)
+            });
             let label = match model_badge {
                 Some(badge) => format!("{} · {badge}", item.label),
                 None => item.label.clone(),
@@ -2828,7 +2869,11 @@ impl Render for AfWorkflowModal {
                     .px(px(8.0))
                     .py(px(3.5))
                     .rounded(px(radius::PILL))
-                    .bg(if active { rgb(palette.s3) } else { rgb(palette.s2) })
+                    .bg(if active {
+                        rgb(palette.s3)
+                    } else {
+                        rgb(palette.s2)
+                    })
                     .border_1()
                     .border_color(if active {
                         palette.active_border()
@@ -2836,7 +2881,11 @@ impl Render for AfWorkflowModal {
                         rgba(palette.line)
                     })
                     .text_size(px(11.0))
-                    .text_color(if active { rgb(palette.fg) } else { rgb(palette.fg2) })
+                    .text_color(if active {
+                        rgb(palette.fg)
+                    } else {
+                        rgb(palette.fg2)
+                    })
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.state.load_composition_item(&item);
@@ -2847,13 +2896,19 @@ impl Render for AfWorkflowModal {
         }
         selector_col = selector_col.child(builtin_row);
 
-        let mut custom_row = div().w_full().flex().flex_wrap().items_center().gap(px(6.0)).child(
-            div()
-                .text_size(px(10.5))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(rgb(palette.fg3))
-                .child("이 저장소의 흐름"),
-        );
+        let mut custom_row = div()
+            .w_full()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(6.0))
+            .child(
+                div()
+                    .text_size(px(10.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(palette.fg3))
+                    .child("이 저장소의 흐름"),
+            );
         if self.state.customs.is_empty() {
             custom_row = custom_row.child(
                 div()
@@ -2868,14 +2923,13 @@ impl Render for AfWorkflowModal {
                     && self.state.selected_id.as_deref() == Some(item.id.as_str());
                 let badge = if item.valid { "✓" } else { "!" };
                 let model_badge =
-                    lookup_workflow_default(&self.state.workflow_defaults, &item.selector).and_then(
-                        |d| {
+                    lookup_workflow_default(&self.state.workflow_defaults, &item.selector)
+                        .and_then(|d| {
                             d.badge_label_with_providers_ko(
                                 &self.state.registry,
                                 &self.state.picker_providers,
                             )
-                        },
-                    );
+                        });
                 let label = match model_badge {
                     Some(mb) => format!("{} {badge} · {mb}", item.id),
                     None => format!("{} {badge}", item.id),
@@ -2886,7 +2940,11 @@ impl Render for AfWorkflowModal {
                         .px(px(8.0))
                         .py(px(3.5))
                         .rounded(px(radius::PILL))
-                        .bg(if active { rgb(palette.s3) } else { rgb(palette.s2) })
+                        .bg(if active {
+                            rgb(palette.s3)
+                        } else {
+                            rgb(palette.s2)
+                        })
                         .border_1()
                         .border_color(if active {
                             palette.active_border()
@@ -3027,11 +3085,13 @@ impl Render for AfWorkflowModal {
                                 .rounded(px(radius::MD))
                                 .bg(rgb(palette.sunk))
                                 .border_1()
-                                .border_color(if id_active && is_focused && !self.state.selected_is_builtin {
-                                    palette.active_border()
-                                } else {
-                                    rgba(palette.line2)
-                                })
+                                .border_color(
+                                    if id_active && is_focused && !self.state.selected_is_builtin {
+                                        palette.active_border()
+                                    } else {
+                                        rgba(palette.line2)
+                                    },
+                                )
                                 .cursor_text()
                                 .on_mouse_down(
                                     MouseButton::Left,
@@ -3167,7 +3227,8 @@ impl Render for AfWorkflowModal {
         }
 
         if tab_stages_active {
-            body_col = body_col.child(self.render_stages_tab(palette, is_focused, caret_visible, cx));
+            body_col =
+                body_col.child(self.render_stages_tab(palette, is_focused, caret_visible, cx));
         } else {
             let yaml_active = self.state.active_field == AfWorkflowInputField::YamlRaw;
             let yaml_text = self.state.yaml_composer.text();
@@ -3248,7 +3309,11 @@ impl Render for AfWorkflowModal {
                             },
                         ))
                         .when(self.state.selected_is_builtin, |d| {
-                            let clone_id = self.state.selected_id.clone().unwrap_or_else(|| "core-stage1".to_string());
+                            let clone_id = self
+                                .state
+                                .selected_id
+                                .clone()
+                                .unwrap_or_else(|| "core-stage1".to_string());
                             d.child(
                                 div()
                                     .id("af-wf-yaml-clone-builtin")
@@ -3333,11 +3398,13 @@ impl Render for AfWorkflowModal {
                             .rounded(px(radius::LG))
                             .bg(rgb(palette.sunk))
                             .border_1()
-                            .border_color(if yaml_active && is_focused && !self.state.selected_is_builtin {
-                                palette.active_border()
-                            } else {
-                                rgba(palette.line2)
-                            })
+                            .border_color(
+                                if yaml_active && is_focused && !self.state.selected_is_builtin {
+                                    palette.active_border()
+                                } else {
+                                    rgba(palette.line2)
+                                },
+                            )
                             .overflow_hidden()
                             .flex()
                             .flex_col()
@@ -3434,8 +3501,9 @@ impl Render for AfWorkflowModal {
         );
 
         let can_save = !self.state.selected_is_builtin && !self.state.busy;
-        let can_delete =
-            !self.state.selected_is_builtin && !self.state.selected_is_new_draft && !self.state.busy;
+        let can_delete = !self.state.selected_is_builtin
+            && !self.state.selected_is_new_draft
+            && !self.state.busy;
 
         let footer = div()
             .flex_shrink_0()
@@ -3518,7 +3586,11 @@ impl Render for AfWorkflowModal {
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.trigger_check(cx);
                             }))
-                            .child(if self.state.busy { "처리 중…" } else { "검사" }),
+                            .child(if self.state.busy {
+                                "처리 중…"
+                            } else {
+                                "검사"
+                            }),
                     )
                     .child(
                         div()
@@ -3530,7 +3602,11 @@ impl Render for AfWorkflowModal {
                             .bg(if can_save { action_bg } else { rgb(palette.s2) })
                             .text_xs()
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(if can_save { action_fg } else { rgb(palette.fg3) })
+                            .text_color(if can_save {
+                                action_fg
+                            } else {
+                                rgb(palette.fg3)
+                            })
                             .whitespace_nowrap()
                             .when(can_save, |d| {
                                 d.cursor_pointer().on_click(cx.listener(|this, _, _, cx| {
@@ -3614,9 +3690,9 @@ fn collect_af_provider_chips(
             .collect()
     };
     if let Some(sel) = extra_selected.and_then(|s| normalize_af_provider_id(registry, s))
-        && !chips.iter().any(|(id, _)| {
-            normalize_af_provider_id(registry, id).as_deref() == Some(sel.as_str())
-        })
+        && !chips
+            .iter()
+            .any(|(id, _)| normalize_af_provider_id(registry, id).as_deref() == Some(sel.as_str()))
     {
         let label = af_provider_display_name(registry, &sel, providers);
         chips.push((sel, label));
@@ -3768,7 +3844,11 @@ impl AfWorkflowModal {
                     .px(px(8.0))
                     .py(px(3.5))
                     .rounded(px(radius::SM))
-                    .bg(if active { rgb(palette.s3) } else { rgb(palette.sunk) })
+                    .bg(if active {
+                        rgb(palette.s3)
+                    } else {
+                        rgb(palette.sunk)
+                    })
                     .border_1()
                     .border_color(if active {
                         palette.active_border()
@@ -3776,7 +3856,11 @@ impl AfWorkflowModal {
                         rgba(palette.line)
                     })
                     .text_size(px(10.5))
-                    .text_color(if active { rgb(palette.fg) } else { rgb(palette.fg2) })
+                    .text_color(if active {
+                        rgb(palette.fg)
+                    } else {
+                        rgb(palette.fg2)
+                    })
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.state
@@ -3865,7 +3949,11 @@ impl AfWorkflowModal {
                         .px(px(8.0))
                         .py(px(3.5))
                         .rounded(px(radius::SM))
-                        .bg(if active { rgb(palette.s3) } else { rgb(palette.sunk) })
+                        .bg(if active {
+                            rgb(palette.s3)
+                        } else {
+                            rgb(palette.sunk)
+                        })
                         .border_1()
                         .border_color(if active {
                             palette.active_border()
@@ -3873,7 +3961,11 @@ impl AfWorkflowModal {
                             rgba(palette.line)
                         })
                         .text_size(px(10.5))
-                        .text_color(if active { rgb(palette.fg) } else { rgb(palette.fg2) })
+                        .text_color(if active {
+                            rgb(palette.fg)
+                        } else {
+                            rgb(palette.fg2)
+                        })
                         .cursor_pointer()
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.state
@@ -3899,7 +3991,11 @@ impl AfWorkflowModal {
                         .px(px(8.0))
                         .py(px(3.5))
                         .rounded(px(radius::SM))
-                        .bg(if active { rgb(palette.s3) } else { rgb(palette.sunk) })
+                        .bg(if active {
+                            rgb(palette.s3)
+                        } else {
+                            rgb(palette.sunk)
+                        })
                         .border_1()
                         .border_color(if active {
                             palette.active_border()
@@ -3907,7 +4003,11 @@ impl AfWorkflowModal {
                             rgba(palette.line)
                         })
                         .text_size(px(10.5))
-                        .text_color(if active { rgb(palette.fg) } else { rgb(palette.fg2) })
+                        .text_color(if active {
+                            rgb(palette.fg)
+                        } else {
+                            rgb(palette.fg2)
+                        })
                         .cursor_pointer()
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.state
@@ -3931,10 +4031,20 @@ impl AfWorkflowModal {
         cx: &mut Context<Self>,
     ) -> gpui::Div {
         let (danger_fg, danger_bg, _) = danger_pill_colors(palette);
-        let mut container = div().w_full().flex_shrink_0().flex().flex_col().gap(px(10.0));
+        let mut container = div()
+            .w_full()
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .gap(px(10.0));
 
         if let Some(graph) = &self.state.parsed_graph {
-            let mut list = div().w_full().flex_shrink_0().flex().flex_col().gap(px(2.0));
+            let mut list = div()
+                .w_full()
+                .flex_shrink_0()
+                .flex()
+                .flex_col()
+                .gap(px(2.0));
             let node_count = graph.nodes.len();
             for (idx, node) in graph.nodes.iter().enumerate() {
                 let selected = idx == self.state.selected_stage_idx;
@@ -3956,7 +4066,11 @@ impl AfWorkflowModal {
                     .w_full()
                     .p(px(9.0))
                     .rounded(px(radius::LG))
-                    .bg(if selected { rgb(palette.s2) } else { rgb(palette.sunk) })
+                    .bg(if selected {
+                        rgb(palette.s2)
+                    } else {
+                        rgb(palette.sunk)
+                    })
                     .border_1()
                     .border_color(if selected {
                         palette.active_border()
@@ -4043,7 +4157,7 @@ impl AfWorkflowModal {
                                             StatusTone::Running,
                                         ))
                                     })
-                    .when_some(node.min_approvals, |d, min_app| {
+                                    .when_some(node.min_approvals, |d, min_app| {
                                         d.child(status_pill(
                                             palette,
                                             "✓",
@@ -4053,7 +4167,8 @@ impl AfWorkflowModal {
                                     })
                                     .child({
                                         let eff = self.state.effective_step_model(&node.id);
-                                        let saved_eff = self.state.saved_effective_step_model(&node.id);
+                                        let saved_eff =
+                                            self.state.saved_effective_step_model(&node.id);
                                         let is_unsaved_change = eff != saved_eff;
                                         let eff_badge = AfWorkflowModelDefault {
                                             provider: eff.provider,
@@ -4067,9 +4182,13 @@ impl AfWorkflowModal {
                                         );
                                         let (pill_label, pill_tone) = if is_unsaved_change {
                                             let preview = match (eff.inherited, eff_badge) {
-                                                (false, Some(label)) => format!("저장 전 · 개별 · {label}"),
+                                                (false, Some(label)) => {
+                                                    format!("저장 전 · 개별 · {label}")
+                                                }
                                                 (false, None) => "저장 전 · 개별 모델".to_string(),
-                                                (true, Some(label)) => format!("저장 전 · 기본값 · {label}"),
+                                                (true, Some(label)) => {
+                                                    format!("저장 전 · 기본값 · {label}")
+                                                }
                                                 (true, None) => "저장 전 · 기본값 따름".to_string(),
                                             };
                                             (preview, StatusTone::Needs)
@@ -4084,7 +4203,9 @@ impl AfWorkflowModal {
                                                 (true, Some(label)) => {
                                                     (format!("기본값 · {label}"), StatusTone::Done)
                                                 }
-                                                (true, None) => ("기본값 따름".to_string(), StatusTone::Idle),
+                                                (true, None) => {
+                                                    ("기본값 따름".to_string(), StatusTone::Idle)
+                                                }
                                             }
                                         };
                                         status_pill(palette, "•", pill_label, pill_tone)
@@ -4227,280 +4348,294 @@ impl AfWorkflowModal {
 
                 if !self.state.selected_is_builtin {
                     let mut kind_chips = div().w_full().flex().flex_wrap().gap(px(5.0));
-                for (kidx, kind) in AfStageKind::CUSTOM_STAGE1_ALL.iter().enumerate() {
-                    let active = sel.kind == *kind;
-                    let target_kind = kind.clone();
-                    kind_chips = kind_chips.child(
-                        div()
-                            .id(("af-stage-kind-chip", kidx))
-                            .px(px(8.0))
-                            .py(px(3.0))
-                            .rounded(px(radius::SM))
-                            .bg(if active { rgb(palette.s3) } else { rgb(palette.sunk) })
-                            .border_1()
-                            .border_color(if active {
-                                palette.active_border()
-                            } else {
-                                rgba(palette.line)
-                            })
-                            .text_size(px(10.5))
-                            .text_color(if active { rgb(palette.fg) } else { rgb(palette.fg2) })
-                            .cursor_pointer()
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.state.change_stage_kind(sel_idx, target_kind.clone());
-                                cx.notify();
-                            }))
-                            .child(kind.label_ko()),
-                    );
-                }
-                inspector = inspector.child(kind_chips);
-
-                inspector = inspector.child(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .items_center()
-                        .gap(px(8.0))
-                        .child(
+                    for (kidx, kind) in AfStageKind::CUSTOM_STAGE1_ALL.iter().enumerate() {
+                        let active = sel.kind == *kind;
+                        let target_kind = kind.clone();
+                        kind_chips = kind_chips.child(
                             div()
-                                .id("af-stage-collector-toggle")
-                                .px(px(9.0))
-                                .py(px(4.0))
+                                .id(("af-stage-kind-chip", kidx))
+                                .px(px(8.0))
+                                .py(px(3.0))
                                 .rounded(px(radius::SM))
-                                .bg(if sel.collector {
+                                .bg(if active {
                                     rgb(palette.s3)
                                 } else {
                                     rgb(palette.sunk)
                                 })
                                 .border_1()
-                                .border_color(if sel.collector {
+                                .border_color(if active {
                                     palette.active_border()
                                 } else {
                                     rgba(palette.line)
                                 })
-                                .text_size(px(11.0))
-                                .text_color(rgb(palette.fg))
+                                .text_size(px(10.5))
+                                .text_color(if active {
+                                    rgb(palette.fg)
+                                } else {
+                                    rgb(palette.fg2)
+                                })
                                 .cursor_pointer()
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.state.toggle_collector(sel_idx);
+                                    this.state.change_stage_kind(sel_idx, target_kind.clone());
                                     cx.notify();
                                 }))
-                                .child(if sel.collector {
-                                    "반복 허용: 켜짐"
-                                } else {
-                                    "반복 허용: 꺼짐"
-                                }),
-                        )
-                        .when(sel.collector, |d| {
-                            let rm_label = sel
-                                .rounds_max
-                                .as_ref()
-                                .map(RoundsMaxValue::label_ko)
-                                .unwrap_or_else(|| "최대 3회".to_string());
-                            d.child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(4.0))
-                                    .child(
-                                        div()
-                                            .text_size(px(11.0))
-                                            .text_color(rgb(palette.fg2))
-                                            .child(format!("최대 반복 횟수: {rm_label}")),
-                                    )
-                                    .child(
-                                        div()
-                                            .id("af-stage-rounds-dec")
-                                            .px(px(7.0))
-                                            .py(px(2.5))
-                                            .rounded(px(radius::SM))
-                                            .bg(rgb(palette.s3))
-                                            .text_xs()
-                                            .cursor_pointer()
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.state.adjust_rounds_max(sel_idx, -1);
-                                                cx.notify();
-                                            }))
-                                            .child("-"),
-                                    )
-                                    .child(
-                                        div()
-                                            .id("af-stage-rounds-inc")
-                                            .px(px(7.0))
-                                            .py(px(2.5))
-                                            .rounded(px(radius::SM))
-                                            .bg(rgb(palette.s3))
-                                            .text_xs()
-                                            .cursor_pointer()
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.state.adjust_rounds_max(sel_idx, 1);
-                                                cx.notify();
-                                            }))
-                                            .child("+"),
-                                    )
-                                    .child(
-                                        div()
-                                            .id("af-stage-rounds-policy")
-                                            .px(px(7.0))
-                                            .py(px(2.5))
-                                            .rounded(px(radius::SM))
-                                            .bg(rgb(palette.sunk))
-                                            .border_1()
-                                            .border_color(rgba(palette.line))
-                                            .text_size(px(10.5))
-                                            .text_color(rgb(palette.fg2))
-                                            .cursor_pointer()
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.state.set_rounds_max_policy_default(sel_idx);
-                                                cx.notify();
-                                            }))
-                                            .child("정책 기본"),
-                                    ),
-                            )
-                        })
-                        .when(sel.kind == AfStageKind::Review, |d| {
-                            let min_app = sel.min_approvals.unwrap_or(2);
-                            d.child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(4.0))
-                                    .child(
-                                        div()
-                                            .text_size(px(11.0))
-                                            .text_color(rgb(palette.fg2))
-                                            .child(format!("최소 승인 수: {min_app}명")),
-                                    )
-                                    .child(
-                                        div()
-                                            .id("af-stage-approvals-dec")
-                                            .px(px(7.0))
-                                            .py(px(2.5))
-                                            .rounded(px(radius::SM))
-                                            .bg(rgb(palette.s3))
-                                            .text_xs()
-                                            .cursor_pointer()
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.state.adjust_min_approvals(sel_idx, -1);
-                                                cx.notify();
-                                            }))
-                                            .child("-"),
-                                    )
-                                    .child(
-                                        div()
-                                            .id("af-stage-approvals-inc")
-                                            .px(px(7.0))
-                                            .py(px(2.5))
-                                            .rounded(px(radius::SM))
-                                            .bg(rgb(palette.s3))
-                                            .text_xs()
-                                            .cursor_pointer()
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.state.adjust_min_approvals(sel_idx, 1);
-                                                cx.notify();
-                                            }))
-                                            .child("+"),
-                                    ),
-                            )
-                        }),
-                );
+                                .child(kind.label_ko()),
+                        );
+                    }
+                    inspector = inspector.child(kind_chips);
 
-                if sel.kind == AfStageKind::AgentStep {
-                    let prompt_active = self.state.active_field == AfWorkflowInputField::PromptRef;
                     inspector = inspector.child(
                         div()
-                            .w_full()
-                            .min_w_0()
                             .flex()
+                            .flex_wrap()
                             .items_center()
                             .gap(px(8.0))
                             .child(
                                 div()
-                                    .flex_shrink_0()
-                                    .text_size(px(11.0))
-                                    .text_color(rgb(palette.fg3))
-                                    .whitespace_nowrap()
-                                    .child("안내 문서 경로"),
-                            )
-                            .child(
-                                div()
-                                    .id("af-stage-prompt-ref")
-                                    .flex_1()
-                                    .min_w_0()
-                                    .overflow_hidden()
-                                    .rounded(px(radius::MD))
-                                    .bg(rgb(palette.sunk))
+                                    .id("af-stage-collector-toggle")
+                                    .px(px(9.0))
+                                    .py(px(4.0))
+                                    .rounded(px(radius::SM))
+                                    .bg(if sel.collector {
+                                        rgb(palette.s3)
+                                    } else {
+                                        rgb(palette.sunk)
+                                    })
                                     .border_1()
-                                    .border_color(if prompt_active && is_focused {
+                                    .border_color(if sel.collector {
                                         palette.active_border()
                                     } else {
-                                        rgba(palette.line2)
+                                        rgba(palette.line)
                                     })
-                                    .cursor_text()
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(|this, _, window, cx| {
-                                            this.switch_field(
-                                                AfWorkflowInputField::PromptRef,
-                                                window,
-                                                cx,
-                                            );
-                                        }),
-                                    )
-                                    .child(AfSingleLineInputHook {
-                                        modal: cx.entity(),
-                                        field: AfWorkflowInputField::PromptRef,
-                                        palette,
-                                        placeholder: "예: prompts/work.md",
-                                        text: self.state.prompt_ref_composer.text().to_string(),
-                                        selected: self.state.prompt_ref_composer.selected_range(),
-                                        marked: self.state.prompt_ref_composer.marked_range(),
-                                        is_active: prompt_active,
-                                        modal_focused: caret_visible,
-                                        read_only: false,
+                                    .text_size(px(11.0))
+                                    .text_color(rgb(palette.fg))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.state.toggle_collector(sel_idx);
+                                        cx.notify();
+                                    }))
+                                    .child(if sel.collector {
+                                        "반복 허용: 켜짐"
+                                    } else {
+                                        "반복 허용: 꺼짐"
                                     }),
-                            ),
+                            )
+                            .when(sel.collector, |d| {
+                                let rm_label = sel
+                                    .rounds_max
+                                    .as_ref()
+                                    .map(RoundsMaxValue::label_ko)
+                                    .unwrap_or_else(|| "최대 3회".to_string());
+                                d.child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(4.0))
+                                        .child(
+                                            div()
+                                                .text_size(px(11.0))
+                                                .text_color(rgb(palette.fg2))
+                                                .child(format!("최대 반복 횟수: {rm_label}")),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("af-stage-rounds-dec")
+                                                .px(px(7.0))
+                                                .py(px(2.5))
+                                                .rounded(px(radius::SM))
+                                                .bg(rgb(palette.s3))
+                                                .text_xs()
+                                                .cursor_pointer()
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.state.adjust_rounds_max(sel_idx, -1);
+                                                    cx.notify();
+                                                }))
+                                                .child("-"),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("af-stage-rounds-inc")
+                                                .px(px(7.0))
+                                                .py(px(2.5))
+                                                .rounded(px(radius::SM))
+                                                .bg(rgb(palette.s3))
+                                                .text_xs()
+                                                .cursor_pointer()
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.state.adjust_rounds_max(sel_idx, 1);
+                                                    cx.notify();
+                                                }))
+                                                .child("+"),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("af-stage-rounds-policy")
+                                                .px(px(7.0))
+                                                .py(px(2.5))
+                                                .rounded(px(radius::SM))
+                                                .bg(rgb(palette.sunk))
+                                                .border_1()
+                                                .border_color(rgba(palette.line))
+                                                .text_size(px(10.5))
+                                                .text_color(rgb(palette.fg2))
+                                                .cursor_pointer()
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.state
+                                                        .set_rounds_max_policy_default(sel_idx);
+                                                    cx.notify();
+                                                }))
+                                                .child("정책 기본"),
+                                        ),
+                                )
+                            })
+                            .when(sel.kind == AfStageKind::Review, |d| {
+                                let min_app = sel.min_approvals.unwrap_or(2);
+                                d.child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(4.0))
+                                        .child(
+                                            div()
+                                                .text_size(px(11.0))
+                                                .text_color(rgb(palette.fg2))
+                                                .child(format!("최소 승인 수: {min_app}명")),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("af-stage-approvals-dec")
+                                                .px(px(7.0))
+                                                .py(px(2.5))
+                                                .rounded(px(radius::SM))
+                                                .bg(rgb(palette.s3))
+                                                .text_xs()
+                                                .cursor_pointer()
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.state.adjust_min_approvals(sel_idx, -1);
+                                                    cx.notify();
+                                                }))
+                                                .child("-"),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("af-stage-approvals-inc")
+                                                .px(px(7.0))
+                                                .py(px(2.5))
+                                                .rounded(px(radius::SM))
+                                                .bg(rgb(palette.s3))
+                                                .text_xs()
+                                                .cursor_pointer()
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.state.adjust_min_approvals(sel_idx, 1);
+                                                    cx.notify();
+                                                }))
+                                                .child("+"),
+                                        ),
+                                )
+                            }),
                     );
-                }
 
-                let specs = sel.kind.outcome_specs();
-                if !specs.is_empty() {
-                    let mut routes_box = div().w_full().flex().flex_wrap().gap(px(6.0));
-                    for (ridx, (raw_key, label_ko, is_rework)) in specs.iter().enumerate() {
-                        let current_target = graph
-                            .routes_for(&sel_id)
-                            .iter()
-                            .find(|r| r.key == *raw_key)
-                            .map(|r| format_route_target_ko(&r.target))
-                            .unwrap_or_else(|| "미지정".to_string());
-                        let from_clone = sel_id.clone();
-                        let key_clone = (*raw_key).to_string();
-                        let rework_flag = *is_rework;
-                        routes_box = routes_box.child(
+                    if sel.kind == AfStageKind::AgentStep {
+                        let prompt_active =
+                            self.state.active_field == AfWorkflowInputField::PromptRef;
+                        inspector = inspector.child(
                             div()
-                                .id(("af-stage-route-btn", ridx))
-                                .px(px(8.0))
-                                .py(px(4.0))
-                                .rounded(px(radius::SM))
-                                .bg(rgb(palette.sunk))
-                                .hover(|s| s.bg(rgb(palette.s3)))
-                                .border_1()
-                                .border_color(rgba(palette.line2))
-                                .text_size(px(11.0))
-                                .text_color(rgb(palette.fg))
-                                .cursor_pointer()
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.state.cycle_route_target(
-                                        &from_clone,
-                                        &key_clone,
-                                        rework_flag,
-                                    );
-                                    cx.notify();
-                                }))
-                                .child(format!("{label_ko}: {current_target} ↻")),
+                                .w_full()
+                                .min_w_0()
+                                .flex_1()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.0))
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .text_size(px(11.0))
+                                        .text_color(rgb(palette.fg3))
+                                        .whitespace_nowrap()
+                                        .child("안내 문서 경로"),
+                                )
+                                .child(
+                                    div()
+                                        .id("af-stage-prompt-ref")
+                                        .flex_1()
+                                        .min_w_0()
+                                        .overflow_hidden()
+                                        .rounded(px(radius::MD))
+                                        .bg(rgb(palette.sunk))
+                                        .border_1()
+                                        .border_color(if prompt_active && is_focused {
+                                            palette.active_border()
+                                        } else {
+                                            rgba(palette.line2)
+                                        })
+                                        .cursor_text()
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, window, cx| {
+                                                this.switch_field(
+                                                    AfWorkflowInputField::PromptRef,
+                                                    window,
+                                                    cx,
+                                                );
+                                            }),
+                                        )
+                                        .child(AfSingleLineInputHook {
+                                            modal: cx.entity(),
+                                            field: AfWorkflowInputField::PromptRef,
+                                            palette,
+                                            placeholder: "예: prompts/work.md",
+                                            text: self.state.prompt_ref_composer.text().to_string(),
+                                            selected: self
+                                                .state
+                                                .prompt_ref_composer
+                                                .selected_range(),
+                                            marked: self.state.prompt_ref_composer.marked_range(),
+                                            is_active: prompt_active,
+                                            modal_focused: caret_visible,
+                                            read_only: false,
+                                        }),
+                                ),
                         );
                     }
-                    inspector = inspector.child(routes_box);
+
+                    let specs = sel.kind.outcome_specs();
+                    if !specs.is_empty() {
+                        let mut routes_box = div().w_full().flex().flex_wrap().gap(px(6.0));
+                        for (ridx, (raw_key, label_ko, is_rework)) in specs.iter().enumerate() {
+                            let current_target = graph
+                                .routes_for(&sel_id)
+                                .iter()
+                                .find(|r| r.key == *raw_key)
+                                .map(|r| format_route_target_ko(&r.target))
+                                .unwrap_or_else(|| "미지정".to_string());
+                            let from_clone = sel_id.clone();
+                            let key_clone = (*raw_key).to_string();
+                            let rework_flag = *is_rework;
+                            routes_box = routes_box.child(
+                                div()
+                                    .id(("af-stage-route-btn", ridx))
+                                    .px(px(8.0))
+                                    .py(px(4.0))
+                                    .rounded(px(radius::SM))
+                                    .bg(rgb(palette.sunk))
+                                    .hover(|s| s.bg(rgb(palette.s3)))
+                                    .border_1()
+                                    .border_color(rgba(palette.line2))
+                                    .text_size(px(11.0))
+                                    .text_color(rgb(palette.fg))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.state.cycle_route_target(
+                                            &from_clone,
+                                            &key_clone,
+                                            rework_flag,
+                                        );
+                                        cx.notify();
+                                    }))
+                                    .child(format!("{label_ko}: {current_target} ↻")),
+                            );
+                        }
+                        inspector = inspector.child(routes_box);
                     }
                 }
 
@@ -4574,44 +4709,54 @@ impl AfWorkflowModal {
         let eff_default_provider = self.state.effective_default_provider_id();
         let available_models = self.state.available_default_models();
         let available_efforts = self.state.available_default_efforts();
-        let has_custom_model = self.state.model_default_model.as_deref().is_some_and(|mid| {
-            !available_models
-                .iter()
-                .any(|m| m.id == mid || m.resolved_id.as_deref() == Some(mid))
-        });
+        let has_custom_model = self
+            .state
+            .model_default_model
+            .as_deref()
+            .is_some_and(|mid| {
+                !available_models
+                    .iter()
+                    .any(|m| m.id == mid || m.resolved_id.as_deref() == Some(mid))
+            });
         let (save_def_bg, save_def_fg) = primary_action_style(palette, !self.state.busy);
 
         let follow_active = self.state.model_default_provider.is_none();
-        let mut provider_row = div().w_full().flex().flex_wrap().items_center().gap(px(6.0)).child(
-            div()
-                .id("af-wf-default-provider-follow")
-                .px(px(10.0))
-                .py(px(4.5))
-                .rounded(px(radius::MD))
-                .bg(if follow_active {
-                    rgb(palette.s3)
-                } else {
-                    rgb(palette.s2)
-                })
-                .border_1()
-                .border_color(if follow_active {
-                    palette.active_border()
-                } else {
-                    rgba(palette.line)
-                })
-                .text_size(px(11.0))
-                .text_color(if follow_active {
-                    rgb(palette.fg)
-                } else {
-                    rgb(palette.fg2)
-                })
-                .cursor_pointer()
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.state.select_default_provider(None);
-                    cx.notify();
-                }))
-                .child("기본값 따름"),
-        );
+        let mut provider_row = div()
+            .w_full()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(6.0))
+            .child(
+                div()
+                    .id("af-wf-default-provider-follow")
+                    .px(px(10.0))
+                    .py(px(4.5))
+                    .rounded(px(radius::MD))
+                    .bg(if follow_active {
+                        rgb(palette.s3)
+                    } else {
+                        rgb(palette.s2)
+                    })
+                    .border_1()
+                    .border_color(if follow_active {
+                        palette.active_border()
+                    } else {
+                        rgba(palette.line)
+                    })
+                    .text_size(px(11.0))
+                    .text_color(if follow_active {
+                        rgb(palette.fg)
+                    } else {
+                        rgb(palette.fg2)
+                    })
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.state.select_default_provider(None);
+                        cx.notify();
+                    }))
+                    .child("기본값 따름"),
+            );
         let provider_chips = collect_af_provider_chips(
             &self.state.registry,
             &self.state.picker_providers,
@@ -4631,7 +4776,11 @@ impl AfWorkflowModal {
                     .px(px(10.0))
                     .py(px(4.5))
                     .rounded(px(radius::MD))
-                    .bg(if active { rgb(palette.s3) } else { rgb(palette.s2) })
+                    .bg(if active {
+                        rgb(palette.s3)
+                    } else {
+                        rgb(palette.s2)
+                    })
                     .border_1()
                     .border_color(if active {
                         palette.active_border()
@@ -4639,7 +4788,11 @@ impl AfWorkflowModal {
                         rgba(palette.line)
                     })
                     .text_size(px(11.0))
-                    .text_color(if active { rgb(palette.fg) } else { rgb(palette.fg2) })
+                    .text_color(if active {
+                        rgb(palette.fg)
+                    } else {
+                        rgb(palette.fg2)
+                    })
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.state.select_default_provider(Some(&next_val));
@@ -4729,7 +4882,8 @@ impl AfWorkflowModal {
                 );
             }
             for (midx, model_opt) in available_models.into_iter().enumerate() {
-                let active = self.state.model_default_model.as_deref() == Some(model_opt.id.as_str());
+                let active =
+                    self.state.model_default_model.as_deref() == Some(model_opt.id.as_str());
                 let model_id = model_opt.id.clone();
                 model_row = model_row.child(
                     div()
@@ -4737,7 +4891,11 @@ impl AfWorkflowModal {
                         .px(px(10.0))
                         .py(px(4.5))
                         .rounded(px(radius::MD))
-                        .bg(if active { rgb(palette.s3) } else { rgb(palette.s2) })
+                        .bg(if active {
+                            rgb(palette.s3)
+                        } else {
+                            rgb(palette.s2)
+                        })
                         .border_1()
                         .border_color(if active {
                             palette.active_border()
@@ -4745,7 +4903,11 @@ impl AfWorkflowModal {
                             rgba(palette.line)
                         })
                         .text_size(px(11.0))
-                        .text_color(if active { rgb(palette.fg) } else { rgb(palette.fg2) })
+                        .text_color(if active {
+                            rgb(palette.fg)
+                        } else {
+                            rgb(palette.fg2)
+                        })
                         .cursor_pointer()
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.state.select_default_model(Some(model_id.clone()));
@@ -5028,7 +5190,11 @@ impl AfWorkflowModal {
                         .px(px(10.0))
                         .py(px(4.5))
                         .rounded(px(radius::MD))
-                        .bg(if active { rgb(palette.s3) } else { rgb(palette.s2) })
+                        .bg(if active {
+                            rgb(palette.s3)
+                        } else {
+                            rgb(palette.s2)
+                        })
                         .border_1()
                         .border_color(if active {
                             palette.active_border()
@@ -5036,7 +5202,11 @@ impl AfWorkflowModal {
                             rgba(palette.line)
                         })
                         .text_size(px(11.0))
-                        .text_color(if active { rgb(palette.fg) } else { rgb(palette.fg2) })
+                        .text_color(if active {
+                            rgb(palette.fg)
+                        } else {
+                            rgb(palette.fg2)
+                        })
                         .cursor_pointer()
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.state.select_default_effort(Some(eff_val.clone()));
@@ -5063,8 +5233,7 @@ impl AfWorkflowModal {
 
         if !flow_overview.is_empty() {
             let mut overview_row = div().w_full().flex().flex_wrap().gap(px(5.0));
-            for (oidx, (flow_key, flow_label, summary_opt)) in
-                flow_overview.into_iter().enumerate()
+            for (oidx, (flow_key, flow_label, summary_opt)) in flow_overview.into_iter().enumerate()
             {
                 let is_selected = active_flow_key.as_deref() == Some(flow_key.as_str());
                 let summary_text = summary_opt
@@ -5175,10 +5344,10 @@ impl AfWorkflowModal {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use super::super::af_workflow_codec::{
         BUILTIN_TEMPLATE_CORE_STAGE1, build_bulk_workflow_defaults_settings_patch,
     };
+    use super::*;
 
     fn sample_builtin_item() -> AfCompositionItem {
         AfCompositionItem {
@@ -5277,7 +5446,12 @@ mod tests {
         assert!(!state.selected_is_builtin);
         assert!(state.selected_is_new_draft);
         assert_eq!(state.custom_id_composer.text(), "core-stage1-custom");
-        assert!(state.yaml_composer.text().starts_with("id: core-stage1-custom\n"));
+        assert!(
+            state
+                .yaml_composer
+                .text()
+                .starts_with("id: core-stage1-custom\n")
+        );
 
         let (save, req) = state.begin_save().expect("valid save payload");
         assert_eq!(save.id, "core-stage1-custom");
@@ -5389,7 +5563,8 @@ mod tests {
             " ",
         ];
         for line in cases {
-            let runs = build_yaml_highlighted_runs(line, line, None, font.clone(), base_color, palette);
+            let runs =
+                build_yaml_highlighted_runs(line, line, None, font.clone(), base_color, palette);
             let total: usize = runs.iter().map(|r| r.len).sum();
             assert_eq!(total, line.len(), "byte sum mismatch for `{line}`");
             let mut pos = 0usize;
@@ -5723,11 +5898,17 @@ mod tests {
         assert_eq!(saved_cloned.provider.as_deref(), Some("claude"));
         assert_eq!(saved_cloned.model.as_deref(), Some("opus-5-5"));
         assert_eq!(
-            saved_cloned.steps.get("work").and_then(|s| s.provider.as_deref()),
+            saved_cloned
+                .steps
+                .get("work")
+                .and_then(|s| s.provider.as_deref()),
             Some("agy")
         );
         assert_eq!(
-            saved_cloned.steps.get("work").and_then(|s| s.effort.as_deref()),
+            saved_cloned
+                .steps
+                .get("work")
+                .and_then(|s| s.effort.as_deref()),
             Some("ultra")
         );
 
@@ -5743,8 +5924,10 @@ mod tests {
         assert!(state.model_default_dirty);
 
         let (save, _) = state.begin_save().unwrap();
-        let saved_flush = state.apply_save_result(&project, save, Ok(
-            desk_protocol::AfSaveCompositionOutcome::Saved(Box::new(
+        let saved_flush = state.apply_save_result(
+            &project,
+            save,
+            Ok(desk_protocol::AfSaveCompositionOutcome::Saved(Box::new(
                 desk_protocol::AfSaveCompositionResponse {
                     id: "core-stage1-custom".to_string(),
                     selector: ".agent-flow/compositions/core-stage1-custom.yaml".to_string(),
@@ -5764,8 +5947,9 @@ mod tests {
                         edges: None,
                     },
                 },
-            )),
-        ), None);
+            ))),
+            None,
+        );
         assert!(saved_flush);
         assert!(!state.model_default_dirty);
     }
@@ -5813,17 +5997,35 @@ mod tests {
         };
         state.load_composition_item(&state.builtins[0].clone());
 
-        assert_eq!(state.effective_step_model("work"), state.saved_effective_step_model("work"));
-        assert_eq!(state.effective_step_model("review"), state.saved_effective_step_model("review"));
+        assert_eq!(
+            state.effective_step_model("work"),
+            state.saved_effective_step_model("work")
+        );
+        assert_eq!(
+            state.effective_step_model("review"),
+            state.saved_effective_step_model("review")
+        );
 
         state.select_step_provider("work", Some("agy"));
-        assert_ne!(state.effective_step_model("work"), state.saved_effective_step_model("work"));
-        assert_eq!(state.effective_step_model("review"), state.saved_effective_step_model("review"));
-        assert_eq!(state.effective_step_model("work").provider.as_deref(), Some("agy"));
+        assert_ne!(
+            state.effective_step_model("work"),
+            state.saved_effective_step_model("work")
+        );
+        assert_eq!(
+            state.effective_step_model("review"),
+            state.saved_effective_step_model("review")
+        );
+        assert_eq!(
+            state.effective_step_model("work").provider.as_deref(),
+            Some("agy")
+        );
         assert_eq!(state.saved_effective_step_model("work").provider, None);
 
         state.select_default_provider(Some("agy"));
-        assert_ne!(state.effective_step_model("review"), state.saved_effective_step_model("review"));
+        assert_ne!(
+            state.effective_step_model("review"),
+            state.saved_effective_step_model("review")
+        );
         assert_eq!(state.saved_effective_step_model("review").provider, None);
 
         let (key, payload) = state.build_model_default_save_payload().unwrap();
@@ -5834,17 +6036,35 @@ mod tests {
 
         state.sync_workflow_defaults(HashMap::new());
         assert_eq!(
-            state.workflow_defaults.get("core-stage1").and_then(|d| d.provider.as_deref()),
+            state
+                .workflow_defaults
+                .get("core-stage1")
+                .and_then(|d| d.provider.as_deref()),
             Some("agy")
         );
 
         let mut confirmed = HashMap::new();
         confirmed.insert("core-stage1".to_string(), payload.unwrap());
-        state.apply_model_default_save_confirmed(confirmed, "이 흐름의 기본 모델을 저장했습니다.".into());
+        state.apply_model_default_save_confirmed(
+            confirmed,
+            "이 흐름의 기본 모델을 저장했습니다.".into(),
+        );
         assert_eq!(state.model_default_in_flight, 0);
-        assert_eq!(state.effective_step_model("review"), state.saved_effective_step_model("review"));
-        assert_eq!(state.saved_effective_step_model("review").provider.as_deref(), Some("agy"));
-        assert_eq!(state.status_notice_ko.as_deref(), Some("이 흐름의 기본 모델을 저장했습니다."));
+        assert_eq!(
+            state.effective_step_model("review"),
+            state.saved_effective_step_model("review")
+        );
+        assert_eq!(
+            state
+                .saved_effective_step_model("review")
+                .provider
+                .as_deref(),
+            Some("agy")
+        );
+        assert_eq!(
+            state.status_notice_ko.as_deref(),
+            Some("이 흐름의 기본 모델을 저장했습니다.")
+        );
 
         state.apply_model_default_save_error(HashMap::new(), "HTTP 500".into());
         assert_eq!(state.model_default_in_flight, 0);
@@ -5900,33 +6120,54 @@ mod tests {
 
         state.sync_workflow_defaults(HashMap::new());
         assert_eq!(
-            state.workflow_defaults.get("core-stage1").and_then(|d| d.provider.as_deref()),
+            state
+                .workflow_defaults
+                .get("core-stage1")
+                .and_then(|d| d.provider.as_deref()),
             Some("codex")
         );
 
         let mut confirmed_a = HashMap::new();
         confirmed_a.insert("core-stage1".to_string(), payload_a.unwrap());
-        state.apply_model_default_save_confirmed(confirmed_a, "이 흐름의 기본 모델을 저장했습니다.".into());
+        state.apply_model_default_save_confirmed(
+            confirmed_a,
+            "이 흐름의 기본 모델을 저장했습니다.".into(),
+        );
         assert_eq!(state.model_default_in_flight, 1);
         assert_eq!(state.status_notice_ko.as_deref(), Some("저장 중..."));
         assert_eq!(
-            state.workflow_defaults.get("core-stage1").and_then(|d| d.provider.as_deref()),
+            state
+                .workflow_defaults
+                .get("core-stage1")
+                .and_then(|d| d.provider.as_deref()),
             Some("codex")
         );
 
         state.sync_workflow_defaults(HashMap::new());
         assert_eq!(
-            state.workflow_defaults.get("core-stage1").and_then(|d| d.provider.as_deref()),
+            state
+                .workflow_defaults
+                .get("core-stage1")
+                .and_then(|d| d.provider.as_deref()),
             Some("codex")
         );
 
         let mut confirmed_b = HashMap::new();
         confirmed_b.insert("core-stage1".to_string(), payload_b.unwrap());
-        state.apply_model_default_save_confirmed(confirmed_b.clone(), "이 흐름의 기본 모델을 저장했습니다.".into());
+        state.apply_model_default_save_confirmed(
+            confirmed_b.clone(),
+            "이 흐름의 기본 모델을 저장했습니다.".into(),
+        );
         assert_eq!(state.model_default_in_flight, 0);
-        assert_eq!(state.status_notice_ko.as_deref(), Some("이 흐름의 기본 모델을 저장했습니다."));
         assert_eq!(
-            state.workflow_defaults.get("core-stage1").and_then(|d| d.provider.as_deref()),
+            state.status_notice_ko.as_deref(),
+            Some("이 흐름의 기본 모델을 저장했습니다.")
+        );
+        assert_eq!(
+            state
+                .workflow_defaults
+                .get("core-stage1")
+                .and_then(|d| d.provider.as_deref()),
             Some("codex")
         );
 
@@ -5934,20 +6175,23 @@ mod tests {
         let (key_c, payload_c) = state.build_model_default_save_payload().unwrap();
         state.model_default_in_flight = state.model_default_in_flight.saturating_add(1);
         state.apply_model_default_saved_locally(&key_c, payload_c);
-        state.apply_model_default_save_error(
-            confirmed_b,
-            "Desk 서버에 연결되지 않았습니다.".into(),
-        );
+        state
+            .apply_model_default_save_error(confirmed_b, "Desk 서버에 연결되지 않았습니다.".into());
         assert_eq!(state.model_default_in_flight, 0);
         assert!(state.model_default_dirty);
         assert_eq!(state.status_notice_ko, None);
-        assert!(state
-            .error_notice_ko
-            .as_deref()
-            .unwrap_or("")
-            .contains("Desk 서버에 연결되지 않았습니다."));
+        assert!(
+            state
+                .error_notice_ko
+                .as_deref()
+                .unwrap_or("")
+                .contains("Desk 서버에 연결되지 않았습니다.")
+        );
         assert_eq!(
-            state.workflow_defaults.get("core-stage1").and_then(|d| d.provider.as_deref()),
+            state
+                .workflow_defaults
+                .get("core-stage1")
+                .and_then(|d| d.provider.as_deref()),
             Some("codex")
         );
     }

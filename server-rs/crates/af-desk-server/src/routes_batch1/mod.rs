@@ -107,13 +107,9 @@ pub fn db_error_response(err: DbError, ctx: &Batch1Context<'_>) -> Response<Full
             ctx.csp_host,
             ctx.skip_csp,
         ),
-        DbError::Gone { code, message } => json_error_opts(
-            StatusCode::GONE,
-            code,
-            &message,
-            ctx.csp_host,
-            ctx.skip_csp,
-        ),
+        DbError::Gone { code, message } => {
+            json_error_opts(StatusCode::GONE, code, &message, ctx.csp_host, ctx.skip_csp)
+        }
         DbError::InsufficientStorage { code, message } => json_error_opts(
             StatusCode::INSUFFICIENT_STORAGE,
             code,

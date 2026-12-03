@@ -139,8 +139,7 @@ impl WorkflowModalState {
 
         if let Some(record) = existing {
             self.editing_workflow_id = Some(record.workflow_id.clone());
-            self.name_composer
-                .replace_text_in_range(None, &record.name);
+            self.name_composer.replace_text_in_range(None, &record.name);
             if !record.description.is_empty() {
                 self.desc_composer
                     .replace_text_in_range(None, &record.description);
@@ -901,7 +900,11 @@ impl Render for WorkflowModal {
                     .px_2p5()
                     .py_1()
                     .rounded_lg()
-                    .bg(if active { rgb(palette.s3) } else { rgb(palette.s2) })
+                    .bg(if active {
+                        rgb(palette.s3)
+                    } else {
+                        rgb(palette.s2)
+                    })
                     .border_1()
                     .border_color(if active {
                         palette.active_border()
@@ -932,7 +935,11 @@ impl Render for WorkflowModal {
                     .px_2()
                     .py_0p5()
                     .rounded_md()
-                    .bg(if selected { rgb(palette.s3) } else { rgb(palette.sunk) })
+                    .bg(if selected {
+                        rgb(palette.s3)
+                    } else {
+                        rgb(palette.sunk)
+                    })
                     .border_1()
                     .border_color(if selected {
                         palette.active_border()
@@ -977,7 +984,11 @@ impl Render for WorkflowModal {
                     .id(("wf-step-row", idx))
                     .p_2()
                     .rounded_lg()
-                    .bg(if selected { rgb(palette.s2) } else { rgb(palette.sunk) })
+                    .bg(if selected {
+                        rgb(palette.s2)
+                    } else {
+                        rgb(palette.sunk)
+                    })
                     .border_1()
                     .border_color(if selected {
                         palette.active_border()
@@ -1215,12 +1226,7 @@ impl Render for WorkflowModal {
                     ),
             );
 
-        let mut form_scroll = div()
-            .w_full()
-            .py(px(8.0))
-            .flex()
-            .flex_col()
-            .gap_3();
+        let mut form_scroll = div().w_full().py(px(8.0)).flex().flex_col().gap_3();
 
         if self.state.host_mode != HostMode::Normal || self.state.estop_active {
             let reason = if self.state.estop_active {
@@ -1432,8 +1438,7 @@ impl Render for WorkflowModal {
             form_scroll,
         );
 
-        card.child(scroll_view)
-        .child(
+        card.child(scroll_view).child(
             div()
                 .flex_shrink_0()
                 .flex()
@@ -1512,16 +1517,15 @@ mod tests {
     fn workflow_modal_adds_reorders_removes_steps_and_preserves_approval_boundaries() {
         let mut state = WorkflowModalState::default();
         state.reset_for_bot("bot-1".to_string(), None, HostMode::Normal, false);
-        state.name_composer.replace_text_in_range(None, "출시 검증 흐름");
+        state
+            .name_composer
+            .replace_text_in_range(None, "출시 검증 흐름");
         assert_eq!(state.steps.len(), 2);
 
         state.add_step(WorkflowStepKind::DelegateAf);
         assert_eq!(state.steps.len(), 3);
         assert_eq!(state.steps[2]["kind"], "delegate_af");
-        assert_eq!(
-            step_approval_badge("delegate_af"),
-            Some("자동 완료 검증")
-        );
+        assert_eq!(step_approval_badge("delegate_af"), Some("자동 완료 검증"));
 
         state.move_step(2, -1);
         assert_eq!(state.steps[1]["kind"], "delegate_af");

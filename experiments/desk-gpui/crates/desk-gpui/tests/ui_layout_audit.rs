@@ -20,12 +20,12 @@ mod add_project_modal;
 mod bot_avatars;
 #[path = "../src/bot_import_views.rs"]
 mod bot_import_views;
+#[path = "../src/channels_ops_view.rs"]
+mod channels_ops_view;
 #[path = "../src/composer.rs"]
 mod composer;
 #[path = "../src/connect_wizard_modal.rs"]
 mod connect_wizard_modal;
-#[path = "../src/channels_ops_view.rs"]
-mod channels_ops_view;
 
 #[path = "../src/connections_pane.rs"]
 mod connections_pane;
@@ -104,12 +104,14 @@ use crate::model_picker::{
 };
 use crate::new_session_modal::{NewSessionModal, ProjectOption};
 use crate::routine_modal::RoutineModal;
-use crate::theme::{StatusTone, ThemeMode, ThemePalette, dashed_unfilled_pill, kbd_chip, status_pill};
+use crate::theme::{
+    StatusTone, ThemeMode, ThemePalette, dashed_unfilled_pill, kbd_chip, status_pill,
+};
 use crate::ui_components::{
-    BotCallDisplayKind, BotExecutionMode, BotMentionCandidate, render_block_scroll_viewport,
-    render_bot_call_row, render_bot_mention_popup, render_bot_model_badge,
-    render_centered_block_scroll_viewport, render_delete_blocker_banner, render_modal_scrim,
-    render_restart_recovery_card, render_user_message_bubble, UserMessageBubbleStyle,
+    BotCallDisplayKind, BotExecutionMode, BotMentionCandidate, UserMessageBubbleStyle,
+    render_block_scroll_viewport, render_bot_call_row, render_bot_mention_popup,
+    render_bot_model_badge, render_centered_block_scroll_viewport, render_delete_blocker_banner,
+    render_modal_scrim, render_restart_recovery_card, render_user_message_bubble,
 };
 
 const WINDOW_SIZES: [(f32, f32); 4] = [
@@ -220,8 +222,7 @@ fn sample_mcp_entry() -> McpCatalogEntry {
         id: "linear".to_string(),
         name: "linear".to_string(),
         title_ko: "Linear 이슈 연동".to_string(),
-        summary_ko: "Linear 프로젝트와 이슈를 조회하고 안전하게 상태를 업데이트합니다."
-            .to_string(),
+        summary_ko: "Linear 프로젝트와 이슈를 조회하고 안전하게 상태를 업데이트합니다.".to_string(),
         publisher: "Linear".to_string(),
         trust_tier: McpMarketplaceTrustTier::VerifiedOfficial,
         category: McpMarketplaceCategory::DevCode,
@@ -329,13 +330,12 @@ fn measure_scrim_modal(
 ) -> Bounds<Pixels> {
     let slot: Rc<RefCell<Option<Bounds<Pixels>>>> = Rc::new(RefCell::new(None));
     let cap = Rc::clone(&slot);
-    let scrim = render_modal_scrim(palette, modal_elem).on_children_prepainted(
-        move |children, _, _| {
+    let scrim =
+        render_modal_scrim(palette, modal_elem).on_children_prepainted(move |children, _, _| {
             if let Some(first) = children.first().copied() {
                 *cap.borrow_mut() = Some(first);
             }
-        },
-    );
+        });
     let mut root = div()
         .w(px(win_w))
         .h(px(win_h))
@@ -381,7 +381,13 @@ fn audit_shared_primitives(
                 }
             })
             .child(div().flex_1().min_w_0().child("딥 드릴 템플릿"))
-            .child(div().flex_shrink_0().px_3().py_1p5().child("이 템플릿 쓰기"));
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .px_3()
+                    .py_1p5()
+                    .child("이 템플릿 쓰기"),
+            );
 
         let detail_body = div()
             .w_full()
@@ -398,7 +404,8 @@ fn audit_shared_primitives(
                     .child("긴단일행텍스트로flex_row내부스크롤뷰포트의min_w_0누락시부모행폭을초과해우측버튼이클리핑되는지측정합니다_ABCDEFGHIJKLMNOPQRSTUVWXYZ_0123456789"),
             );
 
-        let right_vp = render_block_scroll_viewport("audit-flex-row-vp", &scroll_handle, detail_body);
+        let right_vp =
+            render_block_scroll_viewport("audit-flex-row-vp", &scroll_handle, detail_body);
         let row = div()
             .w(px(row_w))
             .h(px(480.0))
@@ -814,7 +821,13 @@ fn audit_add_bot_modal(
             m.state.picker_selection = PickerSelection::Template(BOT_TEMPLATES[0].id);
         });
         let card_b = measure_scrim_modal(window, cx, win_w, win_h, palette, modal.clone());
-        check_scrim_fit(&format!("add_bot[{mode_label}]:Picker"), win_w, win_h, card_b, failures);
+        check_scrim_fit(
+            &format!("add_bot[{mode_label}]:Picker"),
+            win_w,
+            win_h,
+            card_b,
+            failures,
+        );
         let (detail_vp, detail_item, list_vp, list_max_h, detail_max_h) =
             modal.read_with(cx, |m, _| {
                 (
@@ -852,8 +865,7 @@ fn audit_add_bot_modal(
         }
         if list_max_h > 0.0 {
             modal.read_with(cx, |m, _| {
-                m.list_scroll
-                    .set_offset(point(px(0.0), px(-list_max_h)));
+                m.list_scroll.set_offset(point(px(0.0), px(-list_max_h)));
             });
             let _ = measure_scrim_modal(window, cx, win_w, win_h, palette, modal.clone());
             let reached = modal.read_with(cx, |m, _| {
@@ -863,7 +875,12 @@ fn audit_add_bot_modal(
                     .bounds_for_item(0)
                     .map(|it| {
                         let scrolled_b = f32::from(it.bottom()) + off_y;
-                        (scrolled_b <= vp_b + 1.5, off_y, f32::from(it.bottom()), vp_b)
+                        (
+                            scrolled_b <= vp_b + 1.5,
+                            off_y,
+                            f32::from(it.bottom()),
+                            vp_b,
+                        )
                     })
                     .unwrap_or((false, off_y, 0.0, vp_b))
             });
@@ -890,7 +907,12 @@ fn audit_add_bot_modal(
                     .bounds_for_item(0)
                     .map(|it| {
                         let scrolled_b = f32::from(it.bottom()) + off_y;
-                        (scrolled_b <= vp_b + 1.5, off_y, f32::from(it.bottom()), vp_b)
+                        (
+                            scrolled_b <= vp_b + 1.5,
+                            off_y,
+                            f32::from(it.bottom()),
+                            vp_b,
+                        )
                     })
                     .unwrap_or((false, off_y, 0.0, vp_b))
             });
@@ -909,7 +931,13 @@ fn audit_add_bot_modal(
             m.state.link_import_open = true;
         });
         let card_b = measure_scrim_modal(window, cx, win_w, win_h, palette, modal.clone());
-        check_scrim_fit(&format!("add_bot[{mode_label}]:Picker+Link"), win_w, win_h, card_b, failures);
+        check_scrim_fit(
+            &format!("add_bot[{mode_label}]:Picker+Link"),
+            win_w,
+            win_h,
+            card_b,
+            failures,
+        );
         let (detail_vp, list_vp) = modal.read_with(cx, |m, _| {
             (m.detail_scroll.bounds(), m.list_scroll.bounds())
         });
@@ -928,7 +956,13 @@ fn audit_add_bot_modal(
             m.state.picker_selection = PickerSelection::MyBot("bot-deep-drill".to_string());
         });
         let card_b = measure_scrim_modal(window, cx, win_w, win_h, palette, modal.clone());
-        check_scrim_fit(&format!("add_bot[{mode_label}]:PickerMyBot"), win_w, win_h, card_b, failures);
+        check_scrim_fit(
+            &format!("add_bot[{mode_label}]:PickerMyBot"),
+            win_w,
+            win_h,
+            card_b,
+            failures,
+        );
         let detail_vp = modal.read_with(cx, |m, _| m.detail_scroll.bounds());
         if f32::from(detail_vp.right()) > f32::from(card_b.right()) + 0.5 {
             failures.push(format!(
@@ -942,7 +976,13 @@ fn audit_add_bot_modal(
             m.state.open_blank_form();
         });
         let card_b = measure_scrim_modal(window, cx, win_w, win_h, palette, modal.clone());
-        check_scrim_fit(&format!("add_bot[{mode_label}]:CreateForm"), win_w, win_h, card_b, failures);
+        check_scrim_fit(
+            &format!("add_bot[{mode_label}]:CreateForm"),
+            win_w,
+            win_h,
+            card_b,
+            failures,
+        );
 
         modal.update(cx, |m, _| {
             m.open_instructions_editor(
@@ -980,7 +1020,13 @@ fn audit_add_bot_modal(
                 .collect();
         });
         let card_b = measure_scrim_modal(window, cx, win_w, win_h, palette, modal.clone());
-        check_scrim_fit(&format!("add_bot[{mode_label}]:CreateRoom"), win_w, win_h, card_b, failures);
+        check_scrim_fit(
+            &format!("add_bot[{mode_label}]:CreateRoom"),
+            win_w,
+            win_h,
+            card_b,
+            failures,
+        );
         let form_vp = modal.read_with(cx, |m, _| m.form_scroll.bounds());
         if f32::from(form_vp.bottom()) > f32::from(card_b.bottom()) + 0.5 {
             failures.push(format!(
@@ -1143,7 +1189,13 @@ fn audit_other_modals(
         af_wf_probe.lock().expect("af_wf_probe").clear();
         af_wf.update(cx, |m, _| m.state.active_tab = AfWorkflowTab::Stages);
         let b1 = measure_scrim_modal(window, cx, win_w, win_h, palette, af_wf.clone());
-        check_scrim_fit(&format!("af_workflow[{mode_label}]:Stages"), win_w, win_h, b1, failures);
+        check_scrim_fit(
+            &format!("af_workflow[{mode_label}]:Stages"),
+            win_w,
+            win_h,
+            b1,
+            failures,
+        );
         {
             let map = af_wf_probe.lock().expect("af_wf_probe");
             for (idx, label) in ["1. spec", "2. plan", "3. work"].iter().enumerate() {
@@ -1219,7 +1271,13 @@ fn audit_other_modals(
         af_wf_probe.lock().expect("af_wf_probe").clear();
         af_wf.update(cx, |m, _| m.state.active_tab = AfWorkflowTab::YamlRaw);
         let b1y = measure_scrim_modal(window, cx, win_w, win_h, palette, af_wf.clone());
-        check_scrim_fit(&format!("af_workflow[{mode_label}]:YamlRaw"), win_w, win_h, b1y, failures);
+        check_scrim_fit(
+            &format!("af_workflow[{mode_label}]:YamlRaw"),
+            win_w,
+            win_h,
+            b1y,
+            failures,
+        );
         {
             let map = af_wf_probe.lock().expect("af_wf_probe");
             if let Some(b) = map.get("af-yaml-header-id").copied() {
@@ -1254,7 +1312,13 @@ fn audit_other_modals(
         }
 
         let b2 = measure_scrim_modal(window, cx, win_w, win_h, palette, wf.clone());
-        check_scrim_fit(&format!("workflow_modal[{mode_label}]"), win_w, win_h, b2, failures);
+        check_scrim_fit(
+            &format!("workflow_modal[{mode_label}]"),
+            win_w,
+            win_h,
+            b2,
+            failures,
+        );
         let wf_max_h = wf.read_with(cx, |m, _| f32::from(m.body_scroll.max_offset().height));
         if win_h <= 640.0 && wf_max_h <= 0.0 {
             failures.push(format!(
@@ -1263,29 +1327,71 @@ fn audit_other_modals(
         }
 
         let b3 = measure_scrim_modal(window, cx, win_w, win_h, palette, af_start.clone());
-        check_scrim_fit(&format!("af_start_modal[{mode_label}]"), win_w, win_h, b3, failures);
+        check_scrim_fit(
+            &format!("af_start_modal[{mode_label}]"),
+            win_w,
+            win_h,
+            b3,
+            failures,
+        );
 
         let b4 = measure_scrim_modal(window, cx, win_w, win_h, palette, routine.clone());
-        check_scrim_fit(&format!("routine_modal[{mode_label}]"), win_w, win_h, b4, failures);
+        check_scrim_fit(
+            &format!("routine_modal[{mode_label}]"),
+            win_w,
+            win_h,
+            b4,
+            failures,
+        );
 
         let b5 = measure_scrim_modal(window, cx, win_w, win_h, palette, wizard.clone());
-        check_scrim_fit(&format!("connect_wizard[{mode_label}]"), win_w, win_h, b5, failures);
+        check_scrim_fit(
+            &format!("connect_wizard[{mode_label}]"),
+            win_w,
+            win_h,
+            b5,
+            failures,
+        );
 
         let b6 = measure_scrim_modal(window, cx, win_w, win_h, palette, add_proj.clone());
-        check_scrim_fit(&format!("add_project[{mode_label}]"), win_w, win_h, b6, failures);
+        check_scrim_fit(
+            &format!("add_project[{mode_label}]"),
+            win_w,
+            win_h,
+            b6,
+            failures,
+        );
 
         let b7 = measure_scrim_modal(window, cx, win_w, win_h, palette, add_acct.clone());
-        check_scrim_fit(&format!("add_account[{mode_label}]"), win_w, win_h, b7, failures);
+        check_scrim_fit(
+            &format!("add_account[{mode_label}]"),
+            win_w,
+            win_h,
+            b7,
+            failures,
+        );
 
         let b8 = measure_scrim_modal(window, cx, win_w, win_h, palette, new_sess.clone());
-        check_scrim_fit(&format!("new_session[{mode_label}]"), win_w, win_h, b8, failures);
+        check_scrim_fit(
+            &format!("new_session[{mode_label}]"),
+            win_w,
+            win_h,
+            b8,
+            failures,
+        );
 
         mcp_inst.update(cx, |m, _| {
             m.state.step = McpInstallStep::Configure;
             m.state.preview = None;
         });
         let b9 = measure_scrim_modal(window, cx, win_w, win_h, palette, mcp_inst.clone());
-        check_scrim_fit(&format!("mcp_install[{mode_label}]:Cfg"), win_w, win_h, b9, failures);
+        check_scrim_fit(
+            &format!("mcp_install[{mode_label}]:Cfg"),
+            win_w,
+            win_h,
+            b9,
+            failures,
+        );
 
         mcp_inst.update(cx, |m, _| {
             m.state.step = McpInstallStep::Confirm;
@@ -1320,7 +1426,13 @@ fn audit_other_modals(
             });
         });
         let b9c = measure_scrim_modal(window, cx, win_w, win_h, palette, mcp_inst.clone());
-        check_scrim_fit(&format!("mcp_install[{mode_label}]:Conf"), win_w, win_h, b9c, failures);
+        check_scrim_fit(
+            &format!("mcp_install[{mode_label}]:Conf"),
+            win_w,
+            win_h,
+            b9c,
+            failures,
+        );
     }
 }
 
@@ -1401,7 +1513,12 @@ fn audit_provider_registry_variants(
             m.state.reset_for_project(
                 "proj-1".to_string(),
                 "레지스트리 감사 프로젝트".to_string(),
-                registry.ids().first().copied().unwrap_or_default().to_string(),
+                registry
+                    .ids()
+                    .first()
+                    .copied()
+                    .unwrap_or_default()
+                    .to_string(),
             );
             m
         });
@@ -1434,9 +1551,11 @@ fn audit_provider_registry_variants(
         for &(win_w, win_h) in &WINDOW_SIZES {
             add_bot.update(cx, |m, _| {
                 m.state.open_blank_form();
-                m.state.set_subagent_mode(crate::add_bot_modal::SubagentModeChoice::Manual);
+                m.state
+                    .set_subagent_mode(crate::add_bot_modal::SubagentModeChoice::Manual);
             });
-            let bot_form_b = measure_scrim_modal(window, cx, win_w, win_h, palette, add_bot.clone());
+            let bot_form_b =
+                measure_scrim_modal(window, cx, win_w, win_h, palette, add_bot.clone());
             check_scrim_fit(
                 &format!("add_bot[{mode_label}][{reg_tag}]:CreateForm"),
                 win_w,
@@ -1457,7 +1576,8 @@ fn audit_provider_registry_variants(
                 m.state.open_create_room();
                 m.state.apply_room_preset(0);
             });
-            let bot_room_b = measure_scrim_modal(window, cx, win_w, win_h, palette, add_bot.clone());
+            let bot_room_b =
+                measure_scrim_modal(window, cx, win_w, win_h, palette, add_bot.clone());
             check_scrim_fit(
                 &format!("add_bot[{mode_label}][{reg_tag}]:CreateRoom"),
                 win_w,
@@ -1485,7 +1605,12 @@ fn audit_provider_registry_variants(
                 failures,
             );
             let map = af_wf_probe.lock().expect("af_wf_probe");
-            for key in ["af-stage-title-0", "af-stage-title-1", "af-stage-title-2", "af-model-card-title"] {
+            for key in [
+                "af-stage-title-0",
+                "af-stage-title-1",
+                "af-stage-title-2",
+                "af-model-card-title",
+            ] {
                 if let Some(b) = map.get(key).copied() {
                     check_no_vertical_crush(
                         &format!("af_workflow[{mode_label}][{reg_tag}]:{key}"),

@@ -436,8 +436,9 @@ fn should_reconcile_project_remove(out: &AfInvokeResult, force_cleanup: Option<b
         return false;
     }
     match force_cleanup {
-        Some(true) => classify_project_remove_error(out)
-            .is_some_and(|(code, _, _)| code != "eacces_path"),
+        Some(true) => {
+            classify_project_remove_error(out).is_some_and(|(code, _, _)| code != "eacces_path")
+        }
         Some(false) => false,
         None => is_project_remove_pending_cleanup_busy(out),
     }
@@ -480,7 +481,8 @@ fn extract_eacces_path(text: &str) -> Option<String> {
         }
     }
     for token in text.split_whitespace() {
-        let trimmed = token.trim_matches(|c: char| matches!(c, ',' | ';' | ':' | '(' | ')' | '\'' | '"'));
+        let trimmed =
+            token.trim_matches(|c: char| matches!(c, ',' | ';' | ':' | '(' | ')' | '\'' | '"'));
         if trimmed.starts_with('/') && trimmed.len() > 1 {
             return Some(trimmed.to_string());
         }
@@ -529,7 +531,11 @@ fn classify_project_remove_error(
     {
         let path = parsed_json
             .as_ref()
-            .and_then(|v| v.get("path").and_then(Value::as_str).map(ToString::to_string))
+            .and_then(|v| {
+                v.get("path")
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string)
+            })
             .or_else(|| extract_eacces_path(&combined));
         return Some(("eacces_path", message, path));
     }
@@ -567,7 +573,10 @@ fn project_remove_result_response(
     if let Some((error_code, message, path)) = classify_project_remove_error(out)
         && let Some(obj) = payload.as_object_mut()
     {
-        obj.insert("errorCode".to_string(), Value::String(error_code.to_string()));
+        obj.insert(
+            "errorCode".to_string(),
+            Value::String(error_code.to_string()),
+        );
         obj.insert("message".to_string(), Value::String(message));
         if let Some(p) = path {
             obj.insert("path".to_string(), Value::String(p));
@@ -676,9 +685,7 @@ fn build_af_op_argv(op: &str, body: &Value) -> AfOpArgvResult {
                 .unwrap_or_else(new_uuid);
             let origin = non_empty_body_str(body, &["origin"])
                 .map(ToString::to_string)
-                .or_else(|| {
-                    non_empty_body_str(body, &["card"]).map(|c| format!("card:{c}"))
-                })
+                .or_else(|| non_empty_body_str(body, &["card"]).map(|c| format!("card:{c}")))
                 .unwrap_or_else(|| format!("desk:{request_id}"));
             out.push("--request-id".to_string());
             out.push(request_id);
@@ -753,11 +760,7 @@ fn build_af_op_argv(op: &str, body: &Value) -> AfOpArgvResult {
             if body.get("allowDirty").and_then(Value::as_bool) == Some(true) {
                 out.push("--allow-dirty".to_string());
             }
-            if body
-                .get("reuseExistingWorktree")
-                .and_then(Value::as_bool)
-                == Some(true)
-            {
+            if body.get("reuseExistingWorktree").and_then(Value::as_bool) == Some(true) {
                 out.push("--reuse-existing-worktree".to_string());
             }
             if body.get("noApproval").and_then(Value::as_bool) == Some(true) {
@@ -1362,7 +1365,10 @@ pub async fn invoke_af_with_env(
         Ok(Err(err)) => {
             return Err(AfInvokeError {
                 code: "af_invoke_failed",
-                message: redact_error_message(format!("af process error: {err}"), publish_credential),
+                message: redact_error_message(
+                    format!("af process error: {err}"),
+                    publish_credential,
+                ),
             });
         }
         Err(_) => {

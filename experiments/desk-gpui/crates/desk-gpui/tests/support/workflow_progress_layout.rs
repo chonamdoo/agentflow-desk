@@ -17,10 +17,16 @@ pub(super) fn run(window: &mut Window, cx: &mut App) {
         }]}
     })).unwrap();
     let records = WorkflowRecords::from(snapshot);
-    let progress = records.for_conversation("s", Some("p")).expect("scoped fixture");
+    let progress = records
+        .for_conversation("s", Some("p"))
+        .expect("scoped fixture");
     let thread = cx.new(|cx| {
-        let mut pane = ThreadPane::new(cx, Arc::new(|intent| assert_eq!(intent.content.text, "첫 메시지")),
-            Arc::new(|| panic!("unexpected interrupt")), Arc::new(|| panic!("unexpected stop")));
+        let mut pane = ThreadPane::new(
+            cx,
+            Arc::new(|intent| assert_eq!(intent.content.text, "첫 메시지")),
+            Arc::new(|| panic!("unexpected interrupt")),
+            Arc::new(|| panic!("unexpected stop")),
+        );
         pane.set_send_connection(1, Arc::from("workflow-fixture"));
         pane.begin_session_load("s");
         pane.displayed_session_id = pane.session_id.clone();
@@ -31,9 +37,13 @@ pub(super) fn run(window: &mut Window, cx: &mut App) {
     let palette = ThemePalette::for_mode(ThemeMode::Dark);
     for (w, h) in [(360.0, 420.0), (640.0, 570.0), (1020.0, 700.0)] {
         let facts = FactoryObservation::Observed {
-            in_run: (0..12).map(|i| ObservedItem {
-                id: format!("작업-{i}"), stage: "reviewing".into(), reason: None,
-            }).collect(),
+            in_run: (0..12)
+                .map(|i| ObservedItem {
+                    id: format!("작업-{i}"),
+                    stage: "reviewing".into(),
+                    reason: None,
+                })
+                .collect(),
             session_history_count: 4,
         };
         let summary_bounds = Rc::new(RefCell::new(Vec::new()));
@@ -41,16 +51,38 @@ pub(super) fn run(window: &mut Window, cx: &mut App) {
         let detail_bounds = Rc::new(RefCell::new(Vec::new()));
         let conversation = || {
             let cap = summary_bounds.clone();
-            div().min_w_0().min_h_0().flex_1().flex().flex_col()
+            div()
+                .min_w_0()
+                .min_h_0()
+                .flex_1()
+                .flex()
+                .flex_col()
                 .on_children_prepainted(move |kids, _, _| *cap.borrow_mut() = kids)
-                .child(summary(&progress, palette, |_, _, _| {})).child(thread.clone())
+                .child(summary(&progress, palette, |_, _, _| {}))
+                .child(thread.clone())
         };
-        let root = |body: gpui::Div| div().w(px(w)).h(px(h)).flex().flex_col().child(body).into_any_element();
+        let root = |body: gpui::Div| {
+            div()
+                .w(px(w))
+                .h(px(h))
+                .flex()
+                .flex_col()
+                .child(body)
+                .into_any_element()
+        };
         prepaint_sized(root(conversation()), w, h, window, cx);
         let closed_width = px_f(summary_bounds.borrow()[0].size.width);
         let cap = detail_bounds.clone();
-        let panel = detail(&progress, None, None, crate::ui_components::factory_stop::StopState::Unknown, &facts, palette, |_, _, _| {})
-            .on_children_prepainted(move |kids, _, _| *cap.borrow_mut() = kids);
+        let panel = detail(
+            &progress,
+            None,
+            None,
+            crate::ui_components::factory_stop::StopState::Unknown,
+            &facts,
+            palette,
+            |_, _, _| {},
+        )
+        .on_children_prepainted(move |kids, _, _| *cap.borrow_mut() = kids);
         let cap = drawer_bounds.clone();
         let row = with_drawer(conversation(), panel, w)
             .on_children_prepainted(move |kids, _, _| *cap.borrow_mut() = kids);
@@ -62,15 +94,21 @@ pub(super) fn run(window: &mut Window, cx: &mut App) {
         let summary = summary_bounds.borrow()[0];
         let (cw, ch) = (px_f(chat.size.width), px_f(chat.size.height));
         let (pw, ph) = (px_f(panel.size.width), px_f(panel.size.height));
-        println!("[workflow_progress] {w}x{h}: closed={closed_width:.1}, open chat={cw:.1}x{ch:.1}, panel={pw:.1}x{ph:.1}, summary_h={:.1}, detail_scroll_h={:.1}", px_f(summary.size.height), px_f(scroll.size.height));
-        assert!((closed_width-w).abs() <= EPS && cw >= 280.0 && ch >= 180.0);
+        println!(
+            "[workflow_progress] {w}x{h}: closed={closed_width:.1}, open chat={cw:.1}x{ch:.1}, panel={pw:.1}x{ph:.1}, summary_h={:.1}, detail_scroll_h={:.1}",
+            px_f(summary.size.height),
+            px_f(scroll.size.height)
+        );
+        assert!((closed_width - w).abs() <= EPS && cw >= 280.0 && ch >= 180.0);
         assert!(px_f(summary.size.height) >= 16.0 && px_f(summary.size.height) < 48.0);
         assert!(px_f(header.size.height) >= 16.0 && px_f(scroll.size.height) >= 64.0);
         assert!(right_of(panel) <= w + EPS && px_f(panel.origin.y) + ph <= h + EPS);
         if w < 760.0 {
-            assert!((pw-w).abs() <= EPS && (cw-w).abs() <= EPS && px_f(panel.origin.y) >= ch-EPS);
+            assert!(
+                (pw - w).abs() <= EPS && (cw - w).abs() <= EPS && px_f(panel.origin.y) >= ch - EPS
+            );
         } else {
-            assert!((pw-288.0).abs() <= EPS && px_f(panel.origin.x) >= cw-EPS);
+            assert!((pw - 288.0).abs() <= EPS && px_f(panel.origin.x) >= cw - EPS);
         }
     }
     workflow_progress_btw_never_executes_main_message(thread, cx);
@@ -81,8 +119,12 @@ fn new_draft_completion_preserves_next_composer(cx: &mut App) {
     let picker = std::rc::Rc::new(std::cell::Cell::new("A"));
     let captured_picker = picker.clone();
     let thread = cx.new(|cx| {
-        let mut pane = ThreadPane::new(cx, Arc::new(move |intent| sent.send(intent).unwrap()),
-            Arc::new(|| panic!("unexpected interrupt")), Arc::new(|| panic!("unexpected stop")));
+        let mut pane = ThreadPane::new(
+            cx,
+            Arc::new(move |intent| sent.send(intent).unwrap()),
+            Arc::new(|| panic!("unexpected interrupt")),
+            Arc::new(|| panic!("unexpected stop")),
+        );
         pane.set_start_options(move || desk_protocol::StartSessionRequest {
             project_id: Some(captured_picker.get().into()),
             model: Some(format!("model-{}", captured_picker.get())),
@@ -113,16 +155,28 @@ fn new_draft_completion_preserves_next_composer(cx: &mut App) {
         pane.trigger_send(cx);
         let b = requests.try_recv().unwrap();
         assert_ne!(a.origin.chat, b.origin.chat);
-        assert_eq!(b.content.start.as_ref().unwrap().project_id.as_deref(), Some("B"));
+        assert_eq!(
+            b.content.start.as_ref().unwrap().project_id.as_deref(),
+            Some("B")
+        );
         pane.composer.replace_text_in_range(None, "keep typing");
         assert!(pane.finish_send(a.id, Ok(()), cx).is_none());
         assert!(pane.sending());
         assert!(!pane.unchanged_start(&a));
         assert_eq!(pane.composer.text(), "keep typing");
-        assert!(pane.finish_send(b.id, Err(thread_pane::chat_send::SendFailure::Rejected("거절".into())), cx).is_some());
+        assert!(
+            pane.finish_send(
+                b.id,
+                Err(thread_pane::chat_send::SendFailure::Rejected("거절".into())),
+                cx
+            )
+            .is_some()
+        );
         assert!(!pane.sending());
         assert_eq!(pane.composer.text(), "keep typing");
-        let (thread_pane::chat_send::Chat::New(first), thread_pane::chat_send::Chat::New(second)) = (&a.origin.chat, &b.origin.chat) else {
+        let (thread_pane::chat_send::Chat::New(first), thread_pane::chat_send::Chat::New(second)) =
+            (&a.origin.chat, &b.origin.chat)
+        else {
             panic!("expected distinct new-chat identities");
         };
         assert!(!pane.reopen_draft(*first));
@@ -139,7 +193,10 @@ fn new_draft_completion_preserves_next_composer(cx: &mut App) {
         assert!(pane.retry_session_prompt(3, "original", "confirmed".into(), cx));
         assert!(!pane.retry_session_prompt(3, "original", "duplicate".into(), cx));
         let retry = requests.try_recv().unwrap();
-        assert_eq!(retry.origin.chat, thread_pane::chat_send::Chat::Existing(Arc::from("original")));
+        assert_eq!(
+            retry.origin.chat,
+            thread_pane::chat_send::Chat::Existing(Arc::from("original"))
+        );
         assert_eq!(retry.content.text.as_ref(), "confirmed");
         assert!(requests.try_recv().is_err());
         assert!(pane.finish_send(retry.id, Ok(()), cx).is_none());
@@ -150,7 +207,11 @@ fn new_draft_completion_preserves_next_composer(cx: &mut App) {
 
 fn workflow_progress_btw_never_executes_main_message(thread: Entity<ThreadPane>, cx: &mut App) {
     let observer = cx.new(|cx: &mut Context<Vec<Option<String>>>| {
-        cx.subscribe(&thread, |seen, _, event: &thread_pane::InspectWorkflow, _| seen.push(event.0.clone())).detach();
+        cx.subscribe(
+            &thread,
+            |seen, _, event: &thread_pane::InspectWorkflow, _| seen.push(event.0.clone()),
+        )
+        .detach();
         Vec::new()
     });
     cx.defer(move |cx| {

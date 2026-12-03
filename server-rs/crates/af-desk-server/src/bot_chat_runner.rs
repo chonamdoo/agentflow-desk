@@ -804,7 +804,8 @@ impl Default for BotTurnModelOverride {
         Self {
             selection: None,
             effort: None,
-            readonly_mcp_budget: crate::readonly_brief_mcp::TurnReadOnlyCallBudget::default_budget(),
+            readonly_mcp_budget: crate::readonly_brief_mcp::TurnReadOnlyCallBudget::default_budget(
+            ),
         }
     }
 }
@@ -2368,7 +2369,8 @@ impl BotCliTurn {
         let is_acp = exec_transport.is_acp();
         let usage_sink: UsageSnapshotSink = Arc::new(std::sync::Mutex::new(None));
         let started_at_ms = chrono::Utc::now().timestamp_millis();
-        let target = self.build_usage_target(thread_id, turn_id, prefix_sha256, Some(started_at_ms));
+        let target =
+            self.build_usage_target(thread_id, turn_id, prefix_sha256, Some(started_at_ms));
         let (persisted, managed_by_registry) = match &self.subagent_pending {
             Some(reg) => (reg.register(target.clone(), Arc::clone(&usage_sink)), true),
             None => (Arc::new(AtomicBool::new(false)), false),
@@ -4658,29 +4660,26 @@ async fn run_bot_passes(
 
             let can_resume_isolated = SupportedProvider::from_id(&cli.provider)
                 .is_ok_and(SupportedProvider::supports_isolated_bot_resume);
-            let candidate_token =
-                if can_resume_isolated && !turn.is_deep_drill() && merged_extra.is_none() {
-                    let expected_hash = single_base_instructions.as_ref().and_then(|base_inst| {
-                        build_binding_hash_for_cli(
-                            &cli,
-                            base_inst,
-                            execution_mode,
-                            turn.user_seq - 1,
-                        )
-                    });
-                    match (
-                        lease.resume_token.as_deref(),
-                        lease.resume_binding_hash.as_deref(),
-                        expected_hash.as_deref(),
-                    ) {
-                        (Some(tok), Some(stored), Some(expected)) if stored == expected => {
-                            Some(tok.to_owned())
-                        }
-                        _ => None,
+            let candidate_token = if can_resume_isolated
+                && !turn.is_deep_drill()
+                && merged_extra.is_none()
+            {
+                let expected_hash = single_base_instructions.as_ref().and_then(|base_inst| {
+                    build_binding_hash_for_cli(&cli, base_inst, execution_mode, turn.user_seq - 1)
+                });
+                match (
+                    lease.resume_token.as_deref(),
+                    lease.resume_binding_hash.as_deref(),
+                    expected_hash.as_deref(),
+                ) {
+                    (Some(tok), Some(stored), Some(expected)) if stored == expected => {
+                        Some(tok.to_owned())
                     }
-                } else {
-                    None
-                };
+                    _ => None,
+                }
+            } else {
+                None
+            };
 
             let bot_id_for_dec = turn.bot_id().to_owned();
             let conv_id_for_dec = turn.conversation_id.clone();
@@ -5795,12 +5794,8 @@ mod tests {
 
         let prompt_day1_full =
             format_bot_turn_prompt_for_date("Inspect diff", "claude", Some(&full_roster), day1);
-        let prompt_day2_degraded = format_bot_turn_prompt_for_date(
-            "Inspect diff",
-            "claude",
-            Some(&degraded_roster),
-            day2,
-        );
+        let prompt_day2_degraded =
+            format_bot_turn_prompt_for_date("Inspect diff", "claude", Some(&degraded_roster), day2);
         let prompt_day2_empty =
             format_bot_turn_prompt_for_date("Inspect diff", "claude", None, day2);
         let prompt_agy_full =
@@ -5858,16 +5853,25 @@ mod tests {
         assert!(user1.contains("slot 0: harness=claude"));
         assert!(user1.contains("slot 1: harness=codex"));
         assert!(user1.contains("<subagent_plan>"));
-        assert!(user1.ends_with("\n\n[User Message]\nInspect diff"), "{user1}");
+        assert!(
+            user1.ends_with("\n\n[User Message]\nInspect diff"),
+            "{user1}"
+        );
 
         assert!(user2.contains("Current UTC date: 2026-11-30."));
         assert!(user2.contains("slot 0: harness=claude"));
         assert!(!user2.contains("slot 1: harness=codex"));
-        assert!(user2.ends_with("\n\n[User Message]\nInspect diff"), "{user2}");
+        assert!(
+            user2.ends_with("\n\n[User Message]\nInspect diff"),
+            "{user2}"
+        );
 
         assert!(user3.contains("Current UTC date: 2026-11-30."));
         assert!(!user3.contains("Available Sub-Agents"));
-        assert!(user3.ends_with("\n\n[User Message]\nInspect diff"), "{user3}");
+        assert!(
+            user3.ends_with("\n\n[User Message]\nInspect diff"),
+            "{user3}"
+        );
 
         assert!(prompt_agy_full.starts_with("[Turn Context]\n"));
         assert!(prompt_agy_full.contains("Current UTC date: 2026-11-29."));
@@ -6144,7 +6148,8 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
             trace: InvocationTrace::root(),
             origin: BotChatOrigin::Direct,
             ticket: None,
-            readonly_mcp_budget: crate::readonly_brief_mcp::TurnReadOnlyCallBudget::default_budget(),
+            readonly_mcp_budget: crate::readonly_brief_mcp::TurnReadOnlyCallBudget::default_budget(
+            ),
         };
         let target = find_direct_delegation_target(
             &turn,

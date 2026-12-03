@@ -1013,11 +1013,15 @@ impl DeskClient {
         &self,
         req: &StartSessionRequest,
     ) -> Result<StartSessionOutcome, DeskError> {
-        self.start_session_with_input(req, req.text.as_deref(), &req.attachments).await
+        self.start_session_with_input(req, req.text.as_deref(), &req.attachments)
+            .await
     }
 
     pub async fn start_session_with_input(
-        &self, options: &StartSessionRequest, text: Option<&str>, attachments: &[MessageAttachment],
+        &self,
+        options: &StartSessionRequest,
+        text: Option<&str>,
+        attachments: &[MessageAttachment],
     ) -> Result<StartSessionOutcome, DeskError> {
         let url = self.config.http_url("api/sessions")?;
         let response = self
@@ -1289,13 +1293,9 @@ impl DeskClient {
 
         match self.config.credential() {
             AuthCredential::InstallToken(_) => {
-                let bearer = self
-                    .config
-                    .bearer_header_value()
-                    .parse()
-                    .map_err(|err| {
-                        DeskError::InvalidConfig(format!("invalid bearer header: {err}"))
-                    })?;
+                let bearer = self.config.bearer_header_value().parse().map_err(|err| {
+                    DeskError::InvalidConfig(format!("invalid bearer header: {err}"))
+                })?;
                 request.headers_mut().insert(AUTHORIZATION, bearer);
             }
             AuthCredential::AttachSessionCookie {
@@ -1315,11 +1315,15 @@ impl DeskClient {
         Ok(request)
     }
 
-    pub async fn get_mcp_marketplace_catalog(&self) -> Result<McpMarketplaceCatalogResponse, DeskError> {
+    pub async fn get_mcp_marketplace_catalog(
+        &self,
+    ) -> Result<McpMarketplaceCatalogResponse, DeskError> {
         self.get_json("api/mcp-marketplace/catalog").await
     }
 
-    pub async fn list_mcp_marketplace_installs(&self) -> Result<McpMarketplaceInstallsResponse, DeskError> {
+    pub async fn list_mcp_marketplace_installs(
+        &self,
+    ) -> Result<McpMarketplaceInstallsResponse, DeskError> {
         self.get_json("api/mcp-marketplace/installs").await
     }
 
@@ -1334,7 +1338,8 @@ impl DeskClient {
         &self,
         req: &McpMarketplacePreviewTestRequest,
     ) -> Result<McpServerTestResult, DeskError> {
-        self.post_json("api/mcp-marketplace/preview-test", req).await
+        self.post_json("api/mcp-marketplace/preview-test", req)
+            .await
     }
 
     pub async fn install_mcp_marketplace(
@@ -1472,7 +1477,10 @@ impl DeskClient {
         decode_json_response(response).await
     }
 
-    pub(crate) async fn get_json<T: serde::de::DeserializeOwned>(&self, path: &str) -> Result<T, DeskError> {
+    pub(crate) async fn get_json<T: serde::de::DeserializeOwned>(
+        &self,
+        path: &str,
+    ) -> Result<T, DeskError> {
         let url = self.config.http_url(path)?;
         self.get_url_json(url).await
     }
@@ -1539,7 +1547,9 @@ async fn get_unauthenticated_json<T: serde::de::DeserializeOwned>(
 pub(crate) async fn decode_json_response<T: serde::de::DeserializeOwned>(
     response: reqwest::Response,
 ) -> Result<T, DeskError> {
-    Ok(serde_json::from_slice(response_bytes(response).await?.as_ref())?)
+    Ok(serde_json::from_slice(
+        response_bytes(response).await?.as_ref(),
+    )?)
 }
 
 async fn response_bytes(response: reqwest::Response) -> Result<impl AsRef<[u8]>, DeskError> {
@@ -1634,24 +1644,20 @@ mod tests {
 
     #[test]
     fn factory_settings_patch_omits_none_fields() {
-        let toggle_enabled =
-            serde_json::to_value(build_factory_settings_patch(Some(true), None))
-                .expect("serialize enabled patch");
+        let toggle_enabled = serde_json::to_value(build_factory_settings_patch(Some(true), None))
+            .expect("serialize enabled patch");
         assert_eq!(toggle_enabled, json!({ "factory": { "enabled": true } }));
 
-        let toggle_lessons =
-            serde_json::to_value(build_factory_settings_patch(None, Some(false)))
-                .expect("serialize lessons patch");
+        let toggle_lessons = serde_json::to_value(build_factory_settings_patch(None, Some(false)))
+            .expect("serialize lessons patch");
         assert_eq!(
             toggle_lessons,
             json!({ "factory": { "lessonsAutoInject": false } })
         );
 
-        let toggle_all = serde_json::to_value(build_factory_settings_patch(
-            Some(false),
-            Some(true),
-        ))
-        .expect("serialize full patch");
+        let toggle_all =
+            serde_json::to_value(build_factory_settings_patch(Some(false), Some(true)))
+                .expect("serialize full patch");
         assert_eq!(
             toggle_all,
             json!({
@@ -1687,21 +1693,17 @@ mod tests {
             SelfImprovementSettings::default()
         );
 
-        let patch_enabled = serde_json::to_value(build_self_improvement_settings_patch(
-            Some(true),
-            None,
-        ))
-        .expect("serialize enabled patch");
+        let patch_enabled =
+            serde_json::to_value(build_self_improvement_settings_patch(Some(true), None))
+                .expect("serialize enabled patch");
         assert_eq!(
             patch_enabled,
             json!({ "selfImprovement": { "enabled": true } })
         );
 
-        let patch_capture = serde_json::to_value(build_self_improvement_settings_patch(
-            None,
-            Some(true),
-        ))
-        .expect("serialize capture patch");
+        let patch_capture =
+            serde_json::to_value(build_self_improvement_settings_patch(None, Some(true)))
+                .expect("serialize capture patch");
         assert_eq!(
             patch_capture,
             json!({ "selfImprovement": { "captureReviewLessons": true } })
@@ -1927,8 +1929,18 @@ mod tests {
         let client = DeskClient::new(cfg).unwrap();
 
         assert!(client.start_fresh_project_pm("", "sess-1").await.is_err());
-        assert!(client.start_fresh_project_pm("proj/bad", "sess-1").await.is_err());
-        assert!(client.start_fresh_project_pm("proj-1", "   ").await.is_err());
+        assert!(
+            client
+                .start_fresh_project_pm("proj/bad", "sess-1")
+                .await
+                .is_err()
+        );
+        assert!(
+            client
+                .start_fresh_project_pm("proj-1", "   ")
+                .await
+                .is_err()
+        );
 
         assert_eq!(
             client
@@ -2489,50 +2501,57 @@ mod tests {
             for idx in 0..3 {
                 let (mut stream, _) = listener.accept().await.unwrap();
                 let mut buf = vec![0u8; 4096];
-                let n = tokio::io::AsyncReadExt::read(&mut stream, &mut buf).await.unwrap();
+                let n = tokio::io::AsyncReadExt::read(&mut stream, &mut buf)
+                    .await
+                    .unwrap();
                 let req = String::from_utf8_lossy(&buf[..n]);
-                let resp_body = match idx {
-                    0 => {
-                        assert!(req.starts_with("GET /api/sessions/resumable HTTP/1.1"));
-                        json!({
-                            "sessions": [{
-                                "id": "sess-int-1",
-                                "projectId": "proj-1",
-                                "title": "중단된 작업",
-                                "role": "worker",
-                                "status": "interrupted",
-                                "provider": "agy",
-                                "accountId": "acct-agy-1",
-                                "updatedAt": "2026-11-29T00:00:00Z",
-                                "reason": "server_restart"
-                            }]
-                        })
-                        .to_string()
-                    }
-                    1 => {
-                        assert!(req.starts_with("POST /api/sessions/sess-int-1/resume-recovery HTTP/1.1"));
-                        json!({
-                            "ok": true,
-                            "sessionId": "sess-int-1",
-                            "alreadyQueued": false,
-                            "turnId": "turn-rec-1"
-                        })
-                        .to_string()
-                    }
-                    _ => {
-                        assert!(req.starts_with("GET /api/mcp/preview?projectId=proj-1&botId=bot-1 HTTP/1.1"));
-                        json!({
-                            "servers": [{
-                                "id": "mcp-gh",
-                                "name": "GitHub",
-                                "transport": "http",
-                                "status": "connect_on_send",
-                                "scope": "project"
-                            }]
-                        })
-                        .to_string()
-                    }
-                };
+                let resp_body =
+                    match idx {
+                        0 => {
+                            assert!(req.starts_with("GET /api/sessions/resumable HTTP/1.1"));
+                            json!({
+                                "sessions": [{
+                                    "id": "sess-int-1",
+                                    "projectId": "proj-1",
+                                    "title": "중단된 작업",
+                                    "role": "worker",
+                                    "status": "interrupted",
+                                    "provider": "agy",
+                                    "accountId": "acct-agy-1",
+                                    "updatedAt": "2026-11-29T00:00:00Z",
+                                    "reason": "server_restart"
+                                }]
+                            })
+                            .to_string()
+                        }
+                        1 => {
+                            assert!(req.starts_with(
+                                "POST /api/sessions/sess-int-1/resume-recovery HTTP/1.1"
+                            ));
+                            json!({
+                                "ok": true,
+                                "sessionId": "sess-int-1",
+                                "alreadyQueued": false,
+                                "turnId": "turn-rec-1"
+                            })
+                            .to_string()
+                        }
+                        _ => {
+                            assert!(req.starts_with(
+                                "GET /api/mcp/preview?projectId=proj-1&botId=bot-1 HTTP/1.1"
+                            ));
+                            json!({
+                                "servers": [{
+                                    "id": "mcp-gh",
+                                    "name": "GitHub",
+                                    "transport": "http",
+                                    "status": "connect_on_send",
+                                    "scope": "project"
+                                }]
+                            })
+                            .to_string()
+                        }
+                    };
                 let http_resp = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                     resp_body.len(),
@@ -2578,7 +2597,9 @@ mod tests {
         let server = tokio::spawn(async move {
             let (mut stream, _) = listener.accept().await.unwrap();
             let mut buf = vec![0u8; 4096];
-            let n = tokio::io::AsyncReadExt::read(&mut stream, &mut buf).await.unwrap();
+            let n = tokio::io::AsyncReadExt::read(&mut stream, &mut buf)
+                .await
+                .unwrap();
             let req = String::from_utf8_lossy(&buf[..n]);
             assert!(req.starts_with("POST /api/providers/agy/refresh-models HTTP/1.1"));
             assert!(req.ends_with("{}"));

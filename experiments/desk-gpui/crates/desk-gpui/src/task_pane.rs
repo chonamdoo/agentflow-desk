@@ -11,7 +11,8 @@ use gpui::{
 };
 
 use crate::bot_avatars::{
-    ResolvedBotAvatar, render_composite_group_avatar, render_resolved_bot_avatar, resolve_bot_avatar,
+    ResolvedBotAvatar, render_composite_group_avatar, render_resolved_bot_avatar,
+    resolve_bot_avatar,
 };
 use crate::composer::{ComposerBuffer, CursorBlink};
 use crate::features::qa::state::OverallQaVerdict;
@@ -77,7 +78,9 @@ pub fn project_task_status_spec(task: &ProjectTaskSidebarItem) -> StatusBadgeSpe
     }
 }
 
-pub fn project_task_status_tag(task: &ProjectTaskSidebarItem) -> Option<(&'static str, StatusTone)> {
+pub fn project_task_status_tag(
+    task: &ProjectTaskSidebarItem,
+) -> Option<(&'static str, StatusTone)> {
     if task.is_draft {
         return Some(("초안", StatusTone::Needs));
     }
@@ -1275,68 +1278,63 @@ impl Render for TaskListPane {
                     ),
             );
 
-        let search_trigger = div()
-            .w_full()
-            .flex_shrink_0()
-            .px(px(10.0))
-            .pt(px(10.0))
-            .pb(px(6.0))
-            .child(
-                div()
-                    .when_some(self.layout_probe.clone(), |el, probe| {
-                        el.on_children_prepainted(move |children, _, _| {
-                            if let Ok(mut map) = probe.lock() {
-                                if let Some(b) = children.first().copied() {
-                                    map.insert("tasks-filter-icon", b);
+        let search_trigger =
+            div()
+                .w_full()
+                .flex_shrink_0()
+                .px(px(10.0))
+                .pt(px(10.0))
+                .pb(px(6.0))
+                .child(
+                    div()
+                        .when_some(self.layout_probe.clone(), |el, probe| {
+                            el.on_children_prepainted(move |children, _, _| {
+                                if let Ok(mut map) = probe.lock() {
+                                    if let Some(b) = children.first().copied() {
+                                        map.insert("tasks-filter-icon", b);
+                                    }
+                                    if let Some(b) = children.get(1).copied() {
+                                        map.insert("tasks-filter-input", b);
+                                    }
+                                    if let Some(b) = children.get(2).copied() {
+                                        map.insert("tasks-filter-trail", b);
+                                    }
                                 }
-                                if let Some(b) = children.get(1).copied() {
-                                    map.insert("tasks-filter-input", b);
-                                }
-                                if let Some(b) = children.get(2).copied() {
-                                    map.insert("tasks-filter-trail", b);
-                                }
-                            }
+                            })
                         })
-                    })
-                    .id("tasks-filter-box")
-                    .relative()
-                    .h(px(33.0))
-                    .min_w_0()
-                    .w_full()
-                    .flex()
-                    .items_center()
-                    .gap(px(7.0))
-                    .px(px(10.0))
-                    .rounded(px(radius::MD))
-                    .bg(rgb(palette.s1))
-                    .border_1()
-                    .border_color(if filter_active {
-                        palette.active_border()
-                    } else {
-                        rgba(palette.line2)
-                    })
-                    .shadow(palette.lift_1())
-                    .cursor_text()
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _, window, cx| {
-                            cx.stop_propagation();
-                            this.focus_filter(window, cx);
-                        }),
-                    )
-                    .child(
-                        div().flex_shrink_0().child(icon_svg(
+                        .id("tasks-filter-box")
+                        .relative()
+                        .h(px(33.0))
+                        .min_w_0()
+                        .w_full()
+                        .flex()
+                        .items_center()
+                        .gap(px(7.0))
+                        .px(px(10.0))
+                        .rounded(px(radius::MD))
+                        .bg(rgb(palette.s1))
+                        .border_1()
+                        .border_color(if filter_active {
+                            palette.active_border()
+                        } else {
+                            rgba(palette.line2)
+                        })
+                        .shadow(palette.lift_1())
+                        .cursor_text()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, window, cx| {
+                                cx.stop_propagation();
+                                this.focus_filter(window, cx);
+                            }),
+                        )
+                        .child(div().flex_shrink_0().child(icon_svg(
                             IconName::Search,
                             13.5,
                             Hsla::from(rgb(palette.fg4)),
-                        )),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .overflow_hidden()
-                            .child(SidebarFilterHook {
+                        )))
+                        .child(div().flex_1().min_w_0().overflow_hidden().child(
+                            SidebarFilterHook {
                                 pane: cx.entity().clone(),
                                 palette,
                                 text: self.filter_composer.text().to_string(),
@@ -1344,35 +1342,36 @@ impl Render for TaskListPane {
                                 marked: self.filter_composer.marked_range(),
                                 focused: filter_active,
                                 caret_visible: filter_caret_visible,
-                            }),
-                    )
-                    .child(if has_query {
-                        div()
-                            .id("tasks-filter-clear")
-                            .flex_shrink_0()
-                            .size(px(18.0))
-                            .rounded_sm()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .hover(|s| s.bg(rgb(palette.s2)))
-                            .cursor_pointer()
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    this.clear_filter(cx);
-                                }),
-                            )
-                            .child(icon_svg(
-                                IconName::Close,
-                                11.0,
-                                Hsla::from(rgb(palette.fg3)),
-                            ))
-                    } else {
-                        kbd_chip(palette, crate::theme::SHORTCUT_SEARCH_HINT).id("tasks-filter-kbd")
-                    }),
-            );
+                            },
+                        ))
+                        .child(if has_query {
+                            div()
+                                .id("tasks-filter-clear")
+                                .flex_shrink_0()
+                                .size(px(18.0))
+                                .rounded_sm()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .hover(|s| s.bg(rgb(palette.s2)))
+                                .cursor_pointer()
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.clear_filter(cx);
+                                    }),
+                                )
+                                .child(icon_svg(
+                                    IconName::Close,
+                                    11.0,
+                                    Hsla::from(rgb(palette.fg3)),
+                                ))
+                        } else {
+                            kbd_chip(palette, crate::theme::SHORTCUT_SEARCH_HINT)
+                                .id("tasks-filter-kbd")
+                        }),
+                );
 
         let settings_active = self.active_selection == SidebarSelection::Settings;
         let on_settings = self.callbacks.on_select_settings.clone();
@@ -1488,35 +1487,44 @@ impl Render for TaskListPane {
             let search_body = if count == 0 {
                 render_empty_sidebar(true, palette, cx)
             } else {
-                div().flex_1().min_h_0().size_full().px_2().pt_2().pb(px(28.0)).child(
-                    uniform_list(
-                        "task-list-items",
-                        count,
-                        cx.processor(move |this: &mut Self, range: Range<usize>, _window, cx| {
-                            let probe = this.layout_probe.clone();
-                            let mut out = Vec::with_capacity(range.len());
-                            for ix in range {
-                                let Some(entry) = entries.get(ix) else {
-                                    continue;
-                                };
-                                let is_selected = ix == selected_ix;
-                                out.push(render_task_row(
-                                    ix,
-                                    entry,
-                                    is_selected,
-                                    active_sid.as_deref(),
-                                    palette,
-                                    if ix == 0 { probe.clone() } else { None },
-                                    cx,
-                                ));
-                            }
-                            out
-                        }),
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .size_full()
+                    .px_2()
+                    .pt_2()
+                    .pb(px(28.0))
+                    .child(
+                        uniform_list(
+                            "task-list-items",
+                            count,
+                            cx.processor(
+                                move |this: &mut Self, range: Range<usize>, _window, cx| {
+                                    let probe = this.layout_probe.clone();
+                                    let mut out = Vec::with_capacity(range.len());
+                                    for ix in range {
+                                        let Some(entry) = entries.get(ix) else {
+                                            continue;
+                                        };
+                                        let is_selected = ix == selected_ix;
+                                        out.push(render_task_row(
+                                            ix,
+                                            entry,
+                                            is_selected,
+                                            active_sid.as_deref(),
+                                            palette,
+                                            if ix == 0 { probe.clone() } else { None },
+                                            cx,
+                                        ));
+                                    }
+                                    out
+                                },
+                            ),
+                        )
+                        .track_scroll(self.scroll_handle.clone())
+                        .pb(px(36.0))
+                        .size_full(),
                     )
-                    .track_scroll(self.scroll_handle.clone())
-                    .pb(px(36.0))
-                    .size_full(),
-                )
             };
 
             return root.child(search_body).child(footer);
@@ -1825,8 +1833,7 @@ impl Render for TaskListPane {
                     bots_expanded,
                 );
                 for (ix, bot) in visible_bots.iter().enumerate() {
-                    let is_active =
-                        matches!(&self.active_selection, SidebarSelection::Bot(id) if id == &bot.bot_id);
+                    let is_active = matches!(&self.active_selection, SidebarSelection::Bot(id) if id == &bot.bot_id);
                     let live_badge = bot_live_status_badge(bot);
                     let bot_id = bot.bot_id.clone();
                     let del_bot_id = bot.bot_id.clone();
@@ -2089,11 +2096,11 @@ fn render_primary_sidebar_row(
                 .items_center()
                 .gap(px(9.0))
                 .min_w_0()
-                .child(div().flex_shrink_0().child(icon_svg(
-                    icon,
-                    15.0,
-                    Hsla::from(icon_color),
-                )))
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .child(icon_svg(icon, 15.0, Hsla::from(icon_color))),
+                )
                 .child(
                     div()
                         .flex_1()
@@ -2645,11 +2652,7 @@ fn render_sidebar_bot_row(
                 ),
         );
 
-    let mut trailing = div()
-        .flex_shrink_0()
-        .flex()
-        .items_center()
-        .gap(px(4.0));
+    let mut trailing = div().flex_shrink_0().flex().items_center().gap(px(4.0));
 
     if let Some(pill) = params.badge {
         let (fg, bg, border) = palette.badge_colors(pill.tone);
@@ -2790,11 +2793,11 @@ fn render_flat_entity_row(
                         .on_click(on_toggle_collapse)
                         .child(icon_svg(chevron_icon, 11.0, Hsla::from(chevron_color))),
                 )
-                .child(div().flex_shrink_0().child(icon_svg(
-                    icon,
-                    14.5,
-                    Hsla::from(icon_color),
-                )))
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .child(icon_svg(icon, 14.5, Hsla::from(icon_color))),
+                )
                 .child(
                     div()
                         .flex_1()
@@ -2877,11 +2880,7 @@ fn render_flat_entity_row(
                         cx.stop_propagation();
                     })
                     .on_click(on_new_task)
-                    .child(icon_svg(
-                        IconName::Plus,
-                        12.0,
-                        Hsla::from(rgb(palette.fg3)),
-                    )),
+                    .child(icon_svg(IconName::Plus, 12.0, Hsla::from(rgb(palette.fg3)))),
             )
             .child(delete_btn),
     )
@@ -2901,8 +2900,10 @@ fn render_sidebar_project_task_row(
         palette.tone_hex(spec.tone)
     };
     let row_id = SharedString::from(format!("sidebar-task-{}-{}", task.project_id, task.id));
-    let delete_id =
-        SharedString::from(format!("sidebar-task-delete-{}-{}", task.project_id, task.id));
+    let delete_id = SharedString::from(format!(
+        "sidebar-task-delete-{}-{}",
+        task.project_id, task.id
+    ));
     let task_pid = task.project_id.clone();
     let task_sid = task.session_id.clone();
     let task_is_draft = task.is_draft;
@@ -2987,11 +2988,7 @@ fn render_sidebar_project_task_row(
                 ),
         );
 
-    let mut trailing = div()
-        .flex()
-        .items_center()
-        .gap(px(4.0))
-        .flex_shrink_0();
+    let mut trailing = div().flex().items_center().gap(px(4.0)).flex_shrink_0();
 
     if let Some((tag_label, tag_tone)) = project_task_status_tag(task) {
         let (fg, bg, border) = palette.badge_colors(tag_tone);
@@ -3555,7 +3552,9 @@ mod tests {
 
         assert!(should_show_sidebar_rooms(&[]));
         assert!(should_show_create_group_room_button(&[]));
-        assert!(should_show_create_group_room_button(std::slice::from_ref(&bot)));
+        assert!(should_show_create_group_room_button(std::slice::from_ref(
+            &bot
+        )));
         let second_bot = BotSidebarItem {
             bot_id: "b2".into(),
             title: "리뷰봇".into(),
@@ -3864,8 +3863,14 @@ mod tests {
         let mut bots_collapsed = false;
         let mut rooms_collapsed = false;
 
-        assert_eq!(sidebar_section_collapsed_count_label(bots_collapsed, 8), None);
-        assert_eq!(sidebar_section_collapsed_count_label(rooms_collapsed, 3), None);
+        assert_eq!(
+            sidebar_section_collapsed_count_label(bots_collapsed, 8),
+            None
+        );
+        assert_eq!(
+            sidebar_section_collapsed_count_label(rooms_collapsed, 3),
+            None
+        );
 
         assert!(toggle_sidebar_section_collapsed(&mut bots_collapsed));
         assert!(bots_collapsed);
@@ -3878,7 +3883,10 @@ mod tests {
             sidebar_section_collapsed_count_label(bots_collapsed, 0).as_deref(),
             Some("0")
         );
-        assert_eq!(sidebar_section_collapsed_count_label(rooms_collapsed, 3), None);
+        assert_eq!(
+            sidebar_section_collapsed_count_label(rooms_collapsed, 3),
+            None
+        );
 
         assert!(toggle_sidebar_section_collapsed(&mut rooms_collapsed));
         assert!(bots_collapsed);
@@ -3895,7 +3903,10 @@ mod tests {
         assert!(!toggle_sidebar_section_collapsed(&mut bots_collapsed));
         assert!(!bots_collapsed);
         assert!(rooms_collapsed);
-        assert_eq!(sidebar_section_collapsed_count_label(bots_collapsed, 8), None);
+        assert_eq!(
+            sidebar_section_collapsed_count_label(bots_collapsed, 8),
+            None
+        );
         assert_eq!(
             sidebar_section_collapsed_count_label(rooms_collapsed, 3).as_deref(),
             Some("3")

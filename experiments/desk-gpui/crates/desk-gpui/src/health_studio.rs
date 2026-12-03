@@ -1,11 +1,10 @@
 use std::sync::Arc;
 
 use desk_protocol::{
-    BotHealthEntryDto, BotHealthStatusDto, BotSkillHealthSummaryDto,
-    CreateOncallReproPlanRequest, HEALTH_STUDIO_DEFAULT_WINDOW_DAYS,
-    HEALTH_STUDIO_MAX_HILL_ROUNDS, HealthStudioSnapshot, HillClimbRunSummaryDto,
-    IncidentSeverityDto, OncallReproPlanDto, ReproApprovalStatusDto, ReproSurfaceDto,
-    SkillHealthEntryDto, is_oncall_repro_disabled,
+    BotHealthEntryDto, BotHealthStatusDto, BotSkillHealthSummaryDto, CreateOncallReproPlanRequest,
+    HEALTH_STUDIO_DEFAULT_WINDOW_DAYS, HEALTH_STUDIO_MAX_HILL_ROUNDS, HealthStudioSnapshot,
+    HillClimbRunSummaryDto, IncidentSeverityDto, OncallReproPlanDto, ReproApprovalStatusDto,
+    ReproSurfaceDto, SkillHealthEntryDto, is_oncall_repro_disabled,
 };
 use gpui::{
     App, Context, Div, FocusHandle, Focusable, FontWeight, InteractiveElement, IntoElement,
@@ -229,7 +228,10 @@ pub fn translate_error_ko(raw: &str) -> String {
             "owner_approval_required",
             "데스크톱 소유자 세션에서만 재현 계획을 승인하거나 거절할 수 있습니다.",
         ),
-        ("already_decided", "이미 승인 또는 거절 처리가 끝난 계획입니다."),
+        (
+            "already_decided",
+            "이미 승인 또는 거절 처리가 끝난 계획입니다.",
+        ),
         (
             "repro_queue_full",
             "승인 대기 중인 계획이 최대치에 도달했습니다. 기존 계획을 먼저 처리해 주세요.",
@@ -284,14 +286,17 @@ pub fn total_estimated_cost_usd(summary: &BotSkillHealthSummaryDto) -> f64 {
     summary
         .bots
         .iter()
-        .map(|b| if b.estimated_cost_usd.is_finite() { b.estimated_cost_usd } else { 0.0 })
+        .map(|b| {
+            if b.estimated_cost_usd.is_finite() {
+                b.estimated_cost_usd
+            } else {
+                0.0
+            }
+        })
         .sum()
 }
 
-pub fn filter_bots(
-    bots: &[BotHealthEntryDto],
-    filter: BotHealthFilter,
-) -> Vec<&BotHealthEntryDto> {
+pub fn filter_bots(bots: &[BotHealthEntryDto], filter: BotHealthFilter) -> Vec<&BotHealthEntryDto> {
     bots.iter()
         .filter(|bot| filter.matches(bot.health_status))
         .collect()
@@ -372,8 +377,9 @@ impl HealthStudioPane {
         match result {
             Ok(plan) => {
                 self.selected_plan_id = Some(plan.plan_id);
-                self.action_notice =
-                    Some("읽기 전용 재현 계획이 생성되었습니다. 소유자 승인 대기 중입니다.".to_string());
+                self.action_notice = Some(
+                    "읽기 전용 재현 계획이 생성되었습니다. 소유자 승인 대기 중입니다.".to_string(),
+                );
                 let req_gen = self.begin_loading(cx);
                 let on_refresh = self.callbacks.on_refresh.clone();
                 on_refresh(self.window_days, req_gen);
@@ -667,11 +673,7 @@ impl HealthStudioPane {
             .child(status_pill(palette, glyph, badge_label, tone))
     }
 
-    fn render_bot_health_tab(
-        &self,
-        palette: &ThemePalette,
-        cx: &mut Context<Self>,
-    ) -> Div {
+    fn render_bot_health_tab(&self, palette: &ThemePalette, cx: &mut Context<Self>) -> Div {
         let mut col = div().w_full().flex().flex_col().gap(px(16.0));
 
         let mut filter_bar = div()
@@ -832,18 +834,13 @@ impl HealthStudioPane {
         col = col.child(stats_row);
 
         let visible_bots = filter_bots(&summary.bots, self.bot_filter);
-        let mut bots_section = div()
-            .w_full()
-            .flex()
-            .flex_col()
-            .gap(px(8.0))
-            .child(
-                div()
-                    .text_size(px(type_scale::TITLE))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(palette.fg))
-                    .child(format!("봇별 실행 건강 ({})", visible_bots.len())),
-            );
+        let mut bots_section = div().w_full().flex().flex_col().gap(px(8.0)).child(
+            div()
+                .text_size(px(type_scale::TITLE))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(palette.fg))
+                .child(format!("봇별 실행 건강 ({})", visible_bots.len())),
+        );
         if visible_bots.is_empty() {
             bots_section = bots_section.child(
                 well_surface(palette)
@@ -859,18 +856,13 @@ impl HealthStudioPane {
         }
         col = col.child(bots_section);
 
-        let mut skills_section = div()
-            .w_full()
-            .flex()
-            .flex_col()
-            .gap(px(8.0))
-            .child(
-                div()
-                    .text_size(px(type_scale::TITLE))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(palette.fg))
-                    .child(format!("스킬별 배포·건강 현황 ({})", summary.skills.len())),
-            );
+        let mut skills_section = div().w_full().flex().flex_col().gap(px(8.0)).child(
+            div()
+                .text_size(px(type_scale::TITLE))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(palette.fg))
+                .child(format!("스킬별 배포·건강 현황 ({})", summary.skills.len())),
+        );
         if summary.skills.is_empty() {
             skills_section = skills_section.child(
                 well_surface(palette)
@@ -1445,11 +1437,7 @@ impl HealthStudioPane {
         detail.child(diag_box)
     }
 
-    fn render_hill_climb_card(
-        &self,
-        palette: &ThemePalette,
-        run: &HillClimbRunSummaryDto,
-    ) -> Div {
+    fn render_hill_climb_card(&self, palette: &ThemePalette, run: &HillClimbRunSummaryDto) -> Div {
         let (glyph, verdict_label, tone) = hill_climb_verdict_badge(&run.verdict);
         let winner_label = match run.blind_ab_winner.as_deref() {
             Some("candidate") => "후보안 우세",
@@ -1895,16 +1883,17 @@ impl Render for HealthStudioPane {
             );
         }
 
-        let body_inner = div()
-            .w_full()
-            .px(px(20.0))
-            .py(px(18.0))
-            .pb(px(36.0))
-            .child(match self.active_tab {
-                HealthStudioTab::BotHealth => self.render_bot_health_tab(palette, cx),
-                HealthStudioTab::OncallRepro => self.render_repro_tab(palette, cx),
-                HealthStudioTab::HillClimb => self.render_hill_climb_tab(palette, cx),
-            });
+        let body_inner =
+            div()
+                .w_full()
+                .px(px(20.0))
+                .py(px(18.0))
+                .pb(px(36.0))
+                .child(match self.active_tab {
+                    HealthStudioTab::BotHealth => self.render_bot_health_tab(palette, cx),
+                    HealthStudioTab::OncallRepro => self.render_repro_tab(palette, cx),
+                    HealthStudioTab::HillClimb => self.render_hill_climb_tab(palette, cx),
+                });
 
         div()
             .id("health-studio-pane")

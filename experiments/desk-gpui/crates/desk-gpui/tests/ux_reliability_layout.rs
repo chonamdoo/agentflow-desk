@@ -812,8 +812,12 @@ fn measure_mobile_pairing_modal_and_devices(
     for count in [0usize, 2, 10] {
         for mode in [ThemeMode::Dark, ThemeMode::Light] {
             let palette = ThemePalette::for_mode(mode);
-            for (vp_w, vp_h) in [(420.0_f32, 640.0), (560.0, 640.0), (900.0, 640.0), (1280.0, 800.0)]
-            {
+            for (vp_w, vp_h) in [
+                (420.0_f32, 640.0),
+                (560.0, 640.0),
+                (900.0, 640.0),
+                (1280.0, 800.0),
+            ] {
                 let measured_slot: Rc<RefCell<Option<MobilePairingMeasuredBounds>>> =
                     Rc::new(RefCell::new(None));
                 let cap = Rc::clone(&measured_slot);
@@ -906,9 +910,8 @@ fn measure_mobile_pairing_modal_and_devices(
                 }
 
                 if count == 10 && vp_h <= 640.0 {
-                    let (max_off, bounds) = view.read_with(cx, |v, _| {
-                        (v.scroll.max_offset(), v.scroll.bounds())
-                    });
+                    let (max_off, bounds) =
+                        view.read_with(cx, |v, _| (v.scroll.max_offset(), v.scroll.bounds()));
                     if px_f(max_off.height) <= 1.0 {
                         failures.push(format!(
                             "{tag}: expected overflow scroll max_offset.height > 1.0, got {:.1}",
@@ -950,7 +953,8 @@ fn measure_fixed_height_scroll_containers(
     cx: &mut App,
     failures: &mut Vec<String>,
 ) {
-    let make_approval = |ix: usize| InboxItemView {
+    let make_approval = |ix: usize| {
+        InboxItemView {
         id: format!("apr-thread-{ix}"),
         kind: "approval".to_string(),
         status: "open".to_string(),
@@ -960,6 +964,7 @@ fn measure_fixed_height_scroll_containers(
         project_id: Some("p-1".to_string()),
         session_id: Some("s-1".to_string()),
         request_id: Some(format!("req-t{ix}")),
+    }
     };
 
     for count in [1usize, 4] {
@@ -968,7 +973,13 @@ fn measure_fixed_height_scroll_containers(
             p.pending_approvals = (0..count).map(make_approval).collect();
             p
         });
-        prepaint_sized(thread_pane.clone().into_any_element(), 760.0, 640.0, window, cx);
+        prepaint_sized(
+            thread_pane.clone().into_any_element(),
+            760.0,
+            640.0,
+            window,
+            cx,
+        );
         let (max_off, bounds) = thread_pane.read_with(cx, |p, _| {
             (
                 p.approvals_scroll_handle.max_offset(),
@@ -992,7 +1003,13 @@ fn measure_fixed_height_scroll_containers(
                 p.approvals_scroll_handle
                     .set_offset(point(px(0.0), -max_off.height));
             });
-            prepaint_sized(thread_pane.clone().into_any_element(), 760.0, 640.0, window, cx);
+            prepaint_sized(
+                thread_pane.clone().into_any_element(),
+                760.0,
+                640.0,
+                window,
+                cx,
+            );
             let scrolled_off = thread_pane.read_with(cx, |p, _| p.approvals_scroll_handle.offset());
             if px_f(scrolled_off.y).abs() + 1.0 < px_f(max_off.height) {
                 failures.push(format!(
@@ -1035,9 +1052,18 @@ fn measure_fixed_height_scroll_containers(
         p.selected_item_id = Some("apr-long-detail".to_string());
         p
     });
-    prepaint_sized(inbox_pane.clone().into_any_element(), 900.0, 420.0, window, cx);
+    prepaint_sized(
+        inbox_pane.clone().into_any_element(),
+        900.0,
+        420.0,
+        window,
+        cx,
+    );
     let (inbox_max_off, inbox_vp_bounds) = inbox_pane.read_with(cx, |p, _| {
-        (p.detail_scroll_handle.max_offset(), p.detail_scroll_handle.bounds())
+        (
+            p.detail_scroll_handle.max_offset(),
+            p.detail_scroll_handle.bounds(),
+        )
     });
     if px_f(inbox_max_off.height) <= 1.0 {
         failures.push(format!(
@@ -1188,11 +1214,8 @@ fn measure_manual_refresh_account_card(
                 }
                 let _ = card_kids_cap;
             }
-            let agy_label_w = coretext_single_line_width(
-                "Antigravity (기본) 수동 새로고침 테스트",
-                12.5,
-                window,
-            );
+            let agy_label_w =
+                coretext_single_line_width("Antigravity (기본) 수동 새로고침 테스트", 12.5, window);
             if width >= 760.0 && px_f(info.size.width) + 1.0 < agy_label_w {
                 failures.push(format!(
                     "{tag}: agy account info width {:.1} < label CoreText width {:.1}",
@@ -1347,7 +1370,8 @@ fn measure_provider_accounts_registry_variants(
                 let outer = prepaint_measured(el, outer_slot, width, 1200.0, window, cx);
                 let children = children_slot.borrow().clone();
                 let tag = format!("accounts_reg[{reg_tag}]/{mode:?}@{width:.0}");
-                let (top_p, bot_p, delta) = check_symmetric_padding(&tag, outer, &children, failures);
+                let (top_p, bot_p, delta) =
+                    check_symmetric_padding(&tag, outer, &children, failures);
                 let map = probe.lock().expect("probe").clone();
                 if count > 0 {
                     let info = map.get("acct-row-0-info").copied().unwrap_or_default();
@@ -1466,7 +1490,9 @@ fn measure_group_room_markdown_and_proposal_cards(
             for seq in 0..32usize {
                 let id = id_probe_ctx.next_block_id();
                 if !allocated_ids.insert(id) {
-                    failures.push(format!("duplicate MarkdownBlockTextCtx::next_block_id at {seq}"));
+                    failures.push(format!(
+                        "duplicate MarkdownBlockTextCtx::next_block_id at {seq}"
+                    ));
                 }
             }
             let outer_slot: Rc<RefCell<Option<Bounds<Pixels>>>> = Rc::new(RefCell::new(None));
@@ -1487,7 +1513,10 @@ fn measure_group_room_markdown_and_proposal_cards(
             let block_kids = block_kids_slot.borrow().clone();
             let md_tag = format!("room_md_table/{mode:?}@{width:.0}");
             if block_kids.len() < 4 {
-                failures.push(format!("{md_tag}: expected >= 4 blocks, got {}", block_kids.len()));
+                failures.push(format!(
+                    "{md_tag}: expected >= 4 blocks, got {}",
+                    block_kids.len()
+                ));
             }
             for (ix, child) in block_kids.iter().enumerate() {
                 check_vertical_crush(&format!("{md_tag}:block-{ix}"), *child, failures);
@@ -1526,18 +1555,18 @@ fn measure_group_room_markdown_and_proposal_cards(
             let tbl_el = gpui::StatefulInteractiveElement::overflow_x_scroll(
                 gpui::InteractiveElement::id(div(), "ux-room-gfm-table-check").w_full(),
             )
-                .child(
-                    crate::thread_pane::render_markdown_table_inner(
-                        &tbl_headers,
-                        &tbl_rows,
-                        md_style,
-                        None,
-                    )
-                    .on_children_prepainted(move |kids, _, _| {
-                        *tbl_row_kids_cap.borrow_mut() = kids;
-                    }),
+            .child(
+                crate::thread_pane::render_markdown_table_inner(
+                    &tbl_headers,
+                    &tbl_rows,
+                    md_style,
+                    None,
                 )
-                .into_any_element();
+                .on_children_prepainted(move |kids, _, _| {
+                    *tbl_row_kids_cap.borrow_mut() = kids;
+                }),
+            )
+            .into_any_element();
             let tbl_outer = prepaint_measured(tbl_el, tbl_outer_slot, width, 400.0, window, cx);
             let tbl_row_kids = tbl_row_kids_slot.borrow().clone();
             let tbl_box = tbl_row_kids.first().copied().unwrap_or_default();
@@ -1672,13 +1701,22 @@ fn measure_group_room_markdown_and_proposal_cards(
             let pill_kids = pill_kids_slot.borrow().clone();
             let pill_tag = format!("room_pills/{mode:?}@{width:.0}");
             assert_eq!(pill_kids.len(), 2, "{pill_tag}: expected 2 pills");
-            for (name, b) in [("handoff-chip", pill_kids[0]), ("token-budget-pill", pill_kids[1])] {
+            for (name, b) in [
+                ("handoff-chip", pill_kids[0]),
+                ("token-budget-pill", pill_kids[1]),
+            ] {
                 check_vertical_crush(&format!("{pill_tag}:{name}"), b, failures);
                 if px_f(b.size.width) < 40.0 {
-                    failures.push(format!("{pill_tag}:{name} width {:.1} < 40px", px_f(b.size.width)));
+                    failures.push(format!(
+                        "{pill_tag}:{name} width {:.1} < 40px",
+                        px_f(b.size.width)
+                    ));
                 }
                 if px_f(b.size.height) > 44.0 {
-                    failures.push(format!("{pill_tag}:{name} wrapped too tall {:.1}px", px_f(b.size.height)));
+                    failures.push(format!(
+                        "{pill_tag}:{name} wrapped too tall {:.1}px",
+                        px_f(b.size.height)
+                    ));
                 }
                 if px_f(b.right()) > px_f(pills_outer.right()) + EPS {
                     failures.push(format!(
@@ -2293,7 +2331,12 @@ fn measure_wave2_virtualized_transcript_prepend_anchor_and_compact_card(
         window,
         cx,
     );
-    let room_vp_before = bots_pane.read(cx).room_list_state.viewport_bounds().origin.y;
+    let room_vp_before = bots_pane
+        .read(cx)
+        .room_list_state
+        .viewport_bounds()
+        .origin
+        .y;
     let room_row_y_before = bots_pane
         .read(cx)
         .room_list_state
@@ -2349,7 +2392,12 @@ fn measure_wave2_virtualized_transcript_prepend_anchor_and_compact_card(
         window,
         cx,
     );
-    let room_vp_after = bots_pane.read(cx).room_list_state.viewport_bounds().origin.y;
+    let room_vp_after = bots_pane
+        .read(cx)
+        .room_list_state
+        .viewport_bounds()
+        .origin
+        .y;
     let room_row_y_after = bots_pane
         .read(cx)
         .room_list_state
@@ -2370,10 +2418,13 @@ fn measure_wave2_virtualized_transcript_prepend_anchor_and_compact_card(
         ));
     }
 
-    bots_pane.read(cx).room_list_state.scroll_to(gpui::ListOffset {
-        item_ix: 0,
-        offset_in_item: px(0.0),
-    });
+    bots_pane
+        .read(cx)
+        .room_list_state
+        .scroll_to(gpui::ListOffset {
+            item_ix: 0,
+            offset_in_item: px(0.0),
+        });
     let _ = prepaint_measured(
         div()
             .w(px(380.0))
@@ -2386,7 +2437,12 @@ fn measure_wave2_virtualized_transcript_prepend_anchor_and_compact_card(
         window,
         cx,
     );
-    let header_vp_before = bots_pane.read(cx).room_list_state.viewport_bounds().origin.y;
+    let header_vp_before = bots_pane
+        .read(cx)
+        .room_list_state
+        .viewport_bounds()
+        .origin
+        .y;
     let first_msg_y_before = bots_pane
         .read(cx)
         .room_list_state
@@ -2433,7 +2489,12 @@ fn measure_wave2_virtualized_transcript_prepend_anchor_and_compact_card(
             cx,
         );
     }
-    let header_vp_after = bots_pane.read(cx).room_list_state.viewport_bounds().origin.y;
+    let header_vp_after = bots_pane
+        .read(cx)
+        .room_list_state
+        .viewport_bounds()
+        .origin
+        .y;
     let first_msg_y_after = bots_pane
         .read(cx)
         .room_list_state
@@ -2531,7 +2592,10 @@ fn measure_genui_narrow_table_and_expired_proposal(
                 ));
             }
             if rows.len() != 3 {
-                failures.push(format!("{tag}: expected 3 rows (header + 2), got {}", rows.len()));
+                failures.push(format!(
+                    "{tag}: expected 3 rows (header + 2), got {}",
+                    rows.len()
+                ));
             }
             for (r_ix, row_b) in rows.iter().enumerate() {
                 check_vertical_crush(&format!("{tag}:row-{r_ix}"), *row_b, failures);
@@ -2573,8 +2637,9 @@ fn measure_genui_narrow_table_and_expired_proposal(
                 palette,
                 on_select: None,
             };
-            let exp_el = crate::genui_view::render_room_action_proposal_card(&expired_card, &exp_ctx)
-                .into_any_element();
+            let exp_el =
+                crate::genui_view::render_room_action_proposal_card(&expired_card, &exp_ctx)
+                    .into_any_element();
             let exp_outer = prepaint_measured(exp_el, exp_outer_slot, width, 400.0, window, cx);
             let exp_tag = format!("expired_proposal/{mode:?}@{width:.0}");
             check_vertical_crush(&exp_tag, exp_outer, failures);

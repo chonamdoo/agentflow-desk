@@ -505,18 +505,12 @@ fn extract_claude_cache_creation_split(usage: &Value, flat_cache_write: i64) -> 
     else {
         return (flat_cache_write.max(0), 0, false);
     };
-    let w5m = json_i64(
-        cc,
-        &["ephemeral_5m_input_tokens", "ephemeral5mInputTokens"],
-    )
-    .unwrap_or(0)
-    .max(0);
-    let w1h = json_i64(
-        cc,
-        &["ephemeral_1h_input_tokens", "ephemeral1hInputTokens"],
-    )
-    .unwrap_or(0)
-    .max(0);
+    let w5m = json_i64(cc, &["ephemeral_5m_input_tokens", "ephemeral5mInputTokens"])
+        .unwrap_or(0)
+        .max(0);
+    let w1h = json_i64(cc, &["ephemeral_1h_input_tokens", "ephemeral1hInputTokens"])
+        .unwrap_or(0)
+        .max(0);
     if w5m == 0 && w1h == 0 && flat_cache_write > 0 {
         return (flat_cache_write.max(0), 0, false);
     }
@@ -600,10 +594,8 @@ fn apply_claude_assistant_usage(val: &Value, snapshot: &mut CliUsageSnapshot) {
     if is_new_message {
         metrics.api_request_count = Some(metrics.api_request_count.unwrap_or(0) + 1);
         if has_granular || effective_cw > 0 {
-            metrics.cache_write_5m_tokens =
-                Some(metrics.cache_write_5m_tokens.unwrap_or(0) + w5m);
-            metrics.cache_write_1h_tokens =
-                Some(metrics.cache_write_1h_tokens.unwrap_or(0) + w1h);
+            metrics.cache_write_5m_tokens = Some(metrics.cache_write_5m_tokens.unwrap_or(0) + w5m);
+            metrics.cache_write_1h_tokens = Some(metrics.cache_write_1h_tokens.unwrap_or(0) + w1h);
         }
     }
 }

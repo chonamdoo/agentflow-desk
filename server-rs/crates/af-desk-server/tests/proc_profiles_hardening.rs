@@ -18,8 +18,7 @@ use af_desk_server::session_runner::{
     CliTurnInvocationInput, MAX_CLI_STDERR_BYTES, MAX_CLI_STDOUT_BYTES, RolePromptContext,
     ToolProfile, TurnPermissionPolicy, build_cli_turn_invocation, build_role_system_prompt,
     current_utc_date_instruction, finalize_capped_stream_bytes,
-    format_session_turn_context_for_date, is_safe_child_pgid,
-    tool_profile_for_session_role,
+    format_session_turn_context_for_date, is_safe_child_pgid, tool_profile_for_session_role,
 };
 use bytes::Bytes;
 use futures_util::StreamExt;
@@ -259,7 +258,10 @@ async fn spawn_server_subprocess_with_env(
         if status == StatusCode::OK {
             return srv;
         }
-        assert!(tokio::time::Instant::now() < deadline, "server health timeout");
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "server health timeout"
+        );
         tokio::time::sleep(Duration::from_millis(30)).await;
     }
 }
@@ -382,7 +384,10 @@ esac\n",
 
     let start_deadline = tokio::time::Instant::now() + TIMEOUT;
     while !started_file.exists() {
-        assert!(tokio::time::Instant::now() < start_deadline, "first turn did not start");
+        assert!(
+            tokio::time::Instant::now() < start_deadline,
+            "first turn did not start"
+        );
         tokio::time::sleep(Duration::from_millis(15)).await;
     }
 
@@ -395,9 +400,13 @@ esac\n",
     );
     drop(db);
 
-    let first_terminal =
-        wait_bot_terminal_content(fixture.server.port(), "estop-bot", &first_msg_id, "생각 중…")
-            .await;
+    let first_terminal = wait_bot_terminal_content(
+        fixture.server.port(),
+        "estop-bot",
+        &first_msg_id,
+        "생각 중…",
+    )
+    .await;
     assert!(
         first_terminal.contains("실행 실패") && first_terminal.contains("emergency stop"),
         "old turn must be fenced by estop_epoch even after same-ms off toggle: {first_terminal}"
@@ -416,9 +425,13 @@ esac\n",
         .as_str()
         .expect("second msg id")
         .to_string();
-    let second_terminal =
-        wait_bot_terminal_content(fixture.server.port(), "estop-bot", &second_msg_id, "생각 중…")
-            .await;
+    let second_terminal = wait_bot_terminal_content(
+        fixture.server.port(),
+        "estop-bot",
+        &second_msg_id,
+        "생각 중…",
+    )
+    .await;
     assert_eq!(second_terminal, "fresh-turn-ok");
 
     fixture.finish().await;
@@ -498,7 +511,10 @@ esac\n",
         {
             break pid;
         }
-        assert!(tokio::time::Instant::now() < wait_deadline, "cancel grandchild did not start");
+        assert!(
+            tokio::time::Instant::now() < wait_deadline,
+            "cancel grandchild did not start"
+        );
         tokio::time::sleep(Duration::from_millis(20)).await;
     };
     assert!(is_pid_alive(cancel_gc_pid));
@@ -577,7 +593,12 @@ esac\n";
     let snap_err = fixture.wait_session_idle(&session_id, 2).await;
     assert_eq!(snap_err["turns"][1]["status"], "failed");
 
-    let korean_cap = finalize_capped_stream_bytes("가".repeat(40_000).as_bytes(), MAX_CLI_STDERR_BYTES, true, "stderr");
+    let korean_cap = finalize_capped_stream_bytes(
+        "가".repeat(40_000).as_bytes(),
+        MAX_CLI_STDERR_BYTES,
+        true,
+        "stderr",
+    );
     assert!(korean_cap.len() <= MAX_CLI_STDERR_BYTES);
     assert!(korean_cap.ends_with("\n[stderr truncated at 65536 bytes]"));
 
@@ -826,8 +847,13 @@ printf '%s\n' '{{"result":"profile ok","session_id":"prof-sess","thread_id":"pro
         .as_str()
         .expect("exp msg id")
         .to_string();
-    wait_bot_terminal_content(fixture.server.port(), "code-explorer", &exp_msg_id, "생각 중…")
-        .await;
+    wait_bot_terminal_content(
+        fixture.server.port(),
+        "code-explorer",
+        &exp_msg_id,
+        "생각 중…",
+    )
+    .await;
 
     let (status, _) = fixture
         .request(
@@ -855,7 +881,13 @@ printf '%s\n' '{{"result":"profile ok","session_id":"prof-sess","thread_id":"pro
         .as_str()
         .expect("plain msg id")
         .to_string();
-    wait_bot_terminal_content(fixture.server.port(), "plain-bot", &plain_msg_id, "생각 중…").await;
+    wait_bot_terminal_content(
+        fixture.server.port(),
+        "plain-bot",
+        &plain_msg_id,
+        "생각 중…",
+    )
+    .await;
 
     let call1 = fs::read_to_string(log_dir.join("call-1.argv")).expect("call 1");
     assert!(call1.contains("ARG:--tools\nARG:Read,Grep,Glob\n"));
@@ -873,7 +905,10 @@ printf '%s\n' '{{"result":"profile ok","session_id":"prof-sess","thread_id":"pro
     assert!(call3.contains("ARG:-c\nARG:sandbox_mode=\"read-only\"\n"));
 
     let call4 = fs::read_to_string(log_dir.join("call-4.argv")).expect("call 4");
-    assert_eq!(call4, "ARG:acp\nARG:--stdio\nARG:--process-per-session\nARG:--sandbox\n");
+    assert_eq!(
+        call4,
+        "ARG:acp\nARG:--stdio\nARG:--process-per-session\nARG:--sandbox\n"
+    );
     assert!(!call4.contains("ARG:-p\n") && !call4.contains("ARG:--mode\n"));
     let call4_rpc = fs::read_to_string(log_dir.join("call-4.rpc")).expect("call 4 rpc");
     let call4_msgs: Vec<Value> = call4_rpc
@@ -894,7 +929,10 @@ printf '%s\n' '{{"result":"profile ok","session_id":"prof-sess","thread_id":"pro
         .find(|msg| msg["method"] == "session/prompt")
         .and_then(|msg| msg["params"]["prompt"][0]["text"].as_str())
         .expect("call 4 session/prompt text");
-    assert!(call4_prompt.contains(&today_line), "missing UTC date in {call4_prompt}");
+    assert!(
+        call4_prompt.contains(&today_line),
+        "missing UTC date in {call4_prompt}"
+    );
     assert!(
         call4_msgs.iter().any(|msg| {
             msg["id"] == 501
@@ -1094,8 +1132,13 @@ printf '%s\\n' '{{\"result\":\"traced ok\",\"session_id\":\"trace-sess\",\"threa
         .as_str()
         .expect("direct msg id")
         .to_string();
-    wait_bot_terminal_content(fixture.server.port(), "trace-bot", &direct_msg_id, "생각 중…")
-        .await;
+    wait_bot_terminal_content(
+        fixture.server.port(),
+        "trace-bot",
+        &direct_msg_id,
+        "생각 중…",
+    )
+    .await;
     let call3_env = fs::read_to_string(trace_dir.join("call-3.env")).expect("call 3 env");
     assert!(call3_env.contains("INV=") && !call3_env.contains("INV=\n"));
     assert!(call3_env.contains("PARENT=\n"));

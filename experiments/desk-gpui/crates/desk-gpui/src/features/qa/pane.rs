@@ -10,7 +10,6 @@ use gpui::{
     SharedString, Styled, Window, div, prelude::*, px, rgb, rgba,
 };
 
-use crate::icons::{IconName, icon_svg};
 use super::state::{
     BindingChainLink, BindingLinkStatus, OverallQaVerdict, QaBindingSummary, QaSessionCapability,
     REAL_DEVICE_MANUAL_NOTICE, REAL_DEVICE_MANUAL_ROWS, artifacts_for_attempt, attempt_reason_code,
@@ -18,6 +17,7 @@ use super::state::{
     cancel_status_label, compute_qa_overall_verdict, effective_qa_node_online, job_state_label,
     latest_attempt_for_platform,
 };
+use crate::icons::{IconName, icon_svg};
 use crate::theme::{
     StatusTone, ThemeMode, ThemePalette, danger_pill_colors, dashed_unfilled_pill,
     primary_action_style, radius, status_pill, transparent,
@@ -32,7 +32,8 @@ const LOCAL_QA_BOT_GUIDE: &str = "작업 대화나 봇 대화에서 @app-qa-veri
 const REMOTE_PR_SECTION_TITLE: &str = "원격 PR 검증";
 const REMOTE_PR_SECTION_BADGE: &str = "PR 커밋 기준 검증";
 const REMOTE_PR_SECTION_SUMMARY: &str = "원격 QA 노드가 PR 커밋을 받아 빌드·설치·실행하고 승인·빌드·설치·실행 일치 여부를 순서대로 확인해 증거를 남깁니다.";
-const QA_EVIDENCE_BOUNDARY_TITLE: &str = "점검 결과는 참고 증거이며 머지·완료 승인을 대신하지 않습니다";
+const QA_EVIDENCE_BOUNDARY_TITLE: &str =
+    "점검 결과는 참고 증거이며 머지·완료 승인을 대신하지 않습니다";
 const QA_EVIDENCE_BOUNDARY_SUBTITLE: &str = "코딩 완료 판정은 AgentFlow 검증 절차에서만 결정됩니다";
 
 pub(crate) fn remote_pr_hint(available_pr_sha: Option<&str>) -> String {
@@ -124,8 +125,7 @@ impl QaPane {
             .as_ref()
             .filter(|id| requests.iter().any(|r| &r.request_id == *id))
             .cloned();
-        self.selected_request_id =
-            keep.or_else(|| requests.first().map(|r| r.request_id.clone()));
+        self.selected_request_id = keep.or_else(|| requests.first().map(|r| r.request_id.clone()));
         self.requests = requests;
         self.busy = false;
         cx.notify();
@@ -430,7 +430,9 @@ impl QaPane {
                 QaJobState::Reported => match att.result.as_ref().map(|r| r.status) {
                     Some(QaVerdict::Pass) => ("✓", "통과", StatusTone::Done, false),
                     Some(QaVerdict::Fail) => ("✕", "실패", StatusTone::Failed, false),
-                    Some(QaVerdict::Blocked) | None => ("⊘", "판정 못 함", StatusTone::Refusal, false),
+                    Some(QaVerdict::Blocked) | None => {
+                        ("⊘", "판정 못 함", StatusTone::Refusal, false)
+                    }
                     Some(QaVerdict::Unknown) => ("?", "실행 미확인", StatusTone::Idle, true),
                 },
                 QaJobState::Running => ("●", "실행 중", StatusTone::Running, false),
@@ -484,13 +486,11 @@ impl QaPane {
                             .text_color(rgb(palette.fg))
                             .child(platform.display_label()),
                     )
-                    .child(
-                        div().flex_shrink_0().child(if pill_is_unknown {
-                            dashed_unfilled_pill(palette, pill_glyph, pill_label)
-                        } else {
-                            status_pill(palette, pill_glyph, pill_label, pill_tone)
-                        }),
-                    ),
+                    .child(div().flex_shrink_0().child(if pill_is_unknown {
+                        dashed_unfilled_pill(palette, pill_glyph, pill_label)
+                    } else {
+                        status_pill(palette, pill_glyph, pill_label, pill_tone)
+                    })),
             );
 
         if attempts.len() > 1 {
@@ -536,8 +536,7 @@ impl QaPane {
                         })
                         .cursor_pointer()
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            this.selected_attempts
-                                .insert((rid.clone(), platform), num);
+                            this.selected_attempts.insert((rid.clone(), platform), num);
                             cx.notify();
                         }))
                         .child(format!("시도 #{num}")),
@@ -659,20 +658,16 @@ impl QaPane {
 
             let scoped_artifacts = artifacts_for_attempt(req, platform, att.attempt);
             if !scoped_artifacts.is_empty() {
-                let mut art_list = div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(4.0))
-                    .child(
-                        div()
-                            .text_size(px(10.5))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(palette.fg3))
-                            .child(format!(
-                                "증거 캡처 · 리포트 (시도 #{} 전용, 라이브 아님)",
-                                att.attempt
-                            )),
-                    );
+                let mut art_list = div().flex().flex_col().gap(px(4.0)).child(
+                    div()
+                        .text_size(px(10.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(palette.fg3))
+                        .child(format!(
+                            "증거 캡처 · 리포트 (시도 #{} 전용, 라이브 아님)",
+                            att.attempt
+                        )),
+                );
                 for art in scoped_artifacts {
                     art_list = art_list.child(
                         div()
@@ -683,7 +678,10 @@ impl QaPane {
                             .font_family(crate::theme::MONO_FONT_FAMILY)
                             .text_size(px(10.0))
                             .text_color(rgb(palette.fg2))
-                            .child(format!("{} · {} ({}B)", art.kind, art.artifact_id, art.bytes)),
+                            .child(format!(
+                                "{} · {} ({}B)",
+                                art.kind, art.artifact_id, art.bytes
+                            )),
                     );
                 }
                 card = card.child(art_list);
@@ -694,7 +692,10 @@ impl QaPane {
                 && self.capability == QaSessionCapability::Owner
                 && matches!(
                     att.state,
-                    QaJobState::Queued | QaJobState::Leased | QaJobState::Running | QaJobState::Unknown
+                    QaJobState::Queued
+                        | QaJobState::Leased
+                        | QaJobState::Running
+                        | QaJobState::Unknown
                 )
                 && att.cancel_requested_at.is_none();
             if can_cancel {
@@ -922,12 +923,7 @@ impl Render for QaPane {
                         crate::ui_components::truncate_utf8_chars(sim.udid_or_avd.trim(), 8)
                     )
                 };
-                let label = format!(
-                    "{} · {}{}",
-                    sim.platform_label(),
-                    sim.name.trim(),
-                    short_id
-                );
+                let label = format!("{} · {}{}", sim.platform_label(), sim.name.trim(), short_id);
                 sims_row = sims_row.child(
                     div()
                         .id(("qa-node-sim", ix))
@@ -991,11 +987,7 @@ impl Render for QaPane {
                         .text_size(px(13.0))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(rgb(palette.fg))
-                        .child(format!(
-                            "{} · {}",
-                            req.suite_id,
-                            short_sha(&req.commit_sha)
-                        )),
+                        .child(format!("{} · {}", req.suite_id, short_sha(&req.commit_sha))),
                 )
                 .child(overall_pill);
             if req.participants.len() > 1 {
@@ -1184,7 +1176,8 @@ impl Render for QaPane {
                     })
                 });
             for &platform in &req.required_platforms {
-                platform_row = platform_row.child(self.render_platform_card(&req, platform, palette, cx));
+                platform_row =
+                    platform_row.child(self.render_platform_card(&req, platform, palette, cx));
             }
             content = content.child(platform_row);
         } else {
@@ -1227,7 +1220,12 @@ impl Render for QaPane {
                                     .child(REAL_DEVICE_MANUAL_NOTICE),
                             ),
                     )
-                    .child(status_pill(palette, "—", "자동 판정 없음", StatusTone::Idle)),
+                    .child(status_pill(
+                        palette,
+                        "—",
+                        "자동 판정 없음",
+                        StatusTone::Idle,
+                    )),
             );
 
         for row in REAL_DEVICE_MANUAL_ROWS {
@@ -1353,11 +1351,7 @@ fn render_binding_chain_row(links: &[BindingChainLink], palette: &'static ThemeP
                 palette.danger_bg(),
                 palette.danger_border(),
             ),
-            BindingLinkStatus::Pending => (
-                rgb(palette.fg4),
-                rgb(palette.s2),
-                rgba(palette.line),
-            ),
+            BindingLinkStatus::Pending => (rgb(palette.fg4), rgb(palette.s2), rgba(palette.line)),
         };
         if ix > 0 {
             chain_row = chain_row.child(

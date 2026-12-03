@@ -1543,8 +1543,7 @@ async fn execute_single_room_bot_cli(
     );
     let shared_instructions =
         EffectiveInstructions::load(&runtime.data_dir, project_dir.as_deref());
-    let readonly_mcp_budget =
-        crate::readonly_brief_mcp::TurnReadOnlyCallBudget::default_budget();
+    let readonly_mcp_budget = crate::readonly_brief_mcp::TurnReadOnlyCallBudget::default_budget();
     let room_turn_id = format!("room:{}:{}:hop{}", snapshot.room_id, run_id, hop_number);
     let outcome = async {
         if !is_deep_drill_bot(bot) {
@@ -1558,7 +1557,8 @@ async fn execute_single_room_bot_cli(
                 mode_contract,
                 tools_guidance,
             });
-            let turn_instructions = TurnInstructions::compose(Some(role_prompt), shared_instructions);
+            let turn_instructions =
+                TurnInstructions::compose(Some(role_prompt), shared_instructions);
             let prompt_with_budget = append_room_hop_budget_notice(turn_prompt, remaining_hops);
             let label = format!("{display_name} 응답 생성 중…");
             return match run_room_cli_pass(
@@ -1666,7 +1666,8 @@ async fn execute_single_room_bot_cli(
             return TurnExecutionResult::Stopped(stop);
         }
 
-        let extracted = strip_rewritten_prompt_tags(&extract_rewritten_prompt(&pass1_output.raw_text));
+        let extracted =
+            strip_rewritten_prompt_tags(&extract_rewritten_prompt(&pass1_output.raw_text));
         let pass2_prompt = if extracted.is_empty() {
             turn_prompt.to_string()
         } else {
@@ -1720,9 +1721,9 @@ async fn execute_single_room_bot_cli(
                 merge_activity_events(&mut combined_events, &out.tool_events);
                 out.tool_events = combined_events;
                 out.tokens_used = out.tokens_used.saturating_add(pass1_output.tokens_used);
-                if SupportedProvider::from_id(&out.provider)
-                    .is_ok_and(|p| p.descriptor().capabilities.bot_routing != BotRouting::DeskMcpTools)
-                {
+                if SupportedProvider::from_id(&out.provider).is_ok_and(|p| {
+                    p.descriptor().capabilities.bot_routing != BotRouting::DeskMcpTools
+                }) {
                     out.raw_text = strip_rewritten_prompt_tags(&out.raw_text);
                 }
                 TurnExecutionResult::Succeeded(out)
@@ -1745,9 +1746,7 @@ async fn execute_single_room_bot_cli(
             &readonly_audit,
         )
     {
-        eprintln!(
-            "room_runner failed to persist readonly brief audit for {room_turn_id}: {err}"
-        );
+        eprintln!("room_runner failed to persist readonly brief audit for {room_turn_id}: {err}");
     }
     outcome
 }
@@ -2811,7 +2810,8 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn run_room_cli_pass_wires_static_prefix_sha256_peak_context_and_started_at_into_ledger() {
+    async fn run_room_cli_pass_wires_static_prefix_sha256_peak_context_and_started_at_into_ledger()
+    {
         use std::os::unix::fs::PermissionsExt;
 
         let dir = std::env::temp_dir().join(format!("room-usage-p1-{}", uuid::Uuid::new_v4()));
@@ -2877,10 +2877,8 @@ mod tests {
             mode_contract: "Coordinator contract",
             tools_guidance: None,
         });
-        let turn_instructions = TurnInstructions::compose(
-            Some(role_prompt),
-            EffectiveInstructions::empty_for_compat(),
-        );
+        let turn_instructions =
+            TurnInstructions::compose(Some(role_prompt), EffectiveInstructions::empty_for_compat());
         let captured_sys_path = dir.join("captured-sys.txt");
         let mock_cli = dir.join("mock-claude.sh");
         let stream_lines = [
@@ -2985,8 +2983,7 @@ mod tests {
         assert!(matches!(outcome, TurnExecutionResult::Succeeded(_)));
 
         let captured_sys = std::fs::read_to_string(&captured_sys_path).expect("captured sys");
-        let expected_hash =
-            compute_static_prefix_sha256(Some(&captured_sys)).expect("prefix hash");
+        let expected_hash = compute_static_prefix_sha256(Some(&captured_sys)).expect("prefix hash");
         let expected_session_id = format!("room:{room_id}");
         let stored: (Option<String>, Option<i64>, Option<i64>, i64) = db
             .with_conn(|conn| {

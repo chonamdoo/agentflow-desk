@@ -502,7 +502,9 @@ fn is_builtin_id(id: &str) -> bool {
 }
 
 fn is_sha256_hex(s: &str) -> bool {
-    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+    s.len() == 64
+        && s.bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
 }
 
 fn comp_error(
@@ -604,7 +606,11 @@ fn is_live_run_row(run: &Value) -> bool {
     false
 }
 
-fn read_kit_and_active_runs(data_dir: &Path, project_id: &str, project_root: &Path) -> (Value, u32) {
+fn read_kit_and_active_runs(
+    data_dir: &Path,
+    project_id: &str,
+    project_root: &Path,
+) -> (Value, u32) {
     let reader = ProjectionReader::for_data_dir(data_dir);
     let mut disk_kit = read_kit_from_disk(project_root);
     let mut active_count = 0u32;
@@ -796,10 +802,18 @@ fn parse_expanded_nodes(raw: Option<&Value>) -> Option<Value> {
         let Some(rec) = item.as_object() else {
             continue;
         };
-        let Some(name) = rec.get("name").and_then(Value::as_str).filter(|s| !s.is_empty()) else {
+        let Some(name) = rec
+            .get("name")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        else {
             continue;
         };
-        let Some(kind) = rec.get("kind").and_then(Value::as_str).filter(|s| !s.is_empty()) else {
+        let Some(kind) = rec
+            .get("kind")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        else {
             continue;
         };
         let phase = rec.get("phase").and_then(Value::as_str);
@@ -838,13 +852,25 @@ fn parse_expanded_edges(raw: Option<&Value>) -> Option<Value> {
         let Some(rec) = item.as_object() else {
             continue;
         };
-        let Some(from) = rec.get("from").and_then(Value::as_str).filter(|s| !s.is_empty()) else {
+        let Some(from) = rec
+            .get("from")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        else {
             continue;
         };
-        let Some(key) = rec.get("key").and_then(Value::as_str).filter(|s| !s.is_empty()) else {
+        let Some(key) = rec
+            .get("key")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        else {
             continue;
         };
-        let Some(to) = rec.get("to").and_then(Value::as_str).filter(|s| !s.is_empty()) else {
+        let Some(to) = rec
+            .get("to")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        else {
             continue;
         };
         let edge_class = rec
@@ -872,7 +898,9 @@ fn parse_expanded_edges(raw: Option<&Value>) -> Option<Value> {
 
 fn infer_disposition(nodes: Option<&Value>) -> Option<&'static str> {
     let arr = nodes?.as_array()?;
-    let done_node = arr.iter().find(|n| n.get("kind").and_then(Value::as_str) == Some("done"))?;
+    let done_node = arr
+        .iter()
+        .find(|n| n.get("kind").and_then(Value::as_str) == Some("done"))?;
     match done_node
         .get("params")
         .and_then(|p| p.get("disposition"))
@@ -980,10 +1008,7 @@ async fn run_decl_check_on_file(
         {
             out.insert("digestExpanded".to_string(), Value::String(de.to_string()));
         }
-        if let Some(fb) = payload
-            .get("fuel_bound")
-            .and_then(Value::as_u64)
-        {
+        if let Some(fb) = payload.get("fuel_bound").and_then(Value::as_u64) {
             out.insert("fuelBound".to_string(), json!(fb));
         }
         if let Some(entry) = expanded
@@ -1063,7 +1088,10 @@ fn check_dir_not_symlink(dir_path: &Path) -> Result<bool, (&'static str, String)
             Ok(true)
         }
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(err) => Err(("io_error", format!("Failed to stat {}: {err}", dir_path.display()))),
+        Err(err) => Err((
+            "io_error",
+            format!("Failed to stat {}: {err}", dir_path.display()),
+        )),
     }
 }
 
@@ -1163,10 +1191,7 @@ async fn read_custom_item(
             let nodes = check.get("nodes").cloned();
             let edges = check.get("edges").cloned();
             let nodes_summary = nodes.as_ref().map(summarize_nodes);
-            let errors = check
-                .get("errors")
-                .cloned()
-                .unwrap_or_else(|| json!([]));
+            let errors = check.get("errors").cloned().unwrap_or_else(|| json!([]));
             let mut obj = serde_json::Map::new();
             obj.insert("id".to_string(), Value::String(id.to_string()));
             obj.insert("selector".to_string(), Value::String(rel_path.clone()));
@@ -1536,7 +1561,7 @@ async fn handle_put(id: &str, body: &Value, ctx: &Batch2Context<'_>) -> Response
                         StatusCode::BAD_REQUEST,
                         "symlink_rejected",
                         "Target composition path is a symbolic link or non-regular file",
-                    ctx,
+                        ctx,
                     );
                 }
                 match fs::read(&target_path) {
@@ -1885,9 +1910,7 @@ fn handle_resolve_models(body: &Value, ctx: &Batch2Context<'_>) -> Response<Full
                 .collect()
         })
         .unwrap_or_default();
-    let fallback_provider = body
-        .get("fallbackProvider")
-        .and_then(Value::as_str);
+    let fallback_provider = body.get("fallbackProvider").and_then(Value::as_str);
 
     let settings = read_settings_json(ctx.data_dir);
     let (default_model, steps) =

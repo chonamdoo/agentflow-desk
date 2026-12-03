@@ -1,4 +1,6 @@
-use desk_protocol::{QaArtifact, QaAttempt, QaJobState, QaPlatform, QaRequest, QaRequestState, QaVerdict};
+use desk_protocol::{
+    QaArtifact, QaAttempt, QaJobState, QaPlatform, QaRequest, QaRequestState, QaVerdict,
+};
 
 /// Fixed non-automated manual check row that Simulator/AVD PASS can never satisfy (§8.9).
 pub const REAL_DEVICE_MANUAL_NOTICE: &str =
@@ -155,7 +157,10 @@ fn short_chain_val(raw: &str) -> String {
 }
 
 /// Builds the 6-link binding chain for display from [`QaRequest`] and [`QaAttempt`].
-pub fn build_binding_chain_links(request: &QaRequest, attempt: &QaAttempt) -> Vec<BindingChainLink> {
+pub fn build_binding_chain_links(
+    request: &QaRequest,
+    attempt: &QaAttempt,
+) -> Vec<BindingChainLink> {
     let chain = attempt.binding_chain.as_ref();
     let res = attempt.result.as_ref();
     let reason = attempt_reason_code(attempt);
@@ -443,7 +448,10 @@ pub fn can_discard_qa(
 }
 
 /// Computes whether the QA node is considered online across pane state and active request metadata.
-pub fn effective_qa_node_online(pane_node_online: bool, active_request: Option<&QaRequest>) -> bool {
+pub fn effective_qa_node_online(
+    pane_node_online: bool,
+    active_request: Option<&QaRequest>,
+) -> bool {
     pane_node_online && active_request.is_none_or(|r| r.node_online)
 }
 
@@ -616,7 +624,12 @@ mod tests {
     fn qa_state_overall_verdict_requires_all_platforms_pass_and_disable_to_fail() {
         let required = [QaPlatform::Android, QaPlatform::Ios];
         let attempts_android_pass_ios_unknown = vec![
-            make_attempt(QaPlatform::Android, 1, QaJobState::Reported, Some(QaVerdict::Pass)),
+            make_attempt(
+                QaPlatform::Android,
+                1,
+                QaJobState::Reported,
+                Some(QaVerdict::Pass),
+            ),
             make_attempt(QaPlatform::Ios, 1, QaJobState::Unknown, None),
         ];
         assert_eq!(
@@ -632,8 +645,18 @@ mod tests {
         );
 
         let attempts_android_pass_ios_blocked = vec![
-            make_attempt(QaPlatform::Android, 1, QaJobState::Reported, Some(QaVerdict::Pass)),
-            make_attempt(QaPlatform::Ios, 1, QaJobState::Reported, Some(QaVerdict::Blocked)),
+            make_attempt(
+                QaPlatform::Android,
+                1,
+                QaJobState::Reported,
+                Some(QaVerdict::Pass),
+            ),
+            make_attempt(
+                QaPlatform::Ios,
+                1,
+                QaJobState::Reported,
+                Some(QaVerdict::Blocked),
+            ),
         ];
         assert_eq!(
             compute_qa_overall_verdict(&required, &attempts_android_pass_ios_blocked),
@@ -641,8 +664,18 @@ mod tests {
         );
 
         let attempts_both_pass = vec![
-            make_attempt(QaPlatform::Android, 1, QaJobState::Reported, Some(QaVerdict::Pass)),
-            make_attempt(QaPlatform::Ios, 1, QaJobState::Reported, Some(QaVerdict::Pass)),
+            make_attempt(
+                QaPlatform::Android,
+                1,
+                QaJobState::Reported,
+                Some(QaVerdict::Pass),
+            ),
+            make_attempt(
+                QaPlatform::Ios,
+                1,
+                QaJobState::Reported,
+                Some(QaVerdict::Pass),
+            ),
         ];
         let overall = compute_qa_overall_verdict(&required, &attempts_both_pass);
         assert_eq!(overall, OverallQaVerdict::Pass);
@@ -657,8 +690,18 @@ mod tests {
     fn qa_state_precedence_fail_over_blocked_over_unknown_over_queued() {
         let required = [QaPlatform::Android, QaPlatform::Ios];
         let fail_and_blocked = vec![
-            make_attempt(QaPlatform::Android, 1, QaJobState::Reported, Some(QaVerdict::Fail)),
-            make_attempt(QaPlatform::Ios, 1, QaJobState::Reported, Some(QaVerdict::Blocked)),
+            make_attempt(
+                QaPlatform::Android,
+                1,
+                QaJobState::Reported,
+                Some(QaVerdict::Fail),
+            ),
+            make_attempt(
+                QaPlatform::Ios,
+                1,
+                QaJobState::Reported,
+                Some(QaVerdict::Blocked),
+            ),
         ];
         assert_eq!(
             compute_qa_overall_verdict(&required, &fail_and_blocked),
@@ -666,7 +709,12 @@ mod tests {
         );
 
         let blocked_and_unknown = vec![
-            make_attempt(QaPlatform::Android, 1, QaJobState::Reported, Some(QaVerdict::Blocked)),
+            make_attempt(
+                QaPlatform::Android,
+                1,
+                QaJobState::Reported,
+                Some(QaVerdict::Blocked),
+            ),
             make_attempt(QaPlatform::Ios, 1, QaJobState::Unknown, None),
         ];
         assert_eq!(
@@ -683,13 +731,20 @@ mod tests {
             OverallQaVerdict::Unknown
         );
 
-        assert_eq!(compute_qa_overall_verdict(&[], &[]), OverallQaVerdict::Blocked);
+        assert_eq!(
+            compute_qa_overall_verdict(&[], &[]),
+            OverallQaVerdict::Blocked
+        );
     }
 
     #[test]
     fn qa_state_attempt_isolation_and_latest_attempt_selection() {
-        let mut att1 =
-            make_attempt(QaPlatform::Android, 1, QaJobState::Reported, Some(QaVerdict::Fail));
+        let mut att1 = make_attempt(
+            QaPlatform::Android,
+            1,
+            QaJobState::Reported,
+            Some(QaVerdict::Fail),
+        );
         att1.artifacts.push(QaArtifact {
             artifact_id: "leaked-from-2".to_string(),
             kind: "screenshot".to_string(),
@@ -700,10 +755,18 @@ mod tests {
             platform: Some(QaPlatform::Android),
             attempt: Some(2),
         });
-        let att2 =
-            make_attempt(QaPlatform::Android, 2, QaJobState::Reported, Some(QaVerdict::Pass));
-        let ios1 =
-            make_attempt(QaPlatform::Ios, 1, QaJobState::Reported, Some(QaVerdict::Pass));
+        let att2 = make_attempt(
+            QaPlatform::Android,
+            2,
+            QaJobState::Reported,
+            Some(QaVerdict::Pass),
+        );
+        let ios1 = make_attempt(
+            QaPlatform::Ios,
+            1,
+            QaJobState::Reported,
+            Some(QaVerdict::Pass),
+        );
 
         let req = QaRequest {
             request_id: "req1".to_string(),
@@ -838,7 +901,11 @@ mod tests {
         let mut discarded_req = req.clone();
         discarded_req.discarded_at = Some("2026-11-29T01:00:00Z".to_string());
         discarded_req.state = QaRequestState::Closed;
-        assert!(!can_discard_qa(QaSessionCapability::Owner, &discarded_req, true));
+        assert!(!can_discard_qa(
+            QaSessionCapability::Owner,
+            &discarded_req,
+            true
+        ));
         assert!(!can_approve_qa_request(
             QaSessionCapability::Owner,
             &discarded_req,

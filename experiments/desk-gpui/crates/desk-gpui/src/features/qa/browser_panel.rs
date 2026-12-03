@@ -14,10 +14,10 @@ use gpui::{
     prelude::*, px, rgb, rgba,
 };
 
-use crate::icons::{IconName, icon_svg};
 use super::browser_backend::{BrowserAction, BrowserCommand, BrowserTarget, BrowserUpdate};
 use super::browser_field::{BrowserField, FieldSubmitted};
 use super::browser_frame::{BrowserFrame, map_canvas_point_to_viewport};
+use crate::icons::{IconName, icon_svg};
 use crate::theme::{
     MONO_FONT_FAMILY, StatusTone, ThemeMode, ThemePalette, primary_action_style, radius,
     status_pill, type_scale,
@@ -726,7 +726,13 @@ impl QaBrowserPanel {
                 .items_center()
                 .justify_between()
                 .gap_2()
-                .child(div().flex_1().min_w_0().truncate().child(device.name.clone()))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .child(device.name.clone()),
+                )
                 .child(
                     control(
                         "qa-browser-web-mode",
@@ -1025,7 +1031,15 @@ impl QaBrowserPanel {
                         .max_h(px(56.0))
                         .overflow_y_scroll()
                         .track_scroll(&self.session_scroll)
-                        .child(div().w_full().min_w_0().flex().flex_wrap().gap_1().children(sessions)),
+                        .child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .flex()
+                                .flex_wrap()
+                                .gap_1()
+                                .children(sessions),
+                        ),
                 ),
         )
     }
@@ -1621,7 +1635,10 @@ mod tests {
         assert_eq!(device_capability_label(&devices[0], true), "터치 가능");
         assert_eq!(device_state_badge(&devices[1]).1, "실행 중");
         assert_eq!(device_capability_label(&devices[1], true), "화면 보기 전용");
-        assert_eq!(device_state_badge(&devices[2]), ("◐", "부팅 중", StatusTone::Running));
+        assert_eq!(
+            device_state_badge(&devices[2]),
+            ("◐", "부팅 중", StatusTone::Running)
+        );
         assert!(is_device_booting(&devices[2]));
         assert_eq!(device_state_badge(&devices[3]).1, "종료됨");
         assert_eq!(device_state_badge(&devices[4]).1, "종료됨");

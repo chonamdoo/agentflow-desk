@@ -77,7 +77,18 @@ $CHANGED_FILES_RAW
 EOF
 
 if [ "${#CHANGED_RS[@]}" -gt 0 ]; then
-  rustfmt --edition 2024 --check "${CHANGED_RS[@]}"
+  RUSTFMT_FAILED=0
+  for rs_file in "${CHANGED_RS[@]}"; do
+    FMT_OUT="$(rustfmt --edition 2024 --check < "$rs_file")" || RUSTFMT_FAILED=1
+    if [ -n "$FMT_OUT" ]; then
+      echo "Diff in $rs_file:"
+      printf '%s\n' "$FMT_OUT"
+      RUSTFMT_FAILED=1
+    fi
+  done
+  if [ "$RUSTFMT_FAILED" -ne 0 ]; then
+    exit 1
+  fi
 else
   echo "[stage 3/10] no changed .rs files"
 fi
