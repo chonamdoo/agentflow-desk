@@ -1699,13 +1699,19 @@ async fn execute_single_room_bot_cli(
     }
     .await;
     let readonly_audit = readonly_mcp_budget.audit_snapshot();
-    crate::readonly_brief_mcp::persist_readonly_brief_turn_audit(
-        &runtime.data_dir,
-        "room",
-        &room_turn_id,
-        &bot_id,
-        &readonly_audit,
-    );
+    if (readonly_mcp_budget.was_attached() || !readonly_audit.is_empty())
+        && let Err(err) = crate::readonly_brief_mcp::persist_readonly_brief_turn_audit(
+            &runtime.data_dir,
+            "room",
+            &room_turn_id,
+            &bot_id,
+            &readonly_audit,
+        )
+    {
+        eprintln!(
+            "room_runner failed to persist readonly brief audit for {room_turn_id}: {err}"
+        );
+    }
     outcome
 }
 

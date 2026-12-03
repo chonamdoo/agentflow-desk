@@ -287,6 +287,10 @@ function resolveUniqueHardenedCodemodeMetadata(
   entry: unknown,
   stateData: Record<string, unknown>,
 ): boolean {
+  const sources: unknown[] = [];
+  if (isRecord(entry)) {
+    sources.push(entry);
+  }
   if (Array.isArray(stateData.tools)) {
     const matchingToolObjects = stateData.tools.filter(
       (toolEntry) => isRecord(toolEntry) && toolEntry.name === CODEMODE_TOOL_NAME,
@@ -296,25 +300,17 @@ function resolveUniqueHardenedCodemodeMetadata(
         `${CODEMODE_TOOL_NAME} (duplicate tool entries in get_state.tools)`,
       ]);
     }
-    if (matchingToolObjects.length === 1 && !objectHasHardenedSentinel(matchingToolObjects[0])) {
-      return false;
+    if (matchingToolObjects.length === 1) {
+      sources.push(matchingToolObjects[0]);
     }
   }
-  if (isRecord(entry)) {
-    return objectHasHardenedSentinel(entry);
+  if (
+    isRecord(stateData.toolMetadata) &&
+    Object.prototype.hasOwnProperty.call(stateData.toolMetadata, CODEMODE_TOOL_NAME)
+  ) {
+    sources.push(stateData.toolMetadata[CODEMODE_TOOL_NAME]);
   }
-  if (Array.isArray(stateData.tools)) {
-    const matching = stateData.tools.find(
-      (toolEntry) => isRecord(toolEntry) && toolEntry.name === CODEMODE_TOOL_NAME,
-    );
-    if (matching !== undefined) {
-      return objectHasHardenedSentinel(matching);
-    }
-  }
-  if (isRecord(stateData.toolMetadata)) {
-    return objectHasHardenedSentinel(stateData.toolMetadata[CODEMODE_TOOL_NAME]);
-  }
-  return false;
+  return sources.length > 0 && sources.every(objectHasHardenedSentinel);
 }
 
 /** Validates that `get_state` reports active tools strictly within the 5-tool allowlist, rejects duplicate `codemode` entries, and verifies the hardened read-only sentinel on `codemode`. */

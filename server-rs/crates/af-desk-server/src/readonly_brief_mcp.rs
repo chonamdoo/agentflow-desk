@@ -5,7 +5,7 @@ use std::future::Future;
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -272,17 +272,14 @@ pub struct ReadOnlyMcpCallRecord {
     pub source_statuses: BTreeMap<String, SourceStatus>,
 }
 
-/// Appends one ground-truth per-turn `afdesk_ro` audit record line to `<data_dir>/readonly-brief-audit.jsonl` when `calls` is non-empty.
+/// Appends one ground-truth per-turn `afdesk_ro` audit record line (including `subtoolCallsServer: 0`) to `<data_dir>/readonly-brief-audit.jsonl`.
 pub fn persist_readonly_brief_turn_audit(
     data_dir: &Path,
     source: &str,
     turn_id: &str,
     bot_id: &str,
     calls: &[ReadOnlyMcpCallRecord],
-) {
-    if calls.is_empty() {
-        return;
-    }
+) -> std::io::Result<()> {
     let entry = json!({
         "recordedAt": Utc::now().to_rfc3339(),
         "source": source,
@@ -291,11 +288,10 @@ pub fn persist_readonly_brief_turn_audit(
         "subtoolCallsServer": calls.len(),
         "calls": calls,
     });
-    let Ok(mut line) = serde_json::to_string(&entry) else {
-        return;
-    };
+    let mut line = serde_json::to_string(&entry)
+        .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
     line.push('\n');
-    let _ = std::fs::create_dir_all(data_dir);
+    std::fs::create_dir_all(data_dir)?;
     let path = data_dir.join(READONLY_BRIEF_AUDIT_LOG_FILE);
     let mut opts = std::fs::OpenOptions::new();
     opts.create(true).append(true);
@@ -304,10 +300,10 @@ pub fn persist_readonly_brief_turn_audit(
         use std::os::unix::fs::OpenOptionsExt;
         opts.mode(0o600);
     }
-    if let Ok(mut file) = opts.open(&path) {
-        use std::io::Write as _;
-        let _ = file.write_all(line.as_bytes());
-    }
+    let mut file = opts.open(&path)?;
+    use std::io::Write as _;
+    file.write_all(line.as_bytes())?;
+    file.flush()
 }
 
 /// Default `DeskDb` + `af` CLI read-only backend for `ReadOnlyBriefMcpServer`.
@@ -594,6 +590,7 @@ impl Drop for TempMcpConfigFile {
 pub struct TurnReadOnlyCallBudget {
     max_calls: usize,
     used_calls: Arc<AtomicUsize>,
+    attached: Arc<AtomicBool>,
     audit_log: Arc<Mutex<Vec<ReadOnlyMcpCallRecord>>>,
 }
 
@@ -603,6 +600,7 @@ impl TurnReadOnlyCallBudget {
         Self {
             max_calls,
             used_calls: Arc::new(AtomicUsize::new(0)),
+            attached: Arc::new(AtomicBool::new(false)),
             audit_log: Arc::new(Mutex::new(Vec::new())),
         }
     }
@@ -610,6 +608,16 @@ impl TurnReadOnlyCallBudget {
     /// Creates a turn-scoped budget using `MAX_READONLY_CALLS_PER_TURN`.
     pub fn default_budget() -> Self {
         Self::new(MAX_READONLY_CALLS_PER_TURN)
+    }
+
+    /// Marks that an `afdesk_ro` MCP server was attached during at least one pass of this turn.
+    pub fn mark_attached(&self) {
+        self.attached.store(true, Ordering::Release);
+    }
+
+    /// Returns `true` when an `afdesk_ro` MCP server was attached during this turn.
+    pub fn was_attached(&self) -> bool {
+        self.attached.load(Ordering::Acquire)
     }
 
     /// Atomically reserves one call slot against this turn's shared budget.
@@ -886,10 +894,17 @@ pub async fn maybe_start_readonly_brief_mcp_for_bot_with_budget(
     }
     let backend = Arc::new(DeskProjectBriefBackend::new(db, data_dir.clone()));
     let config = ReadOnlyBriefMcpConfig::default();
-    let shared_budget = budget.unwrap_or_else(|| TurnReadOnlyCallBudget::new(config.max_calls_per_turn));
-    let server = ReadOnlyBriefMcpServer::start_with_budget(bid, backend, config, shared_budget)
-        .await
-        .ok()?;
+    let shared_budget =
+        budget.unwrap_or_else(|| TurnReadOnlyCallBudget::new(config.max_calls_per_turn));
+    let server = ReadOnlyBriefMcpServer::start_with_budget(
+        bid,
+        backend,
+        config,
+        shared_budget.clone(),
+    )
+    .await
+    .ok()?;
+    shared_budget.mark_attached();
     server.open();
     let claude_config_guard = match provider {
         SupportedProvider::Claude => server.write_claude_mcp_config(&data_dir.join("tmp")).ok()?,
