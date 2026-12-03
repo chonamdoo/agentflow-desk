@@ -31,6 +31,12 @@ export const usageLedger = sqliteTable(
     /** When the turn first reported usage (the day it is counted on). */
     ts: text("ts").notNull(),
     updatedAt: text("updated_at").notNull(),
+    turnKind: text("turn_kind").notNull().default("normal"),
+    apiRequestCount: integer("api_request_count").notNull().default(1),
+    lastContextTokens: integer("last_context_tokens").notNull().default(0),
+    cacheWrite5mTokens: integer("cache_write_5m_tokens").notNull().default(0),
+    cacheWrite1hTokens: integer("cache_write_1h_tokens").notNull().default(0),
+    idleGapMs: integer("idle_gap_ms"),
   },
   (t) => [
     primaryKey({ columns: [t.sessionId, t.turnId] }),

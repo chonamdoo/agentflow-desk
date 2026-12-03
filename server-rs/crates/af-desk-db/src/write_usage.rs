@@ -9,7 +9,7 @@ use crate::write::{now_iso, with_write_tx};
 
 const SAME_RESET_MS: i64 = 120_000;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct RecordTurnUsageInput {
     pub session_id: String,
     pub turn_id: String,
@@ -28,6 +28,12 @@ pub struct RecordTurnUsageInput {
     pub reasoning_tokens: i64,
     pub reported_cost_usd: Option<f64>,
     pub ts: Option<String>,
+    pub turn_kind: Option<String>,
+    pub api_request_count: Option<i64>,
+    pub last_context_tokens: Option<i64>,
+    pub cache_write_5m_tokens: Option<i64>,
+    pub cache_write_1h_tokens: Option<i64>,
+    pub idle_gap_ms: Option<i64>,
 }
 
 #[derive(Debug, Clone)]
@@ -393,6 +399,50 @@ fn apply_codex_cumulative_delta(
     Ok(delta_total > 0 || input.reported_cost_usd.is_some())
 }
 
+fn resolve_turn_idle_gap_ms(
+    conn: &Connection,
+    session_id: &str,
+    thread_id: &str,
+    turn_id: &str,
+    ts: &str,
+    explicit: Option<i64>,
+) -> Result<Option<i64>, DbError> {
+    if let Some(ms) = explicit {
+        return Ok(Some(ms.max(0)));
+    }
+    let existing: Option<Option<i64>> = conn
+        .query_row(
+            "SELECT idle_gap_ms FROM usage_ledger WHERE session_id = ?1 AND turn_id = ?2 LIMIT 1",
+            params![session_id, turn_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if let Some(Some(stored_gap)) = existing {
+        return Ok(Some(stored_gap));
+    }
+    let Some(cur_ms) = parse_rfc3339_millis(ts) else {
+        return Ok(None);
+    };
+    let prev_ts: Option<String> = conn
+        .query_row(
+            "SELECT COALESCE(updated_at, ts)
+             FROM usage_ledger
+             WHERE session_id = ?1 AND thread_id = ?2 AND turn_id != ?3
+             ORDER BY ts DESC, updated_at DESC, rowid DESC
+             LIMIT 1",
+            params![session_id, thread_id, turn_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(prev_ms) = prev_ts.as_deref().and_then(parse_rfc3339_millis) else {
+        return Ok(None);
+    };
+    if cur_ms < prev_ms {
+        return Ok(None);
+    }
+    Ok(Some(cur_ms - prev_ms))
+}
+
 fn record_turn_usage_on_conn(
     conn: &Connection,
     input: &RecordTurnUsageInput,
@@ -423,14 +473,41 @@ fn record_turn_usage_on_conn(
         input_tokens + output_tokens + cache_read_tokens + cache_write_tokens + reasoning_tokens;
     let reported_cost_usd = normalize_reported_cost(input.reported_cost_usd, total_tokens);
     let ts = non_empty_trimmed(input.ts.as_deref()).unwrap_or_else(now_iso);
+    let turn_kind =
+        non_empty_trimmed(input.turn_kind.as_deref()).unwrap_or_else(|| "normal".to_string());
+    let api_request_count = input.api_request_count.filter(|&c| c > 0).unwrap_or(1);
+    let last_context_tokens = input.last_context_tokens.unwrap_or(0).max(0);
+    let cache_write_1h_tokens = input.cache_write_1h_tokens.unwrap_or(0).max(0);
+    let cache_write_5m_tokens = match input.cache_write_5m_tokens {
+        Some(v) => v.max(0),
+        None => {
+            if cache_write_1h_tokens > 0 {
+                cache_write_tokens.saturating_sub(cache_write_1h_tokens)
+            } else if provider == "claude" {
+                cache_write_tokens
+            } else {
+                0
+            }
+        }
+    };
+    let idle_gap_ms = resolve_turn_idle_gap_ms(
+        conn,
+        session_id,
+        thread_id,
+        turn_id,
+        &ts,
+        input.idle_gap_ms,
+    )?;
 
     conn.execute(
         "INSERT INTO usage_ledger (
             session_id, turn_id, thread_id, project_id, provider, account_id,
             model, role, source, automation_id,
             input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens,
-            reported_cost_usd, ts, updated_at
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?17)
+            reported_cost_usd, ts, updated_at,
+            turn_kind, api_request_count, last_context_tokens,
+            cache_write_5m_tokens, cache_write_1h_tokens, idle_gap_ms
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?17, ?18, ?19, ?20, ?21, ?22, ?23)
         ON CONFLICT(session_id, turn_id) DO UPDATE SET
             thread_id = excluded.thread_id,
             project_id = excluded.project_id,
@@ -446,7 +523,13 @@ fn record_turn_usage_on_conn(
             cache_write_tokens = excluded.cache_write_tokens,
             reasoning_tokens = excluded.reasoning_tokens,
             reported_cost_usd = COALESCE(excluded.reported_cost_usd, usage_ledger.reported_cost_usd),
-            updated_at = excluded.updated_at",
+            updated_at = excluded.updated_at,
+            turn_kind = excluded.turn_kind,
+            api_request_count = excluded.api_request_count,
+            last_context_tokens = excluded.last_context_tokens,
+            cache_write_5m_tokens = excluded.cache_write_5m_tokens,
+            cache_write_1h_tokens = excluded.cache_write_1h_tokens,
+            idle_gap_ms = COALESCE(excluded.idle_gap_ms, usage_ledger.idle_gap_ms)",
         params![
             session_id,
             turn_id,
@@ -465,6 +548,12 @@ fn record_turn_usage_on_conn(
             reasoning_tokens,
             reported_cost_usd,
             ts,
+            turn_kind,
+            api_request_count,
+            last_context_tokens,
+            cache_write_5m_tokens,
+            cache_write_1h_tokens,
+            idle_gap_ms,
         ],
     )?;
     Ok(())
@@ -732,6 +821,7 @@ mod tests {
             reasoning_tokens: 0,
             reported_cost_usd: Some(0.0),
             ts: Some("2026-11-30T01:00:00Z".to_string()),
+            ..Default::default()
         })
         .expect("insert turn usage");
 
@@ -753,6 +843,7 @@ mod tests {
             reasoning_tokens: 100,
             reported_cost_usd: Some(0.0),
             ts: Some("2026-11-30T02:00:00Z".to_string()),
+            ..Default::default()
         })
         .expect("upsert turn usage");
 
@@ -876,6 +967,7 @@ mod tests {
                 reasoning_tokens: 0,
                 reported_cost_usd: None,
                 ts: Some("2026-11-30T01:00:00Z".to_string()),
+                ..Default::default()
             }),
             None,
             vec![RecordRateLimitWindowInput {
@@ -920,6 +1012,7 @@ mod tests {
                 reasoning_tokens: 5,
                 reported_cost_usd: None,
                 ts: Some("2026-11-30T01:00:00Z".to_string()),
+                ..Default::default()
             }),
             Some(ctx_turn1),
             Vec::new(),
@@ -951,6 +1044,7 @@ mod tests {
                     reasoning_tokens: 15,
                     reported_cost_usd: None,
                     ts: Some("2026-11-30T01:05:00Z".to_string()),
+                    ..Default::default()
                 }),
                 Some(ctx_turn2.clone()),
                 Vec::new(),
@@ -990,6 +1084,7 @@ mod tests {
                 reasoning_tokens: 0,
                 reported_cost_usd: None,
                 ts: Some("2026-11-30T01:00:00Z".to_string()),
+                ..Default::default()
             }),
             Some(CodexCumulativeContext {
                 codex_thread_id: "codex-int-1".to_string(),
@@ -1019,6 +1114,7 @@ mod tests {
                 reasoning_tokens: 0,
                 reported_cost_usd: None,
                 ts: Some("2026-11-30T01:02:00Z".to_string()),
+                ..Default::default()
             }),
             Some(CodexCumulativeContext {
                 codex_thread_id: "codex-int-1".to_string(),
@@ -1048,6 +1144,7 @@ mod tests {
                 reasoning_tokens: 0,
                 reported_cost_usd: None,
                 ts: Some("2026-11-30T01:04:00Z".to_string()),
+                ..Default::default()
             }),
             Some(CodexCumulativeContext {
                 codex_thread_id: "codex-int-1".to_string(),
@@ -1084,6 +1181,7 @@ mod tests {
                 reasoning_tokens: 0,
                 reported_cost_usd: None,
                 ts: Some(ts.to_string()),
+                ..Default::default()
             })
             .expect("insert legacy row");
         }
@@ -1107,6 +1205,7 @@ mod tests {
                 reasoning_tokens: 0,
                 reported_cost_usd: None,
                 ts: Some("2026-11-30T00:03:00Z".to_string()),
+                ..Default::default()
             }),
             Some(CodexCumulativeContext {
                 codex_thread_id: "codex-leg-1".to_string(),
@@ -1150,6 +1249,7 @@ mod tests {
                 reasoning_tokens: 15,
                 reported_cost_usd: None,
                 ts: Some("2026-11-30T02:00:00Z".to_string()),
+                ..Default::default()
             }),
             Some(CodexCumulativeContext {
                 codex_thread_id: "codex-reas-1".to_string(),
@@ -1179,6 +1279,7 @@ mod tests {
                 reasoning_tokens: 0,
                 reported_cost_usd: None,
                 ts: Some("2026-11-30T02:01:00Z".to_string()),
+                ..Default::default()
             }),
             Some(CodexCumulativeContext {
                 codex_thread_id: "codex-reas-1".to_string(),
@@ -1225,6 +1326,7 @@ mod tests {
             reasoning_tokens: 15,
             reported_cost_usd: None,
             ts: Some("2026-11-30T02:10:00Z".to_string()),
+            ..Default::default()
         };
         let recorded1 = db
             .with_conn(|conn| {
@@ -1260,6 +1362,7 @@ mod tests {
             reasoning_tokens: 0,
             reported_cost_usd: None,
             ts: Some("2026-11-30T02:11:00Z".to_string()),
+            ..Default::default()
         };
         let recorded2 = db
             .with_conn(|conn| {
@@ -1312,6 +1415,7 @@ mod tests {
             reasoning_tokens: 0,
             reported_cost_usd: None,
             ts: Some("2026-11-30T03:00:00Z".to_string()),
+            ..Default::default()
         };
         let r1 = db
             .with_conn(|conn| {
@@ -1348,6 +1452,7 @@ mod tests {
             reasoning_tokens: 0,
             reported_cost_usd: None,
             ts: Some("2026-11-30T03:01:00Z".to_string()),
+            ..Default::default()
         };
         let r2 = db
             .with_conn(|conn| {
@@ -1384,6 +1489,7 @@ mod tests {
             reasoning_tokens: 0,
             reported_cost_usd: None,
             ts: Some("2026-11-30T03:02:00Z".to_string()),
+            ..Default::default()
         };
         let r3 = db
             .with_conn(|conn| {
@@ -1420,6 +1526,7 @@ mod tests {
             reasoning_tokens: 0,
             reported_cost_usd: None,
             ts: Some("2026-11-30T03:03:00Z".to_string()),
+            ..Default::default()
         };
         assert!(
             db.with_conn(|conn| {
@@ -1454,6 +1561,7 @@ mod tests {
             reasoning_tokens: 0,
             reported_cost_usd: None,
             ts: Some("2026-11-30T03:04:00Z".to_string()),
+            ..Default::default()
         };
         assert!(
             db.with_conn(|conn| {
@@ -1490,6 +1598,7 @@ mod tests {
             reasoning_tokens: 0,
             reported_cost_usd: None,
             ts: Some("2026-11-30T03:05:00Z".to_string()),
+            ..Default::default()
         };
         let r_inc3 = db
             .with_conn(|conn| {

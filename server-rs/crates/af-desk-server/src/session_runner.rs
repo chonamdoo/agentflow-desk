@@ -295,6 +295,14 @@ pub struct CliRateLimitWindow {
     pub resets_at: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct CliCacheMetrics {
+    pub api_request_count: Option<i64>,
+    pub last_context_tokens: Option<i64>,
+    pub cache_write_5m_tokens: Option<i64>,
+    pub cache_write_1h_tokens: Option<i64>,
+}
+
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct CliUsageSnapshot {
     pub input_tokens: i64,
@@ -309,9 +317,35 @@ pub struct CliUsageSnapshot {
     pub codex_thread_id: Option<String>,
     pub acp_session_id: Option<String>,
     pub acp_is_resumed: bool,
+    pub cache_metrics: Option<Box<CliCacheMetrics>>,
 }
 
 impl CliUsageSnapshot {
+    pub fn cache_metrics_mut(&mut self) -> &mut CliCacheMetrics {
+        self.cache_metrics
+            .get_or_insert_with(|| Box::new(CliCacheMetrics::default()))
+    }
+
+    pub fn api_request_count(&self) -> Option<i64> {
+        self.cache_metrics.as_deref().and_then(|m| m.api_request_count)
+    }
+
+    pub fn last_context_tokens(&self) -> Option<i64> {
+        self.cache_metrics.as_deref().and_then(|m| m.last_context_tokens)
+    }
+
+    pub fn cache_write_5m_tokens(&self) -> Option<i64> {
+        self.cache_metrics
+            .as_deref()
+            .and_then(|m| m.cache_write_5m_tokens)
+    }
+
+    pub fn cache_write_1h_tokens(&self) -> Option<i64> {
+        self.cache_metrics
+            .as_deref()
+            .and_then(|m| m.cache_write_1h_tokens)
+    }
+
     pub fn has_tokens(&self) -> bool {
         self.input_tokens > 0
             || self.output_tokens > 0
@@ -2393,7 +2427,7 @@ pub async fn prepare_session_turn_context(
     let prior_fp = read_persisted_session_skill_fingerprint(data_dir, &session.id);
     let fingerprint_changed = prior_fp.as_deref() != Some(current_fp.as_str());
 
-    if inst_policy.channel.needs_role_prompt(has_resume) {
+    if !has_resume && inst_policy.channel.needs_role_prompt(has_resume) {
         PreparedSessionTurnContext {
             instructions: base_instructions.with_section(&injection.prompt_section),
             effective_prompt: prompt.to_string(),
@@ -3154,6 +3188,12 @@ pub(crate) async fn persist_usage_snapshot(
                 reasoning_tokens: snapshot.reasoning_tokens,
                 reported_cost_usd,
                 ts: None,
+                turn_kind: None,
+                api_request_count: snapshot.api_request_count(),
+                last_context_tokens: snapshot.last_context_tokens(),
+                cache_write_5m_tokens: snapshot.cache_write_5m_tokens(),
+                cache_write_1h_tokens: snapshot.cache_write_1h_tokens(),
+                idle_gap_ms: None,
             });
             let codex_ctx = (matches!(usage_mode, UsageMode::CumulativeThread)
                 && !codex_thread_id.trim().is_empty())

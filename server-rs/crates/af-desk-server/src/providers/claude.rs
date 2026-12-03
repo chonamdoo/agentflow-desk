@@ -444,6 +444,91 @@ fn apply_claude_model_usage(model_usage: &Value, snapshot: &mut CliUsageSnapshot
     }
 }
 
+fn extract_claude_cache_creation_split(usage: &Value, flat_cache_write: i64) -> (i64, i64, bool) {
+    let Some(cc) = usage
+        .get("cache_creation")
+        .or_else(|| usage.get("cacheCreation"))
+        .filter(|v| v.is_object())
+    else {
+        return (flat_cache_write.max(0), 0, false);
+    };
+    let w5m = json_i64(
+        cc,
+        &["ephemeral_5m_input_tokens", "ephemeral5mInputTokens"],
+    )
+    .unwrap_or(0)
+    .max(0);
+    let w1h = json_i64(
+        cc,
+        &["ephemeral_1h_input_tokens", "ephemeral1hInputTokens"],
+    )
+    .unwrap_or(0)
+    .max(0);
+    if w5m == 0 && w1h == 0 && flat_cache_write > 0 {
+        return (flat_cache_write.max(0), 0, false);
+    }
+    (w5m, w1h, true)
+}
+
+fn apply_claude_assistant_usage(val: &Value, snapshot: &mut CliUsageSnapshot) {
+    if val.get("type").and_then(Value::as_str) != Some("assistant") {
+        return;
+    }
+    let Some(message) = val.get("message").and_then(Value::as_object) else {
+        return;
+    };
+    if snapshot.model.is_none() {
+        snapshot.model = non_empty_trimmed(message.get("model"));
+    }
+    let Some(usage) = message.get("usage").filter(|u| u.is_object()) else {
+        return;
+    };
+    let inp = json_i64(usage, &["input_tokens", "inputTokens"])
+        .unwrap_or(0)
+        .max(0);
+    let out = json_i64(usage, &["output_tokens", "outputTokens"])
+        .unwrap_or(0)
+        .max(0);
+    let cr = json_i64(
+        usage,
+        &[
+            "cache_read_input_tokens",
+            "cacheReadInputTokens",
+            "cache_read_tokens",
+            "cached_input_tokens",
+        ],
+    )
+    .unwrap_or(0)
+    .max(0);
+    let cw = json_i64(
+        usage,
+        &[
+            "cache_creation_input_tokens",
+            "cacheCreationInputTokens",
+            "cache_write_tokens",
+        ],
+    )
+    .unwrap_or(0)
+    .max(0);
+    let (w5m, w1h, has_granular) = extract_claude_cache_creation_split(usage, cw);
+    let effective_cw = cw.max(w5m + w1h);
+    if inp + out + cr + effective_cw == 0 {
+        return;
+    }
+    let metrics = snapshot.cache_metrics_mut();
+    metrics.api_request_count = Some(metrics.api_request_count.unwrap_or(0) + 1);
+    let step_context = inp + cr + effective_cw;
+    if step_context > 0 {
+        metrics.last_context_tokens = Some(step_context);
+    }
+    if has_granular || effective_cw > 0 {
+        metrics.cache_write_5m_tokens =
+            Some(metrics.cache_write_5m_tokens.unwrap_or(0) + w5m);
+        metrics.cache_write_1h_tokens =
+            Some(metrics.cache_write_1h_tokens.unwrap_or(0) + w1h);
+    }
+}
+
 fn apply_claude_result_object(res: &Value, snapshot: &mut CliUsageSnapshot) {
     snapshot.input_tokens = 0;
     snapshot.output_tokens = 0;
@@ -492,9 +577,33 @@ fn apply_claude_result_object(res: &Value, snapshot: &mut CliUsageSnapshot) {
             ],
         )
         .unwrap_or(0);
+        let (w5m, w1h, has_granular) =
+            extract_claude_cache_creation_split(usage, snapshot.cache_write_tokens);
+        if has_granular {
+            let metrics = snapshot.cache_metrics_mut();
+            metrics.cache_write_5m_tokens = Some(w5m);
+            metrics.cache_write_1h_tokens = Some(w1h);
+            if snapshot.cache_write_tokens == 0 {
+                snapshot.cache_write_tokens = w5m + w1h;
+            }
+        } else if snapshot.cache_write_1h_tokens().unwrap_or(0) == 0 {
+            let cw = snapshot.cache_write_tokens.max(0);
+            let metrics = snapshot.cache_metrics_mut();
+            metrics.cache_write_5m_tokens = Some(cw);
+            metrics.cache_write_1h_tokens = Some(0);
+        }
     }
     if let Some(model_usage) = res.get("modelUsage") {
         apply_claude_model_usage(model_usage, snapshot);
+    }
+    if snapshot.cache_write_tokens > 0
+        && snapshot.cache_write_5m_tokens().is_none()
+        && snapshot.cache_write_1h_tokens().is_none()
+    {
+        let cw = snapshot.cache_write_tokens;
+        let metrics = snapshot.cache_metrics_mut();
+        metrics.cache_write_5m_tokens = Some(cw);
+        metrics.cache_write_1h_tokens = Some(0);
     }
 }
 
@@ -506,6 +615,7 @@ pub(crate) fn ingest_claude_value(
     if val.get("type").and_then(Value::as_str) == Some("system") && snapshot.model.is_none() {
         snapshot.model = non_empty_trimmed(val.get("model"));
     }
+    apply_claude_assistant_usage(val, snapshot);
     let is_result = val.get("type").and_then(Value::as_str) == Some("result");
     let has_usage_fields = val.get("usage").is_some()
         || val.get("modelUsage").is_some()

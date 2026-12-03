@@ -880,19 +880,27 @@ fn room_tools_guidance(
     }
 }
 
-struct RoomRolePromptParams<'a> {
-    bot: &'a Value,
-    instructions: Option<&'a str>,
-    shared_instructions: Option<&'a str>,
-    snapshot: &'a RoomExecutionSnapshot,
-    active_members: &'a [String],
-    bots_by_id: &'a HashMap<String, Value>,
-    mode_contract: &'a str,
-    tools_guidance: Option<&'a str>,
-    remaining_hops: usize,
+pub struct RoomRolePromptParams<'a> {
+    pub bot: &'a Value,
+    pub instructions: Option<&'a str>,
+    pub shared_instructions: Option<&'a str>,
+    pub snapshot: &'a RoomExecutionSnapshot,
+    pub active_members: &'a [String],
+    pub bots_by_id: &'a HashMap<String, Value>,
+    pub mode_contract: &'a str,
+    pub tools_guidance: Option<&'a str>,
 }
 
-fn build_room_role_prompt(params: &RoomRolePromptParams<'_>) -> String {
+pub fn append_room_hop_budget_notice(prompt: &str, remaining_hops: usize) -> String {
+    let trimmed = prompt.trim_end();
+    if trimmed.is_empty() {
+        format!("[Room Turn Budget]\nremaining hops: {remaining_hops}")
+    } else {
+        format!("{trimmed}\n\n[Room Turn Budget]\nremaining hops: {remaining_hops}")
+    }
+}
+
+pub fn build_room_role_prompt(params: &RoomRolePromptParams<'_>) -> String {
     let bot_id = params.bot["botId"].as_str().unwrap_or("bot");
     let display_name = sanitize_display_name(params.bot, bot_id);
     let role = params.bot["role"].as_str().unwrap_or("assistant");
@@ -915,10 +923,9 @@ fn build_room_role_prompt(params: &RoomRolePromptParams<'_>) -> String {
         .collect();
 
     let mut out = format!(
-        "You are {display_name} (id: {bot_id}). Your role is {role}.\n{ROOM_RESPONSE_GUIDANCE}\n\n[Group Room Context]\nRoom: {} (mode: {}, remaining hops: {})\nInvited Bots:\n{}\n\n{}",
+        "You are {display_name} (id: {bot_id}). Your role is {role}.\n{ROOM_RESPONSE_GUIDANCE}\n\n[Group Room Context]\nRoom: {} (mode: {})\nInvited Bots:\n{}\n\n{}",
         params.snapshot.name,
         params.snapshot.mode,
-        params.remaining_hops,
         roster_lines.join("\n"),
         params.mode_contract,
     );
@@ -1500,9 +1507,9 @@ async fn execute_single_room_bot_cli(
             bots_by_id,
             mode_contract,
             tools_guidance,
-            remaining_hops,
         });
         let turn_instructions = TurnInstructions::compose(Some(role_prompt), shared_instructions);
+        let prompt_with_budget = append_room_hop_budget_notice(turn_prompt, remaining_hops);
         let label = format!("{display_name} 응답 생성 중…");
         return match run_room_cli_pass(
             &RoomCliRunParams {
@@ -1516,7 +1523,7 @@ async fn execute_single_room_bot_cli(
                 agy_env: agy_env.as_ref(),
                 bot_id: &bot_id,
                 display_name: &display_name,
-                prompt: turn_prompt,
+                prompt: &prompt_with_budget,
                 instructions: &turn_instructions,
                 transcript_context: transcript_context.as_deref(),
                 tool_profile,
@@ -1616,10 +1623,10 @@ async fn execute_single_room_bot_cli(
         bots_by_id,
         mode_contract,
         tools_guidance,
-        remaining_hops,
     });
     let pass2_turn_instructions =
         TurnInstructions::compose(Some(pass2_role_prompt), shared_instructions);
+    let pass2_prompt_with_budget = append_room_hop_budget_notice(&pass2_prompt, remaining_hops);
     let pass2_label = bot_progress_label(&display_name, "pass2");
     match run_room_cli_pass(
         &RoomCliRunParams {
@@ -1633,7 +1640,7 @@ async fn execute_single_room_bot_cli(
             agy_env: agy_env.as_ref(),
             bot_id: &bot_id,
             display_name: &display_name,
-            prompt: &pass2_prompt,
+            prompt: &pass2_prompt_with_budget,
             instructions: &pass2_turn_instructions,
             transcript_context: transcript_context.as_deref(),
             tool_profile,
@@ -2718,10 +2725,10 @@ mod tests {
             bots_by_id: &bots_by_id,
             mode_contract: "Coordinator mode",
             tools_guidance: None,
-            remaining_hops: 4,
         });
         assert!(prompt.contains("[Bot Instructions]\nCheck edge cases."));
         assert!(prompt.contains("[Global Instructions]\nRoom global guidance."));
+        assert!(!prompt.contains("remaining hops"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

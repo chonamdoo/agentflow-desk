@@ -668,10 +668,10 @@ fn temp_blob_gc_avoids_starvation_checkpoint_rolls_tail_and_archived_bot_filter_
         Ok(())
     })
     .expect("seed usage_ledger rows");
-    let peak_input = db
+    let latest_input = db
         .latest_bot_conversation_input_tokens("bot-target-arch", "conv-usage-1")
-        .expect("query peak recent input tokens");
-    assert_eq!(peak_input, 95_000);
+        .expect("query latest turn input tokens");
+    assert_eq!(latest_input, 450);
 
     let wal_busy_path = root.join("wal-busy.db");
     {

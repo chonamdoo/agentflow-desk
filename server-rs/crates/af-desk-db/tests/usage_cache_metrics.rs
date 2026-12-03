@@ -1,0 +1,365 @@
+use std::fs;
+use std::path::PathBuf;
+
+use af_desk_db::migrate::DeskDb;
+use af_desk_db::write_usage::RecordTurnUsageInput;
+
+fn migrations_dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../app/apps/server/drizzle")
+}
+
+fn csv_header_and_rows(csv: &str) -> (Vec<&str>, Vec<Vec<&str>>) {
+    let mut lines = csv.lines();
+    let header: Vec<&str> = lines
+        .next()
+        .expect("csv header")
+        .split(',')
+        .collect();
+    let rows = lines
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| line.split(',').collect())
+        .collect();
+    (header, rows)
+}
+
+#[test]
+fn latest_bot_conversation_input_tokens_reads_latest_row_and_prefers_last_context_tokens() {
+    let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("open db");
+    let bot_id = "bot-reseed";
+    let conv_id = "conv-1";
+    let session_id = format!("bot:{bot_id}:{conv_id}");
+
+    db.record_turn_usage(RecordTurnUsageInput {
+        session_id: session_id.clone(),
+        turn_id: "t-1".to_string(),
+        thread_id: conv_id.to_string(),
+        provider: "claude".to_string(),
+        model: "claude-sonnet-5-5".to_string(),
+        role: "bot".to_string(),
+        source: "bot".to_string(),
+        input_tokens: 5_000,
+        output_tokens: 500,
+        cache_read_tokens: 80_000,
+        cache_write_tokens: 10_000,
+        ts: Some("2026-12-03T10:00:00Z".to_string()),
+        ..Default::default()
+    })
+    .expect("turn 1");
+
+    db.record_turn_usage(RecordTurnUsageInput {
+        session_id: session_id.clone(),
+        turn_id: "t-2".to_string(),
+        thread_id: conv_id.to_string(),
+        provider: "claude".to_string(),
+        model: "claude-sonnet-5-5".to_string(),
+        role: "bot".to_string(),
+        source: "bot".to_string(),
+        input_tokens: 4_000,
+        output_tokens: 500,
+        cache_read_tokens: 78_000,
+        cache_write_tokens: 10_000,
+        ts: Some("2026-12-03T10:01:00Z".to_string()),
+        ..Default::default()
+    })
+    .expect("turn 2");
+
+    db.record_turn_usage(RecordTurnUsageInput {
+        session_id: session_id.clone(),
+        turn_id: "t-3-reseeded".to_string(),
+        thread_id: conv_id.to_string(),
+        provider: "claude".to_string(),
+        model: "claude-sonnet-5-5".to_string(),
+        role: "bot".to_string(),
+        source: "bot".to_string(),
+        input_tokens: 2_000,
+        output_tokens: 300,
+        cache_read_tokens: 6_000,
+        cache_write_tokens: 2_000,
+        ts: Some("2026-12-03T10:02:00Z".to_string()),
+        last_context_tokens: Some(10_000),
+        ..Default::default()
+    })
+    .expect("turn 3");
+
+    assert_eq!(
+        db.latest_bot_conversation_input_tokens(bot_id, conv_id)
+            .expect("after reseed"),
+        10_000
+    );
+
+    db.record_turn_usage(RecordTurnUsageInput {
+        session_id: session_id.clone(),
+        turn_id: "t-4-multistep".to_string(),
+        thread_id: conv_id.to_string(),
+        provider: "claude".to_string(),
+        model: "claude-sonnet-5-5".to_string(),
+        role: "bot".to_string(),
+        source: "bot".to_string(),
+        input_tokens: 3_000,
+        output_tokens: 1_500,
+        cache_read_tokens: 90_000,
+        cache_write_tokens: 12_000,
+        ts: Some("2026-12-03T10:03:00Z".to_string()),
+        api_request_count: Some(3),
+        last_context_tokens: Some(35_000),
+        ..Default::default()
+    })
+    .expect("turn 4");
+
+    assert_eq!(
+        db.latest_bot_conversation_input_tokens(bot_id, conv_id)
+            .expect("multistep last_context_tokens"),
+        35_000
+    );
+
+    db.record_turn_usage(RecordTurnUsageInput {
+        session_id,
+        turn_id: "t-5-legacy".to_string(),
+        thread_id: conv_id.to_string(),
+        provider: "codex".to_string(),
+        model: "gpt-5.4".to_string(),
+        role: "bot".to_string(),
+        source: "bot".to_string(),
+        input_tokens: 12_000,
+        output_tokens: 500,
+        cache_read_tokens: 20_000,
+        cache_write_tokens: 3_000,
+        ts: Some("2026-12-03T10:04:00Z".to_string()),
+        last_context_tokens: None,
+        ..Default::default()
+    })
+    .expect("turn 5");
+
+    assert_eq!(
+        db.latest_bot_conversation_input_tokens(bot_id, conv_id)
+            .expect("legacy fallback"),
+        35_000
+    );
+}
+
+#[test]
+fn usage_ledger_persists_cache_metrics_idle_gap_and_exports_csv_columns() {
+    let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("open db");
+
+    db.record_turn_usage(RecordTurnUsageInput {
+        session_id: "s-metrics".to_string(),
+        turn_id: "turn-1".to_string(),
+        thread_id: "th-main".to_string(),
+        project_id: Some("p-1".to_string()),
+        provider: "claude".to_string(),
+        model: "claude-sonnet-5-5".to_string(),
+        role: "pm".to_string(),
+        source: "user".to_string(),
+        input_tokens: 3_000,
+        output_tokens: 1_500,
+        cache_read_tokens: 90_000,
+        cache_write_tokens: 12_000,
+        ts: Some("2026-12-03T10:00:00Z".to_string()),
+        turn_kind: Some("normal".to_string()),
+        api_request_count: Some(3),
+        last_context_tokens: Some(35_000),
+        cache_write_5m_tokens: Some(3_000),
+        cache_write_1h_tokens: Some(9_000),
+        idle_gap_ms: None,
+        ..Default::default()
+    })
+    .expect("turn 1");
+
+    db.record_turn_usage(RecordTurnUsageInput {
+        session_id: "s-metrics".to_string(),
+        turn_id: "turn-2".to_string(),
+        thread_id: "th-main".to_string(),
+        project_id: Some("p-1".to_string()),
+        provider: "claude".to_string(),
+        model: "claude-sonnet-5-5".to_string(),
+        role: "pm".to_string(),
+        source: "user".to_string(),
+        input_tokens: 1_000,
+        output_tokens: 400,
+        cache_read_tokens: 34_000,
+        cache_write_tokens: 2_000,
+        ts: Some("2026-12-03T10:02:30Z".to_string()),
+        turn_kind: Some("compaction".to_string()),
+        api_request_count: Some(1),
+        last_context_tokens: Some(37_000),
+        cache_write_5m_tokens: None,
+        cache_write_1h_tokens: None,
+        idle_gap_ms: None,
+        ..Default::default()
+    })
+    .expect("turn 2");
+
+    db.record_turn_usage(RecordTurnUsageInput {
+        session_id: "s-metrics".to_string(),
+        turn_id: "turn-3".to_string(),
+        thread_id: "th-other".to_string(),
+        project_id: Some("p-1".to_string()),
+        provider: "codex".to_string(),
+        model: "gpt-5.4".to_string(),
+        role: "agent".to_string(),
+        source: "automation".to_string(),
+        input_tokens: 500,
+        output_tokens: 100,
+        ts: Some("2026-12-03T10:05:00Z".to_string()),
+        ..Default::default()
+    })
+    .expect("turn 3");
+
+    let csv = db
+        .usage_csv_with_tz("2026-12-03", "2026-12-03", None, 0)
+        .expect("csv");
+    let (header, rows) = csv_header_and_rows(&csv);
+    let expected_cols = [
+        "ts",
+        "sessionId",
+        "turnId",
+        "projectId",
+        "provider",
+        "model",
+        "role",
+        "inputTokens",
+        "outputTokens",
+        "cacheReadTokens",
+        "cacheWriteTokens",
+        "reasoningTokens",
+        "reportedCostUsd",
+        "costUsd",
+        "costSource",
+        "source",
+        "threadId",
+        "turnKind",
+        "apiRequestCount",
+        "lastContextTokens",
+        "cacheWrite5mTokens",
+        "cacheWrite1hTokens",
+        "idleGapMs",
+    ];
+    assert_eq!(header, expected_cols);
+    assert_eq!(rows.len(), 3);
+
+    let col = |name: &str| {
+        header
+            .iter()
+            .position(|h| *h == name)
+            .expect("column exists")
+    };
+
+    assert_eq!(rows[0][col("turnId")], "turn-1");
+    assert_eq!(rows[0][col("source")], "user");
+    assert_eq!(rows[0][col("threadId")], "th-main");
+    assert_eq!(rows[0][col("turnKind")], "normal");
+    assert_eq!(rows[0][col("apiRequestCount")], "3");
+    assert_eq!(rows[0][col("lastContextTokens")], "35000");
+    assert_eq!(rows[0][col("cacheWrite5mTokens")], "3000");
+    assert_eq!(rows[0][col("cacheWrite1hTokens")], "9000");
+    assert_eq!(rows[0][col("idleGapMs")], "");
+
+    assert_eq!(rows[1][col("turnId")], "turn-2");
+    assert_eq!(rows[1][col("source")], "user");
+    assert_eq!(rows[1][col("threadId")], "th-main");
+    assert_eq!(rows[1][col("turnKind")], "compaction");
+    assert_eq!(rows[1][col("apiRequestCount")], "1");
+    assert_eq!(rows[1][col("lastContextTokens")], "37000");
+    assert_eq!(rows[1][col("cacheWrite5mTokens")], "2000");
+    assert_eq!(rows[1][col("cacheWrite1hTokens")], "0");
+    assert_eq!(rows[1][col("idleGapMs")], "150000");
+
+    assert_eq!(rows[2][col("turnId")], "turn-3");
+    assert_eq!(rows[2][col("source")], "automation");
+    assert_eq!(rows[2][col("threadId")], "th-other");
+    assert_eq!(rows[2][col("turnKind")], "normal");
+    assert_eq!(rows[2][col("apiRequestCount")], "1");
+    assert_eq!(rows[2][col("lastContextTokens")], "0");
+    assert_eq!(rows[2][col("cacheWrite5mTokens")], "0");
+    assert_eq!(rows[2][col("cacheWrite1hTokens")], "0");
+    assert_eq!(rows[2][col("idleGapMs")], "");
+}
+
+#[test]
+fn cache_write_1h_tokens_priced_at_2x_base_input_rate() {
+    let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("open db");
+
+    db.record_turn_usage(RecordTurnUsageInput {
+        session_id: "s-1h-price".to_string(),
+        turn_id: "t-1h".to_string(),
+        thread_id: "th-1h".to_string(),
+        project_id: Some("p-1h".to_string()),
+        provider: "claude".to_string(),
+        model: "claude-sonnet-5-5".to_string(),
+        role: "pm".to_string(),
+        source: "user".to_string(),
+        input_tokens: 1_000_000,
+        output_tokens: 0,
+        cache_read_tokens: 0,
+        cache_write_tokens: 1_000_000,
+        cache_write_5m_tokens: Some(200_000),
+        cache_write_1h_tokens: Some(800_000),
+        reported_cost_usd: None,
+        ts: Some("2026-12-03T11:00:00Z".to_string()),
+        ..Default::default()
+    })
+    .expect("record 1h turn");
+
+    let expected_usd = 5.7;
+    let report = db
+        .usage_report("2026-12-03", "2026-12-03", None)
+        .expect("report");
+    assert!(
+        (report.totals.cost_usd - expected_usd).abs() < 1e-9,
+        "expected {expected_usd} with 1h at 2x input, got {}",
+        report.totals.cost_usd
+    );
+
+    let session = db.usage_session("s-1h-price").expect("session");
+    assert!((session.totals.cost_usd - expected_usd).abs() < 1e-9);
+
+    let project = db.usage_project("p-1h").expect("project");
+    assert!((project.totals.cost_usd - expected_usd).abs() < 1e-9);
+
+    let csv = db
+        .usage_csv_with_tz("2026-12-03", "2026-12-03", None, 0)
+        .expect("csv");
+    assert!(csv.contains(",5.700000,estimated,"), "{csv}");
+}
+
+#[test]
+fn usage_cache_metrics_migration_reopens_cleanly() {
+    let dir = std::env::temp_dir().join(format!("af-db-cache-mig-{}", uuid::Uuid::new_v4()));
+    fs::create_dir_all(&dir).expect("mkdir");
+    let db_path = dir.join("desk.sqlite");
+
+    let db1 = DeskDb::open(&db_path, Some(&migrations_dir())).expect("open 1");
+    db1.record_turn_usage(RecordTurnUsageInput {
+        session_id: "s-reopen".to_string(),
+        turn_id: "t-reopen".to_string(),
+        thread_id: "th-reopen".to_string(),
+        provider: "claude".to_string(),
+        model: "claude-sonnet-5-5".to_string(),
+        role: "agent".to_string(),
+        source: "user".to_string(),
+        input_tokens: 100,
+        output_tokens: 50,
+        ts: Some("2026-12-03T12:00:00Z".to_string()),
+        ..Default::default()
+    })
+    .expect("insert");
+    db1.close().expect("close");
+    drop(db1);
+
+    let db2 = DeskDb::open(&db_path, Some(&migrations_dir())).expect("reopen");
+    let row: (String, i64, i64, i64, i64, Option<i64>) = db2
+        .with_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT turn_kind, api_request_count, last_context_tokens, cache_write_5m_tokens, cache_write_1h_tokens, idle_gap_ms
+                 FROM usage_ledger
+                 WHERE session_id = 's-reopen' AND turn_id = 't-reopen'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+            )?)
+        })
+        .expect("query reopened");
+    assert_eq!(row, ("normal".to_string(), 1, 0, 0, 0, None));
+
+    drop(db2);
+    let _ = fs::remove_dir_all(&dir);
+}

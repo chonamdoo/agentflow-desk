@@ -1330,7 +1330,7 @@ impl DeskDb {
         self.with_conn(|conn| {
             let (where_sql, args) = build_usage_where(&range, project_id);
             let sql = format!(
-                "SELECT provider, model, project_id, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens, reported_cost_usd, ts
+                "SELECT provider, model, project_id, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens, reported_cost_usd, ts, cache_write_5m_tokens, cache_write_1h_tokens
                  FROM usage_ledger{where_sql} ORDER BY ts ASC"
             );
             let mut stmt = conn.prepare(&sql)?;
@@ -1346,6 +1346,8 @@ impl DeskDb {
                     r.get::<_, i64>(7)?,
                     r.get::<_, Option<f64>>(8)?,
                     r.get::<_, String>(9)?,
+                    r.get::<_, i64>(10)?,
+                    r.get::<_, i64>(11)?,
                 ))
             })?;
 
@@ -1370,7 +1372,7 @@ impl DeskDb {
             let mut project_map: BTreeMap<String, TokenCountsSummary> = BTreeMap::new();
 
             for row in rows {
-                let (provider, model, pid, inp, outp, cr, cw, reas, cost, ts) = row?;
+                let (provider, model, pid, inp, outp, cr, cw, reas, cost, ts, cw5m, cw1h) = row?;
                 let Some(dt_utc) = parse_ledger_ts_utc(&ts) else {
                     continue;
                 };
@@ -1390,6 +1392,8 @@ impl DeskDb {
                         output_tokens: outp,
                         cache_read_tokens: cr,
                         cache_write_tokens: cw,
+                        cache_write_5m_tokens: cw5m,
+                        cache_write_1h_tokens: cw1h,
                         reasoning_tokens: reas,
                         reported_cost_usd: cost,
                     },
@@ -1464,7 +1468,7 @@ impl DeskDb {
         self.with_conn(|conn| {
             let (where_sql, args) = build_usage_where(&range, project_id);
             let sql = format!(
-                "SELECT ts, session_id, turn_id, project_id, provider, model, role, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens, reported_cost_usd
+                "SELECT ts, session_id, turn_id, project_id, provider, model, role, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens, reported_cost_usd, source, thread_id, turn_kind, api_request_count, last_context_tokens, cache_write_5m_tokens, cache_write_1h_tokens, idle_gap_ms
                  FROM usage_ledger{where_sql} ORDER BY ts ASC"
             );
             let mut stmt = conn.prepare(&sql)?;
@@ -1483,14 +1487,44 @@ impl DeskDb {
                     r.get::<_, i64>(10)?,
                     r.get::<_, i64>(11)?,
                     r.get::<_, Option<f64>>(12)?,
+                    r.get::<_, String>(13)?,
+                    r.get::<_, String>(14)?,
+                    r.get::<_, String>(15)?,
+                    r.get::<_, i64>(16)?,
+                    r.get::<_, i64>(17)?,
+                    r.get::<_, i64>(18)?,
+                    r.get::<_, i64>(19)?,
+                    r.get::<_, Option<i64>>(20)?,
                 ))
             })?;
             let overrides = load_price_overrides(self.data_dir());
             let mut out = String::from(
-                "ts,sessionId,turnId,projectId,provider,model,role,inputTokens,outputTokens,cacheReadTokens,cacheWriteTokens,reasoningTokens,reportedCostUsd,costUsd,costSource\n",
+                "ts,sessionId,turnId,projectId,provider,model,role,inputTokens,outputTokens,cacheReadTokens,cacheWriteTokens,reasoningTokens,reportedCostUsd,costUsd,costSource,source,threadId,turnKind,apiRequestCount,lastContextTokens,cacheWrite5mTokens,cacheWrite1hTokens,idleGapMs\n",
             );
             for row in rows {
-                let (ts, sid, tid, pid, prov, model, role, inp, outp, cr, cw, reas, cost) = row?;
+                let (
+                    ts,
+                    sid,
+                    tid,
+                    pid,
+                    prov,
+                    model,
+                    role,
+                    inp,
+                    outp,
+                    cr,
+                    cw,
+                    reas,
+                    cost,
+                    source,
+                    thread_id,
+                    turn_kind,
+                    api_request_count,
+                    last_context_tokens,
+                    cw5m,
+                    cw1h,
+                    idle_gap_ms,
+                ) = row?;
                 let Some(dt_utc) = parse_ledger_ts_utc(&ts) else {
                     continue;
                 };
@@ -1506,13 +1540,15 @@ impl DeskDb {
                         output_tokens: outp,
                         cache_read_tokens: cr,
                         cache_write_tokens: cw,
+                        cache_write_5m_tokens: cw5m,
+                        cache_write_1h_tokens: cw1h,
                         reasoning_tokens: reas,
                         reported_cost_usd: cost,
                     },
                     &overrides,
                 );
                 let line = format!(
-                    "{},{},{},{},{},{},{},{},{},{},{},{},{},{:.6},{}\n",
+                    "{},{},{},{},{},{},{},{},{},{},{},{},{},{:.6},{},{},{},{},{},{},{},{},{}\n",
                     csv_cell(&ts),
                     csv_cell(&sid),
                     csv_cell(&tid),
@@ -1528,6 +1564,14 @@ impl DeskDb {
                     cost.map(|c| format!("{c:.6}")).unwrap_or_default(),
                     effective_cost,
                     cost_source,
+                    csv_cell(&source),
+                    csv_cell(&thread_id),
+                    csv_cell(&turn_kind),
+                    api_request_count,
+                    last_context_tokens,
+                    cw5m,
+                    cw1h,
+                    idle_gap_ms.map(|v| v.to_string()).unwrap_or_default(),
                 );
                 out.push_str(&line);
             }
@@ -1555,7 +1599,7 @@ impl DeskDb {
             let overrides = load_price_overrides(self.data_dir());
             let mut totals = empty_totals();
             let mut stmt = conn.prepare(
-                "SELECT provider, model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens, reported_cost_usd, ts
+                "SELECT provider, model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens, reported_cost_usd, ts, cache_write_5m_tokens, cache_write_1h_tokens
                  FROM usage_ledger WHERE session_id = ?1",
             )?;
             let rows = stmt.query_map([session_id], |r| {
@@ -1569,10 +1613,12 @@ impl DeskDb {
                     r.get::<_, i64>(6)?,
                     r.get::<_, Option<f64>>(7)?,
                     r.get::<_, String>(8)?,
+                    r.get::<_, i64>(9)?,
+                    r.get::<_, i64>(10)?,
                 ))
             })?;
             for row in rows {
-                let (provider, model, inp, outp, cr, cw, reas, cost, ts) = row?;
+                let (provider, model, inp, outp, cr, cw, reas, cost, ts, cw5m, cw1h) = row?;
                 if range.has_bounds() {
                     let Some(dt_utc) = parse_ledger_ts_utc(&ts) else {
                         continue;
@@ -1590,6 +1636,8 @@ impl DeskDb {
                         output_tokens: outp,
                         cache_read_tokens: cr,
                         cache_write_tokens: cw,
+                        cache_write_5m_tokens: cw5m,
+                        cache_write_1h_tokens: cw1h,
                         reasoning_tokens: reas,
                         reported_cost_usd: cost,
                     },
@@ -1623,7 +1671,7 @@ impl DeskDb {
             let overrides = load_price_overrides(self.data_dir());
             let mut totals = empty_totals();
             let mut stmt = conn.prepare(
-                "SELECT provider, model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens, reported_cost_usd
+                "SELECT provider, model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens, reported_cost_usd, cache_write_5m_tokens, cache_write_1h_tokens
                  FROM usage_ledger WHERE project_id = ?1",
             )?;
             let rows = stmt.query_map([project_id], |r| {
@@ -1636,10 +1684,12 @@ impl DeskDb {
                     r.get::<_, i64>(5)?,
                     r.get::<_, i64>(6)?,
                     r.get::<_, Option<f64>>(7)?,
+                    r.get::<_, i64>(8)?,
+                    r.get::<_, i64>(9)?,
                 ))
             })?;
             for row in rows {
-                let (provider, model, inp, outp, cr, cw, reas, cost) = row?;
+                let (provider, model, inp, outp, cr, cw, reas, cost, cw5m, cw1h) = row?;
                 let inp = uncached_ledger_input(&provider, inp, cw);
                 let cost_val = resolve_turn_cost_usd(
                     &TurnCostInput {
@@ -1649,6 +1699,8 @@ impl DeskDb {
                         output_tokens: outp,
                         cache_read_tokens: cr,
                         cache_write_tokens: cw,
+                        cache_write_5m_tokens: cw5m,
+                        cache_write_1h_tokens: cw1h,
                         reasoning_tokens: reas,
                         reported_cost_usd: cost,
                     },
@@ -1757,7 +1809,7 @@ impl DeskDb {
             self.with_conn(|conn| {
                 let overrides = load_price_overrides(data_dir.or_else(|| self.data_dir()));
                 let mut stmt = conn.prepare(
-                    "SELECT project_id, provider, model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens, reported_cost_usd, ts
+                    "SELECT project_id, provider, model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens, reported_cost_usd, ts, cache_write_5m_tokens, cache_write_1h_tokens
                      FROM usage_ledger
                      WHERE ts >= ?1 AND ts <= ?2",
                 )?;
@@ -1773,6 +1825,8 @@ impl DeskDb {
                         r.get::<_, i64>(7)?,
                         r.get::<_, Option<f64>>(8)?,
                         r.get::<_, String>(9)?,
+                        r.get::<_, i64>(10)?,
+                        r.get::<_, i64>(11)?,
                     ))
                 })?;
 
@@ -1782,7 +1836,7 @@ impl DeskDb {
                 let mut monthly_by_proj: HashMap<String, f64> = HashMap::new();
 
                 for row in rows {
-                    let (pid, provider, model, inp, outp, cr, cw, reas, cost, ts) = row?;
+                    let (pid, provider, model, inp, outp, cr, cw, reas, cost, ts, cw5m, cw1h) = row?;
                     let Some(dt_utc) = parse_ledger_ts_utc(&ts) else {
                         continue;
                     };
@@ -1798,6 +1852,8 @@ impl DeskDb {
                             output_tokens: outp,
                             cache_read_tokens: cr,
                             cache_write_tokens: cw,
+                            cache_write_5m_tokens: cw5m,
+                            cache_write_1h_tokens: cw1h,
                             reasoning_tokens: reas,
                             reported_cost_usd: cost,
                         },
@@ -2487,6 +2543,8 @@ struct TurnCostInput<'a> {
     output_tokens: i64,
     cache_read_tokens: i64,
     cache_write_tokens: i64,
+    cache_write_5m_tokens: i64,
+    cache_write_1h_tokens: i64,
     reasoning_tokens: i64,
     reported_cost_usd: Option<f64>,
 }
@@ -2497,10 +2555,26 @@ fn resolve_turn_cost_details(
 ) -> (f64, &'static str) {
     let billable_output =
         input.output_tokens.max(0) + additive_reasoning_tokens(input.provider, input.reasoning_tokens);
+    let cw_1h = input.cache_write_1h_tokens.max(0);
+    let cw_total = input.cache_write_tokens.max(0);
+    let cw_5m = if cw_1h > 0 {
+        if input.cache_write_5m_tokens > 0 {
+            input.cache_write_5m_tokens
+        } else {
+            cw_total.saturating_sub(cw_1h)
+        }
+    } else {
+        cw_total
+    };
+    let effective_cw_tokens = if cw_1h > 0 {
+        (cw_5m + cw_1h).max(cw_total)
+    } else {
+        cw_total
+    };
     let total_tokens = input.input_tokens.max(0)
         + billable_output
         + input.cache_read_tokens.max(0)
-        + input.cache_write_tokens.max(0);
+        + effective_cw_tokens;
     if let Some(reported) = input.reported_cost_usd
         && reported.is_finite()
         && reported >= 0.0
@@ -2511,10 +2585,15 @@ fn resolve_turn_cost_details(
     let Some(price) = find_price_rate(input.provider, input.model, overrides) else {
         return (0.0, "unpriced");
     };
+    let cache_write_cost = if cw_1h > 0 {
+        cw_5m as f64 * price.cache_write_per_m_tok + cw_1h as f64 * (price.input_per_m_tok * 2.0)
+    } else {
+        cw_total as f64 * price.cache_write_per_m_tok
+    };
     let usd = (input.input_tokens.max(0) as f64 * price.input_per_m_tok
         + billable_output as f64 * price.output_per_m_tok
         + input.cache_read_tokens.max(0) as f64 * price.cache_read_per_m_tok
-        + input.cache_write_tokens.max(0) as f64 * price.cache_write_per_m_tok)
+        + cache_write_cost)
         / 1_000_000.0;
     ((usd * 1e9).round() / 1e9, "estimated")
 }
@@ -2531,7 +2610,7 @@ pub(crate) fn sum_project_effective_cost_since(
 ) -> Result<f64, DbError> {
     let overrides = load_price_overrides(data_dir);
     let mut stmt = conn.prepare(
-        "SELECT provider, model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens, reported_cost_usd
+        "SELECT provider, model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens, reported_cost_usd, cache_write_5m_tokens, cache_write_1h_tokens
          FROM usage_ledger
          WHERE project_id = ?1 AND ts >= ?2",
     )?;
@@ -2545,11 +2624,13 @@ pub(crate) fn sum_project_effective_cost_since(
             r.get::<_, i64>(5)?,
             r.get::<_, i64>(6)?,
             r.get::<_, Option<f64>>(7)?,
+            r.get::<_, i64>(8)?,
+            r.get::<_, i64>(9)?,
         ))
     })?;
     let mut total = 0.0f64;
     for row in rows {
-        let (provider, model, inp, outp, cr, cw, reas, reported) = row?;
+        let (provider, model, inp, outp, cr, cw, reas, reported, cw5m, cw1h) = row?;
         let inp = uncached_ledger_input(&provider, inp, cw);
         total += resolve_turn_cost_usd(
             &TurnCostInput {
@@ -2559,6 +2640,8 @@ pub(crate) fn sum_project_effective_cost_since(
                 output_tokens: outp,
                 cache_read_tokens: cr,
                 cache_write_tokens: cw,
+                cache_write_5m_tokens: cw5m,
+                cache_write_1h_tokens: cw1h,
                 reasoning_tokens: reas,
                 reported_cost_usd: reported,
             },
@@ -2628,6 +2711,7 @@ mod tests {
             reasoning_tokens: 100,
             reported_cost_usd: None,
             ts: Some("2026-11-29T15:30:00Z".to_string()),
+            ..Default::default()
         })
         .expect("insert unassigned kst row");
 
@@ -2680,6 +2764,7 @@ mod tests {
             role: "agent".into(), source: "user".into(), automation_id: None,
             input_tokens: 1_000, output_tokens: 0, cache_read_tokens: 0, cache_write_tokens: 1_000,
             reasoning_tokens: 0, reported_cost_usd: None, ts: Some("2026-11-30T12:00:00Z".into()),
+            ..Default::default()
         }).expect("record turn");
         let csv = db.usage_csv_with_tz("2026-11-30", "2026-11-30", None, 0).expect("export");
         assert!(csv.contains(",0,0,0,1000,0,,0.005000,estimated"));
@@ -2744,6 +2829,7 @@ mod tests {
             reasoning_tokens: 0,
             reported_cost_usd: Some(2.5),
             ts: Some(now_ts),
+            ..Default::default()
         })
         .expect("insert today");
 
@@ -2766,6 +2852,7 @@ mod tests {
                 reasoning_tokens: 0,
                 reported_cost_usd: Some(7.5),
                 ts: Some(month_day),
+                ..Default::default()
             })
             .expect("insert yesterday");
         }
@@ -2818,6 +2905,7 @@ mod tests {
             reasoning_tokens: 40,
             reported_cost_usd: None,
             ts: Some("2026-11-30T03:00:00Z".to_string()),
+            ..Default::default()
         })
         .expect("insert agy row");
 

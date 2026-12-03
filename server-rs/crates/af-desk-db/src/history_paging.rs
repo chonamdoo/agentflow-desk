@@ -722,18 +722,18 @@ impl DeskDb {
         self.with_conn(|conn| {
             let hit: Option<i64> = conn
                 .query_row(
-                    "SELECT MAX(turn_input) FROM (
-                         SELECT (input_tokens + cache_read_tokens + cache_write_tokens) AS turn_input
-                         FROM usage_ledger
-                         WHERE session_id = ?1 OR (session_id = ?2 AND thread_id = ?3)
-                         ORDER BY updated_at DESC, ts DESC
-                         LIMIT 3
-                     )",
+                    "SELECT CASE
+                         WHEN last_context_tokens > 0 THEN last_context_tokens
+                         ELSE (input_tokens + cache_read_tokens + cache_write_tokens)
+                     END
+                     FROM usage_ledger
+                     WHERE session_id = ?1 OR (session_id = ?2 AND thread_id = ?3)
+                     ORDER BY updated_at DESC, ts DESC, rowid DESC
+                     LIMIT 1",
                     params![conv_session_id, bot_session_id, conversation_id],
                     |r| r.get(0),
                 )
-                .optional()?
-                .flatten();
+                .optional()?;
             Ok(hit.unwrap_or(0).max(0))
         })
     }
