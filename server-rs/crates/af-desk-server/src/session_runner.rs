@@ -5024,7 +5024,13 @@ done
             claude_ro
                 .args
                 .windows(2)
-                .any(|w| w == ["--tools", "Read,Grep,Glob,WebSearch,WebFetch"])
+                .any(|w| w == ["--tools", "Read,Grep,Glob"])
+        );
+        assert!(
+            !claude_ro
+                .args
+                .iter()
+                .any(|a| a.contains("WebSearch") || a.contains("WebFetch"))
         );
 
         let claude_write = build_cli_turn_invocation(&CliTurnInvocationInput {
@@ -7197,7 +7203,13 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
                 claude_inv
                     .args
                     .windows(2)
-                    .any(|w| w == ["--tools", "Read,Grep,Glob,WebSearch,WebFetch"])
+                    .any(|w| w == ["--tools", "Read,Grep,Glob"])
+            );
+            assert!(
+                !claude_inv
+                    .args
+                    .iter()
+                    .any(|a| a.contains("WebSearch") || a.contains("WebFetch"))
             );
             let codex_inv = build_cli_turn_invocation(&CliTurnInvocationInput {
                 provider: "codex",

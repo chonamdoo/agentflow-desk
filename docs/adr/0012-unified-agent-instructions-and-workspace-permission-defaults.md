@@ -78,7 +78,7 @@ scope: agentflow-desk (server-rs/crates/af-desk-server, experiments/desk-gpui)
 
 | 정책 (`TurnPermissionPolicy`) | 적용 대상 | `claude` | `codex` | `agy` (ACP) |
 | --- | --- | --- | --- | --- |
-| `ReadOnly` | `ToolProfile::ReadOnlyExplorer` (`orchestrator`, `explorer`, `researcher`, `readonly`, `read-only`), `plan_mode`, 또는 인간 `WriteWorker` 중 `autonomy == "read_only"` | `--tools Read,Grep,Glob` (읽기 전용 도구만 허용) | `--sandbox read-only` (재개 턴 `-c sandbox_mode="read-only"`) | `--sandbox` + `plan` 모드 + 읽기 전용 도구만 `allow_once` |
+| `ReadOnly` | `ToolProfile::ReadOnlyExplorer` (`orchestrator`, `explorer`, `researcher`, `readonly`, `read-only`), `plan_mode`, 또는 인간 `WriteWorker` 중 `autonomy == "read_only"` | 세션(`IsolationScope::Session`): `--tools Read,Grep,Glob` (로컬 읽기 전용만 허용); 봇·룸(`IsolationScope::Bot` + `ReadOnlyExplorer`): `--tools Read,Grep,Glob,WebSearch,WebFetch --allowedTools Read,Grep,Glob,WebSearch,WebFetch` | `--sandbox read-only` (재개 턴 `-c sandbox_mode="read-only"`) | `--sandbox` + `plan` 모드 + 읽기 전용 도구만 `allow_once` |
 | `UnattendedReject` | 무인 실행(`automation_run_id` 존재 또는 비-인간 `started_by`) 중 `autonomy != "full"` (`ToolProfile::NoTools`) | `--tools "" --permission-mode dontAsk` | `--sandbox read-only` (재개 `-c sandbox_mode="read-only"`) + `-c approval_policy="never"` | `--sandbox` + `plan` 모드 + 일반 권한 요청 즉시 `reject_once` (`interaction_*`는 `cancelled`) |
 | `Supervised` | 사람이 연 `WriteWorker` 중 `autonomy == "supervised"` | 자동 편집/우회 플래그 없음 (승인 프롬프트/수동 경로 유지) | 자동 편집/우회 플래그 없음 | `WriteWorker` 기본 가드(`interaction_*` 취소, `toolCallId` 부재 거절, 일반 요청 `allow_once`/`reject_once`) |
 | `WorkspaceAutoEdit` (옵션 1 기본) | 사람이 연 `WriteWorker` 중 `autonomy`가 `auto`·빈 값·기타 기본 | `--permission-mode acceptEdits` | `-c sandbox_mode="workspace-write" -c approval_policy="never"` | 워크스페이스 작업 허용 (`WriteWorker` 가드 유지) |
@@ -87,7 +87,7 @@ scope: agentflow-desk (server-rs/crates/af-desk-server, experiments/desk-gpui)
 2. **보호 대상 격리 유지**
    - `ReadOnlyExplorer`는 `autonomy` 값과 무관하게 항상 `TurnPermissionPolicy::ReadOnly`로 고정해 오케스트레이터·탐색기 역할이 임의로 파일을 수정하지 못하게 막는다.
    - 무인 비-`full` 세션(`is_unattended_session(session) && !session.autonomy.eq_ignore_ascii_case("full")`)은 `effective_session_tool_profile`에서 `ToolProfile::NoTools`로 낮추고 `TurnPermissionPolicy::UnattendedReject`를 적용해 예기치 않은 권한 요청이 행 걸리지 않고 즉시 거절되도록 유지한다.
-   - `bot_chat_runner.rs`와 `room_runner.rs`는 기존대로 `ToolProfile::ReadOnlyExplorer` 또는 `ToolProfile::NoTools`만 허용하며 `WriteWorker`로 승격하지 않는다.
+   - `bot_chat_runner.rs`와 `room_runner.rs`는 기존대로 `IsolationScope::Bot` 아래 `ToolProfile::ReadOnlyExplorer` 또는 `ToolProfile::NoTools`만 허용하며 `WriteWorker`로 승격하지 않는다. Claude의 `WebSearch,WebFetch` 허용은 `IsolationScope::Bot`의 `ToolProfile::ReadOnlyExplorer`에만 한정하며, 코딩 세션(`IsolationScope::Session`)의 `ReadOnly`·`plan_mode`·`explorer`·`orchestrator`는 계속 로컬 전용 `--tools Read,Grep,Glob`로 격리한다.
    - `agy_acp.rs`는 `FullBypass`에서도 `cancelling`, `!capture_updates`, `!matches_active_session(params)`, `!has_tool_call_id` 요청을 계속 거절/취소하고, `WriteWorker`에서 `interaction_*` 요청이 무한 대기하지 않도록 즉시 `cancelled` 응답을 유지한다(`ADR-0011` 라우팅 예외는 기존 조건 그대로 보존).
 
 ### 계약·불변식 (Contracts & Invariants)

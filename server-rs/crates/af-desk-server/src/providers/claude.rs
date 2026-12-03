@@ -126,24 +126,35 @@ impl ProviderAdapter for ClaudeAdapter {
     };
 }
 
-fn claude_tool_profile_args(profile: ToolProfile) -> Vec<String> {
+const CLAUDE_READ_ONLY_SESSION_TOOLS: &str = "Read,Grep,Glob";
+const CLAUDE_READ_ONLY_BOT_TOOLS: &str = "Read,Grep,Glob,WebSearch,WebFetch";
+
+fn claude_tool_profile_args(profile: ToolProfile, isolation: IsolationScope) -> Vec<String> {
     match profile {
         ToolProfile::NoTools => vec!["--tools".to_string(), String::new()],
-        ToolProfile::ReadOnlyExplorer => vec![
-            "--tools".to_string(),
-            "Read,Grep,Glob,WebSearch,WebFetch".to_string(),
-            "--allowedTools".to_string(),
-            "Read,Grep,Glob,WebSearch,WebFetch".to_string(),
-        ],
+        ToolProfile::ReadOnlyExplorer => match isolation {
+            IsolationScope::Session => vec![
+                "--tools".to_string(),
+                CLAUDE_READ_ONLY_SESSION_TOOLS.to_string(),
+            ],
+            IsolationScope::Bot => vec![
+                "--tools".to_string(),
+                CLAUDE_READ_ONLY_BOT_TOOLS.to_string(),
+                "--allowedTools".to_string(),
+                CLAUDE_READ_ONLY_BOT_TOOLS.to_string(),
+            ],
+        },
         ToolProfile::WriteWorker => Vec::new(),
     }
 }
 
-impl PermissionMapping for ClaudeAdapter {
-    type Plan = Vec<String>;
-
-    fn permission_plan(&self, permission: ResolvedPermission) -> Vec<String> {
-        let mut args = claude_tool_profile_args(permission.profile());
+impl ClaudeAdapter {
+    fn permission_plan_for_scope(
+        &self,
+        permission: ResolvedPermission,
+        isolation: IsolationScope,
+    ) -> Vec<String> {
+        let mut args = claude_tool_profile_args(permission.profile(), isolation);
         match permission.policy() {
             TurnPermissionPolicy::WorkspaceAutoEdit => {
                 args.push("--permission-mode".to_string());
@@ -166,6 +177,14 @@ impl PermissionMapping for ClaudeAdapter {
             args.push("dontAsk".to_string());
         }
         args
+    }
+}
+
+impl PermissionMapping for ClaudeAdapter {
+    type Plan = Vec<String>;
+
+    fn permission_plan(&self, permission: ResolvedPermission) -> Vec<String> {
+        self.permission_plan_for_scope(permission, IsolationScope::Session)
     }
 }
 
@@ -216,7 +235,7 @@ impl TurnLauncher for ClaudeAdapter {
                 args.push(norm_effort);
             }
         }
-        args.extend(self.permission_plan(request.permission));
+        args.extend(self.permission_plan_for_scope(request.permission, request.isolation));
         match request.isolation {
             IsolationScope::Session => {}
             IsolationScope::Bot => {

@@ -94,7 +94,7 @@
 
 ## 6. 설정·Tailscale·모바일 기기 연결 (Settings / Pairing)
 
-데스크톱에서 Tailscale Serve를 점검하고 모바일 기기 연결 QR/일회용 코드를 발급·교환·해제하는 여정입니다. (`docs/adr/0015-live-mobile-qa-pairing.md` 규칙 준수: 시크릿·일회용 코드·토큰 평문 출력 금지, 공개 `/api/health` 200만으로 페어링 통과 판정 금지)
+데스크톱에서 Tailscale Serve를 점검하고 모바일 기기 연결 QR/일회용 코드를 발급·교환·해제하는 여정입니다. (`docs/adr/0018-live-mobile-qa-pairing.md` 규칙 준수: 시크릿·일회용 코드·토큰 평문 출력 금지, 공개 `/api/health` 200만으로 페어링 통과 판정 금지)
 
 | 표면 | 검증된 셀렉터 · 경로 | 사전 조건 | 사용자 조작 및 기대 상태 |
 |---|---|---|---|
