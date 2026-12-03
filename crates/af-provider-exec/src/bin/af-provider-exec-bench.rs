@@ -50,8 +50,6 @@ fn dispatch(args: &[String]) -> ExecResult<String> {
 
     while index < bench_args.len() {
         match bench_args[index].as_str() {
-            "--help" | "-h" => return Ok(usage_summary().to_string()),
-            "--version" | "-V" => return Ok(env!("CARGO_PKG_VERSION").to_string()),
             "--iterations" => {
                 let raw = next_flag_value(bench_args, &mut index, "--iterations")?;
                 options.iterations = raw.parse::<usize>().map_err(|_| {

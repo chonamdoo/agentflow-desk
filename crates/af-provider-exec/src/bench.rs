@@ -393,9 +393,6 @@ fn measure_program_startup_ms(
 
 fn resolve_cli_exe(current_exe: &Path) -> Option<PathBuf> {
     let name = current_exe.file_name()?.to_str()?;
-    if name.contains('-') && current_exe.parent()?.ends_with("deps") {
-        return None;
-    }
     let (bin_name, bench_bin_name) = if cfg!(windows) {
         ("af-provider-exec.exe", "af-provider-exec-bench.exe")
     } else {
