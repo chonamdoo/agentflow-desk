@@ -24,8 +24,8 @@ use af_desk_server::readonly_brief_mcp::{
     AF_RUNS_SCHEMA_VERSION, AfBoardReadOutcome, BoxBackendFuture, DeskProjectBriefBackend,
     INCOMPLETE_ITEMS_SCHEMA_VERSION, OpenInboxItem, PROJECT_BRIEF_SCHEMA_VERSION,
     ProjectBriefBackend, ProjectQaReadResult, ProjectReadTarget, QA_STATUS_SCHEMA_VERSION,
-    READONLY_BRIEF_SERVER_NAME, READONLY_BRIEF_TOKEN_ENV_VAR, READONLY_BRIEF_TOOLS,
-    ReadOnlyBriefMcpConfig, ReadOnlyBriefMcpServer, SealedAfRunReceipt, SourceError, SourceStatus,
+    READONLY_BRIEF_AUDIT_LOG_FILE, READONLY_BRIEF_SERVER_NAME, READONLY_BRIEF_TOKEN_ENV_VAR,
+    READONLY_BRIEF_TOOLS, ReadOnlyBriefMcpConfig, ReadOnlyBriefMcpServer, SealedAfRunReceipt, SourceError, SourceStatus,
     TOOL_GET_AF_RUNS, TOOL_GET_PROJECT_BRIEF, TOOL_GET_QA_STATUS, TOOL_LIST_INCOMPLETE_ITEMS,
     TempMcpConfigFile, TurnReadOnlyCallBudget, maybe_start_readonly_brief_mcp_for_bot,
     readonly_brief_tool_definitions,
@@ -1711,11 +1711,40 @@ sys.stdout.write(json.dumps({{"type": "result", "result": "claude brief ok", "se
         run_bot_turn_with_semaphore(&runtime, &turn, None, shared_bot_turn_semaphore())
             .await
             .expect("bot turn succeeds");
+        let turn_audit = turn.readonly_mcp_audit_snapshot();
+        assert_eq!(
+            turn_audit.len(),
+            1,
+            "provider {harness} turn must expose ground-truth readonly_mcp_audit_snapshot()"
+        );
+        assert_eq!(turn_audit[0].tool_name, TOOL_GET_PROJECT_BRIEF);
+        assert_eq!(turn_audit[0].outcome, "ok");
+        assert_eq!(
+            turn_audit[0].project_id.as_deref(),
+            Some(fixture.p1_id.as_str())
+        );
         assert_eq!(
             count_readonly_mcp_temp_files(&fixture.data_dir.join("tmp")),
             0,
             "provider {harness} turn must leave zero afdesk-ro-mcp-*.json files behind"
         );
+    }
+
+    let persisted_audit_raw =
+        fs::read_to_string(fixture.data_dir.join(READONLY_BRIEF_AUDIT_LOG_FILE))
+            .expect("read persisted readonly-brief-audit.jsonl");
+    let persisted_audit_lines: Vec<Value> = persisted_audit_raw
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).expect("parse persisted audit line"))
+        .collect();
+    assert_eq!(persisted_audit_lines.len(), 3);
+    for audit_line in &persisted_audit_lines {
+        assert_eq!(audit_line["source"], "bot_chat");
+        assert_eq!(audit_line["botId"], fixture.bot_id);
+        assert_eq!(audit_line["subtoolCallsServer"], json!(1));
+        assert_eq!(audit_line["calls"][0]["toolName"], TOOL_GET_PROJECT_BRIEF);
+        assert_eq!(audit_line["calls"][0]["outcome"], "ok");
     }
 
     let raw_log = fs::read_to_string(&log_file).expect("read provider log");
@@ -1989,6 +2018,26 @@ async fn shared_turn_budget_enforces_six_call_cap_across_failover_passes_and_rec
     );
 }
 
+fn normalize_dynamic_timestamps(value: &mut Value, fixed_ts: &str) {
+    match value {
+        Value::Object(map) => {
+            for (key, child) in map.iter_mut() {
+                if matches!(key.as_str(), "observedAt" | "updatedAt") && child.is_string() {
+                    *child = Value::String(fixed_ts.to_string());
+                } else {
+                    normalize_dynamic_timestamps(child, fixed_ts);
+                }
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                normalize_dynamic_timestamps(item, fixed_ts);
+            }
+        }
+        _ => {}
+    }
+}
+
 #[tokio::test]
 async fn shared_contract_snapshot_matches_live_rust_tools_and_output_schemas() {
     let snapshot_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -2012,11 +2061,14 @@ async fn shared_contract_snapshot_matches_live_rust_tools_and_output_schemas() {
         .into_iter()
         .map(|d| (d["name"].as_str().expect("name").to_string(), d))
         .collect();
+    let fixed_ts = snapshot["observedAt"]
+        .as_str()
+        .expect("snapshot observedAt");
 
     for (idx, tool_name) in READONLY_BRIEF_TOOLS.iter().enumerate() {
         let out_schema = &defs_by_name[*tool_name]["outputSchema"];
-        let snapshot_fixture = &snapshot["fixtures"][*tool_name];
-        validate_json_schema(out_schema, snapshot_fixture, &format!("snapshot.{tool_name}"))
+        let mut snapshot_fixture = snapshot["fixtures"][*tool_name].clone();
+        validate_json_schema(out_schema, &snapshot_fixture, &format!("snapshot.{tool_name}"))
             .expect("snapshot fixture conforms to Rust outputSchema");
 
         let live_resp = rpc_call(
@@ -2030,10 +2082,15 @@ async fn shared_contract_snapshot_matches_live_rust_tools_and_output_schemas() {
         )
         .await;
         assert_eq!(live_resp["result"]["isError"], json!(false));
-        let live_sc = &live_resp["result"]["structuredContent"];
-        validate_json_schema(out_schema, live_sc, &format!("live.{tool_name}"))
+        let mut live_sc = live_resp["result"]["structuredContent"].clone();
+        validate_json_schema(out_schema, &live_sc, &format!("live.{tool_name}"))
             .expect("live response conforms to Rust outputSchema");
-        assert_eq!(live_sc["schema"], snapshot_fixture["schema"]);
-        assert_eq!(live_sc["projectId"], snapshot_fixture["projectId"]);
+
+        normalize_dynamic_timestamps(&mut live_sc, fixed_ts);
+        normalize_dynamic_timestamps(&mut snapshot_fixture, fixed_ts);
+        assert_eq!(
+            live_sc, snapshot_fixture,
+            "nested structuredContent for {tool_name} drifted from afdesk-ro-contract.json"
+        );
     }
 }

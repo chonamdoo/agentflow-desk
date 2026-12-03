@@ -37,6 +37,9 @@ use crate::routes_batch4::mcp_endpoint::redact_mcp_output;
 /// Canonical MCP server name for the per-turn read-only project brief server.
 pub const READONLY_BRIEF_SERVER_NAME: &str = "afdesk_ro";
 
+/// Append-only per-turn ground-truth audit log filename written under `data_dir` when `afdesk_ro` is called.
+pub const READONLY_BRIEF_AUDIT_LOG_FILE: &str = "readonly-brief-audit.jsonl";
+
 /// Environment variable name used by Codex to pass the per-turn bearer token without exposing it in argv.
 pub const READONLY_BRIEF_TOKEN_ENV_VAR: &str = "AFDESK_RO_TOKEN";
 
@@ -267,6 +270,44 @@ pub struct ReadOnlyMcpCallRecord {
     pub outcome: String,
     pub duration_ms: u64,
     pub source_statuses: BTreeMap<String, SourceStatus>,
+}
+
+/// Appends one ground-truth per-turn `afdesk_ro` audit record line to `<data_dir>/readonly-brief-audit.jsonl` when `calls` is non-empty.
+pub fn persist_readonly_brief_turn_audit(
+    data_dir: &Path,
+    source: &str,
+    turn_id: &str,
+    bot_id: &str,
+    calls: &[ReadOnlyMcpCallRecord],
+) {
+    if calls.is_empty() {
+        return;
+    }
+    let entry = json!({
+        "recordedAt": Utc::now().to_rfc3339(),
+        "source": source,
+        "turnId": turn_id,
+        "botId": bot_id,
+        "subtoolCallsServer": calls.len(),
+        "calls": calls,
+    });
+    let Ok(mut line) = serde_json::to_string(&entry) else {
+        return;
+    };
+    line.push('\n');
+    let _ = std::fs::create_dir_all(data_dir);
+    let path = data_dir.join(READONLY_BRIEF_AUDIT_LOG_FILE);
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    if let Ok(mut file) = opts.open(&path) {
+        use std::io::Write as _;
+        let _ = file.write_all(line.as_bytes());
+    }
 }
 
 /// Default `DeskDb` + `af` CLI read-only backend for `ReadOnlyBriefMcpServer`.

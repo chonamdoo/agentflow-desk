@@ -18,6 +18,7 @@ import {
   DisallowedActiveToolsError,
   PiRpcRunner,
   PiRpcSession,
+  assertAllowedActiveTools,
   assertAllowedRpcCommand,
   assertExperimentGateEnabled,
   attachStrictLfJsonlReader,
@@ -466,6 +467,36 @@ describe("PiRpcRunner isolation, command allowlist, sentinel enforcement, and re
     assert.throws(
       () => buildPiRpcSpawnArgs({ agentDir: "/tmp/agent", extensionPath: "   " }),
       /extensionPath is required/,
+    );
+
+    assert.throws(
+      () =>
+        assertAllowedActiveTools({
+          codemodeSentinel: READONLY_CODEMODE_SENTINEL,
+          activeTools: [{ name: "codemode", label: "Built-in", description: "models enabled" }],
+        }),
+      /missing hardened sentinel/,
+    );
+    assert.throws(
+      () =>
+        assertAllowedActiveTools({
+          activeTools: [
+            { name: "codemode", label: `Hardened ${READONLY_CODEMODE_SENTINEL}`, description: "" },
+            { name: "codemode", label: "Built-in", description: "models enabled" },
+          ],
+        }),
+      /duplicate activeTools entry/,
+    );
+    assert.throws(
+      () =>
+        assertAllowedActiveTools({
+          activeTools: ["codemode"],
+          tools: [
+            { name: "codemode", label: `Hardened ${READONLY_CODEMODE_SENTINEL}`, description: "" },
+            { name: "codemode", label: "Built-in", description: "models enabled" },
+          ],
+        }),
+      /duplicate tool entries/,
     );
 
     assert.throws(

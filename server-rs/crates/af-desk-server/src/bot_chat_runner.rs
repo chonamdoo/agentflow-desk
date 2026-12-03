@@ -848,6 +848,13 @@ impl BotChatTurn {
         self.ticket.as_ref()
     }
 
+    /// Returns all ground-truth `afdesk_ro` tool calls observed across every pass of this turn.
+    pub fn readonly_mcp_audit_snapshot(
+        &self,
+    ) -> Vec<crate::readonly_brief_mcp::ReadOnlyMcpCallRecord> {
+        self.readonly_mcp_budget.audit_snapshot()
+    }
+
     fn clone_for_subagent(&self) -> Self {
         Self {
             model_selection: self.model_selection.clone(),
@@ -5217,6 +5224,14 @@ pub(crate) async fn execute_bot_turn_with_semaphore(
             ticket.mark_terminal_committed();
         }
     }
+    let readonly_audit = turn.readonly_mcp_audit_snapshot();
+    crate::readonly_brief_mcp::persist_readonly_brief_turn_audit(
+        &runtime.data_dir,
+        "bot_chat",
+        turn.base_turn_id(),
+        turn.bot_id(),
+        &readonly_audit,
+    );
     if let Some(ticket) = turn.ticket.as_ref() {
         ticket.release_queue_slot();
     }

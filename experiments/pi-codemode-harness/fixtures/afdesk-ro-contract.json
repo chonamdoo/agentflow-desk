@@ -332,24 +332,56 @@
               "commitSha": "1234567890abcdef1234567890abcdef12345678",
               "suiteId": "mobile-smoke",
               "suiteVersion": "1.0",
+              "requiredPlatforms": ["android", "ios"],
+              "requestState": "approved",
+              "executionApproved": true,
               "isAfRunDone": false,
-              "overall": { "verdict": "QUEUED" },
+              "overall": {
+                "verdict": "queued",
+                "undeterminedPlatforms": ["ios"]
+              },
               "platforms": [
                 {
                   "platform": "android",
+                  "attempt": 1,
                   "state": "reported",
                   "verdict": "PASS",
+                  "code": null,
                   "integrity": "ok",
+                  "hasFailedStep": false,
+                  "tests": {
+                    "total": 1,
+                    "pass": 1,
+                    "fail": 0,
+                    "blocked": 0,
+                    "unknown": 0,
+                    "failedRequiredIds": [],
+                    "omittedFailedCount": 0
+                  },
                   "evidence": {
+                    "builtCommitSha": "1234567890abcdef1234567890abcdef12345678",
                     "resultSha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
                   }
                 },
                 {
                   "platform": "ios",
+                  "attempt": 1,
                   "state": "cancelled",
                   "verdict": null,
+                  "code": null,
                   "integrity": "ok",
+                  "hasFailedStep": false,
+                  "tests": {
+                    "total": 0,
+                    "pass": 0,
+                    "fail": 0,
+                    "blocked": 0,
+                    "unknown": 0,
+                    "failedRequiredIds": [],
+                    "omittedFailedCount": 0
+                  },
                   "evidence": {
+                    "builtCommitSha": null,
                     "resultSha256": null
                   }
                 }
@@ -428,24 +460,56 @@
             "commitSha": "1234567890abcdef1234567890abcdef12345678",
             "suiteId": "mobile-smoke",
             "suiteVersion": "1.0",
+            "requiredPlatforms": ["android", "ios"],
+            "requestState": "approved",
+            "executionApproved": true,
             "isAfRunDone": false,
-            "overall": { "verdict": "QUEUED" },
+            "overall": {
+              "verdict": "queued",
+              "undeterminedPlatforms": ["ios"]
+            },
             "platforms": [
               {
                 "platform": "android",
+                "attempt": 1,
                 "state": "reported",
                 "verdict": "PASS",
+                "code": null,
                 "integrity": "ok",
+                "hasFailedStep": false,
+                "tests": {
+                  "total": 1,
+                  "pass": 1,
+                  "fail": 0,
+                  "blocked": 0,
+                  "unknown": 0,
+                  "failedRequiredIds": [],
+                  "omittedFailedCount": 0
+                },
                 "evidence": {
+                  "builtCommitSha": "1234567890abcdef1234567890abcdef12345678",
                   "resultSha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
                 }
               },
               {
                 "platform": "ios",
+                "attempt": 1,
                 "state": "cancelled",
                 "verdict": null,
+                "code": null,
                 "integrity": "ok",
+                "hasFailedStep": false,
+                "tests": {
+                  "total": 0,
+                  "pass": 0,
+                  "fail": 0,
+                  "blocked": 0,
+                  "unknown": 0,
+                  "failedRequiredIds": [],
+                  "omittedFailedCount": 0
+                },
                 "evidence": {
+                  "builtCommitSha": null,
                   "resultSha256": null
                 }
               }

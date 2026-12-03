@@ -271,38 +271,53 @@ export function buildPiRpcSpawnArgs(options: PiRpcSpawnArgsOptions): string[] {
   return args;
 }
 
-function hasHardenedCodemodeSentinel(
+function objectHasHardenedSentinel(candidate: unknown): boolean {
+  if (!isRecord(candidate)) {
+    return false;
+  }
+  const label = typeof candidate.label === "string" ? candidate.label : "";
+  const description = typeof candidate.description === "string" ? candidate.description : "";
+  return (
+    label.includes(READONLY_CODEMODE_SENTINEL) ||
+    description.includes(READONLY_CODEMODE_SENTINEL)
+  );
+}
+
+function resolveUniqueHardenedCodemodeMetadata(
   entry: unknown,
   stateData: Record<string, unknown>,
 ): boolean {
-  const checkObject = (candidate: unknown): boolean => {
-    if (!isRecord(candidate)) {
+  if (Array.isArray(stateData.tools)) {
+    const matchingToolObjects = stateData.tools.filter(
+      (toolEntry) => isRecord(toolEntry) && toolEntry.name === CODEMODE_TOOL_NAME,
+    );
+    if (matchingToolObjects.length > 1) {
+      throw new DisallowedActiveToolsError([
+        `${CODEMODE_TOOL_NAME} (duplicate tool entries in get_state.tools)`,
+      ]);
+    }
+    if (matchingToolObjects.length === 1 && !objectHasHardenedSentinel(matchingToolObjects[0])) {
       return false;
     }
-    const label = typeof candidate.label === "string" ? candidate.label : "";
-    const description = typeof candidate.description === "string" ? candidate.description : "";
-    return (
-      label.includes(READONLY_CODEMODE_SENTINEL) ||
-      description.includes(READONLY_CODEMODE_SENTINEL)
-    );
-  };
-  if (checkObject(entry)) {
-    return true;
+  }
+  if (isRecord(entry)) {
+    return objectHasHardenedSentinel(entry);
   }
   if (Array.isArray(stateData.tools)) {
-    for (const toolEntry of stateData.tools) {
-      if (isRecord(toolEntry) && toolEntry.name === CODEMODE_TOOL_NAME && checkObject(toolEntry)) {
-        return true;
-      }
+    const matching = stateData.tools.find(
+      (toolEntry) => isRecord(toolEntry) && toolEntry.name === CODEMODE_TOOL_NAME,
+    );
+    if (matching !== undefined) {
+      return objectHasHardenedSentinel(matching);
     }
   }
-  if (isRecord(stateData.toolMetadata) && checkObject(stateData.toolMetadata[CODEMODE_TOOL_NAME])) {
-    return true;
+  if (isRecord(stateData.toolMetadata)) {
+    return objectHasHardenedSentinel(stateData.toolMetadata[CODEMODE_TOOL_NAME]);
   }
-  return stateData.codemodeSentinel === READONLY_CODEMODE_SENTINEL;
+  return false;
 }
 
-/** Validates that `get_state` reports active tools strictly within the 5-tool allowlist and that `codemode` carries the hardened read-only sentinel. */
+/** Validates that `get_state` reports active tools strictly within the 5-tool allowlist, rejects duplicate `codemode` entries, and verifies the hardened read-only sentinel on `codemode`. */
 export function assertAllowedActiveTools(stateData: unknown): string[] {
   if (!isRecord(stateData)) {
     throw new Error("get_state response data must be an object");
@@ -317,8 +332,7 @@ export function assertAllowedActiveTools(stateData: unknown): string[] {
   }
   const activeTools: string[] = [];
   const disallowed: string[] = [];
-  let codemodeEntry: unknown = null;
-  let sawCodemode = false;
+  const codemodeEntries: unknown[] = [];
   for (const entry of rawTools) {
     const name =
       typeof entry === "string"
@@ -334,17 +348,23 @@ export function assertAllowedActiveTools(stateData: unknown): string[] {
       disallowed.push(name);
     }
     if (name === CODEMODE_TOOL_NAME) {
-      sawCodemode = true;
-      codemodeEntry = entry;
+      codemodeEntries.push(entry);
     }
   }
   if (disallowed.length > 0) {
     throw new DisallowedActiveToolsError(disallowed);
   }
-  if (sawCodemode && !hasHardenedCodemodeSentinel(codemodeEntry, stateData)) {
+  if (codemodeEntries.length > 1) {
     throw new DisallowedActiveToolsError([
-      `${CODEMODE_TOOL_NAME} (missing hardened sentinel ${READONLY_CODEMODE_SENTINEL})`,
+      `${CODEMODE_TOOL_NAME} (duplicate activeTools entry)`,
     ]);
+  }
+  if (codemodeEntries.length === 1) {
+    if (!resolveUniqueHardenedCodemodeMetadata(codemodeEntries[0], stateData)) {
+      throw new DisallowedActiveToolsError([
+        `${CODEMODE_TOOL_NAME} (missing hardened sentinel ${READONLY_CODEMODE_SENTINEL})`,
+      ]);
+    }
   }
   return activeTools;
 }
