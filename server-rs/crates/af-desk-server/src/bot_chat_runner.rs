@@ -897,7 +897,17 @@ pub fn prepare_bot_chat_turn_with_registry(
     origin: BotChatOrigin,
     registry: Arc<TurnOrderRegistry>,
 ) -> Result<(Value, Option<BotChatTurn>), DbError> {
-    let bot = db.get_bot(bot_id)?;
+    let mut bot = db.get_bot(bot_id)?;
+    let routine_deep_drill = body.get("deepDrill").and_then(Value::as_bool) == Some(true)
+        || body
+            .get("executionMode")
+            .and_then(Value::as_str)
+            .is_some_and(|mode| mode.eq_ignore_ascii_case(REWRITE_AND_EXECUTE));
+    if routine_deep_drill
+        && let Some(obj) = bot.as_object_mut()
+    {
+        obj.insert("executionMode".to_string(), json!(REWRITE_AND_EXECUTE));
+    }
     let (_, _, estop_epoch) = db.get_estop_state()?;
     let placeholder = if bot["executionMode"] == REWRITE_AND_EXECUTE {
         PASS1_PENDING
@@ -2695,9 +2705,10 @@ pub(crate) fn build_deep_drill_pass1_role_prompt(
     custom_instructions: Option<&str>,
 ) -> String {
     match custom_instructions.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(instructions) => format!(
+        Some(instructions) if instructions.contains("<rewritten_prompt>") => format!(
             "{identity}\n\n{instructions}\n\n{DEEP_DRILL_PASS1_BOUNDARY}\nEmit the final rewritten prompt inside <rewritten_prompt>...</rewritten_prompt> tags."
         ),
+        Some(instructions) => format!("{identity}\n\n{instructions}\n\n{DEEP_DRILL_PASS1_PROMPT}"),
         None => format!("{identity}\n\n{DEEP_DRILL_PASS1_PROMPT}"),
     }
 }

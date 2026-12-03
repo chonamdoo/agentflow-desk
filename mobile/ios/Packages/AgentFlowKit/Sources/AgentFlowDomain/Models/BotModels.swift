@@ -851,13 +851,19 @@ public struct BotBrowserActivityState: Sendable, Equatable, Hashable {
 
 public struct BotRoutineSummary: Identifiable, Codable, Sendable, Equatable, Hashable {
     public let routineId: String
+    public let botId: String
+    public let botName: String
     public let title: String?
+    public let promptMd: String?
     public let triggerKind: String
     public let state: String
     public let watchDisabled: Bool
     public let cron: String?
+    public let timeOfDay: String?
     public let timezone: String?
     public let scheduleMode: String?
+    public let scheduleSummary: String?
+    public let deepDrill: Bool
     public let nextRunAtMs: Int64?
     public let consecutiveErrors: Int
     public let needsYouCardId: String?
@@ -866,25 +872,37 @@ public struct BotRoutineSummary: Identifiable, Codable, Sendable, Equatable, Has
 
     public init(
         routineId: String,
+        botId: String = "",
+        botName: String = "",
         title: String? = nil,
+        promptMd: String? = nil,
         triggerKind: String = "schedule",
         state: String = "paused",
         watchDisabled: Bool = true,
         cron: String? = nil,
+        timeOfDay: String? = nil,
         timezone: String? = nil,
         scheduleMode: String? = nil,
+        scheduleSummary: String? = nil,
+        deepDrill: Bool = false,
         nextRunAtMs: Int64? = nil,
         consecutiveErrors: Int = 0,
         needsYouCardId: String? = nil
     ) {
         self.routineId = routineId
+        self.botId = botId
+        self.botName = botName
         self.title = title
+        self.promptMd = promptMd
         self.triggerKind = triggerKind
         self.state = state
         self.watchDisabled = watchDisabled
         self.cron = cron
+        self.timeOfDay = timeOfDay
         self.timezone = timezone
         self.scheduleMode = scheduleMode
+        self.scheduleSummary = scheduleSummary
+        self.deepDrill = deepDrill
         self.nextRunAtMs = nextRunAtMs
         self.consecutiveErrors = consecutiveErrors
         self.needsYouCardId = needsYouCardId
@@ -923,17 +941,143 @@ public struct BotRoutineSummary: Identifiable, Codable, Sendable, Equatable, Has
     public func withPaused(_ paused: Bool, state nextState: String? = nil) -> BotRoutineSummary {
         BotRoutineSummary(
             routineId: routineId,
+            botId: botId,
+            botName: botName,
             title: title,
+            promptMd: promptMd,
             triggerKind: triggerKind,
             state: nextState ?? (paused ? "paused" : "enabled"),
             watchDisabled: paused,
             cron: cron,
+            timeOfDay: timeOfDay,
             timezone: timezone,
             scheduleMode: scheduleMode,
+            scheduleSummary: scheduleSummary,
+            deepDrill: deepDrill,
             nextRunAtMs: nextRunAtMs,
             consecutiveErrors: consecutiveErrors,
             needsYouCardId: needsYouCardId
         )
+    }
+}
+
+public struct ScheduleUpcomingItem: Identifiable, Codable, Sendable, Equatable, Hashable {
+    public let routineId: String
+    public let botId: String
+    public let botName: String
+    public let title: String
+    public let scheduledAtMs: Int64
+    public let status: String
+    public let scheduleSummary: String
+
+    public var id: String { "\(botId):\(routineId):\(scheduledAtMs)" }
+
+    public init(
+        routineId: String,
+        botId: String,
+        botName: String,
+        title: String,
+        scheduledAtMs: Int64,
+        status: String,
+        scheduleSummary: String
+    ) {
+        self.routineId = routineId
+        self.botId = botId
+        self.botName = botName
+        self.title = title
+        self.scheduledAtMs = scheduledAtMs
+        self.status = status
+        self.scheduleSummary = scheduleSummary
+    }
+}
+
+public struct ScheduleCalendarSnapshot: Codable, Sendable, Equatable {
+    public let timezone: String
+    public let routines: [BotRoutineSummary]
+    public let upcoming: [ScheduleUpcomingItem]
+
+    public init(
+        timezone: String = "Asia/Seoul",
+        routines: [BotRoutineSummary] = [],
+        upcoming: [ScheduleUpcomingItem] = []
+    ) {
+        self.timezone = timezone
+        self.routines = routines
+        self.upcoming = upcoming
+    }
+}
+
+public struct ParsedScheduleDraft: Codable, Sendable, Equatable {
+    public let title: String
+    public let promptMd: String
+    public let scheduleMode: String
+    public let timeOfDay: String?
+    public let daysOfWeek: [Int]
+    public let dayOfMonth: Int?
+    public let cron: String?
+    public let timezone: String?
+    public let deepDrill: Bool
+    public let scheduleSummary: String
+
+    public init(
+        title: String,
+        promptMd: String,
+        scheduleMode: String = "daily",
+        timeOfDay: String? = nil,
+        daysOfWeek: [Int] = [],
+        dayOfMonth: Int? = nil,
+        cron: String? = nil,
+        timezone: String? = nil,
+        deepDrill: Bool = false,
+        scheduleSummary: String = ""
+    ) {
+        self.title = title
+        self.promptMd = promptMd
+        self.scheduleMode = scheduleMode
+        self.timeOfDay = timeOfDay
+        self.daysOfWeek = daysOfWeek
+        self.dayOfMonth = dayOfMonth
+        self.cron = cron
+        self.timezone = timezone
+        self.deepDrill = deepDrill
+        self.scheduleSummary = scheduleSummary
+    }
+}
+
+public struct RoutineWriteSpec: Sendable, Equatable {
+    public let title: String
+    public let promptMd: String
+    public let scheduleMode: String
+    public let timeOfDay: String?
+    public let daysOfWeek: [Int]?
+    public let dayOfMonth: Int?
+    public let cron: String?
+    public let timezone: String
+    public let deepDrill: Bool
+    public let paused: Bool
+
+    public init(
+        title: String,
+        promptMd: String,
+        scheduleMode: String = "daily",
+        timeOfDay: String? = "09:00",
+        daysOfWeek: [Int]? = nil,
+        dayOfMonth: Int? = nil,
+        cron: String? = nil,
+        timezone: String = "Asia/Seoul",
+        deepDrill: Bool = false,
+        paused: Bool = false
+    ) {
+        self.title = title
+        self.promptMd = promptMd
+        self.scheduleMode = scheduleMode
+        self.timeOfDay = timeOfDay
+        self.daysOfWeek = daysOfWeek
+        self.dayOfMonth = dayOfMonth
+        self.cron = cron
+        self.timezone = timezone
+        self.deepDrill = deepDrill
+        self.paused = paused
     }
 }
 
@@ -1300,6 +1444,30 @@ public enum MobileBotActionGate {
     ) -> Bool {
         guard scope == .standard, !estopActive else { return false }
         if currentlyPaused && isHostBlocked(hostMode) {
+            return false
+        }
+        return true
+    }
+
+    public static func canManageBotRoutines(
+        scope: MobileScope?,
+        estopActive: Bool,
+        hostMode: HostMode?
+    ) -> Bool {
+        guard scope == .standard, !estopActive else { return false }
+        if let hostMode, hostMode == .quarantine || hostMode == .adopting {
+            return false
+        }
+        return true
+    }
+
+    public static func canRunBotRoutineNow(
+        scope: MobileScope?,
+        estopActive: Bool,
+        hostMode: HostMode?
+    ) -> Bool {
+        guard scope == .standard, !estopActive else { return false }
+        if let hostMode, hostMode != .normal {
             return false
         }
         return true

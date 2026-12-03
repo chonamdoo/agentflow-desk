@@ -1111,16 +1111,24 @@ data class BotCapabilityDto(
 data class BotRoutineMetaDto(
     val title: String? = null,
     val name: String? = null,
+    val promptMd: String? = null,
     val cron: String? = null,
     val scheduleExpr: String? = null,
     val scheduleMode: String? = null,
     val scheduleKind: String? = null,
+    val timeOfDay: String? = null,
+    val daysOfWeek: List<Int>? = null,
+    val dayOfMonth: Int? = null,
     val timezone: String? = null,
+    val deepDrill: Boolean? = null,
+    val executionMode: String? = null,
 )
 
 @Serializable
 data class BotRoutineDto(
     val routineId: String,
+    val botId: String? = null,
+    val botName: String? = null,
     val triggerKind: String = "schedule",
     val state: String = "enabled",
     val paused: Boolean? = null,
@@ -1132,8 +1140,14 @@ data class BotRoutineDto(
     val title: String? = null,
     val promptMd: String? = null,
     val cron: String? = null,
+    val timeOfDay: String? = null,
+    val daysOfWeek: List<Int>? = null,
+    val dayOfMonth: Int? = null,
     val timezone: String? = null,
     val scheduleMode: String? = null,
+    val scheduleSummary: String? = null,
+    val deepDrill: Boolean? = null,
+    val botExecutionMode: String? = null,
     val nextRunAtMs: Long? = null,
     val workflowId: String? = null,
     val meta: BotRoutineMetaDto? = null,
@@ -1151,6 +1165,7 @@ data class BotDetailResponseDto(
 @Serializable
 data class PatchBotRequestDto(
     val state: String? = null,
+    val executionMode: String? = null,
 )
 
 @Serializable
@@ -1159,8 +1174,38 @@ data class PatchBotResponseDto(
 )
 
 @Serializable
+data class CreateBotRoutineRequestDto(
+    val title: String,
+    val promptMd: String,
+    val scheduleMode: String = "daily",
+    val timeOfDay: String? = null,
+    val daysOfWeek: List<Int>? = null,
+    val dayOfMonth: Int? = null,
+    val cron: String? = null,
+    val timezone: String = "Asia/Seoul",
+    val deepDrill: Boolean = false,
+    val paused: Boolean = false,
+)
+
+@Serializable
+data class CreateBotRoutineResponseDto(
+    val routine: BotRoutineDto? = null,
+    val routineId: String = "",
+    val botId: String = "",
+)
+
+@Serializable
 data class PatchBotRoutineRequestDto(
-    val paused: Boolean,
+    val paused: Boolean? = null,
+    val title: String? = null,
+    val promptMd: String? = null,
+    val scheduleMode: String? = null,
+    val timeOfDay: String? = null,
+    val daysOfWeek: List<Int>? = null,
+    val dayOfMonth: Int? = null,
+    val cron: String? = null,
+    val timezone: String? = null,
+    val deepDrill: Boolean? = null,
 )
 
 @Serializable
@@ -1170,6 +1215,61 @@ data class PatchBotRoutineResponseDto(
     val botId: String = "",
     val paused: Boolean = false,
     val state: String = "",
+)
+
+@Serializable
+data class DeleteBotRoutineResponseDto(
+    val ok: Boolean = true,
+    val deleted: Boolean = true,
+)
+
+@Serializable
+data class RunBotRoutineRequestDto(
+    val prompt: String? = null,
+)
+
+@Serializable
+data class RunBotRoutineResponseDto(
+    val runId: String = "",
+    val state: String = "",
+)
+
+@Serializable
+data class ScheduleUpcomingDto(
+    val routineId: String,
+    val botId: String,
+    val botName: String = "",
+    val title: String = "",
+    val scheduledAtMs: Long = 0L,
+    val status: String = "upcoming",
+    val scheduleSummary: String = "",
+)
+
+@Serializable
+data class ScheduleCalendarResponseDto(
+    val timezone: String = "Asia/Seoul",
+    val routines: List<BotRoutineDto> = emptyList(),
+    val upcoming: List<ScheduleUpcomingDto> = emptyList(),
+)
+
+@Serializable
+data class ParseScheduleRequestDto(
+    val text: String,
+    val tzOffsetMinutes: Int = 540,
+)
+
+@Serializable
+data class ParseScheduleResponseDto(
+    val title: String = "",
+    val promptMd: String = "",
+    val scheduleMode: String = "daily",
+    val timeOfDay: String? = null,
+    val daysOfWeek: List<Int>? = null,
+    val dayOfMonth: Int? = null,
+    val cron: String? = null,
+    val timezone: String? = null,
+    val deepDrill: Boolean = false,
+    val scheduleSummary: String = "",
 )
 
 @Serializable

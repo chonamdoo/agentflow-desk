@@ -621,4 +621,115 @@ final class BotParityTests: XCTestCase {
         XCTAssertEqual(routine.timezone, "Asia/Seoul")
         XCTAssertTrue(routine.isPaused)
     }
+
+    func testScheduleCalendarParseCrudAndRunNow() async throws {
+        XCTAssertTrue(MobileBotActionGate.canManageBotRoutines(scope: .standard, estopActive: false, hostMode: .normal))
+        XCTAssertFalse(MobileBotActionGate.canManageBotRoutines(scope: .readonly, estopActive: false, hostMode: .normal))
+        XCTAssertTrue(MobileBotActionGate.canRunBotRoutineNow(scope: .standard, estopActive: false, hostMode: .normal))
+        XCTAssertFalse(MobileBotActionGate.canRunBotRoutineNow(scope: .standard, estopActive: false, hostMode: .bootHold))
+
+        let repo = try await makeRepo(scope: .standard)
+        ParityMockURLProtocol.configure { request in
+            let url = request.url!
+            if url.path == "/api/schedules/calendar" {
+                let json = """
+                {
+                  "timezone": "Asia/Seoul",
+                  "routines": [
+                    {
+                      "routineId": "bot-1:rt-deep",
+                      "botId": "bot-1",
+                      "botName": "기능 감시 봇",
+                      "title": "업스트림 기능 비교",
+                      "promptMd": "신규 기능 비교 및 반영 제안",
+                      "scheduleMode": "daily",
+                      "timeOfDay": "22:00",
+                      "cron": "0 22 * * *",
+                      "scheduleSummary": "매일 22:00",
+                      "deepDrill": true,
+                      "paused": false
+                    }
+                  ],
+                  "upcoming": [
+                    {
+                      "routineId": "bot-1:rt-deep",
+                      "botId": "bot-1",
+                      "botName": "기능 감시 봇",
+                      "title": "업스트림 기능 비교",
+                      "scheduledAtMs": 1796400000000,
+                      "status": "upcoming",
+                      "scheduleSummary": "매일 22:00"
+                    }
+                  ]
+                }
+                """
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data(json.utf8))
+            }
+            if url.path == "/api/schedules/parse" {
+                let json = """
+                {
+                  "title": "업스트림 기능 비교 분석",
+                  "promptMd": "매일 밤 10시 딥드릴로 업스트림 기능 비교 분석",
+                  "scheduleMode": "daily",
+                  "timeOfDay": "22:00",
+                  "cron": "0 22 * * *",
+                  "timezone": "Asia/Seoul",
+                  "deepDrill": true,
+                  "scheduleSummary": "매일 22:00"
+                }
+                """
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data(json.utf8))
+            }
+            if url.path == "/api/bots/bot-1/routines" && request.httpMethod == "POST" {
+                let json = """
+                {
+                  "routineId": "bot-1:rt-new",
+                  "botId": "bot-1",
+                  "routine": {
+                    "routineId": "bot-1:rt-new",
+                    "botId": "bot-1",
+                    "title": "업스트림 기능 비교 분석",
+                    "cron": "0 22 * * *",
+                    "deepDrill": true,
+                    "paused": false
+                  }
+                }
+                """
+                return (HTTPURLResponse(url: url, statusCode: 201, httpVersion: nil, headerFields: nil)!, Data(json.utf8))
+            }
+            if url.path == "/api/bots/bot-1/routines/bot-1:rt-new/run" && request.httpMethod == "POST" {
+                let json = """
+                {"runId": "run-live-1", "state": "RUNNING"}
+                """
+                return (HTTPURLResponse(url: url, statusCode: 201, httpVersion: nil, headerFields: nil)!, Data(json.utf8))
+            }
+            if url.path == "/api/bots/bot-1/routines/bot-1:rt-new" && request.httpMethod == "DELETE" {
+                let json = """
+                {"ok": true, "deleted": true}
+                """
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data(json.utf8))
+            }
+            throw URLError(.badURL)
+        }
+
+        let cal = try await repo.fetchScheduleCalendar(tzOffsetMinutes: 540)
+        XCTAssertEqual(cal.routines.count, 1)
+        XCTAssertEqual(cal.routines.first?.deepDrill, true)
+        XCTAssertEqual(cal.upcoming.count, 1)
+
+        let parsed = try await repo.parseNaturalLanguageSchedule(text: "매일 밤 10시 딥드릴로 업스트림 기능 비교 분석", tzOffsetMinutes: 540)
+        XCTAssertTrue(parsed.deepDrill)
+        XCTAssertEqual(parsed.cron, "0 22 * * *")
+
+        let created = try await repo.createBotRoutine(
+            botId: "bot-1",
+            spec: RoutineWriteSpec(title: parsed.title, promptMd: parsed.promptMd, cron: parsed.cron, deepDrill: true)
+        )
+        XCTAssertTrue(created.deepDrill)
+
+        let runId = try await repo.runBotRoutineNow(botId: "bot-1", routineId: created.routineId)
+        XCTAssertEqual(runId, "run-live-1")
+
+        try await repo.deleteBotRoutine(botId: "bot-1", routineId: created.routineId)
+    }
 }

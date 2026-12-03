@@ -20,7 +20,7 @@ use crate::bot_chat_runner::{
 use crate::routes_batch1::{db_error_response, parse_query_map, run_db};
 use crate::routes_batch3::{Batch3Context, Batch3State};
 use crate::routes_batch4::{Batch4State, sync_db_events_and_notify};
-use crate::routes_wave0::json_response_opts;
+use crate::routes_wave0::{json_error_opts, json_response_opts};
 
 const MAX_CALENDAR_WINDOW_MS: i64 = 62 * 86_400_000;
 const DEFAULT_CALENDAR_WINDOW_MS: i64 = 7 * 86_400_000;
@@ -889,18 +889,64 @@ pub fn build_schedule_calendar(
             .next()
         };
 
+        let bot_exec_mode = routine
+            .get("botExecutionMode")
+            .and_then(Value::as_str)
+            .unwrap_or("single_pass");
+        let deep_drill = routine
+            .get("deepDrill")
+            .and_then(Value::as_bool)
+            .unwrap_or_else(|| {
+                meta.get("deepDrill").and_then(Value::as_bool) == Some(true)
+                    || meta
+                        .get("executionMode")
+                        .and_then(Value::as_str)
+                        .is_some_and(|mode| mode.eq_ignore_ascii_case("rewrite_and_execute"))
+                    || bot_exec_mode == "rewrite_and_execute"
+            });
+        let prompt_md = meta
+            .get("promptMd")
+            .or_else(|| meta.get("prompt_md"))
+            .or_else(|| meta.get("prompt"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| Value::String(s.to_string()))
+            .unwrap_or(Value::Null);
+        let time_of_day = meta
+            .get("timeOfDay")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| Value::String(s.to_string()))
+            .unwrap_or(Value::Null);
+        let days_of_week = meta
+            .get("daysOfWeek")
+            .cloned()
+            .unwrap_or(Value::Null);
+        let day_of_month = meta
+            .get("dayOfMonth")
+            .cloned()
+            .unwrap_or(Value::Null);
+
         routine_items.push(json!({
             "routineId": routine_id,
             "botId": bot_id,
             "botName": bot_name,
             "botAvatarKey": bot_avatar_key,
             "title": title,
+            "promptMd": prompt_md,
             "scheduleMode": schedule_mode,
+            "timeOfDay": time_of_day,
+            "daysOfWeek": days_of_week,
+            "dayOfMonth": day_of_month,
             "cron": cron_val,
             "scheduleSummary": schedule_summary,
             "timezone": routine_tz,
             "paused": paused,
             "state": state,
+            "deepDrill": deep_drill,
+            "botExecutionMode": bot_exec_mode,
             "nextRunAtMs": next_run_at_ms,
         }));
 
@@ -1087,6 +1133,530 @@ pub async fn handle_calendar_route(
     Some(match res {
         Ok(payload) => json_response_opts(StatusCode::OK, &payload, ctx.csp_host, ctx.skip_csp),
         Err(err) => db_error_response(err, &b1),
+    })
+}
+
+/// Parses a Korean or English natural-language schedule sentence into structured routine fields.
+pub fn parse_natural_language_schedule(
+    raw_text: &str,
+    tz_offset_minutes: i32,
+    now_ms: i64,
+) -> Result<Value, String> {
+    let text = raw_text.trim();
+    if text.is_empty() {
+        return Err("스케줄 내용을 입력해 주세요.".to_string());
+    }
+    let lower = text.to_ascii_lowercase();
+    let deep_drill = contains_deep_drill_keyword(text, &lower);
+    let timezone = timezone_label_for_offset(tz_offset_minutes);
+
+    if let Some((delta_minutes, cleaned_suffix)) = parse_relative_delay(text, &lower) {
+        let offset = resolve_timezone_offset(None, tz_offset_minutes);
+        let target_ms = now_ms.saturating_add(delta_minutes.saturating_mul(60_000));
+        let target_dt = DateTime::<Utc>::from_timestamp_millis(target_ms)
+            .unwrap_or_else(Utc::now)
+            .with_timezone(&offset);
+        let hour = target_dt.hour();
+        let minute = target_dt.minute();
+        let time_of_day = format!("{hour:02}:{minute:02}");
+        let cron = format!("{minute} {hour} * * *");
+        let meta = json!({
+            "scheduleMode": "daily",
+            "timeOfDay": time_of_day,
+            "cron": cron,
+            "timezone": timezone,
+            "deepDrill": deep_drill,
+        });
+        let (title, prompt_md) = derive_title_and_prompt(text, &cleaned_suffix);
+        return Ok(json!({
+            "title": title,
+            "promptMd": prompt_md,
+            "scheduleMode": "daily",
+            "timeOfDay": time_of_day,
+            "daysOfWeek": Value::Null,
+            "dayOfMonth": Value::Null,
+            "cron": cron,
+            "timezone": timezone,
+            "deepDrill": deep_drill,
+            "scheduleSummary": format_schedule_summary(&meta),
+            "relativeMinutes": delta_minutes,
+        }));
+    }
+
+    if let Some((cron, cleaned_suffix)) = parse_interval_expression(text, &lower) {
+        let meta = json!({
+            "scheduleMode": "custom",
+            "cron": cron,
+            "timezone": timezone,
+            "deepDrill": deep_drill,
+        });
+        let (title, prompt_md) = derive_title_and_prompt(text, &cleaned_suffix);
+        return Ok(json!({
+            "title": title,
+            "promptMd": prompt_md,
+            "scheduleMode": "custom",
+            "timeOfDay": Value::Null,
+            "daysOfWeek": Value::Null,
+            "dayOfMonth": Value::Null,
+            "cron": cron,
+            "timezone": timezone,
+            "deepDrill": deep_drill,
+            "scheduleSummary": format_schedule_summary(&meta),
+            "relativeMinutes": Value::Null,
+        }));
+    }
+
+    let (hour, minute) = extract_clock_time(text, &lower).unwrap_or((9, 0));
+    let time_of_day = format!("{hour:02}:{minute:02}");
+
+    let (schedule_mode, days_of_week, day_of_month, cron) =
+        if let Some(dom) = extract_monthly_day(text, &lower) {
+            (
+                "monthly",
+                Value::Null,
+                json!(dom),
+                format!("{minute} {hour} {dom} * *"),
+            )
+        } else if text.contains("평일")
+            || text.contains("주중")
+            || lower.contains("weekday")
+        {
+            (
+                "weekdays",
+                json!([1, 2, 3, 4, 5]),
+                Value::Null,
+                format!("{minute} {hour} * * 1-5"),
+            )
+        } else if let Some(days) = extract_weekly_days(text, &lower) {
+            let csv = days
+                .iter()
+                .map(|d| d.to_string())
+                .collect::<Vec<_>>()
+                .join(",");
+            (
+                "weekly",
+                json!(days),
+                Value::Null,
+                format!("{minute} {hour} * * {csv}"),
+            )
+        } else {
+            (
+                "daily",
+                Value::Null,
+                Value::Null,
+                format!("{minute} {hour} * * *"),
+            )
+        };
+
+    let meta = json!({
+        "scheduleMode": schedule_mode,
+        "timeOfDay": time_of_day,
+        "daysOfWeek": days_of_week,
+        "dayOfMonth": day_of_month,
+        "cron": cron,
+        "timezone": timezone,
+        "deepDrill": deep_drill,
+    });
+    let cleaned = strip_leading_schedule_tokens(text);
+    let (title, prompt_md) = derive_title_and_prompt(text, &cleaned);
+    Ok(json!({
+        "title": title,
+        "promptMd": prompt_md,
+        "scheduleMode": schedule_mode,
+        "timeOfDay": time_of_day,
+        "daysOfWeek": days_of_week,
+        "dayOfMonth": day_of_month,
+        "cron": cron,
+        "timezone": timezone,
+        "deepDrill": deep_drill,
+        "scheduleSummary": format_schedule_summary(&meta),
+        "relativeMinutes": Value::Null,
+    }))
+}
+
+fn contains_deep_drill_keyword(text: &str, lower: &str) -> bool {
+    text.contains("딥드릴")
+        || text.contains("딥 드릴")
+        || text.contains("심화 분석")
+        || text.contains("심층 분석")
+        || text.contains("심층 비교")
+        || lower.contains("deep drill")
+        || lower.contains("deep-drill")
+        || lower.contains("rewrite_and_execute")
+}
+
+fn parse_relative_delay(text: &str, lower: &str) -> Option<(i64, String)> {
+    for suffix in ["분 뒤", "분뒤", "분 후", "분후"] {
+        if let Some(pos) = text.find(suffix)
+            && let Some((num, num_start)) = trailing_u32_before(&text[..pos])
+            && (1..=1440).contains(&num)
+        {
+            let rest = format!("{}{}", &text[..num_start], &text[pos + suffix.len()..]);
+            return Some((i64::from(num), strip_leading_particles(&rest)));
+        }
+    }
+    for suffix in ["시간 뒤", "시간뒤", "시간 후", "시간후"] {
+        if let Some(pos) = text.find(suffix)
+            && let Some((num, num_start)) = trailing_u32_before(&text[..pos])
+            && (1..=24).contains(&num)
+        {
+            let rest = format!("{}{}", &text[..num_start], &text[pos + suffix.len()..]);
+            return Some((i64::from(num) * 60, strip_leading_particles(&rest)));
+        }
+    }
+    let tokens: Vec<&str> = lower.split_whitespace().collect();
+    for idx in 0..tokens.len().saturating_sub(2) {
+        if tokens[idx] == "in"
+            && let Ok(num) = tokens[idx + 1].parse::<u32>()
+        {
+            let unit = tokens[idx + 2].trim_matches(|c: char| !c.is_ascii_alphabetic());
+            if matches!(unit, "min" | "mins" | "minute" | "minutes") && (1..=1440).contains(&num) {
+                return Some((i64::from(num), strip_leading_schedule_tokens(text)));
+            }
+            if matches!(unit, "hr" | "hrs" | "hour" | "hours") && (1..=24).contains(&num) {
+                return Some((i64::from(num) * 60, strip_leading_schedule_tokens(text)));
+            }
+        }
+    }
+    None
+}
+
+fn parse_interval_expression(text: &str, lower: &str) -> Option<(String, String)> {
+    for suffix in ["분마다", "분 마다"] {
+        if let Some(pos) = text.find(suffix)
+            && let Some((num, num_start)) = trailing_u32_before(&text[..pos])
+            && (1..=59).contains(&num)
+        {
+            let rest = format!("{}{}", &text[..num_start], &text[pos + suffix.len()..]);
+            return Some((format!("*/{num} * * * *"), strip_leading_particles(&rest)));
+        }
+    }
+    for suffix in ["시간마다", "시간 마다"] {
+        if let Some(pos) = text.find(suffix)
+            && let Some((num, num_start)) = trailing_u32_before(&text[..pos])
+            && (1..=23).contains(&num)
+        {
+            let rest = format!("{}{}", &text[..num_start], &text[pos + suffix.len()..]);
+            return Some((format!("0 */{num} * * *"), strip_leading_particles(&rest)));
+        }
+    }
+    let tokens: Vec<&str> = lower.split_whitespace().collect();
+    for idx in 0..tokens.len().saturating_sub(2) {
+        if tokens[idx] == "every"
+            && let Ok(num) = tokens[idx + 1].parse::<u32>()
+        {
+            let unit = tokens[idx + 2].trim_matches(|c: char| !c.is_ascii_alphabetic());
+            if matches!(unit, "min" | "mins" | "minute" | "minutes") && (1..=59).contains(&num) {
+                return Some((format!("*/{num} * * * *"), strip_leading_schedule_tokens(text)));
+            }
+            if matches!(unit, "hr" | "hrs" | "hour" | "hours") && (1..=23).contains(&num) {
+                return Some((format!("0 */{num} * * *"), strip_leading_schedule_tokens(text)));
+            }
+        }
+    }
+    None
+}
+
+fn trailing_u32_before(prefix: &str) -> Option<(u32, usize)> {
+    let trimmed = prefix.trim_end();
+    let mut digit_start = trimmed.len();
+    for (idx, ch) in trimmed.char_indices().rev() {
+        if ch.is_ascii_digit() {
+            digit_start = idx;
+        } else {
+            break;
+        }
+    }
+    if digit_start == trimmed.len() {
+        return None;
+    }
+    let num = trimmed[digit_start..].parse::<u32>().ok()?;
+    Some((num, digit_start))
+}
+
+fn extract_clock_time(text: &str, lower: &str) -> Option<(u32, u32)> {
+    let has_pm = text.contains("오후")
+        || text.contains("저녁")
+        || text.contains("밤")
+        || lower.contains(" pm")
+        || lower.ends_with("pm");
+    let has_am = text.contains("오전")
+        || text.contains("새벽")
+        || text.contains("아침")
+        || lower.contains(" am")
+        || lower.ends_with("am");
+
+    for token in text.split_whitespace() {
+        let cleaned = token.trim_matches(|c: char| !c.is_ascii_digit() && c != ':');
+        if let Some((h_raw, m_raw)) = cleaned.split_once(':')
+            && let (Ok(mut h), Ok(m)) = (h_raw.parse::<u32>(), m_raw.parse::<u32>())
+            && h <= 23
+            && m <= 59
+        {
+            let tok_lower = token.to_ascii_lowercase();
+            let tok_pm = has_pm || tok_lower.ends_with("pm");
+            let tok_am = has_am || tok_lower.ends_with("am");
+            if tok_pm && (1..=11).contains(&h) {
+                h += 12;
+            } else if tok_am && h == 12 {
+                h = 0;
+            }
+            return Some((h, m));
+        }
+    }
+
+    if let Some(si_pos) = text.find('시')
+        && !text[si_pos..].starts_with("시간")
+        && let Some((mut h, _)) = trailing_u32_before(&text[..si_pos])
+        && h <= 23
+    {
+        let after_si = &text[si_pos + '시'.len_utf8()..];
+        let mut minute = 0u32;
+        let trimmed_after = after_si.trim_start();
+        if trimmed_after.starts_with('반') {
+            minute = 30;
+        } else if let Some(bun_pos) = trimmed_after.find('분')
+            && bun_pos <= 6
+            && let Some((m, _)) = trailing_u32_before(&trimmed_after[..bun_pos])
+            && m <= 59
+        {
+            minute = m;
+        }
+        if has_pm && (1..=11).contains(&h) {
+            h += 12;
+        } else if (has_am || text.contains("밤 12시")) && h == 12 {
+            h = 0;
+        }
+        return Some((h, minute));
+    }
+
+    let tokens: Vec<&str> = lower.split_whitespace().collect();
+    for idx in 0..tokens.len() {
+        let tok = tokens[idx].trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != ':');
+        if let Some(num_str) = tok.strip_suffix("pm").or_else(|| tok.strip_suffix("am"))
+            && let Ok(mut h) = num_str.parse::<u32>()
+            && (1..=12).contains(&h)
+        {
+            if tok.ends_with("pm") && h < 12 {
+                h += 12;
+            } else if tok.ends_with("am") && h == 12 {
+                h = 0;
+            }
+            return Some((h, 0));
+        }
+        if idx + 1 < tokens.len()
+            && matches!(
+                tokens[idx + 1].trim_matches(|c: char| !c.is_ascii_alphabetic()),
+                "am" | "pm"
+            )
+            && let Ok(mut h) = tok.parse::<u32>()
+            && (1..=12).contains(&h)
+        {
+            if tokens[idx + 1].starts_with("pm") && h < 12 {
+                h += 12;
+            } else if tokens[idx + 1].starts_with("am") && h == 12 {
+                h = 0;
+            }
+            return Some((h, 0));
+        }
+    }
+
+    None
+}
+
+fn extract_monthly_day(text: &str, lower: &str) -> Option<u32> {
+    for prefix in ["매월", "매달"] {
+        if let Some(pos) = text.find(prefix) {
+            let after = &text[pos + prefix.len()..];
+            if let Some(day_pos) = after.find('일')
+                && let Some((day, _)) = trailing_u32_before(&after[..day_pos])
+                && (1..=31).contains(&day)
+            {
+                return Some(day);
+            }
+            return Some(1);
+        }
+    }
+    if lower.contains("monthly") {
+        for tok in lower.split_whitespace() {
+            let digits = tok.trim_end_matches(|c: char| c.is_ascii_alphabetic() || c == ',');
+            if let Ok(day) = digits.parse::<u32>()
+                && (1..=31).contains(&day)
+            {
+                return Some(day);
+            }
+        }
+        return Some(1);
+    }
+    None
+}
+
+fn extract_weekly_days(text: &str, lower: &str) -> Option<Vec<u32>> {
+    let mut days = Vec::new();
+    let ko_map = [
+        ("일요일", 0u32),
+        ("월요일", 1),
+        ("화요일", 2),
+        ("수요일", 3),
+        ("목요일", 4),
+        ("금요일", 5),
+        ("토요일", 6),
+    ];
+    for (name, num) in ko_map {
+        if text.contains(name) && !days.contains(&num) {
+            days.push(num);
+        }
+    }
+    if let Some(pos) = text.find("매주") {
+        let after = text[pos + "매주".len()..].trim_start();
+        let first_chunk = after.split_whitespace().next().unwrap_or("");
+        for part in first_chunk.split([',', '/', '·']) {
+            let p = part.trim_end_matches("요일");
+            let mapped = match p {
+                "일" => Some(0u32),
+                "월" => Some(1),
+                "화" => Some(2),
+                "수" => Some(3),
+                "목" => Some(4),
+                "금" => Some(5),
+                "토" => Some(6),
+                _ => None,
+            };
+            if let Some(num) = mapped
+                && !days.contains(&num)
+            {
+                days.push(num);
+            }
+        }
+        if days.is_empty() {
+            days.push(1);
+        }
+    }
+    let en_map = [
+        ("sunday", 0u32),
+        ("monday", 1),
+        ("tuesday", 2),
+        ("wednesday", 3),
+        ("thursday", 4),
+        ("friday", 5),
+        ("saturday", 6),
+    ];
+    for (name, num) in en_map {
+        if lower.contains(name) && !days.contains(&num) {
+            days.push(num);
+        }
+    }
+    if days.is_empty() {
+        None
+    } else {
+        days.sort_unstable();
+        Some(days)
+    }
+}
+
+fn strip_leading_particles(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let stripped = trimmed
+        .strip_prefix("에 ")
+        .or_else(|| trimmed.strip_prefix("부터 "))
+        .or_else(|| trimmed.strip_prefix("으로 "))
+        .or_else(|| trimmed.strip_prefix("로 "))
+        .unwrap_or(trimmed);
+    stripped.trim().to_string()
+}
+
+fn strip_leading_schedule_tokens(text: &str) -> String {
+    let mut kept = Vec::new();
+    let mut dropping = true;
+    for tok in text.split_whitespace() {
+        let lower = tok.to_ascii_lowercase();
+        let is_sched_tok = matches!(
+            tok,
+            "매일"
+                | "평일"
+                | "주중"
+                | "매주"
+                | "매월"
+                | "매달"
+                | "오전"
+                | "오후"
+                | "저녁"
+                | "밤"
+                | "새벽"
+                | "아침"
+                | "반"
+                | "반에"
+        ) || matches!(
+            lower.as_str(),
+            "every" | "daily" | "weekday" | "weekdays" | "weekly" | "monthly" | "at" | "am" | "pm"
+        ) || tok.ends_with("요일")
+            || tok.ends_with("요일에")
+            || tok.ends_with('시')
+            || tok.ends_with("시에")
+            || tok.ends_with('분')
+            || tok.ends_with("분에")
+            || tok.ends_with("일")
+            || tok.ends_with("일에")
+            || tok.contains(':')
+            || tok
+                .split([',', '/', '·'])
+                .all(|p| matches!(p, "월" | "화" | "수" | "목" | "금" | "토" | "일"));
+        if dropping && is_sched_tok {
+            continue;
+        }
+        dropping = false;
+        kept.push(tok);
+    }
+    strip_leading_particles(&kept.join(" "))
+}
+
+fn derive_title_and_prompt(original: &str, cleaned: &str) -> (String, String) {
+    let base = if cleaned.chars().count() >= 4 {
+        cleaned.trim()
+    } else {
+        original.trim()
+    };
+    let title: String = base.chars().take(60).collect();
+    let prompt_md = original.trim().to_string();
+    (title, prompt_md)
+}
+
+/// Handles `POST /api/schedules/parse` to convert a natural-language schedule sentence into routine fields.
+pub async fn handle_parse_schedule_route(
+    method: &Method,
+    ctx: &Batch3Context<'_>,
+) -> Option<Response<Full<Bytes>>> {
+    if *method != Method::POST {
+        return None;
+    }
+    let body = match ctx.parse_json() {
+        Ok(v) => v,
+        Err(r) => return Some(*r),
+    };
+    let text = body
+        .get("text")
+        .or_else(|| body.get("input"))
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let tz_offset_minutes = body
+        .get("tzOffsetMinutes")
+        .and_then(Value::as_i64)
+        .map(|v| v as i32)
+        .unwrap_or(540)
+        .clamp(-720, 840);
+    let now_ms = body
+        .get("nowMs")
+        .and_then(Value::as_i64)
+        .unwrap_or_else(now_millis);
+    Some(match parse_natural_language_schedule(text, tz_offset_minutes, now_ms) {
+        Ok(parsed) => json_response_opts(StatusCode::OK, &parsed, ctx.csp_host, ctx.skip_csp),
+        Err(msg) => json_error_opts(
+            StatusCode::BAD_REQUEST,
+            "invalid_schedule_text",
+            &msg,
+            ctx.csp_host,
+            ctx.skip_csp,
+        ),
     })
 }
 
@@ -1289,7 +1859,7 @@ pub(crate) async fn dispatch_bot_routine_run(
     let db_ref = Arc::clone(&runtime.db);
     let bid_req = bot_id.clone();
     let rid_req = routine_id.clone();
-    let (run, bid, resolved_rid, prompt) = run_db(&db_ref, move |db| {
+    let (run, bid, resolved_rid, prompt, deep_drill) = run_db(&db_ref, move |db| {
         let (estop, _) = db.get_estop()?;
         if estop {
             return Err(DbError::Forbidden {
@@ -1331,6 +1901,15 @@ pub(crate) async fn dispatch_bot_routine_run(
             });
         }
         let meta = routine.get("meta").cloned().unwrap_or_else(|| json!({}));
+        let deep_drill = routine
+            .get("deepDrill")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+            || meta.get("deepDrill").and_then(Value::as_bool) == Some(true)
+            || meta
+                .get("executionMode")
+                .and_then(Value::as_str)
+                .is_some_and(|mode| mode.eq_ignore_ascii_case("rewrite_and_execute"));
         let prompt = prompt_override
             .as_deref()
             .map(str::trim)
@@ -1345,7 +1924,7 @@ pub(crate) async fn dispatch_bot_routine_run(
                 "prompt": prompt,
             }),
         )?;
-        Ok((run, bid, resolved_rid, prompt))
+        Ok((run, bid, resolved_rid, prompt, deep_drill))
     })
     .await?;
 
@@ -1363,6 +1942,7 @@ pub(crate) async fn dispatch_bot_routine_run(
             resolved_rid,
             run_id,
             prompt,
+            deep_drill,
         ));
     }
 
@@ -1375,11 +1955,13 @@ async fn execute_dispatched_routine_run(
     routine_id: String,
     run_id: String,
     prompt: String,
+    deep_drill: bool,
 ) {
     let prep_bot_id = bot_id.clone();
     let prep_body = json!({
         "content": prompt,
         "clientMessageId": format!("routine:{routine_id}:{run_id}"),
+        "deepDrill": deep_drill,
     });
     let prepared = run_db(&runtime.db, move |db| {
         prepare_bot_chat_turn(db, &prep_bot_id, &prep_body, BotChatOrigin::Direct)
@@ -1505,11 +2087,18 @@ pub fn spawn_routine_scheduler(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use af_desk_db::DeskDb;
+    use af_desk_db::write::now_millis;
     use chrono::DateTime;
     use serde_json::json;
 
     use super::{
-        ParsedCron, expand_routine_occurrences, format_schedule_summary, resolve_timezone_offset,
+        Batch3State, Batch4State, BotChatRuntime, ParsedCron, ScheduleCalendarQuery,
+        build_schedule_calendar, dispatch_bot_routine_run, expand_routine_occurrences,
+        format_schedule_summary, parse_natural_language_schedule, resolve_timezone_offset,
         select_due_slots,
     };
 
@@ -1989,6 +2578,192 @@ mod tests {
         assert!(transcript.contains(r#""outcome":"cancelled""#), "{transcript}");
         assert!(!transcript.contains(r#""optionId":"allow""#), "{transcript}");
         assert!(!transcript.contains(r#""optionId":"always""#), "{transcript}");
+
+        drop(db);
+        fs::remove_dir_all(dir).expect("cleanup");
+    }
+
+    #[test]
+    fn parse_natural_language_schedule_handles_korean_english_relative_and_deep_drill() {
+        let now = ts_ms("2026-12-04T00:10:00+09:00");
+
+        let daily = parse_natural_language_schedule(
+            "매일 밤 10시 딥드릴로 업스트림 기능 비교 분석",
+            540,
+            now,
+        )
+        .expect("parse daily");
+        assert_eq!(daily["scheduleMode"], "daily");
+        assert_eq!(daily["timeOfDay"], "22:00");
+        assert_eq!(daily["cron"], "0 22 * * *");
+        assert_eq!(daily["deepDrill"], true);
+
+        let weekdays = parse_natural_language_schedule("평일 오전 9시 30분 PR 요약", 540, now)
+            .expect("parse weekdays");
+        assert_eq!(weekdays["scheduleMode"], "weekdays");
+        assert_eq!(weekdays["timeOfDay"], "09:30");
+        assert_eq!(weekdays["cron"], "30 9 * * 1-5");
+        assert_eq!(weekdays["deepDrill"], false);
+
+        let weekly =
+            parse_natural_language_schedule("매주 월,수,금 오후 2시 반 주간 리포트", 540, now)
+                .expect("parse weekly");
+        assert_eq!(weekly["scheduleMode"], "weekly");
+        assert_eq!(weekly["timeOfDay"], "14:30");
+        assert_eq!(weekly["cron"], "30 14 * * 1,3,5");
+
+        let monthly =
+            parse_natural_language_schedule("매월 15일 오전 8시 비용 점검", 540, now)
+                .expect("parse monthly");
+        assert_eq!(monthly["scheduleMode"], "monthly");
+        assert_eq!(monthly["dayOfMonth"], 15);
+        assert_eq!(monthly["cron"], "0 8 15 * *");
+
+        let interval =
+            parse_natural_language_schedule("30분마다 서버 상태 확인", 540, now)
+                .expect("parse interval");
+        assert_eq!(interval["scheduleMode"], "custom");
+        assert_eq!(interval["cron"], "*/30 * * * *");
+
+        let relative =
+            parse_natural_language_schedule("1분 뒤에 딥드릴로 경쟁 제품 비교 조사", 540, now)
+                .expect("parse relative");
+        assert_eq!(relative["scheduleMode"], "daily");
+        assert_eq!(relative["timeOfDay"], "00:11");
+        assert_eq!(relative["cron"], "11 0 * * *");
+        assert_eq!(relative["deepDrill"], true);
+        assert_eq!(relative["relativeMinutes"], 1);
+
+        let english =
+            parse_natural_language_schedule("Every weekday at 9:30 am deep drill check", 540, now)
+                .expect("parse english");
+        assert_eq!(english["scheduleMode"], "weekdays");
+        assert_eq!(english["timeOfDay"], "09:30");
+        assert_eq!(english["deepDrill"], true);
+
+        assert!(parse_natural_language_schedule("   ", 540, now).is_err());
+    }
+
+    #[tokio::test]
+    async fn routine_level_deep_drill_executes_two_pass_even_on_single_pass_bot() {
+        use std::fs;
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "af-sched-rt-dd-{}-{}",
+            std::process::id(),
+            now_millis()
+        ));
+        fs::create_dir_all(&dir).expect("mkdir");
+        let counter = dir.join("calls.txt");
+        let fake_codex = dir.join("fake-codex.sh");
+        let script = format!(
+            "#!/bin/sh\n\
+             printf 'call\\n' >> '{}'\n\
+             count=$(wc -l < '{}')\n\
+             if [ \"$count\" -eq 1 ]; then\n\
+               printf '%s\\n' '{{\"thread_id\":\"dd-rt\",\"last_agent_message\":\"<rewritten_prompt>Compare added features and propose concrete AgentFlow actions</rewritten_prompt>\"}}'\n\
+             else\n\
+               printf '%s\\n' '{{\"thread_id\":\"dd-rt-2\",\"last_agent_message\":\"Deep drill feature comparison complete\"}}'\n\
+             fi\n",
+            counter.display(),
+            counter.display()
+        );
+        fs::write(&fake_codex, script).expect("write fake codex");
+        let mut perms = fs::metadata(&fake_codex).expect("meta").permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&fake_codex, perms).expect("chmod");
+
+        let db = Arc::new(DeskDb::open(&dir.join("desk.db"), None).expect("open db"));
+        let state = Arc::new(Batch3State::default());
+        let realtime = Arc::new(Batch4State::default());
+        *state.test_provider_bin.lock().expect("lock") = Some(fake_codex);
+
+        let bot = db
+            .create_bot(&json!({
+                "displayName": "Feature Watch Bot",
+                "slug": "feature-watch",
+                "role": "Compare upstream feature additions",
+                "soul": "Compare upstream feature additions against AgentFlow.",
+                "agentHarness": "codex",
+                "executionMode": "single_pass"
+            }))
+            .expect("create bot");
+        let bot_id = bot["botId"].as_str().expect("botId").to_string();
+        db.create_bot_routine(
+            &bot_id,
+            &json!({
+                "routineId": "rt-deep-compare",
+                "title": "Deep Feature Comparison",
+                "scheduleMode": "daily",
+                "timeOfDay": "22:00",
+                "cron": "0 22 * * *",
+                "timezone": "Asia/Seoul",
+                "paused": false,
+                "deepDrill": true,
+                "promptMd": "Compare new features added in target repos and propose AgentFlow upgrades."
+            }),
+        )
+        .expect("create routine");
+
+        let cal = build_schedule_calendar(
+            &db,
+            ScheduleCalendarQuery {
+                start_ms: ts_ms("2026-12-04T00:00:00+09:00"),
+                end_ms: ts_ms("2026-12-05T00:00:00+09:00"),
+                tz_offset_minutes: 540,
+                upcoming_limit: 10,
+                now_ms: ts_ms("2026-12-04T00:10:00+09:00"),
+            },
+        )
+        .expect("build calendar");
+        let rt_item = cal["routines"]
+            .as_array()
+            .and_then(|arr| arr.first())
+            .expect("routine item");
+        assert_eq!(rt_item["deepDrill"], true);
+        assert_eq!(rt_item["botExecutionMode"], "single_pass");
+        assert_eq!(rt_item["timeOfDay"], "22:00");
+        assert!(
+            rt_item["promptMd"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("Compare new features")
+        );
+
+        let runtime = BotChatRuntime {
+            db: Arc::clone(&db),
+            state: Arc::clone(&state),
+            realtime: Arc::clone(&realtime),
+            data_dir: dir.clone(),
+        };
+        let run = dispatch_bot_routine_run(
+            runtime,
+            bot_id.clone(),
+            "rt-deep-compare".to_string(),
+            None,
+        )
+        .await
+        .expect("dispatch");
+        let run_id = run["runId"].as_str().expect("runId").to_string();
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let runs = db.list_bot_runs(&bot_id).expect("list runs");
+            if let Some(found) = runs.iter().find(|r| r["runId"] == run_id)
+                && found["state"] == "DONE"
+            {
+                break;
+            }
+            assert!(tokio::time::Instant::now() < deadline, "timed out waiting for deep drill routine");
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+
+        let call_count = fs::read_to_string(&counter)
+            .expect("read counter")
+            .lines()
+            .count();
+        assert_eq!(call_count, 2, "routine deepDrill must execute both Pass 1 and Pass 2");
 
         drop(db);
         fs::remove_dir_all(dir).expect("cleanup");

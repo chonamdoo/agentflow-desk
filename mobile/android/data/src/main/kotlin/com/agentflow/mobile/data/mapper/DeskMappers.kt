@@ -17,6 +17,9 @@ import com.agentflow.mobile.core.model.BotExecutionMode
 import com.agentflow.mobile.core.model.BotIdentity
 import com.agentflow.mobile.core.model.BotIntegrationSummary
 import com.agentflow.mobile.core.model.BotMessagePhase
+import com.agentflow.mobile.core.model.ParsedScheduleDraft
+import com.agentflow.mobile.core.model.ScheduleCalendarSnapshot
+import com.agentflow.mobile.core.model.ScheduleUpcomingItem
 import com.agentflow.mobile.core.model.BotRoutineSummary
 import com.agentflow.mobile.core.model.BotSummary
 import com.agentflow.mobile.core.model.BotTemplateCategory
@@ -92,6 +95,8 @@ import com.agentflow.mobile.core.network.dto.BotChatMessageDto
 import com.agentflow.mobile.core.network.dto.BotDto
 import com.agentflow.mobile.core.network.dto.BotIntegrationDto
 import com.agentflow.mobile.core.network.dto.BotIntegrationsResponseDto
+import com.agentflow.mobile.core.network.dto.ParseScheduleResponseDto
+import com.agentflow.mobile.core.network.dto.ScheduleCalendarResponseDto
 import com.agentflow.mobile.core.network.dto.BotRoutineDto
 import com.agentflow.mobile.core.network.dto.BotTemplateCategoryDto
 import com.agentflow.mobile.core.network.dto.BotTemplateListingDto
@@ -223,28 +228,46 @@ object DeskMappers {
 
     fun mapBotRoutine(dto: BotRoutineDto, botId: String): BotRoutineSummary {
         val paused = (dto.paused == true) || dto.watchDisabled || dto.state.equals("paused", ignoreCase = true)
+        val resolvedBotId = dto.botId?.takeIf { it.isNotBlank() } ?: botId
         val resolvedTitle = dto.title?.takeIf { it.isNotBlank() }
             ?: dto.meta?.title?.takeIf { it.isNotBlank() }
             ?: dto.meta?.name?.takeIf { it.isNotBlank() }
             ?: dto.routineId
+        val resolvedPrompt = dto.promptMd?.takeIf { it.isNotBlank() }
+            ?: dto.meta?.promptMd?.takeIf { it.isNotBlank() }
         val resolvedCron = dto.cron?.takeIf { it.isNotBlank() }
             ?: dto.meta?.cron?.takeIf { it.isNotBlank() }
             ?: dto.meta?.scheduleExpr?.takeIf { it.isNotBlank() }
+        val resolvedTimeOfDay = dto.timeOfDay?.takeIf { it.isNotBlank() }
+            ?: dto.meta?.timeOfDay?.takeIf { it.isNotBlank() }
         val resolvedTimezone = dto.timezone?.takeIf { it.isNotBlank() }
             ?: dto.meta?.timezone?.takeIf { it.isNotBlank() }
         val resolvedScheduleMode = dto.scheduleMode?.takeIf { it.isNotBlank() }
             ?: dto.meta?.scheduleMode?.takeIf { it.isNotBlank() }
             ?: dto.meta?.scheduleKind?.takeIf { it.isNotBlank() }
+        val resolvedDays = (dto.daysOfWeek ?: dto.meta?.daysOfWeek).orEmpty().toImmutableList()
+        val resolvedDayOfMonth = dto.dayOfMonth ?: dto.meta?.dayOfMonth
+        val resolvedDeepDrill = (dto.deepDrill == true) ||
+            (dto.meta?.deepDrill == true) ||
+            dto.meta?.executionMode.equals("rewrite_and_execute", ignoreCase = true) ||
+            dto.botExecutionMode.equals("rewrite_and_execute", ignoreCase = true)
         return BotRoutineSummary(
             routineId = dto.routineId,
-            botId = botId,
+            botId = resolvedBotId,
+            botName = dto.botName?.takeIf { it.isNotBlank() }.orEmpty(),
             title = resolvedTitle,
+            promptMd = resolvedPrompt,
             triggerKind = dto.triggerKind,
             state = dto.state,
             paused = paused,
             cron = resolvedCron,
+            timeOfDay = resolvedTimeOfDay,
             timezone = resolvedTimezone,
             scheduleMode = resolvedScheduleMode,
+            scheduleSummary = dto.scheduleSummary?.takeIf { it.isNotBlank() },
+            daysOfWeek = resolvedDays,
+            dayOfMonth = resolvedDayOfMonth,
+            deepDrill = resolvedDeepDrill,
             nextRunAtEpochMs = dto.nextRunAtMs?.let(::normalizeEpochMs),
             lastTickAtEpochMs = dto.lastTickAt?.let(::normalizeEpochMs),
             lastTickResult = dto.lastTickResult?.takeIf { it.isNotBlank() },
@@ -253,6 +276,37 @@ object DeskMappers {
             workflowId = dto.workflowId?.takeIf { it.isNotBlank() },
         )
     }
+
+    fun mapScheduleCalendar(dto: ScheduleCalendarResponseDto): ScheduleCalendarSnapshot =
+        ScheduleCalendarSnapshot(
+            timezone = dto.timezone.ifBlank { "Asia/Seoul" },
+            routines = dto.routines.map { mapBotRoutine(it, it.botId.orEmpty()) }.toImmutableList(),
+            upcoming = dto.upcoming.map { up ->
+                ScheduleUpcomingItem(
+                    routineId = up.routineId,
+                    botId = up.botId,
+                    botName = up.botName.ifBlank { up.botId },
+                    title = up.title.ifBlank { up.routineId },
+                    scheduledAtEpochMs = normalizeEpochMs(up.scheduledAtMs),
+                    status = up.status,
+                    scheduleSummary = up.scheduleSummary,
+                )
+            }.toImmutableList(),
+        )
+
+    fun mapParsedSchedule(dto: ParseScheduleResponseDto): ParsedScheduleDraft =
+        ParsedScheduleDraft(
+            title = dto.title,
+            promptMd = dto.promptMd,
+            scheduleMode = dto.scheduleMode.ifBlank { "daily" },
+            timeOfDay = dto.timeOfDay?.takeIf { it.isNotBlank() },
+            daysOfWeek = dto.daysOfWeek.orEmpty().toImmutableList(),
+            dayOfMonth = dto.dayOfMonth,
+            cron = dto.cron?.takeIf { it.isNotBlank() },
+            timezone = dto.timezone?.takeIf { it.isNotBlank() },
+            deepDrill = dto.deepDrill,
+            scheduleSummary = dto.scheduleSummary,
+        )
 
     fun mapWorkflowHandoff(dto: WorkflowHandoffDto): WorkflowHandoffSummary {
         val goalObj = runCatching { Json.parseToJsonElement(dto.goalJson) as? JsonObject }.getOrNull()

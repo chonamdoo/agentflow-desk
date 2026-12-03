@@ -96,23 +96,34 @@ public struct BotDetailResponseDTO: Decodable, Sendable {
     public struct RoutineMetaDTO: Decodable, Sendable {
         public let title: String?
         public let name: String?
+        public let promptMd: String?
         public let cron: String?
         public let scheduleExpr: String?
         public let scheduleMode: String?
         public let scheduleKind: String?
+        public let timeOfDay: String?
         public let timezone: String?
+        public let deepDrill: Bool?
+        public let executionMode: String?
     }
 
     public struct RoutineDTO: Decodable, Sendable {
         public let routineId: String
+        public let botId: String?
+        public let botName: String?
         public let title: String?
+        public let promptMd: String?
         public let triggerKind: String?
         public let state: String?
         public let paused: Bool?
         public let watchDisabled: Bool?
         public let cron: String?
+        public let timeOfDay: String?
         public let timezone: String?
         public let scheduleMode: String?
+        public let scheduleSummary: String?
+        public let deepDrill: Bool?
+        public let botExecutionMode: String?
         public let nextRunAtMs: Int64?
         public let consecutiveErrors: Int?
         public let needsYouCardId: String?
@@ -863,7 +874,7 @@ extension DtoMapper {
             readEnabled: caps.contains { $0.capability == "browser.read" },
             interactEnabled: caps.contains { $0.capability == "browser.interact" }
         )
-        let routines = (dto.routines ?? []).map(mapRoutine)
+        let routines = (dto.routines ?? []).map { mapRoutine($0, fallbackBotId: dto.bot?.botId ?? "") }
         return BotDetailSnapshot(
             bot: dto.bot.map { mapBot($0, fallbackExecutionMode: dto.executionMode) },
             model: dto.providerPreference?.model,
@@ -873,12 +884,18 @@ extension DtoMapper {
         )
     }
 
-    static func mapRoutine(_ dto: BotDetailResponseDTO.RoutineDTO) -> BotRoutineSummary {
+    static func mapRoutine(_ dto: BotDetailResponseDTO.RoutineDTO, fallbackBotId: String = "") -> BotRoutineSummary {
         let disabled = (dto.paused == true) || (dto.watchDisabled == true) || (dto.state?.lowercased() == "paused")
         let resolvedTitle = [dto.title, dto.meta?.title, dto.meta?.name]
             .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
             .first(where: { !$0.isEmpty })
+        let resolvedPrompt = [dto.promptMd, dto.meta?.promptMd]
+            .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .first(where: { !$0.isEmpty })
         let resolvedCron = [dto.cron, dto.meta?.cron, dto.meta?.scheduleExpr]
+            .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .first(where: { !$0.isEmpty })
+        let resolvedTimeOfDay = [dto.timeOfDay, dto.meta?.timeOfDay]
             .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
             .first(where: { !$0.isEmpty })
         let resolvedTimezone = [dto.timezone, dto.meta?.timezone]
@@ -887,18 +904,61 @@ extension DtoMapper {
         let resolvedScheduleMode = [dto.scheduleMode, dto.meta?.scheduleMode, dto.meta?.scheduleKind]
             .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
             .first(where: { !$0.isEmpty })
+        let resolvedDeepDrill = (dto.deepDrill == true)
+            || (dto.meta?.deepDrill == true)
+            || (dto.meta?.executionMode?.lowercased() == "rewrite_and_execute")
+            || (dto.botExecutionMode?.lowercased() == "rewrite_and_execute")
         return BotRoutineSummary(
             routineId: dto.routineId,
+            botId: dto.botId ?? fallbackBotId,
+            botName: dto.botName ?? "",
             title: resolvedTitle,
+            promptMd: resolvedPrompt,
             triggerKind: dto.triggerKind ?? "schedule",
             state: dto.state ?? (disabled ? "paused" : "enabled"),
             watchDisabled: disabled,
             cron: resolvedCron,
+            timeOfDay: resolvedTimeOfDay,
             timezone: resolvedTimezone,
             scheduleMode: resolvedScheduleMode,
+            scheduleSummary: dto.scheduleSummary,
+            deepDrill: resolvedDeepDrill,
             nextRunAtMs: dto.nextRunAtMs,
             consecutiveErrors: dto.consecutiveErrors ?? 0,
             needsYouCardId: dto.needsYouCardId
+        )
+    }
+
+    static func mapScheduleCalendar(_ dto: ScheduleCalendarResponseDTO) -> ScheduleCalendarSnapshot {
+        ScheduleCalendarSnapshot(
+            timezone: dto.timezone ?? "Asia/Seoul",
+            routines: (dto.routines ?? []).map { mapRoutine($0, fallbackBotId: $0.botId ?? "") },
+            upcoming: (dto.upcoming ?? []).map { item in
+                ScheduleUpcomingItem(
+                    routineId: item.routineId,
+                    botId: item.botId,
+                    botName: item.botName ?? item.botId,
+                    title: item.title ?? item.routineId,
+                    scheduledAtMs: item.scheduledAtMs ?? 0,
+                    status: item.status ?? "upcoming",
+                    scheduleSummary: item.scheduleSummary ?? ""
+                )
+            }
+        )
+    }
+
+    static func mapParsedSchedule(_ dto: ParseScheduleResponseDTO) -> ParsedScheduleDraft {
+        ParsedScheduleDraft(
+            title: dto.title ?? "",
+            promptMd: dto.promptMd ?? "",
+            scheduleMode: dto.scheduleMode ?? "daily",
+            timeOfDay: dto.timeOfDay,
+            daysOfWeek: dto.daysOfWeek ?? [],
+            dayOfMonth: dto.dayOfMonth,
+            cron: dto.cron,
+            timezone: dto.timezone,
+            deepDrill: dto.deepDrill ?? false,
+            scheduleSummary: dto.scheduleSummary ?? ""
         )
     }
 
@@ -998,8 +1058,60 @@ public struct PatchBotResponseDTO: Decodable, Sendable {
     public let bot: BotsListResponseDTO.BotItemDTO
 }
 
-public struct PatchRoutineRequestDTO: Encodable, Sendable {
+public struct CreateRoutineRequestDTO: Encodable, Sendable {
+    public let title: String
+    public let promptMd: String
+    public let scheduleMode: String
+    public let timeOfDay: String?
+    public let daysOfWeek: [Int]?
+    public let dayOfMonth: Int?
+    public let cron: String?
+    public let timezone: String
+    public let deepDrill: Bool
     public let paused: Bool
+}
+
+public struct CreateRoutineResponseDTO: Decodable, Sendable {
+    public let routine: BotDetailResponseDTO.RoutineDTO?
+    public let routineId: String?
+    public let botId: String?
+}
+
+public struct PatchRoutineRequestDTO: Encodable, Sendable {
+    public let paused: Bool?
+    public let title: String?
+    public let promptMd: String?
+    public let scheduleMode: String?
+    public let timeOfDay: String?
+    public let daysOfWeek: [Int]?
+    public let dayOfMonth: Int?
+    public let cron: String?
+    public let timezone: String?
+    public let deepDrill: Bool?
+
+    public init(
+        paused: Bool? = nil,
+        title: String? = nil,
+        promptMd: String? = nil,
+        scheduleMode: String? = nil,
+        timeOfDay: String? = nil,
+        daysOfWeek: [Int]? = nil,
+        dayOfMonth: Int? = nil,
+        cron: String? = nil,
+        timezone: String? = nil,
+        deepDrill: Bool? = nil
+    ) {
+        self.paused = paused
+        self.title = title
+        self.promptMd = promptMd
+        self.scheduleMode = scheduleMode
+        self.timeOfDay = timeOfDay
+        self.daysOfWeek = daysOfWeek
+        self.dayOfMonth = dayOfMonth
+        self.cron = cron
+        self.timezone = timezone
+        self.deepDrill = deepDrill
+    }
 }
 
 public struct PatchRoutineResponseDTO: Decodable, Sendable {
@@ -1007,6 +1119,57 @@ public struct PatchRoutineResponseDTO: Decodable, Sendable {
     public let routineId: String?
     public let state: String?
     public let paused: Bool?
+}
+
+public struct DeleteRoutineResponseDTO: Decodable, Sendable {
+    public let ok: Bool?
+    public let deleted: Bool?
+}
+
+public struct RunRoutineRequestDTO: Encodable, Sendable {
+    public let prompt: String?
+    public init(prompt: String? = nil) {
+        self.prompt = prompt
+    }
+}
+
+public struct RunRoutineResponseDTO: Decodable, Sendable {
+    public let runId: String?
+    public let state: String?
+}
+
+public struct ScheduleUpcomingDTO: Decodable, Sendable {
+    public let routineId: String
+    public let botId: String
+    public let botName: String?
+    public let title: String?
+    public let scheduledAtMs: Int64?
+    public let status: String?
+    public let scheduleSummary: String?
+}
+
+public struct ScheduleCalendarResponseDTO: Decodable, Sendable {
+    public let timezone: String?
+    public let routines: [BotDetailResponseDTO.RoutineDTO]?
+    public let upcoming: [ScheduleUpcomingDTO]?
+}
+
+public struct ParseScheduleRequestDTO: Encodable, Sendable {
+    public let text: String
+    public let tzOffsetMinutes: Int
+}
+
+public struct ParseScheduleResponseDTO: Decodable, Sendable {
+    public let title: String?
+    public let promptMd: String?
+    public let scheduleMode: String?
+    public let timeOfDay: String?
+    public let daysOfWeek: [Int]?
+    public let dayOfMonth: Int?
+    public let cron: String?
+    public let timezone: String?
+    public let deepDrill: Bool?
+    public let scheduleSummary: String?
 }
 
 public struct BrowserWallResolveRequestDTO: Encodable, Sendable {

@@ -478,14 +478,153 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, BotReposito
             bearerToken: token
         )
         if let routine = response.routine {
-            return DtoMapper.mapRoutine(routine)
+            return DtoMapper.mapRoutine(routine, fallbackBotId: botId)
         }
         let resolvedPaused = response.paused ?? paused
         return BotRoutineSummary(
             routineId: response.routineId ?? routineId,
+            botId: botId,
             state: response.state ?? (resolvedPaused ? "paused" : "enabled"),
             watchDisabled: resolvedPaused
         )
+    }
+
+    public func fetchScheduleCalendar(tzOffsetMinutes: Int) async throws -> ScheduleCalendarSnapshot {
+        let (profile, token) = try await activeContext()
+        let response: ScheduleCalendarResponseDTO = try await apiClient.get(
+            baseURL: profile.baseURL,
+            path: "/api/schedules/calendar",
+            queryItems: [
+                URLQueryItem(name: "tzOffsetMinutes", value: String(tzOffsetMinutes)),
+                URLQueryItem(name: "upcomingLimit", value: "25"),
+            ],
+            bearerToken: token
+        )
+        return DtoMapper.mapScheduleCalendar(response)
+    }
+
+    public func parseNaturalLanguageSchedule(text: String, tzOffsetMinutes: Int) async throws -> ParsedScheduleDraft {
+        let (profile, token) = try await activeContext()
+        let response: ParseScheduleResponseDTO = try await apiClient.post(
+            baseURL: profile.baseURL,
+            path: "/api/schedules/parse",
+            body: ParseScheduleRequestDTO(text: text, tzOffsetMinutes: tzOffsetMinutes),
+            bearerToken: token
+        )
+        return DtoMapper.mapParsedSchedule(response)
+    }
+
+    public func createBotRoutine(botId: String, spec: RoutineWriteSpec) async throws -> BotRoutineSummary {
+        let (profile, token) = try await activeContext()
+        if profile.scope == .readonly {
+            throw DomainError.serverRefused(code: "mobile_readonly", message: "보기 전용으로 연결된 기기에서는 스케줄을 만들 수 없습니다.")
+        }
+        let encodedBot = try encodedSegment(botId, field: "botId")
+        let response: CreateRoutineResponseDTO = try await apiClient.post(
+            baseURL: profile.baseURL,
+            path: "/api/bots/\(encodedBot)/routines",
+            body: CreateRoutineRequestDTO(
+                title: spec.title,
+                promptMd: spec.promptMd,
+                scheduleMode: spec.scheduleMode,
+                timeOfDay: spec.timeOfDay,
+                daysOfWeek: spec.daysOfWeek,
+                dayOfMonth: spec.dayOfMonth,
+                cron: spec.cron,
+                timezone: spec.timezone,
+                deepDrill: spec.deepDrill,
+                paused: spec.paused
+            ),
+            bearerToken: token
+        )
+        if let routine = response.routine {
+            return DtoMapper.mapRoutine(routine, fallbackBotId: botId)
+        }
+        return BotRoutineSummary(
+            routineId: response.routineId ?? UUID().uuidString,
+            botId: response.botId ?? botId,
+            title: spec.title,
+            promptMd: spec.promptMd,
+            state: spec.paused ? "paused" : "enabled",
+            watchDisabled: spec.paused,
+            cron: spec.cron,
+            timeOfDay: spec.timeOfDay,
+            timezone: spec.timezone,
+            scheduleMode: spec.scheduleMode,
+            deepDrill: spec.deepDrill
+        )
+    }
+
+    public func updateBotRoutine(botId: String, routineId: String, spec: RoutineWriteSpec) async throws -> BotRoutineSummary {
+        let (profile, token) = try await activeContext()
+        if profile.scope == .readonly {
+            throw DomainError.serverRefused(code: "mobile_readonly", message: "보기 전용으로 연결된 기기에서는 스케줄을 수정할 수 없습니다.")
+        }
+        let encodedBot = try encodedSegment(botId, field: "botId")
+        let encodedRoutine = try encodedSegment(routineId, field: "routineId")
+        let response: PatchRoutineResponseDTO = try await apiClient.patch(
+            baseURL: profile.baseURL,
+            path: "/api/bots/\(encodedBot)/routines/\(encodedRoutine)",
+            body: PatchRoutineRequestDTO(
+                paused: spec.paused,
+                title: spec.title,
+                promptMd: spec.promptMd,
+                scheduleMode: spec.scheduleMode,
+                timeOfDay: spec.timeOfDay,
+                daysOfWeek: spec.daysOfWeek,
+                dayOfMonth: spec.dayOfMonth,
+                cron: spec.cron,
+                timezone: spec.timezone,
+                deepDrill: spec.deepDrill
+            ),
+            bearerToken: token
+        )
+        if let routine = response.routine {
+            return DtoMapper.mapRoutine(routine, fallbackBotId: botId)
+        }
+        return BotRoutineSummary(
+            routineId: response.routineId ?? routineId,
+            botId: botId,
+            title: spec.title,
+            promptMd: spec.promptMd,
+            state: response.state ?? (spec.paused ? "paused" : "enabled"),
+            watchDisabled: response.paused ?? spec.paused,
+            cron: spec.cron,
+            timeOfDay: spec.timeOfDay,
+            timezone: spec.timezone,
+            scheduleMode: spec.scheduleMode,
+            deepDrill: spec.deepDrill
+        )
+    }
+
+    public func deleteBotRoutine(botId: String, routineId: String) async throws {
+        let (profile, token) = try await activeContext()
+        if profile.scope == .readonly {
+            throw DomainError.serverRefused(code: "mobile_readonly", message: "보기 전용으로 연결된 기기에서는 스케줄을 삭제할 수 없습니다.")
+        }
+        let encodedBot = try encodedSegment(botId, field: "botId")
+        let encodedRoutine = try encodedSegment(routineId, field: "routineId")
+        try await apiClient.delete(
+            baseURL: profile.baseURL,
+            path: "/api/bots/\(encodedBot)/routines/\(encodedRoutine)",
+            bearerToken: token
+        )
+    }
+
+    public func runBotRoutineNow(botId: String, routineId: String) async throws -> String {
+        let (profile, token) = try await activeContext()
+        if profile.scope == .readonly {
+            throw DomainError.serverRefused(code: "mobile_readonly", message: "보기 전용으로 연결된 기기에서는 스케줄을 실행할 수 없습니다.")
+        }
+        let encodedBot = try encodedSegment(botId, field: "botId")
+        let encodedRoutine = try encodedSegment(routineId, field: "routineId")
+        let response: RunRoutineResponseDTO = try await apiClient.post(
+            baseURL: profile.baseURL,
+            path: "/api/bots/\(encodedBot)/routines/\(encodedRoutine)/run",
+            body: RunRoutineRequestDTO(),
+            bearerToken: token
+        )
+        return response.runId ?? ""
     }
 
     public func fetchWorkflowRuns(botId: String?) async throws -> [WorkflowRunSummary] {

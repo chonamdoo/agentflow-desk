@@ -1497,3 +1497,92 @@ async fn bot_routine_crud_exposes_canonical_fields_and_emits_realtime_events() {
         "routine create/patch/delete must append and broadcast schedule.updated events, got {schedule_events}"
     );
 }
+
+#[tokio::test]
+async fn schedules_parse_and_calendar_deep_drill_http_contract() {
+    let harness = TestHarness::start("schedule-parse-dd", "#!/bin/sh\nexit 0\n").await;
+
+    let (bad_status, bad_body) = harness
+        .req(
+            Method::POST,
+            "/api/schedules/parse",
+            Some(json!({ "text": "   ", "tzOffsetMinutes": 540 })),
+        )
+        .await;
+    assert_eq!(bad_status, StatusCode::BAD_REQUEST, "{bad_body}");
+    assert_eq!(
+        bad_body["error"]["code"].as_str(),
+        Some("invalid_schedule_text"),
+        "{bad_body}"
+    );
+
+    let (parse_status, parsed) = harness
+        .req(
+            Method::POST,
+            "/api/schedules/parse",
+            Some(json!({
+                "text": "매일 밤 10시 딥드릴로 업스트림 신규 기능 비교 및 반영 제안",
+                "tzOffsetMinutes": 540
+            })),
+        )
+        .await;
+    assert_eq!(parse_status, StatusCode::OK, "{parsed}");
+    assert_eq!(parsed["scheduleMode"].as_str(), Some("daily"));
+    assert_eq!(parsed["timeOfDay"].as_str(), Some("22:00"));
+    assert_eq!(parsed["cron"].as_str(), Some("0 22 * * *"));
+    assert_eq!(parsed["deepDrill"].as_bool(), Some(true));
+
+    let (bot_status, created_bot) = harness
+        .req(
+            Method::POST,
+            "/api/bots",
+            Some(json!({
+                "displayName": "기능 비교 봇",
+                "role": "업스트림 신규 기능 비교 및 개선 제안",
+                "soul": "신규 기능 비교 후 구현 계획을 제안합니다."
+            })),
+        )
+        .await;
+    assert_eq!(bot_status, StatusCode::CREATED, "{created_bot}");
+    let bot_id = created_bot["bot"]["botId"]
+        .as_str()
+        .or_else(|| created_bot["botId"].as_str())
+        .expect("botId")
+        .to_string();
+
+    let (rt_status, created_rt) = harness
+        .req(
+            Method::POST,
+            &format!("/api/bots/{bot_id}/routines"),
+            Some(json!({
+                "title": parsed["title"],
+                "promptMd": parsed["promptMd"],
+                "scheduleMode": parsed["scheduleMode"],
+                "timeOfDay": parsed["timeOfDay"],
+                "cron": parsed["cron"],
+                "timezone": "Asia/Seoul",
+                "deepDrill": true,
+                "paused": false
+            })),
+        )
+        .await;
+    assert_eq!(rt_status, StatusCode::CREATED, "{created_rt}");
+
+    let (cal_status, cal) = harness
+        .req(Method::GET, "/api/schedules/calendar?tzOffsetMinutes=540", None)
+        .await;
+    assert_eq!(cal_status, StatusCode::OK, "{cal}");
+    let routines = cal["routines"].as_array().expect("routines array");
+    let found = routines
+        .iter()
+        .find(|r| r["botId"].as_str() == Some(bot_id.as_str()))
+        .expect("created routine in calendar");
+    assert_eq!(found["deepDrill"].as_bool(), Some(true));
+    assert_eq!(found["timeOfDay"].as_str(), Some("22:00"));
+    assert!(
+        found["promptMd"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("업스트림 신규 기능 비교")
+    );
+}

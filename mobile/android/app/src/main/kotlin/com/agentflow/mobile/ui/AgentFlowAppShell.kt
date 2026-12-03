@@ -55,6 +55,7 @@ import com.agentflow.mobile.ui.screens.EvidenceDetailScreen
 import com.agentflow.mobile.ui.screens.EvidenceListScreen
 import com.agentflow.mobile.ui.screens.GlobalHaltScreen
 import com.agentflow.mobile.ui.screens.HealthStudioScreen
+import com.agentflow.mobile.ui.screens.SchedulesScreen
 import com.agentflow.mobile.ui.screens.HostModeDetailScreen
 import com.agentflow.mobile.ui.screens.IncidentsScreen
 import com.agentflow.mobile.ui.screens.NotificationsScreen
@@ -79,6 +80,7 @@ import com.agentflow.mobile.viewmodel.DevicesViewModel
 import com.agentflow.mobile.viewmodel.EvidenceViewModel
 import com.agentflow.mobile.viewmodel.GlobalHaltViewModel
 import com.agentflow.mobile.viewmodel.HealthStudioViewModel
+import com.agentflow.mobile.viewmodel.SchedulesViewModel
 import com.agentflow.mobile.viewmodel.HomeViewModel
 import com.agentflow.mobile.viewmodel.IncidentsViewModel
 import com.agentflow.mobile.viewmodel.InboxViewModel
@@ -130,6 +132,7 @@ fun AgentFlowAppShell(
     val roomThreadViewModel: RoomThreadViewModel = hiltViewModel()
     val projectSessionViewModel: ProjectSessionViewModel = hiltViewModel()
     val healthStudioViewModel: HealthStudioViewModel = hiltViewModel()
+    val schedulesViewModel: SchedulesViewModel = hiltViewModel()
 
     var showCreateRoomSheet by remember { mutableStateOf(false) }
 
@@ -154,6 +157,7 @@ fun AgentFlowAppShell(
     val roomThreadState by roomThreadViewModel.state.collectAsStateWithLifecycle()
     val projectSessionState by projectSessionViewModel.state.collectAsStateWithLifecycle()
     val healthStudioState by healthStudioViewModel.state.collectAsStateWithLifecycle()
+    val schedulesState by schedulesViewModel.state.collectAsStateWithLifecycle()
 
     val nowMs by produceState(System.currentTimeMillis()) {
         while (true) {
@@ -292,6 +296,9 @@ fun AgentFlowAppShell(
     }
     LaunchedEffect(botCatalogViewModel) {
         botCatalogViewModel.messages.collect { snackbarHostState.showAgentFlowSnackbar(it) }
+    }
+    LaunchedEffect(schedulesViewModel) {
+        schedulesViewModel.effects.collect { snackbarHostState.showAgentFlowSnackbar(it) }
     }
     LaunchedEffect(botCatalogViewModel) {
         botCatalogViewModel.botMutated.collect { homeViewModel.refresh() }
@@ -567,6 +574,10 @@ fun AgentFlowAppShell(
                             botCatalogViewModel.load()
                             push(AppDestination.BotCatalog)
                         },
+                        onOpenSchedules = {
+                            schedulesViewModel.refresh()
+                            push(AppDestination.Schedules)
+                        },
                         onOpenHealthStudio = {
                             push(AppDestination.HealthStudio)
                         },
@@ -641,6 +652,37 @@ fun AgentFlowAppShell(
                         onOpenBot = { botId -> push(AppDestination.BotThread(botId)) },
                         onBack = ::pop,
                         onDeleteBot = botCatalogViewModel::deleteBot,
+                    )
+                }
+                entry<AppDestination.Schedules> {
+                    LaunchedEffect(connected) {
+                        if (connected) {
+                            schedulesViewModel.refresh()
+                        }
+                    }
+                    val installedBots = remember(snapshot?.bots) {
+                        snapshot?.bots.orEmpty().toImmutableList()
+                    }
+                    SchedulesScreen(
+                        state = schedulesState,
+                        bots = installedBots,
+                        scope = qaState.activeScope,
+                        estopActive = snapshot?.estop?.active == true,
+                        hostMode = effectiveHostStatus?.mode ?: com.agentflow.mobile.core.model.HostMode.NORMAL,
+                        nowMs = nowMs,
+                        onRefresh = schedulesViewModel::refresh,
+                        onQuickInputChange = schedulesViewModel::updateQuickInput,
+                        onSelectQuickBot = schedulesViewModel::selectQuickBot,
+                        onSetQuickDeepDrill = schedulesViewModel::setQuickDeepDrill,
+                        onParseQuickInput = schedulesViewModel::parseQuickInput,
+                        onSubmitQuickCreate = schedulesViewModel::submitQuickCreate,
+                        onCreateRoutine = schedulesViewModel::createRoutine,
+                        onUpdateRoutine = schedulesViewModel::updateRoutine,
+                        onToggleRoutinePaused = schedulesViewModel::toggleRoutinePaused,
+                        onDeleteRoutine = schedulesViewModel::deleteRoutine,
+                        onRunRoutineNow = schedulesViewModel::runRoutineNow,
+                        onOpenBot = { botId -> push(AppDestination.BotThread(botId)) },
+                        onBack = ::pop,
                     )
                 }
                 entry<AppDestination.HealthStudio> {
@@ -806,6 +848,22 @@ fun AgentFlowAppShell(
                             botLiveViewModel.toggleRoutinePaused(key.botId, routineId, paused)
                         }
                     }
+                    val onCreateRoutine = remember(botLiveViewModel, key.botId) {
+                        { spec: com.agentflow.mobile.core.model.RoutineWriteSpec, onDone: () -> Unit ->
+                            botLiveViewModel.createRoutine(key.botId, spec, onDone)
+                        }
+                    }
+                    val onUpdateRoutine = remember(botLiveViewModel, key.botId) {
+                        { routineId: String, spec: com.agentflow.mobile.core.model.RoutineWriteSpec, onDone: () -> Unit ->
+                            botLiveViewModel.updateRoutine(key.botId, routineId, spec, onDone)
+                        }
+                    }
+                    val onDeleteRoutine = remember(botLiveViewModel, key.botId) {
+                        { routineId: String -> botLiveViewModel.deleteRoutine(key.botId, routineId) }
+                    }
+                    val onRunRoutineNow = remember(botLiveViewModel, key.botId) {
+                        { routineId: String -> botLiveViewModel.runRoutineNow(key.botId, routineId) }
+                    }
                     val onResolveWorkflowHandoff = remember(botLiveViewModel) {
                         { runId: String, handoffId: String, approved: Boolean ->
                             botLiveViewModel.resolveWorkflowHandoff(runId, handoffId, approved)
@@ -851,6 +909,10 @@ fun AgentFlowAppShell(
                         onToggleBotPaused = onToggleBotPaused,
                         onDeleteBot = onDeleteBot,
                         onToggleRoutinePaused = onToggleRoutinePaused,
+                        onCreateRoutine = onCreateRoutine,
+                        onUpdateRoutine = onUpdateRoutine,
+                        onDeleteRoutine = onDeleteRoutine,
+                        onRunRoutineNow = onRunRoutineNow,
                         onResolveWorkflowHandoff = onResolveWorkflowHandoff,
                         qaRequests = botQaRequests,
                         isMutatingQa = qaState.isMutating,

@@ -1,0 +1,285 @@
+package com.agentflow.mobile.viewmodel
+
+import androidx.compose.runtime.Immutable
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.viewModelScope
+import com.agentflow.mobile.core.model.BotRoutineSummary
+import com.agentflow.mobile.core.model.ParsedScheduleDraft
+import com.agentflow.mobile.core.model.RoutineWriteSpec
+import com.agentflow.mobile.core.model.ScheduleUpcomingItem
+import com.agentflow.mobile.domain.repository.BotOperationsRepository
+import dagger.hilt.android.lifecycle.HiltViewModel
+import java.util.TimeZone
+import javax.inject.Inject
+import kotlinx.collections.immutable.ImmutableList
+import kotlinx.collections.immutable.ImmutableSet
+import kotlinx.collections.immutable.persistentListOf
+import kotlinx.collections.immutable.persistentSetOf
+import kotlinx.collections.immutable.toImmutableList
+import kotlinx.collections.immutable.toImmutableSet
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.receiveAsFlow
+import kotlinx.coroutines.launch
+
+@Immutable
+data class SchedulesUiState(
+    val isLoading: Boolean = false,
+    val errorMessage: String? = null,
+    val timezone: String = "Asia/Seoul",
+    val routines: ImmutableList<BotRoutineSummary> = persistentListOf(),
+    val upcoming: ImmutableList<ScheduleUpcomingItem> = persistentListOf(),
+    val busyRoutineIds: ImmutableSet<String> = persistentSetOf(),
+    val quickInput: String = "",
+    val quickSelectedBotId: String = "",
+    val quickDeepDrill: Boolean = false,
+    val isParsingQuickInput: Boolean = false,
+    val parsedDraft: ParsedScheduleDraft? = null,
+    val isSubmittingQuickCreate: Boolean = false,
+    val isSavingEditor: Boolean = false,
+)
+
+@HiltViewModel
+class SchedulesViewModel @Inject constructor(
+    private val botOperations: BotOperationsRepository,
+) : ViewModel() {
+    private val mutableState = MutableStateFlow(SchedulesUiState())
+    val state: StateFlow<SchedulesUiState> = mutableState.asStateFlow()
+
+    private val effectChannel = Channel<String>(Channel.BUFFERED)
+    val effects: Flow<String> = effectChannel.receiveAsFlow()
+
+    private fun localTzOffsetMinutes(): Int = TimeZone.getDefault().rawOffset / 60_000
+
+    fun refresh() {
+        mutableState.value = mutableState.value.copy(isLoading = true, errorMessage = null)
+        viewModelScope.launch {
+            botOperations.loadScheduleCalendar(localTzOffsetMinutes())
+                .onSuccess { snapshot ->
+                    mutableState.value = mutableState.value.copy(
+                        isLoading = false,
+                        errorMessage = null,
+                        timezone = snapshot.timezone,
+                        routines = snapshot.routines,
+                        upcoming = snapshot.upcoming,
+                    )
+                }
+                .onFailure { err ->
+                    mutableState.value = mutableState.value.copy(
+                        isLoading = false,
+                        errorMessage = err.message ?: "스케줄을 불러오지 못했습니다",
+                    )
+                }
+        }
+    }
+
+    fun updateQuickInput(text: String) {
+        val autoDeepDrill = text.contains("딥드릴") ||
+            text.contains("딥 드릴") ||
+            text.contains("deep drill", ignoreCase = true)
+        mutableState.value = mutableState.value.copy(
+            quickInput = text,
+            quickDeepDrill = if (autoDeepDrill) true else mutableState.value.quickDeepDrill,
+            parsedDraft = if (text.isBlank()) null else mutableState.value.parsedDraft,
+        )
+    }
+
+    fun selectQuickBot(botId: String) {
+        mutableState.value = mutableState.value.copy(quickSelectedBotId = botId)
+    }
+
+    fun setQuickDeepDrill(enabled: Boolean) {
+        mutableState.value = mutableState.value.copy(quickDeepDrill = enabled)
+    }
+
+    fun parseQuickInput() {
+        val text = mutableState.value.quickInput.trim()
+        if (text.isEmpty() || mutableState.value.isParsingQuickInput) return
+        mutableState.value = mutableState.value.copy(isParsingQuickInput = true)
+        viewModelScope.launch {
+            botOperations.parseNaturalLanguageSchedule(text, localTzOffsetMinutes())
+                .onSuccess { draft ->
+                    mutableState.value = mutableState.value.copy(
+                        isParsingQuickInput = false,
+                        parsedDraft = draft,
+                        quickDeepDrill = draft.deepDrill || mutableState.value.quickDeepDrill,
+                    )
+                }
+                .onFailure { err ->
+                    mutableState.value = mutableState.value.copy(isParsingQuickInput = false)
+                    effectChannel.trySend(err.message ?: "스케줄 문장을 해석하지 못했습니다")
+                }
+        }
+    }
+
+    fun submitQuickCreate(fallbackBotId: String) {
+        val cur = mutableState.value
+        val text = cur.quickInput.trim()
+        val targetBotId = cur.quickSelectedBotId.ifBlank { fallbackBotId }
+        if (text.isEmpty() || targetBotId.isBlank() || cur.isSubmittingQuickCreate) return
+        mutableState.value = cur.copy(isSubmittingQuickCreate = true)
+        viewModelScope.launch {
+            val parsed = cur.parsedDraft ?: botOperations
+                .parseNaturalLanguageSchedule(text, localTzOffsetMinutes())
+                .getOrElse { err ->
+                    mutableState.value = mutableState.value.copy(isSubmittingQuickCreate = false)
+                    effectChannel.trySend(err.message ?: "스케줄 문장을 해석하지 못했습니다")
+                    return@launch
+                }
+            val effectiveDeepDrill = parsed.deepDrill || mutableState.value.quickDeepDrill
+            val spec = RoutineWriteSpec(
+                title = parsed.title.ifBlank { text.take(60) },
+                promptMd = parsed.promptMd.ifBlank { text },
+                scheduleMode = parsed.scheduleMode,
+                timeOfDay = parsed.timeOfDay,
+                daysOfWeek = parsed.daysOfWeek.takeIf { it.isNotEmpty() },
+                dayOfMonth = parsed.dayOfMonth,
+                cron = parsed.cron,
+                timezone = parsed.timezone ?: cur.timezone,
+                deepDrill = effectiveDeepDrill,
+                paused = false,
+            )
+            botOperations.createRoutine(targetBotId, spec)
+                .onSuccess {
+                    mutableState.value = mutableState.value.copy(
+                        isSubmittingQuickCreate = false,
+                        quickInput = "",
+                        parsedDraft = null,
+                        quickDeepDrill = false,
+                    )
+                    effectChannel.trySend("새 스케줄을 등록했습니다")
+                    refresh()
+                }
+                .onFailure { err ->
+                    mutableState.value = mutableState.value.copy(isSubmittingQuickCreate = false)
+                    effectChannel.trySend(err.message ?: "스케줄을 만들지 못했습니다")
+                }
+        }
+    }
+
+    fun createRoutine(botId: String, spec: RoutineWriteSpec, onDone: () -> Unit = {}) {
+        if (mutableState.value.isSavingEditor) return
+        mutableState.value = mutableState.value.copy(isSavingEditor = true)
+        viewModelScope.launch {
+            botOperations.createRoutine(botId, spec)
+                .onSuccess {
+                    mutableState.value = mutableState.value.copy(isSavingEditor = false)
+                    effectChannel.trySend("스케줄을 추가했습니다")
+                    onDone()
+                    refresh()
+                }
+                .onFailure { err ->
+                    mutableState.value = mutableState.value.copy(isSavingEditor = false)
+                    effectChannel.trySend(err.message ?: "스케줄을 만들지 못했습니다")
+                }
+        }
+    }
+
+    fun updateRoutine(
+        botId: String,
+        routineId: String,
+        spec: RoutineWriteSpec,
+        onDone: () -> Unit = {},
+    ) {
+        if (mutableState.value.isSavingEditor) return
+        mutableState.value = mutableState.value.copy(isSavingEditor = true)
+        viewModelScope.launch {
+            botOperations.updateRoutine(botId, routineId, spec)
+                .onSuccess {
+                    mutableState.value = mutableState.value.copy(isSavingEditor = false)
+                    effectChannel.trySend("스케줄을 수정했습니다")
+                    onDone()
+                    refresh()
+                }
+                .onFailure { err ->
+                    mutableState.value = mutableState.value.copy(isSavingEditor = false)
+                    effectChannel.trySend(err.message ?: "스케줄을 수정하지 못했습니다")
+                }
+        }
+    }
+
+    fun toggleRoutinePaused(botId: String, routineId: String, paused: Boolean) {
+        if (routineId in mutableState.value.busyRoutineIds) return
+        mutableState.value = mutableState.value.copy(
+            busyRoutineIds = (mutableState.value.busyRoutineIds + routineId).toImmutableSet(),
+        )
+        viewModelScope.launch {
+            botOperations.toggleRoutinePaused(botId, routineId, paused)
+                .onSuccess { updated ->
+                    val nextList = mutableState.value.routines.map {
+                        if (it.routineId == routineId) {
+                            updated.copy(
+                                botName = updated.botName.ifBlank { it.botName },
+                                scheduleSummary = updated.scheduleSummary ?: it.scheduleSummary,
+                                deepDrill = updated.deepDrill || it.deepDrill,
+                            )
+                        } else {
+                            it
+                        }
+                    }.toImmutableList()
+                    mutableState.value = mutableState.value.copy(
+                        routines = nextList,
+                        busyRoutineIds = (mutableState.value.busyRoutineIds - routineId).toImmutableSet(),
+                    )
+                    effectChannel.trySend(if (paused) "스케줄을 일시 멈춤했습니다" else "스케줄을 다시 켰습니다")
+                    refresh()
+                }
+                .onFailure { err ->
+                    mutableState.value = mutableState.value.copy(
+                        busyRoutineIds = (mutableState.value.busyRoutineIds - routineId).toImmutableSet(),
+                    )
+                    effectChannel.trySend(err.message ?: "스케줄 상태를 변경하지 못했습니다")
+                }
+        }
+    }
+
+    fun deleteRoutine(botId: String, routineId: String) {
+        if (routineId in mutableState.value.busyRoutineIds) return
+        mutableState.value = mutableState.value.copy(
+            busyRoutineIds = (mutableState.value.busyRoutineIds + routineId).toImmutableSet(),
+        )
+        viewModelScope.launch {
+            botOperations.deleteRoutine(botId, routineId)
+                .onSuccess {
+                    mutableState.value = mutableState.value.copy(
+                        routines = mutableState.value.routines.filterNot { it.routineId == routineId }.toImmutableList(),
+                        busyRoutineIds = (mutableState.value.busyRoutineIds - routineId).toImmutableSet(),
+                    )
+                    effectChannel.trySend("스케줄을 삭제했습니다")
+                    refresh()
+                }
+                .onFailure { err ->
+                    mutableState.value = mutableState.value.copy(
+                        busyRoutineIds = (mutableState.value.busyRoutineIds - routineId).toImmutableSet(),
+                    )
+                    effectChannel.trySend(err.message ?: "스케줄을 삭제하지 못했습니다")
+                }
+        }
+    }
+
+    fun runRoutineNow(botId: String, routineId: String) {
+        if (routineId in mutableState.value.busyRoutineIds) return
+        mutableState.value = mutableState.value.copy(
+            busyRoutineIds = (mutableState.value.busyRoutineIds + routineId).toImmutableSet(),
+        )
+        viewModelScope.launch {
+            botOperations.runRoutineNow(botId, routineId)
+                .onSuccess {
+                    mutableState.value = mutableState.value.copy(
+                        busyRoutineIds = (mutableState.value.busyRoutineIds - routineId).toImmutableSet(),
+                    )
+                    effectChannel.trySend("스케줄을 지금 실행했습니다")
+                    refresh()
+                }
+                .onFailure { err ->
+                    mutableState.value = mutableState.value.copy(
+                        busyRoutineIds = (mutableState.value.busyRoutineIds - routineId).toImmutableSet(),
+                    )
+                    effectChannel.trySend(err.message ?: "스케줄을 지금 실행하지 못했습니다")
+                }
+        }
+    }
+}

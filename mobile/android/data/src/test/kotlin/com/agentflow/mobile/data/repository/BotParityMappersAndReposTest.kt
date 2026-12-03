@@ -9,7 +9,17 @@ import com.agentflow.mobile.core.network.dto.BotApprovalDto
 import com.agentflow.mobile.core.network.dto.BotCapabilityDto
 import com.agentflow.mobile.core.network.dto.BotDetailResponseDto
 import com.agentflow.mobile.core.network.dto.BotDto
+import com.agentflow.mobile.core.model.RoutineWriteSpec
 import com.agentflow.mobile.core.network.dto.BotRoutineDto
+import com.agentflow.mobile.core.network.dto.CreateBotRoutineRequestDto
+import com.agentflow.mobile.core.network.dto.CreateBotRoutineResponseDto
+import com.agentflow.mobile.core.network.dto.DeleteBotRoutineResponseDto
+import com.agentflow.mobile.core.network.dto.ParseScheduleRequestDto
+import com.agentflow.mobile.core.network.dto.ParseScheduleResponseDto
+import com.agentflow.mobile.core.network.dto.RunBotRoutineRequestDto
+import com.agentflow.mobile.core.network.dto.RunBotRoutineResponseDto
+import com.agentflow.mobile.core.network.dto.ScheduleCalendarResponseDto
+import com.agentflow.mobile.core.network.dto.ScheduleUpcomingDto
 import com.agentflow.mobile.core.network.dto.BotRoutineMetaDto
 import com.agentflow.mobile.core.network.dto.BotTemplateCategoryDto
 import com.agentflow.mobile.core.network.dto.BotTemplateListingDto
@@ -210,13 +220,14 @@ class BotParityMappersAndReposTest {
             }
 
             override suspend fun patchBotRoutine(botId: String, routineId: String, request: PatchBotRoutineRequestDto): Response<PatchBotRoutineResponseDto> {
-                lastRoutinePaused = request.paused
+                val isPaused = request.paused == true
+                lastRoutinePaused = isPaused
                 return Response.success(
                     PatchBotRoutineResponseDto(
                         routineId = routineId,
                         botId = botId,
-                        paused = request.paused,
-                        state = if (request.paused) "paused" else "enabled",
+                        paused = isPaused,
+                        state = if (isPaused) "paused" else "enabled",
                     ),
                 )
             }
@@ -343,26 +354,154 @@ class BotParityMappersAndReposTest {
                 botId: String,
                 routineId: String,
                 request: PatchBotRoutineRequestDto,
-            ): Response<PatchBotRoutineResponseDto> = Response.success(
-                PatchBotRoutineResponseDto(
-                    routine = BotRoutineDto(
-                        routineId = routineId,
-                        state = if (request.paused) "paused" else "enabled",
-                        paused = request.paused,
-                        watchDisabled = request.paused,
-                        meta = BotRoutineMetaDto(
-                            name = "매일 QA 점검",
-                            scheduleExpr = "0 9 * * *",
-                            scheduleKind = "cron",
+            ): Response<PatchBotRoutineResponseDto> {
+                val isPaused = request.paused == true
+                return Response.success(
+                    PatchBotRoutineResponseDto(
+                        routine = BotRoutineDto(
+                            routineId = routineId,
+                            state = if (isPaused) "paused" else "enabled",
+                            paused = isPaused,
+                            watchDisabled = isPaused,
+                            meta = BotRoutineMetaDto(
+                                name = "매일 QA 점검",
+                                scheduleExpr = "0 9 * * *",
+                                scheduleKind = "cron",
+                            ),
                         ),
                     ),
-                ),
-            )
+                )
+            }
         }
         val ops = BotOperationsRepositoryImpl(hostRepo, api)
         val toggled = ops.toggleRoutinePaused("bot-1", "bot-1:uuid-1", true).getOrThrow()
         assertEquals("매일 QA 점검", toggled.title)
         assertEquals("0 9 * * *", toggled.cron)
         assertTrue(toggled.paused)
+    }
+
+    @Test
+    fun scheduleCalendarParseCrudAndRunNowRoundTrip() = runTest {
+        val hostRepo = FakeHostRepository()
+        var createdDeepDrill = false
+        var deletedId: String? = null
+        val api = object : StubApiService() {
+            override suspend fun getScheduleCalendar(
+                tzOffsetMinutes: Int,
+                upcomingLimit: Int,
+            ): Response<ScheduleCalendarResponseDto> = Response.success(
+                ScheduleCalendarResponseDto(
+                    timezone = "Asia/Seoul",
+                    routines = listOf(
+                        BotRoutineDto(
+                            routineId = "bot-1:rt-deep",
+                            botId = "bot-1",
+                            botName = "기능 감시 봇",
+                            title = "업스트림 기능 비교",
+                            promptMd = "신규 기능 비교 및 반영 제안",
+                            scheduleMode = "daily",
+                            timeOfDay = "22:00",
+                            cron = "0 22 * * *",
+                            scheduleSummary = "매일 22:00",
+                            deepDrill = true,
+                            paused = false,
+                        ),
+                    ),
+                    upcoming = listOf(
+                        ScheduleUpcomingDto(
+                            routineId = "bot-1:rt-deep",
+                            botId = "bot-1",
+                            botName = "기능 감시 봇",
+                            title = "업스트림 기능 비교",
+                            scheduledAtMs = 1_796_400_000_000L,
+                            status = "upcoming",
+                            scheduleSummary = "매일 22:00",
+                        ),
+                    ),
+                ),
+            )
+
+            override suspend fun parseSchedule(
+                request: ParseScheduleRequestDto,
+            ): Response<ParseScheduleResponseDto> = Response.success(
+                ParseScheduleResponseDto(
+                    title = "업스트림 기능 비교 분석",
+                    promptMd = request.text,
+                    scheduleMode = "daily",
+                    timeOfDay = "22:00",
+                    cron = "0 22 * * *",
+                    timezone = "Asia/Seoul",
+                    deepDrill = true,
+                    scheduleSummary = "매일 22:00",
+                ),
+            )
+
+            override suspend fun createBotRoutine(
+                botId: String,
+                request: CreateBotRoutineRequestDto,
+            ): Response<CreateBotRoutineResponseDto> {
+                createdDeepDrill = request.deepDrill
+                return Response.success(
+                    CreateBotRoutineResponseDto(
+                        routineId = "$botId:rt-new",
+                        botId = botId,
+                        routine = BotRoutineDto(
+                            routineId = "$botId:rt-new",
+                            botId = botId,
+                            title = request.title,
+                            promptMd = request.promptMd,
+                            cron = request.cron,
+                            deepDrill = request.deepDrill,
+                            paused = request.paused,
+                        ),
+                    ),
+                )
+            }
+
+            override suspend fun deleteBotRoutine(
+                botId: String,
+                routineId: String,
+            ): Response<DeleteBotRoutineResponseDto> {
+                deletedId = routineId
+                return Response.success(DeleteBotRoutineResponseDto(ok = true, deleted = true))
+            }
+
+            override suspend fun runBotRoutine(
+                botId: String,
+                routineId: String,
+                request: RunBotRoutineRequestDto,
+            ): Response<RunBotRoutineResponseDto> = Response.success(
+                RunBotRoutineResponseDto(runId = "run-live-1", state = "RUNNING"),
+            )
+        }
+
+        val ops = BotOperationsRepositoryImpl(hostRepo, api)
+        val cal = ops.loadScheduleCalendar(540).getOrThrow()
+        assertEquals(1, cal.routines.size)
+        assertTrue(cal.routines.first().deepDrill)
+        assertEquals("기능 감시 봇", cal.routines.first().botName)
+        assertEquals(1, cal.upcoming.size)
+
+        val parsed = ops.parseNaturalLanguageSchedule("매일 밤 10시 딥드릴로 업스트림 기능 비교 분석", 540).getOrThrow()
+        assertTrue(parsed.deepDrill)
+        assertEquals("0 22 * * *", parsed.cron)
+
+        val created = ops.createRoutine(
+            "bot-1",
+            RoutineWriteSpec(
+                title = parsed.title,
+                promptMd = parsed.promptMd,
+                cron = parsed.cron,
+                deepDrill = true,
+            ),
+        ).getOrThrow()
+        assertTrue(createdDeepDrill)
+        assertTrue(created.deepDrill)
+
+        val runId = ops.runRoutineNow("bot-1", created.routineId).getOrThrow()
+        assertEquals("run-live-1", runId)
+
+        ops.deleteRoutine("bot-1", created.routineId).getOrThrow()
+        assertEquals(created.routineId, deletedId)
     }
 }

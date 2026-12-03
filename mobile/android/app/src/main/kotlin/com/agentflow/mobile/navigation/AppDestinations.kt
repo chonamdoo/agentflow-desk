@@ -85,6 +85,10 @@ sealed interface AppDestination : NavKey {
 
     @Immutable
     @Serializable
+    data object Schedules : AppDestination
+
+    @Immutable
+    @Serializable
     data object HealthStudio : AppDestination
 
     @Immutable

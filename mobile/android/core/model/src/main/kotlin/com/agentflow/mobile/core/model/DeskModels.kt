@@ -229,13 +229,20 @@ data class OutboundSendPreview(
 data class BotRoutineSummary(
     val routineId: String,
     val botId: String = "",
+    val botName: String = "",
     val title: String,
+    val promptMd: String? = null,
     val triggerKind: String = "schedule",
     val state: String = "enabled",
     val paused: Boolean = false,
     val cron: String? = null,
+    val timeOfDay: String? = null,
     val timezone: String? = null,
     val scheduleMode: String? = null,
+    val scheduleSummary: String? = null,
+    val daysOfWeek: ImmutableList<Int> = persistentListOf(),
+    val dayOfMonth: Int? = null,
+    val deepDrill: Boolean = false,
     val nextRunAtEpochMs: Long? = null,
     val lastTickAtEpochMs: Long? = null,
     val lastTickResult: String? = null,
@@ -257,6 +264,52 @@ data class BotRoutineSummary(
             else -> StatusTone.DONE
         }
 }
+
+@Immutable
+data class ScheduleUpcomingItem(
+    val routineId: String,
+    val botId: String,
+    val botName: String,
+    val title: String,
+    val scheduledAtEpochMs: Long,
+    val status: String,
+    val scheduleSummary: String,
+)
+
+@Immutable
+data class ScheduleCalendarSnapshot(
+    val timezone: String,
+    val routines: ImmutableList<BotRoutineSummary> = persistentListOf(),
+    val upcoming: ImmutableList<ScheduleUpcomingItem> = persistentListOf(),
+)
+
+@Immutable
+data class ParsedScheduleDraft(
+    val title: String,
+    val promptMd: String,
+    val scheduleMode: String,
+    val timeOfDay: String? = null,
+    val daysOfWeek: ImmutableList<Int> = persistentListOf(),
+    val dayOfMonth: Int? = null,
+    val cron: String? = null,
+    val timezone: String? = null,
+    val deepDrill: Boolean = false,
+    val scheduleSummary: String = "",
+)
+
+@Immutable
+data class RoutineWriteSpec(
+    val title: String,
+    val promptMd: String,
+    val scheduleMode: String = "daily",
+    val timeOfDay: String? = "09:00",
+    val daysOfWeek: List<Int>? = null,
+    val dayOfMonth: Int? = null,
+    val cron: String? = null,
+    val timezone: String = "Asia/Seoul",
+    val deepDrill: Boolean = false,
+    val paused: Boolean = false,
+)
 
 @Serializable
 enum class WorkflowRunStatus(
