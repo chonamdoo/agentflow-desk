@@ -131,6 +131,12 @@
         },
         "required": ["schema", "projectId", "observedAt", "sources", "derived"],
         "additionalProperties": false
+      },
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
       }
     },
     {
@@ -185,6 +191,12 @@
         },
         "required": ["schema", "projectId", "observedAt", "qa", "qaAllRequiredPass"],
         "additionalProperties": false
+      },
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
       }
     },
     {
@@ -245,6 +257,12 @@
         },
         "required": ["schema", "projectId", "observedAt", "work", "incompleteCount"],
         "additionalProperties": false
+      },
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
       }
     },
     {
@@ -309,6 +327,12 @@
           "inProgressRuns"
         ],
         "additionalProperties": false
+      },
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
       }
     }
   ],

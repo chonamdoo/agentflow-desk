@@ -565,6 +565,16 @@ async fn fixed_fixture_brief_and_individual_tools_match_schema_and_semantics() {
             .find(|t| t["name"].as_str() == Some(tool_name))
             .unwrap_or_else(|| panic!("missing tool {tool_name}"));
         assert_eq!(def["inputSchema"]["additionalProperties"], json!(false));
+        assert_eq!(
+            def["annotations"],
+            json!({
+                "readOnlyHint": true,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": false,
+            }),
+            "{tool_name} must expose standard read-only MCP annotations"
+        );
         let out_schema = def
             .get("outputSchema")
             .filter(|v| v.is_object())
