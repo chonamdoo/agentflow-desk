@@ -1,0 +1,6 @@
+kind = self_improvement_parity
+expect = masked
+--- input
+Use Bearer superSecretToken123456 and api_key=sk-1234567890abcdef123456 with password=myPassWord99 when testing auth
+--- output
+Use Bearer [REDACTED] and api_key=[REDACTED] with password=[REDACTED] when testing auth

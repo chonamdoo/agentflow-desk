@@ -1,0 +1,6 @@
+kind = api_key_prefix
+expect = masked
+--- input
+session cds_12345678 active
+--- output
+session [REDACTED] active

@@ -1,0 +1,6 @@
+kind = pem_block
+expect = masked
+--- input
+key: -----BEGIN PRIVATE KEY----- BODYDATA -----END PRIVATE KEY----- ok
+--- output
+key: [REDACTED] ok

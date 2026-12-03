@@ -1,0 +1,6 @@
+kind = api_key_prefix
+expect = clean
+--- input
+short AIza1234567 npm_1234567 pypi-123456 ok
+--- output
+short AIza1234567 npm_1234567 pypi-123456 ok

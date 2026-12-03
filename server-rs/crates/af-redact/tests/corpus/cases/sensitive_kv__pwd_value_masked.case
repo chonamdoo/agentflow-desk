@@ -1,0 +1,6 @@
+kind = sensitive_kv
+expect = masked
+--- input
+env pwd=mySecret99 and pwd=/home/dev/secret and oldpwd=/tmp/old
+--- output
+env pwd=[REDACTED] and pwd=[REDACTED] and oldpwd=[REDACTED]

@@ -1,0 +1,12 @@
+kind = pem_block
+expect = masked
+--- input
+first -----BEGIN ENCRYPTED PRIVATE KEY-----
+FAKE1
+-----END ENCRYPTED PRIVATE KEY-----
+second -----BEGIN OPENSSH PRIVATE KEY-----
+FAKE2
+-----END OPENSSH PRIVATE KEY----- end
+--- output
+first [REDACTED]
+second [REDACTED] end

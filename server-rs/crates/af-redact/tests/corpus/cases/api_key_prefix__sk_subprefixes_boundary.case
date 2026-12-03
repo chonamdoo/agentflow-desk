@@ -1,0 +1,6 @@
+kind = api_key_prefix
+expect = masked
+--- input
+a sk-ant-12345678 b sk-proj-1234567 c sk-live-1234567 d sk-test-1234567
+--- output
+a [REDACTED] b [REDACTED] c [REDACTED] d [REDACTED]

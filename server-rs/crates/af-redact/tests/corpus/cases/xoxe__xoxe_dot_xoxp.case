@@ -1,0 +1,6 @@
+kind = xoxe
+expect = masked
+--- input
+refresh xoxe.xoxp-1234567890-abcdef end
+--- output
+refresh [REDACTED] end

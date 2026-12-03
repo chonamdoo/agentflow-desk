@@ -1,0 +1,6 @@
+kind = debug_endpoint
+expect = masked
+--- input
+{"webSocketDebuggerUrl":"ws://127.0.0.1:9222/devtools/browser/abc12345"}
+--- output
+{"webSocketDebuggerUrl":"[REDACTED]"}

@@ -1,0 +1,14 @@
+kind = self_improvement_parity
+expect = masked
+--- input
+When calling Bearer topSecretToken999999
+Avoid api_key=sk-1234567890abcdef123456 in logs
+password=mySuperSecret123 leaked
+Once token=ghp_1234567890abcdef123456 is rotated
+af skill detach lx-test --token=secretValue99999
+--- output
+When calling Bearer [REDACTED]
+Avoid api_key=[REDACTED] in logs
+password=[REDACTED] leaked
+Once token=[REDACTED] is rotated
+af skill detach lx-test --token=[REDACTED]

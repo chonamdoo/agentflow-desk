@@ -1,0 +1,6 @@
+kind = api_key_prefix
+expect = masked
+--- input
+aws AKIAIOSFODNN7EXAMPLE and ASIAIOSFODNN7EXAMPLE done
+--- output
+aws [REDACTED] and [REDACTED] done

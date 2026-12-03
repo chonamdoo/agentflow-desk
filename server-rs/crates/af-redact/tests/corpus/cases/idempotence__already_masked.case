@@ -1,0 +1,6 @@
+kind = idempotence
+expect = clean
+--- input
+Use Bearer [REDACTED sha256:0123456789ab] and api_key=[REDACTED] and Authorization: [REDACTED]
+--- output
+Use Bearer [REDACTED sha256:0123456789ab] and api_key=[REDACTED] and Authorization: [REDACTED]

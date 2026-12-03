@@ -1,0 +1,6 @@
+kind = sensitive_kv
+expect = masked
+--- input
+env PWD=notAPathSecret OLDPWD=otherSecret
+--- output
+env PWD=[REDACTED] OLDPWD=[REDACTED]

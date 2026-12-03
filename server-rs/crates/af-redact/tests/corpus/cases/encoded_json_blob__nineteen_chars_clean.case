@@ -1,0 +1,6 @@
+kind = encoded_json_blob
+expect = clean
+--- input
+short eyJ0123456789abcdef ok
+--- output
+short eyJ0123456789abcdef ok

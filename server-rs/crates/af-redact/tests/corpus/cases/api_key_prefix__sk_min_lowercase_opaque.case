@@ -1,0 +1,6 @@
+kind = api_key_prefix
+expect = masked
+--- input
+opaque lowercase token sk-abcdefghijklmnop in logs
+--- output
+opaque lowercase token [REDACTED] in logs

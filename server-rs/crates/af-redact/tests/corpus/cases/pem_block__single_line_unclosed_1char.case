@@ -1,0 +1,6 @@
+kind = pem_block
+expect = masked
+--- input
+leaked -----BEGIN PRIVATE KEY----- A
+--- output
+leaked [REDACTED]

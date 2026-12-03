@@ -1,0 +1,6 @@
+kind = xoxe
+expect = masked
+--- input
+token xoxe-1234567890 end
+--- output
+token [REDACTED] end

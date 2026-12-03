@@ -1,0 +1,6 @@
+kind = api_key_prefix
+expect = masked
+--- input
+opaque numeric token sk-0123456789012345 in logs
+--- output
+opaque numeric token [REDACTED] in logs

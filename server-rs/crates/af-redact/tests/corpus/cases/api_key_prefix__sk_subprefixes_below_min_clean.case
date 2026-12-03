@@ -1,0 +1,6 @@
+kind = api_key_prefix
+expect = clean
+--- input
+a sk-ant-1234567 b sk-proj-123456 c sk-live-123456 d sk-test-123456
+--- output
+a sk-ant-1234567 b sk-proj-123456 c sk-live-123456 d sk-test-123456

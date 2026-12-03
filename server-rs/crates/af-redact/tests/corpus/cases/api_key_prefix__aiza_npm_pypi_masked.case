@@ -1,0 +1,6 @@
+kind = api_key_prefix
+expect = masked
+--- input
+keys AIza12345678 npm_12345678 pypi-1234567 ok
+--- output
+keys [REDACTED] [REDACTED] [REDACTED] ok

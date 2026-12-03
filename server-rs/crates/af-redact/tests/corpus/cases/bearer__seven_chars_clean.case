@@ -1,0 +1,6 @@
+kind = bearer
+expect = clean
+--- input
+The bearer abcdef1 is only seven chars
+--- output
+The bearer abcdef1 is only seven chars

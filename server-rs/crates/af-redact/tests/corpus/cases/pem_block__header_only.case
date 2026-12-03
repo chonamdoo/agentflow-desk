@@ -1,0 +1,6 @@
+kind = pem_block
+expect = masked
+--- input
+-----BEGIN PRIVATE KEY-----
+--- output
+[REDACTED]

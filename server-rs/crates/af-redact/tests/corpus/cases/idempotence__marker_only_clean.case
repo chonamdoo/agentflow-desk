@@ -1,0 +1,6 @@
+kind = idempotence
+expect = clean
+--- input
+[REDACTED]
+--- output
+[REDACTED]

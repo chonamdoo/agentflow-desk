@@ -1,0 +1,12 @@
+kind = netrc
+expect = masked
+--- input
+machine api.example.com
+  login alice
+  password fakeNetrcPass1
+  account acct01
+--- output
+machine api.example.com
+  login [REDACTED]
+  password [REDACTED]
+  account [REDACTED]

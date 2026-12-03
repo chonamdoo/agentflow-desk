@@ -1,0 +1,8 @@
+kind = pem_block
+expect = masked
+--- input
+Start prose -----BEGIN RSA PRIVATE KEY-----
+BODYLINE
+-----END RSA PRIVATE KEY----- end prose.
+--- output
+Start prose [REDACTED] end prose.

@@ -1,0 +1,1911 @@
+use std::borrow::Cow;
+use std::cmp::Reverse;
+
+use serde_json::Value;
+
+use crate::{
+    MAX_PERSISTENCE_INSPECT_BYTES, MAX_PERSISTENCE_JSON_DEPTH, MAX_REDACT_DEPTH, RedactedText,
+    SecretVerdict, ascii_contains_ignore_case, contains_assignment_hint,
+    contains_lone_surrogate_escape, find_authority_start_monotonic, find_prefixed_json_start,
+    has_decoded_assignment, is_authority_terminator, is_exact_redacted_marker,
+    is_pct_url_token_boundary, is_plain_query_boundary, is_remote_image_segment,
+    is_remote_image_token_boundary, is_sensitive_header_name, is_sensitive_query_param,
+    is_url_scheme_delimiter, looks_like_json_root_start, marker_len_at, percent_decode_bytes,
+    percent_decode_preserving_plus, redact_non_sensitive_value, redact_percent_encoded_url_token,
+    redact_remote_image_token_with_style, redact_subsegment, redacted_marker,
+    scan_plain_quoted_key, scan_plain_structured_value_end, scan_plain_value_end,
+    scan_query_end_preserving_markers, strip_whatwg_ascii_ws, strip_whatwg_ascii_ws_with_offsets,
+    trim_json_both, trim_json_prefix,
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MarkerStyle {
+    Static,
+    Sha256,
+}
+
+impl MarkerStyle {
+    pub fn format(self, raw: &str) -> String {
+        match self {
+            Self::Static => "[REDACTED]".to_string(),
+            Self::Sha256 => redacted_marker(raw),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SecretKind {
+    PemBlock,
+    NetrcCredential,
+    ApiKeyPrefix,
+    Jwt,
+    EncodedJsonBlob,
+    BearerToken,
+    SensitiveKeyValue,
+    UrlUserinfo,
+    QuerySecret,
+    RemoteImagePath,
+    DebugEndpoint,
+}
+
+impl SecretKind {
+    pub fn reason(self) -> &'static str {
+        match self {
+            Self::PemBlock => "private_key_material",
+            Self::NetrcCredential => "netrc_credential",
+            Self::ApiKeyPrefix => "api_token_prefix",
+            Self::Jwt => "jwt_token",
+            Self::EncodedJsonBlob => "encoded_json_blob",
+            Self::BearerToken => "bearer_token",
+            Self::SensitiveKeyValue => "sensitive_key_value",
+            Self::UrlUserinfo => "url_userinfo",
+            Self::QuerySecret => "sensitive_query_param",
+            Self::RemoteImagePath => "remote_image_grant",
+            Self::DebugEndpoint => "debug_endpoint",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SecretSpan {
+    pub start: usize,
+    pub end: usize,
+    pub kind: SecretKind,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpanScan {
+    pub spans: Vec<SecretSpan>,
+    pub fail_closed: bool,
+}
+
+pub(crate) fn is_zero_width_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{200B}' | '\u{200C}' | '\u{200D}' | '\u{2060}' | '\u{FEFF}'
+    )
+}
+
+pub(crate) fn is_secret_whitespace(ch: char) -> bool {
+    ch.is_whitespace() || is_zero_width_char(ch)
+}
+
+fn is_line_break_char(ch: char) -> bool {
+    matches!(ch, '\n' | '\r' | '\u{0085}' | '\u{2028}' | '\u{2029}')
+}
+
+fn is_horizontal_secret_ws(ch: char) -> bool {
+    is_secret_whitespace(ch) && !is_line_break_char(ch)
+}
+
+pub(crate) fn fold_whitespace(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut prev_space = false;
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if is_line_break_char(ch) {
+            if ch == '\r' && chars.peek() == Some(&'\n') {
+                chars.next();
+            }
+            out.push('\n');
+            prev_space = false;
+        } else if is_secret_whitespace(ch) {
+            if !prev_space {
+                out.push(' ');
+                prev_space = true;
+            }
+        } else {
+            out.push(ch);
+            prev_space = false;
+        }
+    }
+    out
+}
+
+pub(crate) fn is_token_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')
+}
+
+fn is_prefix_run_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-')
+}
+
+fn is_jwt_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')
+}
+
+pub(crate) fn is_token_boundary_before(bytes: &[u8], idx: usize) -> bool {
+    idx == 0 || !is_token_char(bytes[idx - 1])
+}
+
+fn count_following_bytes(bytes: &[u8], start: usize, pred: fn(u8) -> bool) -> usize {
+    let mut count = 0usize;
+    while start + count < bytes.len() && pred(bytes[start + count]) {
+        count += 1;
+    }
+    count
+}
+
+fn prefix_run_len(bytes: &[u8], start: usize) -> usize {
+    let mut len = count_following_bytes(bytes, start, is_prefix_run_byte);
+    while len > 0 && bytes[start + len - 1] == b'.' {
+        len -= 1;
+    }
+    len
+}
+
+fn is_token_count_or_budget_key(lower: &str) -> bool {
+    matches!(
+        lower,
+        "input_tokens"
+            | "inputtokens"
+            | "output_tokens"
+            | "outputtokens"
+            | "cache_read_tokens"
+            | "cachereadtokens"
+            | "cache_write_tokens"
+            | "cachewritetokens"
+            | "reasoning_tokens"
+            | "reasoningtokens"
+            | "total_tokens"
+            | "totaltokens"
+            | "max_tokens"
+            | "maxtokens"
+            | "token_budget"
+            | "tokenbudget"
+            | "token_cap"
+            | "tokencap"
+            | "memory_token_cap"
+            | "memorytokencap"
+            | "token_count"
+            | "tokencount"
+            | "tokenizer"
+            | "estimated_tokens"
+            | "estimatedtokens"
+            | "tokens_used"
+            | "tokensused"
+    )
+}
+
+pub(crate) fn is_debug_endpoint_key(key: &str) -> bool {
+    let norm = key.trim().to_ascii_lowercase().replace('-', "_");
+    matches!(
+        norm.as_str(),
+        "websocketdebuggerurl" | "websocket_debugger_url"
+    )
+}
+
+pub fn is_sensitive_key(key: &str) -> bool {
+    let trimmed = key.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if is_sensitive_header_name(&lower) {
+        return true;
+    }
+    if is_token_count_or_budget_key(&lower) {
+        return false;
+    }
+    if lower.starts_with("has_") || lower.starts_with("is_") || lower.ends_with("_enabled") {
+        return false;
+    }
+    let norm = lower.replace('-', "_");
+    if matches!(
+        norm.as_str(),
+        "apikey"
+            | "api_key"
+            | "accesskey"
+            | "access_key"
+            | "privatekey"
+            | "private_key"
+            | "secretkey"
+            | "secret_key"
+            | "signingkey"
+            | "signing_key"
+            | "authkey"
+            | "auth_key"
+            | "clientkey"
+            | "client_key"
+            | "masterkey"
+            | "master_key"
+            | "sessionkey"
+            | "session_key"
+            | "encryptionkey"
+            | "encryption_key"
+            | "sshkey"
+            | "ssh_key"
+            | "tlskey"
+            | "tls_key"
+            | "webhookkey"
+            | "webhook_key"
+            | "licensekey"
+            | "license_key"
+            | "authcode"
+            | "auth_code"
+            | "devicecode"
+            | "device_code"
+            | "passcode"
+            | "verifycode"
+            | "verify_code"
+            | "vault_ref"
+            | "vaultref"
+            | "passphrase"
+            | "credential"
+            | "credentials"
+            | "pwd"
+            | "oldpwd"
+            | "bearer"
+            | "websocketdebuggerurl"
+            | "websocket_debugger_url"
+    ) {
+        return true;
+    }
+    norm.contains("token")
+        || norm.contains("secret")
+        || norm.contains("password")
+        || norm.contains("passwd")
+        || norm.contains("private_key")
+        || norm.contains("privatekey")
+        || norm.contains("authorization")
+        || norm.contains("cookie")
+        || norm.contains("credential")
+        || norm.contains("ticket")
+        || norm.ends_with("_api_key")
+        || norm.ends_with("apikey")
+        || norm.ends_with("_access_key")
+        || norm.ends_with("_secret_key")
+        || norm.ends_with("_signing_key")
+        || norm.ends_with("_auth_key")
+        || norm.ends_with("_pwd")
+        || norm.ends_with("_bearer")
+}
+
+pub fn is_sensitive_key_value(key: &str, value: &str) -> bool {
+    let trimmed_key = key.trim();
+    if matches!(trimmed_key, "PWD" | "OLDPWD") && value.starts_with('/') {
+        return false;
+    }
+    let clean_key = trimmed_key.trim_start_matches('-');
+    is_sensitive_key(clean_key)
+}
+
+fn is_valid_pem_label(label: &str) -> bool {
+    !label.is_empty()
+        && label
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b' ' | b'-' | b'_'))
+        && label.to_ascii_uppercase().contains("PRIVATE KEY")
+}
+
+fn find_pem_header_end(text: &str, label_start: usize) -> Option<usize> {
+    let limit = text.len().min(label_start + 128);
+    let window = &text[label_start..limit];
+    let line_len = window.find(['\r', '\n']).unwrap_or(window.len());
+    let line = &window[..line_len];
+    let dash_pos = line.find("-----")?;
+    let label = &line[..dash_pos];
+    if !is_valid_pem_label(label) {
+        return None;
+    }
+    Some(label_start + dash_pos + 5)
+}
+
+fn scan_pem_spans(text: &str, spans: &mut Vec<SecretSpan>) {
+    if !text.contains("-----BEGIN ") {
+        return;
+    }
+    let mut pos = 0usize;
+    while let Some(rel) = text[pos..].find("-----BEGIN ") {
+        let start = pos + rel;
+        let Some(header_end) = find_pem_header_end(text, start + 11) else {
+            pos = start + 11;
+            continue;
+        };
+        let mut search = header_end;
+        let mut closed_end = None;
+        while let Some(end_rel) = text[search..].find("-----END ") {
+            let end_start = search + end_rel;
+            if let Some(footer_end) = find_pem_header_end(text, end_start + 9) {
+                closed_end = Some(footer_end);
+                break;
+            }
+            search = end_start + 9;
+        }
+        if let Some(end) = closed_end {
+            spans.push(SecretSpan {
+                start,
+                end,
+                kind: SecretKind::PemBlock,
+            });
+            pos = end;
+        } else {
+            spans.push(SecretSpan {
+                start,
+                end: text.len(),
+                kind: SecretKind::PemBlock,
+            });
+            return;
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NetrcState {
+    Idle,
+    ExpectMachineHost,
+    InEntry,
+    ExpectSecret,
+    ExpectMacdefName,
+}
+
+fn skip_macdef_body(text: &str, from: usize) -> usize {
+    let bytes = text.as_bytes();
+    let mut i = from;
+    while i < bytes.len() && bytes[i] != b'\n' {
+        i += 1;
+    }
+    if i >= bytes.len() {
+        return bytes.len();
+    }
+    i += 1;
+    while i < bytes.len() {
+        let line_start = i;
+        while i < bytes.len() && bytes[i] != b'\n' {
+            i += 1;
+        }
+        let line = &text[line_start..i];
+        let next = if i < bytes.len() { i + 1 } else { i };
+        if line.trim_end_matches('\r').is_empty() {
+            return next;
+        }
+        i = next;
+    }
+    bytes.len()
+}
+
+fn scan_netrc_spans(text: &str, spans: &mut Vec<SecretSpan>) {
+    if !text.contains("machine") && !text.contains("default") {
+        return;
+    }
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    let mut at_line_start = true;
+    let mut state = NetrcState::Idle;
+
+    while i < bytes.len() {
+        let Some(ch) = text[i..].chars().next() else {
+            break;
+        };
+        if ch.is_whitespace() {
+            if is_line_break_char(ch) {
+                at_line_start = true;
+            }
+            i += ch.len_utf8();
+            continue;
+        }
+        if at_line_start && ch == '#' {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        at_line_start = false;
+
+        let (tok_start, tok_end, is_marker) = if let Some(mlen) = marker_len_at(text, i) {
+            (i, i + mlen, true)
+        } else {
+            let start = i;
+            let mut end = i;
+            while end < bytes.len() {
+                let Some(c) = text[end..].chars().next() else {
+                    break;
+                };
+                if c.is_whitespace() {
+                    break;
+                }
+                end += c.len_utf8();
+            }
+            (start, end, false)
+        };
+        i = tok_end;
+        let tok = &text[tok_start..tok_end];
+
+        match state {
+            NetrcState::Idle => match tok {
+                "machine" => state = NetrcState::ExpectMachineHost,
+                "default" => state = NetrcState::InEntry,
+                _ => {}
+            },
+            NetrcState::ExpectMachineHost => {
+                state = NetrcState::InEntry;
+            }
+            NetrcState::InEntry => match tok {
+                "machine" => state = NetrcState::ExpectMachineHost,
+                "default" => state = NetrcState::InEntry,
+                "login" | "password" | "account" => state = NetrcState::ExpectSecret,
+                "macdef" => state = NetrcState::ExpectMacdefName,
+                _ => state = NetrcState::Idle,
+            },
+            NetrcState::ExpectSecret => {
+                if !is_marker && tok_start < tok_end {
+                    spans.push(SecretSpan {
+                        start: tok_start,
+                        end: tok_end,
+                        kind: SecretKind::NetrcCredential,
+                    });
+                }
+                state = NetrcState::InEntry;
+            }
+            NetrcState::ExpectMacdefName => {
+                i = skip_macdef_body(text, i);
+                at_line_start = true;
+                state = NetrcState::InEntry;
+            }
+        }
+    }
+}
+
+fn scan_prefix_and_jwt_spans(text: &str, spans: &mut Vec<SecretSpan>) {
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if let Some(mlen) = marker_len_at(text, i) {
+            i += mlen;
+            continue;
+        }
+        let b = bytes[i];
+        if matches!(b, b'c' | b'C')
+            && bytes.len() - i >= 14
+            && bytes[i..i + 14].eq_ignore_ascii_case(b"codeden_token_")
+        {
+            let run = prefix_run_len(bytes, i);
+            spans.push(SecretSpan {
+                start: i,
+                end: i + run,
+                kind: SecretKind::ApiKeyPrefix,
+            });
+            i += run;
+            continue;
+        }
+        if !is_token_boundary_before(bytes, i) {
+            i += 1;
+            continue;
+        }
+        let rest = &bytes[i..];
+        match b {
+            b'c' => {
+                if rest.starts_with(b"cds_") {
+                    let run = prefix_run_len(bytes, i);
+                    if run >= 4 + 8 {
+                        spans.push(SecretSpan {
+                            start: i,
+                            end: i + run,
+                            kind: SecretKind::ApiKeyPrefix,
+                        });
+                        i += run;
+                        continue;
+                    }
+                }
+            }
+            b's' => {
+                if rest.starts_with(b"sk-ant-")
+                    || rest.starts_with(b"sk-proj-")
+                    || rest.starts_with(b"sk-live-")
+                    || rest.starts_with(b"sk-test-")
+                {
+                    let run = prefix_run_len(bytes, i);
+                    if run >= 3 + 12 {
+                        spans.push(SecretSpan {
+                            start: i,
+                            end: i + run,
+                            kind: SecretKind::ApiKeyPrefix,
+                        });
+                        i += run;
+                        continue;
+                    }
+                } else if rest.starts_with(b"sk-") {
+                    let run = prefix_run_len(bytes, i);
+                    if run >= 3 + 16 {
+                        spans.push(SecretSpan {
+                            start: i,
+                            end: i + run,
+                            kind: SecretKind::ApiKeyPrefix,
+                        });
+                        i += run;
+                        continue;
+                    }
+                }
+            }
+            b'g' => {
+                let mut matched = false;
+                for prefix in [
+                    b"ghp_".as_slice(),
+                    b"gho_".as_slice(),
+                    b"ghu_".as_slice(),
+                    b"ghs_".as_slice(),
+                    b"ghr_".as_slice(),
+                ] {
+                    if rest.starts_with(prefix)
+                        && count_following_bytes(bytes, i + prefix.len(), |c| {
+                            c.is_ascii_alphanumeric() || c == b'_'
+                        }) >= 16
+                    {
+                        let run = prefix_run_len(bytes, i);
+                        spans.push(SecretSpan {
+                            start: i,
+                            end: i + run,
+                            kind: SecretKind::ApiKeyPrefix,
+                        });
+                        i += run;
+                        matched = true;
+                        break;
+                    }
+                }
+                if matched {
+                    continue;
+                }
+                if rest.starts_with(b"github_pat_")
+                    && count_following_bytes(bytes, i + 11, |c| {
+                        c.is_ascii_alphanumeric() || c == b'_'
+                    }) >= 16
+                {
+                    let run = prefix_run_len(bytes, i);
+                    spans.push(SecretSpan {
+                        start: i,
+                        end: i + run,
+                        kind: SecretKind::ApiKeyPrefix,
+                    });
+                    i += run;
+                    continue;
+                }
+                if rest.starts_with(b"glpat-")
+                    && count_following_bytes(bytes, i + 6, is_token_char) >= 16
+                {
+                    let run = prefix_run_len(bytes, i);
+                    spans.push(SecretSpan {
+                        start: i,
+                        end: i + run,
+                        kind: SecretKind::ApiKeyPrefix,
+                    });
+                    i += run;
+                    continue;
+                }
+            }
+            b'x' => {
+                let mut matched = false;
+                for prefix in [
+                    b"xoxe.xoxb-".as_slice(),
+                    b"xoxe.xoxp-".as_slice(),
+                    b"xoxe.xoxa-".as_slice(),
+                    b"xoxe.xoxr-".as_slice(),
+                    b"xoxe.xoxe-".as_slice(),
+                ] {
+                    if rest.starts_with(prefix) {
+                        let run = prefix_run_len(bytes, i);
+                        if run >= prefix.len() + 10 {
+                            spans.push(SecretSpan {
+                                start: i,
+                                end: i + run,
+                                kind: SecretKind::ApiKeyPrefix,
+                            });
+                            i += run;
+                            matched = true;
+                            break;
+                        }
+                    }
+                }
+                if matched {
+                    continue;
+                }
+                for prefix in [
+                    b"xoxb-".as_slice(),
+                    b"xoxp-".as_slice(),
+                    b"xoxa-".as_slice(),
+                    b"xoxr-".as_slice(),
+                    b"xoxe-".as_slice(),
+                ] {
+                    if rest.starts_with(prefix) {
+                        let run = prefix_run_len(bytes, i);
+                        if run >= prefix.len() + 10 {
+                            spans.push(SecretSpan {
+                                start: i,
+                                end: i + run,
+                                kind: SecretKind::ApiKeyPrefix,
+                            });
+                            i += run;
+                            matched = true;
+                            break;
+                        }
+                    }
+                }
+                if matched {
+                    continue;
+                }
+            }
+            b'A' | b'a' => {
+                if (rest.starts_with(b"AKIA") || rest.starts_with(b"ASIA"))
+                    && rest.len() >= 20
+                    && rest[4..20]
+                        .iter()
+                        .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
+                    && !rest.get(20).is_some_and(|&c| is_token_char(c))
+                {
+                    spans.push(SecretSpan {
+                        start: i,
+                        end: i + 20,
+                        kind: SecretKind::ApiKeyPrefix,
+                    });
+                    i += 20;
+                    continue;
+                }
+                if rest.len() >= 4 && rest[..4].eq_ignore_ascii_case(b"aiza") {
+                    let run = prefix_run_len(bytes, i);
+                    if run >= 12 {
+                        spans.push(SecretSpan {
+                            start: i,
+                            end: i + run,
+                            kind: SecretKind::ApiKeyPrefix,
+                        });
+                        i += run;
+                        continue;
+                    }
+                }
+            }
+            b'n' | b'N' => {
+                if rest.len() >= 4 && rest[..4].eq_ignore_ascii_case(b"npm_") {
+                    let run = prefix_run_len(bytes, i);
+                    if run >= 12 {
+                        spans.push(SecretSpan {
+                            start: i,
+                            end: i + run,
+                            kind: SecretKind::ApiKeyPrefix,
+                        });
+                        i += run;
+                        continue;
+                    }
+                }
+            }
+            b'p' | b'P' => {
+                if rest.len() >= 5 && rest[..5].eq_ignore_ascii_case(b"pypi-") {
+                    let run = prefix_run_len(bytes, i);
+                    if run >= 12 {
+                        spans.push(SecretSpan {
+                            start: i,
+                            end: i + run,
+                            kind: SecretKind::ApiKeyPrefix,
+                        });
+                        i += run;
+                        continue;
+                    }
+                }
+            }
+            b'e' => {
+                if rest.starts_with(b"eyJ") {
+                    let p1 = count_following_bytes(bytes, i, is_jwt_char);
+                    if p1 >= 10 && bytes.get(i + p1) == Some(&b'.') {
+                        let s2 = i + p1 + 1;
+                        if bytes[s2..].starts_with(b"eyJ") {
+                            let p2 = count_following_bytes(bytes, s2, is_jwt_char);
+                            if p2 >= 10 && bytes.get(s2 + p2) == Some(&b'.') {
+                                let s3 = s2 + p2 + 1;
+                                let p3 = count_following_bytes(bytes, s3, is_jwt_char);
+                                if p3 >= 10 {
+                                    spans.push(SecretSpan {
+                                        start: i,
+                                        end: s3 + p3,
+                                        kind: SecretKind::Jwt,
+                                    });
+                                    i = s3 + p3;
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                    let mut run = count_following_bytes(bytes, i, |c| {
+                        is_jwt_char(c) || matches!(c, b'.' | b'=')
+                    });
+                    while run > 0 && bytes[i + run - 1] == b'.' {
+                        run -= 1;
+                    }
+                    if run >= 20 {
+                        spans.push(SecretSpan {
+                            start: i,
+                            end: i + run,
+                            kind: SecretKind::EncodedJsonBlob,
+                        });
+                        i += run;
+                        continue;
+                    }
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+}
+
+fn scan_bearer_spans(text: &str, spans: &mut Vec<SecretSpan>) {
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if let Some(mlen) = marker_len_at(text, i) {
+            i += mlen;
+            continue;
+        }
+        if matches!(bytes[i], b'b' | b'B')
+            && bytes.len() - i > 6
+            && is_token_boundary_before(bytes, i)
+            && bytes[i..i + 6].eq_ignore_ascii_case(b"bearer")
+        {
+            let mut k = i + 6;
+            while k < bytes.len() {
+                let Some(ch) = text[k..].chars().next() else {
+                    break;
+                };
+                if is_secret_whitespace(ch) {
+                    k += ch.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            if k > i + 6 && k < bytes.len() {
+                if let Some(mlen) = marker_len_at(text, k) {
+                    i = k + mlen;
+                    continue;
+                }
+                let mut end = k;
+                while end < bytes.len() {
+                    let Some(ch) = text[end..].chars().next() else {
+                        break;
+                    };
+                    if is_secret_whitespace(ch)
+                        || ch.is_control()
+                        || matches!(
+                            ch,
+                            '"' | '\'' | '\\' | ',' | ';' | ')' | ']' | '}' | '<' | '>' | '`'
+                        )
+                    {
+                        break;
+                    }
+                    end += ch.len_utf8();
+                }
+                if text[k..end].chars().count() >= 8 {
+                    spans.push(SecretSpan {
+                        start: k,
+                        end,
+                        kind: SecretKind::BearerToken,
+                    });
+                    i = end;
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+}
+
+fn scan_debug_endpoint_spans(text: &str, spans: &mut Vec<SecretSpan>) {
+    if !ascii_contains_ignore_case(text, "/devtools/") {
+        return;
+    }
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if let Some(mlen) = marker_len_at(text, i) {
+            i += mlen;
+            continue;
+        }
+        let scheme_len = if bytes.len() - i >= 6 && bytes[i..i + 6].eq_ignore_ascii_case(b"wss://")
+        {
+            Some(6)
+        } else if bytes.len() - i >= 5 && bytes[i..i + 5].eq_ignore_ascii_case(b"ws://") {
+            Some(5)
+        } else {
+            None
+        };
+        let valid_before = i == 0
+            || text[..i]
+                .chars()
+                .next_back()
+                .is_none_or(is_url_scheme_delimiter);
+        if let Some(slen) = scheme_len
+            && valid_before
+        {
+            let mut url_end = i + slen;
+            let mut in_ipv6_host = bytes.get(url_end) == Some(&b'[');
+            while url_end < bytes.len() {
+                if let Some(mlen) = marker_len_at(text, url_end) {
+                    url_end += mlen;
+                    continue;
+                }
+                let Some(ch) = text[url_end..].chars().next() else {
+                    break;
+                };
+                if in_ipv6_host && ch == ']' {
+                    in_ipv6_host = false;
+                    url_end += 1;
+                    continue;
+                }
+                if ch == '/' {
+                    in_ipv6_host = false;
+                }
+                if ch.is_whitespace()
+                    || ch.is_control()
+                    || matches!(
+                        ch,
+                        '"' | '\'' | ',' | ';' | ')' | ']' | '}' | '<' | '>' | '`' | '\\'
+                    )
+                {
+                    break;
+                }
+                url_end += ch.len_utf8();
+            }
+            let after_scheme = &text[i + slen..url_end];
+            if let Some(path_rel) = after_scheme.find('/') {
+                let path_start = i + slen + path_rel;
+                let path_end = text[path_start..url_end]
+                    .find(['?', '#'])
+                    .map_or(url_end, |q| path_start + q);
+                let path = &text[path_start..path_end];
+                let path_lower = path.to_ascii_lowercase();
+                for needle in ["/devtools/browser/", "/devtools/page/", "/devtools/worker/"] {
+                    if let Some(rel) = path_lower.find(needle) {
+                        let id_start = path_start + rel + needle.len();
+                        if id_start < path_end && marker_len_at(text, id_start).is_none() {
+                            let id_end = text[id_start..path_end]
+                                .find('/')
+                                .map_or(path_end, |s| id_start + s);
+                            if id_end > id_start {
+                                spans.push(SecretSpan {
+                                    start: id_start,
+                                    end: id_end,
+                                    kind: SecretKind::DebugEndpoint,
+                                });
+                            }
+                        }
+                        break;
+                    }
+                }
+            }
+            i = url_end;
+            continue;
+        }
+        i += 1;
+    }
+}
+
+fn is_non_secret_literal(val: &str) -> bool {
+    val.is_empty()
+        || val == "[REDACTED]"
+        || is_exact_redacted_marker(val)
+        || val.eq_ignore_ascii_case("null")
+        || val.eq_ignore_ascii_case("none")
+}
+
+fn scan_quoted_kv_spans(text: &str, spans: &mut Vec<SecretSpan>) {
+    if !text.contains('"') || !text.contains(':') {
+        return;
+    }
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if let Some(mlen) = marker_len_at(text, i) {
+            i += mlen;
+            continue;
+        }
+        let is_escaped_quote = bytes[i] == b'\\' && bytes.get(i + 1) == Some(&b'"');
+        let is_plain_quote = bytes[i] == b'"';
+        if (is_escaped_quote || is_plain_quote)
+            && let Some((after_key, key_decoded)) = scan_plain_quoted_key(text, i, is_escaped_quote)
+        {
+            let mut colon = after_key;
+            while colon < bytes.len() && bytes[colon].is_ascii_whitespace() {
+                colon += 1;
+            }
+            if bytes.get(colon) == Some(&b':') && is_sensitive_key(&key_decoded) {
+                let mut val_start = colon + 1;
+                while val_start < bytes.len() && bytes[val_start].is_ascii_whitespace() {
+                    val_start += 1;
+                }
+                let val_end = scan_plain_value_end(text, val_start, is_escaped_quote);
+                if val_end > val_start {
+                    let raw_slice = &text[val_start..val_end];
+                    let (inner_start, inner_end, is_quoted) = if raw_slice.starts_with("\\\"")
+                        && raw_slice.ends_with("\\\"")
+                        && raw_slice.len() >= 4
+                    {
+                        (val_start + 2, val_end - 2, true)
+                    } else if raw_slice.starts_with('"')
+                        && raw_slice.ends_with('"')
+                        && raw_slice.len() >= 2
+                    {
+                        (val_start + 1, val_end - 1, true)
+                    } else {
+                        (val_start, val_end, false)
+                    };
+                    let val_text = text[inner_start..inner_end].trim();
+                    let skip_bool = !is_quoted
+                        && (val_text.eq_ignore_ascii_case("true")
+                            || val_text.eq_ignore_ascii_case("false"));
+                    if !skip_bool
+                        && !is_non_secret_literal(val_text)
+                        && is_sensitive_key_value(&key_decoded, val_text)
+                    {
+                        let kind = if is_debug_endpoint_key(&key_decoded) {
+                            SecretKind::DebugEndpoint
+                        } else {
+                            SecretKind::SensitiveKeyValue
+                        };
+                        spans.push(SecretSpan {
+                            start: inner_start,
+                            end: inner_end,
+                            kind,
+                        });
+                    }
+                    i = val_end;
+                    continue;
+                }
+            }
+        }
+        let Some(ch) = text[i..].chars().next() else {
+            break;
+        };
+        i += ch.len_utf8();
+    }
+}
+
+fn scan_unquoted_eq_kv_spans(text: &str, spans: &mut Vec<SecretSpan>) {
+    if !text.contains('=') {
+        return;
+    }
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if let Some(mlen) = marker_len_at(text, i) {
+            i += mlen;
+            continue;
+        }
+        if bytes[i] == b'=' {
+            let mut k_end = i;
+            while k_end > 0 && matches!(bytes[k_end - 1], b' ' | b'\t') {
+                k_end -= 1;
+            }
+            let mut k_start = k_end;
+            while k_start > 0 {
+                let b = bytes[k_start - 1];
+                if b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.') {
+                    k_start -= 1;
+                } else {
+                    break;
+                }
+            }
+            if k_start < k_end {
+                let raw_key = &text[k_start..k_end];
+                let clean_key = raw_key.trim_start_matches('-');
+                if is_sensitive_key(clean_key) {
+                    let mut v_start = i + 1;
+                    while v_start < bytes.len() && matches!(bytes[v_start], b' ' | b'\t') {
+                        v_start += 1;
+                    }
+                    if v_start < bytes.len() {
+                        let first = bytes[v_start];
+                        let (inner_start, inner_end) = if matches!(first, b'"' | b'\'') {
+                            let mut q = v_start + 1;
+                            let mut closed = None;
+                            while q < bytes.len() && !matches!(bytes[q], b'\r' | b'\n') {
+                                if bytes[q] == b'\\' && q + 1 < bytes.len() {
+                                    q += 2;
+                                    continue;
+                                }
+                                if bytes[q] == first {
+                                    closed = Some(q);
+                                    break;
+                                }
+                                q += 1;
+                            }
+                            (v_start + 1, closed.unwrap_or(q))
+                        } else if let Some(mlen) = marker_len_at(text, v_start) {
+                            i = v_start + mlen;
+                            continue;
+                        } else {
+                            let mut end = v_start;
+                            while end < bytes.len() {
+                                let Some(ch) = text[end..].chars().next() else {
+                                    break;
+                                };
+                                if ch.is_whitespace()
+                                    || ch.is_control()
+                                    || matches!(
+                                        ch,
+                                        '&' | ';' | ',' | ')' | ']' | '}' | '>' | '"' | '\'' | '`'
+                                    )
+                                {
+                                    break;
+                                }
+                                end += ch.len_utf8();
+                            }
+                            (v_start, end)
+                        };
+                        let val = &text[inner_start..inner_end];
+                        if !is_non_secret_literal(val) && is_sensitive_key_value(raw_key, val) {
+                            let kind = if is_debug_endpoint_key(clean_key) {
+                                SecretKind::DebugEndpoint
+                            } else {
+                                SecretKind::SensitiveKeyValue
+                            };
+                            spans.push(SecretSpan {
+                                start: inner_start,
+                                end: inner_end,
+                                kind,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+}
+
+fn scan_unquoted_colon_kv_spans(text: &str, spans: &mut Vec<SecretSpan>) {
+    if !text.contains(':') {
+        return;
+    }
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if let Some(mlen) = marker_len_at(text, i) {
+            i += mlen;
+            continue;
+        }
+        if bytes[i] == b':' {
+            let mut k_end = i;
+            while k_end > 0 && matches!(bytes[k_end - 1], b' ' | b'\t') {
+                k_end -= 1;
+            }
+            let mut k_start = k_end;
+            while k_start > 0 {
+                let b = bytes[k_start - 1];
+                if b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.') {
+                    k_start -= 1;
+                } else {
+                    break;
+                }
+            }
+            let valid_before = k_start == 0
+                || bytes[k_start - 1].is_ascii_whitespace()
+                || matches!(bytes[k_start - 1], b',' | b';' | b'{' | b'[' | b'(');
+            if k_start < k_end && valid_before {
+                let key = &text[k_start..k_end];
+                let mut v_start = i + 1;
+                while v_start < bytes.len() {
+                    let Some(ch) = text[v_start..].chars().next() else {
+                        break;
+                    };
+                    if is_horizontal_secret_ws(ch) {
+                        v_start += ch.len_utf8();
+                    } else {
+                        break;
+                    }
+                }
+                let mut line_end = v_start;
+                while line_end < bytes.len() && !matches!(bytes[line_end], b'\r' | b'\n') {
+                    line_end += 1;
+                }
+                let rest = text[v_start..line_end].trim_end();
+                if !is_non_secret_literal(rest) {
+                    if is_sensitive_header_name(key) {
+                        let span_end = if rest.starts_with(['{', '[']) {
+                            scan_plain_structured_value_end(text, v_start, false)
+                        } else {
+                            v_start + rest.len()
+                        };
+                        spans.push(SecretSpan {
+                            start: v_start,
+                            end: span_end,
+                            kind: SecretKind::SensitiveKeyValue,
+                        });
+                    } else if is_sensitive_key(key) {
+                        let kind = if is_debug_endpoint_key(key) {
+                            SecretKind::DebugEndpoint
+                        } else {
+                            SecretKind::SensitiveKeyValue
+                        };
+                        if matches!(rest.as_bytes().first(), Some(b'"' | b'\'')) {
+                            let quote = rest.as_bytes()[0];
+                            let mut q = v_start + 1;
+                            let mut closed = None;
+                            while q < line_end {
+                                if bytes[q] == b'\\' && q + 1 < line_end {
+                                    q += 2;
+                                    continue;
+                                }
+                                if bytes[q] == quote {
+                                    closed = Some(q);
+                                    break;
+                                }
+                                q += 1;
+                            }
+                            if let Some(q_end) = closed {
+                                let inner = &text[v_start + 1..q_end];
+                                if !is_non_secret_literal(inner)
+                                    && is_sensitive_key_value(key, inner)
+                                {
+                                    spans.push(SecretSpan {
+                                        start: v_start + 1,
+                                        end: q_end,
+                                        kind,
+                                    });
+                                }
+                            }
+                        } else if rest.starts_with(['{', '[']) {
+                            let span_end = scan_plain_structured_value_end(text, v_start, false);
+                            spans.push(SecretSpan {
+                                start: v_start,
+                                end: span_end,
+                                kind,
+                            });
+                        } else if !rest.contains(char::is_whitespace) {
+                            if is_sensitive_key_value(key, rest) {
+                                spans.push(SecretSpan {
+                                    start: v_start,
+                                    end: v_start + rest.len(),
+                                    kind,
+                                });
+                            }
+                        } else if v_start == i + 1 && marker_len_at(text, v_start).is_none() {
+                            let mut end = v_start;
+                            while end < line_end {
+                                let Some(ch) = text[end..].chars().next() else {
+                                    break;
+                                };
+                                if ch.is_whitespace()
+                                    || ch.is_control()
+                                    || matches!(
+                                        ch,
+                                        ',' | ';' | ')' | ']' | '}' | '>' | '"' | '\'' | '`'
+                                    )
+                                {
+                                    break;
+                                }
+                                end += ch.len_utf8();
+                            }
+                            let tok = &text[v_start..end];
+                            if !is_non_secret_literal(tok) && is_sensitive_key_value(key, tok) {
+                                spans.push(SecretSpan {
+                                    start: v_start,
+                                    end,
+                                    kind,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+}
+
+fn scan_url_userinfo_spans(text: &str, spans: &mut Vec<SecretSpan>) {
+    let has_at = text.contains('@') || text.contains("%40");
+    let has_scheme_or_slash =
+        text.contains(':') || text.contains('/') || text.contains('\\') || text.contains('%');
+    if has_at && has_scheme_or_slash {
+        let has_ws = text.bytes().any(|b| matches!(b, b'\t' | b'\r' | b'\n'));
+        let (cleaned_owned, offsets_owned);
+        let (cleaned, offsets): (&str, Option<&[usize]>) = if has_ws {
+            let (c, o) = strip_whatwg_ascii_ws_with_offsets(text);
+            cleaned_owned = c;
+            offsets_owned = o;
+            (&cleaned_owned, Some(&offsets_owned))
+        } else {
+            (text, None)
+        };
+        let bytes = cleaned.as_bytes();
+        let mut pos = 0usize;
+        while pos < bytes.len() {
+            if let Some(mlen) = marker_len_at(cleaned, pos) {
+                pos += mlen;
+                continue;
+            }
+            if let Some((auth_start, from_bare_slashes)) =
+                find_authority_start_monotonic(cleaned, pos)
+            {
+                if from_bare_slashes
+                    && cleaned.as_bytes().get(auth_start) == Some(&b' ')
+                    && (pos == 0 || !matches!(bytes[pos - 1], b':' | b'/' | b'\\'))
+                {
+                    pos = (pos + 2).max(pos + 1);
+                    continue;
+                }
+                let mut k = auth_start;
+                let mut last_at: Option<usize> = None;
+                while k < bytes.len() {
+                    if let Some(mlen) = marker_len_at(cleaned, k) {
+                        k += mlen;
+                        continue;
+                    }
+                    if bytes[k] == b'@' {
+                        last_at = Some(k);
+                        k += 1;
+                        continue;
+                    }
+                    if bytes
+                        .get(k..k + 3)
+                        .is_some_and(|s| s.eq_ignore_ascii_case(b"%40"))
+                    {
+                        last_at = Some(k);
+                        k += 3;
+                        continue;
+                    }
+                    let Some(ch) = cleaned[k..].chars().next() else {
+                        break;
+                    };
+                    if is_authority_terminator(ch) {
+                        break;
+                    }
+                    k += ch.len_utf8();
+                }
+                if let Some(at_pos) = last_at
+                    && at_pos > auth_start
+                {
+                    let userinfo = &cleaned[auth_start..at_pos];
+                    let (orig_start, orig_at) = match offsets {
+                        Some(map) => (map[auth_start], map[at_pos]),
+                        None => (auth_start, at_pos),
+                    };
+                    let orig_userinfo = &text[orig_start..orig_at];
+                    let skip_multiline_prose =
+                        orig_userinfo.contains(['\n', '\r']) && orig_userinfo.contains(' ');
+                    if !skip_multiline_prose
+                        && userinfo != "[REDACTED]"
+                        && !is_exact_redacted_marker(userinfo)
+                    {
+                        spans.push(SecretSpan {
+                            start: orig_start,
+                            end: orig_at,
+                            kind: SecretKind::UrlUserinfo,
+                        });
+                    }
+                }
+                pos = k.max(pos + 1);
+                continue;
+            }
+            let Some(ch) = cleaned[pos..].chars().next() else {
+                break;
+            };
+            pos += ch.len_utf8();
+        }
+    }
+
+    if !text.contains('%') {
+        return;
+    }
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if let Some(mlen) = marker_len_at(text, i) {
+            i += mlen;
+            continue;
+        }
+        let Some(ch) = text[i..].chars().next() else {
+            break;
+        };
+        if is_pct_url_token_boundary(ch) {
+            i += ch.len_utf8();
+            continue;
+        }
+        let start = i;
+        while i < bytes.len() {
+            if let Some(mlen) = marker_len_at(text, i) {
+                i += mlen;
+                continue;
+            }
+            let Some(cur_ch) = text[i..].chars().next() else {
+                break;
+            };
+            if is_pct_url_token_boundary(cur_ch) {
+                break;
+            }
+            i += cur_ch.len_utf8();
+        }
+        let tok = &text[start..i];
+        if tok.contains('%') && redact_percent_encoded_url_token(tok, MarkerStyle::Sha256, 0) != tok
+        {
+            spans.push(SecretSpan {
+                start,
+                end: i,
+                kind: SecretKind::UrlUserinfo,
+            });
+        }
+    }
+}
+
+fn is_marker_or_quoted_marker(raw_v: &str) -> bool {
+    if marker_len_at(raw_v, 0) == Some(raw_v.len()) {
+        return true;
+    }
+    let unquoted = raw_v
+        .strip_prefix('\'')
+        .and_then(|s| s.strip_suffix('\''))
+        .or_else(|| raw_v.strip_prefix('"').and_then(|s| s.strip_suffix('"')));
+    unquoted.is_some_and(|inner| marker_len_at(inner, 0) == Some(inner.len()))
+}
+
+fn scan_query_segment_spans(
+    text: &str,
+    base: usize,
+    query: &str,
+    spans: &mut Vec<SecretSpan>,
+    depth: usize,
+) {
+    if depth >= MAX_REDACT_DEPTH {
+        spans.push(SecretSpan {
+            start: base,
+            end: base + query.len(),
+            kind: SecretKind::QuerySecret,
+        });
+        return;
+    }
+    let mut offset = 0usize;
+    for pair in query.split('&') {
+        let pair_start = base + offset;
+        let pair_end = pair_start + pair.len();
+        if let Some(eq_rel) = pair.find('=') {
+            let raw_k = &pair[..eq_rel];
+            let raw_v = &pair[eq_rel + 1..];
+            let val_start = pair_start + eq_rel + 1;
+            let encoded_k = raw_k.contains('%') && has_decoded_assignment(raw_k, true, true);
+            let decoded_k = percent_decode_bytes(raw_k, true);
+            if encoded_k {
+                spans.push(SecretSpan {
+                    start: pair_start,
+                    end: pair_end,
+                    kind: SecretKind::QuerySecret,
+                });
+            } else if raw_v.is_empty()
+                || is_marker_or_quoted_marker(raw_v)
+                || (raw_v.starts_with(['\'', '"'])
+                    && is_sensitive_key(raw_k.trim_start_matches('-')))
+            {
+            } else if is_sensitive_query_param(&decoded_k) {
+                spans.push(SecretSpan {
+                    start: val_start,
+                    end: pair_end,
+                    kind: SecretKind::QuerySecret,
+                });
+            } else if redact_non_sensitive_value(
+                raw_v,
+                is_plain_query_boundary,
+                MarkerStyle::Sha256,
+                depth,
+            ) != raw_v
+            {
+                if let Some(q_rel) = raw_v.find('?') {
+                    let before_q = &raw_v[..q_rel];
+                    if redact_non_sensitive_value(
+                        before_q,
+                        is_plain_query_boundary,
+                        MarkerStyle::Sha256,
+                        depth + 1,
+                    ) != before_q
+                    {
+                        spans.push(SecretSpan {
+                            start: val_start,
+                            end: val_start + q_rel,
+                            kind: SecretKind::QuerySecret,
+                        });
+                    }
+                    scan_query_segment_spans(
+                        text,
+                        val_start + q_rel + 1,
+                        &raw_v[q_rel + 1..],
+                        spans,
+                        depth + 1,
+                    );
+                } else {
+                    let before_len = spans.len();
+                    scan_delimited_subpair_spans(text, val_start, raw_v, spans, depth + 1);
+                    if spans.len() == before_len {
+                        spans.push(SecretSpan {
+                            start: val_start,
+                            end: pair_end,
+                            kind: SecretKind::QuerySecret,
+                        });
+                    }
+                }
+            }
+        } else if redact_subsegment(pair, is_plain_query_boundary, MarkerStyle::Sha256, depth)
+            != pair
+        {
+            spans.push(SecretSpan {
+                start: pair_start,
+                end: pair_end,
+                kind: SecretKind::QuerySecret,
+            });
+        }
+        offset += pair.len() + 1;
+    }
+}
+
+fn scan_delimited_subpair_spans(
+    text: &str,
+    base: usize,
+    raw_part: &str,
+    spans: &mut Vec<SecretSpan>,
+    depth: usize,
+) {
+    if depth >= MAX_REDACT_DEPTH {
+        spans.push(SecretSpan {
+            start: base,
+            end: base + raw_part.len(),
+            kind: SecretKind::QuerySecret,
+        });
+        return;
+    }
+    let mut start = 0usize;
+    for (idx, ch) in raw_part.char_indices() {
+        if matches!(ch, ';' | ',') {
+            let after = &raw_part[idx + ch.len_utf8()..];
+            let next_end = after.find([';', ',']).unwrap_or(after.len());
+            if has_decoded_assignment(&after[..next_end], true, false) {
+                let seg = &raw_part[start..idx];
+                if seg.contains('=') {
+                    scan_query_segment_spans(text, base + start, seg, spans, depth + 1);
+                } else if redact_subsegment(
+                    seg,
+                    is_plain_query_boundary,
+                    MarkerStyle::Sha256,
+                    depth,
+                ) != seg
+                {
+                    spans.push(SecretSpan {
+                        start: base + start,
+                        end: base + idx,
+                        kind: SecretKind::QuerySecret,
+                    });
+                }
+                start = idx + ch.len_utf8();
+            }
+        }
+    }
+    let tail = &raw_part[start..];
+    if tail.contains('=') {
+        scan_query_segment_spans(text, base + start, tail, spans, depth + 1);
+    } else if redact_subsegment(tail, is_plain_query_boundary, MarkerStyle::Sha256, depth) != tail {
+        spans.push(SecretSpan {
+            start: base + start,
+            end: base + raw_part.len(),
+            kind: SecretKind::QuerySecret,
+        });
+    }
+}
+
+fn scan_bare_query_token_spans(
+    text: &str,
+    base: usize,
+    segment: &str,
+    spans: &mut Vec<SecretSpan>,
+) {
+    if !contains_assignment_hint(segment) {
+        return;
+    }
+    let bytes = segment.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let ch = segment[i..].chars().next().unwrap_or('\0');
+        if is_plain_query_boundary(ch) {
+            i += ch.len_utf8();
+            continue;
+        }
+        let token_start = i;
+        i = scan_query_end_preserving_markers(segment, i, is_plain_query_boundary, false);
+        let token = &segment[token_start..i];
+        if token.contains('=') {
+            scan_query_segment_spans(text, base + token_start, token, spans, 0);
+        } else if redact_subsegment(token, is_plain_query_boundary, MarkerStyle::Sha256, 0) != token
+        {
+            spans.push(SecretSpan {
+                start: base + token_start,
+                end: base + i,
+                kind: SecretKind::QuerySecret,
+            });
+        }
+    }
+}
+
+fn scan_query_secret_spans(text: &str, spans: &mut Vec<SecretSpan>) {
+    if !contains_assignment_hint(text) {
+        return;
+    }
+    let mut pos = 0usize;
+    while pos < text.len() {
+        let rest = &text[pos..];
+        if let Some(q_idx) = rest.find(['?', '#']) {
+            let before = &rest[..q_idx];
+            scan_bare_query_token_spans(text, pos, before, spans);
+            let after_start = pos + q_idx + 1;
+            let after_marker = &text[after_start..];
+            let end =
+                scan_query_end_preserving_markers(after_marker, 0, is_plain_query_boundary, true);
+            let query_part = &after_marker[..end];
+            if contains_assignment_hint(query_part) {
+                scan_query_segment_spans(text, after_start, query_part, spans, 0);
+            }
+            pos = after_start + end;
+        } else {
+            scan_bare_query_token_spans(text, pos, rest, spans);
+            break;
+        }
+    }
+}
+
+fn scan_remote_image_spans(text: &str, spans: &mut Vec<SecretSpan>) {
+    let quick = strip_whatwg_ascii_ws(text);
+    if !quick.contains('%') && !ascii_contains_ignore_case(&quick, "remote-image") {
+        return;
+    }
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if let Some(mlen) = marker_len_at(text, i) {
+            i += mlen;
+            continue;
+        }
+        let Some(ch) = text[i..].chars().next() else {
+            break;
+        };
+        if is_remote_image_token_boundary(ch) {
+            i += ch.len_utf8();
+            continue;
+        }
+        let start = i;
+        while i < bytes.len() {
+            if let Some(mlen) = marker_len_at(text, i) {
+                i += mlen;
+                continue;
+            }
+            let Some(cur_ch) = text[i..].chars().next() else {
+                break;
+            };
+            if is_remote_image_token_boundary(cur_ch) {
+                break;
+            }
+            i += cur_ch.len_utf8();
+        }
+        let tok = &text[start..i];
+        if redact_remote_image_token_with_style(tok, MarkerStyle::Sha256, 0) != tok {
+            let simple = !tok.contains('%')
+                && !tok.contains('\\')
+                && !tok.contains(['\t', '\r', '\n'])
+                && !tok.contains("..")
+                && !tok.contains("/./");
+            let mut pushed_seg = false;
+            if simple {
+                let mut seg_offset = 0usize;
+                let mut prev_remote = false;
+                for seg in tok.split('/') {
+                    if prev_remote && !seg.is_empty() && !is_exact_redacted_marker(seg) {
+                        spans.push(SecretSpan {
+                            start: start + seg_offset,
+                            end: start + seg_offset + seg.len(),
+                            kind: SecretKind::RemoteImagePath,
+                        });
+                        pushed_seg = true;
+                        prev_remote = is_remote_image_segment(seg);
+                    } else if !seg.is_empty() {
+                        prev_remote = is_remote_image_segment(seg);
+                    }
+                    seg_offset += seg.len() + 1;
+                }
+            }
+            if !pushed_seg {
+                spans.push(SecretSpan {
+                    start,
+                    end: i,
+                    kind: SecretKind::RemoteImagePath,
+                });
+            }
+        }
+    }
+}
+
+pub(crate) fn has_encoded_bearer_or_cookie(raw: &str) -> bool {
+    if !raw.contains('%') {
+        return false;
+    }
+    let mut cur = Cow::Borrowed(raw);
+    for _ in 0..=MAX_REDACT_DEPTH {
+        let decoded = percent_decode_preserving_plus(&cur);
+        if decoded == cur {
+            return false;
+        }
+        if decoded.to_ascii_lowercase().contains("codeden_token_") {
+            return true;
+        }
+        let mut inner = Vec::new();
+        scan_bearer_spans(&decoded, &mut inner);
+        if !inner.is_empty() {
+            return true;
+        }
+        if !decoded.contains('%') {
+            return false;
+        }
+        cur = Cow::Owned(decoded);
+    }
+    true
+}
+
+fn merge_spans(mut spans: Vec<SecretSpan>) -> Vec<SecretSpan> {
+    spans.retain(|s| s.start < s.end);
+    if spans.len() <= 1 {
+        return spans;
+    }
+    spans.sort_by_key(|s| (s.start, Reverse(s.end)));
+    let mut merged: Vec<SecretSpan> = Vec::with_capacity(spans.len());
+    for span in spans {
+        if let Some(last) = merged.last_mut()
+            && span.start < last.end
+        {
+            if span.end > last.end {
+                last.end = span.end;
+            }
+            continue;
+        }
+        merged.push(span);
+    }
+    merged
+}
+
+pub(crate) fn scan_plain_text_spans(text: &str) -> Vec<SecretSpan> {
+    let mut spans = Vec::new();
+    scan_pem_spans(text, &mut spans);
+    scan_netrc_spans(text, &mut spans);
+    scan_prefix_and_jwt_spans(text, &mut spans);
+    scan_bearer_spans(text, &mut spans);
+    scan_debug_endpoint_spans(text, &mut spans);
+    scan_quoted_kv_spans(text, &mut spans);
+    scan_unquoted_eq_kv_spans(text, &mut spans);
+    scan_unquoted_colon_kv_spans(text, &mut spans);
+    scan_url_userinfo_spans(text, &mut spans);
+    scan_query_secret_spans(text, &mut spans);
+    scan_remote_image_spans(text, &mut spans);
+    merge_spans(spans)
+}
+
+pub(crate) fn apply_markers(text: &str, spans: &[SecretSpan], style: MarkerStyle) -> String {
+    if spans.is_empty() {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut copied = 0usize;
+    for span in spans {
+        if span.start < copied || span.end > text.len() {
+            continue;
+        }
+        out.push_str(&text[copied..span.start]);
+        out.push_str(&style.format(&text[span.start..span.end]));
+        copied = span.end;
+    }
+    out.push_str(&text[copied..]);
+    out
+}
+
+fn json_value_has_secret(val: &Value, depth: usize) -> Option<bool> {
+    if depth > MAX_PERSISTENCE_JSON_DEPTH {
+        return Some(true);
+    }
+    match val {
+        Value::Object(map) => {
+            for (k, v) in map {
+                let key_scan = scan_secret_spans_inner(k, depth + 1);
+                if key_scan.fail_closed || !key_scan.spans.is_empty() {
+                    return Some(key_scan.fail_closed);
+                }
+                if is_sensitive_key(k) {
+                    let has_secret_value = match v {
+                        Value::Null | Value::Bool(_) => false,
+                        Value::String(s) => {
+                            let trimmed = s.trim();
+                            !is_non_secret_literal(trimmed) && is_sensitive_key_value(k, trimmed)
+                        }
+                        Value::Number(_) => true,
+                        Value::Array(arr) => !arr.is_empty(),
+                        Value::Object(obj) => !obj.is_empty(),
+                    };
+                    if has_secret_value {
+                        return Some(false);
+                    }
+                }
+                if let Some(fc) = json_value_has_secret(v, depth + 1) {
+                    return Some(fc);
+                }
+            }
+            None
+        }
+        Value::Array(items) => {
+            for item in items {
+                if let Some(fc) = json_value_has_secret(item, depth + 1) {
+                    return Some(fc);
+                }
+            }
+            None
+        }
+        Value::String(s) => {
+            let scan = scan_secret_spans_inner(s, depth + 1);
+            if scan.fail_closed || !scan.spans.is_empty() {
+                Some(scan.fail_closed)
+            } else {
+                None
+            }
+        }
+        Value::Null | Value::Bool(_) | Value::Number(_) => None,
+    }
+}
+
+fn check_markdown_json_fail_closed(text: &str, depth: usize) -> bool {
+    let trimmed_start = trim_json_prefix(text);
+    if looks_like_json_root_start(trimmed_start) {
+        let trimmed = trim_json_both(text);
+        match serde_json::from_str::<Value>(trimmed) {
+            Ok(val) => return json_value_has_secret(&val, depth + 1).is_some(),
+            Err(_) => {
+                let mut values =
+                    serde_json::Deserializer::from_str(trimmed_start).into_iter::<Value>();
+                if let Some(Ok(val @ (Value::Object(_) | Value::Array(_)))) = values.next() {
+                    if json_value_has_secret(&val, depth + 1).is_some() {
+                        return true;
+                    }
+                    let tail = &trimmed_start[values.byte_offset()..];
+                    return check_markdown_json_fail_closed(tail, depth + 1);
+                }
+                return true;
+            }
+        }
+    }
+    let mut remaining = text;
+    while let Some(start) = find_prefixed_json_start(remaining) {
+        let mut values =
+            serde_json::Deserializer::from_str(&remaining[start..]).into_iter::<Value>();
+        match values.next() {
+            Some(Ok(val @ (Value::Object(_) | Value::Array(_)))) => {
+                if json_value_has_secret(&val, depth + 1).is_some() {
+                    return true;
+                }
+                remaining = &remaining[start + values.byte_offset()..];
+            }
+            _ => return true,
+        }
+    }
+    false
+}
+
+fn scan_secret_spans_inner(text: &str, depth: usize) -> SpanScan {
+    if depth > MAX_PERSISTENCE_JSON_DEPTH || text.len() > MAX_PERSISTENCE_INSPECT_BYTES {
+        return SpanScan {
+            spans: Vec::new(),
+            fail_closed: true,
+        };
+    }
+    if text.is_empty() {
+        return SpanScan {
+            spans: Vec::new(),
+            fail_closed: false,
+        };
+    }
+    let trimmed_start = trim_json_prefix(text);
+    if marker_len_at(trimmed_start, 0) == Some(trimmed_start.trim_end().len()) {
+        return SpanScan {
+            spans: Vec::new(),
+            fail_closed: false,
+        };
+    }
+    if contains_lone_surrogate_escape(text) {
+        return SpanScan {
+            spans: Vec::new(),
+            fail_closed: true,
+        };
+    }
+    let spans = scan_plain_text_spans(text);
+    if !spans.is_empty() {
+        return SpanScan {
+            spans,
+            fail_closed: false,
+        };
+    }
+    if has_encoded_bearer_or_cookie(text) || check_markdown_json_fail_closed(text, depth) {
+        return SpanScan {
+            spans: Vec::new(),
+            fail_closed: true,
+        };
+    }
+    SpanScan {
+        spans: Vec::new(),
+        fail_closed: false,
+    }
+}
+
+pub fn scan_secret_spans(text: &str) -> SpanScan {
+    scan_secret_spans_inner(text, 0)
+}
+
+pub fn redact_spans(text: &str, style: MarkerStyle) -> RedactedText {
+    let first = scan_secret_spans(text);
+    if first.fail_closed {
+        return RedactedText::whole_with_style(text, style);
+    }
+    if first.spans.is_empty() {
+        let view = fold_whitespace(text);
+        if view != text {
+            let folded_scan = scan_secret_spans(&view);
+            if folded_scan.fail_closed || !folded_scan.spans.is_empty() {
+                return RedactedText::whole_with_style(text, style);
+            }
+        }
+        return RedactedText::from_masked(text.to_string());
+    }
+    let masked = apply_markers(text, &first.spans, style);
+    let recheck_raw = scan_secret_spans(&masked);
+    if recheck_raw.fail_closed || !recheck_raw.spans.is_empty() {
+        return RedactedText::whole_with_style(text, style);
+    }
+    let view = fold_whitespace(&masked);
+    if view != masked {
+        let recheck_folded = scan_secret_spans(&view);
+        if recheck_folded.fail_closed || !recheck_folded.spans.is_empty() {
+            return RedactedText::whole_with_style(text, style);
+        }
+    }
+    RedactedText::from_masked(masked)
+}
+
+pub(crate) fn verdict_from_plain_text_scan(text: &str) -> SecretVerdict {
+    if contains_lone_surrogate_escape(text) {
+        return SecretVerdict::Indeterminate {
+            reason: "lone_surrogate",
+        };
+    }
+    let spans = scan_plain_text_spans(text);
+    if let Some(first) = spans.first() {
+        return SecretVerdict::Sensitive {
+            reason: first.kind.reason(),
+        };
+    }
+    if has_encoded_bearer_or_cookie(text) {
+        return SecretVerdict::Sensitive {
+            reason: "bearer_token",
+        };
+    }
+    let folded = fold_whitespace(text);
+    if folded != text {
+        let folded_spans = scan_plain_text_spans(&folded);
+        if let Some(first) = folded_spans.first() {
+            return SecretVerdict::Sensitive {
+                reason: first.kind.reason(),
+            };
+        }
+    }
+    SecretVerdict::Clean
+}

@@ -1,0 +1,6 @@
+kind = self_improvement_parity
+expect = clean
+--- input
+Always validate input paths
+--- output
+Always validate input paths

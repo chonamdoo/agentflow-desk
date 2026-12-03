@@ -8,7 +8,20 @@ use http::HeaderMap;
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 
-const MAX_REDACT_DEPTH: usize = 8;
+pub mod png;
+pub mod spans;
+
+pub use png::{
+    INVALID_IMAGE_MARKER, MAX_PNG_BYTES, MAX_PNG_DIMENSION, PngImageBlock, PngRejection,
+    PngVerifyError, VerifiedPngBytes, crc32, decode_strict_base64_bytes, encode_base64,
+    gate_image_block,
+};
+pub use spans::{
+    MarkerStyle, SecretKind, SecretSpan, SpanScan, is_sensitive_key, is_sensitive_key_value,
+    redact_spans, scan_secret_spans,
+};
+
+pub(crate) const MAX_REDACT_DEPTH: usize = 8;
 const DEFAULT_PREVIEW_LIMIT: usize = 200;
 
 const SENSITIVE_HEADERS: &[&str] = &[
@@ -26,21 +39,6 @@ const SENSITIVE_HEADERS: &[&str] = &[
 ];
 
 const SPECIAL_SCHEMES: &[&str] = &["http", "https", "ws", "wss", "ftp", "file"];
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum MarkerStyle {
-    Static,
-    Sha256,
-}
-
-impl MarkerStyle {
-    fn format(self, raw: &str) -> String {
-        match self {
-            Self::Static => "[REDACTED]".to_string(),
-            Self::Sha256 => redacted_marker(raw),
-        }
-    }
-}
 
 pub fn sha256_hex(bytes: &[u8]) -> String {
     let digest = Sha256::digest(bytes);
@@ -74,7 +72,7 @@ pub fn is_exact_redacted_marker(s: &str) -> bool {
     hex.len() == 12 && hex.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-fn marker_len_at(text: &str, idx: usize) -> Option<usize> {
+pub(crate) fn marker_len_at(text: &str, idx: usize) -> Option<usize> {
     let rest = text.get(idx..)?;
     if rest.starts_with("[REDACTED]") {
         return Some(10);
@@ -147,7 +145,7 @@ pub fn is_sensitive_header_name(name: &str) -> bool {
     SENSITIVE_HEADERS.contains(&lower.as_str())
 }
 
-fn strip_whatwg_ascii_ws(s: &str) -> Cow<'_, str> {
+pub(crate) fn strip_whatwg_ascii_ws(s: &str) -> Cow<'_, str> {
     if !s.bytes().any(|b| matches!(b, b'\t' | b'\r' | b'\n')) {
         return Cow::Borrowed(s);
     }
@@ -158,7 +156,7 @@ fn strip_whatwg_ascii_ws(s: &str) -> Cow<'_, str> {
     )
 }
 
-fn strip_whatwg_ascii_ws_with_offsets(s: &str) -> (String, Vec<usize>) {
+pub(crate) fn strip_whatwg_ascii_ws_with_offsets(s: &str) -> (String, Vec<usize>) {
     let mut cleaned = String::with_capacity(s.len());
     let mut offsets = Vec::with_capacity(s.len() + 1);
     for (idx, ch) in s.char_indices() {
@@ -184,7 +182,7 @@ fn hex_val(b: u8) -> Option<u8> {
     }
 }
 
-fn percent_decode_bytes(raw: &str, plus_as_space: bool) -> String {
+pub(crate) fn percent_decode_bytes(raw: &str, plus_as_space: bool) -> String {
     let bytes = raw.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
@@ -207,7 +205,7 @@ fn percent_decode_bytes(raw: &str, plus_as_space: bool) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-fn percent_decode_preserving_plus(raw: &str) -> String {
+pub(crate) fn percent_decode_preserving_plus(raw: &str) -> String {
     percent_decode_bytes(raw, false)
 }
 
@@ -216,7 +214,10 @@ fn contains_bearer_scheme(s: &str) -> bool {
     for i in 0..bytes.len() {
         if bytes.len() - i > 6
             && bytes[i..i + 6].eq_ignore_ascii_case(b"bearer")
-            && bytes[i + 6].is_ascii_whitespace()
+            && s[i + 6..]
+                .chars()
+                .next()
+                .is_some_and(spans::is_secret_whitespace)
         {
             return true;
         }
@@ -251,7 +252,7 @@ fn contains_bearer_or_cookie_token(raw: &str) -> bool {
     contains_bearer_or_cookie_token_with_fallback(raw, true)
 }
 
-fn is_url_scheme_delimiter(ch: char) -> bool {
+pub(crate) fn is_url_scheme_delimiter(ch: char) -> bool {
     ch.is_whitespace()
         || ch.is_control()
         || matches!(
@@ -309,7 +310,7 @@ fn find_special_scheme_authority_at_colon(text: &str, colon_idx: usize) -> Optio
     Some(pos)
 }
 
-fn find_authority_start_monotonic(cleaned: &str, pos: usize) -> Option<(usize, bool)> {
+pub(crate) fn find_authority_start_monotonic(cleaned: &str, pos: usize) -> Option<(usize, bool)> {
     let bytes = cleaned.as_bytes();
     if matches!(bytes[pos], b'/' | b'\\') && matches!(bytes.get(pos + 1), Some(b'/' | b'\\')) {
         let mut auth = pos + 2;
@@ -324,7 +325,7 @@ fn find_authority_start_monotonic(cleaned: &str, pos: usize) -> Option<(usize, b
     None
 }
 
-fn is_authority_terminator(ch: char) -> bool {
+pub(crate) fn is_authority_terminator(ch: char) -> bool {
     ch.is_control() || matches!(ch, '/' | '\\' | '?' | '#' | '"' | '<' | '>' | '`')
 }
 
@@ -442,7 +443,7 @@ fn redact_url_userinfo_with_options(
     out
 }
 
-fn is_pct_url_token_boundary(ch: char) -> bool {
+pub(crate) fn is_pct_url_token_boundary(ch: char) -> bool {
     ch.is_whitespace()
         || ch.is_control()
         || matches!(
@@ -451,7 +452,11 @@ fn is_pct_url_token_boundary(ch: char) -> bool {
         )
 }
 
-fn redact_percent_encoded_url_token(tok: &str, style: MarkerStyle, depth: usize) -> String {
+pub(crate) fn redact_percent_encoded_url_token(
+    tok: &str,
+    style: MarkerStyle,
+    depth: usize,
+) -> String {
     if !tok.contains('%') {
         return tok.to_string();
     }
@@ -602,7 +607,7 @@ fn token_matches_sensitive_query(token: &str) -> bool {
         || lower.contains("authorization")
 }
 
-fn is_sensitive_query_param(decoded_k: &str) -> bool {
+pub(crate) fn is_sensitive_query_param(decoded_k: &str) -> bool {
     let trimmed = decoded_k.trim();
     if token_matches_sensitive_query(trimmed) {
         return true;
@@ -625,11 +630,15 @@ fn is_sensitive_query_param(decoded_k: &str) -> bool {
     false
 }
 
-fn contains_assignment_hint(s: &str) -> bool {
+pub(crate) fn contains_assignment_hint(s: &str) -> bool {
     s.contains('=') || s.contains("%3d") || s.contains("%3D") || s.contains("%25")
 }
 
-fn has_decoded_assignment(raw: &str, plus_as_space: bool, on_depth_exhausted: bool) -> bool {
+pub(crate) fn has_decoded_assignment(
+    raw: &str,
+    plus_as_space: bool,
+    on_depth_exhausted: bool,
+) -> bool {
     if raw.contains('=') {
         return true;
     }
@@ -650,7 +659,7 @@ fn has_decoded_assignment(raw: &str, plus_as_space: bool, on_depth_exhausted: bo
     on_depth_exhausted
 }
 
-fn is_plain_query_boundary(ch: char) -> bool {
+pub(crate) fn is_plain_query_boundary(ch: char) -> bool {
     ch.is_whitespace() || ch.is_control() || matches!(ch, '<' | '>' | '"')
 }
 
@@ -658,7 +667,7 @@ fn is_json_string_query_boundary(ch: char) -> bool {
     ch.is_whitespace() || ch.is_control()
 }
 
-fn scan_query_end_preserving_markers(
+pub(crate) fn scan_query_end_preserving_markers(
     text: &str,
     start: usize,
     is_boundary: fn(char) -> bool,
@@ -682,7 +691,7 @@ fn scan_query_end_preserving_markers(
     i
 }
 
-fn redact_subsegment(
+pub(crate) fn redact_subsegment(
     seg: &str,
     is_boundary: fn(char) -> bool,
     style: MarkerStyle,
@@ -789,7 +798,7 @@ fn redact_delimited_subpairs(
     out
 }
 
-fn redact_non_sensitive_value(
+pub(crate) fn redact_non_sensitive_value(
     raw_v: &str,
     is_boundary: fn(char) -> bool,
     style: MarkerStyle,
@@ -845,7 +854,9 @@ fn redact_query_string_with_depth(
                 } else {
                     raw_k.to_string()
                 };
-                if marker_len_at(raw_v, 0) == Some(raw_v.len()) {
+                if !encoded_k_assignment
+                    && (raw_v.is_empty() || marker_len_at(raw_v, 0) == Some(raw_v.len()))
+                {
                     format!("{redacted_k}={raw_v}")
                 } else if encoded_k_assignment || is_sensitive_query_param(&decoded_k) {
                     let decoded_v = percent_decode_bytes(raw_v, plus_as_space);
@@ -990,7 +1001,7 @@ fn is_url_dot_segment(seg: &str) -> bool {
         || seg.eq_ignore_ascii_case("%2e.")
 }
 
-fn is_remote_image_segment(seg: &str) -> bool {
+pub(crate) fn is_remote_image_segment(seg: &str) -> bool {
     let bytes = seg.as_bytes();
     if bytes.len() < 12 || !bytes[bytes.len() - 12..].eq_ignore_ascii_case(b"remote-image") {
         return false;
@@ -1278,13 +1289,17 @@ fn mask_segments_matching_grants(url_or_path: &str, grants: &HashSet<String>) ->
     out
 }
 
-fn ascii_contains_ignore_case(haystack: &str, needle_lower: &str) -> bool {
+pub(crate) fn ascii_contains_ignore_case(haystack: &str, needle_lower: &str) -> bool {
     let h = haystack.as_bytes();
     let n = needle_lower.as_bytes();
     h.len() >= n.len() && h.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n))
 }
 
-fn redact_remote_image_token_with_style(raw: &str, style: MarkerStyle, depth: usize) -> String {
+pub(crate) fn redact_remote_image_token_with_style(
+    raw: &str,
+    style: MarkerStyle,
+    depth: usize,
+) -> String {
     let cleaned = strip_whatwg_ascii_ws(raw);
     if !cleaned.contains('%') && !ascii_contains_ignore_case(&cleaned, "remote-image") {
         return raw.to_string();
@@ -1320,7 +1335,7 @@ fn redact_remote_image_token_with_style(raw: &str, style: MarkerStyle, depth: us
     redact_url_userinfo_deep(&masked, style, true, depth + 1)
 }
 
-fn is_remote_image_token_boundary(ch: char) -> bool {
+pub(crate) fn is_remote_image_token_boundary(ch: char) -> bool {
     (!matches!(ch, '\t' | '\r' | '\n') && (ch as u32) <= 0x20)
         || ch == '\u{7f}'
         || matches!(ch, '"' | '<' | '>' | '{' | '}' | '?' | '#')
@@ -1606,7 +1621,11 @@ fn decode_plain_escape_char(
     Some(())
 }
 
-fn scan_plain_quoted_key(text: &str, quote_pos: usize, escaped: bool) -> Option<(usize, String)> {
+pub(crate) fn scan_plain_quoted_key(
+    text: &str,
+    quote_pos: usize,
+    escaped: bool,
+) -> Option<(usize, String)> {
     let bytes = text.as_bytes();
     let mut i = if escaped {
         quote_pos + 2
@@ -1644,7 +1663,7 @@ fn scan_plain_quoted_key(text: &str, quote_pos: usize, escaped: bool) -> Option<
     None
 }
 
-fn scan_plain_structured_value_end(
+pub(crate) fn scan_plain_structured_value_end(
     text: &str,
     val_start: usize,
     escaped_quote_mode: bool,
@@ -1740,7 +1759,11 @@ fn scan_plain_structured_value_end(
     bytes.len()
 }
 
-fn scan_plain_value_end(text: &str, val_start: usize, escaped_quote_mode: bool) -> usize {
+pub(crate) fn scan_plain_value_end(
+    text: &str,
+    val_start: usize,
+    escaped_quote_mode: bool,
+) -> usize {
     let bytes = text.as_bytes();
     if matches!(bytes.get(val_start), Some(b'{' | b'[')) {
         return scan_plain_structured_value_end(text, val_start, escaped_quote_mode);
@@ -1843,15 +1866,15 @@ fn redact_plain_text_quoted_secrets(text: &str, style: MarkerStyle) -> String {
     out
 }
 
-fn trim_json_prefix(s: &str) -> &str {
+pub(crate) fn trim_json_prefix(s: &str) -> &str {
     s.trim_start_matches(|c: char| c.is_whitespace() || c == '\u{feff}')
 }
 
-fn trim_json_both(s: &str) -> &str {
+pub(crate) fn trim_json_both(s: &str) -> &str {
     s.trim_matches(|c: char| c.is_whitespace() || c == '\u{feff}')
 }
 
-fn find_prefixed_json_start(text: &str) -> Option<usize> {
+pub(crate) fn find_prefixed_json_start(text: &str) -> Option<usize> {
     let bytes = text.as_bytes();
     let mut i = 0usize;
     while i < bytes.len() {
@@ -1978,9 +2001,6 @@ fn redact_text_secrets_untruncated_with_style(
     if depth >= MAX_REDACT_DEPTH {
         return style.format(text);
     }
-    if contains_bearer_scheme(text) || text.to_ascii_lowercase().contains("codeden_token_") {
-        return style.format(text);
-    }
     let trimmed_start = trim_json_prefix(text);
     if marker_len_at(trimmed_start, 0) == Some(trimmed_start.trim_end().len()) {
         return text.to_string();
@@ -2017,7 +2037,22 @@ fn redact_plain_segments_with_style(
     let userinfo_redacted = redact_url_userinfo_deep(&quoted_redacted, style, false, depth);
     let query_redacted =
         redact_embedded_queries_with_depth(&userinfo_redacted, is_boundary, style, depth);
-    redact_remote_image_paths_with_style(&query_redacted, style, depth)
+    let remote_redacted = redact_remote_image_paths_with_style(&query_redacted, style, depth);
+    let extra_spans = spans::scan_plain_text_spans(&remote_redacted);
+    let masked = spans::apply_markers(&remote_redacted, &extra_spans, style);
+    if !spans::scan_plain_text_spans(&masked).is_empty()
+        || spans::has_encoded_bearer_or_cookie(&masked)
+    {
+        return style.format(text);
+    }
+    let folded = spans::fold_whitespace(&masked);
+    if folded != masked
+        && (!spans::scan_plain_text_spans(&folded).is_empty()
+            || spans::has_encoded_bearer_or_cookie(&folded))
+    {
+        return style.format(text);
+    }
+    masked
 }
 
 fn redact_text_secrets_untruncated_with_depth(
@@ -2383,8 +2418,8 @@ pub fn format_raw_number_preview_str(path: &str, raw: &str) -> String {
     truncate_preview(raw, DEFAULT_PREVIEW_LIMIT)
 }
 
-const MAX_PERSISTENCE_INSPECT_BYTES: usize = 1024 * 1024;
-const MAX_PERSISTENCE_JSON_DEPTH: usize = 64;
+pub(crate) const MAX_PERSISTENCE_INSPECT_BYTES: usize = 1024 * 1024;
+pub(crate) const MAX_PERSISTENCE_JSON_DEPTH: usize = 64;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SecretVerdict {
@@ -2393,289 +2428,7 @@ pub enum SecretVerdict {
     Indeterminate { reason: &'static str },
 }
 
-fn is_token_char(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')
-}
-
-fn is_token_boundary_before(bytes: &[u8], idx: usize) -> bool {
-    idx == 0 || !is_token_char(bytes[idx - 1])
-}
-
-fn count_following_bytes(bytes: &[u8], start: usize, pred: fn(u8) -> bool) -> usize {
-    let mut count = 0usize;
-    while start + count < bytes.len() && pred(bytes[start + count]) {
-        count += 1;
-    }
-    count
-}
-
-fn is_jwt_char(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')
-}
-
-fn contains_jwt_token(text: &str) -> bool {
-    let bytes = text.as_bytes();
-    let mut i = 0usize;
-    while i + 30 < bytes.len() {
-        if is_token_boundary_before(bytes, i) && bytes[i..].starts_with(b"eyJ") {
-            let p1 = count_following_bytes(bytes, i, is_jwt_char);
-            if p1 >= 10 && bytes.get(i + p1) == Some(&b'.') {
-                let s2 = i + p1 + 1;
-                if bytes[s2..].starts_with(b"eyJ") {
-                    let p2 = count_following_bytes(bytes, s2, is_jwt_char);
-                    if p2 >= 10 && bytes.get(s2 + p2) == Some(&b'.') {
-                        let s3 = s2 + p2 + 1;
-                        let p3 = count_following_bytes(bytes, s3, is_jwt_char);
-                        if p3 >= 10 {
-                            return true;
-                        }
-                    }
-                }
-            }
-        }
-        i += 1;
-    }
-    false
-}
-
-fn contains_bearer_token_for_persistence(raw: &str) -> bool {
-    let mut cur = Cow::Borrowed(raw);
-    for _ in 0..=MAX_REDACT_DEPTH {
-        let bytes = cur.as_bytes();
-        for i in 0..bytes.len() {
-            if bytes.len() - i > 6
-                && is_token_boundary_before(bytes, i)
-                && bytes[i..i + 6].eq_ignore_ascii_case(b"bearer")
-                && bytes[i + 6].is_ascii_whitespace()
-            {
-                let mut k = i + 6;
-                while k < bytes.len() && bytes[k].is_ascii_whitespace() {
-                    k += 1;
-                }
-                if k < bytes.len() {
-                    return true;
-                }
-            }
-        }
-        if !cur.contains('%') {
-            return false;
-        }
-        let decoded = percent_decode_preserving_plus(&cur);
-        if decoded == cur {
-            return false;
-        }
-        cur = Cow::Owned(decoded);
-    }
-    true
-}
-
-fn contains_api_token_prefix(text: &str) -> Option<&'static str> {
-    if text.to_ascii_lowercase().contains("codeden_token_") {
-        return Some("codeden_token");
-    }
-    if text.contains("-----BEGIN ") && text.contains("PRIVATE KEY-----") {
-        return Some("private_key_material");
-    }
-    let bytes = text.as_bytes();
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if !is_token_boundary_before(bytes, i) {
-            i += 1;
-            continue;
-        }
-        let rest = &bytes[i..];
-        if rest.starts_with(b"cds_") && count_following_bytes(bytes, i + 4, is_token_char) >= 8 {
-            return Some("session_token_prefix");
-        }
-        if (rest.starts_with(b"sk-ant-")
-            || rest.starts_with(b"sk-proj-")
-            || rest.starts_with(b"sk-live-")
-            || rest.starts_with(b"sk-test-"))
-            && count_following_bytes(bytes, i + 3, is_token_char) >= 12
-        {
-            return Some("api_token_prefix");
-        }
-        if rest.starts_with(b"sk-") && count_following_bytes(bytes, i + 3, is_token_char) >= 16 {
-            return Some("api_token_prefix");
-        }
-        for prefix in [
-            b"ghp_".as_slice(),
-            b"gho_".as_slice(),
-            b"ghu_".as_slice(),
-            b"ghs_".as_slice(),
-            b"ghr_".as_slice(),
-        ] {
-            if rest.starts_with(prefix)
-                && count_following_bytes(bytes, i + prefix.len(), |b| {
-                    b.is_ascii_alphanumeric() || b == b'_'
-                }) >= 16
-            {
-                return Some("api_token_prefix");
-            }
-        }
-        if rest.starts_with(b"github_pat_")
-            && count_following_bytes(bytes, i + 11, |b| b.is_ascii_alphanumeric() || b == b'_')
-                >= 16
-        {
-            return Some("api_token_prefix");
-        }
-        if rest.starts_with(b"glpat-") && count_following_bytes(bytes, i + 6, is_token_char) >= 16 {
-            return Some("api_token_prefix");
-        }
-        for prefix in [b"xoxb-", b"xoxp-", b"xoxa-", b"xoxr-", b"xoxe-"] {
-            if rest.starts_with(prefix) && count_following_bytes(bytes, i + 5, is_token_char) >= 10
-            {
-                return Some("api_token_prefix");
-            }
-        }
-        if (rest.starts_with(b"AKIA") || rest.starts_with(b"ASIA"))
-            && rest.len() >= 20
-            && rest[4..20]
-                .iter()
-                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
-            && !rest.get(20).is_some_and(|&b| is_token_char(b))
-        {
-            return Some("aws_access_key_id");
-        }
-        i += 1;
-    }
-    if contains_jwt_token(text) {
-        return Some("jwt_token");
-    }
-    None
-}
-
-fn is_token_count_or_budget_key(lower: &str) -> bool {
-    matches!(
-        lower,
-        "input_tokens"
-            | "inputtokens"
-            | "output_tokens"
-            | "outputtokens"
-            | "cache_read_tokens"
-            | "cachereadtokens"
-            | "cache_write_tokens"
-            | "cachewritetokens"
-            | "reasoning_tokens"
-            | "reasoningtokens"
-            | "total_tokens"
-            | "totaltokens"
-            | "max_tokens"
-            | "maxtokens"
-            | "token_budget"
-            | "tokenbudget"
-            | "token_cap"
-            | "tokencap"
-            | "memory_token_cap"
-            | "memorytokencap"
-            | "token_count"
-            | "tokencount"
-            | "tokenizer"
-    )
-}
-
-fn is_persistence_sensitive_key(key: &str) -> bool {
-    let trimmed = key.trim();
-    if trimmed.is_empty() {
-        return false;
-    }
-    let lower = trimmed.to_ascii_lowercase();
-    if is_sensitive_header_name(&lower) {
-        return true;
-    }
-    if is_token_count_or_budget_key(&lower) {
-        return false;
-    }
-    if lower.starts_with("has_") || lower.starts_with("is_") || lower.ends_with("_enabled") {
-        return false;
-    }
-    if matches!(
-        lower.as_str(),
-        "key"
-            | "apikey"
-            | "api_key"
-            | "api-key"
-            | "accesskey"
-            | "access_key"
-            | "access-key"
-            | "privatekey"
-            | "private_key"
-            | "private-key"
-            | "secretkey"
-            | "secret_key"
-            | "secret-key"
-            | "signingkey"
-            | "signing_key"
-            | "signing-key"
-            | "authkey"
-            | "auth_key"
-            | "auth-key"
-            | "clientkey"
-            | "client_key"
-            | "client-key"
-            | "masterkey"
-            | "master_key"
-            | "master-key"
-            | "sessionkey"
-            | "session_key"
-            | "session-key"
-            | "encryptionkey"
-            | "encryption_key"
-            | "encryption-key"
-            | "sshkey"
-            | "ssh_key"
-            | "ssh-key"
-            | "tlskey"
-            | "tls_key"
-            | "tls-key"
-            | "webhookkey"
-            | "webhook_key"
-            | "webhook-key"
-            | "licensekey"
-            | "license_key"
-            | "license-key"
-            | "authcode"
-            | "auth_code"
-            | "auth-code"
-            | "devicecode"
-            | "device_code"
-            | "device-code"
-            | "passcode"
-            | "verifycode"
-            | "verify_code"
-            | "verify-code"
-            | "vault_ref"
-            | "vaultref"
-            | "passphrase"
-            | "credential"
-            | "credentials"
-    ) {
-        return true;
-    }
-    lower.contains("token")
-        || lower.contains("secret")
-        || lower.contains("password")
-        || lower.contains("passwd")
-        || lower.contains("private_key")
-        || lower.contains("private-key")
-        || lower.contains("privatekey")
-        || lower.contains("authorization")
-        || lower.contains("cookie")
-        || lower.contains("ticket")
-        || lower.ends_with("_api_key")
-        || lower.ends_with("-api-key")
-        || lower.ends_with("apikey")
-}
-
-fn is_strict_kv_header_key(key: &str) -> bool {
-    let lower = key.trim().to_ascii_lowercase();
-    if is_sensitive_header_name(&lower) {
-        return true;
-    }
-    lower != "key" && is_persistence_sensitive_key(&lower)
-}
-
-fn contains_lone_surrogate_escape(text: &str) -> bool {
+pub(crate) fn contains_lone_surrogate_escape(text: &str) -> bool {
     let bytes = text.as_bytes();
     let mut i = 0usize;
     while i + 5 < bytes.len() {
@@ -2706,122 +2459,7 @@ fn contains_lone_surrogate_escape(text: &str) -> bool {
     false
 }
 
-fn has_quoted_persistence_sensitive_kv(text: &str) -> bool {
-    if !text.contains('"') || !text.contains(':') {
-        return false;
-    }
-    let bytes = text.as_bytes();
-    let mut i = 0usize;
-    while i < bytes.len() {
-        let is_escaped_quote = bytes[i] == b'\\' && bytes.get(i + 1) == Some(&b'"');
-        let is_plain_quote = bytes[i] == b'"';
-        if (is_escaped_quote || is_plain_quote)
-            && let Some((after_key, key_decoded)) = scan_plain_quoted_key(text, i, is_escaped_quote)
-        {
-            let mut colon = after_key;
-            while colon < bytes.len() && bytes[colon].is_ascii_whitespace() {
-                colon += 1;
-            }
-            if bytes.get(colon) == Some(&b':') && is_persistence_sensitive_key(&key_decoded) {
-                let mut val_start = colon + 1;
-                while val_start < bytes.len() && bytes[val_start].is_ascii_whitespace() {
-                    val_start += 1;
-                }
-                let val_end = scan_plain_value_end(text, val_start, is_escaped_quote);
-                if val_end > val_start {
-                    let val_slice = text[val_start..val_end].trim();
-                    let unquoted = val_slice
-                        .strip_prefix("\\\"")
-                        .and_then(|s| s.strip_suffix("\\\""))
-                        .or_else(|| {
-                            val_slice
-                                .strip_prefix('"')
-                                .and_then(|s| s.strip_suffix('"'))
-                        })
-                        .unwrap_or(val_slice);
-                    if !unquoted.is_empty()
-                        && unquoted != "null"
-                        && unquoted != "[REDACTED]"
-                        && !is_exact_redacted_marker(unquoted)
-                    {
-                        return true;
-                    }
-                }
-            }
-        }
-        let Some(ch) = text[i..].chars().next() else {
-            break;
-        };
-        i += ch.len_utf8();
-    }
-    false
-}
-
-fn has_unquoted_sensitive_header_or_kv(text: &str) -> bool {
-    if !text.contains(':') {
-        return false;
-    }
-    let bytes = text.as_bytes();
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if bytes[i] == b':' {
-            let mut k_end = i;
-            while k_end > 0 && matches!(bytes[k_end - 1], b' ' | b'\t') {
-                k_end -= 1;
-            }
-            let mut k_start = k_end;
-            while k_start > 0 {
-                let b = bytes[k_start - 1];
-                if b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.') {
-                    k_start -= 1;
-                } else {
-                    break;
-                }
-            }
-            let valid_before = k_start == 0
-                || bytes[k_start - 1].is_ascii_whitespace()
-                || matches!(bytes[k_start - 1], b',' | b';' | b'{' | b'[' | b'(');
-            if k_start < k_end && valid_before {
-                let key = &text[k_start..k_end];
-                let mut v_start = i + 1;
-                while v_start < bytes.len() && matches!(bytes[v_start], b' ' | b'\t') {
-                    v_start += 1;
-                }
-                let mut v_end = v_start;
-                while v_end < bytes.len() && !matches!(bytes[v_end], b'\r' | b'\n') {
-                    v_end += 1;
-                }
-                let rest_of_line = text[v_start..v_end].trim();
-                let is_non_redacted = !rest_of_line.is_empty()
-                    && rest_of_line != "[REDACTED]"
-                    && !is_exact_redacted_marker(rest_of_line)
-                    && !rest_of_line.eq_ignore_ascii_case("null")
-                    && !rest_of_line.eq_ignore_ascii_case("none");
-                if is_non_redacted {
-                    if is_sensitive_header_name(key) {
-                        return true;
-                    }
-                    if is_strict_kv_header_key(key) {
-                        let single_token = !rest_of_line.contains(char::is_whitespace);
-                        let quoted_val = (rest_of_line.starts_with('"')
-                            && rest_of_line.ends_with('"')
-                            && rest_of_line.len() > 2)
-                            || (rest_of_line.starts_with('\'')
-                                && rest_of_line.ends_with('\'')
-                                && rest_of_line.len() > 2);
-                        if single_token || quoted_val {
-                            return true;
-                        }
-                    }
-                }
-            }
-        }
-        i += 1;
-    }
-    false
-}
-
-fn looks_like_json_root_start(trimmed: &str) -> bool {
+pub(crate) fn looks_like_json_root_start(trimmed: &str) -> bool {
     if trimmed.starts_with('{') {
         return true;
     }
@@ -2845,47 +2483,7 @@ fn classify_json_error(err: &serde_json::Error, input: &str) -> &'static str {
 }
 
 fn inspect_plain_text_segment(text: &str) -> SecretVerdict {
-    if contains_lone_surrogate_escape(text) {
-        return SecretVerdict::Indeterminate {
-            reason: "lone_surrogate",
-        };
-    }
-    if contains_bearer_token_for_persistence(text) {
-        return SecretVerdict::Sensitive {
-            reason: "bearer_token",
-        };
-    }
-    if let Some(reason) = contains_api_token_prefix(text) {
-        return SecretVerdict::Sensitive { reason };
-    }
-    if has_quoted_persistence_sensitive_kv(text) {
-        return SecretVerdict::Sensitive {
-            reason: "sensitive_quoted_key",
-        };
-    }
-    if has_unquoted_sensitive_header_or_kv(text) {
-        return SecretVerdict::Sensitive {
-            reason: "sensitive_header_or_key",
-        };
-    }
-    if redact_url_userinfo_deep(text, MarkerStyle::Sha256, false, 0) != text {
-        return SecretVerdict::Sensitive {
-            reason: "url_userinfo",
-        };
-    }
-    if redact_embedded_queries_with_depth(text, is_plain_query_boundary, MarkerStyle::Sha256, 0)
-        != text
-    {
-        return SecretVerdict::Sensitive {
-            reason: "sensitive_query_param",
-        };
-    }
-    if redact_remote_image_paths_with_depth(text, 0) != text {
-        return SecretVerdict::Sensitive {
-            reason: "remote_image_grant",
-        };
-    }
-    SecretVerdict::Clean
+    spans::verdict_from_plain_text_scan(text)
 }
 
 fn inspect_json_value(val: &Value, depth: usize) -> SecretVerdict {
@@ -2901,7 +2499,7 @@ fn inspect_json_value(val: &Value, depth: usize) -> SecretVerdict {
                 if key_verdict != SecretVerdict::Clean {
                     return key_verdict;
                 }
-                if is_persistence_sensitive_key(k) {
+                if is_sensitive_key(k) {
                     let has_secret_value = match v {
                         Value::Null | Value::Bool(_) => false,
                         Value::String(s) => {
@@ -2909,15 +2507,19 @@ fn inspect_json_value(val: &Value, depth: usize) -> SecretVerdict {
                             !trimmed.is_empty()
                                 && trimmed != "[REDACTED]"
                                 && !is_exact_redacted_marker(trimmed)
+                                && is_sensitive_key_value(k, trimmed)
                         }
                         Value::Number(_) => true,
                         Value::Array(arr) => !arr.is_empty(),
                         Value::Object(obj) => !obj.is_empty(),
                     };
                     if has_secret_value {
-                        return SecretVerdict::Sensitive {
-                            reason: "sensitive_json_key",
+                        let reason = if spans::is_debug_endpoint_key(k) {
+                            "debug_endpoint"
+                        } else {
+                            "sensitive_json_key"
                         };
+                        return SecretVerdict::Sensitive { reason };
                     }
                 }
                 let val_verdict = inspect_json_value(v, depth + 1);
@@ -2994,7 +2596,7 @@ fn inspect_text_inner(text: &str, depth: usize) -> SecretVerdict {
                     .rsplit(|c: char| c.is_whitespace() || matches!(c, '&' | ';' | ',' | '?' | '#'))
                     .next()
                     .unwrap_or("");
-                if is_persistence_sensitive_key(key_tok) {
+                if is_sensitive_key(key_tok) {
                     return SecretVerdict::Sensitive {
                         reason: "sensitive_prefixed_json_key",
                     };
@@ -3070,16 +2672,24 @@ pub fn inspect_text_clean(text: &str) -> Result<(), SecretVerdict> {
 pub struct RedactedText(String);
 
 impl RedactedText {
-    /// Redacts secrets from `raw` and fails closed to a deterministic sha256 marker if residual secrets remain.
     pub fn redact(raw: &str) -> Self {
-        if inspect_text_clean(raw).is_ok() {
-            return Self(raw.to_string());
-        }
-        let redacted = redact_sensitive_text_untruncated(raw);
-        if inspect_text_clean(&redacted).is_ok() {
-            return Self(redacted);
-        }
+        redact_spans(raw, MarkerStyle::Sha256)
+    }
+
+    pub fn redact_with_style(raw: &str, style: MarkerStyle) -> Self {
+        redact_spans(raw, style)
+    }
+
+    pub fn whole(raw: &str) -> Self {
         Self(redacted_marker(raw))
+    }
+
+    pub(crate) fn whole_with_style(raw: &str, style: MarkerStyle) -> Self {
+        Self(style.format(raw))
+    }
+
+    pub(crate) fn from_masked(masked: String) -> Self {
+        Self(masked)
     }
 
     /// Constructs a `RedactedText` only when `raw` already passes `inspect_text_clean`.

@@ -1,0 +1,10 @@
+kind = whitespace
+expect = masked
+--- input
+keep   three  spaces
+
+  indent	Bearer  secret123456  tail   
+--- output
+keep   three  spaces
+
+  indent	Bearer  [REDACTED]  tail   

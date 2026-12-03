@@ -1,0 +1,6 @@
+kind = api_key_prefix
+expect = clean
+--- input
+task-0123456789012345 desk-abcdefghijklmnop my_ghp_1234567890123456 pre_xoxb-1234567890
+--- output
+task-0123456789012345 desk-abcdefghijklmnop my_ghp_1234567890123456 pre_xoxb-1234567890

@@ -1,0 +1,6 @@
+kind = debug_endpoint
+expect = clean
+--- input
+regular ws://127.0.0.1:4317/ws/events and wss://localhost:8443/stream stay clean
+--- output
+regular ws://127.0.0.1:4317/ws/events and wss://localhost:8443/stream stay clean

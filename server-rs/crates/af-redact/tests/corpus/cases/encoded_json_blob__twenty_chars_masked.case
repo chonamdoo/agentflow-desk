@@ -1,0 +1,6 @@
+kind = encoded_json_blob
+expect = masked
+--- input
+blob eyJ0123456789abcdefg ok
+--- output
+blob [REDACTED] ok

@@ -1,0 +1,6 @@
+kind = xoxe
+expect = masked
+--- input
+xoxb-1234567890 xoxp-1234567890 xoxa-1234567890 xoxr-1234567890
+--- output
+[REDACTED] [REDACTED] [REDACTED] [REDACTED]

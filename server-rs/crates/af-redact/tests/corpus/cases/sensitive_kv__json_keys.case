@@ -1,0 +1,6 @@
+kind = sensitive_kv
+expect = masked
+--- input
+{"api_key":"secret_val_1","PWD":"/Users/dev","pwd":"secret_val_2"}
+--- output
+{"api_key":"[REDACTED]","PWD":"/Users/dev","pwd":"[REDACTED]"}

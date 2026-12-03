@@ -1,0 +1,6 @@
+kind = api_key_prefix
+expect = clean
+--- input
+short AKIAIOSFODNN7EXAMPL and long AKIAIOSFODNN7EXAMPLE1 stay clean
+--- output
+short AKIAIOSFODNN7EXAMPL and long AKIAIOSFODNN7EXAMPLE1 stay clean

@@ -1,0 +1,6 @@
+kind = debug_endpoint
+expect = masked
+--- input
+cdp ws://127.0.0.1:9222/devtools/browser/11111111-2222-3333-4444-555555555555 wss://localhost:9222/devtools/page/PAGEID9999 ws://[::1]:9222/devtools/worker/WKR9999 done
+--- output
+cdp ws://127.0.0.1:9222/devtools/browser/[REDACTED] wss://localhost:9222/devtools/page/[REDACTED] ws://[::1]:9222/devtools/worker/[REDACTED] done

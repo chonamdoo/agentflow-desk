@@ -1,0 +1,6 @@
+kind = api_key_prefix
+expect = clean
+--- input
+short slug sk-123456789012345 and sk-short-kebab stay clean
+--- output
+short slug sk-123456789012345 and sk-short-kebab stay clean

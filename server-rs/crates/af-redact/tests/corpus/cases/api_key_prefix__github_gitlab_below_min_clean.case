@@ -1,0 +1,6 @@
+kind = api_key_prefix
+expect = clean
+--- input
+ghp_123456789012345 github_pat_123456789012345 glpat-123456789012345
+--- output
+ghp_123456789012345 github_pat_123456789012345 glpat-123456789012345

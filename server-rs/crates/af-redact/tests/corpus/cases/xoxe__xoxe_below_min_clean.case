@@ -1,0 +1,6 @@
+kind = xoxe
+expect = clean
+--- input
+token xoxe-123456789 end
+--- output
+token xoxe-123456789 end

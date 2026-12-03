@@ -1,0 +1,6 @@
+kind = netrc
+expect = masked
+--- input
+default login anon password fakeDefaultPass
+--- output
+default login [REDACTED] password [REDACTED]

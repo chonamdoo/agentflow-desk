@@ -1,0 +1,6 @@
+kind = bearer
+expect = masked
+--- input
+Send bEaReR AbCdEf123456 to endpoint
+--- output
+Send bEaReR [REDACTED] to endpoint

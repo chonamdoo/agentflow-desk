@@ -1,0 +1,22 @@
+kind = netrc
+expect = masked
+--- input
+machine h1.example
+  login u1
+  macdef init
+    cd /pub
+    quit
+
+machine h2.example
+  login u2
+  password p2
+--- output
+machine h1.example
+  login [REDACTED]
+  macdef init
+    cd /pub
+    quit
+
+machine h2.example
+  login [REDACTED]
+  password [REDACTED]

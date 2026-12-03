@@ -1,0 +1,6 @@
+kind = sensitive_kv
+expect = clean
+--- input
+env PWD=/Users/dev/project OLDPWD=/tmp/prev
+--- output
+env PWD=/Users/dev/project OLDPWD=/tmp/prev

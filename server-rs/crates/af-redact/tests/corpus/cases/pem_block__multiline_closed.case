@@ -1,0 +1,13 @@
+kind = pem_block
+expect = masked
+--- input
+before
+-----BEGIN PRIVATE KEY-----
+MIIEFAKEBODYLINE1
+MIIEFAKEBODYLINE2
+-----END PRIVATE KEY-----
+after
+--- output
+before
+[REDACTED]
+after

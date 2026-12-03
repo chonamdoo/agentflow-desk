@@ -1,0 +1,6 @@
+kind = encoded_json_blob
+expect = masked
+--- input
+partial eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0 ok
+--- output
+partial [REDACTED] ok
