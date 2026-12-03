@@ -548,6 +548,43 @@ describe("Web Bot Chat 5-step pipeline and cursor state machine (A-09..A-17)", (
     );
     expect(wrongBeforeSeq.applied).toBe(false);
     expect(isLoadingOlderBotMessages(wrongBeforeSeq.state)).toBe(true);
+
+    const e3ClearedCursor = applyLatestBotMessagesPage(
+      reqA.state,
+      { botId: "bot-1", conversationId: "conv-a", generation: 0 },
+      {
+        conversationId: "conv-a",
+        messages: [
+          makeMessage({
+            messageId: "m-2",
+            conversationId: "conv-a",
+            pageSeq: "20",
+            content: "full tail",
+            contentRevision: 2,
+          }),
+        ],
+        hasMore: false,
+        nextBeforeSeq: null,
+      },
+    );
+    expect(e3ClearedCursor.applied).toBe(true);
+    expect(e3ClearedCursor.resetGap).toBe(false);
+    expect(e3ClearedCursor.state.olderCursor).toBeNull();
+    expect(e3ClearedCursor.state.olderLoadGeneration).toBe(1);
+    expect(isLoadingOlderBotMessages(e3ClearedCursor.state)).toBe(false);
+
+    const staleAfterE3CursorChange = applyOlderBotMessagesPage(
+      e3ClearedCursor.state,
+      reqA.request as NonNullable<typeof reqA.request>,
+      {
+        conversationId: "conv-a",
+        messages: [makeMessage({ messageId: "m-1", conversationId: "conv-a", pageSeq: "10" })],
+        hasMore: false,
+        nextBeforeSeq: null,
+      },
+    );
+    expect(staleAfterE3CursorChange.applied).toBe(false);
+    expect(isLoadingOlderBotMessages(staleAfterE3CursorChange.state)).toBe(false);
   });
 
   it("A-17: renders rows without phase or with unknown phase while keeping stream active", () => {

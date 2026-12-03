@@ -226,7 +226,7 @@ export function isFinalBotMessagePhase(phase: ParsedBotMessagePhase): boolean {
 }
 
 const TolerantBotMessagePhase = z
-  .string()
+  .unknown()
   .transform((value): ParsedBotMessagePhase => parseBotMessagePhase(value));
 
 export const BotChatMessagePayload = z.object({

@@ -303,6 +303,7 @@ export function applyLatestBotMessagesPage(
     : localMax === null
       ? respOlderCursor
       : state.olderCursor;
+  const cursorChanged = nextOlderCursor !== state.olderCursor;
 
   return {
     state: {
@@ -310,6 +311,10 @@ export function applyLatestBotMessagesPage(
       conversationId: target,
       rows: mergeBotChatMessages(state.rows, filtered),
       olderCursor: nextOlderCursor,
+      olderLoadGeneration: cursorChanged
+        ? state.olderLoadGeneration + 1
+        : state.olderLoadGeneration,
+      olderRequest: cursorChanged ? null : state.olderRequest,
     },
     applied: true,
     resetGap: false,

@@ -366,6 +366,28 @@ describe("Bot Platform realtime WS event contracts", () => {
       false,
     );
 
+    const nullPhasePayload = BotChatMessagePayload.parse({
+      botId: "bot-research-1",
+      conversationId: "conv-1",
+      messageId: "msg-asst-null-phase",
+      phase: null,
+    });
+    expect(nullPhasePayload.phase).toBe("unknown");
+    expect(isFinalBotMessagePhase(parseBotMessagePhase(nullPhasePayload.phase))).toBe(false);
+
+    const numericPhaseDto = BotChatMessageDto.parse({
+      messageId: "msg-asst-num-phase",
+      conversationId: "conv-1",
+      botId: "bot-research-1",
+      seq: 3,
+      role: "assistant",
+      content: "non-string phase row",
+      phase: 99,
+      createdAt: 1_700_000_002_000,
+    });
+    expect(numericPhaseDto.phase).toBe("unknown");
+    expect(isFinalBotMessagePhase(parseBotMessagePhase(numericPhaseDto.phase))).toBe(false);
+
     const page = BotChatMessagesPageDto.parse({
       ok: true,
       botId: "bot-research-1",

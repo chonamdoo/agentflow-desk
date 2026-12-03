@@ -226,11 +226,7 @@ export type BotRoomChainStatus =
   | "archived"
   | "halted_loop";
 
-export type RoomOwnerCardKind =
-  | "ask_owner"
-  | "halted_loop"
-  | "halted_budget"
-  | "action_proposal";
+export type RoomOwnerCardKind = "ask_owner" | "halted_loop" | "halted_budget" | "action_proposal";
 
 export type RoomOwnerCardStatus = "pending" | "committed" | "dismissed" | "expired";
 
@@ -376,9 +372,7 @@ export function isBudgetHaltedRoom(
   return room.state?.trim().toUpperCase() === "HALTED_BUDGET";
 }
 
-export function isHaltedRoom(
-  room: Pick<BotRoomSummary, "activeChainStatus" | "state">,
-): boolean {
+export function isHaltedRoom(room: Pick<BotRoomSummary, "activeChainStatus" | "state">): boolean {
   if (room.activeChainStatus === "halted" || room.activeChainStatus === "halted_loop") {
     return true;
   }
@@ -391,10 +385,7 @@ export function isHaltedRoom(
   );
 }
 
-export function mapRoomStatusToFsm(
-  status: BotRoomChainStatus,
-  state?: string,
-): RoomState {
+export function mapRoomStatusToFsm(status: BotRoomChainStatus, state?: string): RoomState {
   const normalizedState = state?.trim().toUpperCase() ?? "";
   if (normalizedState === "HALTED_BUDGET") return "HALTED_BUDGET";
   if (normalizedState === "HALTED_LOOP") return "HALTED_LOOP";
@@ -569,9 +560,11 @@ const ROOM_CHAIN_META: Record<
   archived: { tone: "idle", label: "보관됨", glyph: "idle" },
 };
 
-export function resolveRoomChainMeta(
-  room: Pick<BotRoomSummary, "activeChainStatus" | "state">,
-): { tone: ToneKey; label: string; glyph: "idle" | "working" | "blocked" | "done" } {
+export function resolveRoomChainMeta(room: Pick<BotRoomSummary, "activeChainStatus" | "state">): {
+  tone: ToneKey;
+  label: string;
+  glyph: "idle" | "working" | "blocked" | "done";
+} {
   const normalizedState = room.state?.trim().toUpperCase() ?? "";
   if (normalizedState === "HALTED_BUDGET") {
     return { tone: "taint", label: "예산 중단", glyph: "blocked" };
@@ -1369,19 +1362,13 @@ export function BotWorkspace({
       })),
     [orderedBots],
   );
-  const mentionBotNames = useMemo(
-    () => orderedBots.map((bot) => bot.name),
-    [orderedBots],
-  );
+  const mentionBotNames = useMemo(() => orderedBots.map((bot) => bot.name), [orderedBots]);
   const mentionTrigger = useMemo(
     () => (slashMenuOpen ? null : extractAtMentionQuery(runPrompt, runPromptCaret)),
     [slashMenuOpen, runPrompt, runPromptCaret],
   );
   const mentionMatches = useMemo(
-    () =>
-      mentionTrigger
-        ? filterMentionCandidates(mentionCandidates, mentionTrigger.query)
-        : [],
+    () => (mentionTrigger ? filterMentionCandidates(mentionCandidates, mentionTrigger.query) : []),
     [mentionCandidates, mentionTrigger],
   );
   const mentionResetKey = `${mentionTrigger?.query ?? ""}\0${activeBotId ?? ""}`;
@@ -2226,239 +2213,245 @@ export function BotWorkspace({
                     </div>
                   ) : null}
                   <ul className="flex flex-col gap-3.5 pb-3">
-                  {chronologicalMessages.map((msg) => {
-                    const isUser = msg.role === "user";
-                    const isCtxOpen = msgContextMenu?.messageId === msg.messageId;
-                    if (isUser) {
+                    {chronologicalMessages.map((msg) => {
+                      const isUser = msg.role === "user";
+                      const isCtxOpen = msgContextMenu?.messageId === msg.messageId;
+                      if (isUser) {
+                        return (
+                          <li
+                            key={msg.messageId}
+                            data-testid={`bot-chat-msg-${msg.messageId}`}
+                            className="ds-card-enter flex justify-end text-xs"
+                            onContextMenu={(event) => {
+                              event.preventDefault();
+                              setMsgContextMenu({
+                                messageId: msg.messageId,
+                                sender: "나",
+                                content: msg.content,
+                                x: event.clientX,
+                                y: event.clientY,
+                              });
+                            }}
+                          >
+                            <div
+                              data-ctx-open={isCtxOpen ? "" : undefined}
+                              className="keep max-w-[85%] rounded-[14px] rounded-br-[4px] border border-[var(--line-2,var(--border))] bg-[var(--s2,var(--secondary))] px-3.5 py-2 text-[13px] leading-relaxed tracking-normal text-foreground shadow-[inset_0_1px_0_var(--hl,oklch(1_0_0/7%)),var(--lift-1)]"
+                            >
+                              <MentionHighlightedText
+                                text={msg.content}
+                                botNames={mentionBotNames}
+                              />
+                            </div>
+                          </li>
+                        );
+                      }
+                      const messagePhase = resolveBotMessagePhase(msg);
+                      const messageFinal = isBotMessageFinal(msg);
+                      const messageInProgress = isBotMessageInProgress(msg);
+                      const statusMeta =
+                        msg.phase !== undefined
+                          ? messageInProgress
+                            ? {
+                                tone: "running" as const,
+                                glyph: "working" as const,
+                                label: "진행 중",
+                              }
+                            : messagePhase === "failed"
+                              ? { tone: "failed" as const, glyph: "alert" as const, label: "실패" }
+                              : messagePhase === "done"
+                                ? { tone: "done" as const, glyph: "done" as const, label: "완료" }
+                                : mapRunStateMeta(msg.statusCode ?? "completed")
+                          : mapRunStateMeta(msg.statusCode ?? "completed");
+                      const showStatusBadge =
+                        msg.phase !== undefined
+                          ? messageInProgress || messagePhase === "failed"
+                          : Boolean(msg.statusCode && msg.statusCode !== "completed");
+                      const toolEvents = msg.toolEvents ?? [];
+                      const botCallItems = parseBotCallToolEvents(toolEvents);
+                      const regularToolEvents = toolEvents.filter((ev) => !isBotCallToolEvent(ev));
+                      const cleanContent = sanitizeBotSummaryDisplay(msg.content);
                       return (
                         <li
                           key={msg.messageId}
                           data-testid={`bot-chat-msg-${msg.messageId}`}
-                          className="ds-card-enter flex justify-end text-xs"
+                          data-message-phase={messagePhase}
+                          data-message-final={messageFinal ? "true" : "false"}
+                          className="flex items-start gap-2.5 text-xs"
                           onContextMenu={(event) => {
                             event.preventDefault();
                             setMsgContextMenu({
                               messageId: msg.messageId,
-                              sender: "나",
-                              content: msg.content,
+                              sender: activeBot.name,
+                              content: cleanContent,
                               x: event.clientX,
                               y: event.clientY,
                             });
                           }}
                         >
+                          <BotCharacter
+                            seed={`${activeBot.botId}:${activeBot.name}`}
+                            state={
+                              messageInProgress
+                                ? "WORKING"
+                                : statusMeta.tone === "needs"
+                                  ? "NEEDS_YOU"
+                                  : "IDLE"
+                            }
+                            size={24}
+                            ground="var(--s1, var(--card))"
+                            showPip={false}
+                            className="mt-0.5 shrink-0"
+                          />
                           <div
                             data-ctx-open={isCtxOpen ? "" : undefined}
-                            className="keep max-w-[85%] rounded-[14px] rounded-br-[4px] border border-[var(--line-2,var(--border))] bg-[var(--s2,var(--secondary))] px-3.5 py-2 text-[13px] leading-relaxed tracking-normal text-foreground shadow-[inset_0_1px_0_var(--hl,oklch(1_0_0/7%)),var(--lift-1)]"
+                            className="min-w-0 flex-1 space-y-1.5 rounded-[14px] rounded-tl-[4px] border border-[var(--line,var(--border))] bg-[var(--sunk,var(--panel))] px-3.5 py-2.5"
                           >
-                            <MentionHighlightedText
-                              text={msg.content}
-                              botNames={mentionBotNames}
-                            />
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="text-[11px] font-semibold text-muted-foreground">
+                                {activeBot.name}
+                              </span>
+                              {showStatusBadge ? (
+                                <ToneBadge tone={statusMeta.tone} glyph={statusMeta.glyph}>
+                                  {statusMeta.label}
+                                </ToneBadge>
+                              ) : null}
+                            </div>
+                            <div className="text-[13px] leading-relaxed text-foreground">
+                              <Markdown>{cleanContent}</Markdown>
+                            </div>
+                            <BotCallCardList items={botCallItems} />
+                            {regularToolEvents.length > 0 ? (
+                              <details
+                                data-testid={`bot-chat-tools-${msg.messageId}`}
+                                className="pt-1 text-[11px] text-muted-foreground"
+                              >
+                                <summary className="cursor-pointer select-none font-medium hover:text-foreground">
+                                  사용한 도구 ({regularToolEvents.length})
+                                </summary>
+                                <div className="mt-1.5 flex flex-col gap-1 rounded-[8px] border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] px-2.5 py-1.5 font-mono text-[10.5px]">
+                                  {regularToolEvents.map((ev) => (
+                                    <div
+                                      key={`${msg.messageId}-tool-${ev.tool}-${ev.status}-${ev.approvalId ?? ev.summary ?? ""}`}
+                                      className="flex flex-wrap items-center gap-2"
+                                    >
+                                      <span className="font-semibold text-foreground">
+                                        {ev.tool}
+                                      </span>
+                                      <span>{ev.status}</span>
+                                      {ev.summary ? (
+                                        <span className="truncate text-muted-foreground">
+                                          {sanitizeBotSummaryDisplay(ev.summary)}
+                                        </span>
+                                      ) : null}
+                                    </div>
+                                  ))}
+                                </div>
+                              </details>
+                            ) : null}
                           </div>
                         </li>
                       );
-                    }
-                    const messagePhase = resolveBotMessagePhase(msg);
-                    const messageFinal = isBotMessageFinal(msg);
-                    const messageInProgress = isBotMessageInProgress(msg);
-                    const statusMeta =
-                      msg.phase !== undefined
-                        ? messageInProgress
-                          ? { tone: "running" as const, glyph: "working" as const, label: "진행 중" }
-                          : messagePhase === "failed"
-                            ? { tone: "failed" as const, glyph: "alert" as const, label: "실패" }
-                            : messagePhase === "done"
-                              ? { tone: "done" as const, glyph: "done" as const, label: "완료" }
-                              : mapRunStateMeta(msg.statusCode ?? "completed")
-                        : mapRunStateMeta(msg.statusCode ?? "completed");
-                    const showStatusBadge =
-                      msg.phase !== undefined
-                        ? messageInProgress || messagePhase === "failed"
-                        : Boolean(msg.statusCode && msg.statusCode !== "completed");
-                    const toolEvents = msg.toolEvents ?? [];
-                    const botCallItems = parseBotCallToolEvents(toolEvents);
-                    const regularToolEvents = toolEvents.filter((ev) => !isBotCallToolEvent(ev));
-                    const cleanContent = sanitizeBotSummaryDisplay(msg.content);
-                    return (
-                      <li
-                        key={msg.messageId}
-                        data-testid={`bot-chat-msg-${msg.messageId}`}
-                        data-message-phase={messagePhase}
-                        data-message-final={messageFinal ? "true" : "false"}
-                        className="flex items-start gap-2.5 text-xs"
-                        onContextMenu={(event) => {
-                          event.preventDefault();
-                          setMsgContextMenu({
-                            messageId: msg.messageId,
-                            sender: activeBot.name,
-                            content: cleanContent,
-                            x: event.clientX,
-                            y: event.clientY,
-                          });
-                        }}
-                      >
-                        <BotCharacter
-                          seed={`${activeBot.botId}:${activeBot.name}`}
-                          state={
-                            messageInProgress
-                              ? "WORKING"
-                              : statusMeta.tone === "needs"
-                                ? "NEEDS_YOU"
-                                : "IDLE"
-                          }
-                          size={24}
-                          ground="var(--s1, var(--card))"
-                          showPip={false}
-                          className="mt-0.5 shrink-0"
-                        />
-                        <div
-                          data-ctx-open={isCtxOpen ? "" : undefined}
-                          className="min-w-0 flex-1 space-y-1.5 rounded-[14px] rounded-tl-[4px] border border-[var(--line,var(--border))] bg-[var(--sunk,var(--panel))] px-3.5 py-2.5"
-                        >
-                          <div className="flex items-center justify-between gap-2">
-                            <span className="text-[11px] font-semibold text-muted-foreground">
-                              {activeBot.name}
-                            </span>
-                            {showStatusBadge ? (
-                              <ToneBadge tone={statusMeta.tone} glyph={statusMeta.glyph}>
-                                {statusMeta.label}
-                              </ToneBadge>
-                            ) : null}
-                          </div>
-                          <div className="text-[13px] leading-relaxed text-foreground">
-                            <Markdown>{cleanContent}</Markdown>
-                          </div>
-                          <BotCallCardList items={botCallItems} />
-                          {regularToolEvents.length > 0 ? (
-                            <details
-                              data-testid={`bot-chat-tools-${msg.messageId}`}
-                              className="pt-1 text-[11px] text-muted-foreground"
+                    })}
+                    {chronologicalMessages.length === 0
+                      ? chronologicalRuns.map((run) => {
+                          const meta = mapRunStateMeta(run.state);
+                          return (
+                            <li
+                              key={run.runId}
+                              data-testid={`bot-run-item-${run.runId}`}
+                              className="flex flex-col gap-2 text-xs"
                             >
-                              <summary className="cursor-pointer select-none font-medium hover:text-foreground">
-                                사용한 도구 ({regularToolEvents.length})
-                              </summary>
-                              <div className="mt-1.5 flex flex-col gap-1 rounded-[8px] border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] px-2.5 py-1.5 font-mono text-[10.5px]">
-                                {regularToolEvents.map((ev) => (
-                                  <div
-                                    key={`${msg.messageId}-tool-${ev.tool}-${ev.status}-${ev.approvalId ?? ev.summary ?? ""}`}
-                                    className="flex flex-wrap items-center gap-2"
-                                  >
-                                    <span className="font-semibold text-foreground">{ev.tool}</span>
-                                    <span>{ev.status}</span>
-                                    {ev.summary ? (
-                                      <span className="truncate text-muted-foreground">
-                                        {sanitizeBotSummaryDisplay(ev.summary)}
-                                      </span>
-                                    ) : null}
-                                  </div>
-                                ))}
-                              </div>
-                            </details>
-                          ) : null}
-                        </div>
-                      </li>
-                    );
-                  })}
-                  {chronologicalMessages.length === 0
-                    ? chronologicalRuns.map((run) => {
-                        const meta = mapRunStateMeta(run.state);
-                        return (
-                          <li
-                            key={run.runId}
-                            data-testid={`bot-run-item-${run.runId}`}
-                            className="flex flex-col gap-2 text-xs"
-                          >
-                            <div className="flex justify-end">
-                              <div className="max-w-[85%] rounded-[14px] rounded-br-[4px] border border-[var(--line-2,var(--border))] bg-[var(--s2,var(--secondary))] px-3.5 py-2 text-[13px] leading-relaxed break-words text-foreground">
-                                {run.prompt}
-                              </div>
-                            </div>
-                            <div className="flex items-start gap-2.5">
-                              <BotCharacter
-                                seed={`${activeBot.botId}:${activeBot.name}`}
-                                state={
-                                  meta.tone === "running"
-                                    ? "WORKING"
-                                    : meta.tone === "needs"
-                                      ? "NEEDS_YOU"
-                                      : "IDLE"
-                                }
-                                size={24}
-                                ground="var(--s1, var(--card))"
-                                showPip={false}
-                                className="mt-0.5 shrink-0"
-                              />
-                              <div className="min-w-0 flex-1 space-y-1.5 rounded-[14px] rounded-tl-[4px] border border-[var(--line,var(--border))] bg-[var(--sunk,var(--panel))] px-3.5 py-2.5">
-                                <div className="flex items-center justify-between gap-2">
-                                  <span className="text-[11px] font-semibold text-muted-foreground">
-                                    {activeBot.name}
-                                  </span>
-                                  <ToneBadge tone={meta.tone} glyph={meta.glyph}>
-                                    {meta.label}
-                                  </ToneBadge>
+                              <div className="flex justify-end">
+                                <div className="max-w-[85%] rounded-[14px] rounded-br-[4px] border border-[var(--line-2,var(--border))] bg-[var(--s2,var(--secondary))] px-3.5 py-2 text-[13px] leading-relaxed break-words text-foreground">
+                                  {run.prompt}
                                 </div>
-                                {run.summary ? (
-                                  <div className="text-[13px] leading-relaxed text-foreground">
-                                    <Markdown>{sanitizeBotSummaryDisplay(run.summary)}</Markdown>
-                                  </div>
-                                ) : (
-                                  <p className="text-[11.5px] text-muted-foreground">
-                                    {meta.tone === "running"
-                                      ? "응답을 준비하고 있습니다..."
-                                      : "실행 상태를 업데이트했습니다."}
-                                  </p>
-                                )}
-                                <details
-                                  data-testid={`bot-run-activity-${run.runId}`}
-                                  className="pt-1 text-[11px] text-muted-foreground"
-                                >
-                                  <summary className="cursor-pointer select-none font-medium hover:text-foreground">
-                                    작업 단계 보기
-                                  </summary>
-                                  <div className="mt-1.5 flex flex-wrap gap-2 rounded-[8px] border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] px-2.5 py-1.5 font-mono text-[10.5px]">
-                                    <span>상태: {meta.label}</span>
-                                    <span>기록: {run.runId.slice(0, 12)}</span>
-                                  </div>
-                                </details>
                               </div>
-                            </div>
-                          </li>
-                        );
-                      })
-                    : null}
-                  {streamingChatMessage ? (
-                    <li
-                      key={`streaming-${streamingChatMessage.messageId}`}
-                      data-testid="bot-chat-streaming"
-                      className="flex flex-col"
-                    >
-                      <WorkingCard
-                        bot={{ id: activeBot.botId, name: activeBot.name }}
-                        stage={streamingChatMessage.content.length > 0 ? "writing" : "thinking"}
-                        startedAt={
-                          streamingChatMessage.startedAt ??
-                          streamFallbackStartedAt ??
-                          runBusyStartedAt ??
-                          Date.now()
-                        }
-                        streamingText={streamingChatMessage.content}
-                        testId="bot-chat-streaming-card"
-                      />
-                    </li>
-                  ) : runBusy ? (
-                    <li
-                      key={`working-${activeBot.botId}`}
-                      data-testid="bot-chat-working"
-                      className="flex flex-col"
-                    >
-                      <WorkingCard
-                        bot={{ id: activeBot.botId, name: activeBot.name }}
-                        stage="thinking"
-                        startedAt={runBusyStartedAt ?? Date.now()}
-                        testId="bot-chat-working-card"
-                      />
-                    </li>
-                  ) : null}
+                              <div className="flex items-start gap-2.5">
+                                <BotCharacter
+                                  seed={`${activeBot.botId}:${activeBot.name}`}
+                                  state={
+                                    meta.tone === "running"
+                                      ? "WORKING"
+                                      : meta.tone === "needs"
+                                        ? "NEEDS_YOU"
+                                        : "IDLE"
+                                  }
+                                  size={24}
+                                  ground="var(--s1, var(--card))"
+                                  showPip={false}
+                                  className="mt-0.5 shrink-0"
+                                />
+                                <div className="min-w-0 flex-1 space-y-1.5 rounded-[14px] rounded-tl-[4px] border border-[var(--line,var(--border))] bg-[var(--sunk,var(--panel))] px-3.5 py-2.5">
+                                  <div className="flex items-center justify-between gap-2">
+                                    <span className="text-[11px] font-semibold text-muted-foreground">
+                                      {activeBot.name}
+                                    </span>
+                                    <ToneBadge tone={meta.tone} glyph={meta.glyph}>
+                                      {meta.label}
+                                    </ToneBadge>
+                                  </div>
+                                  {run.summary ? (
+                                    <div className="text-[13px] leading-relaxed text-foreground">
+                                      <Markdown>{sanitizeBotSummaryDisplay(run.summary)}</Markdown>
+                                    </div>
+                                  ) : (
+                                    <p className="text-[11.5px] text-muted-foreground">
+                                      {meta.tone === "running"
+                                        ? "응답을 준비하고 있습니다..."
+                                        : "실행 상태를 업데이트했습니다."}
+                                    </p>
+                                  )}
+                                  <details
+                                    data-testid={`bot-run-activity-${run.runId}`}
+                                    className="pt-1 text-[11px] text-muted-foreground"
+                                  >
+                                    <summary className="cursor-pointer select-none font-medium hover:text-foreground">
+                                      작업 단계 보기
+                                    </summary>
+                                    <div className="mt-1.5 flex flex-wrap gap-2 rounded-[8px] border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] px-2.5 py-1.5 font-mono text-[10.5px]">
+                                      <span>상태: {meta.label}</span>
+                                      <span>기록: {run.runId.slice(0, 12)}</span>
+                                    </div>
+                                  </details>
+                                </div>
+                              </div>
+                            </li>
+                          );
+                        })
+                      : null}
+                    {streamingChatMessage ? (
+                      <li
+                        key={`streaming-${streamingChatMessage.messageId}`}
+                        data-testid="bot-chat-streaming"
+                        className="flex flex-col"
+                      >
+                        <WorkingCard
+                          bot={{ id: activeBot.botId, name: activeBot.name }}
+                          stage={streamingChatMessage.content.length > 0 ? "writing" : "thinking"}
+                          startedAt={
+                            streamingChatMessage.startedAt ??
+                            streamFallbackStartedAt ??
+                            runBusyStartedAt ??
+                            Date.now()
+                          }
+                          streamingText={streamingChatMessage.content}
+                          testId="bot-chat-streaming-card"
+                        />
+                      </li>
+                    ) : runBusy ? (
+                      <li
+                        key={`working-${activeBot.botId}`}
+                        data-testid="bot-chat-working"
+                        className="flex flex-col"
+                      >
+                        <WorkingCard
+                          bot={{ id: activeBot.botId, name: activeBot.name }}
+                          stage="thinking"
+                          startedAt={runBusyStartedAt ?? Date.now()}
+                          testId="bot-chat-working-card"
+                        />
+                      </li>
+                    ) : null}
                   </ul>
                 </>
               )}
@@ -2773,287 +2766,297 @@ export function BotWorkspace({
           </section>
         ) : null}
 
-        {selectedView === "room" && activeRoom ? (() => {
-          const activeRoomMeta = resolveRoomChainMeta(activeRoom);
-          const activeRoomHalted = isHaltedRoom(activeRoom);
-          const activeRoomBudgetHalted = isBudgetHaltedRoom(activeRoom);
-          const effectiveTokenBudget =
-            activeRoom.activeChainTokenBudget ?? activeRoom.chainTokenBudget ?? 0;
-          const effectiveTokensUsed = activeRoom.activeChainTokensUsed ?? 0;
-          const roomOwnerCards = activeRoom.ownerCards ?? [];
-          return (
-          <section data-testid="room-thread-view" className="flex flex-col gap-3">
-            <header className="flex flex-wrap items-center justify-between gap-2 rounded-[12px] border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] p-3.5 shadow-[inset_0_1px_0_var(--hl,oklch(1_0_0/7%))]">
-              <div>
-                <h2 className="text-[15.5px] font-semibold text-foreground">{activeRoom.name}</h2>
-                <p className="mt-0.5 text-[11.5px] text-muted-foreground">
-                  참여 봇 {activeRoom.memberCount}명 · {activeRoomMeta.label}
-                </p>
-              </div>
-              <div className="flex flex-wrap items-center gap-1.5">
-                <ToneBadge tone={activeRoomMeta.tone} glyph={activeRoomMeta.glyph}>
-                  {activeRoomMeta.label}
-                </ToneBadge>
-                {effectiveTokenBudget > 0 ? (
-                  <ToneBadge
-                    tone={activeRoomBudgetHalted ? "taint" : "idle"}
-                    glyph={activeRoomBudgetHalted ? "blocked" : "idle"}
-                    testId="room-token-budget-badge"
-                  >
-                    토큰 {effectiveTokensUsed.toLocaleString()} /{" "}
-                    {effectiveTokenBudget.toLocaleString()}
-                  </ToneBadge>
-                ) : null}
-                <ToneBadge tone="taint" glyph="alert" testId="room-taint-indicator">
-                  {activeRoomHalted
-                    ? "오염 전파 · 권한을 초안까지로 내림"
-                    : "오염 0 · 권한 상한 없음"}
-                </ToneBadge>
-                {activeBot ? (
-                  <button
-                    type="button"
-                    onClick={() => selectBot(activeBot.botId)}
-                    className={`${AF_BTN_SECONDARY} px-2.5 py-1 text-[11px]`}
-                  >
-                    봇 대화로 돌아가기
-                  </button>
-                ) : null}
-              </div>
-            </header>
-
-            <div
-              data-testid="room-fsm-states"
-              className="flex flex-wrap items-center gap-1.5 rounded-[12px] border border-[var(--line,var(--border))] bg-[var(--sunk,var(--panel))] px-3 py-2"
-            >
-              {ROOM_STATE_ORDER.map((roomState) => {
-                const meta = ROOM_STATES[roomState];
-                const isCurrent =
-                  mapRoomStatusToFsm(activeRoom.activeChainStatus, activeRoom.state) === roomState;
-                return (
-                  <span
-                    key={roomState}
-                    data-active={isCurrent ? "true" : "false"}
-                    style={isCurrent ? tonePillStyle(meta.tone) : undefined}
-                    className={`inline-flex items-center gap-1.5 rounded-full border px-2 py-0.5 text-[10.5px] ${
-                      isCurrent
-                        ? "border-transparent font-bold"
-                        : "border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] text-muted-foreground"
-                    }`}
-                  >
-                    <span
-                      className="size-1.5 rounded-full"
-                      style={{ background: TONE_VARS[meta.tone] }}
-                    />
-                    <span>{meta.labelKo}</span>
-                  </span>
-                );
-              })}
-            </div>
-
-            {(() => {
-              const items: readonly WorkingRoomItem[] =
-                roomWorkingItems && roomWorkingItems.length > 0
-                  ? roomWorkingItems
-                  : activeRoom.activeChainStatus === "running" && bots.length > 0
-                    ? (() => {
-                        const participants = bots.slice(0, Math.max(1, activeRoom.memberCount));
-                        const hasActive = participants.some(
-                          (b) =>
-                            b.status === "thinking" ||
-                            b.status === "browsing" ||
-                            b.status === "delegating",
-                        );
-                        return participants.map((participant, idx) => {
-                          const isBotActive =
-                            participant.status === "thinking" ||
-                            participant.status === "browsing" ||
-                            participant.status === "delegating" ||
-                            (!hasActive && idx === 0);
-                          return {
-                            id: participant.botId,
-                            bot: { id: participant.botId, name: participant.name },
-                            stage: participant.status === "browsing" ? "reading" : "thinking",
-                            status:
-                              participant.status === "paused"
-                                ? "stopped"
-                                : isBotActive
-                                  ? "running"
-                                  : "waiting",
-                            startedAt: roomStartedAt,
-                            onStop: onToggleBotState
-                              ? () => onToggleBotState(participant.botId, "paused")
-                              : undefined,
-                          } satisfies WorkingRoomItem;
-                        });
-                      })()
-                    : [];
-              if (items.length === 0) return null;
+        {selectedView === "room" && activeRoom
+          ? (() => {
+              const activeRoomMeta = resolveRoomChainMeta(activeRoom);
+              const activeRoomHalted = isHaltedRoom(activeRoom);
+              const activeRoomBudgetHalted = isBudgetHaltedRoom(activeRoom);
+              const effectiveTokenBudget =
+                activeRoom.activeChainTokenBudget ?? activeRoom.chainTokenBudget ?? 0;
+              const effectiveTokensUsed = activeRoom.activeChainTokensUsed ?? 0;
+              const roomOwnerCards = activeRoom.ownerCards ?? [];
               return (
-                <WorkingRoom
-                  roomName={activeRoom.name}
-                  items={items}
-                  onStopAll={
-                    onStopRoom
-                      ? () => onStopRoom(activeRoom.roomId)
-                      : onToggleBotState
-                        ? () => {
-                            for (const item of items) {
-                              if (item.status === "running" || item.status === "late") {
-                                onToggleBotState(item.id, "paused");
-                              }
-                            }
-                          }
-                        : undefined
-                  }
-                  testId="room-working-panel"
-                />
-              );
-            })()}
-
-            {activeRoomHalted ? (
-              <div style={toneSurfaceStyle("taint")} className="rounded-[12px] p-3.5 text-xs">
-                <p
-                  className="flex items-center gap-1.5 font-semibold"
-                  style={{ color: TONE_VARS.taint }}
-                >
-                  <StatusGlyph kind="alert" className="size-4" />
-                  <span>
-                    {activeRoomBudgetHalted
-                      ? "토큰 예산 한도 도달 · 대화 일시 중단됨"
-                      : "외부 입력 감지 · 승인 상한 제한됨"}
-                  </span>
-                </p>
-                <p className="mt-1 text-foreground/80">
-                  {activeRoomBudgetHalted
-                    ? "체인 토큰 예산 한도에 도달해 그룹 대화가 멈췄습니다. 데스크톱 또는 모바일에서 확인 후 이어갈 수 있습니다."
-                    : "외부 입력 또는 반복 한계 감지로 그룹 대화가 종료되었습니다. 모든 외부 발송과 프로젝트 작업 맡기기는 실행 전 반드시 확인합니다."}
-                </p>
-              </div>
-            ) : null}
-
-            {roomOwnerCards.length > 0 ? (
-              <div
-                data-testid="room-owner-cards"
-                className="flex flex-col gap-2 rounded-[12px] border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] p-3"
-              >
-                <p className="text-[10.5px] font-bold tracking-[0.06em] text-muted-foreground">
-                  확인 및 제안 카드 ({roomOwnerCards.length})
-                </p>
-                <ul className="flex flex-col gap-2">
-                  {roomOwnerCards.map((card) => {
-                    const statusMeta = formatOwnerCardStatusKo(card);
-                    const settledSummary = formatOwnerCardSettledSummaryKo(card);
-                    return (
-                      <li
-                        key={card.cardId}
-                        data-testid={`room-owner-card-${card.cardId}`}
-                        data-card-kind={card.kind}
-                        data-card-settled={statusMeta.settled ? "true" : "false"}
-                        className="rounded-[10px] border border-[var(--line,var(--border))] bg-[var(--sunk,var(--panel))] p-2.5 text-xs"
-                      >
-                        <div className="flex flex-wrap items-center justify-between gap-1.5">
-                          <span className="font-semibold text-foreground">
-                            {formatOwnerCardKindKo(card.kind)}
-                          </span>
-                          <ToneBadge
-                            tone={statusMeta.tone}
-                            glyph={statusMeta.settled ? "done" : "needs"}
-                          >
-                            {statusMeta.label}
-                          </ToneBadge>
-                        </div>
-                        {card.prompt ? (
-                          <p className="mt-1 text-foreground/90">{card.prompt}</p>
-                        ) : null}
-                        {card.reason ? (
-                          <p className="mt-0.5 text-[11px] text-muted-foreground">{card.reason}</p>
-                        ) : null}
-                        {settledSummary && settledSummary !== statusMeta.label ? (
-                          <p className="mt-1 text-[11px] font-medium text-muted-foreground">
-                            {settledSummary}
-                          </p>
-                        ) : null}
-                      </li>
-                    );
-                  })}
-                </ul>
-              </div>
-            ) : null}
-
-            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-              <div
-                data-testid="room-anti-loop-banner"
-                className="rounded-[12px] border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] p-3"
-              >
-                <p className="mb-2 text-[10px] font-bold tracking-[0.1em] text-muted-foreground uppercase">
-                  반복 방지 링 · 무한 반복 방지 ({ANTI_LOOP_CONDITIONS.length}대 조건)
-                </p>
-                <dl className="kv text-[11px]">
-                  {ANTI_LOOP_CONDITIONS.map((cond) => (
-                    <div key={cond.id} className="contents">
-                      <dt className="text-muted-foreground" title={cond.descriptionKo}>
-                        {cond.label}
-                      </dt>
-                      <dd className="font-mono text-foreground">
-                        {cond.id === "duplicate_edge" && activeRoomHalted
-                          ? "종료됨"
-                          : cond.limit}
-                      </dd>
+                <section data-testid="room-thread-view" className="flex flex-col gap-3">
+                  <header className="flex flex-wrap items-center justify-between gap-2 rounded-[12px] border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] p-3.5 shadow-[inset_0_1px_0_var(--hl,oklch(1_0_0/7%))]">
+                    <div>
+                      <h2 className="text-[15.5px] font-semibold text-foreground">
+                        {activeRoom.name}
+                      </h2>
+                      <p className="mt-0.5 text-[11.5px] text-muted-foreground">
+                        참여 봇 {activeRoom.memberCount}명 · {activeRoomMeta.label}
+                      </p>
                     </div>
-                  ))}
-                </dl>
-              </div>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <ToneBadge tone={activeRoomMeta.tone} glyph={activeRoomMeta.glyph}>
+                        {activeRoomMeta.label}
+                      </ToneBadge>
+                      {effectiveTokenBudget > 0 ? (
+                        <ToneBadge
+                          tone={activeRoomBudgetHalted ? "taint" : "idle"}
+                          glyph={activeRoomBudgetHalted ? "blocked" : "idle"}
+                          testId="room-token-budget-badge"
+                        >
+                          토큰 {effectiveTokensUsed.toLocaleString()} /{" "}
+                          {effectiveTokenBudget.toLocaleString()}
+                        </ToneBadge>
+                      ) : null}
+                      <ToneBadge tone="taint" glyph="alert" testId="room-taint-indicator">
+                        {activeRoomHalted
+                          ? "오염 전파 · 권한을 초안까지로 내림"
+                          : "오염 0 · 권한 상한 없음"}
+                      </ToneBadge>
+                      {activeBot ? (
+                        <button
+                          type="button"
+                          onClick={() => selectBot(activeBot.botId)}
+                          className={`${AF_BTN_SECONDARY} px-2.5 py-1 text-[11px]`}
+                        >
+                          봇 대화로 돌아가기
+                        </button>
+                      ) : null}
+                    </div>
+                  </header>
 
-              <details
-                data-diagnostics-drawer="true"
-                className="rounded-[12px] border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] p-3"
-              >
-                <summary className="cursor-pointer select-none text-[11px] font-semibold text-muted-foreground hover:text-foreground">
-                  체인 보안 원장 · 보안 실행 기록
-                </summary>
-                <dl className="kv mt-2 text-[11px]">
-                  <dt className="text-muted-foreground">그룹 ID</dt>
-                  <dd className="truncate font-mono text-foreground">{activeRoom.roomId}</dd>
-                  <dt className="text-muted-foreground">권한 기준</dt>
-                  <dd className="text-foreground">사용자 승인 우선</dd>
-                  <dt className="text-muted-foreground">외부 입력 감시</dt>
-                  <dd className="text-foreground">자동 보호</dd>
-                  <dt className="text-muted-foreground">상태</dt>
-                  <dd className="text-foreground">{activeRoomMeta.label}</dd>
-                </dl>
-              </details>
-            </div>
-
-            {afProjects.length > 0 ? (
-              <div
-                data-testid="room-af-delegation-link"
-                className="flex flex-wrap items-center justify-between gap-2 rounded-[12px] border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] px-3.5 py-2.5 text-xs"
-              >
-                <div className="min-w-0 flex-1">
-                  <div className="font-semibold text-foreground">
-                    연결된 프로젝트 · {afProjects[0]?.name}
+                  <div
+                    data-testid="room-fsm-states"
+                    className="flex flex-wrap items-center gap-1.5 rounded-[12px] border border-[var(--line,var(--border))] bg-[var(--sunk,var(--panel))] px-3 py-2"
+                  >
+                    {ROOM_STATE_ORDER.map((roomState) => {
+                      const meta = ROOM_STATES[roomState];
+                      const isCurrent =
+                        mapRoomStatusToFsm(activeRoom.activeChainStatus, activeRoom.state) ===
+                        roomState;
+                      return (
+                        <span
+                          key={roomState}
+                          data-active={isCurrent ? "true" : "false"}
+                          style={isCurrent ? tonePillStyle(meta.tone) : undefined}
+                          className={`inline-flex items-center gap-1.5 rounded-full border px-2 py-0.5 text-[10.5px] ${
+                            isCurrent
+                              ? "border-transparent font-bold"
+                              : "border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] text-muted-foreground"
+                          }`}
+                        >
+                          <span
+                            className="size-1.5 rounded-full"
+                            style={{ background: TONE_VARS[meta.tone] }}
+                          />
+                          <span>{meta.labelKo}</span>
+                        </span>
+                      );
+                    })}
                   </div>
-                  <p className="mt-0.5 text-[11px] text-muted-foreground">
-                    승인과 병합은 해당 프로젝트 화면에서 진행합니다.
-                  </p>
-                </div>
-                <a
-                  href={`/projects/${encodeURIComponent(afProjects[0]?.id ?? "")}`}
-                  className="inline-flex shrink-0 items-center gap-1 text-xs font-semibold underline underline-offset-2"
-                  style={{ color: TONE_VARS.human }}
-                >
-                  프로젝트 열기
-                </a>
-              </div>
-            ) : null}
 
-            <div className={`${AF_SURFACE_WELL} px-3 py-2 text-[11px] text-muted-foreground`}>
-              수신 봇은 송신 봇의 권한을 상속하지 않습니다 · 순차 전달 전용 · 사용자 메시지 도착 시
-              현재 작업을 안전하게 넘깁니다
-            </div>
-          </section>
-          );
-        })() : null}
+                  {(() => {
+                    const items: readonly WorkingRoomItem[] =
+                      roomWorkingItems && roomWorkingItems.length > 0
+                        ? roomWorkingItems
+                        : activeRoom.activeChainStatus === "running" && bots.length > 0
+                          ? (() => {
+                              const participants = bots.slice(
+                                0,
+                                Math.max(1, activeRoom.memberCount),
+                              );
+                              const hasActive = participants.some(
+                                (b) =>
+                                  b.status === "thinking" ||
+                                  b.status === "browsing" ||
+                                  b.status === "delegating",
+                              );
+                              return participants.map((participant, idx) => {
+                                const isBotActive =
+                                  participant.status === "thinking" ||
+                                  participant.status === "browsing" ||
+                                  participant.status === "delegating" ||
+                                  (!hasActive && idx === 0);
+                                return {
+                                  id: participant.botId,
+                                  bot: { id: participant.botId, name: participant.name },
+                                  stage: participant.status === "browsing" ? "reading" : "thinking",
+                                  status:
+                                    participant.status === "paused"
+                                      ? "stopped"
+                                      : isBotActive
+                                        ? "running"
+                                        : "waiting",
+                                  startedAt: roomStartedAt,
+                                  onStop: onToggleBotState
+                                    ? () => onToggleBotState(participant.botId, "paused")
+                                    : undefined,
+                                } satisfies WorkingRoomItem;
+                              });
+                            })()
+                          : [];
+                    if (items.length === 0) return null;
+                    return (
+                      <WorkingRoom
+                        roomName={activeRoom.name}
+                        items={items}
+                        onStopAll={
+                          onStopRoom
+                            ? () => onStopRoom(activeRoom.roomId)
+                            : onToggleBotState
+                              ? () => {
+                                  for (const item of items) {
+                                    if (item.status === "running" || item.status === "late") {
+                                      onToggleBotState(item.id, "paused");
+                                    }
+                                  }
+                                }
+                              : undefined
+                        }
+                        testId="room-working-panel"
+                      />
+                    );
+                  })()}
+
+                  {activeRoomHalted ? (
+                    <div style={toneSurfaceStyle("taint")} className="rounded-[12px] p-3.5 text-xs">
+                      <p
+                        className="flex items-center gap-1.5 font-semibold"
+                        style={{ color: TONE_VARS.taint }}
+                      >
+                        <StatusGlyph kind="alert" className="size-4" />
+                        <span>
+                          {activeRoomBudgetHalted
+                            ? "토큰 예산 한도 도달 · 대화 일시 중단됨"
+                            : "외부 입력 감지 · 승인 상한 제한됨"}
+                        </span>
+                      </p>
+                      <p className="mt-1 text-foreground/80">
+                        {activeRoomBudgetHalted
+                          ? "체인 토큰 예산 한도에 도달해 그룹 대화가 멈췄습니다. 데스크톱 또는 모바일에서 확인 후 이어갈 수 있습니다."
+                          : "외부 입력 또는 반복 한계 감지로 그룹 대화가 종료되었습니다. 모든 외부 발송과 프로젝트 작업 맡기기는 실행 전 반드시 확인합니다."}
+                      </p>
+                    </div>
+                  ) : null}
+
+                  {roomOwnerCards.length > 0 ? (
+                    <div
+                      data-testid="room-owner-cards"
+                      className="flex flex-col gap-2 rounded-[12px] border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] p-3"
+                    >
+                      <p className="text-[10.5px] font-bold tracking-[0.06em] text-muted-foreground">
+                        확인 및 제안 카드 ({roomOwnerCards.length})
+                      </p>
+                      <ul className="flex flex-col gap-2">
+                        {roomOwnerCards.map((card) => {
+                          const statusMeta = formatOwnerCardStatusKo(card);
+                          const settledSummary = formatOwnerCardSettledSummaryKo(card);
+                          return (
+                            <li
+                              key={card.cardId}
+                              data-testid={`room-owner-card-${card.cardId}`}
+                              data-card-kind={card.kind}
+                              data-card-settled={statusMeta.settled ? "true" : "false"}
+                              className="rounded-[10px] border border-[var(--line,var(--border))] bg-[var(--sunk,var(--panel))] p-2.5 text-xs"
+                            >
+                              <div className="flex flex-wrap items-center justify-between gap-1.5">
+                                <span className="font-semibold text-foreground">
+                                  {formatOwnerCardKindKo(card.kind)}
+                                </span>
+                                <ToneBadge
+                                  tone={statusMeta.tone}
+                                  glyph={statusMeta.settled ? "done" : "needs"}
+                                >
+                                  {statusMeta.label}
+                                </ToneBadge>
+                              </div>
+                              {card.prompt ? (
+                                <p className="mt-1 text-foreground/90">{card.prompt}</p>
+                              ) : null}
+                              {card.reason ? (
+                                <p className="mt-0.5 text-[11px] text-muted-foreground">
+                                  {card.reason}
+                                </p>
+                              ) : null}
+                              {settledSummary && settledSummary !== statusMeta.label ? (
+                                <p className="mt-1 text-[11px] font-medium text-muted-foreground">
+                                  {settledSummary}
+                                </p>
+                              ) : null}
+                            </li>
+                          );
+                        })}
+                      </ul>
+                    </div>
+                  ) : null}
+
+                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                    <div
+                      data-testid="room-anti-loop-banner"
+                      className="rounded-[12px] border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] p-3"
+                    >
+                      <p className="mb-2 text-[10px] font-bold tracking-[0.1em] text-muted-foreground uppercase">
+                        반복 방지 링 · 무한 반복 방지 ({ANTI_LOOP_CONDITIONS.length}대 조건)
+                      </p>
+                      <dl className="kv text-[11px]">
+                        {ANTI_LOOP_CONDITIONS.map((cond) => (
+                          <div key={cond.id} className="contents">
+                            <dt className="text-muted-foreground" title={cond.descriptionKo}>
+                              {cond.label}
+                            </dt>
+                            <dd className="font-mono text-foreground">
+                              {cond.id === "duplicate_edge" && activeRoomHalted
+                                ? "종료됨"
+                                : cond.limit}
+                            </dd>
+                          </div>
+                        ))}
+                      </dl>
+                    </div>
+
+                    <details
+                      data-diagnostics-drawer="true"
+                      className="rounded-[12px] border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] p-3"
+                    >
+                      <summary className="cursor-pointer select-none text-[11px] font-semibold text-muted-foreground hover:text-foreground">
+                        체인 보안 원장 · 보안 실행 기록
+                      </summary>
+                      <dl className="kv mt-2 text-[11px]">
+                        <dt className="text-muted-foreground">그룹 ID</dt>
+                        <dd className="truncate font-mono text-foreground">{activeRoom.roomId}</dd>
+                        <dt className="text-muted-foreground">권한 기준</dt>
+                        <dd className="text-foreground">사용자 승인 우선</dd>
+                        <dt className="text-muted-foreground">외부 입력 감시</dt>
+                        <dd className="text-foreground">자동 보호</dd>
+                        <dt className="text-muted-foreground">상태</dt>
+                        <dd className="text-foreground">{activeRoomMeta.label}</dd>
+                      </dl>
+                    </details>
+                  </div>
+
+                  {afProjects.length > 0 ? (
+                    <div
+                      data-testid="room-af-delegation-link"
+                      className="flex flex-wrap items-center justify-between gap-2 rounded-[12px] border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] px-3.5 py-2.5 text-xs"
+                    >
+                      <div className="min-w-0 flex-1">
+                        <div className="font-semibold text-foreground">
+                          연결된 프로젝트 · {afProjects[0]?.name}
+                        </div>
+                        <p className="mt-0.5 text-[11px] text-muted-foreground">
+                          승인과 병합은 해당 프로젝트 화면에서 진행합니다.
+                        </p>
+                      </div>
+                      <a
+                        href={`/projects/${encodeURIComponent(afProjects[0]?.id ?? "")}`}
+                        className="inline-flex shrink-0 items-center gap-1 text-xs font-semibold underline underline-offset-2"
+                        style={{ color: TONE_VARS.human }}
+                      >
+                        프로젝트 열기
+                      </a>
+                    </div>
+                  ) : null}
+
+                  <div className={`${AF_SURFACE_WELL} px-3 py-2 text-[11px] text-muted-foreground`}>
+                    수신 봇은 송신 봇의 권한을 상속하지 않습니다 · 순차 전달 전용 · 사용자 메시지
+                    도착 시 현재 작업을 안전하게 넘깁니다
+                  </div>
+                </section>
+              );
+            })()
+          : null}
       </div>
 
       {inspectorOpen && activeBot ? (
