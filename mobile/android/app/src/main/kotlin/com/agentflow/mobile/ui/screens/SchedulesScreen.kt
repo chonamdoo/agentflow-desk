@@ -10,6 +10,8 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
@@ -18,7 +20,6 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
@@ -35,6 +36,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
+import com.agentflow.mobile.core.designsystem.components.AgentFlowModalBottomSheet
 import com.agentflow.mobile.core.designsystem.components.BackHeader
 import com.agentflow.mobile.core.designsystem.components.DsCard
 import com.agentflow.mobile.core.designsystem.components.DsSwitch
@@ -47,6 +49,7 @@ import com.agentflow.mobile.core.designsystem.components.SecondaryActionButton
 import com.agentflow.mobile.core.designsystem.components.SectionLabel
 import com.agentflow.mobile.core.designsystem.components.StatusPill
 import com.agentflow.mobile.core.designsystem.components.TextAction
+import com.agentflow.mobile.core.designsystem.components.sheetScrollBarrier
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.core.model.BotControlPolicy
@@ -512,11 +515,12 @@ fun RoutineEditorSheet(
         mutableStateOf(initialRoutine?.timeOfDay?.ifBlank { "22:00" } ?: "22:00")
     }
     var cron by remember(initialRoutine) { mutableStateOf(initialRoutine?.cron.orEmpty()) }
-    val preservedDaysOfWeek = remember(initialRoutine) {
-        initialRoutine?.daysOfWeek?.takeIf { it.isNotEmpty() }
+    var selectedWeekdays by remember(initialRoutine) {
+        val initial = initialRoutine?.daysOfWeek?.filter { it in 0..6 }?.toSet().orEmpty()
+        mutableStateOf(initial.ifEmpty { setOf(1) })
     }
     val preservedDayOfMonth = remember(initialRoutine) { initialRoutine?.dayOfMonth }
-    var deepDrill by remember(initialRoutine) { mutableStateOf(initialRoutine?.deepDrill ?: false) }
+    var deepDrill by remember(initialRoutine) { mutableStateOf(true) }
     var promptMd by remember(initialRoutine) { mutableStateOf(initialRoutine?.promptMd.orEmpty()) }
 
     val modes = listOf(
@@ -526,20 +530,40 @@ fun RoutineEditorSheet(
         "monthly" to "매월",
         "custom" to "직접 cron",
     )
+    val weekdayChoices = listOf(
+        1 to "월",
+        2 to "화",
+        3 to "수",
+        4 to "목",
+        5 to "금",
+        6 to "토",
+        0 to "일",
+    )
 
-    ModalBottomSheet(
+    AgentFlowModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = sheetState,
-        containerColor = tokens.s1,
+        sheetGesturesEnabled = false,
+        dragHandle = null,
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .sheetScrollBarrier()
                 .verticalScroll(rememberScrollState())
-                .padding(horizontal = 20.dp, vertical = 12.dp),
+                .navigationBarsPadding()
+                .imePadding()
+                .padding(horizontal = 20.dp, vertical = 16.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            Text(titleLabel, style = MaterialTheme.typography.titleLarge, color = tokens.fg)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(titleLabel, style = MaterialTheme.typography.titleLarge, color = tokens.fg)
+                TextAction(label = "닫기", onClick = onDismiss)
+            }
             if (!lockBot && bots.isNotEmpty()) {
                 Text("대상 봇", style = MaterialTheme.typography.labelMedium, color = tokens.fg2)
                 Row(
@@ -577,6 +601,30 @@ fun RoutineEditorSheet(
                         selected = scheduleMode == modeKey,
                         onClick = { scheduleMode = modeKey },
                     )
+                }
+            }
+            if (scheduleMode == "weekly") {
+                Text("실행 요일", style = MaterialTheme.typography.labelMedium, color = tokens.fg2)
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    weekdayChoices.forEach { (dayNum, dayLabel) ->
+                        val active = dayNum in selectedWeekdays
+                        ScheduleChoiceChip(
+                            label = dayLabel,
+                            selected = active,
+                            onClick = {
+                                selectedWeekdays = if (active) {
+                                    if (selectedWeekdays.size > 1) selectedWeekdays - dayNum else selectedWeekdays
+                                } else {
+                                    selectedWeekdays + dayNum
+                                }
+                            },
+                        )
+                    }
                 }
             }
             if (scheduleMode == "custom") {
@@ -653,7 +701,7 @@ fun RoutineEditorSheet(
                     label = if (isSaving) "저장 중…" else "저장",
                     onClick = {
                         val effectiveDays = when (scheduleMode) {
-                            "weekly" -> preservedDaysOfWeek ?: listOf(1)
+                            "weekly" -> selectedWeekdays.sorted().ifEmpty { listOf(1) }
                             "weekdays" -> listOf(1, 2, 3, 4, 5)
                             else -> null
                         }

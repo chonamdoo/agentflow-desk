@@ -3,6 +3,7 @@ package com.agentflow.mobile.core.designsystem.components
 import androidx.compose.foundation.LocalOverscrollFactory
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.BottomSheetDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.SheetState
@@ -39,6 +40,8 @@ fun AgentFlowModalBottomSheet(
     onDismissRequest: () -> Unit,
     modifier: Modifier = Modifier,
     sheetState: SheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+    sheetGesturesEnabled: Boolean = true,
+    dragHandle: (@Composable () -> Unit)? = { BottomSheetDefaults.DragHandle() },
     content: @Composable ColumnScope.() -> Unit,
 ) {
     val tokens = AgentFlowTokens.colors
@@ -46,6 +49,8 @@ fun AgentFlowModalBottomSheet(
         onDismissRequest = onDismissRequest,
         modifier = modifier,
         sheetState = sheetState,
+        sheetGesturesEnabled = sheetGesturesEnabled,
+        dragHandle = dragHandle,
         containerColor = tokens.s3,
         shape = RoundedCornerShape(
             topStart = AgentFlowRadius.sheetTop,

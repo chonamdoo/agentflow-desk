@@ -517,6 +517,7 @@ public struct RoutineEditorSheetView: View {
     @State private var selectedBotId: String
     @State private var title: String
     @State private var scheduleMode: String
+    @State private var selectedWeekdays: Set<Int>
     @State private var timeOfDay: String
     @State private var cron: String
     @State private var deepDrill: Bool
@@ -530,6 +531,16 @@ public struct RoutineEditorSheetView: View {
         ("weekly", "매주"),
         ("monthly", "매월"),
         ("custom", "직접 cron"),
+    ]
+
+    private let weekdayChoices: [(Int, String)] = [
+        (1, "월"),
+        (2, "화"),
+        (3, "수"),
+        (4, "목"),
+        (5, "금"),
+        (6, "토"),
+        (0, "일"),
     ]
 
     public init(
@@ -547,12 +558,14 @@ public struct RoutineEditorSheetView: View {
         self.initialRoutine = initialRoutine
         self.onCancel = onCancel
         self.onSave = onSave
+        let initialDays = Set((initialRoutine?.daysOfWeek ?? []).filter { (0...6).contains($0) })
         _selectedBotId = State(initialValue: initialBotId)
         _title = State(initialValue: initialRoutine?.title ?? "")
         _scheduleMode = State(initialValue: initialRoutine?.scheduleMode ?? "daily")
+        _selectedWeekdays = State(initialValue: initialDays.isEmpty ? [1] : initialDays)
         _timeOfDay = State(initialValue: initialRoutine?.timeOfDay ?? "22:00")
         _cron = State(initialValue: initialRoutine?.cron ?? "")
-        _deepDrill = State(initialValue: initialRoutine?.deepDrill ?? false)
+        _deepDrill = State(initialValue: true)
         _promptMd = State(initialValue: initialRoutine?.promptMd ?? "")
     }
 
@@ -579,6 +592,24 @@ public struct RoutineEditorSheetView: View {
                     Picker("반복 주기", selection: $scheduleMode) {
                         ForEach(modes, id: \.0) { item in
                             Text(item.1).tag(item.0)
+                        }
+                    }
+                    if scheduleMode == "weekly" {
+                        HStack(spacing: 6) {
+                            ForEach(weekdayChoices, id: \.0) { day in
+                                let active = selectedWeekdays.contains(day.0)
+                                Button(day.1) {
+                                    if active {
+                                        if selectedWeekdays.count > 1 {
+                                            selectedWeekdays.remove(day.0)
+                                        }
+                                    } else {
+                                        selectedWeekdays.insert(day.0)
+                                    }
+                                }
+                                .buttonStyle(.bordered)
+                                .tint(active ? .accentColor : .secondary)
+                            }
                         }
                     }
                     if scheduleMode == "custom" {
@@ -617,8 +648,8 @@ public struct RoutineEditorSheetView: View {
                         let effectiveDays: [Int]?
                         switch scheduleMode {
                         case "weekly":
-                            let preserved = initialRoutine?.daysOfWeek ?? []
-                            effectiveDays = preserved.isEmpty ? [1] : preserved
+                            let chosen = selectedWeekdays.sorted()
+                            effectiveDays = chosen.isEmpty ? [1] : chosen
                         case "weekdays":
                             effectiveDays = [1, 2, 3, 4, 5]
                         default:
