@@ -490,11 +490,35 @@ class ProjectSessionsSyncTest {
                   "turnId": "malformed-turn",
                   "position": 31,
                   "item": {
-                    "id": "dup-id",
+                    "id": "malformed-id",
                     "kind": "assistant_message",
                     "text": { "unexpected": true },
                     "content": [{ "type": "text", "text": "ignored-block" }]
                   }
+                },
+                {
+                  "sessionId": "ff9e4068-5639-4b2b-91d9-12c9cad17a65",
+                  "threadId": "9b6e4b37-7d12-49cc-afab-f8a5046990ef",
+                  "turnId": "dup-turn-1",
+                  "position": 31,
+                  "item": {
+                    "id": "dup-id",
+                    "kind": "assistant_message",
+                    "output": { "text": "첫 중복 항목" }
+                  },
+                  "createdAt": "2026-12-03T11:47:00.000000+00:00"
+                },
+                {
+                  "sessionId": "ff9e4068-5639-4b2b-91d9-12c9cad17a65",
+                  "threadId": "9b6e4b37-7d12-49cc-afab-f8a5046990ef",
+                  "turnId": "dup-turn-2",
+                  "position": 31,
+                  "item": {
+                    "id": "dup-id",
+                    "kind": "assistant_message",
+                    "text": "둘째 중복 항목"
+                  },
+                  "createdAt": "2026-12-03T11:47:01.000000+00:00"
                 },
                 {
                   "sessionId": "ff9e4068-5639-4b2b-91d9-12c9cad17a65",
@@ -537,14 +561,19 @@ class ProjectSessionsSyncTest {
 
         assertEquals("idle", detail.session.status)
         assertFalse(detail.session.isActiveTurn)
-        assertEquals(3, detail.messages.size)
+        assertEquals(5, detail.messages.size)
+        assertEquals(5, detail.messages.map { it.messageId }.toSet().size)
         assertEquals("Turn timed out after 600s", detail.messages[0].content)
         assertTrue(detail.messages[0].isError)
-        assertEquals("아", detail.messages[1].content)
-        assertEquals(BotChatRole.USER, detail.messages[1].role)
-        assertEquals("4628b85a-1c3d-417e-a422-902c72c2bdf2", detail.messages[2].messageId)
-        assertEquals(BotChatRole.ASSISTANT, detail.messages[2].role)
-        assertTrue(detail.messages[2].content.startsWith("**아니요, 아직 완료가 아니에요.**"))
+        assertEquals("dup-id", detail.messages[1].messageId)
+        assertEquals("첫 중복 항목", detail.messages[1].content)
+        assertTrue(detail.messages[2].messageId.startsWith("dup-id#"))
+        assertEquals("둘째 중복 항목", detail.messages[2].content)
+        assertEquals("아", detail.messages[3].content)
+        assertEquals(BotChatRole.USER, detail.messages[3].role)
+        assertEquals("4628b85a-1c3d-417e-a422-902c72c2bdf2", detail.messages[4].messageId)
+        assertEquals(BotChatRole.ASSISTANT, detail.messages[4].role)
+        assertTrue(detail.messages[4].content.startsWith("**아니요, 아직 완료가 아니에요.**"))
     }
 
     @Test

@@ -127,7 +127,7 @@ class ProjectSessionViewModel internal constructor(
                 projectName = projectName,
                 session = cachedSession,
                 isLoading = true,
-                turnStartedAtEpochMs = cachedSession?.takeIf { it.isActiveTurn }?.updatedAtEpochMs?.takeIf { it > 0L },
+                turnStartedAtEpochMs = cachedSession?.takeIf { it.isActiveTurn }?.let { resolveTurnStartMs(it.updatedAtEpochMs) },
             )
         }
         ensureRealtime(sessionId)
@@ -186,8 +186,9 @@ class ProjectSessionViewModel internal constructor(
                         if (event.sessionId == sessionId) {
                             val turnId = event.turnId.trim()
                             if (turnId.isNotEmpty() && turnId in terminalTurnIds) return@collect
-                            if (turnId.isNotEmpty()) {
+                            if (turnId.isNotEmpty() && turnId != lastProgressTurnId) {
                                 lastProgressTurnId = turnId
+                                loadGeneration += 1L
                             }
                             val label = event.label.trim().takeIf { it.isNotEmpty() }
                             val current = mutableState.value
@@ -201,6 +202,8 @@ class ProjectSessionViewModel internal constructor(
                     is DeskRealtimeEvent.AgentTurnTerminal -> {
                         if (event.sessionId == sessionId) {
                             recordTerminalTurn(event.turnId)
+                            lastProgressTurnId?.let(::recordTerminalTurn)
+                            lastProgressTurnId = null
                             expectActivePollsRemaining = 0
                             mutableState.value = mutableState.value.copy(
                                 liveProgressLabel = null,
@@ -217,6 +220,8 @@ class ProjectSessionViewModel internal constructor(
                     is DeskRealtimeEvent.SessionUpdated -> {
                         if (event.sessionId == sessionId) {
                             if (event.isTerminal) {
+                                lastProgressTurnId?.let(::recordTerminalTurn)
+                                lastProgressTurnId = null
                                 expectActivePollsRemaining = 0
                                 mutableState.value = mutableState.value.copy(
                                     liveProgressLabel = null,
@@ -310,6 +315,8 @@ class ProjectSessionViewModel internal constructor(
             repository.interruptSession(sid)
                 .onSuccess {
                     if (mutableState.value.sessionId != sid) return@onSuccess
+                    lastProgressTurnId?.let(::recordTerminalTurn)
+                    lastProgressTurnId = null
                     expectActivePollsRemaining = 0
                     mutableState.value = mutableState.value.copy(
                         isInterrupting = false,
@@ -343,6 +350,7 @@ class ProjectSessionViewModel internal constructor(
 
         val sendId = ++nextSendId
         activeSendId = sendId
+        loadGeneration += 1L
         mutableState.value = current.copy(
             isSending = true,
             sendingAttachmentCount = sentAttachments.size,
@@ -433,10 +441,7 @@ class ProjectSessionViewModel internal constructor(
             applyLoadedDetail(detail)
             outcome = LoadOutcome.APPLIED
         }.onFailure { error ->
-            if (error is CancellationException) {
-                outcome = LoadOutcome.SUPERSEDED
-                return@onFailure
-            }
+            if (error is CancellationException) throw error
             if (!suppressFailureUi || mutableState.value.messages.isEmpty()) {
                 mutableState.value = mutableState.value.copy(
                     isLoading = false,
@@ -447,6 +452,11 @@ class ProjectSessionViewModel internal constructor(
             }
         }
         return outcome
+    }
+
+    private fun resolveTurnStartMs(serverUpdatedAtEpochMs: Long): Long {
+        val now = clockMs()
+        return if (serverUpdatedAtEpochMs in 1L..now) serverUpdatedAtEpochMs else now
     }
 
     private fun applyLoadedDetail(detail: ProjectSessionDetail) {
@@ -472,9 +482,7 @@ class ProjectSessionViewModel internal constructor(
             lastProgressTurnId = null
         }
         val resolvedTurnStart = if (turnActive) {
-            current.turnStartedAtEpochMs
-                ?: mergedSession.updatedAtEpochMs.takeIf { it > 0L }
-                ?: clockMs()
+            current.turnStartedAtEpochMs ?: resolveTurnStartMs(mergedSession.updatedAtEpochMs)
         } else {
             null
         }
@@ -525,7 +533,8 @@ class ProjectSessionViewModel internal constructor(
                     }
                     delay(nextDelayMs)
                     if (!isActive || visibleSessionId != sessionId || mutableState.value.sessionId != sessionId) break
-                    when (fetchSessionDetail(sessionId, suppressFailureUi = true)) {
+                    val suppressFailureUi = consecutiveFailures + 1 < MAX_SILENT_POLL_FAILURES
+                    when (fetchSessionDetail(sessionId, suppressFailureUi = suppressFailureUi)) {
                         LoadOutcome.APPLIED -> {
                             consecutiveFailures = 0
                             val nowActive = mutableState.value.session?.isActiveTurn == true
@@ -572,5 +581,6 @@ class ProjectSessionViewModel internal constructor(
         const val MAX_ACTIVE_POLLS = 310
         const val POST_SEND_EXPECT_ACTIVE_POLLS = 4
         const val MAX_TERMINAL_TURN_IDS = 64
+        const val MAX_SILENT_POLL_FAILURES = 3
     }
 }

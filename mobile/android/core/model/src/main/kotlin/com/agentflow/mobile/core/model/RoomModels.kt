@@ -324,7 +324,7 @@ sealed interface DeskRealtimeEvent {
         override val timestampEpochMs: Long,
     ) : DeskRealtimeEvent {
         val isActiveTurn: Boolean
-            get() = status?.trim()?.lowercase() in setOf("running", "starting", "queued")
+            get() = ProjectSessionSummary.isActiveTurnStatus(status)
 
         val isTerminal: Boolean
             get() = status != null && !isActiveTurn

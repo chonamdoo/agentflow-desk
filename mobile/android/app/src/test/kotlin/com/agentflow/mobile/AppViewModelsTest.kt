@@ -467,4 +467,105 @@ class AppViewModelsTest {
             runCurrent()
         }
     }
+
+    @Test
+    fun briefingViewModelReloadsOnReconnectedAndSessionUpdatedWithoutStarvingActivePolling() = runTest(mainDispatcher) {
+        var sessionStatus = "running"
+        val messages = mutableListOf(ProjectSessionMessage("u1", BotChatRole.USER, "확인"))
+        val realtimeFlow = MutableSharedFlow<DeskRealtimeEvent>(extraBufferCapacity = 16)
+        val stalePollGate = kotlinx.coroutines.CompletableDeferred<Result<ProjectSessionDetail>>()
+        var loadCall = 0
+
+        val repo = object : QuickInstructionRepository {
+            override suspend fun resolveSession(): Result<ProjectSessionSummary> = Result.success(
+                ProjectSessionSummary("orch-1", "", "홈", sessionStatus),
+            )
+
+            override suspend fun loadSession(sessionId: String): Result<ProjectSessionDetail> {
+                loadCall += 1
+                if (loadCall == 2) return stalePollGate.await()
+                return Result.success(
+                    ProjectSessionDetail(
+                        session = ProjectSessionSummary(sessionId, "", "홈", sessionStatus),
+                        messages = messages.toImmutableList(),
+                    ),
+                )
+            }
+
+            override suspend fun send(
+                sessionId: String?,
+                text: String,
+                selection: ChatModelOption?,
+            ): Result<HomeInstructionReceipt> = Result.success(HomeInstructionReceipt("running", "orch-1"))
+        }
+        val realtimeRepo = object : DeskRealtimeRepository {
+            override fun observeEvents(): Flow<DeskRealtimeEvent> = realtimeFlow
+        }
+
+        val vm = BriefingViewModel(
+            quickInstruction = repo,
+            realtimeRepository = realtimeRepo,
+            activePollIntervalMs = 2_000L,
+            idlePollIntervalMs = 5_000L,
+            maxActivePolls = 10,
+        )
+
+        try {
+            vm.syncSession(connected = true, snapshotSessionId = "orch-1")
+            runCurrent()
+            assertEquals(1, loadCall)
+
+            advanceTimeBy(1_000L)
+            runCurrent()
+            realtimeFlow.tryEmit(
+                DeskRealtimeEvent.AgentTurnProgress(
+                    sessionId = "orch-1",
+                    turnId = "t1",
+                    label = "명령 실행 중…",
+                    phase = "tool",
+                    heartbeat = true,
+                    hasOutput = false,
+                    timestampEpochMs = 1_000L,
+                ),
+            )
+            runCurrent()
+            advanceTimeBy(1_000L)
+            runCurrent()
+            assertEquals(2, loadCall)
+
+            sessionStatus = "idle"
+            messages += ProjectSessionMessage("a1", BotChatRole.ASSISTANT, "재연결 후 답변")
+            realtimeFlow.tryEmit(DeskRealtimeEvent.Reconnected(reason = "ws_reconnected", timestampEpochMs = 2_000L))
+            runCurrent()
+            assertEquals(2, vm.state.value.messages.size)
+            assertEquals("재연결 후 답변", vm.state.value.messages.last().text)
+
+            stalePollGate.complete(
+                Result.success(
+                    ProjectSessionDetail(
+                        session = ProjectSessionSummary("orch-1", "", "홈", "running"),
+                        messages = listOf(ProjectSessionMessage("u1", BotChatRole.USER, "확인")).toImmutableList(),
+                    ),
+                ),
+            )
+            runCurrent()
+            assertEquals(2, vm.state.value.messages.size)
+            assertEquals("재연결 후 답변", vm.state.value.messages.last().text)
+
+            messages += ProjectSessionMessage("a2", BotChatRole.ASSISTANT, "세션 갱신 답변")
+            realtimeFlow.tryEmit(
+                DeskRealtimeEvent.SessionUpdated(
+                    sessionId = "orch-1",
+                    status = "idle",
+                    timestampEpochMs = 3_000L,
+                ),
+            )
+            runCurrent()
+            assertEquals(3, vm.state.value.messages.size)
+            assertEquals("세션 갱신 답변", vm.state.value.messages.last().text)
+        } finally {
+            vm.setVisible(false)
+            runCurrent()
+        }
+    }
 }
