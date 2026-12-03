@@ -54,6 +54,7 @@ import com.agentflow.mobile.ui.screens.CreateRoomSheet
 import com.agentflow.mobile.ui.screens.EvidenceDetailScreen
 import com.agentflow.mobile.ui.screens.EvidenceListScreen
 import com.agentflow.mobile.ui.screens.GlobalHaltScreen
+import com.agentflow.mobile.ui.screens.HealthStudioScreen
 import com.agentflow.mobile.ui.screens.HostModeDetailScreen
 import com.agentflow.mobile.ui.screens.IncidentsScreen
 import com.agentflow.mobile.ui.screens.NotificationsScreen
@@ -77,6 +78,7 @@ import com.agentflow.mobile.viewmodel.ConnectorsViewModel
 import com.agentflow.mobile.viewmodel.DevicesViewModel
 import com.agentflow.mobile.viewmodel.EvidenceViewModel
 import com.agentflow.mobile.viewmodel.GlobalHaltViewModel
+import com.agentflow.mobile.viewmodel.HealthStudioViewModel
 import com.agentflow.mobile.viewmodel.HomeViewModel
 import com.agentflow.mobile.viewmodel.IncidentsViewModel
 import com.agentflow.mobile.viewmodel.InboxViewModel
@@ -127,6 +129,7 @@ fun AgentFlowAppShell(
     val sessionRecoveryViewModel: SessionRecoveryViewModel = hiltViewModel()
     val roomThreadViewModel: RoomThreadViewModel = hiltViewModel()
     val projectSessionViewModel: ProjectSessionViewModel = hiltViewModel()
+    val healthStudioViewModel: HealthStudioViewModel = hiltViewModel()
 
     var showCreateRoomSheet by remember { mutableStateOf(false) }
 
@@ -150,6 +153,7 @@ fun AgentFlowAppShell(
     val recoveryState by sessionRecoveryViewModel.state.collectAsStateWithLifecycle()
     val roomThreadState by roomThreadViewModel.state.collectAsStateWithLifecycle()
     val projectSessionState by projectSessionViewModel.state.collectAsStateWithLifecycle()
+    val healthStudioState by healthStudioViewModel.state.collectAsStateWithLifecycle()
 
     val nowMs by produceState(System.currentTimeMillis()) {
         while (true) {
@@ -315,6 +319,9 @@ fun AgentFlowAppShell(
     }
     LaunchedEffect(projectSessionViewModel) {
         projectSessionViewModel.messages.collect { snackbarHostState.showAgentFlowSnackbar(it) }
+    }
+    LaunchedEffect(healthStudioViewModel) {
+        healthStudioViewModel.messages.collect { snackbarHostState.showAgentFlowSnackbar(it) }
     }
     LaunchedEffect(roomThreadViewModel) {
         roomThreadViewModel.roomMutated.collect { homeViewModel.refresh() }
@@ -559,6 +566,10 @@ fun AgentFlowAppShell(
                             botCatalogViewModel.load()
                             push(AppDestination.BotCatalog)
                         },
+                        onOpenHealthStudio = {
+                            healthStudioViewModel.loadAll()
+                            push(AppDestination.HealthStudio)
+                        },
                         onOpenRoom = { room ->
                             roomThreadViewModel.openRoom(room.roomId, room)
                             push(AppDestination.RoomThread(room.roomId))
@@ -630,6 +641,35 @@ fun AgentFlowAppShell(
                         onOpenBot = { botId -> push(AppDestination.BotThread(botId)) },
                         onBack = ::pop,
                         onDeleteBot = botCatalogViewModel::deleteBot,
+                    )
+                }
+                entry<AppDestination.HealthStudio> {
+                    LaunchedEffect(connected, homeState.activeHost?.id) {
+                        if (connected) {
+                            healthStudioViewModel.loadAll()
+                        }
+                    }
+                    HealthStudioScreen(
+                        state = healthStudioState,
+                        connected = connected,
+                        onSelectTab = healthStudioViewModel::selectTab,
+                        onSelectWindow = healthStudioViewModel::selectWindow,
+                        onSelectBotFilter = healthStudioViewModel::selectBotHealthFilter,
+                        onRefreshAll = { healthStudioViewModel.loadAll(forceRefresh = true) },
+                        onRetryHealth = { healthStudioViewModel.loadHealthSummary() },
+                        onRetryRepro = { healthStudioViewModel.loadReproRuns() },
+                        onRetryHillClimb = { healthStudioViewModel.loadHillClimbRuns() },
+                        onSelectReproPlan = healthStudioViewModel::selectReproPlan,
+                        onUpdateTitle = healthStudioViewModel::updateTitle,
+                        onUpdateIncidentSummary = healthStudioViewModel::updateIncidentSummary,
+                        onUpdateErrorLog = healthStudioViewModel::updateErrorLog,
+                        onUpdateSurface = healthStudioViewModel::updateSurface,
+                        onUpdateBaselineRef = healthStudioViewModel::updateBaselineRef,
+                        onUpdateTargetRef = healthStudioViewModel::updateTargetRef,
+                        onUpdateAffectedRoute = healthStudioViewModel::updateAffectedRoute,
+                        onSubmitReproPlan = healthStudioViewModel::submitReproPlan,
+                        onOpenPairing = { push(AppDestination.Pairing) },
+                        onBack = ::pop,
                     )
                 }
                 entry<AppDestination.Notifications> {
@@ -841,6 +881,10 @@ fun AgentFlowAppShell(
                         onOpenScope = { push(AppDestination.Scope) },
                         onOpenUsage = { push(AppDestination.Usage) },
                         onOpenIncidents = { push(AppDestination.Incidents) },
+                        onOpenHealthStudio = {
+                            healthStudioViewModel.loadAll()
+                            push(AppDestination.HealthStudio)
+                        },
                         onOpenReference = { push(AppDestination.Reference(it)) },
                         onOpenPairing = { push(AppDestination.Pairing) },
                         onSignOut = settingsViewModel::signOut,

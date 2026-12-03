@@ -31,6 +31,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
 import com.agentflow.mobile.core.designsystem.components.AuthorityEntry
@@ -78,6 +79,7 @@ fun SettingsScreen(
     onOpenScope: () -> Unit,
     onOpenUsage: () -> Unit,
     onOpenIncidents: () -> Unit,
+    onOpenHealthStudio: () -> Unit = {},
     onOpenReference: (String) -> Unit,
     onOpenPairing: () -> Unit,
     onSignOut: () -> Unit,
@@ -224,6 +226,14 @@ fun SettingsScreen(
                     SettingsRow(title = "사용량", leading = DsIcons.Gauge, onClick = onOpenUsage)
                     HorizontalDivider(color = tokens.line)
                     SettingsRow(title = "안전·장애 이력", leading = DsIcons.Warning, onClick = onOpenIncidents)
+                    HorizontalDivider(color = tokens.line)
+                    SettingsRow(
+                        title = "봇·스킬 건강 스튜디오",
+                        subtitle = "봇 성공률, 온콜 재현 계획, 힐클라이밍",
+                        leading = DsIcons.Layers,
+                        onClick = onOpenHealthStudio,
+                        modifier = Modifier.testTag("settings-open-health-studio"),
+                    )
                 }
             }
         }
