@@ -460,6 +460,81 @@ impl DeskClient {
         self.get_json("api/host/status").await
     }
 
+    pub async fn get_bot_skill_health_summary(
+        &self,
+        days: u32,
+    ) -> Result<crate::BotSkillHealthSummaryDto, DeskError> {
+        let clamped = days.clamp(1, 90);
+        self.get_json(&format!("api/bots/health-summary?days={clamped}"))
+            .await
+    }
+
+    pub async fn get_oncall_repro_runs(
+        &self,
+        limit: usize,
+    ) -> Result<crate::OncallReproRunsResponseDto, DeskError> {
+        let clamped = limit.clamp(1, 100);
+        self.get_json(&format!("api/oncall/repro-runs?limit={clamped}"))
+            .await
+    }
+
+    pub async fn create_oncall_repro_plan(
+        &self,
+        req: &crate::CreateOncallReproPlanRequest,
+    ) -> Result<crate::OncallReproPlanDto, DeskError> {
+        let url = self.config.http_url("api/oncall/repro-plan")?;
+        let response = self
+            .authorized_request(Method::POST, url)?
+            .json(req)
+            .send()
+            .await
+            .map_err(|err| DeskError::Transport(err.to_string()))?;
+        let envelope: crate::OncallReproPlanEnvelope = decode_json_response(response).await?;
+        Ok(envelope.plan)
+    }
+
+    pub async fn decide_oncall_repro_run(
+        &self,
+        plan_id: &str,
+        decision: &str,
+        reason: Option<&str>,
+    ) -> Result<crate::OncallReproPlanDto, DeskError> {
+        if plan_id.is_empty()
+            || plan_id.len() > 64
+            || !plan_id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        {
+            return Err(DeskError::InvalidConfig(
+                "invalid on-call repro plan identifier".to_string(),
+            ));
+        }
+        let url = self
+            .config
+            .http_url(&format!("api/oncall/repro-runs/{plan_id}/decision"))?;
+        let mut payload = serde_json::json!({ "decision": decision });
+        if let Some(r) = reason.map(str::trim).filter(|s| !s.is_empty()) {
+            payload["reason"] = serde_json::json!(r);
+        }
+        let response = self
+            .authorized_request(Method::POST, url)?
+            .json(&payload)
+            .send()
+            .await
+            .map_err(|err| DeskError::Transport(err.to_string()))?;
+        let envelope: crate::OncallReproPlanEnvelope = decode_json_response(response).await?;
+        Ok(envelope.plan)
+    }
+
+    pub async fn get_hill_climb_runs(
+        &self,
+        limit: usize,
+    ) -> Result<crate::HillClimbRunsResponseDto, DeskError> {
+        let clamped = limit.clamp(1, 50);
+        self.get_json(&format!("api/bots/hill-climb-runs?limit={clamped}"))
+            .await
+    }
+
     /// Calls `POST /api/host/resume` to transition a `boot-hold` host back to `normal`.
     pub async fn resume_host(&self) -> Result<HostResumeResponse, DeskError> {
         let url = self.config.http_url("api/host/resume")?;

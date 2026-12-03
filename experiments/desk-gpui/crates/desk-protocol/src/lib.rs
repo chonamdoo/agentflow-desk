@@ -29,6 +29,7 @@ pub mod discovery;
 pub mod error;
 pub mod file_evidence;
 pub mod genui;
+pub mod health_studio;
 pub mod inbox;
 pub mod liveness;
 pub mod mcp;
@@ -164,6 +165,15 @@ pub use genui::{
     is_forbidden_submit_label, is_forbidden_title, is_genui_component_call, is_secret_field_hint,
     is_settled_tool_result, is_unsettled_value, left_out_of_transcript, parse_bot_genui_ws_event,
     safe_submit_label, settled_args,
+};
+pub use health_studio::{
+    BotHealthEntryDto, BotHealthStatusDto, BotSkillHealthSummaryDto, BotSkillHealthTotalsDto,
+    CreateOncallReproPlanRequest, HEALTH_STUDIO_DEFAULT_WINDOW_DAYS,
+    HEALTH_STUDIO_MAX_HILL_ROUNDS, HealthStudioSnapshot, HillClimbRoundSummaryDto,
+    HillClimbRunSummaryDto, HillClimbRunsResponseDto, IncidentSeverityDto,
+    OncallReproPlanDto, OncallReproPlanEnvelope, OncallReproRunsResponseDto,
+    ParsedIncidentSignalsDto, ReproApprovalStatusDto, ReproEvidenceReceiptDto, ReproStepSpecDto,
+    ReproSurfaceDto, SkillHealthEntryDto, is_class_b_off_value, is_oncall_repro_disabled,
 };
 pub use inbox::{
     ApprovalDecider, ApprovalDecision, DismissInboxResponse, InboxItem, InboxItemKind,

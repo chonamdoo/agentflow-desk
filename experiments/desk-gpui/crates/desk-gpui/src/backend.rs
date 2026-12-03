@@ -201,6 +201,10 @@ pub enum BackendMsg {
     NavigateConnections,
     NavigateAutomations,
     SelectSchedule,
+    SelectHealthStudio,
+    HealthStudioLoaded(desk_protocol::HealthStudioSnapshot),
+    OncallReproPlanCreated(Result<desk_protocol::OncallReproPlanDto, String>),
+    OncallReproPlanDecided(Result<desk_protocol::OncallReproPlanDto, String>),
     ScheduleCalendarLoaded {
         request_gen: u64,
         result: Result<ScheduleCalendarResponse, String>,
@@ -4977,6 +4981,69 @@ impl BackendController {
         self.runtime.spawn(async move {
             let res = client.get_host_status().await.map_err(|e| e.to_string());
             let _ = tx.send(BackendMsg::HostStatusLoaded(res)).await;
+        });
+    }
+
+    pub fn fetch_health_studio(&self, days: u32) {
+        let Some(client) = self.client_slot.lock().ok().and_then(|g| g.clone()) else {
+            let _ = self.ui_tx.try_send(BackendMsg::HealthStudioLoaded(
+                desk_protocol::HealthStudioSnapshot {
+                    health_error: Some("Desk 서버에 연결되지 않았습니다".to_string()),
+                    ..Default::default()
+                },
+            ));
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let (health_res, repro_res, hill_res) = tokio::join!(
+                client.get_bot_skill_health_summary(days),
+                client.get_oncall_repro_runs(50),
+                client.get_hill_climb_runs(50),
+            );
+            let snapshot = desk_protocol::HealthStudioSnapshot {
+                health_summary: health_res.as_ref().ok().cloned(),
+                health_error: health_res.err().map(|e| e.to_string()),
+                repro_runs: repro_res.as_ref().ok().cloned(),
+                repro_error: repro_res.err().map(|e| e.to_string()),
+                hill_climb_runs: hill_res.as_ref().ok().cloned(),
+                hill_climb_error: hill_res.err().map(|e| e.to_string()),
+            };
+            let _ = tx.send(BackendMsg::HealthStudioLoaded(snapshot)).await;
+        });
+    }
+
+    pub fn create_oncall_repro_plan(&self, req: desk_protocol::CreateOncallReproPlanRequest) {
+        let Some(client) = self.client_slot.lock().ok().and_then(|g| g.clone()) else {
+            let _ = self.ui_tx.try_send(BackendMsg::OncallReproPlanCreated(Err(
+                "Desk 서버에 연결되지 않았습니다".to_string(),
+            )));
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let res = client
+                .create_oncall_repro_plan(&req)
+                .await
+                .map_err(|e| e.to_string());
+            let _ = tx.send(BackendMsg::OncallReproPlanCreated(res)).await;
+        });
+    }
+
+    pub fn decide_oncall_repro_plan(&self, plan_id: String, decision: String) {
+        let Some(client) = self.client_slot.lock().ok().and_then(|g| g.clone()) else {
+            let _ = self.ui_tx.try_send(BackendMsg::OncallReproPlanDecided(Err(
+                "Desk 서버에 연결되지 않았습니다".to_string(),
+            )));
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let res = client
+                .decide_oncall_repro_run(&plan_id, &decision, None)
+                .await
+                .map_err(|e| e.to_string());
+            let _ = tx.send(BackendMsg::OncallReproPlanDecided(res)).await;
         });
     }
 

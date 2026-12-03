@@ -442,6 +442,32 @@ describe("Track C Bot/Skill Health & Hill-Climb Studio UI", () => {
     expect(msg).toContain("비활성화");
   });
 
+  it("rejects malformed backend JSON payloads cleanly via Zod runtime validation", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string | URL) => {
+        const url = String(input);
+        if (url.includes("/api/bots/health-summary")) {
+          return Response.json({ invalid: true });
+        }
+        if (url.includes("/api/oncall/repro-runs")) {
+          return Response.json({ broken: "payload" });
+        }
+        if (url.includes("/api/bots/hill-climb-runs")) {
+          return Response.json({ unexpected: 123 });
+        }
+        return new Response("not found", { status: 404 });
+      }),
+    );
+
+    renderWithClient(<HealthStudioPage />, undefined, { withRouter: true });
+
+    expect(await screen.findByTestId("health-studio-bot-error")).toBeTruthy();
+    expect(screen.getByTestId("health-studio-bot-error").textContent).toContain(
+      "서버 응답 형식이 올바르지 않습니다",
+    );
+  });
+
   it("enforces ADR-0008 SSOT across health-studio sources with zero raw hex, color-mix, or raw form tags", () => {
     const currentDir = dirname(fileURLToPath(import.meta.url));
     const studioDir = join(currentDir, "../src/components/health-studio");

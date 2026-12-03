@@ -1,130 +1,154 @@
+import { z } from "zod";
 import { serverOrigin } from "@/lib/api";
 
 export type HealthWindowDays = 7 | 14 | 30 | 90;
 export const DEFAULT_HEALTH_WINDOW_DAYS: HealthWindowDays = 7;
 export const HEALTH_WINDOW_OPTIONS: readonly HealthWindowDays[] = [7, 14, 30, 90];
 
-export type BotHealthStatus = "healthy" | "degraded" | "failing" | "idle";
+export const BotHealthStatusSchema = z.enum(["healthy", "degraded", "failing", "idle"]);
+export type BotHealthStatus = z.infer<typeof BotHealthStatusSchema>;
 
-export interface BotHealthEntry {
-  readonly botId: string;
-  readonly slug: string;
-  readonly displayName: string;
-  readonly state: string;
-  readonly pinnedSkillCount: number;
-  readonly totalAssistantMessages: number;
-  readonly doneCount: number;
-  readonly failedCount: number;
-  readonly openCount: number;
-  readonly successRate: number | null;
-  readonly usageTurns: number;
-  readonly inputTokens: number;
-  readonly cacheReadTokens: number;
-  readonly cacheWriteTokens: number;
-  readonly cacheHitRatio: number | null;
-  readonly estimatedCostUsd: number;
-  readonly healthStatus: BotHealthStatus;
-}
+export const BotHealthEntrySchema = z.object({
+  botId: z.string(),
+  slug: z.string(),
+  displayName: z.string(),
+  state: z.string(),
+  pinnedSkillCount: z.number(),
+  totalAssistantMessages: z.number(),
+  doneCount: z.number(),
+  failedCount: z.number(),
+  openCount: z.number(),
+  successRate: z.number().nullable(),
+  usageTurns: z.number(),
+  inputTokens: z.number(),
+  cacheReadTokens: z.number(),
+  cacheWriteTokens: z.number(),
+  cacheHitRatio: z.number().nullable(),
+  estimatedCostUsd: z.number(),
+  healthStatus: BotHealthStatusSchema,
+});
+export type BotHealthEntry = z.infer<typeof BotHealthEntrySchema>;
 
-export interface SkillHealthEntry {
-  readonly skillId: string;
-  readonly pinnedBotCount: number;
-  readonly bundledPresent: boolean;
-  readonly activeBots: readonly string[];
-  readonly healthyBots: number;
-  readonly failingBots: number;
-}
+export const SkillHealthEntrySchema = z.object({
+  skillId: z.string(),
+  pinnedBotCount: z.number(),
+  bundledPresent: z.boolean(),
+  activeBots: z.array(z.string()),
+  healthyBots: z.number(),
+  failingBots: z.number(),
+});
+export type SkillHealthEntry = z.infer<typeof SkillHealthEntrySchema>;
 
-export interface BotSkillHealthTotals {
-  readonly windowDays: number;
-  readonly totalBots: number;
-  readonly healthyBots: number;
-  readonly degradedBots: number;
-  readonly failingBots: number;
-  readonly idleBots: number;
-  readonly totalPinnedSkills: number;
-  readonly openOrphanedMessages: number;
-  readonly overallCacheHitRatio: number | null;
-}
+export const BotSkillHealthTotalsSchema = z.object({
+  windowDays: z.number(),
+  totalBots: z.number(),
+  healthyBots: z.number(),
+  degradedBots: z.number(),
+  failingBots: z.number(),
+  idleBots: z.number(),
+  totalPinnedSkills: z.number(),
+  openOrphanedMessages: z.number(),
+  overallCacheHitRatio: z.number().nullable(),
+});
+export type BotSkillHealthTotals = z.infer<typeof BotSkillHealthTotalsSchema>;
 
-export interface BotSkillHealthSummary {
-  readonly schemaVersion: string;
-  readonly generatedAt: string;
-  readonly windowDays: number;
-  readonly bundledSkillCount: number;
-  readonly summary: BotSkillHealthTotals;
-  readonly bots: readonly BotHealthEntry[];
-  readonly skills: readonly SkillHealthEntry[];
-}
+export const BotSkillHealthSummarySchema = z.object({
+  schemaVersion: z.string(),
+  generatedAt: z.string(),
+  windowDays: z.number(),
+  bundledSkillCount: z.number(),
+  summary: BotSkillHealthTotalsSchema,
+  bots: z.array(BotHealthEntrySchema),
+  skills: z.array(SkillHealthEntrySchema),
+});
+export type BotSkillHealthSummary = z.infer<typeof BotSkillHealthSummarySchema>;
 
-export type ReproSurface = "web" | "gpui" | "ios" | "android" | "api";
-export type IncidentSeverity = "critical" | "high" | "medium" | "low";
-export type ReproApprovalStatus = "awaiting_owner_approval" | "approved_for_sandbox" | "rejected";
+export const ReproSurfaceSchema = z.enum(["web", "gpui", "ios", "android", "api"]);
+export type ReproSurface = z.infer<typeof ReproSurfaceSchema>;
 
-export interface ParsedIncidentSignals {
-  readonly httpStatuses: readonly number[];
-  readonly errorClasses: readonly string[];
-  readonly routes: readonly string[];
-  readonly selectors: readonly string[];
-  readonly candidateRefs: readonly string[];
-  readonly featureMapJourneys: readonly string[];
-}
+export const IncidentSeveritySchema = z.enum(["critical", "high", "medium", "low"]);
+export type IncidentSeverity = z.infer<typeof IncidentSeveritySchema>;
 
-export interface ReproStepSpec {
-  readonly stepIndex: number;
-  readonly id: string;
-  readonly title: string;
-  readonly tool: string;
-  readonly targetRef: string | null;
-  readonly actionSummary: string;
-  readonly readOnly: boolean;
-  readonly requiresApproval: boolean;
-  readonly maxDurationSec: number;
-}
+export const ReproApprovalStatusSchema = z.enum([
+  "awaiting_owner_approval",
+  "approved_for_sandbox",
+  "rejected",
+]);
+export type ReproApprovalStatus = z.infer<typeof ReproApprovalStatusSchema>;
 
-export interface ReproEvidenceReceipt {
-  readonly specSha256: string;
-  readonly redactionApplied: boolean;
-  readonly redactedFieldCount: number;
-  readonly paidLlmCalls: number;
-  readonly autoMutate: boolean;
-  readonly notAfRunDone: boolean;
-  readonly verifiedScope: readonly string[];
-  readonly unverifiedScope: readonly string[];
-}
+export const ParsedIncidentSignalsSchema = z.object({
+  httpStatuses: z.array(z.number()),
+  errorClasses: z.array(z.string()),
+  routes: z.array(z.string()),
+  selectors: z.array(z.string()),
+  candidateRefs: z.array(z.string()),
+  featureMapJourneys: z.array(z.string()),
+});
+export type ParsedIncidentSignals = z.infer<typeof ParsedIncidentSignalsSchema>;
 
-export interface OncallReproPlan {
-  readonly schemaVersion: string;
-  readonly planId: string;
-  readonly createdAt: string;
-  readonly updatedAt: string;
-  readonly title: string;
-  readonly incidentSummary: string;
-  readonly surface: ReproSurface;
-  readonly severity: IncidentSeverity;
-  readonly baselineRef: string;
-  readonly targetRef: string;
-  readonly affectedRoute: string | null;
-  readonly targetUrl: string | null;
-  readonly executionMode: string;
-  readonly approvalStatus: ReproApprovalStatus;
-  readonly decisionActor: string | null;
-  readonly decisionReason: string | null;
-  readonly decidedAt: string | null;
-  readonly signals: ParsedIncidentSignals;
-  readonly steps: readonly ReproStepSpec[];
-  readonly evidenceReceipt: ReproEvidenceReceipt;
-}
+export const ReproStepSpecSchema = z.object({
+  stepIndex: z.number(),
+  id: z.string(),
+  title: z.string(),
+  tool: z.string(),
+  targetRef: z.string().nullable(),
+  actionSummary: z.string(),
+  readOnly: z.boolean(),
+  requiresApproval: z.boolean(),
+  maxDurationSec: z.number(),
+});
+export type ReproStepSpec = z.infer<typeof ReproStepSpecSchema>;
 
-export interface OncallReproRunsResponse {
-  readonly schemaVersion: string;
-  readonly generatedAt: string;
-  readonly total: number;
-  readonly awaitingApproval: number;
-  readonly approved: number;
-  readonly rejected: number;
-  readonly runs: readonly OncallReproPlan[];
-}
+export const ReproEvidenceReceiptSchema = z.object({
+  specSha256: z.string(),
+  redactionApplied: z.boolean(),
+  redactedFieldCount: z.number(),
+  paidLlmCalls: z.number(),
+  autoMutate: z.boolean(),
+  notAfRunDone: z.boolean(),
+  verifiedScope: z.array(z.string()),
+  unverifiedScope: z.array(z.string()),
+});
+export type ReproEvidenceReceipt = z.infer<typeof ReproEvidenceReceiptSchema>;
+
+export const OncallReproPlanSchema = z.object({
+  schemaVersion: z.string(),
+  planId: z.string(),
+  createdAt: z.string(),
+  updatedAt: z.string(),
+  title: z.string(),
+  incidentSummary: z.string(),
+  surface: ReproSurfaceSchema,
+  severity: IncidentSeveritySchema,
+  baselineRef: z.string(),
+  targetRef: z.string(),
+  affectedRoute: z.string().nullable(),
+  targetUrl: z.string().nullable(),
+  executionMode: z.string(),
+  approvalStatus: ReproApprovalStatusSchema,
+  decisionActor: z.string().nullable(),
+  decisionReason: z.string().nullable(),
+  decidedAt: z.string().nullable(),
+  signals: ParsedIncidentSignalsSchema,
+  steps: z.array(ReproStepSpecSchema),
+  evidenceReceipt: ReproEvidenceReceiptSchema,
+});
+export type OncallReproPlan = z.infer<typeof OncallReproPlanSchema>;
+
+export const OncallReproRunsResponseSchema = z.object({
+  schemaVersion: z.string(),
+  generatedAt: z.string(),
+  total: z.number(),
+  awaitingApproval: z.number(),
+  approved: z.number(),
+  rejected: z.number(),
+  runs: z.array(OncallReproPlanSchema),
+});
+export type OncallReproRunsResponse = z.infer<typeof OncallReproRunsResponseSchema>;
+
+export const OncallReproPlanEnvelopeSchema = z.object({
+  plan: OncallReproPlanSchema,
+});
 
 export interface CreateReproPlanInput {
   readonly title: string;
@@ -137,47 +161,59 @@ export interface CreateReproPlanInput {
   readonly targetUrl?: string;
 }
 
-export interface HillClimbRoundSummary {
-  readonly roundNumber: number;
-  readonly candidateLabel: string;
-  readonly incumbentScore: number;
-  readonly candidateScore: number;
-  readonly scoreDelta: number;
-  readonly accepted: boolean;
-  readonly reason: string;
-  readonly estimatedCostUsd: number;
-}
+export const HillClimbRoundSummarySchema = z.object({
+  roundNumber: z.number(),
+  candidateLabel: z.string(),
+  incumbentScore: z.number(),
+  candidateScore: z.number(),
+  scoreDelta: z.number(),
+  accepted: z.boolean(),
+  reason: z.string(),
+  estimatedCostUsd: z.number(),
+});
+export type HillClimbRoundSummary = z.infer<typeof HillClimbRoundSummarySchema>;
 
-export interface HillClimbRunSummary {
-  readonly runId: string;
-  readonly skillId: string;
-  readonly skillVersion: string;
-  readonly verdict: string;
-  readonly baselineScore: number;
-  readonly bestScore: number;
-  readonly skillLift: number;
-  readonly roundsExecuted: number;
-  readonly maxRounds: number;
-  readonly hardMaxRoundsCap: number;
-  readonly cumulativeRoundsUsed: number;
-  readonly paidLlmCalls: number;
-  readonly benchmarkSha256: string | null;
-  readonly blindAbWinner: string | null;
-  readonly requiresOwnerApprovalToSwapPin: boolean;
-  readonly updatedAt: string | null;
-  readonly rounds: readonly HillClimbRoundSummary[];
-}
+export const HillClimbRunSummarySchema = z.object({
+  runId: z.string(),
+  skillId: z.string(),
+  skillVersion: z.string(),
+  verdict: z.string(),
+  baselineScore: z.number(),
+  bestScore: z.number(),
+  skillLift: z.number(),
+  roundsExecuted: z.number(),
+  maxRounds: z.number(),
+  hardMaxRoundsCap: z.number(),
+  cumulativeRoundsUsed: z.number(),
+  paidLlmCalls: z.number(),
+  benchmarkSha256: z.string().nullable(),
+  blindAbWinner: z.string().nullable(),
+  requiresOwnerApprovalToSwapPin: z.boolean(),
+  updatedAt: z.string().nullable(),
+  rounds: z.array(HillClimbRoundSummarySchema),
+});
+export type HillClimbRunSummary = z.infer<typeof HillClimbRunSummarySchema>;
 
-export interface HillClimbRunsResponse {
-  readonly schemaVersion: string;
-  readonly generatedAt: string;
-  readonly hardMaxRoundsCap: number;
-  readonly offlineLayerZeroDefault: boolean;
-  readonly totalRuns: number;
-  readonly passingRuns: number;
-  readonly escalatedRuns: number;
-  readonly runs: readonly HillClimbRunSummary[];
-}
+export const HillClimbRunsResponseSchema = z.object({
+  schemaVersion: z.string(),
+  generatedAt: z.string(),
+  hardMaxRoundsCap: z.number(),
+  offlineLayerZeroDefault: z.boolean(),
+  totalRuns: z.number(),
+  passingRuns: z.number(),
+  escalatedRuns: z.number(),
+  runs: z.array(HillClimbRunSummarySchema),
+});
+export type HillClimbRunsResponse = z.infer<typeof HillClimbRunsResponseSchema>;
+
+const ApiErrorEnvelopeSchema = z.object({
+  error: z
+    .object({
+      code: z.string().optional(),
+      message: z.string().optional(),
+    })
+    .optional(),
+});
 
 const USER_ERROR_MESSAGES_KO: Readonly<Record<string, string>> = {
   capability_unavailable: "현재 확장 기능이 비활성화되어 온콜 자동 재현을 사용할 수 없습니다.",
@@ -219,17 +255,18 @@ export function translateStudioErrorMessage(code: string | undefined, status: nu
   return "요청을 처리하지 못했습니다. 입력 내용을 확인한 뒤 다시 시도해 주세요.";
 }
 
-async function readApiJson<T>(res: Response): Promise<T> {
-  const payload = (await res.json().catch(() => null)) as
-    | (T & { readonly error?: { readonly code?: string; readonly message?: string } })
-    | null;
+async function readApiJson<T>(res: Response, schema: z.ZodType<T>): Promise<T> {
+  const raw: unknown = await res.json().catch(() => null);
   if (!res.ok) {
-    throw new Error(translateStudioErrorMessage(payload?.error?.code, res.status));
+    const errParsed = ApiErrorEnvelopeSchema.safeParse(raw);
+    const code = errParsed.success ? errParsed.data.error?.code : undefined;
+    throw new Error(translateStudioErrorMessage(code, res.status));
   }
-  if (payload === null) {
+  const parsed = schema.safeParse(raw);
+  if (!parsed.success) {
     throw new Error("서버 응답 형식이 올바르지 않습니다.");
   }
-  return payload;
+  return parsed.data;
 }
 
 export async function fetchBotSkillHealthSummary(
@@ -238,14 +275,14 @@ export async function fetchBotSkillHealthSummary(
   const res = await fetch(`${serverOrigin}/api/bots/health-summary?days=${days}`, {
     credentials: "include",
   });
-  return readApiJson<BotSkillHealthSummary>(res);
+  return readApiJson(res, BotSkillHealthSummarySchema);
 }
 
 export async function fetchOncallReproRuns(limit = 50): Promise<OncallReproRunsResponse> {
   const res = await fetch(`${serverOrigin}/api/oncall/repro-runs?limit=${limit}`, {
     credentials: "include",
   });
-  return readApiJson<OncallReproRunsResponse>(res);
+  return readApiJson(res, OncallReproRunsResponseSchema);
 }
 
 export async function createOncallReproPlan(input: CreateReproPlanInput): Promise<OncallReproPlan> {
@@ -255,7 +292,7 @@ export async function createOncallReproPlan(input: CreateReproPlanInput): Promis
     headers: { "content-type": "application/json" },
     body: JSON.stringify(input),
   });
-  const data = await readApiJson<{ readonly plan: OncallReproPlan }>(res);
+  const data = await readApiJson(res, OncallReproPlanEnvelopeSchema);
   return data.plan;
 }
 
@@ -276,7 +313,7 @@ export async function decideOncallReproRun(
       }),
     },
   );
-  const data = await readApiJson<{ readonly plan: OncallReproPlan }>(res);
+  const data = await readApiJson(res, OncallReproPlanEnvelopeSchema);
   return data.plan;
 }
 
@@ -284,5 +321,5 @@ export async function fetchHillClimbRuns(limit = 50): Promise<HillClimbRunsRespo
   const res = await fetch(`${serverOrigin}/api/bots/hill-climb-runs?limit=${limit}`, {
     credentials: "include",
   });
-  return readApiJson<HillClimbRunsResponse>(res);
+  return readApiJson(res, HillClimbRunsResponseSchema);
 }
