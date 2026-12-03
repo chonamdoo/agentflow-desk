@@ -334,10 +334,14 @@ sealed interface DeskRealtimeEvent {
         val botId: String,
         val conversationId: String,
         val messageId: String,
-        val phase: String,
+        val phase: BotMessagePhase,
         override val timestampEpochMs: Long,
         val contentRevision: Long? = null,
-    ) : DeskRealtimeEvent
+        val isFinal: Boolean? = null,
+    ) : DeskRealtimeEvent {
+        val isTerminal: Boolean
+            get() = phase.isFinal
+    }
 
     @Immutable
     data class RoomMessageReceived(

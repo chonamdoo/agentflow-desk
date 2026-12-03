@@ -1,11 +1,13 @@
 package com.agentflow.mobile.core.network
 
+import com.agentflow.mobile.core.model.BotMessagePhase
 import com.agentflow.mobile.core.model.BotToolActivityKind
 import com.agentflow.mobile.core.model.DeskRealtimeEvent
 import com.agentflow.mobile.core.network.realtime.DeskRealtimeClient
 import com.agentflow.mobile.core.network.realtime.DeskRealtimeEventParser
 import okhttp3.OkHttpClient
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -237,7 +239,8 @@ class DeskRealtimeEventParserTest {
         assertTrue(events[0] is DeskRealtimeEvent.AgentTurnProgress)
         assertEquals("completed", (events[1] as DeskRealtimeEvent.AgentTurnTerminal).status)
         assertTrue(events[2] is DeskRealtimeEvent.BotChatProgress)
-        assertEquals("done", (events[3] as DeskRealtimeEvent.BotChatMessageTerminal).phase)
+        assertEquals(BotMessagePhase.DONE, (events[3] as DeskRealtimeEvent.BotChatMessageTerminal).phase)
+        assertTrue((events[3] as DeskRealtimeEvent.BotChatMessageTerminal).isTerminal)
 
         val client = DeskRealtimeClient(OkHttpClient())
         assertEquals("wss://desk.tail9f.ts.net/ws", client.buildWebSocketUrl("https://desk.tail9f.ts.net/api"))
@@ -313,5 +316,105 @@ class DeskRealtimeEventParserTest {
         assertEquals(BotToolActivityKind.TOOL, legacy.toolEvents[0].kind)
         assertEquals("도구 · run_shell", legacy.toolEvents[0].badgeLabelKo)
         assertEquals("git status", legacy.toolEvents[0].detail)
+    }
+
+    @Test
+    fun parsesBotChatMessageWsPhasesIsFinalAndMissingPhaseFallback() {
+        val frame = """
+            {
+              "type": "events",
+              "events": [
+                {
+                  "seq": 1,
+                  "type": "bot.chat.message",
+                  "ts": 1732904000000,
+                  "payload": {
+                    "botId": "bot-1",
+                    "conversationId": "conv-1",
+                    "messageId": "m-user"
+                  }
+                },
+                {
+                  "seq": 2,
+                  "type": "bot.chat.message",
+                  "ts": 1732904001000,
+                  "payload": {
+                    "botId": "bot-1",
+                    "conversationId": "conv-1",
+                    "messageId": "m-asst",
+                    "phase": "pass1",
+                    "isFinal": false,
+                    "contentRevision": 1
+                  }
+                },
+                {
+                  "seq": 3,
+                  "type": "bot.chat.message",
+                  "ts": 1732904002000,
+                  "payload": {
+                    "botId": "bot-1",
+                    "conversationId": "conv-1",
+                    "messageId": "m-asst",
+                    "phase": "pass2",
+                    "isFinal": false,
+                    "contentRevision": 2
+                  }
+                },
+                {
+                  "seq": 4,
+                  "type": "bot.chat.message",
+                  "ts": 1732904003000,
+                  "payload": {
+                    "botId": "bot-1",
+                    "conversationId": "conv-1",
+                    "messageId": "m-asst",
+                    "phase": "done",
+                    "isFinal": true,
+                    "contentRevision": 3
+                  }
+                },
+                {
+                  "seq": 5,
+                  "type": "bot.chat.message",
+                  "ts": 1732904004000,
+                  "payload": {
+                    "botId": "bot-1",
+                    "conversationId": "conv-1",
+                    "messageId": "m-future",
+                    "phase": "future_phase",
+                    "isFinal": true,
+                    "contentRevision": 4
+                  }
+                }
+              ]
+            }
+        """.trimIndent()
+
+        val events = DeskRealtimeEventParser.parseFrame(frame)
+            .map { it as DeskRealtimeEvent.BotChatMessageTerminal }
+        assertEquals(5, events.size)
+
+        assertEquals(BotMessagePhase.UNKNOWN, events[0].phase)
+        assertNull(events[0].isFinal)
+        assertFalse(events[0].isTerminal)
+
+        assertEquals(BotMessagePhase.PASS1, events[1].phase)
+        assertEquals(false, events[1].isFinal)
+        assertEquals(1L, events[1].contentRevision)
+        assertFalse(events[1].isTerminal)
+
+        assertEquals(BotMessagePhase.PASS2, events[2].phase)
+        assertEquals(false, events[2].isFinal)
+        assertEquals(2L, events[2].contentRevision)
+        assertFalse(events[2].isTerminal)
+
+        assertEquals(BotMessagePhase.DONE, events[3].phase)
+        assertEquals(true, events[3].isFinal)
+        assertEquals(3L, events[3].contentRevision)
+        assertTrue(events[3].isTerminal)
+
+        assertEquals(BotMessagePhase.UNKNOWN, events[4].phase)
+        assertEquals(true, events[4].isFinal)
+        assertFalse(events[4].isTerminal)
     }
 }

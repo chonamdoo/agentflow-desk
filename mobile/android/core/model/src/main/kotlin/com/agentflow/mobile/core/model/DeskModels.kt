@@ -483,6 +483,33 @@ enum class BotChatRole {
 }
 
 @Serializable
+enum class BotMessagePhase(val wire: String) {
+    PENDING("pending"),
+    PASS1("pass1"),
+    PASS2("pass2"),
+    DONE("done"),
+    FAILED("failed"),
+    UNKNOWN("unknown");
+
+    val isFinal: Boolean
+        get() = this == DONE || this == FAILED
+
+    val isActiveProgress: Boolean
+        get() = this == PENDING || this == PASS1 || this == PASS2
+
+    companion object {
+        fun fromWire(raw: String?): BotMessagePhase = when (raw?.trim()?.lowercase()) {
+            "pending" -> PENDING
+            "pass1" -> PASS1
+            "pass2" -> PASS2
+            "done" -> DONE
+            "failed" -> FAILED
+            else -> UNKNOWN
+        }
+    }
+}
+
+@Serializable
 enum class BotToolActivityKind {
     TOOL,
     SKILL,
@@ -606,7 +633,12 @@ data class BotChatMessage(
     val createdAtEpochMs: Long = 0L,
     val toolEvents: ImmutableList<BotToolActivity> = persistentListOf(),
     val contentRevision: Long? = null,
-)
+    val phase: BotMessagePhase = BotMessagePhase.UNKNOWN,
+    val isFinal: Boolean? = null,
+) {
+    val isFinalPhase: Boolean
+        get() = phase.isFinal
+}
 
 data class BotChatThread(
     val conversationId: String? = null,

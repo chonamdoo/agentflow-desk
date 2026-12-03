@@ -20,10 +20,13 @@ import com.agentflow.mobile.core.model.BotApprovalItem
 import com.agentflow.mobile.core.model.BotAutomationSummary
 import com.agentflow.mobile.core.model.BotBrowserCapabilityState
 import com.agentflow.mobile.core.model.BotChatMessage
+import com.agentflow.mobile.core.model.BotChatRole
 import com.agentflow.mobile.core.model.BotIntegrationSummary
+import com.agentflow.mobile.core.model.BotMessagePhase
 import com.agentflow.mobile.core.model.BotRoutineSummary
 import com.agentflow.mobile.core.model.BoardFilter
 import com.agentflow.mobile.core.model.BotSummary
+import com.agentflow.mobile.core.model.DeskRealtimeEvent
 import com.agentflow.mobile.core.model.DeskSnapshot
 import com.agentflow.mobile.core.model.EstopState
 import com.agentflow.mobile.core.model.GenUiGateResult
@@ -291,6 +294,12 @@ data class BotLiveUiState(
     val detailError: String? = null,
 )
 
+@Immutable
+data class BotHistoryRequestBinding(
+    val botId: String?,
+    val conversationId: String?,
+)
+
 @Stable
 sealed interface BotLiveUiIntent {
     @Immutable data class BotLoaded(val bot: BotSummary) : BotLiveUiIntent
@@ -301,6 +310,7 @@ sealed interface BotLiveUiIntent {
         val conversationId: String?,
         val messages: List<BotChatMessage>,
         val replaceConversation: Boolean = false,
+        val request: BotHistoryRequestBinding? = null,
     ) : BotLiveUiIntent
     @Immutable data class HistoryFailed(val message: String) : BotLiveUiIntent
     @Immutable data class ChatMessagesAppended(
@@ -335,7 +345,10 @@ sealed interface BotLiveUiIntent {
     @Immutable data class BrowserWallResolveFailed(val message: String) : BotLiveUiIntent
     @Immutable data class ProgressEventReceived(val event: AgUiEvent) : BotLiveUiIntent
     @Immutable data class TerminalTurnRecorded(val turnId: String) : BotLiveUiIntent
-    @Immutable data class TerminalMessageRecorded(val messageId: String) : BotLiveUiIntent
+    @Immutable data class TerminalMessageRecorded(
+        val messageId: String,
+        val conversationId: String? = null,
+    ) : BotLiveUiIntent
     @Immutable data object BotDeleteStarted : BotLiveUiIntent
     @Immutable data object BotDeleted : BotLiveUiIntent
     @Immutable data class BotDeleteFailed(val message: String) : BotLiveUiIntent
@@ -364,43 +377,11 @@ object BotLiveReducer : MviReducer<BotLiveUiState, BotLiveUiIntent, BotLiveUiEff
                 state.copy(genUiBlocks = intent.results.toImmutableList()),
             )
             BotLiveUiIntent.HistoryLoading -> Reduction(state.copy(isLoadingHistory = true, historyError = null))
-            is BotLiveUiIntent.HistoryLoaded -> {
-                val resolvedConvId = resolveActiveConversationId(intent.conversationId, intent.messages)
-                val scopedIncoming = filterMessagesForConversation(intent.messages, resolvedConvId)
-                val conversationChanged = resolvedConvId != null &&
-                    !state.conversationId.isNullOrBlank() &&
-                    resolvedConvId != state.conversationId
-                val resetThread = intent.replaceConversation || conversationChanged
-                val existingScoped = if (resetThread) {
-                    emptyList()
-                } else {
-                    filterMessagesForConversation(state.chatMessages, resolvedConvId)
-                }
-                val nextMessages = mergeChatMessages(existingScoped, scopedIncoming)
-                val nextConversationId = if (intent.replaceConversation) {
-                    resolvedConvId
-                } else {
-                    resolvedConvId ?: state.conversationId
-                }
-                Reduction(
-                    state.copy(
-                        conversationId = nextConversationId,
-                        chatMessages = nextMessages,
-                        isLoadingHistory = false,
-                        historyError = null,
-                    ),
-                )
-            }
+            is BotLiveUiIntent.HistoryLoaded -> reduceHistoryLoaded(state, intent)
             is BotLiveUiIntent.HistoryFailed -> Reduction(
                 state.copy(isLoadingHistory = false, historyError = intent.message),
             )
-            is BotLiveUiIntent.ChatMessagesAppended -> Reduction(
-                state.copy(
-                    conversationId = intent.conversationId ?: state.conversationId,
-                    chatMessages = mergeChatMessages(state.chatMessages, intent.appended),
-                    historyError = null,
-                ),
-            )
+            is BotLiveUiIntent.ChatMessagesAppended -> reduceChatMessagesAppended(state, intent)
             is BotLiveUiIntent.McpInstallsLoaded -> Reduction(
                 state.copy(
                     mcpInstalls = intent.installs.toImmutableList(),
@@ -514,15 +495,134 @@ object BotLiveReducer : MviReducer<BotLiveUiState, BotLiveUiIntent, BotLiveUiEff
             is BotLiveUiIntent.TerminalTurnRecorded -> Reduction(
                 state.copy(streamState = AgUiStateReducer.recordTerminalTurn(state.streamState, intent.turnId)),
             )
-            is BotLiveUiIntent.TerminalMessageRecorded -> Reduction(
-                state.copy(streamState = AgUiStateReducer.recordTerminalMessage(state.streamState, intent.messageId)),
-            )
+            is BotLiveUiIntent.TerminalMessageRecorded -> {
+                val incomingConv = intent.conversationId?.trim()
+                val activeConv = state.conversationId?.trim()?.takeIf { it.isNotEmpty() }
+                if (incomingConv != null && (incomingConv.isEmpty() || (activeConv != null && incomingConv != activeConv))) {
+                    Reduction(state)
+                } else {
+                    Reduction(
+                        state.copy(streamState = AgUiStateReducer.recordTerminalMessage(state.streamState, intent.messageId)),
+                    )
+                }
+            }
             BotLiveUiIntent.BotDeleteStarted -> Reduction(state.copy(isDeletingBot = true, detailError = null))
             BotLiveUiIntent.BotDeleted -> Reduction(state.copy(bot = null, isDeletingBot = false, detailError = null))
             is BotLiveUiIntent.BotDeleteFailed -> Reduction(
                 state.copy(isDeletingBot = false, detailError = intent.message),
             )
         }
+
+    private fun reduceHistoryLoaded(
+        state: BotLiveUiState,
+        intent: BotLiveUiIntent.HistoryLoaded,
+    ): Reduction<BotLiveUiState, BotLiveUiEffect> {
+        val activeBotId = state.bot?.botId?.trim()?.takeIf { it.isNotEmpty() }
+        val activeConvId = state.conversationId?.trim()?.takeIf { it.isNotEmpty() }
+        val respConvId = intent.conversationId?.trim()?.takeIf { it.isNotEmpty() }
+        val request = intent.request
+        if (request == null && intent.replaceConversation && respConvId == null && intent.messages.isEmpty()) {
+            return Reduction(
+                state.copy(
+                    conversationId = null,
+                    chatMessages = persistentListOf(),
+                    isLoadingHistory = false,
+                    historyError = null,
+                ),
+            )
+        }
+        val targetConvId = if (request != null) {
+            resolveBotHistoryTarget(
+                activeBotId = activeBotId,
+                activeConversationId = activeConvId,
+                requestedBotId = request.botId,
+                requestedConversationId = request.conversationId,
+                responseConversationId = respConvId,
+            )
+        } else if (intent.replaceConversation) {
+            respConvId
+        } else if (activeConvId != null) {
+            if (respConvId == null || respConvId == activeConvId) activeConvId else null
+        } else {
+            respConvId
+        }
+
+        if (targetConvId == null) {
+            val requestMatchesCurrent = if (request != null) {
+                val reqBot = request.botId?.trim()?.takeIf { it.isNotEmpty() }
+                val reqConv = request.conversationId?.trim()?.takeIf { it.isNotEmpty() }
+                reqBot == activeBotId && reqConv == activeConvId && activeConvId == null && respConvId == null
+            } else {
+                activeConvId == null && respConvId == null
+            }
+            return if (requestMatchesCurrent) {
+                Reduction(state.copy(isLoadingHistory = false, historyError = null))
+            } else {
+                Reduction(state)
+            }
+        }
+
+        val scopedIncoming = filterMessagesForConversation(intent.messages, targetConvId)
+        val existingScoped = if (intent.replaceConversation) {
+            emptyList()
+        } else {
+            filterMessagesForConversation(state.chatMessages, targetConvId)
+        }
+        val nextMessages = mergeChatMessages(existingScoped, scopedIncoming)
+        val nextStreamState = releaseFinalizedStreams(state.streamState, targetConvId, nextMessages)
+        return Reduction(
+            state.copy(
+                conversationId = targetConvId,
+                chatMessages = nextMessages,
+                streamState = nextStreamState,
+                isLoadingHistory = false,
+                historyError = null,
+            ),
+        )
+    }
+
+    private fun reduceChatMessagesAppended(
+        state: BotLiveUiState,
+        intent: BotLiveUiIntent.ChatMessagesAppended,
+    ): Reduction<BotLiveUiState, BotLiveUiEffect> {
+        val activeConvId = state.conversationId?.trim()?.takeIf { it.isNotEmpty() }
+        val incomingConvId = intent.conversationId?.trim()?.takeIf { it.isNotEmpty() }
+        val targetConvId = incomingConvId ?: activeConvId
+            ?: return Reduction(state.copy(historyError = null))
+        val conversationChanged = activeConvId != null && targetConvId != activeConvId
+        val existingScoped = if (conversationChanged) {
+            emptyList()
+        } else {
+            filterMessagesForConversation(state.chatMessages, targetConvId)
+        }
+        val scopedAppended = filterMessagesForConversation(intent.appended, targetConvId)
+        val nextMessages = mergeChatMessages(existingScoped, scopedAppended)
+        val nextStreamState = releaseFinalizedStreams(state.streamState, targetConvId, nextMessages)
+        return Reduction(
+            state.copy(
+                conversationId = targetConvId,
+                chatMessages = nextMessages,
+                streamState = nextStreamState,
+                historyError = null,
+            ),
+        )
+    }
+
+    private fun releaseFinalizedStreams(
+        streamState: AgUiStreamState,
+        conversationId: String,
+        mergedMessages: List<BotChatMessage>,
+    ): AgUiStreamState {
+        var next = streamState
+        for (message in mergedMessages) {
+            if (message.role == BotChatRole.ASSISTANT &&
+                shouldReleaseBotStream(message.messageId, conversationId, mergedMessages)
+            ) {
+                next = AgUiStateReducer.recordTerminalMessage(next, message.messageId)
+            }
+        }
+        return next
+    }
 
     private fun mergeChatMessages(
         existing: List<BotChatMessage>,
@@ -531,16 +631,7 @@ object BotLiveReducer : MviReducer<BotLiveUiState, BotLiveUiIntent, BotLiveUiEff
         val byId = LinkedHashMap<String, BotChatMessage>()
         existing.forEach { byId[it.messageId] = it }
         incoming.forEach { candidate ->
-            val current = byId[candidate.messageId]
-            if (current == null || shouldReplaceMessageContent(
-                    existingRevision = current.contentRevision,
-                    existingContent = current.content,
-                    incomingRevision = candidate.contentRevision,
-                    incomingContent = candidate.content,
-                )
-            ) {
-                byId[candidate.messageId] = candidate
-            }
+            byId[candidate.messageId] = pickBotChatMessage(byId[candidate.messageId], candidate)
         }
         return byId.values
             .sortedWith(compareBy<BotChatMessage> { it.seq }.thenBy { it.createdAtEpochMs })
@@ -548,53 +639,73 @@ object BotLiveReducer : MviReducer<BotLiveUiState, BotLiveUiIntent, BotLiveUiEff
     }
 }
 
-internal fun shouldReplaceMessageContent(
-    existingRevision: Long?,
-    existingContent: String,
-    incomingRevision: Long?,
-    incomingContent: String,
-): Boolean {
-    if (existingRevision != null && incomingRevision != null) {
-        if (incomingRevision < existingRevision) return false
-        if (incomingRevision > existingRevision) return true
-        return incomingContent.length >= existingContent.length
-    }
-    if (existingRevision != null && incomingRevision == null) {
-        if (existingRevision > 0L) return false
-        return incomingContent.length >= existingContent.length
-    }
-    if (existingRevision == null && incomingRevision != null) {
-        if (incomingRevision == 0L && incomingContent.length < existingContent.length) return false
-        return true
-    }
-    return incomingContent.length >= existingContent.length
-}
-
-fun resolveActiveConversationId(
-    explicitConversationId: String?,
-    messages: List<BotChatMessage>,
+fun resolveBotHistoryTarget(
+    activeBotId: String?,
+    activeConversationId: String?,
+    requestedBotId: String?,
+    requestedConversationId: String?,
+    responseConversationId: String?,
 ): String? {
-    val explicit = explicitConversationId?.trim()?.takeIf { it.isNotEmpty() }
-    if (explicit != null) return explicit
-    val withConv = messages.withIndex().filter { it.value.conversationId.trim().isNotEmpty() }
-    if (withConv.isEmpty()) return null
-    val newest = withConv.maxWith(
-        compareBy<IndexedValue<BotChatMessage>> { it.value.createdAtEpochMs }
-            .thenBy { it.value.seq }
-            .thenBy { it.index },
-    )
-    return newest.value.conversationId.trim()
+    val activeBot = activeBotId?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+    val reqBot = requestedBotId?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+    if (reqBot != activeBot) return null
+    val activeConv = activeConversationId?.trim()?.takeIf { it.isNotEmpty() }
+    val reqConv = requestedConversationId?.trim()?.takeIf { it.isNotEmpty() }
+    if (reqConv != activeConv) return null
+    val respConv = responseConversationId?.trim()?.takeIf { it.isNotEmpty() }
+    if (reqConv != null) {
+        return if (respConv == null || respConv == reqConv) reqConv else null
+    }
+    return respConv
 }
 
 fun filterMessagesForConversation(
     messages: List<BotChatMessage>,
     activeConversationId: String?,
 ): List<BotChatMessage> {
-    val target = activeConversationId?.trim()?.takeIf { it.isNotEmpty() } ?: return messages
+    val target = activeConversationId?.trim()?.takeIf { it.isNotEmpty() } ?: return emptyList()
     return messages.filter { message ->
         val messageConv = message.conversationId.trim()
-        messageConv.isEmpty() || messageConv == target
+        messageConv.isNotEmpty() && messageConv == target
     }
+}
+
+fun pickBotChatMessage(
+    local: BotChatMessage?,
+    incoming: BotChatMessage,
+): BotChatMessage {
+    if (local == null) return incoming
+    val localRevision = local.contentRevision ?: 0L
+    val incomingRevision = incoming.contentRevision ?: 0L
+    val winner = when {
+        incomingRevision != localRevision -> if (incomingRevision > localRevision) incoming else local
+        local.phase.isFinal && !incoming.phase.isFinal -> local
+        else -> incoming
+    }
+    if (winner === incoming && incoming.toolEvents.isEmpty() && local.toolEvents.isNotEmpty()) {
+        return incoming.copy(toolEvents = local.toolEvents)
+    }
+    return winner
+}
+
+fun shouldReleaseBotStream(
+    streamMessageId: String,
+    streamConversationId: String,
+    mergedMessages: List<BotChatMessage>,
+    terminalEvent: DeskRealtimeEvent.BotChatMessageTerminal? = null,
+): Boolean {
+    val targetMessageId = streamMessageId.trim()
+    val targetConversationId = streamConversationId.trim()
+    if (targetMessageId.isEmpty() || targetConversationId.isEmpty()) return false
+    if (terminalEvent != null &&
+        terminalEvent.phase.isFinal &&
+        terminalEvent.messageId.trim() == targetMessageId &&
+        terminalEvent.conversationId.trim() == targetConversationId
+    ) {
+        return true
+    }
+    val row = mergedMessages.firstOrNull { it.messageId == targetMessageId } ?: return false
+    return row.conversationId.trim() == targetConversationId && row.phase.isFinal
 }
 
 data class PendingPairingConfirmation(

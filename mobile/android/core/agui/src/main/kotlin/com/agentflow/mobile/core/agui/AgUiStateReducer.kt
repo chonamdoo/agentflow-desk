@@ -441,9 +441,18 @@ object AgUiStateReducer {
     }
 
     fun recordTerminalMessage(state: AgUiStreamState, messageId: String): AgUiStreamState {
-        if (messageId.isBlank()) return state
+        val cleanId = messageId.trim()
+        if (cleanId.isEmpty()) return state
+        val updatedMessages = if (state.messages.any { it.messageId == cleanId && !it.completed }) {
+            state.messages.map { message ->
+                if (message.messageId == cleanId) message.copy(completed = true) else message
+            }.toImmutableList()
+        } else {
+            state.messages
+        }
         return state.copy(
-            terminalMessageIds = appendBoundedId(state.terminalMessageIds, messageId),
+            messages = updatedMessages,
+            terminalMessageIds = appendBoundedId(state.terminalMessageIds, cleanId),
             liveProgressLabel = if (!state.isRunning) null else state.liveProgressLabel,
             liveProgressPhase = if (!state.isRunning) null else state.liveProgressPhase,
         )

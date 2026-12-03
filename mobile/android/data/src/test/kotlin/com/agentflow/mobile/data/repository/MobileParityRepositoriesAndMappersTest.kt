@@ -1,6 +1,7 @@
 package com.agentflow.mobile.data.repository
 
 import com.agentflow.mobile.core.model.BotExecutionMode
+import com.agentflow.mobile.core.model.BotMessagePhase
 import com.agentflow.mobile.core.model.BotToolActivityKind
 import com.agentflow.mobile.core.model.DeskRealtimeEvent
 import com.agentflow.mobile.core.model.HostProfile
@@ -475,6 +476,49 @@ class MobileParityRepositoriesAndMappersTest {
         assertEquals(3, thread.messages.single().toolEvents.size)
         val sent = chatRepo.sendMessage("bot-1", "요약해줘", "conv-1").getOrThrow()
         assertEquals(3, sent.assistantMessage?.toolEvents?.size)
+    }
+
+    @Test
+    fun mapsBotChatMessagePhaseAndIsFinalWithUnknownFallback() {
+        val pending = DeskMappers.mapBotChatMessage(
+            BotChatMessageDto(messageId = "m1", conversationId = "c1", phase = "pending", isFinal = false),
+        )
+        assertEquals(BotMessagePhase.PENDING, pending.phase)
+        assertEquals(false, pending.isFinal)
+        assertFalse(pending.isFinalPhase)
+
+        val pass2 = DeskMappers.mapBotChatMessage(
+            BotChatMessageDto(messageId = "m2", conversationId = "c1", contentRevision = 3L, phase = "pass2", isFinal = false),
+        )
+        assertEquals(BotMessagePhase.PASS2, pass2.phase)
+        assertFalse(pass2.isFinalPhase)
+
+        val done = DeskMappers.mapBotChatMessage(
+            BotChatMessageDto(messageId = "m3", conversationId = "c1", content = "작업 실행 중…", phase = "done", isFinal = true),
+        )
+        assertEquals(BotMessagePhase.DONE, done.phase)
+        assertEquals(true, done.isFinal)
+        assertTrue(done.isFinalPhase)
+
+        val failed = DeskMappers.mapBotChatMessage(
+            BotChatMessageDto(messageId = "m4", conversationId = "c1", phase = "failed", isFinal = true),
+        )
+        assertEquals(BotMessagePhase.FAILED, failed.phase)
+        assertTrue(failed.isFinalPhase)
+
+        val missing = DeskMappers.mapBotChatMessage(
+            BotChatMessageDto(messageId = "m5", conversationId = "c1", phase = null, isFinal = null),
+        )
+        assertEquals(BotMessagePhase.UNKNOWN, missing.phase)
+        assertEquals(null, missing.isFinal)
+        assertFalse(missing.isFinalPhase)
+
+        val unknown = DeskMappers.mapBotChatMessage(
+            BotChatMessageDto(messageId = "m6", conversationId = "c1", phase = "unrecognized_phase", isFinal = true),
+        )
+        assertEquals(BotMessagePhase.UNKNOWN, unknown.phase)
+        assertEquals(true, unknown.isFinal)
+        assertFalse(unknown.isFinalPhase)
     }
 
     private class ReadonlyHostRepository : com.agentflow.mobile.domain.repository.HostConnectionRepository {

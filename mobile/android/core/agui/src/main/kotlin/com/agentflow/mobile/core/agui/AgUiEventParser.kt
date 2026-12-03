@@ -1,5 +1,6 @@
 package com.agentflow.mobile.core.agui
 
+import com.agentflow.mobile.core.model.BotMessagePhase
 import com.agentflow.mobile.core.model.DeskRealtimeEvent
 import java.time.Instant
 import kotlinx.serialization.json.Json
@@ -201,15 +202,18 @@ object AgUiEventParser {
     }
 
     fun parseChatTerminal(payload: JsonObject, timestamp: Long): DeskRealtimeEvent.BotChatMessageTerminal? {
-        val phase = payload.optionalString("phase")?.lowercase()
-        if (phase != "done" && phase != "failed") return null
+        val botId = payload.optionalString("botId") ?: return null
+        val messageId = payload.optionalString("messageId") ?: return null
+        val phase = BotMessagePhase.fromWire(payload.optionalString("phase"))
+        val isFinal = payload["isFinal"]?.takeIf { it !is JsonNull }?.jsonPrimitive?.booleanOrNull
         return DeskRealtimeEvent.BotChatMessageTerminal(
-            botId = payload.optionalString("botId") ?: return null,
+            botId = botId,
             conversationId = payload.optionalString("conversationId").orEmpty(),
-            messageId = payload.optionalString("messageId") ?: return null,
+            messageId = messageId,
             phase = phase,
             timestampEpochMs = timestamp,
             contentRevision = payload["contentRevision"]?.takeIf { it !is JsonNull }?.jsonPrimitive?.longOrNull,
+            isFinal = isFinal,
         )
     }
 
@@ -227,7 +231,7 @@ object AgUiEventParser {
         timestamp = timestamp,
     )
 
-    internal fun parseBotChatProgress(
+    fun parseBotChatProgress(
         obj: JsonObject,
         timestamp: Long,
     ): AgUiEvent.BotChatProgress = AgUiEvent.BotChatProgress(

@@ -9,6 +9,7 @@ import com.agentflow.mobile.core.model.ApprovalScopeChoice
 import com.agentflow.mobile.core.model.BotApprovalItem
 import com.agentflow.mobile.core.model.BotChatMessage
 import com.agentflow.mobile.core.model.BotChatRole
+import com.agentflow.mobile.core.model.BotMessagePhase
 import com.agentflow.mobile.core.model.EstopState
 import com.agentflow.mobile.core.model.HostProbeResult
 import com.agentflow.mobile.core.model.HostProfile
@@ -29,6 +30,7 @@ import com.agentflow.mobile.domain.mvi.InboxReducer
 import com.agentflow.mobile.domain.mvi.InboxUiEffect
 import com.agentflow.mobile.domain.mvi.InboxUiIntent
 import com.agentflow.mobile.domain.mvi.InboxUiState
+import com.agentflow.mobile.domain.mvi.RoomThreadReducer
 import com.agentflow.mobile.domain.repository.ApprovalRepository
 import com.agentflow.mobile.domain.repository.BiometricChallenge
 import com.agentflow.mobile.domain.repository.BiometricSignRequest
@@ -387,7 +389,7 @@ class DomainUseCasesAndReducersTest {
     }
 
     @Test
-    fun botLiveReducerPreservesHigherContentRevisionAndRejectsShorterZeroRevisionSnapshot() {
+    fun botLiveReducerPreservesHigherContentRevisionAndReplacesByRevisionOrderWithoutLengthHeuristic() {
         val rev5 = BotChatMessage(
             messageId = "m1",
             conversationId = "conv_1",
@@ -395,43 +397,55 @@ class DomainUseCasesAndReducersTest {
             role = BotChatRole.ASSISTANT,
             content = "최신 확정 응답입니다.",
             contentRevision = 5L,
+            phase = BotMessagePhase.DONE,
+            isFinal = true,
         )
         val staleRev3 = rev5.copy(
             content = "지연된 구버전 응답입니다. 길이가 더 길어도 무시되어야 합니다.",
             contentRevision = 3L,
+            phase = BotMessagePhase.PASS2,
+            isFinal = false,
         )
         val unversionedStale = rev5.copy(
             content = "리비전 없는 구 GET 응답",
             contentRevision = null,
+            phase = BotMessagePhase.UNKNOWN,
+            isFinal = null,
         )
         val newerRev6 = rev5.copy(
-            content = "최종 수정본",
+            content = "짧음",
             contentRevision = 6L,
+            phase = BotMessagePhase.DONE,
+            isFinal = true,
         )
-        val streaming = BotChatMessage(
+        val finalizedTie = BotChatMessage(
             messageId = "m2",
             conversationId = "conv_1",
             seq = 3,
             role = BotChatRole.ASSISTANT,
-            content = "실시간으로 누적 중인 충분히 긴 응답 본문입니다.",
-            contentRevision = null,
+            content = "종결된 동일 리비전 응답입니다.",
+            contentRevision = 0L,
+            phase = BotMessagePhase.DONE,
+            isFinal = true,
         )
-        val shorterZeroSnapshot = streaming.copy(
+        val nonFinalTie = finalizedTie.copy(
             content = "생각 중…",
             contentRevision = 0L,
+            phase = BotMessagePhase.PENDING,
+            isFinal = false,
         )
 
         var state = BotLiveReducer.reduce(
             BotLiveUiState(),
-            BotLiveUiIntent.HistoryLoaded("conv_1", listOf(rev5, streaming)),
+            BotLiveUiIntent.HistoryLoaded("conv_1", listOf(rev5, finalizedTie)),
         ).state
         state = BotLiveReducer.reduce(
             state,
-            BotLiveUiIntent.HistoryLoaded("conv_1", listOf(staleRev3, shorterZeroSnapshot)),
+            BotLiveUiIntent.HistoryLoaded("conv_1", listOf(staleRev3, nonFinalTie)),
         ).state
         assertEquals(5L, state.chatMessages.first { it.messageId == "m1" }.contentRevision)
         assertEquals("최신 확정 응답입니다.", state.chatMessages.first { it.messageId == "m1" }.content)
-        assertEquals("실시간으로 누적 중인 충분히 긴 응답 본문입니다.", state.chatMessages.first { it.messageId == "m2" }.content)
+        assertEquals("종결된 동일 리비전 응답입니다.", state.chatMessages.first { it.messageId == "m2" }.content)
 
         state = BotLiveReducer.reduce(
             state,
@@ -444,7 +458,7 @@ class DomainUseCasesAndReducersTest {
             BotLiveUiIntent.HistoryLoaded("conv_1", listOf(newerRev6)),
         ).state
         assertEquals(6L, state.chatMessages.first { it.messageId == "m1" }.contentRevision)
-        assertEquals("최종 수정본", state.chatMessages.first { it.messageId == "m1" }.content)
+        assertEquals("짧음", state.chatMessages.first { it.messageId == "m1" }.content)
     }
 
     @Test
@@ -465,6 +479,7 @@ class DomainUseCasesAndReducersTest {
             state = "ACTIVE",
             chainStatus = "running",
             memberCount = 2,
+            turnSeq = 2,
             maxHops = 4,
             messages = listOf(rev5),
         )
@@ -478,6 +493,7 @@ class DomainUseCasesAndReducersTest {
                 state = "ACTIVE",
                 turnSeq = 2,
                 message = staleRev3,
+                timestampEpochMs = 1_000L,
             ),
         )
         assertEquals(5L, state.room?.messages?.single()?.contentRevision)
@@ -490,7 +506,7 @@ class DomainUseCasesAndReducersTest {
     }
 
     @Test
-    fun botLiveReducerResetsThreadOnConversationSwitchAndAuthoritativeEmpty() {
+    fun botLiveReducerRejectsMismatchedConversationAndNeverReinfersFromRows() {
         val conv1Msg = BotChatMessage(
             messageId = "m1",
             conversationId = "conv_1",
@@ -498,6 +514,8 @@ class DomainUseCasesAndReducersTest {
             role = BotChatRole.ASSISTANT,
             content = "이전 대화 응답",
             contentRevision = 5L,
+            phase = BotMessagePhase.DONE,
+            isFinal = true,
         )
         val conv2Msg = BotChatMessage(
             messageId = "m2",
@@ -506,6 +524,8 @@ class DomainUseCasesAndReducersTest {
             role = BotChatRole.ASSISTANT,
             content = "새 대화 응답",
             contentRevision = 1L,
+            phase = BotMessagePhase.DONE,
+            isFinal = true,
         )
         var state = BotLiveReducer.reduce(
             BotLiveUiState(),
@@ -514,9 +534,16 @@ class DomainUseCasesAndReducersTest {
         assertEquals("conv_1", state.conversationId)
         assertEquals(listOf("m1"), state.chatMessages.map { it.messageId })
 
-        state = BotLiveReducer.reduce(
+        val lateOtherConv = BotLiveReducer.reduce(
             state,
             BotLiveUiIntent.HistoryLoaded("conv_2", listOf(conv2Msg)),
+        ).state
+        assertEquals("conv_1", lateOtherConv.conversationId)
+        assertEquals(listOf("m1"), lateOtherConv.chatMessages.map { it.messageId })
+
+        state = BotLiveReducer.reduce(
+            state,
+            BotLiveUiIntent.HistoryLoaded("conv_2", listOf(conv2Msg), replaceConversation = true),
         ).state
         assertEquals("conv_2", state.conversationId)
         assertEquals(listOf("m2"), state.chatMessages.map { it.messageId })
@@ -536,6 +563,7 @@ class DomainUseCasesAndReducersTest {
             content = "이전 대화의 높은 시퀀스 메시지",
             createdAtEpochMs = 2_000L,
             contentRevision = 2L,
+            phase = BotMessagePhase.DONE,
         )
         val newConvMsg = BotChatMessage(
             messageId = "m-new",
@@ -545,12 +573,24 @@ class DomainUseCasesAndReducersTest {
             content = "새 대화의 최신 메시지",
             createdAtEpochMs = 5_000L,
             contentRevision = 1L,
+            phase = BotMessagePhase.DONE,
         )
-        val multiConvInitial = BotLiveReducer.reduce(
-            BotLiveUiState(conversationId = "conv_old", chatMessages = kotlinx.collections.immutable.persistentListOf(oldConvMsg)),
+        val multiConvPreserved = BotLiveReducer.reduce(
+            BotLiveUiState(
+                conversationId = "conv_old",
+                chatMessages = kotlinx.collections.immutable.persistentListOf(oldConvMsg),
+            ),
             BotLiveUiIntent.HistoryLoaded(null, listOf(oldConvMsg, newConvMsg)),
         ).state
-        assertEquals("conv_new", multiConvInitial.conversationId)
-        assertEquals(listOf("m-new"), multiConvInitial.chatMessages.map { it.messageId })
+        assertEquals("conv_old", multiConvPreserved.conversationId)
+        assertEquals(listOf("m-old"), multiConvPreserved.chatMessages.map { it.messageId })
+
+        val noConvReinference = BotLiveReducer.reduce(
+            BotLiveUiState(isLoadingHistory = true),
+            BotLiveUiIntent.HistoryLoaded(null, listOf(newConvMsg)),
+        ).state
+        assertNull(noConvReinference.conversationId)
+        assertTrue(noConvReinference.chatMessages.isEmpty())
+        assertFalse(noConvReinference.isLoadingHistory)
     }
 }

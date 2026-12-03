@@ -16,6 +16,7 @@ import com.agentflow.mobile.core.model.BotChatRole
 import com.agentflow.mobile.core.model.BotExecutionMode
 import com.agentflow.mobile.core.model.BotIdentity
 import com.agentflow.mobile.core.model.BotIntegrationSummary
+import com.agentflow.mobile.core.model.BotMessagePhase
 import com.agentflow.mobile.core.model.BotRoutineSummary
 import com.agentflow.mobile.core.model.BotSummary
 import com.agentflow.mobile.core.model.BotTemplateCategory
@@ -461,6 +462,8 @@ object DeskMappers {
         createdAtEpochMs = if (dto.createdAt > 0L) normalizeEpochMs(dto.createdAt) else 0L,
         toolEvents = mapToolActivities(dto.toolEvents, dto.toolCalls),
         contentRevision = dto.contentRevision,
+        phase = BotMessagePhase.fromWire(dto.phase),
+        isFinal = dto.isFinal,
     )
 
     fun mapRoomMember(dto: RoomMemberDto): RoomMemberDetail = RoomMemberDetail(

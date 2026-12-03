@@ -885,6 +885,8 @@ data class BotChatMessageDto(
     val linkedApprovalId: String? = null,
     val createdAt: Long = 0L,
     val contentRevision: Long? = null,
+    val phase: String? = null,
+    val isFinal: Boolean? = null,
     @Serializable(with = BotToolEventListSerializer::class)
     val toolEvents: List<BotToolEventDto> = emptyList(),
     @Serializable(with = BotToolEventListSerializer::class)

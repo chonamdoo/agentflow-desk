@@ -78,15 +78,21 @@ import kotlinx.coroutines.delay
 import androidx.lifecycle.viewModelScope
 import com.agentflow.mobile.core.agui.AgUiConnectionStatus
 import com.agentflow.mobile.core.agui.AgUiEvent
+import com.agentflow.mobile.core.agui.AgUiEventParser
 import com.agentflow.mobile.core.agui.AgUiStreamSignal
 import com.agentflow.mobile.core.agui.AgUiStreamState
 import com.agentflow.mobile.core.model.ApprovalDecision
 import com.agentflow.mobile.core.model.ApprovalScopeChoice
+import com.agentflow.mobile.core.model.BotMessagePhase
 import com.agentflow.mobile.core.model.BotSummary
 import com.agentflow.mobile.core.model.DeskRealtimeEvent
 import com.agentflow.mobile.core.model.DeskSnapshot
 import com.agentflow.mobile.core.model.EstopState
 import com.agentflow.mobile.core.model.VpnTransportState
+import com.agentflow.mobile.domain.mvi.BotHistoryRequestBinding
+import com.agentflow.mobile.domain.mvi.filterMessagesForConversation
+import com.agentflow.mobile.domain.mvi.resolveBotHistoryTarget
+import kotlinx.serialization.json.JsonObject
 import com.agentflow.mobile.domain.repository.UnauthorizedSessionException
 import kotlinx.coroutines.isActive
 import com.agentflow.mobile.domain.mvi.BotLiveReducer
@@ -449,11 +455,17 @@ class BotLiveViewModel @Inject constructor(
     private var botGeneration = 0L
     private var loadHistoryGeneration = 0L
     private data class PendingReplyRefresh(
-        val conversationId: String?,
+        val conversationId: String,
         val contentRevision: Long?,
+        val phase: BotMessagePhase,
     )
 
-    private val refreshedReplies = mutableMapOf<String, Long?>()
+    private data class RefreshedReplyKey(
+        val contentRevision: Long?,
+        val phase: BotMessagePhase,
+    )
+
+    private val refreshedReplies = mutableMapOf<String, RefreshedReplyKey>()
     private val pendingReplies = mutableMapOf<String, PendingReplyRefresh>()
     private var replyRefreshJob: Job? = null
     private val screenshotLoadSemaphore = Semaphore(BoundedPaging.MAX_CONCURRENT_MEDIA_LOADS)
@@ -536,11 +548,13 @@ class BotLiveViewModel @Inject constructor(
         streamJob?.cancel()
         streamJob = viewModelScope.launch {
             observeBotLiveRun(bot.botId, bot.activeRunId).collect { signal ->
+                val event = (signal as? AgUiStreamSignal.EventReceived)?.event
+                if (shouldDropSseProgressEvent(event)) return@collect
                 mutableState.value = BotLiveReducer.reduce(
                     mutableState.value,
                     BotLiveUiIntent.StreamUpdated(signal),
                 ).state
-                val custom = (signal as? AgUiStreamSignal.EventReceived)?.event as? AgUiEvent.Custom
+                val custom = event as? AgUiEvent.Custom
                 custom?.terminalChatMessage()?.let { handleRealtimeEvent(bot.botId, it) }
                 val streamState = mutableState.value.streamState
                 mutableState.value = BotLiveReducer.reduce(
@@ -559,75 +573,117 @@ class BotLiveViewModel @Inject constructor(
         }
     }
 
-    private fun isAlreadyRefreshed(messageId: String, contentRevision: Long?): Boolean {
-        if (messageId !in refreshedReplies) return false
-        val recorded = refreshedReplies[messageId]
-        if (contentRevision == null) return true
-        if (recorded == null) return contentRevision <= 0L
-        return contentRevision <= recorded
+    private fun shouldDropSseProgressEvent(event: AgUiEvent?): Boolean {
+        val eventConvId = when {
+            event is AgUiEvent.BotChatProgress -> event.conversationId.trim()
+            event is AgUiEvent.Custom && event.name.equals(AgUiEventParser.EVENT_BOT_CHAT_PROGRESS, ignoreCase = true) -> {
+                val obj = event.value as? JsonObject ?: return true
+                AgUiEventParser.parseBotChatProgress(obj, event.timestamp).conversationId.trim()
+            }
+            else -> return false
+        }
+        if (eventConvId.isEmpty()) return true
+        val activeConv = mutableState.value.conversationId?.trim()?.takeIf { it.isNotEmpty() }
+        return activeConv != null && eventConvId != activeConv
     }
 
-    private fun recordRefreshed(messageId: String, contentRevision: Long?) {
+    private fun isAlreadyRefreshed(
+        messageId: String,
+        contentRevision: Long?,
+        phase: BotMessagePhase,
+    ): Boolean {
+        val recorded = refreshedReplies[messageId] ?: return false
+        if (phase.isFinal && !recorded.phase.isFinal) return false
+        val incomingRev = contentRevision ?: 0L
+        val recordedRev = recorded.contentRevision ?: 0L
+        if (contentRevision == null && recorded.contentRevision == null) {
+            return recorded.phase.isFinal || recorded.phase == phase
+        }
+        return incomingRev <= recordedRev
+    }
+
+    private fun recordRefreshed(
+        messageId: String,
+        contentRevision: Long?,
+        phase: BotMessagePhase,
+    ) {
         val current = refreshedReplies[messageId]
         val nextRevision = when {
-            current == null -> contentRevision
-            contentRevision == null -> current
-            else -> maxOf(current, contentRevision)
+            current?.contentRevision == null -> contentRevision
+            contentRevision == null -> current.contentRevision
+            else -> maxOf(current.contentRevision, contentRevision)
         }
-        refreshedReplies[messageId] = nextRevision
+        val nextPhase = when {
+            current == null -> phase
+            phase.isFinal -> phase
+            current.phase.isFinal -> current.phase
+            else -> phase
+        }
+        refreshedReplies[messageId] = RefreshedReplyKey(
+            contentRevision = nextRevision,
+            phase = nextPhase,
+        )
     }
 
     private suspend fun loadHistory(
         botId: String,
         conversationId: String? = null,
-        terminalRevisions: Map<String, Long?> = emptyMap(),
+        pendingBatch: Map<String, PendingReplyRefresh> = emptyMap(),
     ) {
         val generation = botGeneration
         val requestHistoryGeneration = ++loadHistoryGeneration
+        val activeConvAtStart = mutableState.value.conversationId?.trim()?.takeIf { it.isNotEmpty() }
+        val requestBinding = BotHistoryRequestBinding(
+            botId = botId,
+            conversationId = activeConvAtStart,
+        )
         val result = botChat.loadMessages(botId, conversationId)
         if (generation != botGeneration ||
             requestHistoryGeneration != loadHistoryGeneration ||
             mutableState.value.bot?.botId != botId
         ) return
         result.onSuccess { thread ->
-            val currentConvId = mutableState.value.conversationId?.trim()?.takeIf { it.isNotEmpty() }
-            val resolvedConvId = com.agentflow.mobile.domain.mvi.resolveActiveConversationId(
-                explicitConversationId = thread.conversationId,
-                messages = thread.messages,
+            val targetConvId = resolveBotHistoryTarget(
+                activeBotId = mutableState.value.bot?.botId,
+                activeConversationId = mutableState.value.conversationId,
+                requestedBotId = requestBinding.botId,
+                requestedConversationId = requestBinding.conversationId,
+                responseConversationId = thread.conversationId,
             )
-            val scopedMessages = com.agentflow.mobile.domain.mvi.filterMessagesForConversation(
+            val scopedMessages = filterMessagesForConversation(
                 messages = thread.messages,
-                activeConversationId = resolvedConvId,
+                activeConversationId = targetConvId,
             )
-            val conversationChanged = resolvedConvId != null && currentConvId != null && resolvedConvId != currentConvId
-            val isFullHistory = terminalRevisions.isEmpty()
-            val replaceConversation = isFullHistory && (conversationChanged || scopedMessages.isEmpty())
+            val isFullHistory = pendingBatch.isEmpty()
+            val replaceConversation = isFullHistory && targetConvId != null && scopedMessages.isEmpty()
             if (replaceConversation) {
                 refreshedReplies.clear()
             }
-            val incoming = if (replaceConversation) {
-                scopedMessages
-            } else {
-                scopedMessages.filterNot { isAlreadyRefreshed(it.messageId, it.contentRevision) }
-            }
-            for (message in incoming) {
-                if (message.messageId in terminalRevisions) {
-                    val targetRev = terminalRevisions[message.messageId]
+            if (targetConvId != null) {
+                for (message in scopedMessages) {
+                    val requested = pendingBatch[message.messageId] ?: continue
+                    val targetRev = requested.contentRevision
                     val messageRev = message.contentRevision
                     val resolvedRev = when {
                         messageRev == null -> targetRev
                         targetRev == null -> messageRev
                         else -> maxOf(messageRev, targetRev)
                     }
-                    recordRefreshed(message.messageId, resolvedRev)
+                    val resolvedPhase = when {
+                        message.phase.isFinal -> message.phase
+                        requested.phase.isFinal -> requested.phase
+                        else -> message.phase
+                    }
+                    recordRefreshed(message.messageId, resolvedRev, resolvedPhase)
                 }
             }
             mutableState.value = BotLiveReducer.reduce(
                 mutableState.value,
                 BotLiveUiIntent.HistoryLoaded(
-                    conversationId = if (isFullHistory) resolvedConvId else null,
-                    messages = incoming,
+                    conversationId = thread.conversationId,
+                    messages = thread.messages,
                     replaceConversation = replaceConversation,
+                    request = requestBinding,
                 ),
             ).state
         }.onFailure { error ->
@@ -640,16 +696,21 @@ class BotLiveViewModel @Inject constructor(
 
     private fun refreshReply(botId: String, event: DeskRealtimeEvent.BotChatMessageTerminal) {
         val messageId = event.messageId
-        if (isAlreadyRefreshed(messageId, event.contentRevision)) return
+        val eventConversationId = event.conversationId.trim()
+        if (eventConversationId.isEmpty()) return
+        if (isAlreadyRefreshed(messageId, event.contentRevision, event.phase)) return
         val existingPending = pendingReplies[messageId]
         if (existingPending != null) {
             val existingRev = existingPending.contentRevision
             val incomingRev = event.contentRevision
-            if (incomingRev == null || (existingRev != null && incomingRev <= existingRev)) return
+            val advancesFinality = event.phase.isFinal && !existingPending.phase.isFinal
+            val advancesRevision = incomingRev != null && (existingRev == null || incomingRev > existingRev)
+            if (!advancesFinality && !advancesRevision) return
         }
         pendingReplies[messageId] = PendingReplyRefresh(
-            conversationId = event.conversationId.takeIf { it.isNotBlank() },
+            conversationId = eventConversationId,
             contentRevision = event.contentRevision,
+            phase = event.phase,
         )
         if (replyRefreshJob?.isActive == true) return
         val generation = botGeneration
@@ -658,12 +719,15 @@ class BotLiveViewModel @Inject constructor(
                 val conversationId = pendingReplies.values.first().conversationId
                 val batch = pendingReplies
                     .filterValues { it.conversationId == conversationId }
-                    .mapValues { it.value.contentRevision }
+                    .toMap()
                 loadHistory(botId, conversationId, batch)
                 if (generation == botGeneration) {
-                    for ((id, requestedRev) in batch) {
+                    for ((id, requested) in batch) {
                         val latestPending = pendingReplies[id]
-                        if (latestPending != null && latestPending.contentRevision == requestedRev) {
+                        if (latestPending != null &&
+                            latestPending.contentRevision == requested.contentRevision &&
+                            latestPending.phase == requested.phase
+                        ) {
                             pendingReplies.remove(id)
                         }
                     }
@@ -676,10 +740,14 @@ class BotLiveViewModel @Inject constructor(
         val intent = when (event) {
             is DeskRealtimeEvent.BotChatProgress -> {
                 if (event.botId.isNotEmpty() && event.botId != botId) return
+                val eventConvId = event.conversationId.trim()
+                if (eventConvId.isEmpty()) return
+                val activeConversation = mutableState.value.conversationId?.trim()?.takeIf { it.isNotEmpty() }
+                if (activeConversation != null && eventConvId != activeConversation) return
                 BotLiveUiIntent.ProgressEventReceived(
                     AgUiEvent.BotChatProgress(
                         botId = event.botId,
-                        conversationId = event.conversationId,
+                        conversationId = eventConvId,
                         messageId = event.messageId,
                         phase = event.phase,
                         label = event.label,
@@ -690,12 +758,17 @@ class BotLiveViewModel @Inject constructor(
                 )
             }
             is DeskRealtimeEvent.BotChatMessageTerminal -> {
-                if (event.botId != botId || event.messageId.isBlank()) return
-                val conversation = mutableState.value.conversationId
-                if (conversation != null && event.conversationId != conversation) return
-                mutableState.value = BotLiveReducer.reduce(
-                    mutableState.value, BotLiveUiIntent.TerminalMessageRecorded(event.messageId),
-                ).state
+                val eventConvId = event.conversationId.trim()
+                if (event.botId != botId || event.messageId.isBlank() || eventConvId.isEmpty()) return
+                val activeConversation = mutableState.value.conversationId?.trim()?.takeIf { it.isNotEmpty() }
+                if (activeConversation != null && eventConvId != activeConversation) return
+                if (event.phase == BotMessagePhase.UNKNOWN || event.phase == BotMessagePhase.PENDING) return
+                if (event.phase.isFinal) {
+                    mutableState.value = BotLiveReducer.reduce(
+                        mutableState.value,
+                        BotLiveUiIntent.TerminalMessageRecorded(event.messageId, eventConvId),
+                    ).state
+                }
                 refreshReply(botId, event)
                 return
             }
@@ -793,7 +866,7 @@ class BotLiveViewModel @Inject constructor(
                         refreshedReplies.clear()
                     }
                     val appended = listOfNotNull(result.userMessage, result.assistantMessage)
-                        .filterNot { isAlreadyRefreshed(it.messageId, it.contentRevision) }
+                        .filterNot { isAlreadyRefreshed(it.messageId, it.contentRevision, it.phase) }
                     mutableState.value = BotLiveReducer.reduce(
                         mutableState.value,
                         BotLiveUiIntent.ChatMessagesAppended(

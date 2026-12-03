@@ -1,6 +1,7 @@
 package com.agentflow.mobile.domain.mvi
 
 import androidx.compose.runtime.Immutable
+import com.agentflow.mobile.core.model.BotMessagePhase
 import com.agentflow.mobile.core.model.ChatAttachmentDraft
 import com.agentflow.mobile.core.model.DeskRealtimeEvent
 import com.agentflow.mobile.core.model.RoomCardCommitExecution
@@ -438,18 +439,24 @@ object RoomThreadReducer {
         val byId = LinkedHashMap<String, RoomMessage>()
         existing.forEach { byId[it.messageId] = it }
         incoming.forEach { candidate ->
-            val current = byId[candidate.messageId]
-            if (current == null || shouldReplaceMessageContent(
-                    existingRevision = current.contentRevision,
-                    existingContent = current.content,
-                    incomingRevision = candidate.contentRevision,
-                    incomingContent = candidate.content,
-                )
-            ) {
-                byId[candidate.messageId] = candidate
-            }
+            byId[candidate.messageId] = pickRoomMessage(byId[candidate.messageId], candidate)
         }
         return sortMessages(byId.values.toList())
+    }
+
+    private fun pickRoomMessage(local: RoomMessage?, incoming: RoomMessage): RoomMessage {
+        if (local == null) return incoming
+        val localRevision = local.contentRevision ?: 0L
+        val incomingRevision = incoming.contentRevision ?: 0L
+        val winner = when {
+            incomingRevision != localRevision -> if (incomingRevision > localRevision) incoming else local
+            BotMessagePhase.fromWire(local.status).isFinal && !BotMessagePhase.fromWire(incoming.status).isFinal -> local
+            else -> incoming
+        }
+        if (winner === incoming && incoming.toolEvents.isEmpty() && local.toolEvents.isNotEmpty()) {
+            return incoming.copy(toolEvents = local.toolEvents)
+        }
+        return winner
     }
 
     private fun isReplyClosed(room: RoomSummary): Boolean =

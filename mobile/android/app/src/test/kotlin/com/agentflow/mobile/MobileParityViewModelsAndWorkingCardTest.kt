@@ -23,6 +23,7 @@ import com.agentflow.mobile.core.model.BotChatThread
 import com.agentflow.mobile.core.model.BotChatRole
 import com.agentflow.mobile.core.model.BotDetailSummary
 import com.agentflow.mobile.core.model.BotExecutionMode
+import com.agentflow.mobile.core.model.BotMessagePhase
 import com.agentflow.mobile.core.model.BotRoutineSummary
 import com.agentflow.mobile.core.model.BotSummary
 import com.agentflow.mobile.core.model.BotTemplateCategory
@@ -174,10 +175,10 @@ class MobileParityViewModelsAndWorkingCardTest {
         val refreshing = CompletableDeferred<Unit>()
         val post = CompletableDeferred<BotChatSendResult>()
         val lateHistory = CompletableDeferred<Unit>()
-        val initial = BotChatMessage("a", "conv", 2, BotChatRole.ASSISTANT, "대기 중")
-        val final = initial.copy(content = "답변을 마쳤습니다")
-        val failed = initial.copy(messageId = "failure", seq = 3, content = "요청을 실행하지 못했습니다")
-        val user = BotChatMessage("u", "conv", 1, BotChatRole.USER, "질문")
+        val initial = BotChatMessage("a", "conv", 2, BotChatRole.ASSISTANT, "대기 중", phase = BotMessagePhase.PENDING, isFinal = false)
+        val final = initial.copy(content = "답변을 마쳤습니다", phase = BotMessagePhase.DONE, isFinal = true)
+        val failed = initial.copy(messageId = "failure", seq = 3, content = "요청을 실행하지 못했습니다", phase = BotMessagePhase.FAILED, isFinal = true)
+        val user = BotChatMessage("u", "conv", 1, BotChatRole.USER, "질문", phase = BotMessagePhase.DONE, isFinal = true)
         val loads = mutableListOf<Pair<String, String?>>()
         val repo = object : BotChatRepository by FakeBotChatRepo {
             override suspend fun sendMessage(botId: String, prompt: String, conversationId: String?, selection: ChatModelOption?) =
@@ -197,7 +198,7 @@ class MobileParityViewModelsAndWorkingCardTest {
                         listOf(final.copy(messageId = "late"))
                     }
                 }
-                return Result.success(BotChatThread(conversationId, rows))
+                return Result.success(BotChatThread(conversationId ?: "conv", rows))
             }
         }
         val vm = BotLiveViewModel(
@@ -215,7 +216,7 @@ class MobileParityViewModelsAndWorkingCardTest {
         vm.sendChatMessage(bot.botId)
         runCurrent()
         assertEquals(listOf(initial), vm.state.value.chatMessages)
-        val event = DeskRealtimeEvent.BotChatMessageTerminal(bot.botId, "conv", "a", "done", 500L)
+        val event = DeskRealtimeEvent.BotChatMessageTerminal(bot.botId, "conv", "a", BotMessagePhase.DONE, 500L, isFinal = true)
         suspend fun sse(phase: String, messageId: String, botId: String = bot.botId) {
             val frame = """{"type":"CUSTOM","name":"bot.chat.message","seq":9,"value":{"phase":"$phase","botId":"$botId","conversationId":"conv","messageId":"$messageId"}}"""
             signals.emit(AgUiStreamSignal.EventReceived(AgUiEventParser.parse(frame)))
@@ -300,18 +301,18 @@ class MobileParityViewModelsAndWorkingCardTest {
         runCurrent()
         assertEquals(1, loadCalls)
 
-        events.emit(DeskRealtimeEvent.BotChatMessageTerminal(bot.botId, "conv", "m-rev", "done", 100L, contentRevision = 1L))
+        events.emit(DeskRealtimeEvent.BotChatMessageTerminal(bot.botId, "conv", "m-rev", BotMessagePhase.DONE, 100L, contentRevision = 1L, isFinal = true))
         runCurrent()
         assertEquals(2, loadCalls)
         assertEquals("초기 응답 v1", vm.state.value.chatMessages.single().content)
 
-        events.emit(DeskRealtimeEvent.BotChatMessageTerminal(bot.botId, "conv", "m-rev", "done", 101L, contentRevision = 1L))
+        events.emit(DeskRealtimeEvent.BotChatMessageTerminal(bot.botId, "conv", "m-rev", BotMessagePhase.DONE, 101L, contentRevision = 1L, isFinal = true))
         runCurrent()
         assertEquals(2, loadCalls)
 
         activeContent = "수정된 응답 v2"
         activeRevision = 2L
-        events.emit(DeskRealtimeEvent.BotChatMessageTerminal(bot.botId, "conv", "m-rev", "done", 102L, contentRevision = 2L))
+        events.emit(DeskRealtimeEvent.BotChatMessageTerminal(bot.botId, "conv", "m-rev", BotMessagePhase.DONE, 102L, contentRevision = 2L, isFinal = true))
         runCurrent()
         assertEquals(3, loadCalls)
         assertEquals("수정된 응답 v2", vm.state.value.chatMessages.single().content)
@@ -403,9 +404,10 @@ class MobileParityViewModelsAndWorkingCardTest {
                 botId = bot.botId,
                 conversationId = "conv-b",
                 messageId = "m-conv-b-reply",
-                phase = "done",
+                phase = BotMessagePhase.DONE,
                 timestampEpochMs = 6_000L,
                 contentRevision = 1L,
+                isFinal = true,
             ),
         )
         runCurrent()
@@ -480,8 +482,9 @@ class MobileParityViewModelsAndWorkingCardTest {
                 botId = bot.botId,
                 conversationId = "c1",
                 messageId = "msg-live",
-                phase = "done",
+                phase = BotMessagePhase.DONE,
                 timestampEpochMs = 50_000L,
+                isFinal = true,
             ),
         )
         runCurrent()

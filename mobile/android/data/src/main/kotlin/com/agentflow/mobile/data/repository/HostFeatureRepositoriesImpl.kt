@@ -4,6 +4,7 @@ import com.agentflow.mobile.core.model.BotChatMessage
 import com.agentflow.mobile.core.model.BotChatRole
 import com.agentflow.mobile.core.model.BotChatSendResult
 import com.agentflow.mobile.core.model.BotChatThread
+import com.agentflow.mobile.core.model.BotMessagePhase
 import com.agentflow.mobile.core.model.BoundedPaging
 import com.agentflow.mobile.core.model.McpInstallSummary
 import com.agentflow.mobile.core.model.McpPreviewServer
@@ -224,7 +225,7 @@ class BotChatRepositoryImpl @Inject constructor(
                 throw IllegalStateException(chatFailure(response.code(), error?.code, error?.message))
             }
             BotChatThread(
-                conversationId = body.conversationId?.takeIf { it.isNotBlank() } ?: conversationId,
+                conversationId = body.conversationId?.trim()?.takeIf { it.isNotEmpty() },
                 messages = body.messages.map(::mapMessage),
             )
         }
@@ -308,6 +309,8 @@ class BotChatRepositoryImpl @Inject constructor(
             content = prompt,
             linkedRunId = runId,
             createdAtEpochMs = nowMs,
+            phase = BotMessagePhase.DONE,
+            isFinal = true,
         )
         return BotChatSendResult(
             conversationId = conversationId,
