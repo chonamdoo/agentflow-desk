@@ -1,0 +1,6 @@
+kind = api_key_prefix
+expect = masked
+--- input
+stripe sk_live_1234567 and sk_test_abcdef0 ok
+--- output
+stripe [REDACTED] and [REDACTED] ok

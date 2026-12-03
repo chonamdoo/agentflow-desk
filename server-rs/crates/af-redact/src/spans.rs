@@ -528,6 +528,8 @@ fn scan_prefix_and_jwt_spans(text: &str, spans: &mut Vec<SecretSpan>) {
                     || rest.starts_with(b"sk-proj-")
                     || rest.starts_with(b"sk-live-")
                     || rest.starts_with(b"sk-test-")
+                    || rest.starts_with(b"sk_live_")
+                    || rest.starts_with(b"sk_test_")
                 {
                     let run = prefix_run_len(bytes, i);
                     if run >= 3 + 12 {

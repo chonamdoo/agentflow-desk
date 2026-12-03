@@ -1293,3 +1293,52 @@ pub fn verify_workspace_diff(
     }
     Ok(report)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::find_hardcoded_secret_marker;
+
+    #[test]
+    fn hardcoded_secret_marker_delegates_to_af_redact_for_stripe_github_aws_and_pem() {
+        assert_eq!(
+            find_hardcoded_secret_marker("const k = \"sk_live_51FakeStripeKey12345\";"),
+            Some("api_token_prefix")
+        );
+        assert_eq!(
+            find_hardcoded_secret_marker("const k = \"sk_test_51FakeStripeKey12345\";"),
+            Some("api_token_prefix")
+        );
+        assert_eq!(
+            find_hardcoded_secret_marker("const t = \"ghp_1234567890abcdef123456\";"),
+            Some("api_token_prefix")
+        );
+        assert_eq!(
+            find_hardcoded_secret_marker("const a = \"AKIAIOSFODNN7EXAMPLE\";"),
+            Some("api_token_prefix")
+        );
+        assert_eq!(
+            find_hardcoded_secret_marker("-----BEGIN RSA PRIVATE KEY-----"),
+            Some("private_key_material")
+        );
+        assert_eq!(
+            find_hardcoded_secret_marker("-----BEGIN PRIVATE KEY-----"),
+            Some("private_key_material")
+        );
+        assert_eq!(
+            find_hardcoded_secret_marker("-----BEGIN OPENSSH PRIVATE KEY-----"),
+            Some("private_key_material")
+        );
+        assert_eq!(
+            find_hardcoded_secret_marker("const api_key = process.env.API_KEY;"),
+            None
+        );
+        assert_eq!(
+            find_hardcoded_secret_marker("let token: String = load_token();"),
+            None
+        );
+        assert_eq!(
+            find_hardcoded_secret_marker("let short = \"sk_live_123456\";"),
+            None
+        );
+    }
+}

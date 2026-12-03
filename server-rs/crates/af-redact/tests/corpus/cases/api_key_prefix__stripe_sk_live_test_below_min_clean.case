@@ -1,0 +1,6 @@
+kind = api_key_prefix
+expect = clean
+--- input
+short sk_live_123456 and sk_test_abcdef ok
+--- output
+short sk_live_123456 and sk_test_abcdef ok
