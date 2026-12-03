@@ -898,15 +898,16 @@ pub fn prepare_bot_chat_turn_with_registry(
     registry: Arc<TurnOrderRegistry>,
 ) -> Result<(Value, Option<BotChatTurn>), DbError> {
     let mut bot = db.get_bot(bot_id)?;
-    let routine_deep_drill = body.get("deepDrill").and_then(Value::as_bool) == Some(true)
-        || body
-            .get("executionMode")
+    let explicit_deep_drill = body.get("deepDrill").and_then(Value::as_bool).or_else(|| {
+        body.get("executionMode")
             .and_then(Value::as_str)
-            .is_some_and(|mode| mode.eq_ignore_ascii_case(REWRITE_AND_EXECUTE));
-    if routine_deep_drill
+            .map(|mode| mode.eq_ignore_ascii_case(REWRITE_AND_EXECUTE))
+    });
+    if let Some(dd) = explicit_deep_drill
         && let Some(obj) = bot.as_object_mut()
     {
-        obj.insert("executionMode".to_string(), json!(REWRITE_AND_EXECUTE));
+        let next_mode = if dd { REWRITE_AND_EXECUTE } else { "single_pass" };
+        obj.insert("executionMode".to_string(), json!(next_mode));
     }
     let (_, _, estop_epoch) = db.get_estop_state()?;
     let placeholder = if bot["executionMode"] == REWRITE_AND_EXECUTE {

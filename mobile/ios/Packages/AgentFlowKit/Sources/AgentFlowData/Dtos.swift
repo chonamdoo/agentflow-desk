@@ -102,6 +102,8 @@ public struct BotDetailResponseDTO: Decodable, Sendable {
         public let scheduleMode: String?
         public let scheduleKind: String?
         public let timeOfDay: String?
+        public let daysOfWeek: [Int]?
+        public let dayOfMonth: Int?
         public let timezone: String?
         public let deepDrill: Bool?
         public let executionMode: String?
@@ -119,6 +121,8 @@ public struct BotDetailResponseDTO: Decodable, Sendable {
         public let watchDisabled: Bool?
         public let cron: String?
         public let timeOfDay: String?
+        public let daysOfWeek: [Int]?
+        public let dayOfMonth: Int?
         public let timezone: String?
         public let scheduleMode: String?
         public let scheduleSummary: String?
@@ -904,6 +908,8 @@ extension DtoMapper {
         let resolvedScheduleMode = [dto.scheduleMode, dto.meta?.scheduleMode, dto.meta?.scheduleKind]
             .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
             .first(where: { !$0.isEmpty })
+        let resolvedDays = dto.daysOfWeek ?? dto.meta?.daysOfWeek ?? []
+        let resolvedDom = dto.dayOfMonth ?? dto.meta?.dayOfMonth
         let resolvedDeepDrill = (dto.deepDrill == true)
             || (dto.meta?.deepDrill == true)
             || (dto.meta?.executionMode?.lowercased() == "rewrite_and_execute")
@@ -922,6 +928,8 @@ extension DtoMapper {
             timezone: resolvedTimezone,
             scheduleMode: resolvedScheduleMode,
             scheduleSummary: dto.scheduleSummary,
+            daysOfWeek: resolvedDays,
+            dayOfMonth: resolvedDom,
             deepDrill: resolvedDeepDrill,
             nextRunAtMs: dto.nextRunAtMs,
             consecutiveErrors: dto.consecutiveErrors ?? 0,

@@ -1576,6 +1576,50 @@ mod cds_denied_path_tests {
     }
 
     #[test]
+    fn schedules_and_routines_enforce_mobile_readonly_scope() {
+        assert!(!is_cds_denied_path(
+            &Method::GET,
+            "/api/schedules/calendar",
+            "mobile:readonly"
+        ));
+        assert!(is_cds_denied_path(
+            &Method::POST,
+            "/api/schedules/parse",
+            "mobile:readonly"
+        ));
+        assert!(is_cds_denied_path(
+            &Method::POST,
+            "/api/bots/bot-1/routines",
+            "mobile:readonly"
+        ));
+        assert!(is_cds_denied_path(
+            &Method::PATCH,
+            "/api/bots/bot-1/routines/rt-1",
+            "mobile:readonly"
+        ));
+        assert!(is_cds_denied_path(
+            &Method::DELETE,
+            "/api/bots/bot-1/routines/rt-1",
+            "mobile:readonly"
+        ));
+        assert!(is_cds_denied_path(
+            &Method::POST,
+            "/api/bots/bot-1/routines/rt-1/run",
+            "mobile:readonly"
+        ));
+        assert!(!is_cds_denied_path(
+            &Method::POST,
+            "/api/schedules/parse",
+            "mobile:standard"
+        ));
+        assert!(!is_cds_denied_path(
+            &Method::POST,
+            "/api/bots/bot-1/routines/rt-1/run",
+            "mobile:standard"
+        ));
+    }
+
+    #[test]
     fn qa_node_scope_is_strictly_restricted_to_qa_node_and_health() {
         assert!(!is_cds_denied_path(&Method::GET, "/api/health", "qa:node"));
         assert!(!is_cds_denied_path(&Method::HEAD, "/api/health", "qa:node"));

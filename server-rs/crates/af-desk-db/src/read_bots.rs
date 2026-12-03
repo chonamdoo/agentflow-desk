@@ -1411,8 +1411,7 @@ impl DeskDb {
                     let disabled = r.get::<_, i64>(7)? != 0;
                     let state: String = r.get(9)?;
                     let bot_exec_mode = bot_execution_mode(r.get::<_, Option<String>>(10)?.as_deref());
-                    let deep_drill = routine_meta_requests_deep_drill(&meta)
-                        || bot_exec_mode == REWRITE_AND_EXECUTE;
+                    let deep_drill = resolve_effective_routine_deep_drill(&meta, bot_exec_mode);
                     Ok(json!({
                         "watchId": r.get::<_, String>(0)?,
                         "botId": r.get::<_, String>(1)?,
@@ -2354,12 +2353,14 @@ fn collect_mcp_entries_from_json(
     }
 }
 
-fn routine_meta_requests_deep_drill(meta: &Value) -> bool {
-    meta.get("deepDrill").and_then(Value::as_bool) == Some(true)
-        || meta
-            .get("executionMode")
-            .and_then(Value::as_str)
-            .is_some_and(|mode| mode.eq_ignore_ascii_case(REWRITE_AND_EXECUTE))
+fn resolve_effective_routine_deep_drill(meta: &Value, bot_exec_mode: &str) -> bool {
+    if let Some(explicit) = meta.get("deepDrill").and_then(Value::as_bool) {
+        return explicit;
+    }
+    if let Some(mode) = meta.get("executionMode").and_then(Value::as_str) {
+        return mode.eq_ignore_ascii_case(REWRITE_AND_EXECUTE);
+    }
+    bot_exec_mode == REWRITE_AND_EXECUTE
 }
 
 fn list_bot_routines_on_conn(conn: &Connection, bot_id: &str) -> Result<Vec<Value>, DbError> {
@@ -2427,7 +2428,7 @@ fn list_bot_routines_on_conn(conn: &Connection, bot_id: &str) -> Result<Vec<Valu
                 }
             }
             let effective_deep_drill =
-                routine_meta_requests_deep_drill(&meta) || bot_exec_mode == REWRITE_AND_EXECUTE;
+                resolve_effective_routine_deep_drill(&meta, bot_exec_mode);
             obj.insert("deepDrill".to_string(), json!(effective_deep_drill));
             obj.insert("botExecutionMode".to_string(), json!(bot_exec_mode));
             Ok(Value::Object(obj))

@@ -5067,8 +5067,56 @@ impl DeskDb {
                     .unwrap_or_default();
                 if let Some(patch_obj) = patch.as_object() {
                     for (k, v) in patch_obj {
-                        if k != "paused" {
-                            meta.insert(k.clone(), v.clone());
+                        if k == "paused" {
+                            continue;
+                        }
+                        if v.is_null()
+                            && matches!(
+                                k.as_str(),
+                                "title" | "promptMd" | "cron" | "scheduleMode" | "deepDrill" | "timezone"
+                            )
+                        {
+                            continue;
+                        }
+                        meta.insert(k.clone(), v.clone());
+                    }
+                    if let Some(dd) = patch_obj.get("deepDrill").and_then(Value::as_bool) {
+                        if dd {
+                            meta.insert(
+                                "executionMode".to_string(),
+                                json!("rewrite_and_execute"),
+                            );
+                        } else {
+                            meta.remove("executionMode");
+                        }
+                    } else if let Some(mode) = patch_obj.get("executionMode").and_then(Value::as_str)
+                    {
+                        meta.insert(
+                            "deepDrill".to_string(),
+                            json!(mode.eq_ignore_ascii_case("rewrite_and_execute")),
+                        );
+                    }
+                    if let Some(mode) = patch_obj.get("scheduleMode").and_then(Value::as_str) {
+                        match mode.trim().to_ascii_lowercase().as_str() {
+                            "custom" => {
+                                meta.remove("timeOfDay");
+                                meta.remove("daysOfWeek");
+                                meta.remove("dayOfMonth");
+                            }
+                            "daily" => {
+                                meta.remove("daysOfWeek");
+                                meta.remove("dayOfMonth");
+                            }
+                            "weekdays" => {
+                                meta.remove("dayOfMonth");
+                            }
+                            "weekly" => {
+                                meta.remove("dayOfMonth");
+                            }
+                            "monthly" => {
+                                meta.remove("daysOfWeek");
+                            }
+                            _ => {}
                         }
                     }
                 }

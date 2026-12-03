@@ -327,7 +327,7 @@ class BotOperationsRepositoryImpl @Inject constructor(
         text: String,
         tzOffsetMinutes: Int,
     ): Result<ParsedScheduleDraft> = runCatching {
-        hostRepository.requireConnectedHost()
+        hostRepository.requireMutableMobileScope()
         val trimmed = text.trim()
         require(trimmed.isNotEmpty()) { "스케줄 내용을 입력해 주세요" }
         val response = api.parseSchedule(

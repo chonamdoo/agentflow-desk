@@ -1205,14 +1205,27 @@ class BotLiveViewModel @Inject constructor(
     }
 
     fun createRoutine(botId: String, spec: com.agentflow.mobile.core.model.RoutineWriteSpec, onDone: () -> Unit = {}) {
+        if (mutableState.value.isSavingRoutine) return
+        mutableState.value = BotLiveReducer.reduce(
+            mutableState.value,
+            BotLiveUiIntent.RoutineSaveStarted,
+        ).state
         viewModelScope.launch {
             botOperations.createRoutine(botId, spec)
                 .onSuccess {
+                    mutableState.value = BotLiveReducer.reduce(
+                        mutableState.value,
+                        BotLiveUiIntent.RoutineSaveFinished,
+                    ).state
                     effectChannel.trySend("스케줄을 추가했습니다")
                     onDone()
                     loadDetailInternal(botId)
                 }
                 .onFailure { error ->
+                    mutableState.value = BotLiveReducer.reduce(
+                        mutableState.value,
+                        BotLiveUiIntent.RoutineSaveFinished,
+                    ).state
                     effectChannel.trySend(error.message ?: "스케줄을 만들지 못했습니다")
                 }
         }
@@ -1224,14 +1237,27 @@ class BotLiveViewModel @Inject constructor(
         spec: com.agentflow.mobile.core.model.RoutineWriteSpec,
         onDone: () -> Unit = {},
     ) {
+        if (mutableState.value.isSavingRoutine) return
+        mutableState.value = BotLiveReducer.reduce(
+            mutableState.value,
+            BotLiveUiIntent.RoutineSaveStarted,
+        ).state
         viewModelScope.launch {
             botOperations.updateRoutine(botId, routineId, spec)
                 .onSuccess {
+                    mutableState.value = BotLiveReducer.reduce(
+                        mutableState.value,
+                        BotLiveUiIntent.RoutineSaveFinished,
+                    ).state
                     effectChannel.trySend("스케줄을 수정했습니다")
                     onDone()
                     loadDetailInternal(botId)
                 }
                 .onFailure { error ->
+                    mutableState.value = BotLiveReducer.reduce(
+                        mutableState.value,
+                        BotLiveUiIntent.RoutineSaveFinished,
+                    ).state
                     effectChannel.trySend(error.message ?: "스케줄을 수정하지 못했습니다")
                 }
         }
@@ -1246,6 +1272,10 @@ class BotLiveViewModel @Inject constructor(
         viewModelScope.launch {
             botOperations.deleteRoutine(botId, routineId)
                 .onSuccess {
+                    mutableState.value = BotLiveReducer.reduce(
+                        mutableState.value,
+                        BotLiveUiIntent.RoutineActionFinished(routineId),
+                    ).state
                     effectChannel.trySend("스케줄을 삭제했습니다")
                     loadDetailInternal(botId)
                 }
@@ -1269,6 +1299,10 @@ class BotLiveViewModel @Inject constructor(
         viewModelScope.launch {
             botOperations.runRoutineNow(botId, routineId)
                 .onSuccess {
+                    mutableState.value = BotLiveReducer.reduce(
+                        mutableState.value,
+                        BotLiveUiIntent.RoutineActionFinished(routineId),
+                    ).state
                     effectChannel.trySend("스케줄을 지금 실행했습니다")
                     loadDetailInternal(botId)
                 }

@@ -31,6 +31,7 @@ const SCHEDULER_TICK_SECS: u64 = 30;
 const DEFAULT_MISSED_GRACE_MS: i64 = 90_000;
 const MAX_CATCH_UP_SLOTS: usize = 5;
 const RUN_DEDUP_WINDOW_MS: i64 = 60_000;
+const MAX_SCHEDULE_PARSE_TEXT_BYTES: usize = 4096;
 
 /// Parsed standard 5-field cron expression (`minute hour day-of-month month day-of-week`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -897,12 +898,13 @@ pub fn build_schedule_calendar(
             .get("deepDrill")
             .and_then(Value::as_bool)
             .unwrap_or_else(|| {
-                meta.get("deepDrill").and_then(Value::as_bool) == Some(true)
-                    || meta
-                        .get("executionMode")
-                        .and_then(Value::as_str)
-                        .is_some_and(|mode| mode.eq_ignore_ascii_case("rewrite_and_execute"))
-                    || bot_exec_mode == "rewrite_and_execute"
+                if let Some(explicit) = meta.get("deepDrill").and_then(Value::as_bool) {
+                    explicit
+                } else if let Some(mode) = meta.get("executionMode").and_then(Value::as_str) {
+                    mode.eq_ignore_ascii_case("rewrite_and_execute")
+                } else {
+                    bot_exec_mode == "rewrite_and_execute"
+                }
             });
         let prompt_md = meta
             .get("promptMd")
@@ -1145,6 +1147,9 @@ pub fn parse_natural_language_schedule(
     let text = raw_text.trim();
     if text.is_empty() {
         return Err("스케줄 내용을 입력해 주세요.".to_string());
+    }
+    if text.len() > MAX_SCHEDULE_PARSE_TEXT_BYTES {
+        return Err("스케줄 문장이 너무 깁니다. 4,096바이트 이내로 입력해 주세요.".to_string());
     }
     let lower = text.to_ascii_lowercase();
     let deep_drill = contains_deep_drill_keyword(text, &lower);
@@ -1405,29 +1410,32 @@ fn extract_clock_time(text: &str, lower: &str) -> Option<(u32, u32)> {
         }
     }
 
-    if let Some(si_pos) = text.find('시')
-        && !text[si_pos..].starts_with("시간")
-        && let Some((mut h, _)) = trailing_u32_before(&text[..si_pos])
-        && h <= 23
-    {
-        let after_si = &text[si_pos + '시'.len_utf8()..];
-        let mut minute = 0u32;
-        let trimmed_after = after_si.trim_start();
-        if trimmed_after.starts_with('반') {
-            minute = 30;
-        } else if let Some(bun_pos) = trimmed_after.find('분')
-            && bun_pos <= 6
-            && let Some((m, _)) = trailing_u32_before(&trimmed_after[..bun_pos])
-            && m <= 59
+    for (si_pos, _) in text.match_indices('시') {
+        if text[si_pos..].starts_with("시간") {
+            continue;
+        }
+        if let Some((mut h, _)) = trailing_u32_before(&text[..si_pos])
+            && h <= 23
         {
-            minute = m;
+            let after_si = &text[si_pos + '시'.len_utf8()..];
+            let mut minute = 0u32;
+            let trimmed_after = after_si.trim_start();
+            if trimmed_after.starts_with('반') {
+                minute = 30;
+            } else if let Some(bun_pos) = trimmed_after.find('분')
+                && bun_pos <= 6
+                && let Some((m, _)) = trailing_u32_before(&trimmed_after[..bun_pos])
+                && m <= 59
+            {
+                minute = m;
+            }
+            if has_pm && (1..=11).contains(&h) {
+                h += 12;
+            } else if (has_am || text.contains("밤 12시")) && h == 12 {
+                h = 0;
+            }
+            return Some((h, minute));
         }
-        if has_pm && (1..=11).contains(&h) {
-            h += 12;
-        } else if (has_am || text.contains("밤 12시")) && h == 12 {
-            h = 0;
-        }
-        return Some((h, minute));
     }
 
     let tokens: Vec<&str> = lower.split_whitespace().collect();
@@ -1468,11 +1476,12 @@ fn extract_monthly_day(text: &str, lower: &str) -> Option<u32> {
     for prefix in ["매월", "매달"] {
         if let Some(pos) = text.find(prefix) {
             let after = &text[pos + prefix.len()..];
-            if let Some(day_pos) = after.find('일')
-                && let Some((day, _)) = trailing_u32_before(&after[..day_pos])
-                && (1..=31).contains(&day)
-            {
-                return Some(day);
+            for (day_pos, _) in after.match_indices('일') {
+                if let Some((day, _)) = trailing_u32_before(&after[..day_pos])
+                    && (1..=31).contains(&day)
+                {
+                    return Some(day);
+                }
             }
             return Some(1);
         }
@@ -1641,9 +1650,8 @@ pub async fn handle_parse_schedule_route(
     let tz_offset_minutes = body
         .get("tzOffsetMinutes")
         .and_then(Value::as_i64)
-        .map(|v| v as i32)
-        .unwrap_or(540)
-        .clamp(-720, 840);
+        .map(|v| v.clamp(-720, 840) as i32)
+        .unwrap_or(540);
     let now_ms = body
         .get("nowMs")
         .and_then(Value::as_i64)
@@ -1904,12 +1912,15 @@ pub(crate) async fn dispatch_bot_routine_run(
         let deep_drill = routine
             .get("deepDrill")
             .and_then(Value::as_bool)
-            .unwrap_or(false)
-            || meta.get("deepDrill").and_then(Value::as_bool) == Some(true)
-            || meta
-                .get("executionMode")
-                .and_then(Value::as_str)
-                .is_some_and(|mode| mode.eq_ignore_ascii_case("rewrite_and_execute"));
+            .unwrap_or_else(|| {
+                if let Some(explicit) = meta.get("deepDrill").and_then(Value::as_bool) {
+                    explicit
+                } else {
+                    meta.get("executionMode")
+                        .and_then(Value::as_str)
+                        .is_some_and(|mode| mode.eq_ignore_ascii_case("rewrite_and_execute"))
+                }
+            });
         let prompt = prompt_override
             .as_deref()
             .map(str::trim)
@@ -2641,7 +2652,19 @@ mod tests {
         assert_eq!(english["timeOfDay"], "09:30");
         assert_eq!(english["deepDrill"], true);
 
+        let mid_sentence_si =
+            parse_natural_language_schedule("시장 동향 매일 밤 10시 보고", 540, now)
+                .expect("parse mid-sentence si");
+        assert_eq!(mid_sentence_si["timeOfDay"], "22:00");
+
+        let mid_sentence_il =
+            parse_natural_language_schedule("매월 작업일 제외 15일 오전 8시 리포트", 540, now)
+                .expect("parse mid-sentence il");
+        assert_eq!(mid_sentence_il["dayOfMonth"], 15);
+        assert_eq!(mid_sentence_il["cron"], "0 8 15 * *");
+
         assert!(parse_natural_language_schedule("   ", 540, now).is_err());
+        assert!(parse_natural_language_schedule(&"a".repeat(4097), 540, now).is_err());
     }
 
     #[tokio::test]

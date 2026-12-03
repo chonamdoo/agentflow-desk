@@ -731,5 +731,17 @@ final class BotParityTests: XCTestCase {
         XCTAssertEqual(runId, "run-live-1")
 
         try await repo.deleteBotRoutine(botId: "bot-1", routineId: created.routineId)
+
+        let readonlyRepo = try await makeRepo(scope: .readonly)
+        ParityMockURLProtocol.configure { _ in
+            XCTFail("Readonly session must not call POST /api/schedules/parse")
+            throw URLError(.cancelled)
+        }
+        do {
+            _ = try await readonlyRepo.parseNaturalLanguageSchedule(text: "매일 밤 10시 점검", tzOffsetMinutes: 540)
+            XCTFail("Expected mobile_readonly error")
+        } catch DomainError.serverRefused(let code, _) {
+            XCTAssertEqual(code, "mobile_readonly")
+        }
     }
 }

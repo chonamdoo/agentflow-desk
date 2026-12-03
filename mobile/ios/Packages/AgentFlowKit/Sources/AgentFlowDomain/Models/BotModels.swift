@@ -863,6 +863,8 @@ public struct BotRoutineSummary: Identifiable, Codable, Sendable, Equatable, Has
     public let timezone: String?
     public let scheduleMode: String?
     public let scheduleSummary: String?
+    public let daysOfWeek: [Int]
+    public let dayOfMonth: Int?
     public let deepDrill: Bool
     public let nextRunAtMs: Int64?
     public let consecutiveErrors: Int
@@ -884,6 +886,8 @@ public struct BotRoutineSummary: Identifiable, Codable, Sendable, Equatable, Has
         timezone: String? = nil,
         scheduleMode: String? = nil,
         scheduleSummary: String? = nil,
+        daysOfWeek: [Int] = [],
+        dayOfMonth: Int? = nil,
         deepDrill: Bool = false,
         nextRunAtMs: Int64? = nil,
         consecutiveErrors: Int = 0,
@@ -902,6 +906,8 @@ public struct BotRoutineSummary: Identifiable, Codable, Sendable, Equatable, Has
         self.timezone = timezone
         self.scheduleMode = scheduleMode
         self.scheduleSummary = scheduleSummary
+        self.daysOfWeek = daysOfWeek
+        self.dayOfMonth = dayOfMonth
         self.deepDrill = deepDrill
         self.nextRunAtMs = nextRunAtMs
         self.consecutiveErrors = consecutiveErrors
@@ -953,6 +959,8 @@ public struct BotRoutineSummary: Identifiable, Codable, Sendable, Equatable, Has
             timezone: timezone,
             scheduleMode: scheduleMode,
             scheduleSummary: scheduleSummary,
+            daysOfWeek: daysOfWeek,
+            dayOfMonth: dayOfMonth,
             deepDrill: deepDrill,
             nextRunAtMs: nextRunAtMs,
             consecutiveErrors: consecutiveErrors,

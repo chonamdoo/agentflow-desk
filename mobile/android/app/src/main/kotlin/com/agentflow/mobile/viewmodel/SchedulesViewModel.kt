@@ -36,8 +36,10 @@ data class SchedulesUiState(
     val quickInput: String = "",
     val quickSelectedBotId: String = "",
     val quickDeepDrill: Boolean = false,
+    val userToggledDeepDrill: Boolean = false,
     val isParsingQuickInput: Boolean = false,
     val parsedDraft: ParsedScheduleDraft? = null,
+    val parsedSourceText: String? = null,
     val isSubmittingQuickCreate: Boolean = false,
     val isSavingEditor: Boolean = false,
 )
@@ -52,7 +54,8 @@ class SchedulesViewModel @Inject constructor(
     private val effectChannel = Channel<String>(Channel.BUFFERED)
     val effects: Flow<String> = effectChannel.receiveAsFlow()
 
-    private fun localTzOffsetMinutes(): Int = TimeZone.getDefault().rawOffset / 60_000
+    private fun localTzOffsetMinutes(): Int =
+        TimeZone.getDefault().getOffset(System.currentTimeMillis()) / 60_000
 
     fun refresh() {
         mutableState.value = mutableState.value.copy(isLoading = true, errorMessage = null)
@@ -77,13 +80,22 @@ class SchedulesViewModel @Inject constructor(
     }
 
     fun updateQuickInput(text: String) {
+        val cur = mutableState.value
         val autoDeepDrill = text.contains("딥드릴") ||
             text.contains("딥 드릴") ||
             text.contains("deep drill", ignoreCase = true)
-        mutableState.value = mutableState.value.copy(
+        val resetToggle = text.isBlank()
+        mutableState.value = cur.copy(
             quickInput = text,
-            quickDeepDrill = if (autoDeepDrill) true else mutableState.value.quickDeepDrill,
-            parsedDraft = if (text.isBlank()) null else mutableState.value.parsedDraft,
+            quickDeepDrill = when {
+                resetToggle -> false
+                cur.userToggledDeepDrill -> cur.quickDeepDrill
+                autoDeepDrill -> true
+                else -> false
+            },
+            userToggledDeepDrill = if (resetToggle) false else cur.userToggledDeepDrill,
+            parsedDraft = null,
+            parsedSourceText = null,
         )
     }
 
@@ -92,7 +104,10 @@ class SchedulesViewModel @Inject constructor(
     }
 
     fun setQuickDeepDrill(enabled: Boolean) {
-        mutableState.value = mutableState.value.copy(quickDeepDrill = enabled)
+        mutableState.value = mutableState.value.copy(
+            quickDeepDrill = enabled,
+            userToggledDeepDrill = true,
+        )
     }
 
     fun parseQuickInput() {
@@ -102,10 +117,17 @@ class SchedulesViewModel @Inject constructor(
         viewModelScope.launch {
             botOperations.parseNaturalLanguageSchedule(text, localTzOffsetMinutes())
                 .onSuccess { draft ->
-                    mutableState.value = mutableState.value.copy(
+                    val latest = mutableState.value
+                    val nextDeepDrill = if (latest.userToggledDeepDrill) {
+                        latest.quickDeepDrill
+                    } else {
+                        draft.deepDrill
+                    }
+                    mutableState.value = latest.copy(
                         isParsingQuickInput = false,
                         parsedDraft = draft,
-                        quickDeepDrill = draft.deepDrill || mutableState.value.quickDeepDrill,
+                        parsedSourceText = text,
+                        quickDeepDrill = nextDeepDrill,
                     )
                 }
                 .onFailure { err ->
@@ -122,14 +144,20 @@ class SchedulesViewModel @Inject constructor(
         if (text.isEmpty() || targetBotId.isBlank() || cur.isSubmittingQuickCreate) return
         mutableState.value = cur.copy(isSubmittingQuickCreate = true)
         viewModelScope.launch {
-            val parsed = cur.parsedDraft ?: botOperations
+            val reusableDraft = cur.parsedDraft?.takeIf { cur.parsedSourceText == text }
+            val parsed = reusableDraft ?: botOperations
                 .parseNaturalLanguageSchedule(text, localTzOffsetMinutes())
                 .getOrElse { err ->
                     mutableState.value = mutableState.value.copy(isSubmittingQuickCreate = false)
                     effectChannel.trySend(err.message ?: "스케줄 문장을 해석하지 못했습니다")
                     return@launch
                 }
-            val effectiveDeepDrill = parsed.deepDrill || mutableState.value.quickDeepDrill
+            val latest = mutableState.value
+            val effectiveDeepDrill = if (latest.userToggledDeepDrill) {
+                latest.quickDeepDrill
+            } else {
+                parsed.deepDrill || latest.quickDeepDrill
+            }
             val spec = RoutineWriteSpec(
                 title = parsed.title.ifBlank { text.take(60) },
                 promptMd = parsed.promptMd.ifBlank { text },
@@ -138,7 +166,7 @@ class SchedulesViewModel @Inject constructor(
                 daysOfWeek = parsed.daysOfWeek.takeIf { it.isNotEmpty() },
                 dayOfMonth = parsed.dayOfMonth,
                 cron = parsed.cron,
-                timezone = parsed.timezone ?: cur.timezone,
+                timezone = parsed.timezone ?: latest.timezone,
                 deepDrill = effectiveDeepDrill,
                 paused = false,
             )
@@ -148,7 +176,9 @@ class SchedulesViewModel @Inject constructor(
                         isSubmittingQuickCreate = false,
                         quickInput = "",
                         parsedDraft = null,
+                        parsedSourceText = null,
                         quickDeepDrill = false,
+                        userToggledDeepDrill = false,
                     )
                     effectChannel.trySend("새 스케줄을 등록했습니다")
                     refresh()

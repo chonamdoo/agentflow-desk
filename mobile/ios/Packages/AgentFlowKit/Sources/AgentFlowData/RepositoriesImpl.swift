@@ -505,6 +505,9 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, BotReposito
 
     public func parseNaturalLanguageSchedule(text: String, tzOffsetMinutes: Int) async throws -> ParsedScheduleDraft {
         let (profile, token) = try await activeContext()
+        if profile.scope == .readonly {
+            throw DomainError.serverRefused(code: "mobile_readonly", message: "보기 전용으로 연결된 기기에서는 스케줄을 만들 수 없습니다.")
+        }
         let response: ParseScheduleResponseDTO = try await apiClient.post(
             baseURL: profile.baseURL,
             path: "/api/schedules/parse",

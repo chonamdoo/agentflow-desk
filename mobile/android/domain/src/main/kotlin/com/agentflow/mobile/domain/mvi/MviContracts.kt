@@ -299,6 +299,7 @@ data class BotLiveUiState(
     val integrations: ImmutableList<BotIntegrationSummary> = persistentListOf(),
     val automations: ImmutableList<BotAutomationSummary> = persistentListOf(),
     val busyRoutineIds: ImmutableSet<String> = persistentSetOf(),
+    val isSavingRoutine: Boolean = false,
     val busyWorkflowRunIds: ImmutableSet<String> = persistentSetOf(),
     val isTogglingBotState: Boolean = false,
     val isDeletingBot: Boolean = false,
@@ -349,6 +350,9 @@ sealed interface BotLiveUiIntent {
     @Immutable data class BotStateToggleFailed(val message: String) : BotLiveUiIntent
     @Immutable data class RoutineToggleStarted(val routineId: String) : BotLiveUiIntent
     @Immutable data class RoutineToggled(val updated: BotRoutineSummary) : BotLiveUiIntent
+    @Immutable data class RoutineActionFinished(val routineId: String) : BotLiveUiIntent
+    @Immutable data object RoutineSaveStarted : BotLiveUiIntent
+    @Immutable data object RoutineSaveFinished : BotLiveUiIntent
     @Immutable data class RoutineToggleFailed(val routineId: String, val message: String) : BotLiveUiIntent
     @Immutable data class WorkflowActionStarted(val workflowRunId: String) : BotLiveUiIntent
     @Immutable data class WorkflowUpdated(val updated: WorkflowRunSummary) : BotLiveUiIntent
@@ -464,6 +468,15 @@ object BotLiveReducer : MviReducer<BotLiveUiState, BotLiveUiIntent, BotLiveUiEff
                         }
                     }.toImmutableList(),
                 ),
+            )
+            is BotLiveUiIntent.RoutineActionFinished -> Reduction(
+                state.copy(busyRoutineIds = (state.busyRoutineIds - intent.routineId).toImmutableSet()),
+            )
+            is BotLiveUiIntent.RoutineSaveStarted -> Reduction(
+                state.copy(isSavingRoutine = true),
+            )
+            is BotLiveUiIntent.RoutineSaveFinished -> Reduction(
+                state.copy(isSavingRoutine = false),
             )
             is BotLiveUiIntent.RoutineToggleFailed -> Reduction(
                 state.copy(

@@ -610,6 +610,7 @@ fun BotThreadScreen(
             onDeleteBot = onDeleteBot,
             routines = live.routines,
             busyRoutineIds = live.busyRoutineIds,
+            isSavingRoutine = live.isSavingRoutine,
             onToggleRoutinePaused = onToggleRoutinePaused,
             onCreateRoutine = onCreateRoutine,
             onUpdateRoutine = onUpdateRoutine,
@@ -753,6 +754,7 @@ private fun BotThreadMessageList(
     onDeleteBot: () -> Unit = {},
     routines: ImmutableList<BotRoutineSummary>,
     busyRoutineIds: ImmutableSet<String>,
+    isSavingRoutine: Boolean = false,
     onToggleRoutinePaused: (String, Boolean) -> Unit,
     onCreateRoutine: (RoutineWriteSpec, () -> Unit) -> Unit = { _, _ -> },
     onUpdateRoutine: (String, RoutineWriteSpec, () -> Unit) -> Unit = { _, _, _ -> },
@@ -997,7 +999,7 @@ private fun BotThreadMessageList(
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     SectionLabel("예약 스케줄")
-                    if (showRoutineControls) {
+                    if (canManageRoutines) {
                         TextAction(
                             label = "+ 스케줄 추가",
                             onClick = { showCreateRoutineSheet = true },
@@ -1154,7 +1156,7 @@ private fun BotThreadMessageList(
             initialBotId = bot.botId,
             lockBot = true,
             initialRoutine = null,
-            isSaving = false,
+            isSaving = isSavingRoutine,
             onDismiss = { showCreateRoutineSheet = false },
             onSubmit = { _, spec ->
                 onCreateRoutine(spec) { showCreateRoutineSheet = false }
@@ -1169,7 +1171,7 @@ private fun BotThreadMessageList(
                 initialBotId = bot.botId,
                 lockBot = true,
                 initialRoutine = routine,
-                isSaving = false,
+                isSaving = isSavingRoutine,
                 onDismiss = { editingRoutine = null },
                 onSubmit = { _, spec ->
                     onUpdateRoutine(routine.routineId, spec) { editingRoutine = null }

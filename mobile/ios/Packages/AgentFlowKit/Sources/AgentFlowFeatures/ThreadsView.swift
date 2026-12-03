@@ -1255,12 +1255,17 @@ public struct BotLiveRunView: View {
 
     @ViewBuilder
     private func botRoutinesSection(palette: AgentFlowPalette) -> some View {
-        let canReadonlyHide = sessionScope == .readonly
-        if !routines.isEmpty || routineError != nil || (!canReadonlyHide && onOpenSchedules != nil) {
+        let isOwner = sessionScope == .standard
+        let canManage = MobileBotActionGate.canManageBotRoutines(
+            scope: sessionScope,
+            estopActive: estopActive,
+            hostMode: hostMode
+        )
+        if !routines.isEmpty || routineError != nil || (canManage && onOpenSchedules != nil) {
             HStack {
                 SectionHeading(text: "예약 스케줄")
                 Spacer(minLength: 0)
-                if !canReadonlyHide, let onOpenSchedules {
+                if canManage, let onOpenSchedules {
                     Button("스케줄 관리", action: onOpenSchedules)
                         .font(AgentFlowFont.xxs.weight(.semibold))
                         .foregroundStyle(palette.fg2)
@@ -1321,7 +1326,7 @@ public struct BotLiveRunView: View {
                         }
                     }
                     Spacer(minLength: 0)
-                    if !canReadonlyHide, let onToggleRoutine {
+                    if isOwner, let onToggleRoutine {
                         Button(busy ? "변경 중" : (routine.isPaused ? UserFacingCopy.resumeBotLabel : "일시 멈춤")) {
                             onToggleRoutine(routine.routineId, !routine.isPaused)
                         }

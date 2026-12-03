@@ -109,7 +109,7 @@ fun SchedulesScreen(
                 trailing = {
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         TextAction(label = "새로고침", onClick = onRefresh)
-                        if (showControls && bots.isNotEmpty()) {
+                        if (canManage && bots.isNotEmpty()) {
                             TextAction(
                                 label = "+ 추가",
                                 onClick = { showCreateSheet = true },
@@ -216,8 +216,13 @@ fun SchedulesScreen(
                     }
                     state.parsedDraft?.let { draft ->
                         val summaryLine = draft.scheduleSummary.ifBlank { draft.cron ?: draft.scheduleMode }
+                        val previewDeepDrill = if (state.userToggledDeepDrill) {
+                            state.quickDeepDrill
+                        } else {
+                            draft.deepDrill || state.quickDeepDrill
+                        }
                         NoticeBox(
-                            title = "해석된 일정 · $summaryLine" + if (draft.deepDrill || state.quickDeepDrill) " · 딥 드릴" else "",
+                            title = "해석된 일정 · $summaryLine" + if (previewDeepDrill) " · 딥 드릴" else "",
                             body = draft.title,
                             tone = NoticeTone.INFO,
                         )
@@ -288,9 +293,9 @@ fun SchedulesScreen(
                 EmptyStateCard(
                     title = "등록된 스케줄이 없습니다",
                     body = "위 입력창에 자연어로 입력하거나 '+ 추가'를 눌러 봇 스케줄을 만들어 보세요.",
-                    actionLabel = if (showControls && bots.isNotEmpty()) "새 스케줄 만들기" else "새로고침",
+                    actionLabel = if (canManage && bots.isNotEmpty()) "새 스케줄 만들기" else "새로고침",
                     onAction = {
-                        if (showControls && bots.isNotEmpty()) {
+                        if (canManage && bots.isNotEmpty()) {
                             showCreateSheet = true
                         } else {
                             onRefresh()
@@ -507,6 +512,10 @@ fun RoutineEditorSheet(
         mutableStateOf(initialRoutine?.timeOfDay?.ifBlank { "22:00" } ?: "22:00")
     }
     var cron by remember(initialRoutine) { mutableStateOf(initialRoutine?.cron.orEmpty()) }
+    val preservedDaysOfWeek = remember(initialRoutine) {
+        initialRoutine?.daysOfWeek?.takeIf { it.isNotEmpty() }
+    }
+    val preservedDayOfMonth = remember(initialRoutine) { initialRoutine?.dayOfMonth }
     var deepDrill by remember(initialRoutine) { mutableStateOf(initialRoutine?.deepDrill ?: false) }
     var promptMd by remember(initialRoutine) { mutableStateOf(initialRoutine?.promptMd.orEmpty()) }
 
@@ -643,10 +652,20 @@ fun RoutineEditorSheet(
                 PrimaryActionButton(
                     label = if (isSaving) "저장 중…" else "저장",
                     onClick = {
+                        val effectiveDays = when (scheduleMode) {
+                            "weekly" -> preservedDaysOfWeek ?: listOf(1)
+                            "weekdays" -> listOf(1, 2, 3, 4, 5)
+                            else -> null
+                        }
+                        val effectiveDom = if (scheduleMode == "monthly") {
+                            preservedDayOfMonth ?: 1
+                        } else {
+                            null
+                        }
                         val effectiveCron = if (scheduleMode == "custom") {
                             cron.trim().ifBlank { null }
                         } else {
-                            buildCronFromPreset(scheduleMode, timeOfDay)
+                            buildCronFromPreset(scheduleMode, timeOfDay, effectiveDays, effectiveDom)
                         }
                         onSubmit(
                             selectedBotId,
@@ -655,6 +674,8 @@ fun RoutineEditorSheet(
                                 promptMd = promptMd.trim().ifBlank { title.trim() },
                                 scheduleMode = scheduleMode,
                                 timeOfDay = if (scheduleMode == "custom") null else timeOfDay.trim(),
+                                daysOfWeek = effectiveDays,
+                                dayOfMonth = effectiveDom,
                                 cron = effectiveCron,
                                 timezone = initialRoutine?.timezone ?: "Asia/Seoul",
                                 deepDrill = deepDrill,
@@ -672,14 +693,23 @@ fun RoutineEditorSheet(
     }
 }
 
-private fun buildCronFromPreset(mode: String, timeOfDay: String): String? {
+private fun buildCronFromPreset(
+    mode: String,
+    timeOfDay: String,
+    daysOfWeek: List<Int>?,
+    dayOfMonth: Int?,
+): String? {
     val parts = timeOfDay.trim().split(":")
     val hour = parts.getOrNull(0)?.toIntOrNull()?.coerceIn(0, 23) ?: return null
     val minute = parts.getOrNull(1)?.toIntOrNull()?.coerceIn(0, 59) ?: 0
     return when (mode) {
         "weekdays" -> "$minute $hour * * 1-5"
-        "weekly" -> "$minute $hour * * 1"
-        "monthly" -> "$minute $hour 1 * *"
+        "weekly" -> {
+            val csv = daysOfWeek?.filter { it in 0..6 }?.distinct()?.sorted()?.takeIf { it.isNotEmpty() }
+                ?.joinToString(",") ?: "1"
+            "$minute $hour * * $csv"
+        }
+        "monthly" -> "$minute $hour ${(dayOfMonth ?: 1).coerceIn(1, 31)} * *"
         else -> "$minute $hour * * *"
     }
 }

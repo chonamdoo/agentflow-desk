@@ -27,7 +27,9 @@ public struct SchedulesView: View {
     @State private var quickInput = ""
     @State private var quickBotId = ""
     @State private var quickDeepDrill = false
+    @State private var userToggledDeepDrill = false
     @State private var parsedDraft: ParsedScheduleDraft?
+    @State private var parsedSourceText: String?
     @State private var isParsing = false
     @State private var isQuickSubmitting = false
 
@@ -86,7 +88,7 @@ public struct SchedulesView: View {
                         .font(AgentFlowFont.xxs)
                         .foregroundStyle(palette.fg3)
                     Spacer(minLength: 0)
-                    if sessionScope == .standard, !bots.isEmpty {
+                    if canManage, !bots.isEmpty {
                         Button("+ 추가") { showCreateSheet = true }
                             .font(AgentFlowFont.xxs.weight(.semibold))
                             .foregroundStyle(palette.fg)
@@ -125,9 +127,9 @@ public struct SchedulesView: View {
                     EmptyStateCard(
                         title: "등록된 스케줄이 없습니다",
                         detail: "위 입력창에 자연어로 입력하거나 '+ 추가'를 눌러 봇 스케줄을 만들어 보세요.",
-                        actionTitle: sessionScope == .standard && !bots.isEmpty ? "새 스케줄 만들기" : "새로고침",
+                        actionTitle: canManage && !bots.isEmpty ? "새 스케줄 만들기" : "새로고침",
                         action: {
-                            if sessionScope == .standard && !bots.isEmpty {
+                            if canManage && !bots.isEmpty {
                                 showCreateSheet = true
                             } else {
                                 Task { await reload() }
@@ -161,17 +163,11 @@ public struct SchedulesView: View {
                 initialRoutine: nil,
                 onCancel: { showCreateSheet = false },
                 onSave: { botId, spec in
-                    Task {
-                        do {
-                            _ = try await botRepo.createBotRoutine(botId: botId, spec: spec)
-                            showCreateSheet = false
-                            noticeMessage = "새 스케줄을 추가했습니다"
-                            errorMessage = nil
-                            await reload()
-                        } catch {
-                            errorMessage = error.localizedDescription
-                        }
-                    }
+                    _ = try await botRepo.createBotRoutine(botId: botId, spec: spec)
+                    showCreateSheet = false
+                    noticeMessage = "새 스케줄을 추가했습니다"
+                    errorMessage = nil
+                    await reload()
                 }
             )
         }
@@ -184,17 +180,11 @@ public struct SchedulesView: View {
                 initialRoutine: routine,
                 onCancel: { editingRoutine = nil },
                 onSave: { botId, spec in
-                    Task {
-                        do {
-                            _ = try await botRepo.updateBotRoutine(botId: botId, routineId: routine.routineId, spec: spec)
-                            editingRoutine = nil
-                            noticeMessage = "스케줄을 수정했습니다"
-                            errorMessage = nil
-                            await reload()
-                        } catch {
-                            errorMessage = error.localizedDescription
-                        }
-                    }
+                    _ = try await botRepo.updateBotRoutine(botId: botId, routineId: routine.routineId, spec: spec)
+                    editingRoutine = nil
+                    noticeMessage = "스케줄을 수정했습니다"
+                    errorMessage = nil
+                    await reload()
                 }
             )
         }
@@ -251,11 +241,16 @@ public struct SchedulesView: View {
                 .lineLimit(2...4)
                 .textFieldStyle(.roundedBorder)
                 .onChange(of: quickInput) { _, next in
-                    if next.contains("딥드릴") || next.contains("딥 드릴") || next.lowercased().contains("deep drill") {
-                        quickDeepDrill = true
-                    }
-                    if next.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                        parsedDraft = nil
+                    parsedDraft = nil
+                    parsedSourceText = nil
+                    let trimmed = next.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if trimmed.isEmpty {
+                        quickDeepDrill = false
+                        userToggledDeepDrill = false
+                    } else if !userToggledDeepDrill {
+                        quickDeepDrill = next.contains("딥드릴")
+                            || next.contains("딥 드릴")
+                            || next.lowercased().contains("deep drill")
                     }
                 }
                 .accessibilityIdentifier("schedules-quick-input")
@@ -272,7 +267,13 @@ public struct SchedulesView: View {
                     }
                 }
             }
-            Toggle(isOn: $quickDeepDrill) {
+            Toggle(isOn: Binding(
+                get: { quickDeepDrill },
+                set: { next in
+                    quickDeepDrill = next
+                    userToggledDeepDrill = true
+                }
+            )) {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("딥 드릴 (2단계 심화 분석)")
                         .font(AgentFlowFont.xxs.weight(.semibold))
@@ -286,10 +287,11 @@ public struct SchedulesView: View {
 
             if let draft = parsedDraft {
                 let summary = draft.scheduleSummary.isEmpty ? (draft.cron ?? draft.scheduleMode) : draft.scheduleSummary
+                let previewDeep = userToggledDeepDrill ? quickDeepDrill : (draft.deepDrill || quickDeepDrill)
                 InlineNotice(
                     tone: .done,
                     icon: "calendar",
-                    title: "해석된 일정 · \(summary)\((draft.deepDrill || quickDeepDrill) ? " · 딥 드릴" : "")",
+                    title: "해석된 일정 · \(summary)\(previewDeep ? " · 딥 드릴" : "")",
                     detail: draft.title
                 )
             }
@@ -357,26 +359,33 @@ public struct SchedulesView: View {
             }
 
             if sessionScope == .standard {
-                HStack(spacing: 8) {
-                    Button(busy ? "처리 중…" : "지금 실행") {
-                        Task { await runNow(routine) }
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .environment(\.isEnabled, canRunNow && !busy)
+                VStack(spacing: 8) {
+                    HStack(spacing: 8) {
+                        Button(busy ? "처리 중…" : "지금 실행") {
+                            Task { await runNow(routine) }
+                        }
+                        .frame(maxWidth: .infinity)
+                        .buttonStyle(.borderedProminent)
+                        .environment(\.isEnabled, canRunNow && !busy)
 
-                    Button(routine.isPaused ? "다시 켜기" : "일시 멈춤") {
-                        Task { await togglePaused(routine) }
-                    }
-                    .buttonStyle(.bordered)
-                    .environment(\.isEnabled, canToggle && !busy)
-
-                    Button("편집") { editingRoutine = routine }
+                        Button(routine.isPaused ? "다시 켜기" : "일시 멈춤") {
+                            Task { await togglePaused(routine) }
+                        }
+                        .frame(maxWidth: .infinity)
                         .buttonStyle(.bordered)
-                        .environment(\.isEnabled, canManage && !busy)
+                        .environment(\.isEnabled, canToggle && !busy)
+                    }
+                    HStack(spacing: 8) {
+                        Button("편집") { editingRoutine = routine }
+                            .frame(maxWidth: .infinity)
+                            .buttonStyle(.bordered)
+                            .environment(\.isEnabled, canManage && !busy)
 
-                    Button("삭제", role: .destructive) { pendingDeleteRoutine = routine }
-                        .buttonStyle(.bordered)
-                        .environment(\.isEnabled, canManage && !busy)
+                        Button("삭제", role: .destructive) { pendingDeleteRoutine = routine }
+                            .frame(maxWidth: .infinity)
+                            .buttonStyle(.bordered)
+                            .environment(\.isEnabled, canManage && !busy)
+                    }
                 }
                 .font(AgentFlowFont.xxs.weight(.semibold))
             }
@@ -398,13 +407,16 @@ public struct SchedulesView: View {
 
     private func parseQuick() async {
         let trimmed = quickInput.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
+        guard !trimmed.isEmpty, !isParsing else { return }
         isParsing = true
         defer { isParsing = false }
         do {
             let draft = try await botRepo.parseNaturalLanguageSchedule(text: trimmed, tzOffsetMinutes: tzOffsetMinutes)
             parsedDraft = draft
-            if draft.deepDrill { quickDeepDrill = true }
+            parsedSourceText = trimmed
+            if !userToggledDeepDrill {
+                quickDeepDrill = draft.deepDrill
+            }
             errorMessage = nil
         } catch {
             errorMessage = error.localizedDescription
@@ -414,16 +426,17 @@ public struct SchedulesView: View {
     private func submitQuick() async {
         let trimmed = quickInput.trimmingCharacters(in: .whitespacesAndNewlines)
         let targetBot = effectiveQuickBotId
-        guard !trimmed.isEmpty, !targetBot.isEmpty else { return }
+        guard !trimmed.isEmpty, !targetBot.isEmpty, !isQuickSubmitting else { return }
         isQuickSubmitting = true
         defer { isQuickSubmitting = false }
         do {
             let draft: ParsedScheduleDraft
-            if let existing = parsedDraft {
+            if let existing = parsedDraft, parsedSourceText == trimmed {
                 draft = existing
             } else {
                 draft = try await botRepo.parseNaturalLanguageSchedule(text: trimmed, tzOffsetMinutes: tzOffsetMinutes)
             }
+            let effectiveDeepDrill = userToggledDeepDrill ? quickDeepDrill : (draft.deepDrill || quickDeepDrill)
             let spec = RoutineWriteSpec(
                 title: draft.title.isEmpty ? String(trimmed.prefix(60)) : draft.title,
                 promptMd: draft.promptMd.isEmpty ? trimmed : draft.promptMd,
@@ -433,13 +446,15 @@ public struct SchedulesView: View {
                 dayOfMonth: draft.dayOfMonth,
                 cron: draft.cron,
                 timezone: draft.timezone ?? snapshot.timezone,
-                deepDrill: draft.deepDrill || quickDeepDrill,
+                deepDrill: effectiveDeepDrill,
                 paused: false
             )
             _ = try await botRepo.createBotRoutine(botId: targetBot, spec: spec)
             quickInput = ""
             parsedDraft = nil
+            parsedSourceText = nil
             quickDeepDrill = false
+            userToggledDeepDrill = false
             noticeMessage = "새 스케줄을 등록했습니다"
             errorMessage = nil
             await reload()
@@ -449,6 +464,7 @@ public struct SchedulesView: View {
     }
 
     private func togglePaused(_ routine: BotRoutineSummary) async {
+        guard !busyRoutineIds.contains(routine.routineId) else { return }
         busyRoutineIds.insert(routine.routineId)
         defer { busyRoutineIds.remove(routine.routineId) }
         do {
@@ -462,6 +478,7 @@ public struct SchedulesView: View {
     }
 
     private func deleteRoutine(_ routine: BotRoutineSummary) async {
+        guard !busyRoutineIds.contains(routine.routineId) else { return }
         busyRoutineIds.insert(routine.routineId)
         defer { busyRoutineIds.remove(routine.routineId) }
         do {
@@ -475,6 +492,7 @@ public struct SchedulesView: View {
     }
 
     private func runNow(_ routine: BotRoutineSummary) async {
+        guard !busyRoutineIds.contains(routine.routineId) else { return }
         busyRoutineIds.insert(routine.routineId)
         defer { busyRoutineIds.remove(routine.routineId) }
         do {
@@ -494,7 +512,7 @@ public struct RoutineEditorSheetView: View {
     private let lockBot: Bool
     private let initialRoutine: BotRoutineSummary?
     private let onCancel: () -> Void
-    private let onSave: (String, RoutineWriteSpec) -> Void
+    private let onSave: (String, RoutineWriteSpec) async throws -> Void
 
     @State private var selectedBotId: String
     @State private var title: String
@@ -503,6 +521,8 @@ public struct RoutineEditorSheetView: View {
     @State private var cron: String
     @State private var deepDrill: Bool
     @State private var promptMd: String
+    @State private var isSaving = false
+    @State private var saveError: String?
 
     private let modes: [(String, String)] = [
         ("daily", "매일"),
@@ -519,7 +539,7 @@ public struct RoutineEditorSheetView: View {
         lockBot: Bool,
         initialRoutine: BotRoutineSummary?,
         onCancel: @escaping () -> Void,
-        onSave: @escaping (String, RoutineWriteSpec) -> Void
+        onSave: @escaping (String, RoutineWriteSpec) async throws -> Void
     ) {
         self.titleLabel = titleLabel
         self.bots = bots
@@ -539,6 +559,12 @@ public struct RoutineEditorSheetView: View {
     public var body: some View {
         NavigationStack {
             Form {
+                if let saveError {
+                    Section {
+                        Text(saveError)
+                            .foregroundStyle(.red)
+                    }
+                }
                 if !lockBot, !bots.isEmpty {
                     Section("대상 봇") {
                         Picker("봇", selection: $selectedBotId) {
@@ -582,38 +608,71 @@ public struct RoutineEditorSheetView: View {
                     Button("취소", action: onCancel)
                 }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("저장") {
+                    Button(isSaving ? "저장 중…" : "저장") {
+                        guard !isSaving else { return }
+                        isSaving = true
+                        saveError = nil
                         let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
                         let cleanPrompt = promptMd.trimmingCharacters(in: .whitespacesAndNewlines)
+                        let effectiveDays: [Int]?
+                        switch scheduleMode {
+                        case "weekly":
+                            let preserved = initialRoutine?.daysOfWeek ?? []
+                            effectiveDays = preserved.isEmpty ? [1] : preserved
+                        case "weekdays":
+                            effectiveDays = [1, 2, 3, 4, 5]
+                        default:
+                            effectiveDays = nil
+                        }
+                        let effectiveDom = scheduleMode == "monthly" ? (initialRoutine?.dayOfMonth ?? 1) : nil
                         let effectiveCron = scheduleMode == "custom"
                             ? (cron.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : cron.trimmingCharacters(in: .whitespacesAndNewlines))
-                            : buildPresetCron(mode: scheduleMode, timeOfDay: timeOfDay)
+                            : buildPresetCron(mode: scheduleMode, timeOfDay: timeOfDay, daysOfWeek: effectiveDays, dayOfMonth: effectiveDom)
                         let spec = RoutineWriteSpec(
                             title: cleanTitle.isEmpty ? String(cleanPrompt.prefix(48)) : cleanTitle,
                             promptMd: cleanPrompt.isEmpty ? cleanTitle : cleanPrompt,
                             scheduleMode: scheduleMode,
                             timeOfDay: scheduleMode == "custom" ? nil : timeOfDay.trimmingCharacters(in: .whitespacesAndNewlines),
+                            daysOfWeek: effectiveDays,
+                            dayOfMonth: effectiveDom,
                             cron: effectiveCron,
                             timezone: initialRoutine?.timezone ?? "Asia/Seoul",
                             deepDrill: deepDrill,
                             paused: initialRoutine?.isPaused ?? false
                         )
-                        onSave(selectedBotId, spec)
+                        Task {
+                            defer { isSaving = false }
+                            do {
+                                try await onSave(selectedBotId, spec)
+                            } catch {
+                                saveError = error.localizedDescription
+                            }
+                        }
                     }
-                    .environment(\.isEnabled, !selectedBotId.isEmpty && (!title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !promptMd.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty))
+                    .environment(\.isEnabled, !isSaving && !selectedBotId.isEmpty && (!title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !promptMd.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty))
                 }
             }
         }
     }
 
-    private func buildPresetCron(mode: String, timeOfDay: String) -> String? {
+    private func buildPresetCron(
+        mode: String,
+        timeOfDay: String,
+        daysOfWeek: [Int]?,
+        dayOfMonth: Int?
+    ) -> String? {
         let parts = timeOfDay.trimmingCharacters(in: .whitespacesAndNewlines).split(separator: ":")
         guard let h = parts.first.flatMap({ Int($0) }), (0...23).contains(h) else { return nil }
         let m = parts.dropFirst().first.flatMap({ Int($0) }).map { max(0, min(59, $0)) } ?? 0
         switch mode {
         case "weekdays": return "\(m) \(h) * * 1-5"
-        case "weekly": return "\(m) \(h) * * 1"
-        case "monthly": return "\(m) \(h) 1 * *"
+        case "weekly":
+            let valid = (daysOfWeek ?? [1]).filter { (0...6).contains($0) }.sorted()
+            let csv = (valid.isEmpty ? [1] : valid).map(String.init).joined(separator: ",")
+            return "\(m) \(h) * * \(csv)"
+        case "monthly":
+            let dom = max(1, min(31, dayOfMonth ?? 1))
+            return "\(m) \(h) \(dom) * *"
         default: return "\(m) \(h) * * *"
         }
     }
