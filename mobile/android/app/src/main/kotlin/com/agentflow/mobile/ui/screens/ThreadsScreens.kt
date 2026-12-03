@@ -46,6 +46,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextOverflow
@@ -190,6 +191,7 @@ fun ThreadsScreen(
     onOpenBot: (ThreadBot) -> Unit,
     modifier: Modifier = Modifier,
     onOpenCatalog: () -> Unit = {},
+    onOpenHealthStudio: () -> Unit = {},
     onOpenRoom: (RoomSummary) -> Unit = {},
     onCreateRoomClick: (() -> Unit)? = null,
     canCreateRoom: Boolean = false,
@@ -259,6 +261,31 @@ fun ThreadsScreen(
                         )
                     }
                     Icon(DsIcons.Chevron, contentDescription = "카탈로그 열기", tint = tokens.fg3, modifier = Modifier.size(20.dp))
+                }
+            }
+        }
+        item(key = "health-studio-entry", contentType = "health-studio-entry") {
+            DsCard(
+                onClick = onOpenHealthStudio,
+                modifier = Modifier.testTag("bots-open-health-studio"),
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(
+                        modifier = Modifier.weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                    ) {
+                        Text("봇·스킬 건강 스튜디오", style = MaterialTheme.typography.titleMedium, color = tokens.fg)
+                        Text(
+                            "봇 성공률, 온콜 재현 계획, 스킬 힐클라이밍을 확인합니다.",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = tokens.fg3,
+                        )
+                    }
+                    Icon(DsIcons.Chevron, contentDescription = "건강 스튜디오 열기", tint = tokens.fg3, modifier = Modifier.size(20.dp))
                 }
             }
         }

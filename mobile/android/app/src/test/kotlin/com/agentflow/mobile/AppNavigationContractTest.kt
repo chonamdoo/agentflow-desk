@@ -6,13 +6,21 @@ import com.agentflow.mobile.core.model.BoardCard
 import com.agentflow.mobile.core.model.BoardFilter
 import com.agentflow.mobile.core.model.BoardProjection
 import com.agentflow.mobile.core.model.BotCharacterState
+import com.agentflow.mobile.core.model.BotHealthStatus
 import com.agentflow.mobile.core.model.BriefingSummary
 import com.agentflow.mobile.core.model.CardState
+import com.agentflow.mobile.core.model.HealthWindowOption
+import com.agentflow.mobile.core.model.HillClimbVerdict
+import com.agentflow.mobile.core.model.IncidentSeverity
 import com.agentflow.mobile.core.model.PrimaryUiLabels
+import com.agentflow.mobile.core.model.ReproApprovalStatus
+import com.agentflow.mobile.core.model.ReproSurface
 import com.agentflow.mobile.core.model.RoomSummary
 import com.agentflow.mobile.core.model.WaitingKind
 import com.agentflow.mobile.navigation.AppDestination
 import com.agentflow.mobile.navigation.TopLevelTab
+import com.agentflow.mobile.viewmodel.BotHealthFilter
+import com.agentflow.mobile.viewmodel.HealthStudioTab
 import kotlinx.serialization.json.Json
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -56,6 +64,8 @@ class AppNavigationContractTest {
             AppDestination.ProjectSession(sessionId = "sess_1", projectName = "agentflow-desk"),
             AppDestination.Approval(approvalId = "appr-1"),
             AppDestination.GlobalHalt,
+            AppDestination.BotCatalog,
+            AppDestination.HealthStudio,
             AppDestination.QaList,
             AppDestination.QaDetail(afRun = "run_91c4", requestId = "req-1", attempt = 2, platform = "android"),
             AppDestination.HostModeDetail,
@@ -124,6 +134,14 @@ class AppNavigationContractTest {
             addAll(BriefingSummary.lines(sampleCards, emptyList(), nowMs = 0L))
             add(RoomSummary("r1", "주간 리뷰", "coordinator", 3, 1, 4, "running").detailLine)
             add(RoomSummary("r2", "기획 논의", "roundtable", 2, 0, 4, "idle").detailLine)
+            addAll(HealthStudioTab.entries.map { it.labelKo })
+            addAll(HealthWindowOption.entries.map { it.labelKo })
+            addAll(BotHealthFilter.entries.map { it.labelKo })
+            addAll(BotHealthStatus.entries.map { it.labelKo })
+            addAll(ReproSurface.entries.map { it.labelKo })
+            addAll(IncidentSeverity.entries.map { it.labelKo })
+            addAll(ReproApprovalStatus.entries.map { it.labelKo })
+            addAll(HillClimbVerdict.entries.map { it.labelKo })
         }
 
         primaryStrings.forEach { text ->

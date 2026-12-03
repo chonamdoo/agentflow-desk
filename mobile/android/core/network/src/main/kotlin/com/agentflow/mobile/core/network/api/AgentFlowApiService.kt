@@ -77,6 +77,11 @@ import com.agentflow.mobile.core.network.dto.McpPreviewResponseDto
 import com.agentflow.mobile.core.network.dto.PairExchangeResponseDto
 import com.agentflow.mobile.core.network.dto.QaApproveRequestDto
 import com.agentflow.mobile.core.network.dto.QaAttemptDto
+import com.agentflow.mobile.core.network.dto.BotSkillHealthSummaryDto
+import com.agentflow.mobile.core.network.dto.CreateOncallReproPlanRequestDto
+import com.agentflow.mobile.core.network.dto.HillClimbRunsResponseDto
+import com.agentflow.mobile.core.network.dto.OncallReproPlanEnvelopeDto
+import com.agentflow.mobile.core.network.dto.OncallReproRunsResponseDto
 import com.agentflow.mobile.core.network.dto.QaNodesResponseDto
 import com.agentflow.mobile.core.network.dto.QaRequestDto
 import com.agentflow.mobile.core.network.dto.QaRequestsResponseDto
@@ -503,4 +508,24 @@ interface AgentFlowApiService {
 
     @GET("/api/qa/nodes")
     suspend fun getQaNodes(): Response<QaNodesResponseDto>
+
+    @GET("/api/bots/health-summary")
+    suspend fun getBotSkillHealthSummary(
+        @Query("days") days: Int = 7,
+    ): Response<BotSkillHealthSummaryDto>
+
+    @GET("/api/oncall/repro-runs")
+    suspend fun getOncallReproRuns(
+        @Query("limit") limit: Int = 50,
+    ): Response<OncallReproRunsResponseDto>
+
+    @POST("/api/oncall/repro-plan")
+    suspend fun createOncallReproPlan(
+        @Body request: CreateOncallReproPlanRequestDto,
+    ): Response<OncallReproPlanEnvelopeDto>
+
+    @GET("/api/bots/hill-climb-runs")
+    suspend fun getHillClimbRuns(
+        @Query("limit") limit: Int = 50,
+    ): Response<HillClimbRunsResponseDto>
 }

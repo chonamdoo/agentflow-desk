@@ -48,6 +48,11 @@ import com.agentflow.mobile.core.model.RoomCardCommitResult
 import com.agentflow.mobile.core.model.RoomSendMode
 import com.agentflow.mobile.core.model.RoomSendResult
 import com.agentflow.mobile.core.model.RoomSummary
+import com.agentflow.mobile.core.model.BotSkillHealthSummary
+import com.agentflow.mobile.core.model.CreateOncallReproPlanDraft
+import com.agentflow.mobile.core.model.HillClimbRunsReport
+import com.agentflow.mobile.core.model.OncallReproPlan
+import com.agentflow.mobile.core.model.OncallReproRunsReport
 import com.agentflow.mobile.core.model.WorkflowRunSummary
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.StateFlow
@@ -363,4 +368,26 @@ interface RoomRepository {
         UnsupportedOperationException("카드 실행을 지원하지 않는 저장소입니다."),
     )
     fun observeRealtimeEvents(): Flow<DeskRealtimeEvent>
+}
+
+enum class HealthStudioFailureKind {
+    CAPABILITY_UNAVAILABLE,
+    FORBIDDEN,
+    BOOT_HOLD,
+    VALIDATION,
+    SERVER_OR_NETWORK,
+}
+
+class HealthStudioException(
+    val kind: HealthStudioFailureKind,
+    val code: String? = null,
+    val httpStatus: Int? = null,
+    override val message: String,
+) : IllegalStateException(message)
+
+interface HealthStudioRepository {
+    suspend fun fetchBotSkillHealthSummary(days: Int = 7): Result<BotSkillHealthSummary>
+    suspend fun fetchOncallReproRuns(limit: Int = 50): Result<OncallReproRunsReport>
+    suspend fun createOncallReproPlan(draft: CreateOncallReproPlanDraft): Result<OncallReproPlan>
+    suspend fun fetchHillClimbRuns(limit: Int = 50): Result<HillClimbRunsReport>
 }
