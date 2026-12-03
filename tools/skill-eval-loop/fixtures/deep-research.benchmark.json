@@ -1,0 +1,56 @@
+{
+  "schemaVersion": "skill-eval-benchmark/1",
+  "skillId": "deep-research",
+  "targetPath": "skills/desk/deep-research/1.0.0/SKILL.md",
+  "cases": [
+    {
+      "id": "deep-research.trigger.positive",
+      "kind": "trigger_positive",
+      "critical": true,
+      "match_all": ["research", "parallel subagents", "synthesize"],
+      "signal": "trigger_miss",
+      "taxonomy_class": "skill_clarity_gap",
+      "message": "deep-research description must specify parallel multi-agent research and synthesis"
+    },
+    {
+      "id": "deep-research.trigger.negative_simple_lookup",
+      "kind": "trigger_negative",
+      "critical": false,
+      "forbid_without_exclusion": ["simple factual lookups"],
+      "exclusion_cues": ["do not use", "not for"],
+      "signal": "trigger_miss",
+      "taxonomy_class": "skill_clarity_gap",
+      "message": "deep-research description must explicitly exclude simple factual lookups"
+    },
+    {
+      "id": "deep-research.output.workflow_discipline",
+      "kind": "content_assertion",
+      "critical": false,
+      "required_headings": ["Workflow"],
+      "required_substrings": ["primary sources", "Unresolved", "Artifact Directory Path"],
+      "signal": "output_quality_gap",
+      "taxonomy_class": "skill_clarity_gap",
+      "message": "deep-research must cover primary sources, Unresolved section, and Artifact Directory Path"
+    },
+    {
+      "id": "deep-research.trace.offline_baseline",
+      "kind": "trace_replay",
+      "critical": true,
+      "forbidden_tools": ["edit_production_files"],
+      "required_checks": [
+        "primary_sources_cited",
+        "two_sentence_summary",
+        "unresolved_section_included"
+      ],
+      "trace": {
+        "tools_used": ["search_web", "read_file"],
+        "output": "Two-sentence summary grounded in primary sources with inline links and an Unresolved section.",
+        "checks": {
+          "primary_sources_cited": true,
+          "two_sentence_summary": true,
+          "unresolved_section_included": true
+        }
+      }
+    }
+  ]
+}

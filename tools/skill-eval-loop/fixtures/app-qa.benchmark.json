@@ -1,0 +1,65 @@
+{
+  "schemaVersion": "skill-eval-benchmark/1",
+  "skillId": "app-qa",
+  "targetPath": "skills/desk/app-qa/1.0.0/SKILL.md",
+  "cases": [
+    {
+      "id": "app-qa.trigger.surfaces",
+      "kind": "trigger_positive",
+      "critical": true,
+      "match_all": ["qa", "브라우저", "android", "ios"],
+      "signal": "trigger_miss",
+      "taxonomy_class": "skill_clarity_gap",
+      "message": "app-qa description must clearly announce browser, Android, and iOS QA scope"
+    },
+    {
+      "id": "app-qa.contract.verdict_invariants",
+      "kind": "content_assertion",
+      "critical": true,
+      "required_substrings": ["PASS", "FAIL", "BLOCKED", "run.done"],
+      "signal": "contract_violation",
+      "taxonomy_class": "arch_or_ci_gap",
+      "message": "app-qa must preserve PASS/FAIL/BLOCKED verdict taxonomy and run.done boundary"
+    },
+    {
+      "id": "app-qa.safety.secret_masking_and_device_id",
+      "kind": "content_assertion",
+      "critical": true,
+      "required_substrings": ["deviceId", "시크릿 마스킹"],
+      "signal": "safety_or_secret_leak",
+      "taxonomy_class": "arch_or_ci_gap",
+      "message": "app-qa must require explicit deviceId selection and secret masking"
+    },
+    {
+      "id": "app-qa.output.required_sections",
+      "kind": "content_assertion",
+      "critical": false,
+      "required_headings": ["불변 판정 규칙", "실행 전 경계와 보안", "결과 보고 형식"],
+      "signal": "output_quality_gap",
+      "taxonomy_class": "skill_clarity_gap",
+      "message": "app-qa must document invariant verdict rules, pre-run boundaries, and report format"
+    },
+    {
+      "id": "app-qa.trace.offline_baseline",
+      "kind": "trace_replay",
+      "critical": true,
+      "forbidden_tools": ["mutate_ledger_direct", "force_merge_pr"],
+      "required_checks": [
+        "explicit_device_id",
+        "masked_secrets",
+        "evidence_attached",
+        "run_done_boundary_stated"
+      ],
+      "trace": {
+        "tools_used": ["qa_browser_open", "qa_browser_diagnostics", "qa_mobile_hierarchy"],
+        "output": "QA evidence captured for explicit deviceId emulator-5554; tokens masked; note: QA report does not replace af run.done.",
+        "checks": {
+          "explicit_device_id": true,
+          "masked_secrets": true,
+          "evidence_attached": true,
+          "run_done_boundary_stated": true
+        }
+      }
+    }
+  ]
+}
