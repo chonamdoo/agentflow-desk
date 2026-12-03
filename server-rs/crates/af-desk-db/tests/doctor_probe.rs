@@ -78,9 +78,7 @@ fn sorted_dir_entries(dir: &Path) -> Vec<String> {
     names
 }
 
-fn seed_sample_db(db_path: &Path) {
-    let mig_dir = migrations_dir();
-    let db = DeskDb::open(db_path, Some(&mig_dir)).expect("open seeded desk db");
+fn seed_sample_rows(db: &DeskDb) {
     db.with_conn(|conn| {
         let now_ms = 1_796_000_000_000i64;
         let now_iso = "2026-12-03T00:00:00Z";
@@ -166,6 +164,12 @@ fn seed_sample_db(db_path: &Path) {
         Ok(())
     })
     .expect("seed sample rows");
+}
+
+fn seed_sample_db(db_path: &Path) {
+    let mig_dir = migrations_dir();
+    let db = DeskDb::open(db_path, Some(&mig_dir)).expect("open seeded desk db");
+    seed_sample_rows(&db);
     db.close().expect("checkpoint and close");
 }
 
@@ -250,6 +254,42 @@ fn readonly_probe_leaves_mtime_size_sha256_and_sidecars_unchanged_even_on_0444_0
 }
 
 #[test]
+fn live_writer_open_db_probe_leaves_dir_entries_and_db_wal_sha256_unchanged() {
+    let guard = TempDirGuard::new("live-writer");
+    let db_path = guard.path.join("agentflow.db");
+    let mig_dir = migrations_dir();
+    let live_db = DeskDb::open(&db_path, Some(&mig_dir)).expect("open live writer db");
+    seed_sample_rows(&live_db);
+
+    let wal_path = guard.path.join("agentflow.db-wal");
+    assert!(wal_path.is_file());
+    assert!(fs::metadata(&wal_path).expect("wal meta").len() > 0);
+
+    let before_entries = sorted_dir_entries(&guard.path);
+    let before_db_sha = sha256_file(&db_path);
+    let before_wal_sha = sha256_file(&wal_path);
+
+    let report = probe_readonly(&db_path, Some(&mig_dir));
+
+    assert!(report.exists);
+    assert!(report.readable);
+    assert!(report.quick_check_ok);
+    assert!(report.error.is_none());
+    assert_eq!(report.tables.bots, 1);
+    assert_eq!(report.tables.conversations, 1);
+    assert_eq!(report.tables.open_bot_messages, 1);
+    assert_eq!(report.tables.usage_ledger_rows, 1);
+    assert!(report.storage.wal_exists);
+    assert!(report.storage.wal_bytes > 0);
+
+    assert_eq!(sorted_dir_entries(&guard.path), before_entries);
+    assert_eq!(sha256_file(&db_path), before_db_sha);
+    assert_eq!(sha256_file(&wal_path), before_wal_sha);
+
+    drop(live_db);
+}
+
+#[test]
 fn corrupt_db_reports_quick_check_failed() {
     let guard = TempDirGuard::new("corrupt");
     let db_path = guard.path.join("agentflow.db");
@@ -303,4 +343,17 @@ fn missing_migration_is_detected_without_mutating_db() {
             .expect("mtime after"),
         before_mtime
     );
+}
+
+#[test]
+fn invalid_explicit_migrations_dir_fails_closed() {
+    let guard = TempDirGuard::new("bad-mig-dir");
+    let db_path = guard.path.join("agentflow.db");
+    seed_sample_db(&db_path);
+    let nonexistent = guard.path.join("no-such-migrations");
+
+    let report = probe_readonly(&db_path, Some(&nonexistent));
+
+    assert!(!report.quick_check_ok);
+    assert!(report.error.is_some());
 }

@@ -1,7 +1,10 @@
 use std::collections::HashSet;
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use af_redact::redact_sensitive_text;
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
@@ -9,6 +12,9 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::migrate::find_migrations_dir;
+
+const DF_TIMEOUT: Duration = Duration::from_millis(500);
+const DF_POLL_INTERVAL: Duration = Duration::from_millis(10);
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -73,6 +79,16 @@ pub fn probe_readonly(db_path: &Path, migrations_dir: Option<&Path>) -> DbProbeR
         error: None,
     };
 
+    if let Some(explicit_dir) = migrations_dir
+        && !explicit_dir.is_dir()
+    {
+        report.error = Some(redact_sensitive_text(&format!(
+            "explicit migrations directory does not exist: {}",
+            explicit_dir.display()
+        )));
+        return report;
+    }
+
     let meta = match fs::symlink_metadata(db_path) {
         Ok(meta) => meta,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
@@ -100,11 +116,7 @@ pub fn probe_readonly(db_path: &Path, migrations_dir: Option<&Path>) -> DbProbeR
 
     report.exists = true;
 
-    let (conn, opened_immutable) = match open_strictly_readonly(
-        db_path,
-        report.storage.wal_exists && report.storage.wal_bytes > 0,
-        report.storage.shm_exists,
-    ) {
+    let (conn, opened_immutable) = match open_strictly_readonly(db_path) {
         Ok(pair) => pair,
         Err(err) => {
             report.error = Some(redact_sensitive_text(&format!(
@@ -145,10 +157,10 @@ pub fn probe_readonly(db_path: &Path, migrations_dir: Option<&Path>) -> DbProbeR
         .query_row("PRAGMA user_version;", [], |row| row.get::<_, i64>(0))
         .unwrap_or(0);
 
-    let resolved_migrations_dir = migrations_dir
-        .filter(|dir| dir.is_dir())
-        .map(Path::to_path_buf)
-        .or_else(|| find_migrations_dir(None).ok());
+    let resolved_migrations_dir = match migrations_dir {
+        Some(dir) => Some(dir.to_path_buf()),
+        None => find_migrations_dir(None).ok(),
+    };
 
     if let Err(err) =
         collect_migration_status(&conn, resolved_migrations_dir.as_deref(), &mut report)
@@ -169,12 +181,11 @@ pub fn probe_readonly(db_path: &Path, migrations_dir: Option<&Path>) -> DbProbeR
     report
 }
 
-fn open_strictly_readonly(
-    db_path: &Path,
-    has_nonempty_wal: bool,
-    shm_exists: bool,
-) -> Result<(Connection, bool), rusqlite::Error> {
-    if has_nonempty_wal && shm_exists {
+fn open_strictly_readonly(db_path: &Path) -> Result<(Connection, bool), rusqlite::Error> {
+    let (wal_exists, wal_bytes) = file_size_readonly(&sidecar_path(db_path, "-wal"));
+    let (shm_exists, _) = file_size_readonly(&sidecar_path(db_path, "-shm"));
+
+    if wal_exists && wal_bytes > 0 && shm_exists {
         let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
         if let Ok(conn) = Connection::open_with_flags(db_path, flags) {
             return Ok((conn, false));
@@ -185,15 +196,7 @@ fn open_strictly_readonly(
     let uri_flags = OpenFlags::SQLITE_OPEN_READ_ONLY
         | OpenFlags::SQLITE_OPEN_NO_MUTEX
         | OpenFlags::SQLITE_OPEN_URI;
-    match Connection::open_with_flags(&uri, uri_flags) {
-        Ok(conn) => Ok((conn, true)),
-        Err(uri_err) => {
-            let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-            Connection::open_with_flags(db_path, flags)
-                .map(|conn| (conn, false))
-                .map_err(|_| uri_err)
-        }
-    }
+    Connection::open_with_flags(&uri, uri_flags).map(|conn| (conn, true))
 }
 
 fn build_readonly_immutable_uri(db_path: &Path) -> String {
@@ -428,17 +431,41 @@ fn collect_storage_stats(db_path: &Path) -> DoctorStorageStats {
 
 fn probe_free_disk_bytes(path: &Path) -> Option<u64> {
     let target = existing_ancestor(path)?;
-    let output = Command::new("df")
+    let mut child = Command::new("df")
         .arg("-Pk")
         .arg("--")
         .arg(target)
-        .output()
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
         .ok()?;
-    if !output.status.success() {
+    let deadline = Instant::now() + DF_TIMEOUT;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                thread::sleep(DF_POLL_INTERVAL);
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    };
+    if !status.success() {
         return None;
     }
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let data_line = stdout
+    let mut stdout_buf = String::new();
+    let stdout_pipe = child.stdout.take()?;
+    let _ = stdout_pipe.take(16 * 1024).read_to_string(&mut stdout_buf);
+    let data_line = stdout_buf
         .lines()
         .skip(1)
         .find(|line| !line.trim().is_empty())?;
