@@ -25,7 +25,7 @@ const SNAPSHOT_ARCHIVED_MAX: i64 = 100;
 const HISTORY_FILES_MAX: usize = 64;
 const HISTORY_PATCH_BYTES_MAX: usize = 16_384;
 
-const PROJECT_SELECT: &str = "SELECT id, kind, name, slug, path, is_git_repo, default_branch, default_provider, default_model, default_effort, autonomy, autonomy_mode, vision_path, factory_limits, kill_switch, timezone, agent_ci_env, execution_backend, pinned, sort_order, github, remote_warning, created_at, updated_at, archived_at FROM projects";
+pub(crate) const PROJECT_SELECT: &str = "SELECT id, kind, name, slug, path, is_git_repo, default_branch, default_provider, default_model, default_effort, autonomy, autonomy_mode, vision_path, factory_limits, kill_switch, timezone, agent_ci_env, execution_backend, pinned, sort_order, github, remote_warning, created_at, updated_at, archived_at FROM projects";
 
 pub(crate) const SESSION_SELECT: &str = "SELECT id, project_id, role, parent_session_id, started_by, purpose, work_key, scope, progress, title, provider, account_id, model, effort, autonomy, plan_mode, checks, status, cwd, worktree_path, branch, base_branch, issue, pr, resume_token, runner_id, automation_run_id, root_thread_id, created_at, updated_at, ended_at, archived_at, worktree_removed_at, forked_from, start_meta, af_run, af_task, af_attempt, result, start_error, mcp_servers FROM sessions";
 
@@ -37,7 +37,7 @@ fn parse_json_req(raw: String, fallback: Value) -> Value {
     serde_json::from_str(&raw).unwrap_or(fallback)
 }
 
-fn row_to_project(row: &Row<'_>) -> rusqlite::Result<ProjectRecord> {
+pub(crate) fn row_to_project(row: &Row<'_>) -> rusqlite::Result<ProjectRecord> {
     let kind: String = row.get(1)?;
     let github = if kind == "github" {
         parse_json_opt(row.get(20)?)

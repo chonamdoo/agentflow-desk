@@ -8,6 +8,7 @@ pub mod factory;
 pub mod history_paging;
 pub mod migrate;
 pub mod models;
+pub mod project_brief_read;
 pub mod project_config;
 pub mod projection;
 pub mod qa_nodes_leases;
@@ -35,6 +36,10 @@ pub use factory::{
 };
 pub use migrate::{DbError, DeskDb};
 pub use models::*;
+pub use project_brief_read::{
+    ProjectQaReadAccess, ScopedOpenInboxItem, ScopedProjectQaBrief, ScopedProjectQaOutcome,
+    SealedAfRunReceiptInfo, resolve_bot_project_readable_ids,
+};
 pub use projection::ProjectionReader;
 pub use read::DEFAULT_USAGE_PRICES_AS_OF;
 pub use rusqlite;

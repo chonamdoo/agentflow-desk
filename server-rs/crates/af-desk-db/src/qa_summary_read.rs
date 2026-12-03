@@ -5,12 +5,14 @@ use af_skill_bundle::qa_summary::{
     QaTestResultInput, QaVerdict, assert_safe_qa_request_id, build_qa_request_summary,
 };
 use rusqlite::{Connection, OptionalExtension, ToSql};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::migrate::{DbError, DeskDb};
 
 /// Observable query counters used to verify scoped denial performs zero attempt/artifact queries.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ScopedQaQueryStats {
     pub attempts_queries: usize,
     pub artifacts_queries: usize,
@@ -29,7 +31,8 @@ fn resolve_canonical_bot_id_opt(
     .map_err(DbError::from)
 }
 
-fn parse_qa_read_scope(scope_json: &str, registered: &BTreeSet<String>) -> BTreeSet<String> {
+/// Parses a capability scope JSON object against currently registered active project IDs.
+pub fn parse_project_scope(scope_json: &str, registered: &BTreeSet<String>) -> BTreeSet<String> {
     let Ok(Value::Object(map)) = serde_json::from_str::<Value>(scope_json) else {
         return BTreeSet::new();
     };
@@ -55,10 +58,11 @@ fn parse_qa_read_scope(scope_json: &str, registered: &BTreeSet<String>) -> BTree
     allowed
 }
 
-/// Computes `(qa.read scope) intersect (currently registered active projects)` on every call.
-pub fn resolve_bot_qa_readable_project_ids(
+/// Computes `(capability scope) intersect (currently registered active projects)` on every call.
+pub fn resolve_bot_capability_readable_project_ids(
     conn: &Connection,
     bot_id: &str,
+    capability: &str,
 ) -> Result<BTreeSet<String>, DbError> {
     let mut registered = BTreeSet::new();
     {
@@ -78,17 +82,27 @@ pub fn resolve_bot_qa_readable_project_ids(
 
     let mut readable = BTreeSet::new();
     let mut stmt = conn.prepare(
-        "SELECT scope_json FROM bot_capabilities WHERE bot_id = ?1 AND capability = 'qa.read'",
+        "SELECT scope_json FROM bot_capabilities WHERE bot_id = ?1 AND capability = ?2",
     )?;
-    let rows = stmt.query_map([&canonical_bot_id], |r| r.get::<_, String>(0))?;
+    let rows = stmt.query_map([canonical_bot_id.as_str(), capability], |r| {
+        r.get::<_, String>(0)
+    })?;
     for row in rows {
         let scope_json = row?;
-        readable.extend(parse_qa_read_scope(&scope_json, &registered));
+        readable.extend(parse_project_scope(&scope_json, &registered));
     }
     Ok(readable)
 }
 
-fn parse_required_platforms(raw_json: &str) -> Vec<QaPlatform> {
+/// Computes `(qa.read scope) intersect (currently registered active projects)` on every call.
+pub fn resolve_bot_qa_readable_project_ids(
+    conn: &Connection,
+    bot_id: &str,
+) -> Result<BTreeSet<String>, DbError> {
+    resolve_bot_capability_readable_project_ids(conn, bot_id, "qa.read")
+}
+
+pub(crate) fn parse_required_platforms(raw_json: &str) -> Vec<QaPlatform> {
     let Ok(Value::Array(items)) = serde_json::from_str::<Value>(raw_json) else {
         return Vec::new();
     };
@@ -140,6 +154,79 @@ fn parse_test_results(raw_json: Option<&str>) -> Vec<QaTestResultInput> {
         });
     }
     out
+}
+
+pub(crate) fn load_qa_attempts_for_request(
+    conn: &Connection,
+    request_id: &str,
+) -> Result<Vec<QaAttemptInput>, DbError> {
+    let mut stmt = conn.prepare(
+        "SELECT platform, attempt, state, verdict, code, built_commit_sha, \
+         required_test_ids_json, tests_json, result_sha256, failed_step, summary_json \
+         FROM qa_attempts WHERE request_id = ?1 ORDER BY platform ASC, attempt DESC",
+    )?;
+    let attempt_rows = stmt.query_map([request_id], |r| {
+        let plat_raw: String = r.get(0)?;
+        let attempt: i64 = r.get(1)?;
+        let att_state_raw: String = r.get(2)?;
+        let verdict_raw: Option<String> = r.get(3)?;
+        let code: Option<String> = r.get(4)?;
+        let built_commit_sha: Option<String> = r.get(5)?;
+        let req_tests_raw: Option<String> = r.get(6)?;
+        let tests_raw: Option<String> = r.get(7)?;
+        let result_sha256: Option<String> = r.get(8)?;
+        let failed_step: Option<String> = r.get(9)?;
+        let summary_raw: Option<String> = r.get(10)?;
+        Ok((
+            plat_raw,
+            attempt,
+            att_state_raw,
+            verdict_raw,
+            code,
+            built_commit_sha,
+            req_tests_raw,
+            tests_raw,
+            result_sha256,
+            failed_step,
+            summary_raw,
+        ))
+    })?;
+
+    let mut attempts = Vec::new();
+    for row in attempt_rows {
+        let (
+            plat_raw,
+            attempt,
+            att_state_raw,
+            verdict_raw,
+            code,
+            built_commit_sha,
+            req_tests_raw,
+            tests_raw,
+            result_sha256,
+            failed_step,
+            summary_raw,
+        ) = row?;
+        let Some(platform) = QaPlatform::parse(&plat_raw) else {
+            continue;
+        };
+        attempts.push(QaAttemptInput {
+            platform,
+            attempt,
+            state: QaAttemptState::parse(&att_state_raw),
+            verdict: verdict_raw.as_deref().map(QaVerdict::parse),
+            code,
+            built_commit_sha,
+            required_test_ids: parse_string_list(req_tests_raw.as_deref()),
+            tests: parse_test_results(tests_raw.as_deref()),
+            result_sha256,
+            has_failed_step: failed_step.as_deref().is_some_and(|s| !s.trim().is_empty()),
+            has_summary_payload: summary_raw
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty()),
+        });
+    }
+    Ok(attempts)
 }
 
 type QaRequestHeaderRow = (
@@ -236,72 +323,7 @@ impl DeskDb {
             };
 
             stats.attempts_queries = 1;
-            let mut stmt = conn.prepare(
-                "SELECT platform, attempt, state, verdict, code, built_commit_sha, \
-                 required_test_ids_json, tests_json, result_sha256, failed_step, summary_json \
-                 FROM qa_attempts WHERE request_id = ?1 ORDER BY platform ASC, attempt DESC",
-            )?;
-            let attempt_rows = stmt.query_map([&found_id], |r| {
-                let plat_raw: String = r.get(0)?;
-                let attempt: i64 = r.get(1)?;
-                let att_state_raw: String = r.get(2)?;
-                let verdict_raw: Option<String> = r.get(3)?;
-                let code: Option<String> = r.get(4)?;
-                let built_commit_sha: Option<String> = r.get(5)?;
-                let req_tests_raw: Option<String> = r.get(6)?;
-                let tests_raw: Option<String> = r.get(7)?;
-                let result_sha256: Option<String> = r.get(8)?;
-                let failed_step: Option<String> = r.get(9)?;
-                let summary_raw: Option<String> = r.get(10)?;
-                Ok((
-                    plat_raw,
-                    attempt,
-                    att_state_raw,
-                    verdict_raw,
-                    code,
-                    built_commit_sha,
-                    req_tests_raw,
-                    tests_raw,
-                    result_sha256,
-                    failed_step,
-                    summary_raw,
-                ))
-            })?;
-
-            let mut attempts = Vec::new();
-            for row in attempt_rows {
-                let (
-                    plat_raw,
-                    attempt,
-                    att_state_raw,
-                    verdict_raw,
-                    code,
-                    built_commit_sha,
-                    req_tests_raw,
-                    tests_raw,
-                    result_sha256,
-                    failed_step,
-                    summary_raw,
-                ) = row?;
-                let Some(platform) = QaPlatform::parse(&plat_raw) else {
-                    continue;
-                };
-                attempts.push(QaAttemptInput {
-                    platform,
-                    attempt,
-                    state: QaAttemptState::parse(&att_state_raw),
-                    verdict: verdict_raw.as_deref().map(QaVerdict::parse),
-                    code,
-                    built_commit_sha,
-                    required_test_ids: parse_string_list(req_tests_raw.as_deref()),
-                    tests: parse_test_results(tests_raw.as_deref()),
-                    result_sha256,
-                    has_failed_step: failed_step.as_deref().is_some_and(|s| !s.trim().is_empty()),
-                    has_summary_payload: summary_raw
-                        .as_deref()
-                        .is_some_and(|s| !s.trim().is_empty()),
-                });
-            }
+            let attempts = load_qa_attempts_for_request(conn, &found_id)?;
 
             let summary = build_qa_request_summary(&QaRequestInput {
                 request_id: found_id,

@@ -1,0 +1,397 @@
+use std::collections::{BTreeMap, BTreeSet};
+
+use af_skill_bundle::qa_summary::{
+    QaAttemptState, QaIntegrity, QaOverallVerdict, QaRequestInput, QaRequestState,
+    QaRequestSummary, QaVerdict, build_qa_request_summary,
+};
+use chrono::DateTime;
+use rusqlite::{Connection, OptionalExtension, ToSql, params, types::Value as SqlValue};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::migrate::{DbError, DeskDb};
+use crate::models::ProjectRecord;
+use crate::qa_summary_read::{
+    ScopedQaQueryStats, load_qa_attempts_for_request, parse_required_platforms,
+    resolve_bot_capability_readable_project_ids, resolve_bot_qa_readable_project_ids,
+};
+use crate::read::{PROJECT_SELECT, row_to_project};
+
+const MIN_OPEN_INBOX_LIMIT: usize = 1;
+const MAX_OPEN_INBOX_LIMIT: usize = 20;
+
+/// Access outcome for scoped project QA brief queries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ProjectQaReadAccess {
+    Allowed,
+    Forbidden,
+}
+
+/// Latest QA summary for a project together with its update timestamp and strict pass flag.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScopedProjectQaBrief {
+    pub summary: QaRequestSummary,
+    pub updated_at: Option<String>,
+    pub qa_all_required_pass: bool,
+}
+
+/// Scoped latest project QA lookup result carrying access status, optional brief, and query stats.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScopedProjectQaOutcome {
+    pub access: ProjectQaReadAccess,
+    pub brief: Option<ScopedProjectQaBrief>,
+    pub stats: ScopedQaQueryStats,
+}
+
+/// Scoped read-only projection of an open inbox item belonging to a project.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScopedOpenInboxItem {
+    pub id: String,
+    pub kind: String,
+    pub status: String,
+    pub priority: String,
+    pub notify: String,
+    pub title: String,
+    pub request_id: Option<String>,
+    pub session_id: Option<String>,
+    pub updated_at: String,
+}
+
+/// Verified sealed `af_run` deliverable receipt metadata read from `bot_deliverables`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SealedAfRunReceiptInfo {
+    pub deliverable_id: String,
+    pub af_run_id: String,
+    pub sealed_sha256: String,
+    pub artifact_sha256: Option<String>,
+    pub sealed_at: Option<String>,
+}
+
+/// Computes `(capability = 'project.read' scope) intersect (registered non-archived projects)` on every call.
+pub fn resolve_bot_project_readable_ids(
+    conn: &Connection,
+    bot_id: &str,
+) -> Result<BTreeSet<String>, DbError> {
+    resolve_bot_capability_readable_project_ids(conn, bot_id, "project.read")
+}
+
+type LatestQaRequestRow = (
+    String,
+    String,
+    String,
+    String,
+    String,
+    String,
+    Option<String>,
+    Option<String>,
+);
+
+fn parse_optional_non_empty(raw: Option<String>) -> Option<String> {
+    raw.and_then(|s| {
+        let trimmed = s.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_string())
+    })
+}
+
+fn format_sealed_at(raw: SqlValue) -> Option<String> {
+    match raw {
+        SqlValue::Integer(ms) => DateTime::from_timestamp_millis(ms).map(|dt| dt.to_rfc3339()),
+        SqlValue::Text(s) => parse_optional_non_empty(Some(s)),
+        _ => None,
+    }
+}
+
+fn extract_matched_af_run_id(
+    external_effect_ref: Option<&str>,
+    validators_json: Option<&str>,
+    wanted: &BTreeSet<String>,
+) -> Option<String> {
+    if let Some(ext) = external_effect_ref.map(str::trim).filter(|s| !s.is_empty())
+        && wanted.contains(ext)
+    {
+        return Some(ext.to_string());
+    }
+    let raw_json = validators_json?;
+    let parsed = serde_json::from_str::<Value>(raw_json).ok()?;
+    let candidates = [
+        parsed
+            .get("metadata")
+            .and_then(|m| m.get("afRunId"))
+            .and_then(Value::as_str),
+        parsed.get("afRunId").and_then(Value::as_str),
+        parsed.get("af_run_id").and_then(Value::as_str),
+    ];
+    for candidate in candidates.into_iter().flatten() {
+        let trimmed = candidate.trim();
+        if !trimmed.is_empty() && wanted.contains(trimmed) {
+            return Some(trimmed.to_string());
+        }
+    }
+    None
+}
+
+impl DeskDb {
+    /// Returns the active registered project only when `bot_id` holds `project.read` scope for `project_id`.
+    pub fn check_bot_project_readable(
+        &self,
+        bot_id: &str,
+        project_id: &str,
+    ) -> Result<Option<ProjectRecord>, DbError> {
+        self.with_conn(|conn| {
+            let readable = resolve_bot_project_readable_ids(conn, bot_id)?;
+            if !readable.contains(project_id) {
+                return Ok(None);
+            }
+            let sql = format!("{PROJECT_SELECT} WHERE id = ?1 AND archived_at IS NULL LIMIT 1");
+            conn.query_row(&sql, [project_id], row_to_project)
+                .optional()
+                .map_err(DbError::from)
+        })
+    }
+
+    /// Reads the latest scoped QA request summary for `project_id` without lease sweeps or `qa_artifacts` queries.
+    pub fn get_scoped_latest_project_qa_brief(
+        &self,
+        bot_id: &str,
+        project_id: &str,
+    ) -> Result<ScopedProjectQaOutcome, DbError> {
+        self.with_conn(|conn| {
+            let readable = resolve_bot_qa_readable_project_ids(conn, bot_id)?;
+            let mut stats = ScopedQaQueryStats::default();
+            if !readable.contains(project_id) {
+                return Ok(ScopedProjectQaOutcome {
+                    access: ProjectQaReadAccess::Forbidden,
+                    brief: None,
+                    stats,
+                });
+            }
+
+            let req_row: Option<LatestQaRequestRow> = conn
+                .query_row(
+                    "SELECT request_id, commit_sha, suite_id, suite_version, required_platforms_json, \
+                     state, approved_at, updated_at \
+                     FROM qa_requests \
+                     WHERE project_id = ?1 \
+                     ORDER BY created_at DESC, rowid DESC \
+                     LIMIT 1",
+                    [project_id],
+                    |r| {
+                        Ok((
+                            r.get(0)?,
+                            r.get(1)?,
+                            r.get(2)?,
+                            r.get(3)?,
+                            r.get(4)?,
+                            r.get(5)?,
+                            r.get(6)?,
+                            r.get(7)?,
+                        ))
+                    },
+                )
+                .optional()?;
+
+            let Some((
+                request_id,
+                commit_sha,
+                suite_id,
+                suite_version,
+                required_platforms_json,
+                state_raw,
+                approved_at,
+                updated_at_raw,
+            )) = req_row
+            else {
+                return Ok(ScopedProjectQaOutcome {
+                    access: ProjectQaReadAccess::Allowed,
+                    brief: None,
+                    stats,
+                });
+            };
+
+            let Some(request_state) = QaRequestState::parse(&state_raw) else {
+                return Err(DbError::Conflict {
+                    code: "invalid_qa_request_state",
+                    message: format!("Unknown QA request state '{state_raw}'"),
+                });
+            };
+
+            stats.attempts_queries = 1;
+            let attempts = load_qa_attempts_for_request(conn, &request_id)?;
+            let summary = build_qa_request_summary(&QaRequestInput {
+                request_id,
+                commit_sha,
+                suite_id,
+                suite_version,
+                required_platforms: parse_required_platforms(&required_platforms_json),
+                request_state,
+                execution_approved: approved_at.as_deref().is_some_and(|s| !s.trim().is_empty()),
+                attempts,
+            });
+            let qa_all_required_pass = matches!(summary.overall.verdict, QaOverallVerdict::Pass)
+                && !summary.platforms.is_empty()
+                && summary.platforms.iter().all(|p| {
+                    p.state == QaAttemptState::Reported
+                        && p.verdict == Some(QaVerdict::Pass)
+                        && p.integrity == QaIntegrity::Ok
+                });
+
+            Ok(ScopedProjectQaOutcome {
+                access: ProjectQaReadAccess::Allowed,
+                brief: Some(ScopedProjectQaBrief {
+                    summary,
+                    updated_at: parse_optional_non_empty(updated_at_raw),
+                    qa_all_required_pass,
+                }),
+                stats,
+            })
+        })
+    }
+
+    /// Lists open inbox items for `project_id` after verifying `project.read` scope; returns `None` when unreadable.
+    pub fn list_scoped_open_inbox_items(
+        &self,
+        bot_id: &str,
+        project_id: &str,
+        limit: usize,
+    ) -> Result<Option<Vec<ScopedOpenInboxItem>>, DbError> {
+        let cap = limit.clamp(MIN_OPEN_INBOX_LIMIT, MAX_OPEN_INBOX_LIMIT) as i64;
+        self.with_conn(|conn| {
+            let readable = resolve_bot_project_readable_ids(conn, bot_id)?;
+            if !readable.contains(project_id) {
+                return Ok(None);
+            }
+            let mut stmt = conn.prepare(
+                "SELECT id, kind, status, priority, notify, title, request_id, session_id, updated_at \
+                 FROM inbox_items \
+                 WHERE status = 'open' AND project_id = ?1 \
+                 ORDER BY updated_at DESC, id DESC \
+                 LIMIT ?2",
+            )?;
+            let rows = stmt.query_map(params![project_id, cap], |r| {
+                Ok(ScopedOpenInboxItem {
+                    id: r.get(0)?,
+                    kind: r.get(1)?,
+                    status: r.get(2)?,
+                    priority: r.get(3)?,
+                    notify: r.get(4)?,
+                    title: r.get(5)?,
+                    request_id: r.get(6)?,
+                    session_id: r.get(7)?,
+                    updated_at: r.get(8)?,
+                })
+            })?;
+            let mut items = Vec::new();
+            for row in rows {
+                items.push(row?);
+            }
+            Ok(Some(items))
+        })
+    }
+
+    /// Reads sealed `af_run` deliverable receipts matching `af_run_ids` from `bot_deliverables` in pure read-only mode.
+    pub fn list_sealed_af_run_receipts(
+        &self,
+        af_run_ids: &[String],
+    ) -> Result<BTreeMap<String, SealedAfRunReceiptInfo>, DbError> {
+        let wanted: BTreeSet<String> = af_run_ids
+            .iter()
+            .map(|id| id.trim())
+            .filter(|id| !id.is_empty())
+            .map(ToString::to_string)
+            .collect();
+        if wanted.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+
+        self.with_conn(|conn| {
+            let has_table: Option<i64> = conn
+                .query_row(
+                    "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'bot_deliverables' LIMIT 1",
+                    [],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if has_table.is_none() {
+                return Ok(BTreeMap::new());
+            }
+
+            let placeholders: String = (0..wanted.len())
+                .map(|idx| format!("?{}", idx + 1))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let sql = format!(
+                "SELECT deliverable_id, external_effect_ref, validators_json, sealed_sha256, \
+                        artifact_sha256, sealed_at \
+                 FROM bot_deliverables \
+                 WHERE type = 'af_run' \
+                   AND receipt_state = 'SEALED' \
+                   AND superseded_by IS NULL \
+                   AND sealed_sha256 IS NOT NULL \
+                   AND trim(sealed_sha256) != '' \
+                   AND ( \
+                     external_effect_ref IN ({placeholders}) \
+                     OR ( \
+                       validators_json IS NOT NULL \
+                       AND json_valid(validators_json) \
+                       AND COALESCE( \
+                         json_extract(validators_json, '$.metadata.afRunId'), \
+                         json_extract(validators_json, '$.afRunId'), \
+                         json_extract(validators_json, '$.af_run_id') \
+                       ) IN ({placeholders}) \
+                     ) \
+                   ) \
+                 ORDER BY COALESCE(sealed_at, 0) DESC, deliverable_id DESC"
+            );
+            let params_vec: Vec<&dyn ToSql> = wanted.iter().map(|id| id as &dyn ToSql).collect();
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt.query_map(rusqlite::params_from_iter(params_vec), |r| {
+                let deliverable_id: String = r.get(0)?;
+                let external_effect_ref: Option<String> = r.get(1)?;
+                let validators_json: Option<String> = r.get(2)?;
+                let sealed_sha256: String = r.get(3)?;
+                let artifact_sha256: Option<String> = r.get(4)?;
+                let sealed_at: SqlValue = r.get(5)?;
+                Ok((
+                    deliverable_id,
+                    external_effect_ref,
+                    validators_json,
+                    sealed_sha256,
+                    artifact_sha256,
+                    sealed_at,
+                ))
+            })?;
+
+            let mut out = BTreeMap::new();
+            for row in rows {
+                let (
+                    deliverable_id,
+                    external_effect_ref,
+                    validators_json,
+                    sealed_sha256,
+                    artifact_sha256,
+                    sealed_at_raw,
+                ) = row?;
+                let Some(af_run_id) = extract_matched_af_run_id(
+                    external_effect_ref.as_deref(),
+                    validators_json.as_deref(),
+                    &wanted,
+                ) else {
+                    continue;
+                };
+                out.entry(af_run_id.clone()).or_insert(SealedAfRunReceiptInfo {
+                    deliverable_id,
+                    af_run_id,
+                    sealed_sha256: sealed_sha256.trim().to_string(),
+                    artifact_sha256: parse_optional_non_empty(artifact_sha256),
+                    sealed_at: format_sealed_at(sealed_at_raw),
+                });
+            }
+            Ok(out)
+        })
+    }
+}
