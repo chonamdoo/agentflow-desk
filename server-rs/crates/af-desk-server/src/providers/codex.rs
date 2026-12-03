@@ -19,9 +19,9 @@ use crate::providers::{
     AccountEnvSpec, ApiKeyEnv, BotRouting, Capabilities, CliSyncSpec, ConfigRootSpec,
     DiscoveryContext, InstallHint, InstructionChannel, InstructionPolicy, IsolationScope,
     LoginVerification, ModelDiscoverer, ModelPolicy, ModelRefreshPolicy, PermissionMapping,
-    ProcessSpec, ProfileDirEnv, ProviderAdapter, ProviderDescriptor, QuotaProbe, QuotaRefreshPolicy,
-    ResolvedPermission, SetupProbe, SetupSpec, StartupTimeout, StreamDialect, SupportedProvider,
-    TurnLauncher, TurnRequest, TurnSpec, TurnTransport, UsageMode,
+    ProcessSpec, ProfileDirEnv, ProviderAdapter, ProviderDescriptor, QuotaProbe,
+    QuotaRefreshPolicy, ResolvedPermission, SetupProbe, SetupSpec, StartupTimeout, StreamDialect,
+    SupportedProvider, TurnLauncher, TurnRequest, TurnSpec, TurnTransport, UsageMode,
 };
 use crate::session_runner::{
     CliRateLimitWindow, CliUsageSnapshot, ParsedCliOutput, ToolProfile, TurnPermissionPolicy,
@@ -77,6 +77,21 @@ pub const CODEX_BOT_ISOLATION_ARGS: &[&str] = &[
     "skills.bundled.enabled=false",
     "--",
 ];
+
+pub const CODEX_SESSION_NOT_FOUND_SIGNATURES: &[&str] = &[];
+
+pub fn matches_codex_session_not_found_signature(
+    stdout: &str,
+    stderr: &str,
+    signatures: &[&str],
+) -> bool {
+    let stdout_trimmed = stdout.trim();
+    let stderr_trimmed = stderr.trim();
+    signatures.iter().any(|sig| {
+        let needle = sig.trim();
+        !needle.is_empty() && (stdout_trimmed == needle || stderr_trimmed == needle)
+    })
+}
 
 /// Codex CLI permission plan resolved from `ResolvedPermission`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -198,7 +213,9 @@ impl PermissionMapping for CodexAdapter {
             TurnPermissionPolicy::ReadOnly | TurnPermissionPolicy::Supervised => {}
         }
         if permission.rejects_interactive_prompts()
-            && !extra_args.iter().any(|arg| arg.contains("approval_policy="))
+            && !extra_args
+                .iter()
+                .any(|arg| arg.contains("approval_policy="))
         {
             extra_args.push("-c".to_string());
             extra_args.push("approval_policy=\"never\"".to_string());
@@ -423,7 +440,8 @@ pub(crate) fn codex_account_quota_response(result: &Value) -> Option<Vec<CliRate
         parse_generic_rate_limits(view, &mut windows);
     }
     windows.retain(|w| {
-        w.used_percent.is_some() || matches!(w.status.as_str(), "restricted" | "limited" | "warning")
+        w.used_percent.is_some()
+            || matches!(w.status.as_str(), "restricted" | "limited" | "warning")
     });
     if windows.is_empty() && result["ordinaryUsageAllowed"].as_bool().is_none() {
         return None;
@@ -645,9 +663,7 @@ pub(crate) fn ingest_codex_value(
         snapshot.is_cumulative = true;
         return;
     }
-    if !*saw_turn_completed
-        && let Some((usage, is_cum)) = extract_codex_token_count_usage(val)
-    {
+    if !*saw_turn_completed && let Some((usage, is_cum)) = extract_codex_token_count_usage(val) {
         apply_codex_usage_object(usage, snapshot);
         snapshot.is_cumulative = is_cum;
     }
@@ -806,8 +822,8 @@ async fn discover_codex_models(
             })
             .await?;
             if let Some(err_obj) = resp.get("error") {
-                let msg = non_empty_str(err_obj.get("message"))
-                    .unwrap_or("Codex model/list failed");
+                let msg =
+                    non_empty_str(err_obj.get("message")).unwrap_or("Codex model/list failed");
                 return Err(msg.to_string());
             }
             let result = resp

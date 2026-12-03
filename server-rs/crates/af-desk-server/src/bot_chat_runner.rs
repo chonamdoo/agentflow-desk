@@ -1,5 +1,6 @@
 use std::borrow::Cow;
 use std::collections::BTreeMap;
+use std::fmt::{self, Write as _};
 use std::future::pending;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -7,13 +8,13 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use af_desk_db::read_bots::{
-    BotSubagentSpec, REWRITE_AND_EXECUTE, SUBAGENT_MAX_SLOTS, SUBAGENT_MODE_AUTO,
+    BotSubagentSpec, REWRITE_AND_EXECUTE, SINGLE_PASS, SUBAGENT_MAX_SLOTS, SUBAGENT_MODE_AUTO,
     SUBAGENT_MODE_MANUAL, SUBAGENT_MODE_OFF,
 };
 use af_desk_db::write_sessions::ChatTurnModel;
 use af_desk_db::{
-    BotMessagePhase, DbError, DeskDb, RateLimitWindowRecord, is_provider_disabled,
-    normalize_provider_id, read_disabled_providers, resolve_enabled_provider,
+    BotMessagePhase, BotResumeRotation, DbError, DeskDb, RateLimitWindowRecord,
+    is_provider_disabled, normalize_provider_id, read_disabled_providers, resolve_enabled_provider,
     truncate_preview_ellipsis,
 };
 use af_redact::{
@@ -31,23 +32,24 @@ use crate::providers::drivers::{
     JsonStreamIngestor, ProviderCli, StreamingUsageTracker, TurnHandles, bind_api_key_env_for_spec,
     execute_managed_one_shot, frame_prompt, json_f64, json_i64, non_empty_trimmed,
     parse_json_objects_rev, parse_json_values_fwd, parse_single_json_payload,
-    resolve_account_env_for_spec, run_turn,
+    resolve_account_env_for_spec, run_turn_with_evidence,
 };
 use crate::providers::{
     AccountRuntimeEnv as ProviderAccountRuntimeEnv, BotRouting, EffectiveInstructions,
     IsolationScope, ProcessSpec, ProfileDirEnv, ProviderError, ResolvedPermission, StartupTimeout,
-    SupportedProvider, TurnInstructions, TurnRequest, TurnTransport,
+    SupportedProvider, TurnExecutionEvidence, TurnExecutionEvidenceSink, TurnInstructions,
+    TurnRequest, TurnTransport,
 };
 use crate::routes_batch1::run_db;
 use crate::routes_batch3::Batch3State;
 use crate::routes_batch4::{Batch4State, sync_db_events_and_notify};
 use crate::session_runner::{
     CliInvocation, CliProgressSignal, CliTurnError, CliTurnInvocationInput, CliUsageSnapshot,
-    InvocationTrace, ParsedCliOutput, ProviderCliOutput, ToolProfile,
-    TurnPermissionPolicy, UsagePersistenceTarget, UsageSnapshotSink, classify_cli_turn_error,
-    emit_turn_progress, extract_claude_or_agy_tool_events, format_conversation_handoff,
-    format_utc_date_instruction, merge_activity_events, persist_usage_snapshot,
-    push_activity_event, resolve_agy_env_for_session,
+    InvocationTrace, ParsedCliOutput, ProviderCliOutput, ToolProfile, TurnPermissionPolicy,
+    UsagePersistenceTarget, UsageSnapshotSink, classify_cli_turn_error, emit_turn_progress,
+    extract_claude_or_agy_tool_events, format_conversation_handoff, format_utc_date_instruction,
+    merge_activity_events, persist_usage_snapshot, push_activity_event,
+    resolve_agy_env_for_session,
 };
 use crate::turn_files::FileEvidence;
 
@@ -193,7 +195,11 @@ impl LegacySubagentHarness {
         }
     }
 
-    fn isolated_profile_env(self, data_dir: &Path, profile_dir: Option<&str>) -> BTreeMap<String, String> {
+    fn isolated_profile_env(
+        self,
+        data_dir: &Path,
+        profile_dir: Option<&str>,
+    ) -> BTreeMap<String, String> {
         let mut env = BTreeMap::new();
         let Some(raw) = profile_dir.map(str::trim).filter(|s| !s.is_empty()) else {
             return env;
@@ -802,6 +808,7 @@ pub struct BotChatTurn {
     conversation_id: String,
     message_id: String,
     user_seq: i64,
+    assistant_seq: i64,
     prompt: String,
     estop_epoch: i64,
     trace: InvocationTrace,
@@ -839,6 +846,7 @@ impl BotChatTurn {
             conversation_id: self.conversation_id.clone(),
             message_id: self.message_id.clone(),
             user_seq: self.user_seq,
+            assistant_seq: self.assistant_seq,
             prompt: self.prompt.clone(),
             estop_epoch: self.estop_epoch,
             trace: self.trace.clone(),
@@ -927,6 +935,9 @@ pub fn prepare_bot_chat_turn_with_registry(
         user_seq: result["userMessage"]["seq"]
             .as_i64()
             .expect("stored message sequence"),
+        assistant_seq: result["assistantMessage"]["seq"]
+            .as_i64()
+            .expect("stored assistant sequence"),
         prompt: result["userMessage"]["content"]
             .as_str()
             .expect("stored prompt")
@@ -978,6 +989,56 @@ async fn publish_phase(
     content: String,
 ) -> Result<(), CliTurnError> {
     publish_phase_with_tool_events(runtime, turn, phase, content, Vec::new()).await
+}
+
+struct PendingResumeRotation {
+    conversation_id: String,
+    expected_epoch: i64,
+    resume_token: String,
+    resume_binding_hash: String,
+}
+
+impl fmt::Debug for PendingResumeRotation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PendingResumeRotation")
+            .field("conversation_id", &self.conversation_id)
+            .field("expected_epoch", &self.expected_epoch)
+            .field("has_token", &(!self.resume_token.trim().is_empty()))
+            .field(
+                "has_binding_hash",
+                &(!self.resume_binding_hash.trim().is_empty()),
+            )
+            .finish()
+    }
+}
+
+struct BotTurnPassResult {
+    text: String,
+    resume_rotation: Option<PendingResumeRotation>,
+}
+
+async fn publish_done_and_rotate_resume(
+    runtime: &BotChatRuntime,
+    turn: &BotChatTurn,
+    content: String,
+    tool_events: Vec<Value>,
+    rotation: Option<PendingResumeRotation>,
+) -> Result<(), CliTurnError> {
+    let message_id = turn.message_id.clone();
+    run_db(&runtime.db, move |db| {
+        let rot = rotation.as_ref().map(|r| BotResumeRotation {
+            conversation_id: &r.conversation_id,
+            expected_epoch: r.expected_epoch,
+            resume_token: &r.resume_token,
+            resume_binding_hash: &r.resume_binding_hash,
+        });
+        db.complete_bot_chat_message_and_rotate_resume(&message_id, &content, &tool_events, rot)
+            .map(|_| ())
+    })
+    .await
+    .map_err(bot_db_error)?;
+    sync_db_events_and_notify(&runtime.db, &runtime.realtime).await;
+    Ok(())
 }
 
 async fn check_bots_active(
@@ -1054,6 +1115,109 @@ pub struct BotResumeDecision {
     pub handoff_context: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BotResumeBindingInput<'a> {
+    pub provider: &'a str,
+    pub account: Option<&'a str>,
+    pub model: Option<&'a str>,
+    pub effort: Option<&'a str>,
+    pub project_dir: &'a Path,
+    pub isolation: IsolationScope,
+    pub isolation_args: &'a [&'a str],
+    pub permission: ResolvedPermission,
+    pub instructions: Option<&'a str>,
+    pub execution_mode: &'a str,
+    pub through_seq: i64,
+}
+
+fn append_binding_field(buf: &mut String, key: &str, value: &str) {
+    let _ = writeln!(buf, "{key}:{}:{value}", value.len());
+}
+
+fn permission_binding_label(permission: ResolvedPermission) -> String {
+    let policy = match permission.policy() {
+        TurnPermissionPolicy::ReadOnly => "read_only",
+        TurnPermissionPolicy::Supervised => "supervised",
+        TurnPermissionPolicy::WorkspaceAutoEdit => "workspace_auto_edit",
+        TurnPermissionPolicy::FullBypass => "full_bypass",
+        TurnPermissionPolicy::UnattendedReject => "unattended_reject",
+    };
+    let profile = match permission.profile() {
+        ToolProfile::NoTools => "no_tools",
+        ToolProfile::ReadOnlyExplorer => "read_only_explorer",
+        ToolProfile::WriteWorker => "write_worker",
+    };
+    let reject = if permission.rejects_interactive_prompts() {
+        "reject_interactive"
+    } else {
+        "allow_interactive"
+    };
+    format!("{policy}:{profile}:{reject}")
+}
+
+fn canonical_project_dir_for_binding(project_dir: &Path) -> String {
+    let resolved = std::fs::canonicalize(project_dir)
+        .or_else(|_| std::path::absolute(project_dir))
+        .unwrap_or_else(|_| project_dir.to_path_buf());
+    resolved.to_string_lossy().into_owned()
+}
+
+pub fn compute_bot_resume_binding_hash(input: &BotResumeBindingInput<'_>) -> String {
+    let provider_id = SupportedProvider::from_id(input.provider)
+        .map(|p| p.id().to_string())
+        .unwrap_or_else(|_| input.provider.trim().to_ascii_lowercase());
+    let account = input.account.map(str::trim).unwrap_or("");
+    let model = input
+        .model
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("default"))
+        .unwrap_or("");
+    let effort = input
+        .effort
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    let project_dir = canonical_project_dir_for_binding(input.project_dir);
+    let scope_name = match input.isolation {
+        IsolationScope::Session => "session",
+        IsolationScope::Bot => "bot",
+    };
+    let isolation = format!("{scope_name}:{}", input.isolation_args.join("\0"));
+    let permission = permission_binding_label(input.permission);
+    let instructions_sha256 = af_redact::sha256_hex(input.instructions.unwrap_or("").as_bytes());
+    let execution_mode = input.execution_mode.trim();
+    let through_seq = input.through_seq.to_string();
+
+    let mut payload = String::from("af-resume-binding/1\n");
+    append_binding_field(&mut payload, "provider", &provider_id);
+    append_binding_field(&mut payload, "account", account);
+    append_binding_field(&mut payload, "model", model);
+    append_binding_field(&mut payload, "effort", &effort);
+    append_binding_field(&mut payload, "project_dir", &project_dir);
+    append_binding_field(&mut payload, "isolation", &isolation);
+    append_binding_field(&mut payload, "permission", &permission);
+    append_binding_field(&mut payload, "instructions_sha256", &instructions_sha256);
+    append_binding_field(&mut payload, "execution_mode", execution_mode);
+    append_binding_field(&mut payload, "through_seq", &through_seq);
+    af_redact::sha256_hex(payload.as_bytes())
+}
+
+pub fn should_retry_bot_session_not_found(
+    evidence: &TurnExecutionEvidence,
+    error: &ProviderError,
+    cancelled: bool,
+    estop_active: bool,
+    attempt: u8,
+) -> bool {
+    evidence.resume_requested
+        && matches!(error, ProviderError::SessionNotFound { .. })
+        && evidence.is_side_effect_free()
+        && !cancelled
+        && !estop_active
+        && attempt == 0
+}
+
 /// Estimates the model context window in tokens for 1:1 bot resume compaction threshold checks.
 pub fn model_context_window_for_id(model: Option<&str>) -> i64 {
     let lower = model.unwrap_or("").trim().to_ascii_lowercase();
@@ -1098,8 +1262,12 @@ pub fn compact_bot_conversation_checkpoint(
     if after_seq >= cutoff_seq - 1 {
         return Ok(existing);
     }
-    let eligible =
-        db.list_dc1_safe_bot_messages_for_compaction(bot_id, conversation_id, after_seq, cutoff_seq)?;
+    let eligible = db.list_dc1_safe_bot_messages_for_compaction(
+        bot_id,
+        conversation_id,
+        after_seq,
+        cutoff_seq,
+    )?;
     if eligible.is_empty() {
         return Ok(existing);
     }
@@ -1301,11 +1469,7 @@ async fn load_turn_context(
     .map_err(bot_db_error)
 }
 
-pub(crate) fn collect_pinned_skill_events_from_db(
-    db: &DeskDb,
-    bot_id: &str,
-    out: &mut Vec<Value>,
-) {
+pub(crate) fn collect_pinned_skill_events_from_db(db: &DeskDb, bot_id: &str, out: &mut Vec<Value>) {
     let Ok(skills) = db.list_bot_skills(bot_id) else {
         return;
     };
@@ -1469,6 +1633,7 @@ struct BotCliTurn {
     extra_env: BTreeMap<String, String>,
     extra_env_remove: Vec<String>,
     agy_env: Option<BTreeMap<String, String>>,
+    resume_token: Option<String>,
     context: Option<String>,
     instructions: Option<String>,
     shared_instructions: EffectiveInstructions,
@@ -1482,11 +1647,7 @@ struct BotCliTurn {
 
 impl Drop for BotCliTurn {
     fn drop(&mut self) {
-        let pending = self
-            .pending_usage
-            .lock()
-            .ok()
-            .and_then(|mut g| g.take());
+        let pending = self.pending_usage.lock().ok().and_then(|mut g| g.take());
         let Some(state) = pending else {
             return;
         };
@@ -1644,8 +1805,14 @@ fn provider_isolated_subscription_env_removals(norm_provider: &str) -> Vec<Strin
     provider_subscription_env_removals(norm_provider, true)
 }
 
-fn resolve_vault_secret_str(secret_keys: &BTreeMap<String, Value>, vault_ref: Option<&str>) -> Option<String> {
-    let key_name = vault_ref?.trim().strip_prefix("vault:").unwrap_or(vault_ref?.trim());
+fn resolve_vault_secret_str(
+    secret_keys: &BTreeMap<String, Value>,
+    vault_ref: Option<&str>,
+) -> Option<String> {
+    let key_name = vault_ref?
+        .trim()
+        .strip_prefix("vault:")
+        .unwrap_or(vault_ref?.trim());
     if key_name.is_empty() {
         return None;
     }
@@ -1737,12 +1904,15 @@ async fn resolve_account_runtime_env(
             format!("선택한 계정({aid})의 프로바이더가 '{norm_provider}'와 일치하지 않습니다."),
         ));
     }
-    let is_isolated_dir = acc.get("profileIsolation").and_then(Value::as_str) == Some("isolated_dir");
+    let is_isolated_dir =
+        acc.get("profileIsolation").and_then(Value::as_str) == Some("isolated_dir");
     if is_isolated_dir {
         if !is_supported_isolated_provider(&norm_provider) {
             return Err(CliTurnError::new(
                 "account_binding_unsupported",
-                format!("프로바이더 '{norm_provider}'에 대한 격리 프로필 바인딩을 지원하지 않습니다."),
+                format!(
+                    "프로바이더 '{norm_provider}'에 대한 격리 프로필 바인딩을 지원하지 않습니다."
+                ),
             ));
         }
         let isolated_dir = profile_dir
@@ -1762,7 +1932,10 @@ async fn resolve_account_runtime_env(
     }
     let auth_mode = acc.get("authMode").and_then(Value::as_str);
     if subscription_only && auth_mode != Some("subscription_cli") {
-        return Err(CliTurnError::new("account_unavailable", "선택한 구독 계정을 사용할 수 없습니다."));
+        return Err(CliTurnError::new(
+            "account_unavailable",
+            "선택한 구독 계정을 사용할 수 없습니다.",
+        ));
     }
     if auth_mode == Some("api_key") {
         let secret_keys = read_vault_secret_keys(data_dir);
@@ -1774,7 +1947,13 @@ async fn resolve_account_runtime_env(
             ));
         };
         let endpoint = acc.get("endpointUrl").and_then(Value::as_str);
-        bind_api_key_env(&mut env, &mut env_remove, &norm_provider, &api_key, endpoint)?;
+        bind_api_key_env(
+            &mut env,
+            &mut env_remove,
+            &norm_provider,
+            &api_key,
+            endpoint,
+        )?;
     } else if subscription_only {
         env_remove = provider_subscription_env_removals(&norm_provider, is_isolated_dir);
     } else if auth_mode == Some("subscription_cli") && is_isolated_dir {
@@ -1814,7 +1993,9 @@ impl BotCliTurn {
         )
         .await?;
         let cli = match SupportedProvider::from_id(&spec.provider) {
-            Ok(provider) => ProviderCli::resolve(&runtime.state, provider, &runtime.data_dir, spec.cwd)?,
+            Ok(provider) => {
+                ProviderCli::resolve(&runtime.state, provider, &runtime.data_dir, spec.cwd)?
+            }
             Err(_) => {
                 let Some(legacy) = LegacySubagentHarness::from_id(&spec.provider) else {
                     return Err(CliTurnError::new(
@@ -1859,6 +2040,7 @@ impl BotCliTurn {
             extra_env: runtime_env.env,
             extra_env_remove: runtime_env.env_remove,
             agy_env,
+            resume_token: None,
             context: spec.context,
             instructions: spec.instructions,
             shared_instructions,
@@ -1935,6 +2117,7 @@ impl BotCliTurn {
         .await
     }
 
+    #[cfg(test)]
     async fn resolve(
         runtime: &BotChatRuntime,
         turn: &BotChatTurn,
@@ -1967,7 +2150,31 @@ impl BotCliTurn {
         .await
     }
 
-    fn build_usage_target(&self, pass_thread_id: &str, pass_turn_id: &str) -> UsagePersistenceTarget {
+    async fn resolve_without_context(
+        runtime: &BotChatRuntime,
+        turn: &BotChatTurn,
+    ) -> Result<Self, CliTurnError> {
+        let cwd = turn_cwd(runtime, turn);
+        Self::resolve_for_bot(
+            runtime,
+            &turn.bot,
+            cwd.as_path(),
+            None,
+            turn.trace.clone(),
+            &turn.origin,
+            BotTurnModelOverride {
+                selection: turn.model_selection.clone(),
+                effort: turn.effort_override.clone(),
+            },
+        )
+        .await
+    }
+
+    fn build_usage_target(
+        &self,
+        pass_thread_id: &str,
+        pass_turn_id: &str,
+    ) -> UsagePersistenceTarget {
         let (thread_id, turn_id) = self
             .usage_attribution
             .resolve_target_ids(pass_thread_id, pass_turn_id);
@@ -2012,33 +2219,58 @@ impl BotCliTurn {
         subagent_roster: Option<&[ResolvedSubagentSlot]>,
         on_progress: impl FnMut(CliProgressSignal),
     ) -> Result<BotPassOutput, CliTurnError> {
+        self.run_pass_output_with_evidence(
+            cancel_ctx,
+            pass,
+            tool_profile,
+            subagent_roster,
+            on_progress,
+        )
+        .await
+        .map_err(|(err, _)| err)
+    }
+
+    async fn run_pass_output_with_evidence(
+        &self,
+        cancel_ctx: BotPassCancel<'_>,
+        pass: BotPassParams<'_>,
+        tool_profile: ToolProfile,
+        subagent_roster: Option<&[ResolvedSubagentSlot]>,
+        on_progress: impl FnMut(CliProgressSignal),
+    ) -> Result<BotPassOutput, (CliTurnError, TurnExecutionEvidence)> {
         let mut cancel_rx = cancel_ctx.cancel;
-        check_bots_active(
+        let resume_requested = self
+            .resume_token
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty());
+        let evidence_sink: TurnExecutionEvidenceSink = Arc::new(std::sync::Mutex::new(
+            TurnExecutionEvidence::for_turn(resume_requested),
+        ));
+        let snapshot_evidence = |sink: &TurnExecutionEvidenceSink| {
+            sink.lock().unwrap_or_else(|err| err.into_inner()).clone()
+        };
+        if let Err(err) = check_bots_active(
             cancel_ctx.runtime,
             cancel_ctx.estop_epoch,
             &cancel_ctx.targets,
         )
-        .await?;
+        .await
+        {
+            return Err((err, snapshot_evidence(&evidence_sink)));
+        }
         if matches!(
             cancel_rx.as_deref_mut().map(oneshot::Receiver::try_recv),
             Some(Ok(()) | Err(oneshot::error::TryRecvError::Closed))
         ) {
-            return Err(CliTurnError::new(
-                "turn_cancelled",
-                "봇 실행이 취소되었습니다.",
+            return Err((
+                CliTurnError::new("turn_cancelled", "봇 실행이 취소되었습니다."),
+                snapshot_evidence(&evidence_sink),
             ));
         }
         let (thread_id, turn_id) = (pass.thread_id, pass.turn_id);
         let roster = subagent_roster.filter(|slots| !slots.is_empty());
-        let uses_mcp_routing = SupportedProvider::from_id(&self.provider)
-            .is_ok_and(|p| p.descriptor().capabilities.bot_routing == BotRouting::DeskMcpTools);
-        let instructions = match roster {
-            Some(slots) => Cow::Owned(
-                pass.instructions
-                    .with_section(&build_subagent_roster_prompt(slots, uses_mcp_routing)),
-            ),
-            None => Cow::Borrowed(pass.instructions),
-        };
+        let instructions = effective_pass_instructions(pass.instructions, &self.provider, roster);
         let mut account_env = ProviderAccountRuntimeEnv::default();
         if let Some(agy) = &self.agy_env {
             account_env
@@ -2073,7 +2305,7 @@ impl BotCliTurn {
             let transport = provider
                 .launch(&TurnRequest {
                     prompt: pass.prompt,
-                    resume_token: None,
+                    resume_token: self.resume_token.as_deref(),
                     model: self.model.as_deref(),
                     effort: self.effort.as_deref(),
                     instructions: instructions.as_ref(),
@@ -2097,24 +2329,38 @@ impl BotCliTurn {
             );
             spawn.env.extend(account_env.env);
             spawn.env_remove.extend(account_env.env_remove);
-            spawn
-                .env
-                .insert("AFDESK_INVOCATION_ID".to_string(), self.trace.invocation_id.clone());
+            spawn.env.insert(
+                "AFDESK_INVOCATION_ID".to_string(),
+                self.trace.invocation_id.clone(),
+            );
             if let Some(parent_id) = self.trace.parent_invocation_id.as_deref() {
-                spawn
-                    .env
-                    .insert("AFDESK_PARENT_INVOCATION_ID".to_string(), parent_id.to_string());
+                spawn.env.insert(
+                    "AFDESK_PARENT_INVOCATION_ID".to_string(),
+                    parent_id.to_string(),
+                );
             }
             BotPassTransport::LegacyOneShot {
                 spawn,
                 harness: legacy,
             }
         } else {
-            return Err(CliTurnError::new(
-                "unsupported_provider",
-                format!("지원하지 않는 프로바이더입니다: {}", self.provider),
+            return Err((
+                CliTurnError::new(
+                    "unsupported_provider",
+                    format!("지원하지 않는 프로바이더입니다: {}", self.provider),
+                ),
+                snapshot_evidence(&evidence_sink),
             ));
         };
+        if let Err(err) = check_bots_active(
+            cancel_ctx.runtime,
+            cancel_ctx.estop_epoch,
+            &cancel_ctx.targets,
+        )
+        .await
+        {
+            return Err((err, snapshot_evidence(&evidence_sink)));
+        }
         let is_acp = exec_transport.is_acp();
         let usage_sink: UsageSnapshotSink = Arc::new(std::sync::Mutex::new(None));
         let target = self.build_usage_target(thread_id, turn_id);
@@ -2153,10 +2399,18 @@ impl BotCliTurn {
                 activity_sink: None,
                 cancel_rx: Some(acp_cancel_rx),
             };
+            let evidence_for_turn = Arc::clone(&evidence_sink);
             let mut cli_fut = std::pin::pin!(async {
                 match &exec_transport {
                     BotPassTransport::Official(transport) => {
-                        run_turn(&self.cli, transport, handles, on_progress).await
+                        run_turn_with_evidence(
+                            &self.cli,
+                            transport,
+                            handles,
+                            Some(evidence_for_turn),
+                            on_progress,
+                        )
+                        .await
                     }
                     BotPassTransport::LegacyOneShot { spawn, harness } => {
                         run_legacy_readonly_subagent_one_shot(
@@ -2208,7 +2462,10 @@ impl BotCliTurn {
                         .await;
                     persisted.store(true, Ordering::Release);
                 }
-                Err(CliTurnError::new("turn_cancelled", "봇 실행이 취소되었습니다."))
+                Err((
+                    CliTurnError::new("turn_cancelled", "봇 실행이 취소되었습니다."),
+                    snapshot_evidence(&evidence_sink),
+                ))
             }
             BotPassOutcome::Stopped(err) => {
                 let fallback = usage_sink.lock().ok().and_then(|g| g.clone());
@@ -2217,7 +2474,7 @@ impl BotCliTurn {
                         .await;
                     persisted.store(true, Ordering::Release);
                 }
-                Err(err)
+                Err((err, snapshot_evidence(&evidence_sink)))
             }
             BotPassOutcome::Finished(Ok(output)) => {
                 if !persisted.load(Ordering::Acquire) && output.usage.is_some() {
@@ -2227,29 +2484,47 @@ impl BotCliTurn {
                 }
                 let empty_reply = output.machine_fallback || output.parsed.text.trim().is_empty();
                 if empty_reply && output.routing_call.is_none() {
-                    return Err(CliTurnError::new(
-                        "empty_cli_response",
-                        "모델이 답변을 반환하지 않았습니다.",
+                    return Err((
+                        CliTurnError::new(
+                            "empty_cli_response",
+                            "모델이 답변을 반환하지 않았습니다.",
+                        ),
+                        snapshot_evidence(&evidence_sink),
                     ));
                 }
                 Ok(BotPassOutput {
                     text: output.parsed.text,
+                    resume_token: output.parsed.resume_token,
                     tool_events: output.parsed.tool_events,
                     routing_call: output.routing_call.map(|call| *call),
                 })
             }
-            BotPassOutcome::Finished(Err(err)) => {
+            BotPassOutcome::Finished(Err(mut err)) => {
+                if let Some(tok) = self
+                    .resume_token
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    err.message = err.message.replace(tok, "[session]");
+                }
                 let fallback = err
                     .usage
                     .as_deref()
                     .cloned()
                     .or_else(|| usage_sink.lock().ok().and_then(|g| g.clone()));
+                if let Some(u) = fallback.as_ref() {
+                    let mut guard = evidence_sink
+                        .lock()
+                        .unwrap_or_else(|lock_err| lock_err.into_inner());
+                    guard.absorb_usage(u);
+                }
                 if !persisted.load(Ordering::Acquire) && fallback.is_some() {
                     self.persist_pass_usage(thread_id, turn_id, fallback.as_ref())
                         .await;
                     persisted.store(true, Ordering::Release);
                 }
-                Err(err)
+                Err((err, snapshot_evidence(&evidence_sink)))
             }
         }
     }
@@ -2277,8 +2552,25 @@ impl BotCliTurn {
     }
 }
 
+fn effective_pass_instructions<'a>(
+    base: &'a TurnInstructions,
+    provider: &str,
+    subagent_roster: Option<&[ResolvedSubagentSlot]>,
+) -> Cow<'a, TurnInstructions> {
+    let roster = subagent_roster.filter(|slots| !slots.is_empty());
+    let uses_mcp_routing = SupportedProvider::from_id(provider)
+        .is_ok_and(|p| p.descriptor().capabilities.bot_routing == BotRouting::DeskMcpTools);
+    match roster {
+        Some(slots) => {
+            Cow::Owned(base.with_section(&build_subagent_roster_prompt(slots, uses_mcp_routing)))
+        }
+        None => Cow::Borrowed(base),
+    }
+}
+
 struct BotPassOutput {
     text: String,
+    resume_token: Option<String>,
     tool_events: Vec<Value>,
     routing_call: Option<RoutingCall>,
 }
@@ -2622,7 +2914,9 @@ async fn resolve_direct_delegation_context(
         .await
         .map_err(bot_db_error)?;
     let has_any_at = turn.prompt.contains('@')
-        || host_instructions.as_deref().is_some_and(|s| s.contains('@'))
+        || host_instructions
+            .as_deref()
+            .is_some_and(|s| s.contains('@'))
         || turn.bot["role"].as_str().is_some_and(|s| s.contains('@'));
     if !has_any_at {
         return Ok((None, Vec::new()));
@@ -3080,11 +3374,13 @@ fn resolve_subagent_pool_on_db(
         .chain(auto_slots)
         .filter(|candidate| is_auto_poolable_harness(&candidate.harness))
     {
-        let already = failover_candidates.iter().any(|existing: &ResolvedSubagentSlot| {
-            existing.harness == candidate.harness
-                && existing.account_id == candidate.account_id
-                && existing.model == candidate.model
-        });
+        let already = failover_candidates
+            .iter()
+            .any(|existing: &ResolvedSubagentSlot| {
+                existing.harness == candidate.harness
+                    && existing.account_id == candidate.account_id
+                    && existing.model == candidate.model
+            });
         if !already {
             failover_candidates.push(candidate);
         }
@@ -3545,6 +3841,7 @@ async fn resolve_cli_for_slot(
 
 struct PassOutputWithFailover {
     text: String,
+    resume_token: Option<String>,
     cli_events: Vec<Value>,
     routing_call: Option<RoutingCall>,
     used_provider: String,
@@ -3570,12 +3867,25 @@ async fn run_pass_with_failover(
     turn: &BotChatTurn,
     primary_cli: &BotCliTurn,
     pool: &SubagentPoolResolution,
-    mut cancel: Option<&mut oneshot::Receiver<()>>,
+    cancel: Option<&mut oneshot::Receiver<()>>,
     req: PassExecRequest<'_>,
 ) -> Result<PassOutputWithFailover, CliTurnError> {
+    run_pass_with_failover_and_evidence(runtime, turn, primary_cli, pool, cancel, req)
+        .await
+        .map_err(|(err, _)| err)
+}
+
+async fn run_pass_with_failover_and_evidence(
+    runtime: &BotChatRuntime,
+    turn: &BotChatTurn,
+    primary_cli: &BotCliTurn,
+    pool: &SubagentPoolResolution,
+    mut cancel: Option<&mut oneshot::Receiver<()>>,
+    req: PassExecRequest<'_>,
+) -> Result<PassOutputWithFailover, (CliTurnError, TurnExecutionEvidence)> {
     let heartbeat_interval = runtime.state.progress_heartbeat_interval();
     let first_attempt = primary_cli
-        .run_pass_output(
+        .run_pass_output_with_evidence(
             BotPassCancel::for_turn(runtime, turn, cancel.as_deref_mut()),
             BotPassParams {
                 thread_id: req.thread_id,
@@ -3590,10 +3900,11 @@ async fn run_pass_with_failover(
         )
         .await;
 
-    let first_err = match first_attempt {
+    let (first_err, first_evidence) = match first_attempt {
         Ok(output) => {
             return Ok(PassOutputWithFailover {
                 text: output.text,
+                resume_token: output.resume_token,
                 cli_events: output.tool_events,
                 routing_call: output.routing_call,
                 used_provider: primary_cli.provider.clone(),
@@ -3603,12 +3914,20 @@ async fn run_pass_with_failover(
                 failover_cli: None,
             });
         }
-        Err(err) => err,
+        Err(pair) => pair,
     };
 
     if !pool.failover_on_limit || !is_rate_limit_turn_error(&first_err) {
-        return Err(first_err);
+        return Err((first_err, first_evidence));
     }
+
+    let backup_context = if primary_cli.context.is_some() {
+        primary_cli.context.clone()
+    } else if primary_cli.resume_token.is_some() {
+        load_turn_context(runtime, turn).await.ok().flatten()
+    } else {
+        None
+    };
 
     let effective_failed_account =
         pool.effective_account_id(&primary_cli.provider, primary_cli.account_id.as_deref());
@@ -3626,7 +3945,7 @@ async fn run_pass_with_failover(
             turn,
             candidate,
             SlotCliContext {
-                context: primary_cli.context.clone(),
+                context: backup_context.clone(),
                 instructions: primary_cli.instructions.clone(),
                 skill_events: primary_cli.skill_events.clone(),
             },
@@ -3639,7 +3958,7 @@ async fn run_pass_with_failover(
         };
         let failover_turn_id = format!("{}:failover", req.turn_id);
         let backup_attempt = backup_cli
-            .run_pass_output(
+            .run_pass_output_with_evidence(
                 BotPassCancel::for_turn(runtime, turn, cancel),
                 BotPassParams {
                     thread_id: req.thread_id,
@@ -3667,6 +3986,7 @@ async fn run_pass_with_failover(
                 );
                 return Ok(PassOutputWithFailover {
                     text: output.text,
+                    resume_token: output.resume_token,
                     cli_events: output.tool_events,
                     routing_call: output.routing_call,
                     used_provider: backup_cli.provider.clone(),
@@ -3676,12 +3996,12 @@ async fn run_pass_with_failover(
                     failover_cli: Some(backup_cli),
                 });
             }
-            Err(backup_err) => {
-                return Err(backup_err);
+            Err((backup_err, backup_evidence)) => {
+                return Err((backup_err, backup_evidence));
             }
         }
     }
-    Err(first_err)
+    Err((first_err, first_evidence))
 }
 
 struct SubagentTaskOutcome {
@@ -3714,7 +4034,10 @@ async fn run_single_subagent_task(
         pending_registry,
     } = req;
     if cancel_rx.try_recv().is_ok() {
-        return Err(CliTurnError::new("turn_cancelled", "봇 실행이 취소되었습니다."));
+        return Err(CliTurnError::new(
+            "turn_cancelled",
+            "봇 실행이 취소되었습니다.",
+        ));
     }
     check_bot_active(runtime, turn).await?;
     let sub_trace = InvocationTrace::child(turn.trace.invocation_id.clone());
@@ -3735,8 +4058,15 @@ async fn run_single_subagent_task(
         format!("{identity}\n\n{instructions}\n\n{SUBAGENT_EXECUTION_BOUNDARY}"),
         shared_instructions,
     );
-    let sub_thread_id = format!("{}:subagent:{task_seq}:{}", turn.conversation_id, sub_trace.invocation_id);
-    let sub_turn_id = format!("{}:subagent:{task_seq}:{}", turn.base_turn_id(), sub_trace.invocation_id);
+    let sub_thread_id = format!(
+        "{}:subagent:{task_seq}:{}",
+        turn.conversation_id, sub_trace.invocation_id
+    );
+    let sub_turn_id = format!(
+        "{}:subagent:{task_seq}:{}",
+        turn.base_turn_id(),
+        sub_trace.invocation_id
+    );
     let heartbeat_interval = runtime.state.progress_heartbeat_interval();
 
     let primary_slot = &task_call.slot;
@@ -3800,7 +4130,10 @@ async fn run_single_subagent_task(
     let final_res = match attempt_res {
         Ok(ok) => Ok(ok),
         Err(err) => {
-            if matches!(err.code, "estop_active" | "turn_cancelled" | "bot_not_active") {
+            if matches!(
+                err.code,
+                "estop_active" | "turn_cancelled" | "bot_not_active"
+            ) {
                 return Err(err);
             }
             if pool.failover_on_limit && is_rate_limit_turn_error(&err) {
@@ -3876,9 +4209,9 @@ async fn run_single_subagent_task(
 
     match final_res {
         Ok((raw_text, _)) => {
-            let clean = redact_bot_response(&strip_subagent_plan_tags(&strip_rewritten_prompt_tags(
-                &raw_text,
-            )));
+            let clean = redact_bot_response(&strip_subagent_plan_tags(
+                &strip_rewritten_prompt_tags(&raw_text),
+            ));
             if let Some(handback_note) = detect_subagent_handback(&clean) {
                 let event = build_subagent_tool_event(
                     &task_call.slot,
@@ -3918,7 +4251,10 @@ async fn run_single_subagent_task(
             }
         }
         Err(err) => {
-            if matches!(err.code, "estop_active" | "turn_cancelled" | "bot_not_active") {
+            if matches!(
+                err.code,
+                "estop_active" | "turn_cancelled" | "bot_not_active"
+            ) {
                 return Err(err);
             }
             let sanitized = sanitize_cli_failure(&err.message);
@@ -4148,19 +4484,55 @@ fn record_direct_pool_response_event(
     }));
 }
 
+fn merge_optional_context(prior: Option<String>, extra: Option<String>) -> Option<String> {
+    match (prior, extra) {
+        (Some(p), Some(e)) => Some(format!("{p}\n\n{e}")),
+        (Some(p), None) => Some(p),
+        (None, Some(e)) => Some(e),
+        (None, None) => None,
+    }
+}
+
+fn build_binding_hash_for_cli(
+    cli: &BotCliTurn,
+    base_instructions: &TurnInstructions,
+    subagent_roster: Option<&[ResolvedSubagentSlot]>,
+    execution_mode: &str,
+    through_seq: i64,
+) -> Option<String> {
+    let provider = SupportedProvider::from_id(&cli.provider).ok()?;
+    let isolation_args = provider.isolation_binding_args(IsolationScope::Bot);
+    let effective_instructions =
+        effective_pass_instructions(base_instructions, &cli.provider, subagent_roster);
+    Some(compute_bot_resume_binding_hash(&BotResumeBindingInput {
+        provider: provider.id(),
+        account: cli.account_id.as_deref(),
+        model: cli.model.as_deref(),
+        effort: cli.effort.as_deref(),
+        project_dir: cli.cli.cwd.as_path(),
+        isolation: IsolationScope::Bot,
+        isolation_args: &isolation_args,
+        permission: ResolvedPermission::for_bot(cli.tool_profile),
+        instructions: effective_instructions.as_deref(),
+        execution_mode,
+        through_seq,
+    }))
+}
+
 async fn run_bot_passes(
     runtime: &BotChatRuntime,
     turn: &BotChatTurn,
     mut cancel: Option<&mut oneshot::Receiver<()>>,
     pass1: &mut Option<String>,
     tool_events: &mut Vec<Value>,
-) -> Result<String, CliTurnError> {
+) -> Result<BotTurnPassResult, CliTurnError> {
     check_bot_active(runtime, turn).await?;
     let (delegation_context, delegation_events) =
         resolve_direct_delegation_context(runtime, turn, cancel.as_deref_mut()).await?;
     merge_activity_events(tool_events, &delegation_events);
     check_bot_active(runtime, turn).await?;
-    let mut cli = BotCliTurn::resolve(runtime, turn, delegation_context).await?;
+    let merged_extra = merge_optional_context(delegation_context, turn.attachment_context.clone());
+    let mut cli = BotCliTurn::resolve_without_context(runtime, turn).await?;
     merge_activity_events(tool_events, &cli.skill_events);
 
     let bot_id_for_pool = turn.bot_id().to_owned();
@@ -4203,7 +4575,7 @@ async fn run_bot_passes(
                 turn,
                 candidate,
                 SlotCliContext {
-                    context: cli.context.clone(),
+                    context: None,
                     instructions: cli.instructions.clone(),
                     skill_events: cli.skill_events.clone(),
                 },
@@ -4230,12 +4602,98 @@ async fn run_bot_passes(
     let display_name = sanitize_progress_display_name(turn.bot["displayName"].as_str());
     let role = turn.bot["role"].as_str().unwrap_or("assistant");
     let identity = build_bot_identity_prompt(&display_name, role);
-    if !turn.is_deep_drill() {
+    let execution_mode = if turn.is_deep_drill() {
+        REWRITE_AND_EXECUTE
+    } else {
+        SINGLE_PASS
+    };
+
+    let mut lease_epoch: Option<i64> = None;
+    let single_base_instructions = if !turn.is_deep_drill() {
         let instructions = cli.instructions.as_deref().unwrap_or_default();
-        let base_instructions = TurnInstructions::with_bot_identity(
+        Some(TurnInstructions::with_bot_identity(
             format!("{identity}\n\n{instructions}"),
             cli.shared_instructions.clone(),
-        );
+        ))
+    } else {
+        None
+    };
+
+    match &turn.origin {
+        BotChatOrigin::Session { context, .. } => {
+            cli.context = merge_optional_context(context.clone(), merged_extra.clone());
+        }
+        BotChatOrigin::Direct => {
+            check_bot_active(runtime, turn).await?;
+            let bot_id_for_p = turn.bot_id().to_owned();
+            let conv_id_for_p = turn.conversation_id.clone();
+            let lease = run_db(&runtime.db, move |db| {
+                db.consume_bot_conversation_resume_token(&bot_id_for_p, &conv_id_for_p)
+            })
+            .await
+            .map_err(bot_db_error)?;
+            lease_epoch = Some(lease.resume_epoch);
+
+            let candidate_token = if !turn.is_deep_drill() && merged_extra.is_none() {
+                let expected_hash = single_base_instructions.as_ref().and_then(|base_inst| {
+                    build_binding_hash_for_cli(
+                        &cli,
+                        base_inst,
+                        Some(&pool.slots),
+                        execution_mode,
+                        turn.user_seq - 1,
+                    )
+                });
+                match (
+                    lease.resume_token.as_deref(),
+                    lease.resume_binding_hash.as_deref(),
+                    expected_hash.as_deref(),
+                ) {
+                    (Some(tok), Some(stored), Some(expected)) if stored == expected => {
+                        Some(tok.to_owned())
+                    }
+                    _ => None,
+                }
+            } else {
+                None
+            };
+
+            let bot_id_for_dec = turn.bot_id().to_owned();
+            let conv_id_for_dec = turn.conversation_id.clone();
+            let user_seq = turn.user_seq;
+            let model_hint = cli.model.clone().or_else(|| {
+                turn.bot
+                    .get("model")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned)
+            });
+            let decision = run_db(&runtime.db, move |db| {
+                let (estop_active, _, _) = db.get_estop_state()?;
+                let last_input_tokens =
+                    db.latest_bot_conversation_input_tokens(&bot_id_for_dec, &conv_id_for_dec)?;
+                let model_window = model_context_window_for_id(model_hint.as_deref());
+                resolve_bot_resume_decision(
+                    db,
+                    &BotResumeDecisionInput {
+                        bot_id: &bot_id_for_dec,
+                        conversation_id: &conv_id_for_dec,
+                        before_seq: user_seq,
+                        incoming_resume_token: candidate_token.as_deref(),
+                        last_input_tokens,
+                        model_context_window: model_window,
+                        estop_active,
+                    },
+                )
+            })
+            .await
+            .map_err(bot_db_error)?;
+            cli.resume_token = decision.effective_resume_token;
+            cli.context = merge_optional_context(decision.handoff_context, merged_extra.clone());
+        }
+    }
+
+    if !turn.is_deep_drill() {
+        let base_instructions = single_base_instructions.expect("single pass instructions");
         let single_label = bot_progress_label(&display_name, "single");
         emit_bot_progress(
             runtime,
@@ -4245,7 +4703,7 @@ async fn run_bot_passes(
             &single_label,
             CliProgressSignal::PHASE_START,
         );
-        let first_out = run_pass_with_failover(
+        let first_attempt = run_pass_with_failover_and_evidence(
             runtime,
             turn,
             &cli,
@@ -4262,14 +4720,75 @@ async fn run_bot_passes(
                 label: &single_label,
             },
         )
-        .await?;
+        .await;
+        let first_out = match first_attempt {
+            Ok(out) => out,
+            Err((err, evidence)) => {
+                let provider_err = (err.code == "session_not_found").then(|| {
+                    let provider_id = SupportedProvider::from_id(&cli.provider)
+                        .map(SupportedProvider::id)
+                        .unwrap_or("unknown");
+                    ProviderError::SessionNotFound {
+                        provider: provider_id,
+                        detail: String::new(),
+                    }
+                });
+                let cancelled = err.code == "turn_cancelled"
+                    || matches!(
+                        cancel.as_deref_mut().map(oneshot::Receiver::try_recv),
+                        Some(Ok(()) | Err(oneshot::error::TryRecvError::Closed))
+                    );
+                let expected_estop_epoch = turn.estop_epoch;
+                let estop_active = run_db(&runtime.db, move |db| {
+                    let (estop, _, current_epoch) = db.get_estop_state()?;
+                    Ok(estop || current_epoch != expected_estop_epoch)
+                })
+                .await
+                .unwrap_or(true);
+                if let Some(pe) = provider_err
+                    && should_retry_bot_session_not_found(
+                        &evidence,
+                        &pe,
+                        cancelled,
+                        estop_active,
+                        0,
+                    )
+                {
+                    check_bot_active(runtime, turn).await?;
+                    let fresh_handoff = load_turn_context(runtime, turn).await?;
+                    cli.resume_token = None;
+                    cli.context = merge_optional_context(fresh_handoff, merged_extra.clone());
+                    let retry_turn_id = format!("{}:reseed", turn.base_turn_id());
+                    run_pass_with_failover(
+                        runtime,
+                        turn,
+                        &cli,
+                        &pool,
+                        cancel.as_deref_mut(),
+                        PassExecRequest {
+                            thread_id: &turn.conversation_id,
+                            turn_id: &retry_turn_id,
+                            prompt: &turn.prompt,
+                            instructions: &base_instructions,
+                            tool_profile: cli.tool_profile,
+                            subagent_roster: Some(&pool.slots),
+                            phase: "single",
+                            label: &single_label,
+                        },
+                    )
+                    .await?
+                } else {
+                    return Err(err);
+                }
+            }
+        };
         merge_activity_events(tool_events, &first_out.cli_events);
         if let Some(failover_ev) = &first_out.failover_event {
             tool_events.push(failover_ev.clone());
         }
         let active_cli = first_out.failover_cli.as_ref().unwrap_or(&cli);
         if let Some(tasks) = planned_subagent_tasks(&first_out, &pool.slots) {
-            return Box::pin(run_subagent_fanout_and_synthesis(
+            let text = Box::pin(run_subagent_fanout_and_synthesis(
                 runtime,
                 turn,
                 active_cli,
@@ -4282,9 +4801,44 @@ async fn run_bot_passes(
                 cancel,
                 tool_events,
             ))
-            .await;
+            .await?;
+            return Ok(BotTurnPassResult {
+                text,
+                resume_rotation: None,
+            });
         }
-        return direct_pass_answer(&first_out, &pool.slots, tool_events, &display_name);
+        let text = direct_pass_answer(&first_out, &pool.slots, tool_events, &display_name)?;
+        let resume_rotation = match (
+            lease_epoch,
+            first_out
+                .resume_token
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty()),
+        ) {
+            (Some(expected_epoch), Some(new_token))
+                if matches!(turn.origin, BotChatOrigin::Direct) =>
+            {
+                build_binding_hash_for_cli(
+                    active_cli,
+                    &base_instructions,
+                    Some(&pool.slots),
+                    execution_mode,
+                    turn.assistant_seq,
+                )
+                .map(|resume_binding_hash| PendingResumeRotation {
+                    conversation_id: turn.conversation_id.clone(),
+                    expected_epoch,
+                    resume_token: new_token.to_owned(),
+                    resume_binding_hash,
+                })
+            }
+            _ => None,
+        };
+        return Ok(BotTurnPassResult {
+            text,
+            resume_rotation,
+        });
     }
 
     publish_phase(
@@ -4395,10 +4949,16 @@ async fn run_bot_passes(
             tool_events,
         ))
         .await?;
-        return Ok(combine_passes(analysis, &synthesized));
+        return Ok(BotTurnPassResult {
+            text: combine_passes(analysis, &synthesized),
+            resume_rotation: None,
+        });
     }
     let answer = direct_pass_answer(&pass2_out, &pool.slots, tool_events, &display_name)?;
-    Ok(combine_passes(analysis, &answer))
+    Ok(BotTurnPassResult {
+        text: combine_passes(analysis, &answer),
+        resume_rotation: None,
+    })
 }
 
 fn prepare_rewrite(raw_analysis: &str) -> (String, String) {
@@ -4564,7 +5124,7 @@ pub(crate) async fn execute_bot_turn_with_semaphore(
         wait_for_turn_order(runtime, turn, cancel.as_deref_mut()).await?;
         let _permit =
             acquire_bot_turn_permit(runtime, turn, cancel.as_deref_mut(), &semaphore).await?;
-        let text = Box::pin(run_bot_passes(
+        let pass_result = Box::pin(run_bot_passes(
             runtime,
             turn,
             cancel,
@@ -4573,18 +5133,18 @@ pub(crate) async fn execute_bot_turn_with_semaphore(
         ))
         .await?;
         check_bot_active(runtime, turn).await?;
-        publish_phase_with_tool_events(
+        publish_done_and_rotate_resume(
             runtime,
             turn,
-            BotMessagePhase::Done,
-            text.clone(),
+            pass_result.text.clone(),
             tool_events.clone(),
+            pass_result.resume_rotation,
         )
         .await?;
         if let Some(ticket) = turn.ticket.as_ref() {
             ticket.mark_terminal_committed();
         }
-        Ok(text)
+        Ok(pass_result.text)
     }
     .await;
     if let Err(error) = &mut result {
@@ -4614,13 +5174,11 @@ pub(crate) async fn execute_bot_turn(
     execute_bot_turn_with_semaphore(runtime, turn, cancel, shared_bot_turn_semaphore()).await
 }
 
-type BotConversationCancelMap =
-    std::collections::HashMap<String, Vec<(u64, oneshot::Sender<()>)>>;
+type BotConversationCancelMap = std::collections::HashMap<String, Vec<(u64, oneshot::Sender<()>)>>;
 
 static ACTIVE_BOT_CONVERSATION_TURNS: OnceLock<std::sync::Mutex<BotConversationCancelMap>> =
     OnceLock::new();
-static NEXT_BOT_TURN_CANCEL_ID: std::sync::atomic::AtomicU64 =
-    std::sync::atomic::AtomicU64::new(1);
+static NEXT_BOT_TURN_CANCEL_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 fn active_bot_conversation_turns() -> &'static std::sync::Mutex<BotConversationCancelMap> {
     ACTIVE_BOT_CONVERSATION_TURNS
@@ -4671,8 +5229,8 @@ pub(crate) fn spawn_bot_chat_turn(runtime: BotChatRuntime, turn: BotChatTurn) {
             conversation_id: conv_id,
             token_id,
         };
-        let _ = execute_bot_turn_with_semaphore(&runtime, &turn, Some(&mut cancel_rx), semaphore)
-            .await;
+        let _ =
+            execute_bot_turn_with_semaphore(&runtime, &turn, Some(&mut cancel_rx), semaphore).await;
     });
 }
 
@@ -4865,10 +5423,8 @@ mod tests {
     fn prompt_guidance_enforces_agentflow_naming_and_read_only_execution_boundary() {
         let identity = build_bot_identity_prompt("딥 드릴", "analyst");
         let default_pass1 = build_deep_drill_pass1_role_prompt(&identity, None);
-        let custom_pass1 = build_deep_drill_pass1_role_prompt(
-            &identity,
-            Some("# Custom domain instructions"),
-        );
+        let custom_pass1 =
+            build_deep_drill_pass1_role_prompt(&identity, Some("# Custom domain instructions"));
         let pass2 = build_deep_drill_pass2_role_prompt(&identity);
 
         for prompt in [&identity, &default_pass1, &custom_pass1, &pass2] {
@@ -4976,7 +5532,11 @@ mod tests {
             ]
         );
         assert_eq!(
-            codex.args.iter().filter(|arg| *arg == "mcp_servers={}").count(),
+            codex
+                .args
+                .iter()
+                .filter(|arg| *arg == "mcp_servers={}")
+                .count(),
             1
         );
 
@@ -5096,7 +5656,9 @@ mod tests {
             ToolProfile::ReadOnlyExplorer
         );
         assert_eq!(
-            tool_profile_for_bot(&json!({"role": "assistant", "toolProfile": "read_only_explorer"})),
+            tool_profile_for_bot(
+                &json!({"role": "assistant", "toolProfile": "read_only_explorer"})
+            ),
             ToolProfile::ReadOnlyExplorer
         );
         assert_eq!(
@@ -5271,9 +5833,7 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
         ));
 
         assert_eq!(
-            strip_rewritten_prompt_tags(
-                "<rewritten_prompt>  clean answer  </rewritten_prompt>"
-            ),
+            strip_rewritten_prompt_tags("<rewritten_prompt>  clean answer  </rewritten_prompt>"),
             "clean answer"
         );
         assert_eq!(
@@ -5424,6 +5984,7 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
             conversation_id: "conv-host".to_string(),
             message_id: "msg-1".to_string(),
             user_seq: 1,
+            assistant_seq: 2,
             prompt: "B2B SaaS 온보딩 시장 조사".to_string(),
             estop_epoch: 0,
             trace: InvocationTrace::root(),
@@ -5488,6 +6049,7 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
         let pass_out = |provider: &str, text: &str, routing_call: Option<RoutingCall>| {
             PassOutputWithFailover {
                 text: text.to_string(),
+                resume_token: None,
                 cli_events: Vec::new(),
                 routing_call,
                 used_provider: provider.to_string(),
@@ -5630,7 +6192,9 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
             resolve_subagent_pool_on_db(&db, &dir, "pool-bot", "codex", None, 0)
                 .expect("implicit primary pool");
         assert_eq!(
-            implicit_primary_pool.effective_primary_account_id.as_deref(),
+            implicit_primary_pool
+                .effective_primary_account_id
+                .as_deref(),
             Some("acc-codex-1")
         );
         let eff_codex = implicit_primary_pool.effective_account_id("codex", None);
@@ -5760,7 +6324,8 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
             }))
             .expect("account");
         }
-        let no_agy = |slots: &[ResolvedSubagentSlot]| slots.iter().all(|slot| slot.harness != "agy");
+        let no_agy =
+            |slots: &[ResolvedSubagentSlot]| slots.iter().all(|slot| slot.harness != "agy");
 
         let codex_with_agy_accounts =
             resolve_subagent_pool_on_db(&db, &dir, "agy-pool", "codex", Some("acc-codex-1"), 0)
@@ -5781,19 +6346,21 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
         assert_eq!(mixed_pool.slots.len(), 2);
         assert!(no_agy(&mixed_pool.slots));
         assert!(no_agy(&mixed_pool.failover_candidates));
-        assert!(!build_auto_account_slots(
-            &collect_eligible_accounts(
-                &db.list_provider_accounts().expect("accounts"),
-                &[],
-                &[],
-                &BTreeMap::new(),
-                0,
-            ),
-            "agy",
-            Some("acc-agy-1"),
-        )
-        .iter()
-        .any(|slot| slot.harness == "agy"));
+        assert!(
+            !build_auto_account_slots(
+                &collect_eligible_accounts(
+                    &db.list_provider_accounts().expect("accounts"),
+                    &[],
+                    &[],
+                    &BTreeMap::new(),
+                    0,
+                ),
+                "agy",
+                Some("acc-agy-1"),
+            )
+            .iter()
+            .any(|slot| slot.harness == "agy")
+        );
 
         db.update_bot(
             "agy-pool",
@@ -5815,7 +6382,10 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
                 .expect("manual pool");
         assert_eq!(manual_pool.slots.len(), 2);
         assert_eq!(manual_pool.slots[0].harness, "agy");
-        assert_eq!(manual_pool.slots[0].account_id.as_deref(), Some("acc-agy-2"));
+        assert_eq!(
+            manual_pool.slots[0].account_id.as_deref(),
+            Some("acc-agy-2")
+        );
         assert!(no_agy(&manual_pool.failover_candidates));
         assert!(!manual_pool.failover_candidates.is_empty());
 
@@ -5997,15 +6567,9 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
             }
         }))
         .expect("empty key bot");
-        let empty_key_pool = resolve_subagent_pool_on_db(
-            &db,
-            &dir,
-            "manual-acc-bot-empty-key",
-            "claude",
-            None,
-            0,
-        )
-        .expect("resolve empty key pool");
+        let empty_key_pool =
+            resolve_subagent_pool_on_db(&db, &dir, "manual-acc-bot-empty-key", "claude", None, 0)
+                .expect("resolve empty key pool");
         assert!(empty_key_pool.slots.is_empty());
 
         drop(db);
@@ -6059,30 +6623,44 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
         )
         .expect("write secrets");
 
-        let claude_env = resolve_account_runtime_env(&db, &dir, "claude", Some("acc-claude-key"), None, false)
-            .await
-            .expect("claude env");
-        assert_eq!(claude_env.env.get("ANTHROPIC_API_KEY").map(String::as_str), Some("sk-ant-test-1"));
-        assert!(claude_env.env_remove.contains(&"ANTHROPIC_BASE_URL".to_string()));
+        let claude_env =
+            resolve_account_runtime_env(&db, &dir, "claude", Some("acc-claude-key"), None, false)
+                .await
+                .expect("claude env");
+        assert_eq!(
+            claude_env.env.get("ANTHROPIC_API_KEY").map(String::as_str),
+            Some("sk-ant-test-1")
+        );
+        assert!(
+            claude_env
+                .env_remove
+                .contains(&"ANTHROPIC_BASE_URL".to_string())
+        );
 
-        let subscription_error = resolve_account_runtime_env(
-            &db,
-            &dir,
-            "codex",
-            Some("acc-codex-key"),
-            None,
-            true,
-        )
-        .await
-        .expect_err("subscription selection cannot run with API credentials");
+        let subscription_error =
+            resolve_account_runtime_env(&db, &dir, "codex", Some("acc-codex-key"), None, true)
+                .await
+                .expect_err("subscription selection cannot run with API credentials");
         assert_eq!(subscription_error.code, "account_unavailable");
 
-        let codex_env = resolve_account_runtime_env(&db, &dir, "codex", Some("acc-codex-key"), None, false)
-            .await
-            .expect("codex env");
-        assert_eq!(codex_env.env.get("OPENAI_API_KEY").map(String::as_str), Some("sk-openai-test-1"));
-        assert!(codex_env.env_remove.contains(&"OPENAI_BASE_URL".to_string()));
-        assert!(codex_env.env_remove.contains(&"OPENAI_API_BASE".to_string()));
+        let codex_env =
+            resolve_account_runtime_env(&db, &dir, "codex", Some("acc-codex-key"), None, false)
+                .await
+                .expect("codex env");
+        assert_eq!(
+            codex_env.env.get("OPENAI_API_KEY").map(String::as_str),
+            Some("sk-openai-test-1")
+        );
+        assert!(
+            codex_env
+                .env_remove
+                .contains(&"OPENAI_BASE_URL".to_string())
+        );
+        assert!(
+            codex_env
+                .env_remove
+                .contains(&"OPENAI_API_BASE".to_string())
+        );
 
         db.create_provider_account(&json!({
             "id": "acc-codex-ep",
@@ -6101,15 +6679,35 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
             codex_ep_env.env.get("OPENAI_BASE_URL").map(String::as_str),
             Some("https://proxy.example.test/v1")
         );
-        assert!(!codex_ep_env.env_remove.contains(&"OPENAI_BASE_URL".to_string()));
-        assert!(codex_ep_env.env_remove.contains(&"OPENAI_API_BASE".to_string()));
+        assert!(
+            !codex_ep_env
+                .env_remove
+                .contains(&"OPENAI_BASE_URL".to_string())
+        );
+        assert!(
+            codex_ep_env
+                .env_remove
+                .contains(&"OPENAI_API_BASE".to_string())
+        );
 
-        let gemini_env = resolve_account_runtime_env(&db, &dir, "gemini", Some("acc-gemini-key"), None, false)
-            .await
-            .expect("gemini env");
-        assert_eq!(gemini_env.env.get("GEMINI_API_KEY").map(String::as_str), Some("gem-test-1"));
-        assert!(gemini_env.env_remove.contains(&"GOOGLE_GEMINI_BASE_URL".to_string()));
-        assert!(gemini_env.env_remove.contains(&"GEMINI_API_BASE".to_string()));
+        let gemini_env =
+            resolve_account_runtime_env(&db, &dir, "gemini", Some("acc-gemini-key"), None, false)
+                .await
+                .expect("gemini env");
+        assert_eq!(
+            gemini_env.env.get("GEMINI_API_KEY").map(String::as_str),
+            Some("gem-test-1")
+        );
+        assert!(
+            gemini_env
+                .env_remove
+                .contains(&"GOOGLE_GEMINI_BASE_URL".to_string())
+        );
+        assert!(
+            gemini_env
+                .env_remove
+                .contains(&"GEMINI_API_BASE".to_string())
+        );
 
         db.create_provider_account(&json!({
             "id": "acc-gemini-iso",
@@ -6126,12 +6724,23 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
                 .expect("gemini iso env");
         let expected_gemini_home = dir.join("profiles/gemini-iso-1");
         assert_eq!(
-            gemini_iso_env.env.get("GEMINI_CLI_HOME").map(String::as_str),
+            gemini_iso_env
+                .env
+                .get("GEMINI_CLI_HOME")
+                .map(String::as_str),
             Some(expected_gemini_home.to_string_lossy().as_ref())
         );
         assert_eq!(
-            gemini_iso_env.env.get("XDG_CONFIG_HOME").map(String::as_str),
-            Some(expected_gemini_home.join("config").to_string_lossy().as_ref())
+            gemini_iso_env
+                .env
+                .get("XDG_CONFIG_HOME")
+                .map(String::as_str),
+            Some(
+                expected_gemini_home
+                    .join("config")
+                    .to_string_lossy()
+                    .as_ref()
+            )
         );
         assert_eq!(
             gemini_iso_env.env.get("XDG_DATA_HOME").map(String::as_str),
@@ -6163,10 +6772,26 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
             resolve_account_runtime_env(&db, &dir, "claude", Some("acc-claude-iso"), None, false)
                 .await
                 .expect("claude iso env");
-        assert!(claude_iso_env.env_remove.contains(&"ANTHROPIC_API_KEY".to_string()));
-        assert!(claude_iso_env.env_remove.contains(&"ANTHROPIC_BASE_URL".to_string()));
-        assert!(claude_iso_env.env_remove.contains(&"ANTHROPIC_AUTH_TOKEN".to_string()));
-        assert!(claude_iso_env.env_remove.contains(&"CLAUDE_CODE_OAUTH_TOKEN".to_string()));
+        assert!(
+            claude_iso_env
+                .env_remove
+                .contains(&"ANTHROPIC_API_KEY".to_string())
+        );
+        assert!(
+            claude_iso_env
+                .env_remove
+                .contains(&"ANTHROPIC_BASE_URL".to_string())
+        );
+        assert!(
+            claude_iso_env
+                .env_remove
+                .contains(&"ANTHROPIC_AUTH_TOKEN".to_string())
+        );
+        assert!(
+            claude_iso_env
+                .env_remove
+                .contains(&"CLAUDE_CODE_OAUTH_TOKEN".to_string())
+        );
 
         db.create_provider_account(&json!({
             "id": "acc-codex-iso",
@@ -6181,10 +6806,26 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
             resolve_account_runtime_env(&db, &dir, "codex", Some("acc-codex-iso"), None, false)
                 .await
                 .expect("codex iso env");
-        assert!(codex_iso_env.env_remove.contains(&"OPENAI_API_KEY".to_string()));
-        assert!(codex_iso_env.env_remove.contains(&"OPENAI_BASE_URL".to_string()));
-        assert!(codex_iso_env.env_remove.contains(&"OPENAI_API_BASE".to_string()));
-        assert!(codex_iso_env.env_remove.contains(&"CODEX_API_KEY".to_string()));
+        assert!(
+            codex_iso_env
+                .env_remove
+                .contains(&"OPENAI_API_KEY".to_string())
+        );
+        assert!(
+            codex_iso_env
+                .env_remove
+                .contains(&"OPENAI_BASE_URL".to_string())
+        );
+        assert!(
+            codex_iso_env
+                .env_remove
+                .contains(&"OPENAI_API_BASE".to_string())
+        );
+        assert!(
+            codex_iso_env
+                .env_remove
+                .contains(&"CODEX_API_KEY".to_string())
+        );
 
         db.create_provider_account(&json!({
             "id": "acc-unknown-iso",
@@ -6228,15 +6869,17 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
         .expect_err("empty profileDir on isolated_dir must fail closed");
         assert_eq!(empty_dir_err.code, "account_binding_unsupported");
 
-        let missing_err = resolve_account_runtime_env(&db, &dir, "codex", Some("acc-missing-key"), None, false)
-            .await
-            .expect_err("missing vault key must fail closed");
+        let missing_err =
+            resolve_account_runtime_env(&db, &dir, "codex", Some("acc-missing-key"), None, false)
+                .await
+                .expect_err("missing vault key must fail closed");
         assert_eq!(missing_err.code, "auth_required");
         assert!(!missing_err.message.contains("sk-"));
 
-        let deleted_err = resolve_account_runtime_env(&db, &dir, "codex", Some("deleted-acc"), None, false)
-            .await
-            .expect_err("deleted account must fail closed");
+        let deleted_err =
+            resolve_account_runtime_env(&db, &dir, "codex", Some("deleted-acc"), None, false)
+                .await
+                .expect_err("deleted account must fail closed");
         assert_eq!(deleted_err.code, "account_unavailable");
 
         drop(db);
@@ -6269,7 +6912,11 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
             );
             match harness {
                 "gemini" => {
-                    assert!(inv.args.windows(2).any(|w| w == ["--approval-mode", "plan"]));
+                    assert!(
+                        inv.args
+                            .windows(2)
+                            .any(|w| w == ["--approval-mode", "plan"])
+                    );
                     assert!(inv.args.iter().any(|a| a == "--sandbox"));
                 }
                 "agy" => {
@@ -6463,8 +7110,14 @@ done
                     v["method"] == "session/cancel" && v["params"]["sessionId"] == "sub-cancel-1"
                 })
         });
-        assert!(saw_direct_cancel, "missing direct session/cancel in log:\n{logged}");
-        assert!(saw_sub_cancel, "missing subagent session/cancel in log:\n{logged}");
+        assert!(
+            saw_direct_cancel,
+            "missing direct session/cancel in log:\n{logged}"
+        );
+        assert!(
+            saw_sub_cancel,
+            "missing subagent session/cancel in log:\n{logged}"
+        );
 
         drop(db);
         fs::remove_dir_all(dir).expect("cleanup");
@@ -6487,10 +7140,7 @@ done
         let cli = dir.join("agy-probe");
         fs::write(
             &cli,
-            format!(
-                "#!/bin/sh\n: > '{}'\nexit 1\n",
-                spawned_marker.display()
-            ),
+            format!("#!/bin/sh\n: > '{}'\nexit 1\n", spawned_marker.display()),
         )
         .expect("write probe");
         fs::set_permissions(&cli, fs::Permissions::from_mode(0o755)).expect("chmod probe");
@@ -6613,7 +7263,9 @@ done
             Arc::new(Semaphore::new(2)),
         )
         .await
-        .expect_err("pre-cancelled semaphore turn with nonexistent path must return turn_cancelled");
+        .expect_err(
+            "pre-cancelled semaphore turn with nonexistent path must return turn_cancelled",
+        );
         assert_eq!(missing_sem_err.code, "turn_cancelled");
 
         drop(db);
@@ -6640,7 +7292,8 @@ done
 
         let migrations =
             PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../app/apps/server/drizzle");
-        let db = Arc::new(DeskDb::open(&data_dir.join("desk.sqlite"), Some(&migrations)).expect("db"));
+        let db =
+            Arc::new(DeskDb::open(&data_dir.join("desk.sqlite"), Some(&migrations)).expect("db"));
         let bot = db
             .create_bot(&json!({
                 "displayName": "Helper",
@@ -6696,7 +7349,9 @@ done
         .expect("resolve project bot cli");
         assert_eq!(
             project_cli.shared_instructions.as_deref(),
-            Some("[Global Instructions]\nBot global rule.\n\n[Project Instructions]\nBot project rule.")
+            Some(
+                "[Global Instructions]\nBot global rule.\n\n[Project Instructions]\nBot project rule."
+            )
         );
         assert!(
             db.get_bot_instructions_md(&bot_id)
@@ -6710,15 +7365,16 @@ done
 
     #[test]
     fn direct_bot_turn_resolves_bound_and_default_project_cwd() {
-        let root = std::env::temp_dir().join(format!("af-bot-cwd-test-{}", af_desk_db::write::new_uuid()));
+        let root =
+            std::env::temp_dir().join(format!("af-bot-cwd-test-{}", af_desk_db::write::new_uuid()));
         let data_dir = root.join("data");
         let project_a = root.join("project-a");
         let project_b = root.join("project-b");
         fs::create_dir_all(&data_dir).expect("data dir");
         fs::create_dir_all(&project_a).expect("project a");
         fs::create_dir_all(&project_b).expect("project b");
-        let migrations = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../af-desk-db/src/migrations");
+        let migrations =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../af-desk-db/src/migrations");
         let db = DeskDb::open(&data_dir.join("desk.sqlite"), Some(&migrations)).expect("db");
 
         let _proj_a = db
@@ -6797,7 +7453,10 @@ done
             crate::body_limit::BOT_ATTACHMENT_API_BODY_LIMIT_BYTES
         );
         assert_eq!(
-            crate::body_limit::resolve_api_body_limit(&http::Method::POST, "/api/sessions/s1/messages"),
+            crate::body_limit::resolve_api_body_limit(
+                &http::Method::POST,
+                "/api/sessions/s1/messages"
+            ),
             crate::body_limit::ATTACHMENT_API_BODY_LIMIT_BYTES
         );
         assert_eq!(

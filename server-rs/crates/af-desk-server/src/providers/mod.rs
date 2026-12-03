@@ -8,15 +8,16 @@ pub mod drivers;
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::path::Path;
+use std::sync::{Arc, Mutex};
 
 use af_desk_db::SessionRecord;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::agy_acp::AcpTurnPlan;
+use crate::agy_acp::{AGY_ACP_ARGS, AcpTurnPlan};
 use crate::agy_routing::RoutingToolset;
 use crate::session_runner::{
-    ToolProfile, TurnPermissionPolicy, effective_permission_policy,
+    CliUsageSnapshot, ToolProfile, TurnPermissionPolicy, effective_permission_policy,
     effective_session_tool_profile_with_autonomy, effective_tool_profile_for_policy,
     is_unattended_session, resolve_turn_permission_policy_with_effective,
 };
@@ -105,7 +106,64 @@ supported_providers! {
 pub enum ProviderError {
     #[error("지원하지 않는 프로바이더입니다: {raw}")]
     Unsupported { raw: String },
+    #[error("이어갈 세션을 찾지 못했습니다: {provider}")]
+    SessionNotFound {
+        provider: &'static str,
+        detail: String,
+    },
 }
+
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct TurnExecutionEvidence {
+    pub resume_requested: bool,
+    pub prompt_dispatched: bool,
+    pub tool_use_count: u64,
+    pub unknown_tool_or_block_count: u64,
+    pub permission_requests: u64,
+    pub output_text_bytes: u64,
+    pub usage: CliUsageSnapshot,
+}
+
+impl TurnExecutionEvidence {
+    pub fn for_turn(resume_requested: bool) -> Self {
+        Self {
+            resume_requested,
+            ..Self::default()
+        }
+    }
+
+    pub fn is_side_effect_free(&self) -> bool {
+        self.tool_use_count == 0
+            && self.unknown_tool_or_block_count == 0
+            && self.permission_requests == 0
+            && self.output_text_bytes == 0
+            && self.usage.input_tokens == 0
+            && self.usage.output_tokens == 0
+            && self.usage.cache_read_tokens == 0
+            && self.usage.cache_write_tokens == 0
+            && self.usage.reasoning_tokens == 0
+    }
+
+    pub fn absorb_usage(&mut self, snapshot: &CliUsageSnapshot) {
+        if snapshot.input_tokens > self.usage.input_tokens {
+            self.usage.input_tokens = snapshot.input_tokens;
+        }
+        if snapshot.output_tokens > self.usage.output_tokens {
+            self.usage.output_tokens = snapshot.output_tokens;
+        }
+        if snapshot.cache_read_tokens > self.usage.cache_read_tokens {
+            self.usage.cache_read_tokens = snapshot.cache_read_tokens;
+        }
+        if snapshot.cache_write_tokens > self.usage.cache_write_tokens {
+            self.usage.cache_write_tokens = snapshot.cache_write_tokens;
+        }
+        if snapshot.reasoning_tokens > self.usage.reasoning_tokens {
+            self.usage.reasoning_tokens = snapshot.reasoning_tokens;
+        }
+    }
+}
+
+pub type TurnExecutionEvidenceSink = Arc<Mutex<TurnExecutionEvidence>>;
 
 /// Static metadata describing a supported provider across setup, instructions, models, accounts, and capabilities.
 #[derive(Debug)]
@@ -477,9 +535,13 @@ impl ResolvedPermission {
 
     /// Resolves permission for a session using an effective autonomy level from the Option 1 priority chain.
     pub fn for_session_with_effective(session: &SessionRecord, effective_autonomy: &str) -> Self {
-        let tool_profile = effective_session_tool_profile_with_autonomy(session, effective_autonomy);
-        let requested_policy =
-            resolve_turn_permission_policy_with_effective(session, tool_profile, effective_autonomy);
+        let tool_profile =
+            effective_session_tool_profile_with_autonomy(session, effective_autonomy);
+        let requested_policy = resolve_turn_permission_policy_with_effective(
+            session,
+            tool_profile,
+            effective_autonomy,
+        );
         let unattended_non_full =
             is_unattended_session(session) && !effective_autonomy.eq_ignore_ascii_case("full");
         Self::from_parts(tool_profile, requested_policy, unattended_non_full)
@@ -737,8 +799,10 @@ impl SupportedProvider {
             .into_iter()
             .filter_map(|provider| {
                 let caps = provider.descriptor().capabilities;
-                caps.auto_fallback
-                    .then_some((caps.auto_fallback_priority.unwrap_or(u8::MAX), provider.id()))
+                caps.auto_fallback.then_some((
+                    caps.auto_fallback_priority.unwrap_or(u8::MAX),
+                    provider.id(),
+                ))
             })
             .collect();
         eligible.sort_by_key(|(priority, _)| *priority);
@@ -753,5 +817,31 @@ impl SupportedProvider {
                 .config_root
                 .map(|spec| (provider, spec))
         })
+    }
+
+    pub fn isolation_binding_args(self, isolation: IsolationScope) -> Vec<&'static str> {
+        match self {
+            Self::Claude => {
+                let mut args = claude::CLAUDE_SESSION_ISOLATION_ARGS.to_vec();
+                match isolation {
+                    IsolationScope::Session => {}
+                    IsolationScope::Bot => {
+                        args.extend_from_slice(claude::CLAUDE_BOT_ISOLATION_ARGS);
+                    }
+                }
+                args
+            }
+            Self::Codex => {
+                let mut args = codex::CODEX_SESSION_ISOLATION_ARGS.to_vec();
+                match isolation {
+                    IsolationScope::Session => {}
+                    IsolationScope::Bot => {
+                        args.extend_from_slice(codex::CODEX_BOT_ISOLATION_ARGS);
+                    }
+                }
+                args
+            }
+            Self::Agy => AGY_ACP_ARGS.to_vec(),
+        }
     }
 }

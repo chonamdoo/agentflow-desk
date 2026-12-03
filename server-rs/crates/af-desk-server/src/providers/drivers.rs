@@ -14,14 +14,16 @@ use tokio::sync::oneshot;
 use crate::agy_account::resolve_user_home_dir;
 use crate::agy_acp::{AcpTurnRequest, run_agy_acp_turn};
 use crate::providers::claude::{
-    ingest_claude_value, is_claude_terminal_record, parse_claude_output,
+    CLAUDE_SESSION_NOT_FOUND_SIGNATURES, ingest_claude_value, is_claude_terminal_record,
+    matches_claude_session_not_found_signature, parse_claude_output,
 };
 use crate::providers::codex::{
-    codex_object_has_assistant_message, ingest_codex_value, parse_codex_output,
+    CODEX_SESSION_NOT_FOUND_SIGNATURES, codex_object_has_assistant_message, ingest_codex_value,
+    matches_codex_session_not_found_signature, parse_codex_output,
 };
 use crate::providers::{
-    AccountEnvSpec, ApiKeyEnv, ProcessSpec, StartupTimeout, StreamDialect, SupportedProvider,
-    TurnTransport,
+    AccountEnvSpec, ApiKeyEnv, ProcessSpec, ProviderError, StartupTimeout, StreamDialect,
+    SupportedProvider, TurnExecutionEvidence, TurnExecutionEvidenceSink, TurnTransport,
 };
 use crate::routes_batch3::Batch3State;
 use crate::session_runner::{
@@ -41,6 +43,7 @@ pub(crate) const MAX_USAGE_MULTILINE_BYTES: usize = 2 * 1024 * 1024;
 
 pub(crate) trait JsonStreamIngestor: Send {
     fn observe_file_record(&mut self, files: &mut FileEvidence, val: &Value);
+    fn observe_evidence_record(&mut self, _evidence: &mut TurnExecutionEvidence, _val: &Value) {}
     fn ingest_value(&mut self, val: &Value, snapshot: &mut CliUsageSnapshot);
     fn captures_claude_terminal(&self) -> bool {
         false
@@ -69,6 +72,10 @@ impl JsonStreamIngestor for OfficialStreamIngestor {
             StreamDialect::CodexJsonl => files.codex(val),
             StreamDialect::ClaudeStreamJson => files.cli_message(val),
         }
+    }
+
+    fn observe_evidence_record(&mut self, evidence: &mut TurnExecutionEvidence, val: &Value) {
+        observe_stream_value_evidence(self.dialect, val, evidence);
     }
 
     fn ingest_value(&mut self, val: &Value, snapshot: &mut CliUsageSnapshot) {
@@ -176,12 +183,36 @@ pub(crate) async fn run_turn<F>(
 where
     F: FnMut(CliProgressSignal),
 {
+    run_turn_with_evidence(cli, transport, handles, None, on_progress).await
+}
+
+pub(crate) async fn run_turn_with_evidence<F>(
+    cli: &ProviderCli,
+    transport: &TurnTransport,
+    handles: TurnHandles<'_>,
+    evidence_sink: Option<TurnExecutionEvidenceSink>,
+    on_progress: F,
+) -> Result<ProviderCliOutput, CliTurnError>
+where
+    F: FnMut(CliProgressSignal),
+{
     match transport {
         TurnTransport::OneShotCli {
             spawn,
             dialect,
             startup_timeout,
-        } => run_one_shot(cli, spawn, *dialect, *startup_timeout, handles, on_progress).await,
+        } => {
+            run_one_shot_with_evidence(
+                cli,
+                spawn,
+                *dialect,
+                *startup_timeout,
+                handles,
+                evidence_sink,
+                on_progress,
+            )
+            .await
+        }
         TurnTransport::AcpSession { spawn, plan } => {
             run_agy_acp_turn(
                 cli.command_from_spec(spawn),
@@ -191,6 +222,7 @@ where
                     heartbeat_interval: handles.heartbeat_interval,
                     usage_sink: handles.usage_sink,
                     file_sink: handles.file_sink,
+                    evidence_sink,
                     cancel_rx: handles.cancel_rx,
                 },
                 on_progress,
@@ -215,7 +247,31 @@ pub(crate) async fn execute_managed_one_shot<F>(
     spawn: &ProcessSpec,
     startup_timeout_policy: StartupTimeout,
     handles: TurnHandles<'_>,
+    tracker: StreamingUsageTracker,
+    on_progress: F,
+) -> Result<OneShotProcessOutput, CliTurnError>
+where
+    F: FnMut(CliProgressSignal),
+{
+    execute_managed_one_shot_with_evidence(
+        cli,
+        spawn,
+        startup_timeout_policy,
+        handles,
+        tracker,
+        None,
+        on_progress,
+    )
+    .await
+}
+
+pub(crate) async fn execute_managed_one_shot_with_evidence<F>(
+    cli: &ProviderCli,
+    spawn: &ProcessSpec,
+    startup_timeout_policy: StartupTimeout,
+    handles: TurnHandles<'_>,
     mut tracker: StreamingUsageTracker,
+    evidence_sink: Option<TurnExecutionEvidenceSink>,
     on_progress: F,
 ) -> Result<OneShotProcessOutput, CliTurnError>
 where
@@ -228,6 +284,10 @@ where
             format!("Failed to start {}: {err}", cli.binary.display()),
         )
     })?;
+    if let Some(sink) = &evidence_sink {
+        let mut guard = sink.lock().unwrap_or_else(|err| err.into_inner());
+        guard.prompt_dispatched = true;
+    }
     let child_pgid = child.id();
     let reap_grace = pgid_reap_grace_duration();
     let mut pgid_guard = ProcessGroupGuard::new(child_pgid, reap_grace);
@@ -243,6 +303,7 @@ where
     tracker.set_usage_sink(Some(Arc::clone(&usage_sink)));
     tracker.file_sink = handles.file_sink.clone();
     tracker.activity_sink = handles.activity_sink.clone();
+    tracker.evidence_sink = evidence_sink;
     let collected = tokio::select! {
         biased;
         _ = wait_cancel_opt(handles.cancel_rx) => {
@@ -343,6 +404,7 @@ where
     })
 }
 
+#[cfg(test)]
 pub(crate) async fn run_one_shot<F>(
     cli: &ProviderCli,
     spawn: &ProcessSpec,
@@ -354,7 +416,36 @@ pub(crate) async fn run_one_shot<F>(
 where
     F: FnMut(CliProgressSignal),
 {
+    run_one_shot_with_evidence(
+        cli,
+        spawn,
+        dialect,
+        startup_timeout_policy,
+        handles,
+        None,
+        on_progress,
+    )
+    .await
+}
+
+pub(crate) async fn run_one_shot_with_evidence<F>(
+    cli: &ProviderCli,
+    spawn: &ProcessSpec,
+    dialect: StreamDialect,
+    startup_timeout_policy: StartupTimeout,
+    handles: TurnHandles<'_>,
+    evidence_sink: Option<TurnExecutionEvidenceSink>,
+    on_progress: F,
+) -> Result<ProviderCliOutput, CliTurnError>
+where
+    F: FnMut(CliProgressSignal),
+{
     let provider_label = handles.provider_label;
+    let resume_requested = evidence_sink.as_ref().is_some_and(|sink| {
+        sink.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .resume_requested
+    });
     let tracker = StreamingUsageTracker::new(dialect, None);
     let OneShotProcessOutput {
         status,
@@ -364,17 +455,27 @@ where
         usage: streamed_usage,
         claude_terminal,
         streamed_files,
-    } = execute_managed_one_shot(
+    } = execute_managed_one_shot_with_evidence(
         cli,
         spawn,
         startup_timeout_policy,
         handles,
         tracker,
+        evidence_sink.clone(),
         on_progress,
     )
     .await?;
 
     let usage = streamed_usage.or_else(|| extract_usage_for_dialect(dialect, &stdout));
+    if let Some(sink) = &evidence_sink {
+        let mut guard = sink.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(snapshot) = usage.as_ref() {
+            guard.absorb_usage(snapshot);
+        }
+        if truncated {
+            guard.unknown_tool_or_block_count = guard.unknown_tool_or_block_count.saturating_add(1);
+        }
+    }
     match dialect {
         StreamDialect::ClaudeStreamJson => {
             if status.success()
@@ -401,11 +502,16 @@ where
                 return Err(err);
             }
             let safe_result = claude_terminal.map(|v| v.to_string()).unwrap_or_default();
-            let mut err = classify_cli_turn_error(
-                provider_label,
+            let stderr_text = String::from_utf8_lossy(&stderr_bytes);
+            let base =
+                classify_cli_turn_error(provider_label, &safe_result, &stderr_text, status.code());
+            let mut err = classify_one_shot_session_not_found(
+                SupportedProvider::Claude,
+                base,
                 &safe_result,
-                &String::from_utf8_lossy(&stderr_bytes),
-                status.code(),
+                &stderr_text,
+                resume_requested,
+                CLAUDE_SESSION_NOT_FOUND_SIGNATURES,
             );
             err.usage = usage.map(Box::new);
             Err(err)
@@ -423,14 +529,239 @@ where
                     routing_call: None,
                 });
             }
-            let mut err = classify_cli_turn_error(
-                provider_label,
+            let stderr_text = String::from_utf8_lossy(&stderr_bytes);
+            let base =
+                classify_cli_turn_error(provider_label, &stdout, &stderr_text, status.code());
+            let mut err = classify_one_shot_session_not_found(
+                SupportedProvider::Codex,
+                base,
                 &stdout,
-                &String::from_utf8_lossy(&stderr_bytes),
-                status.code(),
+                &stderr_text,
+                resume_requested,
+                CODEX_SESSION_NOT_FOUND_SIGNATURES,
             );
             err.usage = usage.map(Box::new);
             Err(err)
+        }
+    }
+}
+
+pub fn classify_one_shot_session_not_found_code(
+    provider: SupportedProvider,
+    base_code: &'static str,
+    stdout: &str,
+    stderr: &str,
+    resume_requested: bool,
+    signatures: &[&str],
+) -> Option<ProviderError> {
+    if !resume_requested || !matches!(base_code, "cli_error" | "cli_exit_nonzero") {
+        return None;
+    }
+    let matched = match provider {
+        SupportedProvider::Claude => {
+            matches_claude_session_not_found_signature(stdout, stderr, signatures)
+        }
+        SupportedProvider::Codex => {
+            matches_codex_session_not_found_signature(stdout, stderr, signatures)
+        }
+        SupportedProvider::Agy => false,
+    };
+    matched.then(|| ProviderError::SessionNotFound {
+        provider: provider.id(),
+        detail: "matched provider session-not-found signature".to_string(),
+    })
+}
+
+pub(crate) fn classify_one_shot_session_not_found(
+    provider: SupportedProvider,
+    base_error: CliTurnError,
+    stdout: &str,
+    stderr: &str,
+    resume_requested: bool,
+    signatures: &[&str],
+) -> CliTurnError {
+    if let Some(provider_err) = classify_one_shot_session_not_found_code(
+        provider,
+        base_error.code,
+        stdout,
+        stderr,
+        resume_requested,
+        signatures,
+    ) {
+        let mut next = CliTurnError::new("session_not_found", provider_err.to_string());
+        next.usage = base_error.usage;
+        return next;
+    }
+    base_error
+}
+
+pub fn observe_stream_value_evidence(
+    dialect: StreamDialect,
+    val: &Value,
+    evidence: &mut TurnExecutionEvidence,
+) {
+    match dialect {
+        StreamDialect::ClaudeStreamJson => observe_claude_value_evidence(val, evidence),
+        StreamDialect::CodexJsonl => observe_codex_value_evidence(val, evidence),
+    }
+}
+
+fn observe_claude_content_blocks(blocks: &[Value], evidence: &mut TurnExecutionEvidence) {
+    for block in blocks {
+        let Some(obj) = block.as_object() else {
+            evidence.unknown_tool_or_block_count =
+                evidence.unknown_tool_or_block_count.saturating_add(1);
+            continue;
+        };
+        match obj.get("type").and_then(Value::as_str) {
+            Some("text") => {
+                if let Some(text) = obj.get("text").and_then(Value::as_str) {
+                    evidence.output_text_bytes =
+                        evidence.output_text_bytes.saturating_add(text.len() as u64);
+                }
+            }
+            Some("thinking") => {
+                if let Some(text) = obj
+                    .get("thinking")
+                    .or_else(|| obj.get("text"))
+                    .and_then(Value::as_str)
+                {
+                    evidence.output_text_bytes =
+                        evidence.output_text_bytes.saturating_add(text.len() as u64);
+                }
+            }
+            Some(
+                "tool_use" | "server_tool_use" | "mcp_tool_use" | "tool_result" | "mcp_tool_result",
+            ) => {
+                evidence.tool_use_count = evidence.tool_use_count.saturating_add(1);
+            }
+            Some(_) | None => {
+                evidence.unknown_tool_or_block_count =
+                    evidence.unknown_tool_or_block_count.saturating_add(1);
+            }
+        }
+    }
+}
+
+fn observe_claude_value_evidence(val: &Value, evidence: &mut TurnExecutionEvidence) {
+    if let Some(items) = val.as_array() {
+        for item in items {
+            observe_claude_value_evidence(item, evidence);
+        }
+        return;
+    }
+    let Some(obj) = val.as_object() else {
+        return;
+    };
+    if let Some(blocks) = obj
+        .get("message")
+        .and_then(|m| m.get("content"))
+        .and_then(Value::as_array)
+    {
+        observe_claude_content_blocks(blocks, evidence);
+    }
+    if matches!(
+        obj.get("type").and_then(Value::as_str),
+        Some("assistant" | "user")
+    ) && let Some(blocks) = obj.get("content").and_then(Value::as_array)
+    {
+        observe_claude_content_blocks(blocks, evidence);
+    }
+    match obj.get("type").and_then(Value::as_str) {
+        Some("content_block_start") => {
+            if let Some(cb) = obj.get("content_block") {
+                observe_claude_content_blocks(std::slice::from_ref(cb), evidence);
+            }
+        }
+        Some("content_block_delta") => {
+            if let Some(delta) = obj.get("delta").and_then(Value::as_object) {
+                match delta.get("type").and_then(Value::as_str) {
+                    Some("text_delta") => {
+                        if let Some(text) = delta.get("text").and_then(Value::as_str) {
+                            evidence.output_text_bytes =
+                                evidence.output_text_bytes.saturating_add(text.len() as u64);
+                        }
+                    }
+                    Some("thinking_delta") => {
+                        if let Some(text) = delta.get("thinking").and_then(Value::as_str) {
+                            evidence.output_text_bytes =
+                                evidence.output_text_bytes.saturating_add(text.len() as u64);
+                        }
+                    }
+                    Some("input_json_delta") => {
+                        evidence.tool_use_count = evidence.tool_use_count.saturating_add(1);
+                    }
+                    Some(_) | None => {
+                        evidence.unknown_tool_or_block_count =
+                            evidence.unknown_tool_or_block_count.saturating_add(1);
+                    }
+                }
+            }
+        }
+        Some("result") if !json_object_has_error_signal(val) => {
+            for key in ["result", "response", "text"] {
+                if let Some(text) = obj.get(key).and_then(Value::as_str)
+                    && !text.is_empty()
+                {
+                    evidence.output_text_bytes =
+                        evidence.output_text_bytes.saturating_add(text.len() as u64);
+                    break;
+                }
+            }
+        }
+        Some(_) | None => {}
+    }
+}
+
+fn observe_codex_value_evidence(val: &Value, evidence: &mut TurnExecutionEvidence) {
+    if let Some(items) = val.as_array() {
+        for item in items {
+            observe_codex_value_evidence(item, evidence);
+        }
+        return;
+    }
+    let Some(obj) = val.as_object() else {
+        return;
+    };
+    if let Some(item) = obj.get("item") {
+        if item.is_object() {
+            match item.get("type").and_then(Value::as_str) {
+                Some("agent_message" | "assistant_message" | "reasoning") => {
+                    if let Some(txt) = extract_codex_item_text(item) {
+                        evidence.output_text_bytes =
+                            evidence.output_text_bytes.saturating_add(txt.len() as u64);
+                    }
+                }
+                Some(
+                    "command_execution" | "file_change" | "web_search" | "mcp_tool_call"
+                    | "tool_call" | "function_call" | "custom_tool_call",
+                ) => {
+                    evidence.tool_use_count = evidence.tool_use_count.saturating_add(1);
+                }
+                Some(_) | None => {
+                    evidence.unknown_tool_or_block_count =
+                        evidence.unknown_tool_or_block_count.saturating_add(1);
+                }
+            }
+        } else {
+            evidence.unknown_tool_or_block_count =
+                evidence.unknown_tool_or_block_count.saturating_add(1);
+        }
+    }
+    if !json_object_has_error_signal(val) {
+        if let Some(txt) = obj.get("last_agent_message").and_then(Value::as_str) {
+            evidence.output_text_bytes =
+                evidence.output_text_bytes.saturating_add(txt.len() as u64);
+        } else if let Some(txt) = obj
+            .get("msg")
+            .and_then(|m| m.get("last_agent_message"))
+            .and_then(Value::as_str)
+        {
+            evidence.output_text_bytes =
+                evidence.output_text_bytes.saturating_add(txt.len() as u64);
+        } else if let Some(txt) = obj.get("result").and_then(Value::as_str) {
+            evidence.output_text_bytes =
+                evidence.output_text_bytes.saturating_add(txt.len() as u64);
         }
     }
 }
@@ -981,6 +1312,7 @@ pub(crate) struct StreamingUsageTracker {
     sink: Option<UsageSnapshotSink>,
     pub(crate) file_sink: Option<FileEvidenceSink>,
     pub(crate) activity_sink: Option<ActivityLabelSink>,
+    pub(crate) evidence_sink: Option<TurnExecutionEvidenceSink>,
     last_activity_label: Option<String>,
     activity_dirty: bool,
 }
@@ -1004,6 +1336,7 @@ impl StreamingUsageTracker {
             sink,
             file_sink: None,
             activity_sink: None,
+            evidence_sink: None,
             last_activity_label: None,
             activity_dirty: false,
         }
@@ -1132,8 +1465,10 @@ impl StreamingUsageTracker {
 
     fn ingest_complete_json(&mut self, value: Value) {
         self.observe_file_record(&value);
+        self.observe_evidence_record(&value);
         self.observe_activity_record(&value);
         self.ingest_parsed_json(&value);
+        self.sync_evidence_usage();
         if self.ingestor.captures_claude_terminal() {
             let terminal = match value {
                 Value::Array(items) => items.into_iter().rev().find(is_claude_terminal_record),
@@ -1168,9 +1503,28 @@ impl StreamingUsageTracker {
         }
     }
 
+    fn observe_evidence_record(&mut self, value: &Value) {
+        if let Some(sink) = &self.evidence_sink {
+            let mut evidence = sink.lock().unwrap_or_else(|err| err.into_inner());
+            self.ingestor.observe_evidence_record(&mut evidence, value);
+        }
+    }
+
+    fn sync_evidence_usage(&self) {
+        if let Some(sink) = &self.evidence_sink {
+            let mut evidence = sink.lock().unwrap_or_else(|err| err.into_inner());
+            evidence.absorb_usage(&self.snapshot);
+        }
+    }
+
     pub(crate) fn mark_file_stream_truncated(&self) {
         if let Some(sink) = &self.file_sink {
             sink.lock().expect("file evidence").mark_truncated();
+        }
+        if let Some(sink) = &self.evidence_sink {
+            let mut evidence = sink.lock().unwrap_or_else(|err| err.into_inner());
+            evidence.unknown_tool_or_block_count =
+                evidence.unknown_tool_or_block_count.saturating_add(1);
         }
     }
 
@@ -1894,4 +2248,32 @@ pub(crate) fn extract_live_tool_activity_label(value: &Value) -> Option<String> 
         }
     }
     None
+}
+
+#[cfg(test)]
+mod evidence_tests {
+    use super::*;
+
+    #[test]
+    fn streaming_tracker_records_evidence_independent_of_activity_sink() {
+        let sink: TurnExecutionEvidenceSink =
+            Arc::new(std::sync::Mutex::new(TurnExecutionEvidence::for_turn(true)));
+        let mut tracker = StreamingUsageTracker::new(StreamDialect::ClaudeStreamJson, None);
+        tracker.evidence_sink = Some(Arc::clone(&sink));
+        assert!(tracker.activity_sink.is_none());
+
+        let line = concat!(
+            r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"t1","name":"mcp__custom_unknown","input":{}}]}}"#,
+            "\n",
+            r#"{"type":"result","is_error":true,"usage":{"input_tokens":0,"output_tokens":0,"cache_read_input_tokens":42}}"#,
+            "\n"
+        );
+        tracker.feed_bytes(line.as_bytes());
+        tracker.flush_remaining();
+
+        let ev = sink.lock().expect("evidence lock").clone();
+        assert_eq!(ev.tool_use_count, 1);
+        assert_eq!(ev.usage.cache_read_tokens, 42);
+        assert!(!ev.is_side_effect_free());
+    }
 }

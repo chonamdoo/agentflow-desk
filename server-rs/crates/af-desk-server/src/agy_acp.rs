@@ -14,8 +14,10 @@ use crate::agy_routing::{
     DecisionGate, ROUTING_SERVER_NAME, RoutingCall, RoutingMcpServer, RoutingToolset,
     is_any_routing_tool_call,
 };
-use crate::providers::SupportedProvider;
 use crate::providers::drivers::{ProcessGroupGuard, reap_child_process_group};
+use crate::providers::{
+    ProviderError, SupportedProvider, TurnExecutionEvidence, TurnExecutionEvidenceSink,
+};
 use crate::session_runner::{
     CliInvocation, CliProgressSignal, CliTurnError, CliUsageSnapshot, FileEvidenceSink,
     MAX_CLI_STDERR_BYTES, MAX_CLI_STDOUT_BYTES, MIN_PROGRESS_HEARTBEAT_INTERVAL, ParsedCliOutput,
@@ -102,6 +104,7 @@ pub struct AcpTurnPlan {
     pub prompt: String,
     pub fallback_prompt: Option<String>,
     pub resume_session_id: Option<String>,
+    pub surface_session_not_found: bool,
     pub model: Option<String>,
     pub effort: Option<String>,
     pub tool_profile: ToolProfile,
@@ -147,6 +150,7 @@ pub(crate) struct AcpTurnRequest<'a> {
     pub(crate) heartbeat_interval: Duration,
     pub(crate) usage_sink: Option<UsageSnapshotSink>,
     pub(crate) file_sink: Option<FileEvidenceSink>,
+    pub(crate) evidence_sink: Option<TurnExecutionEvidenceSink>,
     pub(crate) cancel_rx: Option<tokio::sync::oneshot::Receiver<()>>,
 }
 
@@ -156,6 +160,9 @@ enum AcpFailure {
         code: i64,
         message: String,
         data: Option<Value>,
+    },
+    SessionNotFound {
+        detail: String,
     },
     Exited,
     Protocol(String),
@@ -193,6 +200,7 @@ impl AcpFailure {
                     .collect::<Vec<_>>()
                     .join(" ")
             }
+            Self::SessionNotFound { detail } => detail.clone(),
             Self::Exited => {
                 let tail = tail_chars(stderr.trim(), MAX_ACP_ERROR_CHARS);
                 if tail.is_empty() {
@@ -1056,6 +1064,7 @@ struct TurnState<F> {
     cancelling: bool,
     capabilities: AgentCapabilities,
     capture_updates: bool,
+    prompt_dispatched: bool,
     text_bytes: Vec<u8>,
     text_tail: String,
     text_truncated: bool,
@@ -1063,6 +1072,7 @@ struct TurnState<F> {
     diagnostics: Vec<String>,
     tool_events: Vec<Value>,
     file_sink: Option<FileEvidenceSink>,
+    evidence_sink: Option<TurnExecutionEvidenceSink>,
     seen_tool_calls: HashSet<String>,
     usage: CliUsageSnapshot,
     sink: UsageSnapshotSink,
@@ -1093,6 +1103,7 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
             cancelling: false,
             capabilities: AgentCapabilities::default(),
             capture_updates: false,
+            prompt_dispatched: false,
             text_bytes: Vec::new(),
             text_tail: String::new(),
             text_truncated: false,
@@ -1100,6 +1111,7 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
             diagnostics: Vec::new(),
             tool_events: Vec::new(),
             file_sink: None,
+            evidence_sink: None,
             seen_tool_calls: HashSet::new(),
             usage: CliUsageSnapshot::default(),
             sink,
@@ -1215,9 +1227,82 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
             && is_any_routing_tool_call(tool_call, &routing.lookup_tools)
     }
 
+    fn record_evidence(&self, f: impl FnOnce(&mut TurnExecutionEvidence)) {
+        if let Some(sink) = &self.evidence_sink {
+            let mut guard = sink.lock().unwrap_or_else(|err| err.into_inner());
+            f(&mut guard);
+        }
+    }
+
+    fn observe_acp_message_chunk_evidence(&self, update: &Value) {
+        let content = update.get("content").unwrap_or(&Value::Null);
+        let blocks: Vec<&Value> = match content {
+            Value::Array(items) => items.iter().collect(),
+            other => vec![other],
+        };
+        let mut text_bytes = 0u64;
+        let mut unknown_blocks = 0u64;
+        for block in blocks {
+            match block.get("type").and_then(Value::as_str) {
+                Some("text") => {
+                    if let Some(text) = block.get("text").and_then(Value::as_str) {
+                        text_bytes = text_bytes.saturating_add(text.len() as u64);
+                    }
+                }
+                Some("thinking") => {
+                    if let Some(text) = block
+                        .get("thinking")
+                        .or_else(|| block.get("text"))
+                        .and_then(Value::as_str)
+                    {
+                        text_bytes = text_bytes.saturating_add(text.len() as u64);
+                    }
+                }
+                _ => {
+                    unknown_blocks = unknown_blocks.saturating_add(1);
+                }
+            }
+        }
+        if text_bytes > 0 || unknown_blocks > 0 {
+            self.record_evidence(|ev| {
+                ev.output_text_bytes = ev.output_text_bytes.saturating_add(text_bytes);
+                ev.unknown_tool_or_block_count = ev
+                    .unknown_tool_or_block_count
+                    .saturating_add(unknown_blocks);
+            });
+        }
+    }
+
+    fn observe_acp_usage_tokens_from_update(&self, update: &Value) {
+        let container = update
+            .get("usage")
+            .or_else(|| update.get("tokens"))
+            .filter(|v| v.is_object())
+            .unwrap_or(update);
+        let candidate = CliUsageSnapshot {
+            input_tokens: json_i64_field(container, "inputTokens")
+                .max(json_i64_field(container, "input_tokens")),
+            output_tokens: json_i64_field(container, "outputTokens")
+                .max(json_i64_field(container, "output_tokens")),
+            cache_read_tokens: json_i64_field(container, "cachedReadTokens")
+                .max(json_i64_field(container, "cache_read_tokens")),
+            cache_write_tokens: json_i64_field(container, "cachedWriteTokens")
+                .max(json_i64_field(container, "cache_write_tokens")),
+            reasoning_tokens: json_i64_field(container, "thoughtTokens")
+                .max(json_i64_field(container, "reasoning_tokens")),
+            ..CliUsageSnapshot::default()
+        };
+        if candidate.has_tokens() {
+            self.record_evidence(|ev| ev.absorb_usage(&candidate));
+        }
+    }
+
     fn answer_request(&self, request_id: &Value, method: &str, params: &Value) -> String {
         let reply = match method {
             "session/request_permission" => {
+                self.record_evidence(|ev| {
+                    ev.permission_requests = ev.permission_requests.saturating_add(1);
+                });
                 let tool_call = params.get("toolCall").unwrap_or(&Value::Null);
                 let outcome = if self.cancelling {
                     json!({ "outcome": "cancelled" })
@@ -1263,13 +1348,28 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
             Some("current_mode_update" | "config_option_update") => {
                 self.sync_setup(update);
             }
-            Some("agent_message_chunk") if self.capture_updates => {
-                self.absorb_message_chunk(update)
+            Some("agent_message_chunk") => {
+                if self.capture_updates || self.prompt_dispatched {
+                    self.observe_acp_message_chunk_evidence(update);
+                }
+                if self.capture_updates {
+                    self.absorb_message_chunk(update);
+                }
             }
-            Some("tool_call" | "tool_call_update") if self.capture_updates => {
-                self.absorb_tool_call(update);
+            Some("tool_call" | "tool_call_update") => {
+                self.record_evidence(|ev| {
+                    ev.tool_use_count = ev.tool_use_count.saturating_add(1);
+                });
+                if self.capture_updates {
+                    self.absorb_tool_call(update);
+                }
             }
-            Some("usage_update") if self.capture_updates => self.absorb_usage_update(update),
+            Some("usage_update") => {
+                self.observe_acp_usage_tokens_from_update(update);
+                if self.capture_updates {
+                    self.absorb_usage_update(update);
+                }
+            }
             _ => {}
         }
     }
@@ -1385,6 +1485,7 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
         self.usage.cache_write_tokens = json_i64_field(usage, "cachedWriteTokens");
         self.usage.acp_session_id = self.session_id.clone();
         self.usage.acp_is_resumed = self.resumed_session;
+        self.record_evidence(|ev| ev.absorb_usage(&self.usage));
         self.publish_usage();
     }
 
@@ -1704,11 +1805,24 @@ impl<W: AsyncWrite + Unpin, R: AsyncRead + Unpin> AcpConnection<W, R> {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SessionOpenMode {
+    New,
+    Resumed,
+    FellBackToNew,
+}
+
 struct OpenedSession {
     session_id: String,
-    resumed: bool,
+    mode: SessionOpenMode,
     setup: Value,
     prompt: String,
+}
+
+impl OpenedSession {
+    const fn is_resumed(&self) -> bool {
+        matches!(self.mode, SessionOpenMode::Resumed)
+    }
 }
 
 fn verify_protocol_version(init: &Value) -> Result<(), AcpFailure> {
@@ -1774,54 +1888,69 @@ where
     R: AsyncRead + Unpin,
     F: FnMut(CliProgressSignal),
 {
-    if let Some(resume_id) = plan.resume_session_id.as_deref()
-        && (caps.can_resume || caps.can_load)
-    {
-        let params = with_session_fields(
-            json!({ "sessionId": resume_id, "cwd": cwd }),
-            session_fields,
-        );
-        state.session_id = Some(resume_id.to_string());
-        match resume_session(conn, state, params, caps).await {
-            Ok(setup) => {
-                let session_id = setup
-                    .get("sessionId")
-                    .and_then(Value::as_str)
-                    .filter(|id| !id.is_empty())
-                    .unwrap_or(resume_id)
-                    .to_string();
-                state.session_id = Some(session_id.clone());
-                return Ok(OpenedSession {
-                    session_id,
-                    resumed: true,
-                    setup,
-                    prompt: plan.prompt.clone(),
-                });
-            }
-            Err(failure) if failure.is_rpc() => {
-                let has_data = matches!(&failure, AcpFailure::Rpc { data: Some(_), .. });
-                if has_data || !failure.is_method_not_found() {
-                    let detail = failure.describe("");
-                    if !detail.is_empty() {
+    let mut fell_back_from_resume = false;
+    if let Some(resume_id) = plan.resume_session_id.as_deref() {
+        if caps.can_resume || caps.can_load {
+            let params = with_session_fields(
+                json!({ "sessionId": resume_id, "cwd": cwd }),
+                session_fields,
+            );
+            state.session_id = Some(resume_id.to_string());
+            match resume_session(conn, state, params, caps).await {
+                Ok(setup) => {
+                    let session_id = setup
+                        .get("sessionId")
+                        .and_then(Value::as_str)
+                        .filter(|id| !id.is_empty())
+                        .unwrap_or(resume_id)
+                        .to_string();
+                    state.session_id = Some(session_id.clone());
+                    return Ok(OpenedSession {
+                        session_id,
+                        mode: SessionOpenMode::Resumed,
+                        setup,
+                        prompt: plan.prompt.clone(),
+                    });
+                }
+                Err(failure) if failure.is_rpc() => {
+                    state.session_id = None;
+                    state.active_mode = None;
+                    state.active_model = None;
+                    state.active_config_model = None;
+                    state.active_thought_level = None;
+                    let raw_detail = failure.describe("");
+                    if plan.surface_session_not_found {
+                        if classify_acp_error_text(&raw_detail).code == "cli_failed" {
+                            let sanitized_detail = raw_detail.replace(resume_id, "[session]");
+                            return Err(AcpFailure::SessionNotFound {
+                                detail: sanitized_detail,
+                            });
+                        }
+                        return Err(failure);
+                    }
+                    let has_data = matches!(&failure, AcpFailure::Rpc { data: Some(_), .. });
+                    if (has_data || !failure.is_method_not_found()) && !raw_detail.is_empty() {
                         state.record_diagnostic(format!(
-                            "AGY 세션 재개 실패로 새 세션으로 전환합니다: {detail}"
+                            "AGY 세션 재개 실패로 새 세션으로 전환합니다: {raw_detail}"
                         ));
                     }
+                    fell_back_from_resume = true;
                 }
-                state.session_id = None;
-                state.active_mode = None;
-                state.active_model = None;
-                state.active_config_model = None;
-                state.active_thought_level = None;
+                Err(err) => {
+                    state.session_id = None;
+                    state.active_mode = None;
+                    state.active_model = None;
+                    state.active_config_model = None;
+                    state.active_thought_level = None;
+                    return Err(err);
+                }
             }
-            Err(err) => {
-                state.session_id = None;
-                state.active_mode = None;
-                state.active_model = None;
-                state.active_config_model = None;
-                state.active_thought_level = None;
-                return Err(err);
-            }
+        } else if plan.surface_session_not_found {
+            return Err(AcpFailure::SessionNotFound {
+                detail: "agent does not support session resume or load".to_string(),
+            });
+        } else {
+            fell_back_from_resume = true;
         }
     }
     let setup = conn
@@ -1843,7 +1972,11 @@ where
     };
     Ok(OpenedSession {
         session_id,
-        resumed: false,
+        mode: if fell_back_from_resume {
+            SessionOpenMode::FellBackToNew
+        } else {
+            SessionOpenMode::New
+        },
         setup,
         prompt,
     })
@@ -2190,7 +2323,7 @@ where
     };
     let opened = open_session(conn, state, plan, cwd, caps, &session_fields).await?;
     state.session_id = Some(opened.session_id.clone());
-    state.resumed_session = opened.resumed;
+    state.resumed_session = opened.is_resumed();
     state.sync_setup(&opened.setup);
     conn.drain_buffered_notifications(state).await?;
     apply_model_selection(conn, state, &opened, plan).await?;
@@ -2209,6 +2342,8 @@ where
     });
     let result = match conn.send_request("session/prompt", prompt_params).await {
         Ok(prompt_id) => {
+            state.prompt_dispatched = true;
+            state.record_evidence(|ev| ev.prompt_dispatched = true);
             if let Some(routing) = &state.routing {
                 routing.gate.open();
             }
@@ -2347,6 +2482,7 @@ where
     );
     state.permission_policy = request.plan.permission_policy;
     state.file_sink = request.file_sink;
+    state.evidence_sink = request.evidence_sink;
     state.routing = routing_server.as_ref().map(RoutingAttachment::new);
     let mut conn = AcpConnection::new(stdin, stdout, request.heartbeat_interval);
     let cwd = absolute_cwd(request.cwd).display().to_string();
@@ -2390,6 +2526,19 @@ where
             output.routing_call = routing_call.map(Box::new);
             Ok(output)
         }
+        Err(TurnInterrupt::Failure(AcpFailure::SessionNotFound { detail })) => {
+            settle_child(&mut child, child_pgid, reap_grace).await;
+            pgid_guard.disarm();
+            let _ = collect_stderr(stderr_task).await;
+            let provider_err = ProviderError::SessionNotFound {
+                provider: ACP_PROVIDER,
+                detail,
+            };
+            Err(state.attach_usage(CliTurnError::new(
+                "session_not_found",
+                provider_err.to_string(),
+            )))
+        }
         Err(TurnInterrupt::Failure(failure)) => {
             settle_child(&mut child, child_pgid, reap_grace).await;
             pgid_guard.disarm();
@@ -2421,6 +2570,7 @@ mod tests {
             prompt: "hello".to_string(),
             fallback_prompt: None,
             resume_session_id: None,
+            surface_session_not_found: false,
             model: None,
             effort: None,
             tool_profile: profile,
@@ -3037,6 +3187,7 @@ mod tests {
                     .to_string(),
             ),
             resume_session_id: Some("old-1".to_string()),
+            surface_session_not_found: false,
             model: Some("gemini-4-neon-high".to_string()),
             effort: None,
             tool_profile: ToolProfile::ReadOnlyExplorer,
@@ -3803,6 +3954,7 @@ done
                 heartbeat_interval: Duration::from_secs(5),
                 usage_sink: None,
                 file_sink: None,
+                evidence_sink: None,
                 cancel_rx: Some(cancel_rx),
             },
             |_| {},
@@ -5349,6 +5501,7 @@ done
                 heartbeat_interval: Duration::from_secs(5),
                 usage_sink: None,
                 file_sink: None,
+                evidence_sink: None,
                 cancel_rx: None,
             },
             |_| {},

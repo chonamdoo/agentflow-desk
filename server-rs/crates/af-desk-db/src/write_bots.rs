@@ -25,7 +25,7 @@ use crate::read_bots::{
 use crate::settings::{is_known_provider_id, is_provider_disabled, normalize_provider_id};
 use crate::skill_release::{SkillReleaseBinding, lookup_reserved_host_tool};
 use crate::tool_schema::{builtin_tool_input_schema, validate_args};
-use crate::types::BotMessagePhase;
+use crate::types::{BotConversationResumeLease, BotMessagePhase, BotResumeRotation};
 use crate::write::{append_event_on_conn, new_uuid, now_millis, sha256_lower_hex, with_write_tx};
 
 pub const GENESIS_EVENT_SHA256: &str =
@@ -3530,6 +3530,138 @@ impl DeskDb {
                     }),
                 )?;
                 Ok(())
+            })
+        })
+    }
+
+    pub fn consume_bot_conversation_resume_token(
+        &self,
+        bot_id: &str,
+        conversation_id: &str,
+    ) -> Result<BotConversationResumeLease, DbError> {
+        let bid = bot_id.trim();
+        let conv_id = conversation_id.trim();
+        if bid.is_empty() || conv_id.is_empty() {
+            return Err(DbError::InvalidInput {
+                code: "invalid_conversation_id",
+                message: "botId and conversationId are required".to_string(),
+            });
+        }
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                ensure_not_estopped_on_conn(tx)?;
+                let purging: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM history_purge WHERE kind = 'bot_conversation' AND owner_id = ?1)",
+                    [conv_id],
+                    |r| r.get(0),
+                )?;
+                if purging {
+                    return Err(DbError::NotFound {
+                        code: "conversation_not_found",
+                        message: format!("Conversation {conv_id} is queued for purge"),
+                    });
+                }
+                let stored: Option<(Option<String>, Option<String>)> = tx
+                    .query_row(
+                        "SELECT resume_token, resume_binding_hash
+                         FROM bot_conversations
+                         WHERE bot_id = ?1 AND conversation_id = ?2
+                         LIMIT 1",
+                        params![bid, conv_id],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
+                    )
+                    .optional()?;
+                let Some((raw_token, raw_hash)) = stored else {
+                    return Err(DbError::NotFound {
+                        code: "conversation_not_found",
+                        message: format!("Conversation {conv_id} not found"),
+                    });
+                };
+                let next_epoch: i64 = tx.query_row(
+                    "UPDATE bot_conversations
+                     SET resume_token = NULL,
+                         resume_binding_hash = NULL,
+                         resume_epoch = resume_epoch + 1
+                     WHERE bot_id = ?1 AND conversation_id = ?2
+                     RETURNING resume_epoch",
+                    params![bid, conv_id],
+                    |row| row.get(0),
+                )?;
+                Ok(BotConversationResumeLease {
+                    resume_token: raw_token
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty()),
+                    resume_binding_hash: raw_hash
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty()),
+                    resume_epoch: next_epoch,
+                })
+            })
+        })
+    }
+
+    pub fn complete_bot_chat_message_and_rotate_resume(
+        &self,
+        message_id: &str,
+        content: &str,
+        tool_events: &[Value],
+        rotation: Option<BotResumeRotation<'_>>,
+    ) -> Result<bool, DbError> {
+        let tool_events_json = (!tool_events.is_empty())
+            .then(|| serde_json::to_string(tool_events))
+            .transpose()?;
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                ensure_not_estopped_on_conn(tx)?;
+                let (bot_id, conversation_id, content_revision, saved_phase) =
+                    update_bot_chat_message_on_conn(
+                        tx,
+                        message_id,
+                        content,
+                        BotMessagePhase::Done,
+                        None,
+                        tool_events_json.as_deref(),
+                    )?;
+                let mut rotated = false;
+                if let Some(rot) = rotation
+                    && rot.conversation_id == conversation_id
+                {
+                    let token = rot.resume_token.trim();
+                    let binding_hash = rot.resume_binding_hash.trim();
+                    if !token.is_empty() && !binding_hash.is_empty() {
+                        let changed = tx.execute(
+                            "UPDATE bot_conversations
+                             SET resume_token = ?3,
+                                 resume_binding_hash = ?4
+                             WHERE bot_id = ?1
+                               AND conversation_id = ?2
+                               AND resume_epoch = ?5",
+                            params![
+                                bot_id,
+                                conversation_id,
+                                token,
+                                binding_hash,
+                                rot.expected_epoch
+                            ],
+                        )?;
+                        rotated = changed > 0;
+                    }
+                }
+                append_event_on_conn(
+                    tx,
+                    None,
+                    "bot.chat.message",
+                    &json!({
+                        "botId": bot_id,
+                        "conversationId": conversation_id,
+                        "messageId": message_id,
+                        "phase": saved_phase.as_str(),
+                        "isFinal": saved_phase.is_final(),
+                        "contentRevision": content_revision,
+                        "toolEvents": tool_events,
+                    }),
+                )?;
+                Ok(rotated)
             })
         })
     }

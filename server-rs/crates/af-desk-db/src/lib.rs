@@ -35,11 +35,6 @@ pub use migrate::{DbError, DeskDb};
 pub use models::*;
 pub use projection::ProjectionReader;
 pub use read::DEFAULT_USAGE_PRICES_AS_OF;
-pub use types::BotMessagePhase;
-pub use write::CreateQaRequestOutcome;
-pub use write_usage::{
-    RecordRateLimitWindowInput, RecordTurnUsageInput, SessionUsageAttribution,
-};
 pub use rusqlite;
 pub use settings::{
     KNOWN_PROVIDER_IDS, SELF_IMPROVEMENT_PROPOSAL_MODE_DRAFT_ONLY, SelfImprovementSettingsData,
@@ -48,9 +43,12 @@ pub use settings::{
     read_self_improvement_settings, read_settings_json, resolve_enabled_provider,
     resolve_session_body_with_enabled_provider,
 };
+pub use types::{BotConversationResumeLease, BotMessagePhase, BotResumeRotation};
 pub use validation::{
     MAX_CONCURRENT_JOBS_CAP, MAX_PAGE_LIMIT, bound_max_concurrent_jobs, build_utf8_safe_snippet,
     clamp_page_limit, truncate_preview_ellipsis, truncate_utf8_bytes, truncate_utf8_chars,
     validate_calendar_date, validate_clock_time, validate_schedule_payload_dates,
     validate_strict_datetime,
 };
+pub use write::CreateQaRequestOutcome;
+pub use write_usage::{RecordRateLimitWindowInput, RecordTurnUsageInput, SessionUsageAttribution};

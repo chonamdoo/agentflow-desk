@@ -62,3 +62,42 @@ impl FromStr for BotMessagePhase {
         Self::parse(s).ok_or(())
     }
 }
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct BotConversationResumeLease {
+    pub resume_token: Option<String>,
+    pub resume_binding_hash: Option<String>,
+    pub resume_epoch: i64,
+}
+
+impl fmt::Debug for BotConversationResumeLease {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BotConversationResumeLease")
+            .field("has_token", &self.resume_token.is_some())
+            .field("has_binding_hash", &self.resume_binding_hash.is_some())
+            .field("resume_epoch", &self.resume_epoch)
+            .finish()
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct BotResumeRotation<'a> {
+    pub conversation_id: &'a str,
+    pub expected_epoch: i64,
+    pub resume_token: &'a str,
+    pub resume_binding_hash: &'a str,
+}
+
+impl fmt::Debug for BotResumeRotation<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BotResumeRotation")
+            .field("conversation_id", &self.conversation_id)
+            .field("expected_epoch", &self.expected_epoch)
+            .field("has_token", &(!self.resume_token.trim().is_empty()))
+            .field(
+                "has_binding_hash",
+                &(!self.resume_binding_hash.trim().is_empty()),
+            )
+            .finish()
+    }
+}

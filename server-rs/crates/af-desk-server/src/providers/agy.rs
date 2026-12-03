@@ -14,11 +14,11 @@ use crate::providers::drivers::{
 };
 use crate::providers::{
     AccountEnvSpec, ApiKeyEnv, BotRouting, Capabilities, CliSyncSpec, DiscoveryContext,
-    InstallHint, InstructionChannel, InstructionPolicy, LoginVerification, ModelDiscoverer,
-    ModelPolicy, ModelRefreshPolicy, PermissionMapping, ProcessSpec, ProfileDirEnv,
-    ProviderAdapter, ProviderDescriptor, QuotaProbe, QuotaRefreshPolicy, ResolvedPermission,
-    SetupProbe, SetupSpec, StartupTimeout, TurnLauncher, TurnRequest, TurnSpec, TurnTransport,
-    UsageMode,
+    InstallHint, InstructionChannel, InstructionPolicy, IsolationScope, LoginVerification,
+    ModelDiscoverer, ModelPolicy, ModelRefreshPolicy, PermissionMapping, ProcessSpec,
+    ProfileDirEnv, ProviderAdapter, ProviderDescriptor, QuotaProbe, QuotaRefreshPolicy,
+    ResolvedPermission, SetupProbe, SetupSpec, StartupTimeout, TurnLauncher, TurnRequest, TurnSpec,
+    TurnTransport, UsageMode,
 };
 use crate::session_runner::{
     CliUsageSnapshot, ParsedCliOutput, ToolProfile, TurnPermissionPolicy, UsageSnapshotSink,
@@ -160,6 +160,7 @@ impl TurnLauncher for AgyAdapter {
             fallback_prompt: clean_resume
                 .map(|_| frame_prompt(request.prompt, clean_role_prompt, available_handoff)),
             resume_session_id: clean_resume.map(str::to_string),
+            surface_session_not_found: matches!(request.isolation, IsolationScope::Bot),
             model: clean_model.map(str::to_string),
             effort: clean_effort.map(str::to_string),
             tool_profile: perm.profile,

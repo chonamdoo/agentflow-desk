@@ -10,17 +10,17 @@ use crate::model_discovery::{
     ChildDiscoveryEnv, DISCOVERY_TIMEOUT, apply_child_discovery_env, non_empty_str,
     read_json_line_matching, read_stderr_string, terminate_child,
 };
+use crate::providers::drivers::{
+    frame_prompt, is_safe_effort_token, json_f64, json_i64, json_object_has_error_signal,
+    non_empty_trimmed, parse_json_values_fwd,
+};
 use crate::providers::{
     AccountEnvSpec, ApiKeyEnv, BotRouting, Capabilities, CliSyncSpec, ConfigRootSpec,
     DiscoveryContext, InstallHint, InstructionChannel, InstructionPolicy, IsolationScope,
     LoginVerification, ModelDiscoverer, ModelPolicy, ModelRefreshPolicy, PermissionMapping,
-    ProcessSpec, ProfileDirEnv, ProviderAdapter, ProviderDescriptor, QuotaProbe, QuotaRefreshPolicy,
-    ResolvedPermission, SetupProbe, SetupSpec, StreamDialect, StartupTimeout, TurnLauncher,
-    TurnRequest, TurnSpec, TurnTransport, UsageMode,
-};
-use crate::providers::drivers::{
-    frame_prompt, is_safe_effort_token, json_f64, json_i64, json_object_has_error_signal,
-    non_empty_trimmed, parse_json_values_fwd,
+    ProcessSpec, ProfileDirEnv, ProviderAdapter, ProviderDescriptor, QuotaProbe,
+    QuotaRefreshPolicy, ResolvedPermission, SetupProbe, SetupSpec, StartupTimeout, StreamDialect,
+    TurnLauncher, TurnRequest, TurnSpec, TurnTransport, UsageMode,
 };
 use crate::session_runner::{
     CliUsageSnapshot, ParsedCliOutput, ToolProfile, TurnPermissionPolicy,
@@ -38,11 +38,23 @@ pub const CLAUDE_SESSION_ISOLATION_ARGS: &[&str] = &[
     "--no-chrome",
 ];
 
-pub const CLAUDE_BOT_ISOLATION_ARGS: &[&str] = &[
-    "--setting-sources",
-    "",
-    "--no-session-persistence",
-];
+pub const CLAUDE_BOT_ISOLATION_ARGS: &[&str] =
+    &["--setting-sources", "", "--no-session-persistence"];
+
+pub const CLAUDE_SESSION_NOT_FOUND_SIGNATURES: &[&str] = &[];
+
+pub fn matches_claude_session_not_found_signature(
+    stdout: &str,
+    stderr: &str,
+    signatures: &[&str],
+) -> bool {
+    let stdout_trimmed = stdout.trim();
+    let stderr_trimmed = stderr.trim();
+    signatures.iter().any(|sig| {
+        let needle = sig.trim();
+        !needle.is_empty() && (stdout_trimmed == needle || stderr_trimmed == needle)
+    })
+}
 
 /// Adapter implementation for the `claude` (Claude Code) provider CLI.
 pub struct ClaudeAdapter;
@@ -550,7 +562,10 @@ pub fn parse_claude_control_models(payload: &Value) -> Result<Vec<Value>, String
         if let Some(resolved) = non_empty_str(raw.get("resolvedModel"))
             && resolved != id
         {
-            obj.insert("resolvedId".to_string(), Value::String(resolved.to_string()));
+            obj.insert(
+                "resolvedId".to_string(),
+                Value::String(resolved.to_string()),
+            );
         }
         obj.insert("label".to_string(), Value::String(label.to_string()));
         if let Some(desc) = non_empty_str(raw.get("description")) {
@@ -636,7 +651,8 @@ async fn discover_claude_models(
     let stderr_task = tokio::spawn(read_stderr_string(child.stderr.take()));
 
     let outcome = tokio::time::timeout(DISCOVERY_TIMEOUT, async {
-        let init_req = r#"{"type":"control_request","request_id":"req_1","request":{"subtype":"initialize"}}"#;
+        let init_req =
+            r#"{"type":"control_request","request_id":"req_1","request":{"subtype":"initialize"}}"#;
         stdin
             .write_all(format!("{init_req}\n").as_bytes())
             .await
