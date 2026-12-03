@@ -391,6 +391,63 @@ impl DeskDb {
                     sealed_at: format_sealed_at(sealed_at_raw),
                 });
             }
+
+            let missing: Vec<String> = wanted
+                .iter()
+                .filter(|id| !out.contains_key(*id))
+                .cloned()
+                .collect();
+            if !missing.is_empty() {
+                let has_delegations: Option<i64> = conn
+                    .query_row(
+                        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'af_delegations' LIMIT 1",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                if has_delegations.is_some() {
+                    let join_placeholders: String = (0..missing.len())
+                        .map(|idx| format!("?{}", idx + 1))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    let join_sql = format!(
+                        "SELECT d.deliverable_id, del.af_run_id, d.sealed_sha256, d.artifact_sha256, d.sealed_at \
+                         FROM bot_deliverables d \
+                         INNER JOIN af_delegations del ON del.run_id = d.run_id AND del.step_id = d.step_id \
+                         WHERE d.type = 'af_run' \
+                           AND d.receipt_state = 'SEALED' \
+                           AND d.superseded_by IS NULL \
+                           AND d.sealed_sha256 IS NOT NULL \
+                           AND trim(d.sealed_sha256) != '' \
+                           AND del.af_run_id IN ({join_placeholders}) \
+                         ORDER BY COALESCE(d.sealed_at, 0) DESC, d.deliverable_id DESC"
+                    );
+                    let join_params: Vec<&dyn ToSql> =
+                        missing.iter().map(|id| id as &dyn ToSql).collect();
+                    let mut join_stmt = conn.prepare(&join_sql)?;
+                    let join_rows = join_stmt.query_map(
+                        rusqlite::params_from_iter(join_params),
+                        |r| {
+                            let deliverable_id: String = r.get(0)?;
+                            let af_run_id: String = r.get(1)?;
+                            let sealed_sha256: String = r.get(2)?;
+                            let artifact_sha256: Option<String> = r.get(3)?;
+                            let sealed_at_raw: SqlValue = r.get(4)?;
+                            Ok(SealedAfRunReceiptInfo {
+                                deliverable_id,
+                                af_run_id,
+                                sealed_sha256: sealed_sha256.trim().to_string(),
+                                artifact_sha256: parse_optional_non_empty(artifact_sha256),
+                                sealed_at: format_sealed_at(sealed_at_raw),
+                            })
+                        },
+                    )?;
+                    for row in join_rows {
+                        let receipt = row?;
+                        out.entry(receipt.af_run_id.clone()).or_insert(receipt);
+                    }
+                }
+            }
             Ok(out)
         })
     }

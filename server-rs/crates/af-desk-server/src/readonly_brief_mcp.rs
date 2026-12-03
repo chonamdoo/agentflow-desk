@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::fmt::Write as _;
 use std::future::Future;
@@ -8,14 +8,10 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use af_desk_db::qa_summary_read::{ScopedQaQueryStats, resolve_bot_qa_readable_project_ids};
-use af_desk_db::rusqlite::types::ValueRef;
-use af_desk_db::rusqlite::{Connection, OptionalExtension, ToSql};
+use af_desk_db::project_brief_read::ProjectQaReadAccess;
+use af_desk_db::qa_summary_read::ScopedQaQueryStats;
 use af_desk_db::{DbError, DeskDb};
-use af_skill_bundle::qa_summary::{
-    QaAttemptInput, QaAttemptState, QaIntegrity, QaOverallVerdict, QaPlatform, QaRequestInput,
-    QaRequestState, QaRequestSummary, QaTestResultInput, QaVerdict, build_qa_request_summary,
-};
+use af_skill_bundle::qa_summary::QaRequestSummary;
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
 use http::header::{ALLOW, AUTHORIZATION, CONTENT_TYPE, HOST, ORIGIN};
@@ -298,200 +294,12 @@ impl DeskProjectBriefBackend {
     }
 }
 
-fn parse_project_scope(scope_json: &str, registered: &BTreeSet<String>) -> BTreeSet<String> {
-    let Ok(Value::Object(map)) = serde_json::from_str::<Value>(scope_json) else {
-        return BTreeSet::new();
-    };
-    let mut allowed = BTreeSet::new();
-    if map.get("allRegistered").and_then(Value::as_bool) == Some(true) {
-        allowed.extend(registered.iter().cloned());
-        return allowed;
-    }
-    if let Some(pid) = map.get("projectId").and_then(Value::as_str)
-        && registered.contains(pid)
-    {
-        allowed.insert(pid.to_string());
-    }
-    if let Some(arr) = map.get("projectIds").and_then(Value::as_array) {
-        for item in arr {
-            if let Some(pid) = item.as_str()
-                && registered.contains(pid)
-            {
-                allowed.insert(pid.to_string());
-            }
-        }
-    }
-    allowed
-}
-
-fn resolve_canonical_bot_id_opt(
-    conn: &Connection,
-    bot_id: &str,
-) -> Result<Option<String>, DbError> {
-    conn.query_row(
-        "SELECT bot_id FROM bots WHERE bot_id = ?1 OR slug = ?1 LIMIT 1",
-        [bot_id],
-        |r| r.get(0),
-    )
-    .optional()
-    .map_err(DbError::from)
-}
-
-/// Computes `(capability scope) intersect (active non-archived projects)` on a SQLite connection.
-pub fn resolve_bot_capability_project_ids(
-    conn: &Connection,
-    bot_id: &str,
-    capability: &str,
-) -> Result<BTreeSet<String>, DbError> {
-    let mut registered = BTreeSet::new();
-    {
-        let mut stmt = conn.prepare("SELECT id FROM projects WHERE archived_at IS NULL")?;
-        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
-        for row in rows {
-            registered.insert(row?);
-        }
-    }
-    if registered.is_empty() {
-        return Ok(BTreeSet::new());
-    }
-    let Some(canonical_bot_id) = resolve_canonical_bot_id_opt(conn, bot_id)? else {
-        return Ok(BTreeSet::new());
-    };
-    let mut readable = BTreeSet::new();
-    let mut stmt = conn.prepare(
-        "SELECT scope_json FROM bot_capabilities WHERE bot_id = ?1 AND capability = ?2",
-    )?;
-    let rows = stmt.query_map([&canonical_bot_id, capability], |r| r.get::<_, String>(0))?;
-    for row in rows {
-        let scope_json = row?;
-        readable.extend(parse_project_scope(&scope_json, &registered));
-    }
-    Ok(readable)
-}
-
-/// Computes `(project.read scope) intersect (active non-archived projects)` on a SQLite connection.
-pub fn resolve_bot_project_readable_ids(
-    conn: &Connection,
-    bot_id: &str,
-) -> Result<BTreeSet<String>, DbError> {
-    resolve_bot_capability_project_ids(conn, bot_id, "project.read")
-}
-
-fn parse_required_platforms(raw_json: &str) -> Vec<QaPlatform> {
-    let Ok(Value::Array(items)) = serde_json::from_str::<Value>(raw_json) else {
-        return Vec::new();
-    };
-    items
-        .iter()
-        .filter_map(Value::as_str)
-        .filter_map(QaPlatform::parse)
-        .collect()
-}
-
-fn parse_string_list(raw_json: Option<&str>) -> Vec<String> {
-    let Some(raw) = raw_json else {
-        return Vec::new();
-    };
-    let Ok(Value::Array(items)) = serde_json::from_str::<Value>(raw) else {
-        return Vec::new();
-    };
-    items
-        .into_iter()
-        .filter_map(|v| v.as_str().map(ToString::to_string))
-        .collect()
-}
-
-fn parse_test_results(raw_json: Option<&str>) -> Vec<QaTestResultInput> {
-    let Some(raw) = raw_json else {
-        return Vec::new();
-    };
-    let Ok(Value::Array(items)) = serde_json::from_str::<Value>(raw) else {
-        return Vec::new();
-    };
-    let mut out = Vec::with_capacity(items.len());
-    for item in items {
-        let Some(obj) = item.as_object() else {
-            continue;
-        };
-        let Some(id) = obj.get("id").and_then(Value::as_str) else {
-            continue;
-        };
-        let Some(status) = obj
-            .get("status")
-            .or_else(|| obj.get("verdict"))
-            .and_then(Value::as_str)
-        else {
-            continue;
-        };
-        out.push(QaTestResultInput {
-            id: id.to_string(),
-            status: status.to_string(),
-        });
-    }
-    out
-}
-
-fn sqlite_table_exists(conn: &Connection, table: &str) -> Result<bool, DbError> {
-    let found: Option<i64> = conn
-        .query_row(
-            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1 LIMIT 1",
-            [table],
-            |r| r.get(0),
-        )
-        .optional()?;
-    Ok(found.is_some())
-}
-
-fn read_optional_timestamp_cell(val: ValueRef<'_>) -> Option<String> {
-    match val {
-        ValueRef::Null => None,
-        ValueRef::Text(bytes) => {
-            let text = String::from_utf8_lossy(bytes).trim().to_string();
-            (!text.is_empty()).then_some(text)
-        }
-        ValueRef::Integer(n) => {
-            let secs = if n.abs() >= 100_000_000_000 {
-                n / 1000
-            } else {
-                n
-            };
-            DateTime::<Utc>::from_timestamp(secs, 0)
-                .map(|dt| dt.to_rfc3339())
-                .or_else(|| Some(n.to_string()))
-        }
-        ValueRef::Real(f) => Some(f.to_string()),
-        ValueRef::Blob(_) => None,
-    }
-}
+pub use af_desk_db::project_brief_read::resolve_bot_project_readable_ids;
+pub use af_desk_db::qa_summary_read::resolve_bot_capability_readable_project_ids as resolve_bot_capability_project_ids;
 
 fn db_err_to_source(err: DbError) -> SourceError {
     SourceError::new("db_read_error", err.to_string())
 }
-
-type QaLatestRow = (
-    String,
-    String,
-    String,
-    String,
-    String,
-    String,
-    Option<String>,
-    Option<String>,
-);
-
-type QaAttemptRow = (
-    String,
-    i64,
-    String,
-    Option<String>,
-    Option<String>,
-    Option<String>,
-    Option<String>,
-    Option<String>,
-    Option<String>,
-    Option<String>,
-    Option<String>,
-);
 
 impl ProjectBriefBackend for DeskProjectBriefBackend {
     fn check_project_readable(
@@ -500,23 +308,13 @@ impl ProjectBriefBackend for DeskProjectBriefBackend {
         project_id: &str,
     ) -> Result<Option<ProjectReadTarget>, SourceError> {
         self.db
-            .with_conn(|conn| {
-                let readable = resolve_bot_project_readable_ids(conn, bot_id)?;
-                if !readable.contains(project_id) {
-                    return Ok(None);
-                }
-                let row: Option<(String, String, String)> = conn
-                    .query_row(
-                        "SELECT id, name, path FROM projects WHERE id = ?1 AND archived_at IS NULL LIMIT 1",
-                        [project_id],
-                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-                    )
-                    .optional()?;
-                Ok(row.map(|(id, name, path)| ProjectReadTarget {
-                    id,
-                    name,
-                    path: PathBuf::from(path),
-                }))
+            .check_bot_project_readable(bot_id, project_id)
+            .map(|opt| {
+                opt.map(|project| ProjectReadTarget {
+                    id: project.id,
+                    name: project.name,
+                    path: PathBuf::from(project.path),
+                })
             })
             .map_err(db_err_to_source)
     }
@@ -527,153 +325,18 @@ impl ProjectBriefBackend for DeskProjectBriefBackend {
         project_id: &str,
     ) -> Result<ProjectQaReadResult, SourceError> {
         self.db
-            .with_conn(|conn| {
-                let readable = resolve_bot_qa_readable_project_ids(conn, bot_id)?;
-                if !readable.contains(project_id) {
-                    return Ok(ProjectQaReadResult {
-                        access: ProjectQaAccess::Forbidden,
-                        brief: None,
-                        stats: ScopedQaQueryStats::default(),
-                    });
-                }
-
-                let mut stats = ScopedQaQueryStats::default();
-                let req_row: Option<QaLatestRow> = conn
-                    .query_row(
-                        "SELECT request_id, commit_sha, suite_id, suite_version, \
-                         required_platforms_json, state, approved_at, updated_at \
-                         FROM qa_requests WHERE project_id = ?1 \
-                         ORDER BY created_at DESC, rowid DESC LIMIT 1",
-                        [project_id],
-                        |r| {
-                            Ok((
-                                r.get(0)?,
-                                r.get(1)?,
-                                r.get(2)?,
-                                r.get(3)?,
-                                r.get(4)?,
-                                r.get(5)?,
-                                r.get(6)?,
-                                r.get(7)?,
-                            ))
-                        },
-                    )
-                    .optional()?;
-
-                let Some((
-                    found_id,
-                    commit_sha,
-                    suite_id,
-                    suite_version,
-                    required_platforms_json,
-                    state_raw,
-                    approved_at,
-                    updated_at,
-                )) = req_row
-                else {
-                    return Ok(ProjectQaReadResult {
-                        access: ProjectQaAccess::Allowed,
-                        brief: None,
-                        stats,
-                    });
-                };
-
-                let Some(request_state) = QaRequestState::parse(&state_raw) else {
-                    return Err(DbError::Conflict {
-                        code: "invalid_qa_request_state",
-                        message: format!("Unknown QA request state '{state_raw}'"),
-                    });
-                };
-
-                stats.attempts_queries = 1;
-                let mut stmt = conn.prepare(
-                    "SELECT platform, attempt, state, verdict, code, built_commit_sha, \
-                     required_test_ids_json, tests_json, result_sha256, failed_step, summary_json \
-                     FROM qa_attempts WHERE request_id = ?1 ORDER BY platform ASC, attempt DESC",
-                )?;
-                let attempt_rows = stmt.query_map([&found_id], |r| {
-                    Ok::<QaAttemptRow, af_desk_db::rusqlite::Error>((
-                        r.get(0)?,
-                        r.get(1)?,
-                        r.get(2)?,
-                        r.get(3)?,
-                        r.get(4)?,
-                        r.get(5)?,
-                        r.get(6)?,
-                        r.get(7)?,
-                        r.get(8)?,
-                        r.get(9)?,
-                        r.get(10)?,
-                    ))
-                })?;
-
-                let mut attempts = Vec::new();
-                for row in attempt_rows {
-                    let (
-                        plat_raw,
-                        attempt,
-                        att_state_raw,
-                        verdict_raw,
-                        code,
-                        built_commit_sha,
-                        req_tests_raw,
-                        tests_raw,
-                        result_sha256,
-                        failed_step,
-                        summary_raw,
-                    ) = row?;
-                    let Some(platform) = QaPlatform::parse(&plat_raw) else {
-                        continue;
-                    };
-                    attempts.push(QaAttemptInput {
-                        platform,
-                        attempt,
-                        state: QaAttemptState::parse(&att_state_raw),
-                        verdict: verdict_raw.as_deref().map(QaVerdict::parse),
-                        code,
-                        built_commit_sha,
-                        required_test_ids: parse_string_list(req_tests_raw.as_deref()),
-                        tests: parse_test_results(tests_raw.as_deref()),
-                        result_sha256,
-                        has_failed_step: failed_step
-                            .as_deref()
-                            .is_some_and(|s| !s.trim().is_empty()),
-                        has_summary_payload: summary_raw
-                            .as_deref()
-                            .is_some_and(|s| !s.trim().is_empty()),
-                    });
-                }
-
-                let summary = build_qa_request_summary(&QaRequestInput {
-                    request_id: found_id,
-                    commit_sha,
-                    suite_id,
-                    suite_version,
-                    required_platforms: parse_required_platforms(&required_platforms_json),
-                    request_state,
-                    execution_approved: approved_at
-                        .as_deref()
-                        .is_some_and(|s| !s.trim().is_empty()),
-                    attempts,
-                });
-                let qa_all_required_pass =
-                    matches!(summary.overall.verdict, QaOverallVerdict::Pass)
-                        && !summary.platforms.is_empty()
-                        && summary.platforms.iter().all(|p| {
-                            p.state == QaAttemptState::Reported
-                                && p.verdict == Some(QaVerdict::Pass)
-                                && p.integrity == QaIntegrity::Ok
-                        });
-
-                Ok(ProjectQaReadResult {
-                    access: ProjectQaAccess::Allowed,
-                    brief: Some(ProjectQaBrief {
-                        summary,
-                        updated_at,
-                        qa_all_required_pass,
-                    }),
-                    stats,
-                })
+            .get_scoped_latest_project_qa_brief(bot_id, project_id)
+            .map(|outcome| ProjectQaReadResult {
+                access: match outcome.access {
+                    ProjectQaReadAccess::Allowed => ProjectQaAccess::Allowed,
+                    ProjectQaReadAccess::Forbidden => ProjectQaAccess::Forbidden,
+                },
+                brief: outcome.brief.map(|brief| ProjectQaBrief {
+                    summary: brief.summary,
+                    updated_at: brief.updated_at,
+                    qa_all_required_pass: brief.qa_all_required_pass,
+                }),
+                stats: outcome.stats,
             })
             .map_err(db_err_to_source)
     }
@@ -686,37 +349,24 @@ impl ProjectBriefBackend for DeskProjectBriefBackend {
     ) -> Result<Option<Vec<OpenInboxItem>>, SourceError> {
         let clamped = limit.clamp(1, MAX_INCOMPLETE_ITEMS_LIMIT);
         self.db
-            .with_conn(|conn| {
-                let readable = resolve_bot_project_readable_ids(conn, bot_id)?;
-                if !readable.contains(project_id) {
-                    return Ok(None);
-                }
-                let mut stmt = conn.prepare(
-                    "SELECT id, kind, status, priority, notify, title, request_id, session_id, updated_at \
-                     FROM inbox_items WHERE status = 'open' AND project_id = ?1 \
-                     ORDER BY updated_at DESC LIMIT ?2",
-                )?;
-                let rows = stmt.query_map(
-                    af_desk_db::rusqlite::params![project_id, clamped as i64],
-                    |r| {
-                        Ok(OpenInboxItem {
-                            id: r.get(0)?,
-                            kind: r.get(1)?,
-                            status: r.get(2)?,
-                            priority: r.get(3)?,
-                            notify: r.get(4)?,
-                            title: r.get(5)?,
-                            request_id: r.get(6)?,
-                            session_id: r.get(7)?,
-                            updated_at: r.get(8)?,
+            .list_scoped_open_inbox_items(bot_id, project_id, clamped)
+            .map(|opt| {
+                opt.map(|items| {
+                    items
+                        .into_iter()
+                        .map(|item| OpenInboxItem {
+                            id: item.id,
+                            kind: item.kind,
+                            status: item.status,
+                            priority: item.priority,
+                            notify: item.notify,
+                            title: item.title,
+                            request_id: item.request_id,
+                            session_id: item.session_id,
+                            updated_at: item.updated_at,
                         })
-                    },
-                )?;
-                let mut items = Vec::new();
-                for row in rows {
-                    items.push(row?);
-                }
-                Ok(Some(items))
+                        .collect()
+                })
             })
             .map_err(db_err_to_source)
     }
@@ -725,110 +375,24 @@ impl ProjectBriefBackend for DeskProjectBriefBackend {
         &self,
         af_run_ids: &[String],
     ) -> Result<BTreeMap<String, SealedAfRunReceipt>, SourceError> {
-        let unique_ids: Vec<String> = af_run_ids
-            .iter()
-            .map(|id| id.trim())
-            .filter(|id| !id.is_empty())
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .map(ToString::to_string)
-            .collect();
-        if unique_ids.is_empty() {
-            return Ok(BTreeMap::new());
-        }
         self.db
-            .with_conn(|conn| {
-                if !sqlite_table_exists(conn, "bot_deliverables")? {
-                    return Ok(BTreeMap::new());
-                }
-                let placeholders = (0..unique_ids.len())
-                    .map(|idx| format!("?{}", idx + 1))
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                let mut out = BTreeMap::new();
-
-                let direct_sql = format!(
-                    "SELECT deliverable_id, external_effect_ref, sealed_sha256, artifact_sha256, sealed_at \
-                     FROM bot_deliverables \
-                     WHERE type = 'af_run' \
-                       AND receipt_state = 'SEALED' \
-                       AND superseded_by IS NULL \
-                       AND sealed_sha256 IS NOT NULL \
-                       AND trim(sealed_sha256) != '' \
-                       AND external_effect_ref IN ({placeholders})"
-                );
-                let mut params_vec: Vec<&dyn ToSql> = Vec::with_capacity(unique_ids.len());
-                for id in &unique_ids {
-                    params_vec.push(id);
-                }
-                let mut stmt = conn.prepare(&direct_sql)?;
-                let rows = stmt.query_map(af_desk_db::rusqlite::params_from_iter(params_vec), |r| {
-                    let deliverable_id: String = r.get(0)?;
-                    let af_run_id: String = r.get(1)?;
-                    let sealed_sha256: String = r.get(2)?;
-                    let artifact_sha256: Option<String> = r.get(3)?;
-                    let sealed_at = read_optional_timestamp_cell(r.get_ref(4)?);
-                    Ok(SealedAfRunReceipt {
-                        deliverable_id,
-                        af_run_id,
-                        sealed_sha256,
-                        artifact_sha256,
-                        sealed_at,
-                    })
-                })?;
-                for row in rows {
-                    let receipt = row?;
-                    out.entry(receipt.af_run_id.clone()).or_insert(receipt);
-                }
-
-                let missing: Vec<String> = unique_ids
+            .list_sealed_af_run_receipts(af_run_ids)
+            .map(|receipts| {
+                receipts
                     .into_iter()
-                    .filter(|id| !out.contains_key(id))
-                    .collect();
-                if !missing.is_empty() && sqlite_table_exists(conn, "af_delegations")? {
-                    let join_placeholders = (0..missing.len())
-                        .map(|idx| format!("?{}", idx + 1))
-                        .collect::<Vec<_>>()
-                        .join(", ");
-                    let join_sql = format!(
-                        "SELECT d.deliverable_id, del.af_run_id, d.sealed_sha256, d.artifact_sha256, d.sealed_at \
-                         FROM bot_deliverables d \
-                         INNER JOIN af_delegations del ON del.run_id = d.run_id AND del.step_id = d.step_id \
-                         WHERE d.type = 'af_run' \
-                           AND d.receipt_state = 'SEALED' \
-                           AND d.superseded_by IS NULL \
-                           AND d.sealed_sha256 IS NOT NULL \
-                           AND trim(d.sealed_sha256) != '' \
-                           AND del.af_run_id IN ({join_placeholders})"
-                    );
-                    let mut join_params: Vec<&dyn ToSql> = Vec::with_capacity(missing.len());
-                    for id in &missing {
-                        join_params.push(id);
-                    }
-                    let mut join_stmt = conn.prepare(&join_sql)?;
-                    let join_rows = join_stmt.query_map(
-                        af_desk_db::rusqlite::params_from_iter(join_params),
-                        |r| {
-                            let deliverable_id: String = r.get(0)?;
-                            let af_run_id: String = r.get(1)?;
-                            let sealed_sha256: String = r.get(2)?;
-                            let artifact_sha256: Option<String> = r.get(3)?;
-                            let sealed_at = read_optional_timestamp_cell(r.get_ref(4)?);
-                            Ok(SealedAfRunReceipt {
-                                deliverable_id,
-                                af_run_id,
-                                sealed_sha256,
-                                artifact_sha256,
-                                sealed_at,
-                            })
-                        },
-                    )?;
-                    for row in join_rows {
-                        let receipt = row?;
-                        out.entry(receipt.af_run_id.clone()).or_insert(receipt);
-                    }
-                }
-                Ok(out)
+                    .map(|(k, r)| {
+                        (
+                            k,
+                            SealedAfRunReceipt {
+                                deliverable_id: r.deliverable_id,
+                                af_run_id: r.af_run_id,
+                                sealed_sha256: r.sealed_sha256,
+                                artifact_sha256: r.artifact_sha256,
+                                sealed_at: r.sealed_at,
+                            },
+                        )
+                    })
+                    .collect()
             })
             .map_err(db_err_to_source)
     }
