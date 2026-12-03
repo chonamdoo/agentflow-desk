@@ -417,6 +417,7 @@ pub struct Capabilities {
     pub auto_fallback_priority: Option<u8>,
     pub af_coding_delegation: bool,
     pub text_only_one_shot: bool,
+    pub supports_isolated_bot_resume: bool,
     pub usage_mode: UsageMode,
 }
 
@@ -780,6 +781,10 @@ impl SupportedProvider {
     /// Returns the canonical provider identifier (`"claude"`, `"codex"`, `"agy"`).
     pub const fn id(self) -> &'static str {
         self.descriptor().id
+    }
+
+    pub const fn supports_isolated_bot_resume(self) -> bool {
+        self.descriptor().capabilities.supports_isolated_bot_resume
     }
 
     /// Resolves a provider id or official alias, failing fast for unsupported or legacy identifiers.

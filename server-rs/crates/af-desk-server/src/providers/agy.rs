@@ -101,6 +101,7 @@ impl ProviderAdapter for AgyAdapter {
             auto_fallback_priority: None,
             af_coding_delegation: false,
             text_only_one_shot: false,
+            supports_isolated_bot_resume: true,
             usage_mode: UsageMode::DeduplicatedAcpSession,
         },
     };

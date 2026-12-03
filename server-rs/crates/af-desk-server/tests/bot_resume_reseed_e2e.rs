@@ -129,7 +129,7 @@ impl DirectHarness {
     }
 }
 
-fn claude_logging_script(log_dir: &Path, session_prefix: &str) -> String {
+fn claude_or_codex_logging_script(log_dir: &Path, session_prefix: &str) -> String {
     let dir = log_dir.display();
     format!(
         r#"#!/bin/sh
@@ -146,37 +146,259 @@ printf '%s\n' '{{"type":"result","session_id":"{session_prefix}-'"$n"'","result"
     )
 }
 
-#[tokio::test]
-async fn b01_b02_preclear_nulls_db_before_spawn_rotates_on_done_and_clears_on_fail_or_cancel() {
-    let root_probe = std::env::temp_dir().join(format!("b01-b02-{}", uuid::Uuid::new_v4()));
-    fs::create_dir_all(&root_probe).expect("create probe dir");
-    let started_flag = root_probe.join("started");
-    let release_flag = root_probe.join("release");
-    let args_dir = root_probe.join("logs");
-    fs::create_dir_all(&args_dir).expect("create logs dir");
+fn mock_acp_script(
+    log_dir: &Path,
+    behavior: &str,
+    session_prefix: &str,
+    gate_prefix: Option<(&Path, &Path)>,
+    usage_by_call: &[(usize, i64)],
+) -> String {
+    let started_base = gate_prefix
+        .map(|(s, _)| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let release_base = gate_prefix
+        .map(|(_, r)| r.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let usage_entries: Vec<String> = usage_by_call
+        .iter()
+        .map(|(k, v)| format!("{k}: {v}"))
+        .collect();
+    let usage_map = format!("{{{}}}", usage_entries.join(", "));
+    format!(
+        r#"#!/usr/bin/env python3
+import json, os, sys, time
 
-    let gated_script = format!(
-        r#"#!/bin/sh
-count_file="{logs}/count"
-n=0
-if [ -f "$count_file" ]; then n=$(cat "$count_file"); fi
-n=$((n + 1))
-printf '%s' "$n" > "$count_file"
-printf '%s\n' "$@" > "{logs}/args-$n.txt"
-touch "{started}-$n"
-i=0
-while [ ! -f "{release}-$n" ] && [ "$i" -lt 200 ]; do
-  sleep 0.02
-  i=$((i + 1))
-done
-printf '%s\n' '{{"type":"result","session_id":"sess-b01-'"$n"'","result":"ok-'"$n"'"}}'
+log_dir = {log_dir:?}
+behavior = {behavior:?}
+session_prefix = {session_prefix:?}
+started_base = {started_base:?}
+release_base = {release_base:?}
+usage_map = {usage_map}
+
+count_path = os.path.join(log_dir, "count")
+n = int(open(count_path).read()) + 1 if os.path.exists(count_path) else 1
+open(count_path, "w").write(str(n))
+log_path = os.path.join(log_dir, f"rpc-{{n}}.jsonl")
+order_path = os.path.join(log_dir, "order.log")
+
+def emit(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+def wait_gate(idx):
+    if not started_base:
+        return
+    if behavior == "gate_first_only" and idx != 1:
+        return
+    open(f"{{started_base}}-{{idx}}", "w").write("1")
+    rel = f"{{release_base}}-{{idx}}"
+    for _ in range(300):
+        if os.path.exists(rel):
+            break
+        time.sleep(0.02)
+
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    open(log_path, "a").write(raw + "\n")
+    if "method" not in msg:
+        continue
+    mid = msg.get("id")
+    method = msg["method"]
+    if method == "initialize":
+        emit({{"jsonrpc":"2.0","id":mid,"result":{{"protocolVersion":1,"agentCapabilities":{{"loadSession":True,"sessionCapabilities":{{"resume":{{}},"close":{{}}}}}}}}}})
+    elif method == "session/resume":
+        sid = msg["params"].get("sessionId", "")
+        if behavior == "snf_clean_then_ok":
+            emit({{"jsonrpc":"2.0","id":mid,"error":{{"code":-32002,"message":"session not found"}}}})
+        elif behavior == "snf_with_tool_call":
+            emit({{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":sid,"update":{{"sessionUpdate":"tool_call","toolCallId":"tc-1","title":"hidden tool","kind":"read"}}}}}})
+            emit({{"jsonrpc":"2.0","id":mid,"error":{{"code":-32002,"message":"session not found"}}}})
+        elif behavior == "snf_with_permission":
+            emit({{"jsonrpc":"2.0","id":901,"method":"session/request_permission","params":{{"sessionId":sid,"toolCall":{{"toolCallId":"tc-perm","kind":"edit"}},"options":[{{"optionId":"no","kind":"reject_once"}}]}}}})
+            _reply = sys.stdin.readline()
+            emit({{"jsonrpc":"2.0","id":mid,"error":{{"code":-32002,"message":"session not found"}}}})
+        elif behavior == "snf_always_fail_second":
+            emit({{"jsonrpc":"2.0","id":mid,"error":{{"code":-32002,"message":"session not found"}}}})
+        else:
+            emit({{"jsonrpc":"2.0","id":mid,"result":{{"sessionId":f"{{session_prefix}}-{{n}}","modes":{{"currentModeId":"plan","availableModes":[{{"id":"plan"}}]}},"models":{{"currentModelId":"gemini-4-neon","availableModels":[{{"modelId":"gemini-4-neon"}}]}}}}}})
+    elif method == "session/new":
+        if behavior == "snf_always_fail_second" and n >= 2:
+            emit({{"jsonrpc":"2.0","id":mid,"error":{{"code":-32002,"message":"session not found"}}}})
+        else:
+            emit({{"jsonrpc":"2.0","id":mid,"result":{{"sessionId":f"{{session_prefix}}-{{n}}","modes":{{"currentModeId":"plan","availableModes":[{{"id":"plan"}}]}},"models":{{"currentModelId":"gemini-4-neon","availableModels":[{{"modelId":"gemini-4-neon"}}]}}}}}})
+    elif method in ("session/set_mode", "session/set_config_option", "session/close"):
+        emit({{"jsonrpc":"2.0","id":mid,"result":{{}}}})
+    elif method == "session/prompt":
+        sid = msg["params"].get("sessionId", f"{{session_prefix}}-{{n}}")
+        prompt_text = msg["params"]["prompt"][0].get("text", "")
+        open(order_path, "a").write(f"{{n}}:{{prompt_text.splitlines()[-1]}}\n")
+        wait_gate(n)
+        if behavior == "fail_prompt":
+            emit({{"jsonrpc":"2.0","id":mid,"error":{{"code":-32000,"message":"hard failure"}}}})
+            continue
+        if behavior == "hang_prompt":
+            time.sleep(5)
+            continue
+        in_tok = usage_map.get(n, 12)
+        emit({{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":sid,"update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":f"acp-reply-{{n}}"}}}}}}}})
+        emit({{"jsonrpc":"2.0","id":mid,"result":{{"stopReason":"end_turn","usage":{{"inputTokens":in_tok,"outputTokens":4}}}}}})
 "#,
-        logs = args_dir.display(),
-        started = started_flag.display(),
-        release = release_flag.display(),
+        log_dir = log_dir.to_string_lossy(),
+        behavior = behavior,
+        session_prefix = session_prefix,
+        started_base = started_base,
+        release_base = release_base,
+        usage_map = usage_map,
+    )
+}
+
+#[tokio::test]
+async fn isolated_claude_and_codex_never_persist_unresumable_tokens_and_succeed_across_turns() {
+    assert!(!SupportedProvider::Claude.supports_isolated_bot_resume());
+    assert!(!SupportedProvider::Codex.supports_isolated_bot_resume());
+    assert!(SupportedProvider::Agy.supports_isolated_bot_resume());
+
+    for (provider, forbidden_flag) in [("claude", "--resume\n"), ("codex", "exec\nresume\n")] {
+        let logs = std::env::temp_dir().join(format!("iso-{provider}-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&logs).expect("create logs");
+        let harness = DirectHarness::new(
+            &format!("iso-{provider}"),
+            provider,
+            &claude_or_codex_logging_script(&logs, &format!("ephemeral-{provider}")),
+        );
+
+        for (idx, prompt) in ["turn 1", "turn 2"].iter().enumerate() {
+            let (_, turn) = prepare_bot_chat_turn_with_registry(
+                &harness.db,
+                "bot-1",
+                &json!({ "conversationId": "conv-iso", "content": prompt }),
+                BotChatOrigin::Direct,
+                Arc::clone(&harness.registry),
+            )
+            .expect("prepare");
+            let reply = run_bot_turn_with_semaphore(
+                &harness.runtime,
+                &turn.expect("turn"),
+                None,
+                Arc::clone(&harness.semaphore),
+            )
+            .await
+            .unwrap_or_else(|e| panic!("{provider} turn {} failed: {e:?}", idx + 1));
+            assert_eq!(reply, format!("reply-{}", idx + 1));
+            let (tok, hash, epoch) = read_resume_slot(&harness.db, "bot-1", "conv-iso");
+            assert_eq!(
+                tok, None,
+                "{provider} must not persist unresumable isolated bot token"
+            );
+            assert_eq!(hash, None);
+            assert_eq!(epoch, (idx + 1) as i64);
+        }
+
+        let args2 = fs::read_to_string(logs.join("args-2.txt")).expect("args 2");
+        assert!(
+            !args2.contains(forbidden_flag),
+            "{provider} turn 2 must not invoke resume: {args2}"
+        );
+        assert!(
+            args2.contains("[Previous Conversation Handoff]"),
+            "{provider} turn 2 must use handoff context: {args2}"
+        );
+        if provider == "claude" {
+            assert!(args2.contains("--no-session-persistence\n"));
+        } else {
+            assert!(args2.contains("--ephemeral\n"));
+        }
+
+        harness.cleanup();
+        let _ = fs::remove_dir_all(&logs);
+    }
+
+    let switch_logs = std::env::temp_dir().join(format!("switch-{}", uuid::Uuid::new_v4()));
+    fs::create_dir_all(&switch_logs).expect("create switch logs");
+    let harness = DirectHarness::new(
+        "switch-agy-claude",
+        "agy",
+        &mock_acp_script(&switch_logs, "normal", "acp-switch", None, &[]),
+    );
+    let (_, t1) = prepare_bot_chat_turn_with_registry(
+        &harness.db,
+        "bot-1",
+        &json!({ "conversationId": "conv-switch", "content": "turn 1 agy" }),
+        BotChatOrigin::Direct,
+        Arc::clone(&harness.registry),
+    )
+    .expect("prep 1");
+    run_bot_turn_with_semaphore(
+        &harness.runtime,
+        &t1.expect("t1"),
+        None,
+        Arc::clone(&harness.semaphore),
+    )
+    .await
+    .expect("agy turn 1 ok");
+    assert_eq!(
+        read_resume_slot(&harness.db, "bot-1", "conv-switch")
+            .0
+            .as_deref(),
+        Some("acp-switch-1")
     );
 
-    let harness = DirectHarness::new("b01-harness", "claude", &gated_script);
+    harness
+        .db
+        .update_bot("bot-1", &json!({ "agentHarness": "claude" }))
+        .expect("switch to claude");
+    harness.set_script(&claude_or_codex_logging_script(
+        &switch_logs,
+        "claude-after-agy",
+    ));
+    let (_, t2) = prepare_bot_chat_turn_with_registry(
+        &harness.db,
+        "bot-1",
+        &json!({ "conversationId": "conv-switch", "content": "turn 2 claude" }),
+        BotChatOrigin::Direct,
+        Arc::clone(&harness.registry),
+    )
+    .expect("prep 2");
+    run_bot_turn_with_semaphore(
+        &harness.runtime,
+        &t2.expect("t2"),
+        None,
+        Arc::clone(&harness.semaphore),
+    )
+    .await
+    .expect("claude turn 2 ok");
+    assert_eq!(
+        read_resume_slot(&harness.db, "bot-1", "conv-switch"),
+        (None, None, 2),
+        "switching from agy to claude must pre-clear stale token and not persist unresumable token"
+    );
+
+    harness.cleanup();
+    let _ = fs::remove_dir_all(&switch_logs);
+}
+
+#[tokio::test]
+async fn b01_b02_preclear_nulls_db_before_spawn_rotates_on_done_and_clears_on_fail_or_cancel() {
+    let probe = std::env::temp_dir().join(format!("b01-b02-{}", uuid::Uuid::new_v4()));
+    let logs = probe.join("logs");
+    fs::create_dir_all(&logs).expect("create logs dir");
+    let started_flag = probe.join("started");
+    let release_flag = probe.join("release");
+
+    let harness = DirectHarness::new(
+        "b01-harness",
+        "agy",
+        &mock_acp_script(
+            &logs,
+            "normal",
+            "sess-b01",
+            Some((&started_flag, &release_flag)),
+            &[],
+        ),
+    );
 
     let (_, turn1) = prepare_bot_chat_turn_with_registry(
         &harness.db,
@@ -208,7 +430,7 @@ printf '%s\n' '{{"type":"result","session_id":"sess-b01-'"$n"'","result":"ok-'"$
 
     fs::write(format!("{}-1", release_flag.display()), "").expect("release 1");
     let res1 = h1.await.expect("join 1").expect("turn 1 ok");
-    assert_eq!(res1, "ok-1");
+    assert_eq!(res1, "acp-reply-1");
 
     let (tok_after_1, hash_after_1, epoch_after_1) =
         read_resume_slot(&harness.db, "bot-1", "conv-1");
@@ -246,16 +468,26 @@ printf '%s\n' '{{"type":"result","session_id":"sess-b01-'"$n"'","result":"ok-'"$
 
     fs::write(format!("{}-2", release_flag.display()), "").expect("release 2");
     let res2 = h2.await.expect("join 2").expect("turn 2 ok");
-    assert_eq!(res2, "ok-2");
+    assert_eq!(res2, "acp-reply-2");
 
-    let args2 = fs::read_to_string(args_dir.join("args-2.txt")).expect("read args 2");
-    assert!(args2.contains("--resume\nsess-b01-1\n"), "args2={args2}");
+    let rpc2 = fs::read_to_string(logs.join("rpc-2.jsonl")).expect("read rpc 2");
+    assert!(
+        rpc2.contains(r#""method":"session/resume""#)
+            && rpc2.contains(r#""sessionId":"sess-b01-1""#),
+        "turn 2 must resume turn 1 token: {rpc2}"
+    );
 
     let (tok_after_2, _, epoch_after_2) = read_resume_slot(&harness.db, "bot-1", "conv-1");
     assert_eq!(tok_after_2.as_deref(), Some("sess-b01-2"));
     assert_eq!(epoch_after_2, 2);
 
-    harness.set_script("#!/bin/sh\necho 'hard failure' >&2\nexit 1\n");
+    harness.set_script(&mock_acp_script(
+        &logs,
+        "fail_prompt",
+        "sess-fail",
+        None,
+        &[],
+    ));
     let (_, turn3) = prepare_bot_chat_turn_with_registry(
         &harness.db,
         "bot-1",
@@ -280,7 +512,13 @@ printf '%s\n' '{{"type":"result","session_id":"sess-b01-'"$n"'","result":"ok-'"$
     assert_eq!(hash_after_fail, None);
     assert_eq!(epoch_after_fail, 3);
 
-    harness.set_script(&claude_logging_script(&args_dir, "sess-reseeded"));
+    harness.set_script(&mock_acp_script(
+        &logs,
+        "normal",
+        "sess-reseeded",
+        None,
+        &[],
+    ));
     let (_, turn4) = prepare_bot_chat_turn_with_registry(
         &harness.db,
         "bot-1",
@@ -298,21 +536,30 @@ printf '%s\n' '{{"type":"result","session_id":"sess-b01-'"$n"'","result":"ok-'"$
     )
     .await
     .expect("turn 4 ok");
-    assert_eq!(res4, "reply-3");
-    let args3 = fs::read_to_string(args_dir.join("args-3.txt")).expect("read args 3");
+    assert_eq!(res4, "acp-reply-4");
+    let rpc4 = fs::read_to_string(logs.join("rpc-4.jsonl")).expect("read rpc 4");
     assert!(
-        !args3.contains("--resume\n"),
-        "reseed turn must not pass --resume: {args3}"
+        !rpc4.contains(r#""method":"session/resume""#),
+        "reseed turn must use session/new, not session/resume: {rpc4}"
     );
     assert!(
-        args3.contains("[Previous Conversation Handoff]"),
-        "reseed turn must include handoff: {args3}"
+        rpc4.contains("[Previous Conversation Handoff]"),
+        "reseed turn must include handoff: {rpc4}"
+    );
+    assert_eq!(
+        read_resume_slot(&harness.db, "bot-1", "conv-1")
+            .0
+            .as_deref(),
+        Some("sess-reseeded-4")
     );
 
-    let (tok_before_cancel, _, _) = read_resume_slot(&harness.db, "bot-1", "conv-1");
-    assert_eq!(tok_before_cancel.as_deref(), Some("sess-reseeded-3"));
-
-    harness.set_script("#!/bin/sh\nsleep 5\n");
+    harness.set_script(&mock_acp_script(
+        &logs,
+        "hang_prompt",
+        "sess-cancel",
+        None,
+        &[],
+    ));
     let (_, turn5) = prepare_bot_chat_turn_with_registry(
         &harness.db,
         "bot-1",
@@ -328,40 +575,38 @@ printf '%s\n' '{{"type":"result","session_id":"sess-b01-'"$n"'","result":"ok-'"$
     let h5 = tokio::spawn(async move {
         run_bot_turn_with_semaphore(&rt5, &turn5, Some(&mut cancel_rx), sem5).await
     });
-    tokio::time::sleep(Duration::from_millis(80)).await;
+    tokio::time::sleep(Duration::from_millis(120)).await;
     let _ = cancel_tx.send(());
     let err5 = h5.await.expect("join 5").expect_err("turn 5 cancelled");
     assert_eq!(err5.0, "turn_cancelled");
-    let (tok_after_cancel, _, _) = read_resume_slot(&harness.db, "bot-1", "conv-1");
     assert_eq!(
-        tok_after_cancel, None,
+        read_resume_slot(&harness.db, "bot-1", "conv-1").0,
+        None,
         "cancelled turn must leave token NULL"
     );
 
     harness.cleanup();
-    let _ = fs::remove_dir_all(&root_probe);
+    let _ = fs::remove_dir_all(&probe);
 }
 
 #[tokio::test]
 async fn b03_done_conflict_prevents_resume_rotation_in_runner() {
     let probe = std::env::temp_dir().join(format!("b03-probe-{}", uuid::Uuid::new_v4()));
-    fs::create_dir_all(&probe).expect("create probe");
+    let logs = probe.join("logs");
+    fs::create_dir_all(&logs).expect("create logs");
     let started = probe.join("started");
     let release = probe.join("release");
-    let script = format!(
-        r#"#!/bin/sh
-touch "{started}"
-i=0
-while [ ! -f "{release}" ] && [ "$i" -lt 200 ]; do
-  sleep 0.02
-  i=$((i + 1))
-done
-printf '%s\n' '{{"type":"result","session_id":"must-not-persist","result":"late ok"}}'
-"#,
-        started = started.display(),
-        release = release.display(),
+    let harness = DirectHarness::new(
+        "b03-harness",
+        "agy",
+        &mock_acp_script(
+            &logs,
+            "normal",
+            "must-not-persist",
+            Some((&started, &release)),
+            &[],
+        ),
     );
-    let harness = DirectHarness::new("b03-harness", "claude", &script);
     let (prep, turn) = prepare_bot_chat_turn_with_registry(
         &harness.db,
         "bot-1",
@@ -381,11 +626,12 @@ printf '%s\n' '{{"type":"result","session_id":"must-not-persist","result":"late 
     let handle =
         tokio::spawn(async move { run_bot_turn_with_semaphore(&rt, &turn, None, sem).await });
 
+    let s1 = PathBuf::from(format!("{}-1", started.display()));
     let deadline = tokio::time::Instant::now() + TIMEOUT;
-    while !started.exists() && tokio::time::Instant::now() < deadline {
+    while !s1.exists() && tokio::time::Instant::now() < deadline {
         tokio::time::sleep(Duration::from_millis(15)).await;
     }
-    assert!(started.exists());
+    assert!(s1.exists());
 
     harness
         .db
@@ -395,7 +641,7 @@ printf '%s\n' '{{"type":"result","session_id":"must-not-persist","result":"late 
             BotMessagePhase::Failed,
         )
         .expect("mark failed externally");
-    fs::write(&release, "").expect("release");
+    fs::write(format!("{}-1", release.display()), "").expect("release");
 
     let err = handle
         .await
@@ -538,8 +784,8 @@ async fn b05_e2e_instruction_change_forces_clean_reseed() {
     fs::create_dir_all(&logs).expect("create logs");
     let harness = DirectHarness::new(
         "b05-harness",
-        "claude",
-        &claude_logging_script(&logs, "sess-b05"),
+        "agy",
+        &mock_acp_script(&logs, "normal", "sess-b05", None, &[]),
     );
 
     let (_, turn1) = prepare_bot_chat_turn_with_registry(
@@ -558,6 +804,12 @@ async fn b05_e2e_instruction_change_forces_clean_reseed() {
     )
     .await
     .expect("turn 1 ok");
+    assert_eq!(
+        read_resume_slot(&harness.db, "bot-1", "conv-b05")
+            .0
+            .as_deref(),
+        Some("sess-b05-1")
+    );
 
     harness
         .db
@@ -584,14 +836,14 @@ async fn b05_e2e_instruction_change_forces_clean_reseed() {
     .await
     .expect("turn 2 ok");
 
-    let args2 = fs::read_to_string(logs.join("args-2.txt")).expect("read args 2");
+    let rpc2 = fs::read_to_string(logs.join("rpc-2.jsonl")).expect("read rpc 2");
     assert!(
-        !args2.contains("--resume\n"),
-        "instruction change must drop resume token and reseed: {args2}"
+        !rpc2.contains(r#""method":"session/resume""#),
+        "instruction change must drop resume token and reseed: {rpc2}"
     );
     assert!(
-        args2.contains("[Previous Conversation Handoff]"),
-        "reseeded turn must pass handoff context: {args2}"
+        rpc2.contains("[Previous Conversation Handoff]"),
+        "reseeded turn must pass handoff context: {rpc2}"
     );
 
     harness.cleanup();
@@ -675,25 +927,17 @@ fn b06_threshold_boundary_table_uses_gte_and_min_90k_half_window() {
 async fn b06_e2e_threshold_at_exact_90k_drops_resume_and_reseeds() {
     let logs = std::env::temp_dir().join(format!("b06-e2e-{}", uuid::Uuid::new_v4()));
     fs::create_dir_all(&logs).expect("create logs");
-    let script = format!(
-        r#"#!/bin/sh
-count_file="{dir}/count"
-n=0
-if [ -f "$count_file" ]; then n=$(cat "$count_file"); fi
-n=$((n + 1))
-printf '%s' "$n" > "$count_file"
-printf '%s\n' "$@" > "{dir}/args-$n.txt"
-if [ "$n" -eq 1 ]; then
-  printf '%s\n' '{{"type":"result","session_id":"sess-90k-1","result":"first","usage":{{"input_tokens":89999,"output_tokens":10}}}}'
-elif [ "$n" -eq 2 ]; then
-  printf '%s\n' '{{"type":"result","session_id":"sess-90k-2","result":"second","usage":{{"input_tokens":90000,"output_tokens":10}}}}'
-else
-  printf '%s\n' '{{"type":"result","session_id":"sess-90k-3","result":"third","usage":{{"input_tokens":100,"output_tokens":10}}}}'
-fi
-"#,
-        dir = logs.display()
+    let harness = DirectHarness::new(
+        "b06-harness",
+        "agy",
+        &mock_acp_script(
+            &logs,
+            "normal",
+            "sess-90k",
+            None,
+            &[(1, 89_999), (2, 90_000), (3, 100)],
+        ),
     );
-    let harness = DirectHarness::new("b06-harness", "claude", &script);
 
     for (idx, prompt) in ["turn 1", "turn 2", "turn 3"].iter().enumerate() {
         let (_, turn) = prepare_bot_chat_turn_with_registry(
@@ -714,19 +958,20 @@ fi
         .unwrap_or_else(|e| panic!("turn {} failed: {e:?}", idx + 1));
     }
 
-    let args2 = fs::read_to_string(logs.join("args-2.txt")).expect("args 2");
+    let rpc2 = fs::read_to_string(logs.join("rpc-2.jsonl")).expect("rpc 2");
     assert!(
-        args2.contains("--resume\nsess-90k-1\n"),
-        "89_999 tokens must resume: {args2}"
+        rpc2.contains(r#""method":"session/resume""#)
+            && rpc2.contains(r#""sessionId":"sess-90k-1""#),
+        "89_999 tokens must resume: {rpc2}"
     );
-    let args3 = fs::read_to_string(logs.join("args-3.txt")).expect("args 3");
+    let rpc3 = fs::read_to_string(logs.join("rpc-3.jsonl")).expect("rpc 3");
     assert!(
-        !args3.contains("--resume\n"),
-        "90_000 tokens must trigger >= reseed: {args3}"
+        !rpc3.contains(r#""method":"session/resume""#),
+        "90_000 tokens must trigger >= reseed: {rpc3}"
     );
     assert!(
-        args3.contains("[Previous Conversation Handoff]"),
-        "reseeded turn 3 must include handoff: {args3}"
+        rpc3.contains("[Previous Conversation Handoff]"),
+        "reseeded turn 3 must include handoff: {rpc3}"
     );
 
     harness.cleanup();
@@ -736,41 +981,21 @@ fi
 #[tokio::test]
 async fn b07_concurrent_turns_execute_strictly_in_user_seq_order_and_chain_resume_token() {
     let probe = std::env::temp_dir().join(format!("b07-probe-{}", uuid::Uuid::new_v4()));
-    fs::create_dir_all(&probe).expect("create probe");
-    let order_log = probe.join("order.log");
-    let started_1 = probe.join("started-1");
-    let release_1 = probe.join("release-1");
-    let script = format!(
-        r#"#!/bin/sh
-count_file="{dir}/count"
-n=0
-if [ -f "$count_file" ]; then n=$(cat "$count_file"); fi
-n=$((n + 1))
-printf '%s' "$n" > "$count_file"
-printf '%s\n' "$@" > "{dir}/args-$n.txt"
-prompt=""
-prev=""
-for arg in "$@"; do
-  if [ "$prev" = "-p" ]; then prompt="$arg"; fi
-  prev="$arg"
-done
-printf '%s:%s\n' "$n" "$prompt" >> "{order}"
-if [ "$n" -eq 1 ]; then
-  touch "{started1}"
-  i=0
-  while [ ! -f "{release1}" ] && [ "$i" -lt 200 ]; do
-    sleep 0.02
-    i=$((i + 1))
-  done
-fi
-printf '%s\n' '{{"type":"result","session_id":"sess-ord-'"$n"'","result":"ans-'"$n"'"}}'
-"#,
-        dir = probe.display(),
-        order = order_log.display(),
-        started1 = started_1.display(),
-        release1 = release_1.display(),
+    let logs = probe.join("logs");
+    fs::create_dir_all(&logs).expect("create logs");
+    let started = probe.join("started");
+    let release = probe.join("release");
+    let harness = DirectHarness::new(
+        "b07-harness",
+        "agy",
+        &mock_acp_script(
+            &logs,
+            "gate_first_only",
+            "sess-ord",
+            Some((&started, &release)),
+            &[],
+        ),
     );
-    let harness = DirectHarness::new("b07-harness", "claude", &script);
 
     let (p1, t1) = prepare_bot_chat_turn_with_registry(
         &harness.db,
@@ -798,11 +1023,12 @@ printf '%s\n' '{{"type":"result","session_id":"sess-ord-'"$n"'","result":"ans-'"
     let t1 = t1.expect("t1");
     let h1 = tokio::spawn(async move { run_bot_turn_with_semaphore(&rt1, &t1, None, sem1).await });
 
+    let s1 = PathBuf::from(format!("{}-1", started.display()));
     let deadline = tokio::time::Instant::now() + TIMEOUT;
-    while !started_1.exists() && tokio::time::Instant::now() < deadline {
+    while !s1.exists() && tokio::time::Instant::now() < deadline {
         tokio::time::sleep(Duration::from_millis(15)).await;
     }
-    assert!(started_1.exists());
+    assert!(s1.exists());
 
     let rt2 = harness.runtime.clone();
     let sem2 = Arc::clone(&harness.semaphore);
@@ -811,16 +1037,16 @@ printf '%s\n' '{{"type":"result","session_id":"sess-ord-'"$n"'","result":"ans-'"
 
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert_eq!(
-        fs::read_to_string(probe.join("count")).expect("count"),
+        fs::read_to_string(logs.join("count")).expect("count"),
         "1",
         "turn 2 must wait behind turn 1 in TurnOrderRegistry"
     );
 
-    fs::write(&release_1, "").expect("release 1");
-    assert_eq!(h1.await.expect("join 1").expect("ok 1"), "ans-1");
-    assert_eq!(h2.await.expect("join 2").expect("ok 2"), "ans-2");
+    fs::write(format!("{}-1", release.display()), "").expect("release 1");
+    assert_eq!(h1.await.expect("join 1").expect("ok 1"), "acp-reply-1");
+    assert_eq!(h2.await.expect("join 2").expect("ok 2"), "acp-reply-2");
 
-    let lines: Vec<String> = fs::read_to_string(&order_log)
+    let lines: Vec<String> = fs::read_to_string(logs.join("order.log"))
         .expect("order log")
         .lines()
         .map(ToOwned::to_owned)
@@ -829,10 +1055,11 @@ printf '%s\n' '{{"type":"result","session_id":"sess-ord-'"$n"'","result":"ans-'"
     assert!(lines[0].contains("FIRST_PROMPT"), "{lines:?}");
     assert!(lines[1].contains("SECOND_PROMPT"), "{lines:?}");
 
-    let args2 = fs::read_to_string(probe.join("args-2.txt")).expect("args 2");
+    let rpc2 = fs::read_to_string(logs.join("rpc-2.jsonl")).expect("rpc 2");
     assert!(
-        args2.contains("--resume\nsess-ord-1\n"),
-        "serialized turn 2 must resume turn 1's rotated token: {args2}"
+        rpc2.contains(r#""method":"session/resume""#)
+            && rpc2.contains(r#""sessionId":"sess-ord-1""#),
+        "serialized turn 2 must resume turn 1's rotated token: {rpc2}"
     );
 
     harness.cleanup();
@@ -1063,71 +1290,15 @@ fn b08_b09_b10_b12_b14_evidence_side_effects_tokens_and_retry_gate_contract() {
     assert!(!codex_unknown_item.is_side_effect_free());
 }
 
-fn mock_acp_python_script(log_dir: &Path, behavior: &str) -> String {
-    format!(
-        r#"#!/usr/bin/env python3
-import json, os, sys
-
-log_dir = {log_dir:?}
-behavior = {behavior:?}
-count_path = os.path.join(log_dir, "count")
-n = int(open(count_path).read()) + 1 if os.path.exists(count_path) else 1
-open(count_path, "w").write(str(n))
-log_path = os.path.join(log_dir, f"rpc-{{n}}.jsonl")
-
-def emit(obj):
-    sys.stdout.write(json.dumps(obj) + "\n")
-    sys.stdout.flush()
-
-for raw in sys.stdin:
-    raw = raw.strip()
-    if not raw:
-        continue
-    msg = json.loads(raw)
-    open(log_path, "a").write(raw + "\n")
-    if "method" not in msg:
-        continue
-    mid = msg.get("id")
-    method = msg["method"]
-    if method == "initialize":
-        emit({{"jsonrpc":"2.0","id":mid,"result":{{"protocolVersion":1,"agentCapabilities":{{"loadSession":True,"sessionCapabilities":{{"resume":{{}},"close":{{}}}}}}}}}})
-    elif method == "session/resume":
-        sid = msg["params"].get("sessionId", "")
-        if behavior == "snf_clean_then_ok":
-            emit({{"jsonrpc":"2.0","id":mid,"error":{{"code":-32002,"message":"session not found"}}}})
-        elif behavior == "snf_with_tool_call":
-            emit({{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":sid,"update":{{"sessionUpdate":"tool_call","toolCallId":"tc-1","title":"hidden tool","kind":"read"}}}}}})
-            emit({{"jsonrpc":"2.0","id":mid,"error":{{"code":-32002,"message":"session not found"}}}})
-        elif behavior == "snf_with_permission":
-            emit({{"jsonrpc":"2.0","id":901,"method":"session/request_permission","params":{{"sessionId":sid,"toolCall":{{"toolCallId":"tc-perm","kind":"edit"}},"options":[{{"optionId":"no","kind":"reject_once"}}]}}}})
-            _reply = sys.stdin.readline()
-            emit({{"jsonrpc":"2.0","id":mid,"error":{{"code":-32002,"message":"session not found"}}}})
-        elif behavior == "snf_always_fail_second":
-            emit({{"jsonrpc":"2.0","id":mid,"error":{{"code":-32002,"message":"session not found"}}}})
-        else:
-            emit({{"jsonrpc":"2.0","id":mid,"result":{{"sessionId":sid,"modes":{{"currentModeId":"plan","availableModes":[{{"id":"plan"}}]}},"models":{{"currentModelId":"gemini-4-neon","availableModels":[{{"modelId":"gemini-4-neon"}}]}}}}}})
-    elif method == "session/new":
-        if behavior == "snf_always_fail_second" and n >= 2:
-            emit({{"jsonrpc":"2.0","id":mid,"error":{{"code":-32002,"message":"session not found"}}}})
-        else:
-            emit({{"jsonrpc":"2.0","id":mid,"result":{{"sessionId":f"acp-sess-{{n}}","modes":{{"currentModeId":"plan","availableModes":[{{"id":"plan"}}]}},"models":{{"currentModelId":"gemini-4-neon","availableModels":[{{"modelId":"gemini-4-neon"}}]}}}}}})
-    elif method in ("session/set_mode", "session/set_config_option", "session/close"):
-        emit({{"jsonrpc":"2.0","id":mid,"result":{{}}}})
-    elif method == "session/prompt":
-        sid = msg["params"].get("sessionId", f"acp-sess-{{n}}")
-        emit({{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":sid,"update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":f"acp-reply-{{n}}"}}}}}}}})
-        emit({{"jsonrpc":"2.0","id":mid,"result":{{"stopReason":"end_turn","usage":{{"inputTokens":12,"outputTokens":4}}}}}})
-"#,
-        log_dir = log_dir.to_string_lossy(),
-        behavior = behavior,
-    )
-}
-
 #[tokio::test]
 async fn b08_b11_b14_acp_session_not_found_safe_retry_once_and_blocks_on_tool_or_permission() {
     let logs = std::env::temp_dir().join(format!("b08-acp-{}", uuid::Uuid::new_v4()));
     fs::create_dir_all(&logs).expect("create logs");
-    let harness = DirectHarness::new("b08-acp", "agy", &mock_acp_python_script(&logs, "normal"));
+    let harness = DirectHarness::new(
+        "b08-acp",
+        "agy",
+        &mock_acp_script(&logs, "normal", "acp-sess", None, &[]),
+    );
 
     let (_, t1) = prepare_bot_chat_turn_with_registry(
         &harness.db,
@@ -1150,7 +1321,13 @@ async fn b08_b11_b14_acp_session_not_found_safe_retry_once_and_blocks_on_tool_or
     assert_eq!(tok1.as_deref(), Some("acp-sess-1"));
     assert_eq!(epoch1, 1);
 
-    harness.set_script(&mock_acp_python_script(&logs, "snf_clean_then_ok"));
+    harness.set_script(&mock_acp_script(
+        &logs,
+        "snf_clean_then_ok",
+        "acp-sess",
+        None,
+        &[],
+    ));
     let (_, t2) = prepare_bot_chat_turn_with_registry(
         &harness.db,
         "bot-1",
@@ -1182,7 +1359,13 @@ async fn b08_b11_b14_acp_session_not_found_safe_retry_once_and_blocks_on_tool_or
     assert_eq!(tok2.as_deref(), Some("acp-sess-3"));
     assert_eq!(epoch2, 2);
 
-    harness.set_script(&mock_acp_python_script(&logs, "snf_with_tool_call"));
+    harness.set_script(&mock_acp_script(
+        &logs,
+        "snf_with_tool_call",
+        "acp-sess",
+        None,
+        &[],
+    ));
     let (_, t3) = prepare_bot_chat_turn_with_registry(
         &harness.db,
         "bot-1",
@@ -1207,7 +1390,7 @@ async fn b08_b11_b14_acp_session_not_found_safe_retry_once_and_blocks_on_tool_or
     );
     assert_eq!(read_resume_slot(&harness.db, "bot-1", "conv-acp").0, None);
 
-    harness.set_script(&mock_acp_python_script(&logs, "normal"));
+    harness.set_script(&mock_acp_script(&logs, "normal", "acp-sess", None, &[]));
     let (_, t4) = prepare_bot_chat_turn_with_registry(
         &harness.db,
         "bot-1",
@@ -1225,7 +1408,13 @@ async fn b08_b11_b14_acp_session_not_found_safe_retry_once_and_blocks_on_tool_or
     .await
     .expect("turn 4 ok");
 
-    harness.set_script(&mock_acp_python_script(&logs, "snf_with_permission"));
+    harness.set_script(&mock_acp_script(
+        &logs,
+        "snf_with_permission",
+        "acp-sess",
+        None,
+        &[],
+    ));
     let (_, t5) = prepare_bot_chat_turn_with_registry(
         &harness.db,
         "bot-1",
@@ -1249,7 +1438,7 @@ async fn b08_b11_b14_acp_session_not_found_safe_retry_once_and_blocks_on_tool_or
         "no retry spawn when session/request_permission occurred"
     );
 
-    harness.set_script(&mock_acp_python_script(&logs, "normal"));
+    harness.set_script(&mock_acp_script(&logs, "normal", "acp-sess", None, &[]));
     let (_, t6) = prepare_bot_chat_turn_with_registry(
         &harness.db,
         "bot-1",
@@ -1267,7 +1456,13 @@ async fn b08_b11_b14_acp_session_not_found_safe_retry_once_and_blocks_on_tool_or
     .await
     .expect("turn 6 ok");
 
-    harness.set_script(&mock_acp_python_script(&logs, "snf_always_fail_second"));
+    harness.set_script(&mock_acp_script(
+        &logs,
+        "snf_always_fail_second",
+        "acp-sess",
+        None,
+        &[],
+    ));
     let (_, t7) = prepare_bot_chat_turn_with_registry(
         &harness.db,
         "bot-1",
@@ -1300,8 +1495,8 @@ async fn b13_e2e_estop_before_preclear_keeps_slot_untouched_and_never_spawns_pro
     fs::create_dir_all(&logs).expect("create logs");
     let harness = DirectHarness::new(
         "b13-harness",
-        "claude",
-        &claude_logging_script(&logs, "sess-b13"),
+        "agy",
+        &mock_acp_script(&logs, "normal", "sess-b13", None, &[]),
     );
 
     let (_, t1) = prepare_bot_chat_turn_with_registry(
@@ -1363,7 +1558,11 @@ async fn b13_e2e_estop_before_preclear_keeps_slot_untouched_and_never_spawns_pro
 async fn b13_e2e_estop_after_preclear_blocks_retry_spawn_and_stderr_never_leaks_token() {
     let logs = std::env::temp_dir().join(format!("b13-retry-estop-{}", uuid::Uuid::new_v4()));
     fs::create_dir_all(&logs).expect("create logs");
-    let harness = DirectHarness::new("b13-retry", "agy", &mock_acp_python_script(&logs, "normal"));
+    let harness = DirectHarness::new(
+        "b13-retry",
+        "agy",
+        &mock_acp_script(&logs, "normal", "acp-sess", None, &[]),
+    );
 
     let (_, t1) = prepare_bot_chat_turn_with_registry(
         &harness.db,
@@ -1602,9 +1801,11 @@ async fn g6a_e2e_http_and_ws_never_expose_resume_token_hash_or_epoch() {
     let logs = root.join("logs");
     fs::create_dir_all(&logs).expect("create logs");
     let sentinel = "secret-session-sentinel-xyz987654";
-    let fixture =
-        ServerFixture::start_with_script(root.clone(), &claude_logging_script(&logs, sentinel))
-            .await;
+    let fixture = ServerFixture::start_with_script(
+        root.clone(),
+        &mock_acp_script(&logs, "normal", sentinel, None, &[]),
+    )
+    .await;
 
     let (st, created, _) = fixture
         .request(
@@ -1615,12 +1816,20 @@ async fn g6a_e2e_http_and_ws_never_expose_resume_token_hash_or_epoch() {
                 "slug": "bot-g6a-e2e",
                 "displayName": "Zero Exposure Bot",
                 "role": "researcher",
-                "provider": "claude",
                 "executionMode": "single_pass"
             }),
         )
         .await;
     assert_eq!(st, StatusCode::CREATED, "{created}");
+
+    let (st_patch, patched, _) = fixture
+        .request(
+            Method::PATCH,
+            "/api/bots/bot-g6a-e2e",
+            json!({ "agentHarness": "agy" }),
+        )
+        .await;
+    assert_eq!(st_patch, StatusCode::OK, "{patched}");
 
     let mut ws = fixture.connect_ws().await;
     let mut ws_frames = Vec::new();
@@ -1677,10 +1886,11 @@ async fn g6a_e2e_http_and_ws_never_expose_resume_token_hash_or_epoch() {
         assert!(saw_done, "turn must reach done over WS");
     }
 
-    let args2 = fs::read_to_string(logs.join("args-2.txt")).expect("args 2");
+    let rpc2 = fs::read_to_string(logs.join("rpc-2.jsonl")).expect("rpc 2");
     assert!(
-        args2.contains(&format!("exec\nresume\n{sentinel}-1\n")),
-        "turn 2 must actually resume stored token over full HTTP server flow: {args2}"
+        rpc2.contains(r#""method":"session/resume""#)
+            && rpc2.contains(&format!(r#""sessionId":"{sentinel}-1""#)),
+        "turn 2 must actually resume stored ACP token over full HTTP server flow: {rpc2}"
     );
 
     let (st_leg, _, raw_leg) = fixture

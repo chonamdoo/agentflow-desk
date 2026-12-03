@@ -120,6 +120,7 @@ impl ProviderAdapter for ClaudeAdapter {
             auto_fallback_priority: Some(2),
             af_coding_delegation: true,
             text_only_one_shot: true,
+            supports_isolated_bot_resume: false,
             usage_mode: UsageMode::PerTurnDelta,
         },
     };

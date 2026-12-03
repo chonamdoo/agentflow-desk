@@ -1633,7 +1633,6 @@ struct BotCliTurn {
     extra_env: BTreeMap<String, String>,
     extra_env_remove: Vec<String>,
     agy_env: Option<BTreeMap<String, String>>,
-    resume_token: Option<String>,
     context: Option<String>,
     instructions: Option<String>,
     shared_instructions: EffectiveInstructions,
@@ -2040,7 +2039,6 @@ impl BotCliTurn {
             extra_env: runtime_env.env,
             extra_env_remove: runtime_env.env_remove,
             agy_env,
-            resume_token: None,
             context: spec.context,
             instructions: spec.instructions,
             shared_instructions,
@@ -2239,9 +2237,8 @@ impl BotCliTurn {
         on_progress: impl FnMut(CliProgressSignal),
     ) -> Result<BotPassOutput, (CliTurnError, TurnExecutionEvidence)> {
         let mut cancel_rx = cancel_ctx.cancel;
-        let resume_requested = self
+        let resume_requested = pass
             .resume_token
-            .as_deref()
             .map(str::trim)
             .is_some_and(|s| !s.is_empty());
         let evidence_sink: TurnExecutionEvidenceSink = Arc::new(std::sync::Mutex::new(
@@ -2305,7 +2302,7 @@ impl BotCliTurn {
             let transport = provider
                 .launch(&TurnRequest {
                     prompt: pass.prompt,
-                    resume_token: self.resume_token.as_deref(),
+                    resume_token: pass.resume_token,
                     model: self.model.as_deref(),
                     effort: self.effort.as_deref(),
                     instructions: instructions.as_ref(),
@@ -2500,12 +2497,7 @@ impl BotCliTurn {
                 })
             }
             BotPassOutcome::Finished(Err(mut err)) => {
-                if let Some(tok) = self
-                    .resume_token
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
+                if let Some(tok) = pass.resume_token.map(str::trim).filter(|s| !s.is_empty()) {
                     err.message = err.message.replace(tok, "[session]");
                 }
                 let fallback = err
@@ -2579,6 +2571,7 @@ struct BotPassParams<'a> {
     thread_id: &'a str,
     turn_id: &'a str,
     prompt: &'a str,
+    resume_token: Option<&'a str>,
     instructions: &'a TurnInstructions,
     heartbeat_interval: Duration,
 }
@@ -2765,6 +2758,7 @@ async fn run_delegated_bot_turn(
                     thread_id: &host_turn.conversation_id,
                     turn_id: &delegated_turn_base,
                     prompt: task,
+                    resume_token: None,
                     instructions: &turn_instructions,
                     heartbeat_interval,
                 },
@@ -2806,6 +2800,7 @@ async fn run_delegated_bot_turn(
                 thread_id: &host_turn.conversation_id,
                 turn_id: &pass1_turn_id,
                 prompt: task,
+                resume_token: None,
                 instructions: &rewrite_instructions,
                 heartbeat_interval,
             },
@@ -2849,6 +2844,7 @@ async fn run_delegated_bot_turn(
                 thread_id: &host_turn.conversation_id,
                 turn_id: &pass2_turn_id,
                 prompt: &rewritten,
+                resume_token: None,
                 instructions: &pass2_instructions,
                 heartbeat_interval,
             },
@@ -3855,6 +3851,7 @@ struct PassExecRequest<'a> {
     thread_id: &'a str,
     turn_id: &'a str,
     prompt: &'a str,
+    resume_token: Option<&'a str>,
     instructions: &'a TurnInstructions,
     tool_profile: ToolProfile,
     subagent_roster: Option<&'a [ResolvedSubagentSlot]>,
@@ -3891,6 +3888,7 @@ async fn run_pass_with_failover_and_evidence(
                 thread_id: req.thread_id,
                 turn_id: req.turn_id,
                 prompt: req.prompt,
+                resume_token: req.resume_token,
                 instructions: req.instructions,
                 heartbeat_interval,
             },
@@ -3923,7 +3921,7 @@ async fn run_pass_with_failover_and_evidence(
 
     let backup_context = if primary_cli.context.is_some() {
         primary_cli.context.clone()
-    } else if primary_cli.resume_token.is_some() {
+    } else if req.resume_token.is_some() {
         load_turn_context(runtime, turn).await.ok().flatten()
     } else {
         None
@@ -3964,6 +3962,7 @@ async fn run_pass_with_failover_and_evidence(
                     thread_id: req.thread_id,
                     turn_id: &failover_turn_id,
                     prompt: req.prompt,
+                    resume_token: None,
                     instructions: req.instructions,
                     heartbeat_interval,
                 },
@@ -4095,6 +4094,7 @@ async fn run_single_subagent_task(
                             thread_id: &sub_thread_id,
                             turn_id: &sub_turn_id,
                             prompt: &task_call.task,
+                            resume_token: None,
                             instructions: &turn_instructions,
                             heartbeat_interval,
                         },
@@ -4174,6 +4174,7 @@ async fn run_single_subagent_task(
                                 thread_id: &sub_thread_id,
                                 turn_id: &failover_turn_id,
                                 prompt: &task_call.task,
+                                resume_token: None,
                                 instructions: &turn_instructions,
                                 heartbeat_interval,
                             },
@@ -4426,6 +4427,7 @@ async fn run_subagent_fanout_and_synthesis(
             thread_id: &turn.conversation_id,
             turn_id: &synthesis_turn_id,
             prompt: &synthesis_prompt,
+            resume_token: None,
             instructions: req.base_instructions,
             tool_profile: primary_cli.tool_profile,
             subagent_roster: None,
@@ -4609,6 +4611,7 @@ async fn run_bot_passes(
     };
 
     let mut lease_epoch: Option<i64> = None;
+    let mut active_resume_token: Option<String> = None;
     let single_base_instructions = if !turn.is_deep_drill() {
         let instructions = cli.instructions.as_deref().unwrap_or_default();
         Some(TurnInstructions::with_bot_identity(
@@ -4634,29 +4637,32 @@ async fn run_bot_passes(
             .map_err(bot_db_error)?;
             lease_epoch = Some(lease.resume_epoch);
 
-            let candidate_token = if !turn.is_deep_drill() && merged_extra.is_none() {
-                let expected_hash = single_base_instructions.as_ref().and_then(|base_inst| {
-                    build_binding_hash_for_cli(
-                        &cli,
-                        base_inst,
-                        Some(&pool.slots),
-                        execution_mode,
-                        turn.user_seq - 1,
-                    )
-                });
-                match (
-                    lease.resume_token.as_deref(),
-                    lease.resume_binding_hash.as_deref(),
-                    expected_hash.as_deref(),
-                ) {
-                    (Some(tok), Some(stored), Some(expected)) if stored == expected => {
-                        Some(tok.to_owned())
+            let can_resume_isolated = SupportedProvider::from_id(&cli.provider)
+                .is_ok_and(SupportedProvider::supports_isolated_bot_resume);
+            let candidate_token =
+                if can_resume_isolated && !turn.is_deep_drill() && merged_extra.is_none() {
+                    let expected_hash = single_base_instructions.as_ref().and_then(|base_inst| {
+                        build_binding_hash_for_cli(
+                            &cli,
+                            base_inst,
+                            Some(&pool.slots),
+                            execution_mode,
+                            turn.user_seq - 1,
+                        )
+                    });
+                    match (
+                        lease.resume_token.as_deref(),
+                        lease.resume_binding_hash.as_deref(),
+                        expected_hash.as_deref(),
+                    ) {
+                        (Some(tok), Some(stored), Some(expected)) if stored == expected => {
+                            Some(tok.to_owned())
+                        }
+                        _ => None,
                     }
-                    _ => None,
-                }
-            } else {
-                None
-            };
+                } else {
+                    None
+                };
 
             let bot_id_for_dec = turn.bot_id().to_owned();
             let conv_id_for_dec = turn.conversation_id.clone();
@@ -4687,7 +4693,7 @@ async fn run_bot_passes(
             })
             .await
             .map_err(bot_db_error)?;
-            cli.resume_token = decision.effective_resume_token;
+            active_resume_token = decision.effective_resume_token;
             cli.context = merge_optional_context(decision.handoff_context, merged_extra.clone());
         }
     }
@@ -4713,6 +4719,7 @@ async fn run_bot_passes(
                 thread_id: &turn.conversation_id,
                 turn_id: turn.base_turn_id(),
                 prompt: &turn.prompt,
+                resume_token: active_resume_token.as_deref(),
                 instructions: &base_instructions,
                 tool_profile: cli.tool_profile,
                 subagent_roster: Some(&pool.slots),
@@ -4756,7 +4763,6 @@ async fn run_bot_passes(
                 {
                     check_bot_active(runtime, turn).await?;
                     let fresh_handoff = load_turn_context(runtime, turn).await?;
-                    cli.resume_token = None;
                     cli.context = merge_optional_context(fresh_handoff, merged_extra.clone());
                     let retry_turn_id = format!("{}:reseed", turn.base_turn_id());
                     run_pass_with_failover(
@@ -4769,6 +4775,7 @@ async fn run_bot_passes(
                             thread_id: &turn.conversation_id,
                             turn_id: &retry_turn_id,
                             prompt: &turn.prompt,
+                            resume_token: None,
                             instructions: &base_instructions,
                             tool_profile: cli.tool_profile,
                             subagent_roster: Some(&pool.slots),
@@ -4808,6 +4815,8 @@ async fn run_bot_passes(
             });
         }
         let text = direct_pass_answer(&first_out, &pool.slots, tool_events, &display_name)?;
+        let active_supports_resume = SupportedProvider::from_id(&active_cli.provider)
+            .is_ok_and(SupportedProvider::supports_isolated_bot_resume);
         let resume_rotation = match (
             lease_epoch,
             first_out
@@ -4817,7 +4826,7 @@ async fn run_bot_passes(
                 .filter(|s| !s.is_empty()),
         ) {
             (Some(expected_epoch), Some(new_token))
-                if matches!(turn.origin, BotChatOrigin::Direct) =>
+                if active_supports_resume && matches!(turn.origin, BotChatOrigin::Direct) =>
             {
                 build_binding_hash_for_cli(
                     active_cli,
@@ -4872,6 +4881,7 @@ async fn run_bot_passes(
             thread_id: &turn.conversation_id,
             turn_id: &pass1_turn_id,
             prompt: &turn.prompt,
+            resume_token: None,
             instructions: &rewrite_instructions,
             tool_profile: ToolProfile::NoTools,
             subagent_roster: None,
@@ -4921,6 +4931,7 @@ async fn run_bot_passes(
             thread_id: &turn.conversation_id,
             turn_id: &pass2_turn_id,
             prompt: &rewritten,
+            resume_token: None,
             instructions: &base_pass2_instructions,
             tool_profile: cli.tool_profile,
             subagent_roster: Some(&pool.slots),
@@ -7181,6 +7192,7 @@ done
                     thread_id: &turn.conversation_id,
                     turn_id: turn.base_turn_id(),
                     prompt: &turn.prompt,
+                    resume_token: None,
                     instructions: &helper_instructions,
                     heartbeat_interval: Duration::from_secs(5),
                 },
@@ -7203,6 +7215,7 @@ done
                     thread_id: &turn.conversation_id,
                     turn_id: turn.base_turn_id(),
                     prompt: &turn.prompt,
+                    resume_token: None,
                     instructions: &helper_instructions,
                     heartbeat_interval: Duration::from_secs(5),
                 },
@@ -7246,6 +7259,7 @@ done
                     thread_id: &turn.conversation_id,
                     turn_id: turn.base_turn_id(),
                     prompt: &turn.prompt,
+                    resume_token: None,
                     instructions: &helper_instructions,
                     heartbeat_interval: Duration::from_secs(5),
                 },
