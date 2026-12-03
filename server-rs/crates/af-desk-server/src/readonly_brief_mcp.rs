@@ -1146,6 +1146,12 @@ fn source_envelope_schema() -> Value {
 /// Returns the canonical `tools/list` definitions for the `afdesk_ro` server.
 pub fn readonly_brief_tool_definitions() -> Vec<Value> {
     let envelope = source_envelope_schema();
+    let annotations = json!({
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+    });
     vec![
         json!({
             "name": TOOL_GET_PROJECT_BRIEF,
@@ -1201,6 +1207,7 @@ pub fn readonly_brief_tool_definitions() -> Vec<Value> {
                 "required": ["schema", "projectId", "observedAt", "sources", "derived"],
                 "additionalProperties": false,
             },
+            "annotations": annotations,
         }),
         json!({
             "name": TOOL_GET_QA_STATUS,
@@ -1230,6 +1237,7 @@ pub fn readonly_brief_tool_definitions() -> Vec<Value> {
                 "required": ["schema", "projectId", "observedAt", "qa", "qaAllRequiredPass"],
                 "additionalProperties": false,
             },
+            "annotations": annotations,
         }),
         json!({
             "name": TOOL_LIST_INCOMPLETE_ITEMS,
@@ -1265,6 +1273,7 @@ pub fn readonly_brief_tool_definitions() -> Vec<Value> {
                 "required": ["schema", "projectId", "observedAt", "work", "incompleteCount"],
                 "additionalProperties": false,
             },
+            "annotations": annotations,
         }),
         json!({
             "name": TOOL_GET_AF_RUNS,
@@ -1304,6 +1313,7 @@ pub fn readonly_brief_tool_definitions() -> Vec<Value> {
                 ],
                 "additionalProperties": false,
             },
+            "annotations": annotations,
         }),
     ]
 }
