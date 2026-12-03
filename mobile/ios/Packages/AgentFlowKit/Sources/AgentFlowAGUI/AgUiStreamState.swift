@@ -84,6 +84,9 @@ public struct AgUiSessionState: Sendable, Equatable {
     public var roomProgressByRoomId: [String: RoomProgressEvent]
     public var progressGuard: ProgressLivenessGuard
     public var botChatRevision: Int
+    public var activeConversationId: String?
+    public var activeStreamMessageId: String?
+    public var lastTerminalBotChatMessage: BotChatMessageEvent?
 
     public init(
         connectionStatus: AgUiStreamConnectionStatus = .disconnected,
@@ -107,7 +110,10 @@ public struct AgUiSessionState: Sendable, Equatable {
         lastHeartbeatSequence: Int = 0,
         roomProgressByRoomId: [String: RoomProgressEvent] = [:],
         progressGuard: ProgressLivenessGuard = ProgressLivenessGuard(),
-        botChatRevision: Int = 0
+        botChatRevision: Int = 0,
+        activeConversationId: String? = nil,
+        activeStreamMessageId: String? = nil,
+        lastTerminalBotChatMessage: BotChatMessageEvent? = nil
     ) {
         self.connectionStatus = connectionStatus
         self.activeRunId = activeRunId
@@ -131,6 +137,9 @@ public struct AgUiSessionState: Sendable, Equatable {
         self.roomProgressByRoomId = roomProgressByRoomId
         self.progressGuard = progressGuard
         self.botChatRevision = botChatRevision
+        self.activeConversationId = activeConversationId
+        self.activeStreamMessageId = activeStreamMessageId
+        self.lastTerminalBotChatMessage = lastTerminalBotChatMessage
     }
 
     public var estopActive: Bool {
@@ -153,6 +162,8 @@ public enum AgUiStateReducer {
             next.activeInterrupt = nil
             next.liveProgressLabel = nil
             next.liveProgressPhase = nil
+            next.activeStreamMessageId = nil
+            next.lastTerminalBotChatMessage = nil
             next.lastProgressTimestampMs = timestamp
             next.lastHeartbeatSequence += 1
 
@@ -161,6 +172,7 @@ public enum AgUiStateReducer {
             next.isRunning = false
             next.liveProgressLabel = nil
             next.liveProgressPhase = nil
+            next.activeStreamMessageId = nil
             next.progressGuard.markRunTerminal(runId)
             if outcome == .interrupt {
                 next.activeInterrupt = interrupt
@@ -173,6 +185,7 @@ public enum AgUiStateReducer {
             next.isRunning = false
             next.liveProgressLabel = nil
             next.liveProgressPhase = nil
+            next.activeStreamMessageId = nil
             next.progressGuard.markRunTerminal(runId)
             next.lastRunError = code.map { "[\($0)] \(message)" } ?? message
 
@@ -190,6 +203,9 @@ public enum AgUiStateReducer {
             }
 
         case .textMessageStart(let messageId, let role, let timestamp):
+            if role == .assistant, let normalizedId = BotMessageMergePolicy.normalizedId(messageId) {
+                next.activeStreamMessageId = normalizedId
+            }
             if let index = next.messages.firstIndex(where: { $0.id == messageId }) {
                 // A replayed start (reconnect) restarts the message instead of appending to it twice.
                 next.messages[index].text = ""
@@ -224,6 +240,9 @@ public enum AgUiStateReducer {
         case .textMessageEnd(let messageId, _):
             if let index = next.messages.firstIndex(where: { $0.id == messageId }) {
                 next.messages[index].isFinished = true
+            }
+            if next.activeStreamMessageId == messageId {
+                next.activeStreamMessageId = nil
             }
             next.progressGuard.markMessageTerminal(messageId)
 
@@ -361,16 +380,9 @@ public enum AgUiStateReducer {
                 next.progressGuard.markTurnTerminal(turnId)
                 next.liveProgressLabel = nil
                 next.liveProgressPhase = nil
-            } else if name == "bot.chat.message", let obj = value.objectValue {
-                next.botChatRevision += 1
-                let phase = obj["phase"]?.stringValue?.lowercased()
-                if (phase == "done" || phase == "failed"),
-                   let messageId = obj["messageId"]?.stringValue,
-                   !messageId.isEmpty {
-                    next.progressGuard.markMessageTerminal(messageId)
-                    next.liveProgressLabel = nil
-                    next.liveProgressPhase = nil
-                }
+            } else if name == "bot.chat.message", let obj = value.objectValue,
+                      let event = decodeFromContent(BotChatMessageEvent.self, content: obj) {
+                applyBotChatMessage(event, timestamp: timestamp, to: &next)
             }
 
         case .botBrowserStep(let step, _):
@@ -388,8 +400,42 @@ public enum AgUiStateReducer {
         case .botChatProgress(let progress, let timestamp):
             applyBotChatProgress(progress, timestamp: timestamp, to: &next)
 
+        case .botChatMessage(let message, let timestamp):
+            applyBotChatMessage(message, timestamp: timestamp, to: &next)
+
         case .roomProgress(let progress, let timestamp):
             applyRoomProgress(progress, timestamp: timestamp, to: &next)
+        }
+        return next
+    }
+
+    public static func reconcileStream(
+        with messages: [BotChatMessage],
+        conversationId: String?,
+        in state: AgUiSessionState
+    ) -> AgUiSessionState {
+        var next = state
+        let targetConv = BotMessageMergePolicy.normalizedId(conversationId ?? state.activeConversationId)
+        if let targetConv {
+            next.activeConversationId = targetConv
+        }
+        guard let targetConv,
+              let streamMessageId = BotMessageMergePolicy.normalizedId(next.activeStreamMessageId) else {
+            return next
+        }
+        if BotMessageMergePolicy.shouldReleaseStream(
+            streamMessageId: streamMessageId,
+            streamConversationId: targetConv,
+            mergedMessages: messages,
+            terminalEvent: next.lastTerminalBotChatMessage
+        ) {
+            next.progressGuard.markMessageTerminal(streamMessageId)
+            next.liveProgressLabel = nil
+            next.liveProgressPhase = nil
+            next.activeStreamMessageId = nil
+            if let index = next.messages.firstIndex(where: { $0.id == streamMessageId }) {
+                next.messages[index].isFinished = true
+            }
         }
         return next
     }
@@ -423,6 +469,12 @@ public enum AgUiStateReducer {
         timestamp: Int64,
         to state: inout AgUiSessionState
     ) {
+        guard BotMessageMergePolicy.matchesConversation(
+            eventConversationId: progress.conversationId,
+            activeConversationId: state.activeConversationId
+        ) else {
+            return
+        }
         let finishedMessageIds = Set(state.messages.filter(\.isFinished).map(\.id))
         guard state.lastRunError == nil,
               state.progressGuard.canAccept(
@@ -433,6 +485,9 @@ public enum AgUiStateReducer {
               ) else {
             return
         }
+        if let messageId = BotMessageMergePolicy.normalizedId(progress.messageId) {
+            state.activeStreamMessageId = messageId
+        }
         let cleaned = progress.label.trimmingCharacters(in: .whitespacesAndNewlines)
         if !cleaned.isEmpty {
             state.liveProgressLabel = cleaned
@@ -442,6 +497,34 @@ public enum AgUiStateReducer {
         }
         state.lastProgressTimestampMs = timestamp
         state.lastHeartbeatSequence += 1
+    }
+
+    private static func applyBotChatMessage(
+        _ message: BotChatMessageEvent,
+        timestamp: Int64,
+        to state: inout AgUiSessionState
+    ) {
+        guard BotMessageMergePolicy.matchesConversation(
+            eventConversationId: message.conversationId,
+            activeConversationId: state.activeConversationId
+        ) else {
+            return
+        }
+        state.botChatRevision += 1
+        guard BotMessageMergePolicy.isFinal(message.phase),
+              let messageId = BotMessageMergePolicy.normalizedId(message.messageId) else {
+            return
+        }
+        state.progressGuard.markMessageTerminal(messageId)
+        state.lastTerminalBotChatMessage = message
+        if state.activeStreamMessageId == nil || state.activeStreamMessageId == messageId {
+            state.liveProgressLabel = nil
+            state.liveProgressPhase = nil
+            state.activeStreamMessageId = nil
+        }
+        if let index = state.messages.firstIndex(where: { $0.id == messageId }) {
+            state.messages[index].isFinished = true
+        }
     }
 
     private static func applyRoomProgress(

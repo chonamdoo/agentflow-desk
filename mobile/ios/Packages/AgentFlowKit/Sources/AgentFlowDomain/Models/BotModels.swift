@@ -76,6 +76,46 @@ public enum BotChatRole: String, Codable, Sendable, Equatable, Hashable {
     }
 }
 
+public enum BotMessagePhase: String, Codable, Sendable, Equatable, Hashable {
+    case pending
+    case pass1
+    case pass2
+    case done
+    case failed
+    case unknown
+
+    public init(rawOptional: String?) {
+        switch rawOptional?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "pending":
+            self = .pending
+        case "pass1":
+            self = .pass1
+        case "pass2":
+            self = .pass2
+        case "done":
+            self = .done
+        case "failed":
+            self = .failed
+        default:
+            self = .unknown
+        }
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        let raw = try? container.decode(String.self)
+        self = BotMessagePhase(rawOptional: raw)
+    }
+
+    public var isFinal: Bool {
+        self == .done || self == .failed
+    }
+
+    public var isInProgress: Bool {
+        self == .pending || self == .pass1 || self == .pass2
+    }
+}
+
 public struct BotChatMessage: Identifiable, Codable, Sendable, Equatable, Hashable {
     public let messageId: String
     public let conversationId: String
@@ -90,8 +130,36 @@ public struct BotChatMessage: Identifiable, Codable, Sendable, Equatable, Hashab
     public let toolEvents: [BotToolActivity]
     public let createdAt: Date?
     public let contentRevision: Int?
+    public let phase: BotMessagePhase
+    public let isFinal: Bool?
 
     public var id: String { messageId }
+
+    public var isFinalPhase: Bool {
+        phase.isFinal
+    }
+
+    public var isInProgress: Bool {
+        phase.isInProgress
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case messageId
+        case conversationId
+        case botId
+        case seq
+        case role
+        case content
+        case linkedRunId
+        case linkedApprovalId
+        case statusCode
+        case reasonCode
+        case toolEvents
+        case createdAt
+        case contentRevision
+        case phase
+        case isFinal
+    }
 
     public init(
         messageId: String,
@@ -106,7 +174,9 @@ public struct BotChatMessage: Identifiable, Codable, Sendable, Equatable, Hashab
         reasonCode: String? = nil,
         toolEvents: [BotToolActivity] = [],
         createdAt: Date? = nil,
-        contentRevision: Int? = nil
+        contentRevision: Int? = nil,
+        phase: BotMessagePhase = .unknown,
+        isFinal: Bool? = nil
     ) {
         self.messageId = messageId
         self.conversationId = conversationId
@@ -121,6 +191,48 @@ public struct BotChatMessage: Identifiable, Codable, Sendable, Equatable, Hashab
         self.toolEvents = toolEvents
         self.createdAt = createdAt
         self.contentRevision = contentRevision
+        self.phase = phase
+        self.isFinal = isFinal
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.messageId = try container.decode(String.self, forKey: .messageId)
+        self.conversationId = try container.decodeIfPresent(String.self, forKey: .conversationId) ?? ""
+        self.botId = try container.decodeIfPresent(String.self, forKey: .botId) ?? ""
+        self.seq = try container.decodeIfPresent(Int.self, forKey: .seq) ?? 0
+        self.role = try container.decodeIfPresent(BotChatRole.self, forKey: .role) ?? .assistant
+        self.content = try container.decodeIfPresent(String.self, forKey: .content) ?? ""
+        self.linkedRunId = try container.decodeIfPresent(String.self, forKey: .linkedRunId)
+        self.linkedApprovalId = try container.decodeIfPresent(String.self, forKey: .linkedApprovalId)
+        self.statusCode = try container.decodeIfPresent(String.self, forKey: .statusCode)
+        self.reasonCode = try container.decodeIfPresent(String.self, forKey: .reasonCode)
+        self.toolEvents = try container.decodeIfPresent([BotToolActivity].self, forKey: .toolEvents) ?? []
+        self.createdAt = try container.decodeIfPresent(Date.self, forKey: .createdAt)
+        self.contentRevision = try container.decodeIfPresent(Int.self, forKey: .contentRevision)
+        let rawPhase = try? container.decodeIfPresent(String.self, forKey: .phase)
+        self.phase = BotMessagePhase(rawOptional: rawPhase)
+        self.isFinal = try? container.decodeIfPresent(Bool.self, forKey: .isFinal)
+    }
+
+    public func withToolEvents(_ nextToolEvents: [BotToolActivity]) -> BotChatMessage {
+        BotChatMessage(
+            messageId: messageId,
+            conversationId: conversationId,
+            botId: botId,
+            seq: seq,
+            role: role,
+            content: content,
+            linkedRunId: linkedRunId,
+            linkedApprovalId: linkedApprovalId,
+            statusCode: statusCode,
+            reasonCode: reasonCode,
+            toolEvents: nextToolEvents,
+            createdAt: createdAt,
+            contentRevision: contentRevision,
+            phase: phase,
+            isFinal: isFinal
+        )
     }
 }
 

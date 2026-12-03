@@ -279,6 +279,7 @@ public struct BotLiveRunView: View {
     private let botName: String
     private let runId: String?
     private let botSummary: BotSummary?
+    private let activeConversationId: String?
     private let chatMessages: [BotChatMessage]
     private let deliverables: [DeliverableReceipt]
     private let hasPendingApproval: Bool
@@ -371,6 +372,7 @@ public struct BotLiveRunView: View {
         initialDraft: String? = nil,
         onConsumeInitialDraft: (() -> Void)? = nil,
         botSummary: BotSummary? = nil,
+        activeConversationId: String? = nil,
         chatMessages: [BotChatMessage] = [],
         deliverables: [DeliverableReceipt] = [],
         hasPendingApproval: Bool,
@@ -435,6 +437,7 @@ public struct BotLiveRunView: View {
         self.botName = botName
         self.runId = runId
         self.botSummary = botSummary
+        self.activeConversationId = activeConversationId
         self.chatMessages = chatMessages
         self.deliverables = deliverables
         self.hasPendingApproval = hasPendingApproval
@@ -931,8 +934,17 @@ public struct BotLiveRunView: View {
                 runStartedAt = Date()
                 lastEventAt = Date()
             }
+            viewModel.updateActiveConversationId(activeConversationId)
+            viewModel.reconcileStream(with: chatMessages, conversationId: activeConversationId)
             viewModel.connect(botId: botId, runId: runId)
             onLoadPreSendContext?()
+        }
+        .onChange(of: activeConversationId) { _, nextConversationId in
+            viewModel.updateActiveConversationId(nextConversationId)
+            viewModel.reconcileStream(with: chatMessages, conversationId: nextConversationId)
+        }
+        .onChange(of: chatMessages) { _, nextMessages in
+            viewModel.reconcileStream(with: nextMessages, conversationId: activeConversationId)
         }
         .onChange(of: runId) { _, nextRunId in
             viewModel.connect(botId: botId, runId: nextRunId)
@@ -1017,9 +1029,10 @@ public struct BotLiveRunView: View {
             .overlay(RoundedRectangle(cornerRadius: AgentFlowRadius.lg, style: .continuous).strokeBorder(palette.line2, lineWidth: 1))
 
         case .system:
+            let isFailed = message.phase == .failed || message.statusCode?.lowercased() == "failed"
             InlineNotice(
-                tone: message.statusCode?.lowercased() == "failed" ? .failed : .idle,
-                icon: message.statusCode?.lowercased() == "failed" ? "exclamationmark.triangle" : "info.circle",
+                tone: isFailed ? .failed : .idle,
+                icon: isFailed ? "exclamationmark.triangle" : "info.circle",
                 title: "시스템 안내",
                 detail: message.content
             )

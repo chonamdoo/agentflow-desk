@@ -132,6 +132,18 @@ public final class BotLiveStreamViewModel {
         }
     }
 
+    public func updateActiveConversationId(_ conversationId: String?) {
+        sessionState.activeConversationId = BotMessageMergePolicy.normalizedId(conversationId)
+    }
+
+    public func reconcileStream(with messages: [BotChatMessage], conversationId: String?) {
+        sessionState = AgUiStateReducer.reconcileStream(
+            with: messages,
+            conversationId: conversationId,
+            in: sessionState
+        )
+    }
+
     public func reconnect() {
         guard let currentBotId else { return }
         connect(botId: currentBotId, runId: currentRunId)

@@ -651,6 +651,28 @@ public struct RoomMessage: Identifiable, Codable, Sendable, Equatable, Hashable 
         status.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "failed"
     }
 
+    public func withToolEvents(_ nextToolEvents: [BotToolActivity]) -> RoomMessage {
+        RoomMessage(
+            messageId: messageId,
+            roomId: roomId,
+            senderRole: senderRole,
+            senderBotId: senderBotId,
+            content: content,
+            hop: hop,
+            turnSeq: turnSeq,
+            handoffTo: handoffTo,
+            handoffSummary: handoffSummary,
+            inRoomHandoff: inRoomHandoff,
+            qaRequestId: qaRequestId,
+            provider: provider,
+            model: model,
+            status: status,
+            toolEvents: nextToolEvents,
+            createdAt: createdAt,
+            contentRevision: contentRevision
+        )
+    }
+
     public var isPassSignal: Bool {
         senderRole == .assistant
             && content.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "(pass)"
@@ -1251,15 +1273,7 @@ public struct RoomSummary: Identifiable, Sendable, Equatable, Hashable {
     ) -> RoomSummary {
         var nextMessages = messages
         if let idx = nextMessages.firstIndex(where: { $0.messageId == message.messageId }) {
-            let existing = nextMessages[idx]
-            if MessageRevisionMergePolicy.shouldReplace(
-                existingRevision: existing.contentRevision,
-                existingContent: existing.content,
-                incomingRevision: message.contentRevision,
-                incomingContent: message.content
-            ) {
-                nextMessages[idx] = message
-            }
+            nextMessages[idx] = BotMessageMergePolicy.pick(local: nextMessages[idx], incoming: message)
         } else {
             nextMessages.append(message)
         }
@@ -1303,14 +1317,7 @@ public struct RoomSummary: Identifiable, Sendable, Equatable, Hashable {
         }
         for candidate in messages {
             if let existing = byId[candidate.messageId] {
-                if MessageRevisionMergePolicy.shouldReplace(
-                    existingRevision: existing.contentRevision,
-                    existingContent: existing.content,
-                    incomingRevision: candidate.contentRevision,
-                    incomingContent: candidate.content
-                ) {
-                    byId[candidate.messageId] = candidate
-                }
+                byId[candidate.messageId] = BotMessageMergePolicy.pick(local: existing, incoming: candidate)
             } else {
                 orderedIds.append(candidate.messageId)
                 byId[candidate.messageId] = candidate
@@ -1349,30 +1356,6 @@ public struct RoomSummary: Identifiable, Sendable, Equatable, Hashable {
             activeChainTokenBudget: activeChainTokenBudget,
             ownerCards: ownerCards
         )
-    }
-}
-
-public enum MessageRevisionMergePolicy {
-    public static func shouldReplace(
-        existingRevision: Int?,
-        existingContent: String,
-        incomingRevision: Int?,
-        incomingContent: String
-    ) -> Bool {
-        if let existingRevision, let incomingRevision {
-            if incomingRevision < existingRevision { return false }
-            if incomingRevision > existingRevision { return true }
-            return incomingContent.count >= existingContent.count
-        }
-        if let existingRevision, incomingRevision == nil {
-            if existingRevision > 0 { return false }
-            return incomingContent.count >= existingContent.count
-        }
-        if existingRevision == nil, let incomingRevision {
-            if incomingRevision == 0 && incomingContent.count < existingContent.count { return false }
-            return true
-        }
-        return incomingContent.count >= existingContent.count
     }
 }
 

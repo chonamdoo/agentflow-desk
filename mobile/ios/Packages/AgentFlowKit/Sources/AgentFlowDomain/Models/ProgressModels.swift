@@ -95,6 +95,55 @@ public struct BotChatProgressEvent: Codable, Sendable, Equatable, Hashable {
     }
 }
 
+public struct BotChatMessageEvent: Codable, Sendable, Equatable, Hashable {
+    public let botId: String
+    public let conversationId: String
+    public let messageId: String
+    public let phase: BotMessagePhase
+    public let isFinal: Bool?
+    public let contentRevision: Int?
+
+    public init(
+        botId: String = "",
+        conversationId: String = "",
+        messageId: String,
+        phase: BotMessagePhase = .unknown,
+        isFinal: Bool? = nil,
+        contentRevision: Int? = nil
+    ) {
+        self.botId = botId
+        self.conversationId = conversationId
+        self.messageId = messageId
+        self.phase = phase
+        self.isFinal = isFinal
+        self.contentRevision = contentRevision
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case botId
+        case conversationId
+        case messageId
+        case phase
+        case isFinal
+        case contentRevision
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.botId = (try? container.decodeIfPresent(String.self, forKey: .botId)) ?? ""
+        self.conversationId = (try? container.decodeIfPresent(String.self, forKey: .conversationId)) ?? ""
+        self.messageId = try container.decode(String.self, forKey: .messageId)
+        let rawPhase = try? container.decodeIfPresent(String.self, forKey: .phase)
+        self.phase = BotMessagePhase(rawOptional: rawPhase)
+        self.isFinal = try? container.decodeIfPresent(Bool.self, forKey: .isFinal)
+        self.contentRevision = try? container.decodeIfPresent(Int.self, forKey: .contentRevision)
+    }
+
+    public var isPhaseFinal: Bool {
+        phase.isFinal
+    }
+}
+
 /// Ephemeral progress heartbeat emitted for an active multi-bot room turn (`room.progress`).
 public struct RoomProgressEvent: Codable, Sendable, Equatable, Hashable {
     public let roomId: String

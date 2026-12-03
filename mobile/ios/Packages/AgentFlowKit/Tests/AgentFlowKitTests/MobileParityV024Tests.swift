@@ -226,7 +226,7 @@ final class MobileParityV024Tests: XCTestCase {
         XCTAssertEqual(state.lastHeartbeatSequence, seqBeforeLateTurn)
 
         let doneBotMessage = try SseLineParser.decodeAgUiEvent(
-            from: SseFrame(data: #"{"type":"bot.chat.message","payload":{"messageId":"msg-9","phase":"done"},"timestamp":4000}"#)
+            from: SseFrame(data: #"{"type":"bot.chat.message","payload":{"botId":"bot-1","conversationId":"c1","messageId":"msg-9","phase":"done","isFinal":true},"timestamp":4000}"#)
         )
         state = AgUiStateReducer.apply(doneBotMessage, to: state)
         let seqBeforeLateBot = state.lastHeartbeatSequence
@@ -593,10 +593,18 @@ final class MobileParityV024Tests: XCTestCase {
     }
 
     func testBotChatRevisionIncrementsAcrossPhases() {
-        var live = AgUiSessionState()
+        var live = AgUiSessionState(activeConversationId: "conv-1")
+        let missingConvEvent = AgUiEvent.custom(name: "bot.chat.message", value: .object([
+            "botId": .string("bot-1"), "messageId": .string("reply"), "phase": .string("done")
+        ]), timestamp: 0)
+        live = AgUiStateReducer.apply(missingConvEvent, to: live)
+        XCTAssertEqual(live.botChatRevision, 0)
         for phase in ["pass1", "pass2", "done"] {
             let event = AgUiEvent.custom(name: "bot.chat.message", value: .object([
-                "messageId": .string("reply"), "phase": .string(phase)
+                "botId": .string("bot-1"),
+                "conversationId": .string("conv-1"),
+                "messageId": .string("reply"),
+                "phase": .string(phase)
             ]), timestamp: 0)
             live = AgUiStateReducer.apply(event, to: live)
         }
@@ -778,8 +786,10 @@ final class MobileParityV024Tests: XCTestCase {
               "type": "bot.chat.message",
               "payload": {
                 "botId": "bot-target",
+                "conversationId": "c1",
                 "messageId": "m-1",
-                "phase": "done"
+                "phase": "done",
+                "isFinal": true
               },
               "ts": 5000
             },
@@ -1148,7 +1158,9 @@ final class MobileParityV024Tests: XCTestCase {
             seq: 2,
             role: .assistant,
             content: "최신 확정 응답입니다.",
-            contentRevision: 5
+            contentRevision: 5,
+            phase: .done,
+            isFinal: true
         )
         let streamingMsg = BotChatMessage(
             messageId: "m-2",
@@ -1157,13 +1169,16 @@ final class MobileParityV024Tests: XCTestCase {
             seq: 3,
             role: .assistant,
             content: "스트리밍으로 누적된 충분히 긴 메시지입니다.",
-            contentRevision: nil
+            contentRevision: nil,
+            phase: .pass2,
+            isFinal: false
         )
         let reducer = BotsReducer()
         let loaded = reducer.reduce(
             state: BotsState(),
             intent: .botMessagesLoaded(
                 botId: "bot-1",
+                requestedConversationId: nil,
                 thread: BotChatThread(conversationId: "conv-1", messages: [existingMsg, streamingMsg])
             )
         )
@@ -1176,7 +1191,9 @@ final class MobileParityV024Tests: XCTestCase {
             seq: 2,
             role: .assistant,
             content: "지연된 구 리비전 3 응답입니다. 길어도 덮어쓰면 안 됩니다.",
-            contentRevision: 3
+            contentRevision: 3,
+            phase: .done,
+            isFinal: true
         )
         let shorterRev0 = BotChatMessage(
             messageId: "m-2",
@@ -1184,13 +1201,16 @@ final class MobileParityV024Tests: XCTestCase {
             botId: "bot-1",
             seq: 3,
             role: .assistant,
-            content: "생각 중…",
-            contentRevision: 0
+            content: "갱신됨",
+            contentRevision: 0,
+            phase: .pass2,
+            isFinal: false
         )
         let afterStale = reducer.reduce(
             state: loaded.state,
             intent: .botMessagesLoaded(
                 botId: "bot-1",
+                requestedConversationId: "conv-1",
                 thread: BotChatThread(conversationId: "conv-1", messages: [staleRev3, shorterRev0])
             )
         )
@@ -1198,7 +1218,7 @@ final class MobileParityV024Tests: XCTestCase {
         let mergedM2 = try XCTUnwrap(afterStale.state.chatMessagesByBotId["bot-1"]?.first { $0.messageId == "m-2" })
         XCTAssertEqual(mergedM1.contentRevision, 5)
         XCTAssertEqual(mergedM1.content, "최신 확정 응답입니다.")
-        XCTAssertEqual(mergedM2.content, "스트리밍으로 누적된 충분히 긴 메시지입니다.")
+        XCTAssertEqual(mergedM2.content, "갱신됨")
 
         let newerRev6 = BotChatMessage(
             messageId: "m-1",
@@ -1207,12 +1227,15 @@ final class MobileParityV024Tests: XCTestCase {
             seq: 2,
             role: .assistant,
             content: "최종 수정본",
-            contentRevision: 6
+            contentRevision: 6,
+            phase: .done,
+            isFinal: true
         )
         let afterNewer = reducer.reduce(
             state: afterStale.state,
             intent: .botMessagesLoaded(
                 botId: "bot-1",
+                requestedConversationId: "conv-1",
                 thread: BotChatThread(conversationId: "conv-1", messages: [newerRev6])
             )
         )
@@ -1239,6 +1262,7 @@ final class MobileParityV024Tests: XCTestCase {
         let store = BotsStore(initialState: afterNewer.state, reducer: BotsReducer()) { _, _ in }
         await AppStores.handleFetchBotMessagesEffect(
             botId: "bot-1",
+            conversationId: "conv-1",
             botRepo: FailingBotMessagesRepo(errorToThrow: DomainError.serverRefused(code: "http_404", message: "not found")),
             notifyIfUnauthorized: { _ in },
             dispatch: { store.send($0) }
@@ -1250,6 +1274,7 @@ final class MobileParityV024Tests: XCTestCase {
 
         await AppStores.handleFetchBotMessagesEffect(
             botId: "bot-1",
+            conversationId: "conv-1",
             botRepo: FailingBotMessagesRepo(errorToThrow: DomainError.networkFailure("HTTP 500")),
             notifyIfUnauthorized: { _ in },
             dispatch: { store.send($0) }
@@ -1265,11 +1290,15 @@ final class MobileParityV024Tests: XCTestCase {
             seq: 1,
             role: .assistant,
             content: "새 대화의 첫 응답입니다.",
-            contentRevision: 1
+            contentRevision: 1,
+            phase: .done,
+            isFinal: true
         )
+        store.send(.selectBotConversation(botId: "bot-1", conversationId: "conv-2"))
         store.send(
             .botMessagesLoaded(
                 botId: "bot-1",
+                requestedConversationId: "conv-2",
                 thread: BotChatThread(conversationId: "conv-2", messages: [conv2Message])
             )
         )
@@ -1277,15 +1306,6 @@ final class MobileParityV024Tests: XCTestCase {
         XCTAssertNil(store.state.detailError)
         XCTAssertEqual(store.state.chatConversationIdByBotId["bot-1"], "conv-2")
         XCTAssertEqual(store.state.chatMessagesByBotId["bot-1"]?.map(\.messageId), ["m-conv2"])
-
-        store.send(
-            .botMessagesLoaded(
-                botId: "bot-1",
-                thread: BotChatThread(conversationId: nil, messages: [])
-            )
-        )
-        XCTAssertEqual(store.state.chatMessagesByBotId["bot-1"], [])
-        XCTAssertNil(store.state.chatConversationIdByBotId["bot-1"])
 
         let oldConvRow = BotChatMessage(
             messageId: "m-old",
@@ -1295,7 +1315,9 @@ final class MobileParityV024Tests: XCTestCase {
             role: .assistant,
             content: "이전 대화 응답",
             createdAt: Date(timeIntervalSince1970: 2_000),
-            contentRevision: 2
+            contentRevision: 2,
+            phase: .done,
+            isFinal: true
         )
         let newConvRow = BotChatMessage(
             messageId: "m-new",
@@ -1305,24 +1327,32 @@ final class MobileParityV024Tests: XCTestCase {
             role: .assistant,
             content: "새 대화 최신 응답",
             createdAt: Date(timeIntervalSince1970: 5_000),
-            contentRevision: 1
+            contentRevision: 1,
+            phase: .done,
+            isFinal: true
         )
         store.send(
             .botMessagesLoaded(
                 botId: "bot-1",
-                thread: BotChatThread(conversationId: "conv-old", messages: [oldConvRow])
+                requestedConversationId: nil,
+                thread: BotChatThread(conversationId: nil, messages: [oldConvRow, newConvRow])
             )
         )
+        XCTAssertEqual(store.state.chatConversationIdByBotId["bot-1"], "conv-2")
+        XCTAssertEqual(store.state.chatMessagesByBotId["bot-1"]?.map(\.messageId), ["m-conv2"])
+
+        store.send(.selectBotConversation(botId: "bot-1", conversationId: "conv-new"))
         store.send(
             .botMessagesLoaded(
                 botId: "bot-1",
-                thread: BotChatThread(conversationId: nil, messages: [oldConvRow, newConvRow])
+                requestedConversationId: "conv-new",
+                thread: BotChatThread(conversationId: "conv-new", messages: [newConvRow])
             )
         )
         XCTAssertEqual(store.state.chatConversationIdByBotId["bot-1"], "conv-new")
         XCTAssertEqual(store.state.chatMessagesByBotId["bot-1"]?.map(\.messageId), ["m-new"])
 
-        store.send(.botMessagesFailed(botId: "bot-1", message: "HTTP 500", isNotFound: false))
+        store.send(.botMessagesFailed(botId: "bot-1", requestedConversationId: "conv-new", message: "HTTP 500", isNotFound: false))
         XCTAssertEqual(store.state.detailError, "HTTP 500")
         XCTAssertEqual(store.state.detailErrorBotId, "bot-1")
         store.send(.detailFailed("HTTP 500"))
@@ -1331,6 +1361,7 @@ final class MobileParityV024Tests: XCTestCase {
         store.send(
             .botMessagesLoaded(
                 botId: "bot-1",
+                requestedConversationId: "conv-new",
                 thread: BotChatThread(conversationId: "conv-new", messages: [newConvRow])
             )
         )

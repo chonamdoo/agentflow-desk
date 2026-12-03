@@ -57,23 +57,56 @@ public final class AppStores {
 
     static func handleFetchBotMessagesEffect(
         botId: String,
+        conversationId: String? = nil,
+        generation: Int? = nil,
         botRepo: any BotRepository,
         notifyIfUnauthorized: @escaping @MainActor (Error) -> Void,
         dispatch: @escaping @MainActor (BotsIntent) -> Void
     ) async {
         do {
-            let thread = try await botRepo.fetchBotMessages(botId: botId, conversationId: nil)
-            dispatch(.botMessagesLoaded(botId: botId, thread: thread))
+            let thread = try await botRepo.fetchBotMessages(botId: botId, conversationId: conversationId)
+            dispatch(
+                .botMessagesLoaded(
+                    botId: botId,
+                    requestedConversationId: conversationId,
+                    generation: generation,
+                    thread: thread
+                )
+            )
         } catch let error as DomainError {
             if case .serverRefused(let code, _) = error, code == "http_404" {
-                dispatch(.botMessagesFailed(botId: botId, message: Self.errorMessage(error), isNotFound: true))
+                dispatch(
+                    .botMessagesFailed(
+                        botId: botId,
+                        requestedConversationId: conversationId,
+                        generation: generation,
+                        message: Self.errorMessage(error),
+                        isNotFound: true
+                    )
+                )
                 return
             }
             notifyIfUnauthorized(error)
-            dispatch(.botMessagesFailed(botId: botId, message: Self.errorMessage(error), isNotFound: false))
+            dispatch(
+                .botMessagesFailed(
+                    botId: botId,
+                    requestedConversationId: conversationId,
+                    generation: generation,
+                    message: Self.errorMessage(error),
+                    isNotFound: false
+                )
+            )
         } catch {
             notifyIfUnauthorized(error)
-            dispatch(.botMessagesFailed(botId: botId, message: Self.errorMessage(error), isNotFound: false))
+            dispatch(
+                .botMessagesFailed(
+                    botId: botId,
+                    requestedConversationId: conversationId,
+                    generation: generation,
+                    message: Self.errorMessage(error),
+                    isNotFound: false
+                )
+            )
         }
     }
 
@@ -343,9 +376,11 @@ public final class AppStores {
                         notifyIfUnauthorized(error)
                         dispatch(.botAutomationsFailed(Self.errorMessage(error)))
                     }
-                case .fetchBotMessages(let botId):
+                case .fetchBotMessages(let botId, let conversationId, let generation):
                     await Self.handleFetchBotMessagesEffect(
                         botId: botId,
+                        conversationId: conversationId,
+                        generation: generation,
                         botRepo: botRepo,
                         notifyIfUnauthorized: notifyIfUnauthorized,
                         dispatch: dispatch

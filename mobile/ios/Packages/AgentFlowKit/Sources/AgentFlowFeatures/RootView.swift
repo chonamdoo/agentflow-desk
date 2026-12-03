@@ -297,6 +297,7 @@ public struct RootView: View {
                     stores.bots.send(.consumeHandoffDraft(botId: botId))
                 },
                 botSummary: bot,
+                activeConversationId: stores.bots.state.chatConversationIdByBotId[botId],
                 chatMessages: stores.bots.state.chatMessagesByBotId[botId] ?? [],
                 deliverables: stores.bots.state.deliverables,
                 hasPendingApproval: stores.inbox.state.approvals.contains { $0.botId == botId },

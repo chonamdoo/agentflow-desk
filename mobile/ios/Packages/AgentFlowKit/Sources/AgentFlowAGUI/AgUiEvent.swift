@@ -200,6 +200,7 @@ public enum AgUiEvent: Codable, Sendable, Equatable, Hashable {
     case botBrowserWall(BotBrowserWallAlert, timestamp: Int64)
     case agentTurnProgress(AgentTurnProgressEvent, timestamp: Int64)
     case botChatProgress(BotChatProgressEvent, timestamp: Int64)
+    case botChatMessage(BotChatMessageEvent, timestamp: Int64)
     case roomProgress(RoomProgressEvent, timestamp: Int64)
 
     private enum CodingKeys: String, CodingKey {
@@ -382,7 +383,13 @@ public enum AgUiEvent: Codable, Sendable, Equatable, Hashable {
             } else {
                 self = .roomProgress(try RoomProgressEvent(from: decoder), timestamp: timestamp)
             }
-        case "agent.turn.completed", "agent.turn.failed", "agent.turn.cancelled", "bot.chat.message":
+        case "bot.chat.message":
+            if let wrapped = try container.decodeIfPresent(BotChatMessageEvent.self, forKey: .payload) {
+                self = .botChatMessage(wrapped, timestamp: timestamp)
+            } else {
+                self = .botChatMessage(try BotChatMessageEvent(from: decoder), timestamp: timestamp)
+            }
+        case "agent.turn.completed", "agent.turn.failed", "agent.turn.cancelled":
             let payloadValue = try container.decodeIfPresent(JsonValue.self, forKey: .payload)
                 ?? (try? JsonValue(from: decoder))
                 ?? .null
@@ -512,6 +519,10 @@ public enum AgUiEvent: Codable, Sendable, Equatable, Hashable {
         case .botChatProgress(let progress, let timestamp):
             try container.encode("bot.chat.progress", forKey: .type)
             try container.encode(progress, forKey: .payload)
+            try container.encode(timestamp, forKey: .timestamp)
+        case .botChatMessage(let message, let timestamp):
+            try container.encode("bot.chat.message", forKey: .type)
+            try container.encode(message, forKey: .payload)
             try container.encode(timestamp, forKey: .timestamp)
         case .roomProgress(let progress, let timestamp):
             try container.encode("room.progress", forKey: .type)

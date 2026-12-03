@@ -1430,26 +1430,30 @@ extension DtoMapper {
             reasonCode: dto.reasonCode,
             toolEvents: mapToolActivities(toolEvents: dto.toolEvents, toolCalls: dto.toolCalls),
             createdAt: dto.createdAt?.date,
-            contentRevision: dto.contentRevision
+            contentRevision: dto.contentRevision,
+            phase: BotMessagePhase(rawOptional: dto.phase),
+            isFinal: dto.isFinal
         )
     }
 
     static func mapBotChatThread(_ dto: BotChatMessagesResponseDTO, fallbackBotId: String = "") -> BotChatThread {
         let resolvedBotId = (dto.botId?.isEmpty == false ? dto.botId : nil) ?? fallbackBotId
+        let explicitConv = BotMessageMergePolicy.normalizedId(dto.conversationId)
         let mapped = dto.messages.map { mapBotChatMessage($0, fallbackBotId: resolvedBotId) }
-        let resolvedConv = BotsReducer.resolveActiveConversationId(
-            explicit: dto.conversationId,
-            messages: mapped
-        )
-        let messages = BotsReducer.filterMessages(mapped, forConversationId: resolvedConv)
-            .sorted { lhs, rhs in
-                if lhs.seq != rhs.seq { return lhs.seq < rhs.seq }
-                let lDate = lhs.createdAt ?? .distantPast
-                let rDate = rhs.createdAt ?? .distantPast
-                if lDate != rDate { return lDate < rDate }
-                return lhs.messageId < rhs.messageId
-            }
-        return BotChatThread(conversationId: resolvedConv, messages: messages)
+        let filtered: [BotChatMessage]
+        if let explicitConv {
+            filtered = BotMessageMergePolicy.filterMessages(mapped, conversationId: explicitConv)
+        } else {
+            filtered = mapped.filter { BotMessageMergePolicy.normalizedId($0.conversationId) != nil }
+        }
+        let messages = filtered.sorted { lhs, rhs in
+            if lhs.seq != rhs.seq { return lhs.seq < rhs.seq }
+            let lDate = lhs.createdAt ?? .distantPast
+            let rDate = rhs.createdAt ?? .distantPast
+            if lDate != rDate { return lDate < rDate }
+            return lhs.messageId < rhs.messageId
+        }
+        return BotChatThread(conversationId: explicitConv, messages: messages)
     }
 
     static func mapProjectSession(
@@ -1745,6 +1749,8 @@ public struct BotChatMessageDTO: Decodable, Sendable {
     public let toolCalls: [BotToolEventDTO]
     public let createdAt: FlexibleTimestamp?
     public let contentRevision: Int?
+    public let phase: String?
+    public let isFinal: Bool?
 
     private enum CodingKeys: String, CodingKey {
         case messageId, msgId, id
@@ -1760,6 +1766,8 @@ public struct BotChatMessageDTO: Decodable, Sendable {
         case toolEvents, toolCalls
         case createdAt
         case contentRevision
+        case phase
+        case isFinal
     }
 
     public init(from decoder: Decoder) throws {
@@ -1786,6 +1794,8 @@ public struct BotChatMessageDTO: Decodable, Sendable {
         self.toolCalls = DtoMapper.decodeLossyToolEvents(from: container, forKey: .toolCalls)
         self.createdAt = try? container.decodeIfPresent(FlexibleTimestamp.self, forKey: .createdAt)
         self.contentRevision = try? container.decodeIfPresent(Int.self, forKey: .contentRevision)
+        self.phase = try? container.decodeIfPresent(String.self, forKey: .phase)
+        self.isFinal = try? container.decodeIfPresent(Bool.self, forKey: .isFinal)
     }
 }
 

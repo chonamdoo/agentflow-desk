@@ -114,7 +114,12 @@ public enum DeskRealtimeFrameParser {
                 return nil
             }
             return .roomProgress(payload, timestamp: timestamp)
-        case "agent.turn.completed", "agent.turn.failed", "agent.turn.cancelled", "bot.chat.message":
+        case "bot.chat.message":
+            guard let payload = decodePayload(BotChatMessageEvent.self, from: envelope.payload, decoder: decoder) else {
+                return nil
+            }
+            return .botChatMessage(payload, timestamp: timestamp)
+        case "agent.turn.completed", "agent.turn.failed", "agent.turn.cancelled":
             return .custom(name: envelope.type, value: envelope.payload ?? .null, timestamp: timestamp)
         default:
             return nil
@@ -273,13 +278,37 @@ public final class LiveDeskRoomRealtimeClient: RoomRealtimeClient, DeskProgressS
         }
     }
 
-    public static func matchesBotScope(event: AgUiEvent, botId: String, runId: String?) -> Bool {
+    public static func matchesBotScope(
+        event: AgUiEvent,
+        botId: String,
+        runId: String?,
+        activeConversationId: String? = nil
+    ) -> Bool {
         switch event {
         case .botChatProgress(let progress, _):
-            return progress.botId.isEmpty || progress.botId == botId
+            guard BotMessageMergePolicy.matchesConversation(
+                eventConversationId: progress.conversationId,
+                activeConversationId: activeConversationId
+            ) else {
+                return false
+            }
+            return progress.botId == botId
+        case .botChatMessage(let message, _):
+            guard BotMessageMergePolicy.matchesConversation(
+                eventConversationId: message.conversationId,
+                activeConversationId: activeConversationId
+            ) else {
+                return false
+            }
+            return message.botId == botId
         case .custom(let name, let value, _) where name == "bot.chat.message":
-            guard let eventBotId = value.objectValue?["botId"]?.stringValue, !eventBotId.isEmpty else {
-                return true
+            guard let obj = value.objectValue,
+                  let eventBotId = BotMessageMergePolicy.normalizedId(obj["botId"]?.stringValue),
+                  BotMessageMergePolicy.matchesConversation(
+                    eventConversationId: obj["conversationId"]?.stringValue,
+                    activeConversationId: activeConversationId
+                  ) else {
+                return false
             }
             return eventBotId == botId
         case .agentTurnProgress:
