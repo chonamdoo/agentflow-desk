@@ -3,18 +3,18 @@
   <h1>AgentFlow Desk</h1>
   <p>코딩 에이전트 세션, 1:1·멀티 봇 협업, 작업 흐름(DAG), 코드 변경(diff) 검토, 모바일 연결을 한 창에서 다루는 macOS 네이티브 앱</p>
   <p>
-    <a href="https://github.com/chonamdoo/agentflow/releases/download/v0.7.13/AgentFlow-0.7.13-apple-silicon.dmg">
+    <a href="https://github.com/chonamdoo/agentflow/releases/download/v0.7.14/AgentFlow-0.7.14-apple-silicon.dmg">
       <img src="./docs/assets/download-macos-button.svg" width="264" height="52" alt="Download for macOS" />
     </a>
   </p>
   <p>
-    <b><a href="https://github.com/chonamdoo/agentflow/releases/download/v0.7.13/AgentFlow-0.7.13-apple-silicon.dmg">AgentFlow 다운로드 (v0.7.13)</a></b> ·
-    <b><a href="https://github.com/chonamdoo/agentflow/releases/tag/v0.7.13">릴리스 노트 →</a></b>
+    <b><a href="https://github.com/chonamdoo/agentflow/releases/download/v0.7.14/AgentFlow-0.7.14-apple-silicon.dmg">AgentFlow 다운로드 (v0.7.14)</a></b> ·
+    <b><a href="https://github.com/chonamdoo/agentflow/releases/tag/v0.7.14">릴리스 노트 →</a></b>
     <br />
     <sub>Apple Developer ID 공증·이중 스테이플링 완료 · macOS 14+ Apple Silicon · 모바일 동반 앱: <a href="#화면-미리보기">iOS · Android</a></sub>
   </p>
   <p>
-    <a href="https://github.com/chonamdoo/agentflow/releases/tag/v0.7.13"><img src="https://img.shields.io/badge/Release-v0.7.13-3B82F6" alt="Release v0.7.13" /></a>
+    <a href="https://github.com/chonamdoo/agentflow/releases/tag/v0.7.14"><img src="https://img.shields.io/badge/Release-v0.7.14-3B82F6" alt="Release v0.7.14" /></a>
     <img src="https://img.shields.io/badge/macOS-14%2B%20Apple%20Silicon-0B0D12?logo=apple&logoColor=white" alt="macOS 14+ Apple Silicon" />
     <img src="https://img.shields.io/badge/UI-Rust%20GPUI%20(Metal%20%2B%20CoreText)-F5A93C" alt="Rust GPUI" />
     <img src="https://img.shields.io/badge/Server-Standalone%20Rust-1F2937" alt="Standalone Rust Server" />
@@ -23,7 +23,7 @@
   <p>
     <a href="#화면-미리보기">화면 미리보기</a> |
     <a href="#빠른-시작">빠른 시작</a> |
-    <a href="#주요-기능-v0713">주요 기능</a> |
+    <a href="#주요-기능-v0714">주요 기능</a> |
     <a href="#저장소-구성과-기술-스택">기술 스택</a> |
     <a href="#브랜치와-기여-규칙">기여 규칙</a> |
     <a href="#다운로드와-무결성-확인">다운로드</a>
@@ -85,7 +85,7 @@ Metal과 CoreText 기반 Rust GPUI 클라이언트에 단독 Rust 서버(`af-des
 
 > **지원 환경**: macOS 14.0 (Sonoma) 이상, Apple Silicon Mac (M1 이상). Intel Mac은 지원하지 않습니다.
 
-1. [Releases (`v0.7.13`)](https://github.com/chonamdoo/agentflow/releases/tag/v0.7.13)에서 `AgentFlow-0.7.13-apple-silicon.dmg`를 내려받아 `AgentFlow.app`을 `응용 프로그램(Applications)` 폴더로 옮깁니다.
+1. [Releases (`v0.7.14`)](https://github.com/chonamdoo/agentflow/releases/tag/v0.7.14)에서 `AgentFlow-0.7.14-apple-silicon.dmg`를 내려받아 `AgentFlow.app`을 `응용 프로그램(Applications)` 폴더로 옮깁니다.
 2. Apple Developer ID 서명·공증(Notarization)과 `.app`/`.dmg` 이중 스테이플링을 완료한 빌드이므로 별도 우회 명령 없이 바로 실행할 수 있습니다.
 3. 앱을 열고 AI 제공자 계정을 연결한 뒤, 프로젝트를 추가하거나 `그룹 대화 +`에서 기본 팀 파이프라인 5종 중 하나를 선택해 첫 작업을 시작합니다.
 
@@ -112,10 +112,12 @@ cargo test --manifest-path experiments/desk-gpui/Cargo.toml
 sh tools/lint-diff.sh --staged
 ```
 
-## 주요 기능 (v0.7.13)
+## 주요 기능 (v0.7.14)
 
 | 영역 | 동작과 범위 |
 |---|---|
+| **미지원 모델 자동 폴백 · `@봇`/`다시 하기` 맥락 보존** | 구버전·미지원 모델(예: Codex 미지원 모델)을 사전 검증해 자동 폴백하고 `unsupported_model` 응답 시 1회 무부작용 복구를 실행합니다. `@봇 멘션`·`다시 하기` 실행 시 입력창 선택 모델과 PNG/파일 첨부 원형을 그대로 보존하며, 실패·`@봇` 턴 이후 모델을 전환해도 직전 대화·첨부 맥락을 이어받습니다. |
+| **즉시 세션 삭제 · 전 화면 실시간 UI 동기화** | 프로젝트 하위 대화 삭제 시 0ms 낙관적 즉시 닫기와 worktree 정리 전 WS 즉시 푸시를 적용했습니다. 봇 승인 배지·그룹방 카드·자동화/예약·운영 점검·MCP 마켓플레이스·설정 롤백·WS 재연결 및 웹 SPA 딥링크/아카이브 세션 계약을 정렬하고, 프로젝트 상단 탭 바 `프로젝트 제거` 버튼 잘림 수정과 [`docs/qa/regression-scenarios.md`](./docs/qa/regression-scenarios.md) 회귀 체크리스트를 추가했습니다. |
 | **`응답 말투` 5종 선택기와 빈 `INSTRUCTIONS.md`** | `쉬운 설명·간결체`(기본값, 숨김 ELI5 + ASD-STE100), `실용·핵심형`, `친근·협업형`, `직접 입력`, `사용 안 함` 5종 응답 말투를 `설정 → 일반`, `에이전트 구성`, 웹 UI에서 동일하게 관리합니다. 기본 `INSTRUCTIONS.md`는 빈 스타터로 시작하며, 추가 지침은 선택한 숨김 말투와 함께 Claude·Codex·Antigravity에 공통 적용되고 CLI 수동 동기화 정리도 지원합니다. |
 | **번들 스킬 (`coding-and-review-principles@1.1.0` · `database-design@1.0.0`)** | 영문(`write-for-work`) 언어 무관 코딩·리뷰 원칙 스킬(`1.1.0`)을 코드 개발·리뷰 워크플로우에 자동 주입(UI 숨김·읽기 전용)하고, RDB·NoSQL 전반을 다루는 범용 `database-design@1.0.0` MCP-over-Skills를 신규 등록했습니다. 모노레포 `cwd` 기준 스킬 스캔과 `에이전트 구성` 1줄 사이드바·실시간 `Snapshot`/웹 계약 동기화를 함께 제공합니다. |
 | **`운영 점검` (봇·스킬 관리)** | `봇·스킬 상태`, `문제 재현`, `스킬 자동 개선` 3개 탭으로 봇 실행 상태, 장애 재현 절차, 스킬 개선 이력을 한 화면에서 점검합니다. macOS GPUI, Android, iOS에 동일한 한국어 용어를 적용했습니다. |
@@ -160,8 +162,8 @@ sh tools/lint-diff.sh --staged
 |---|---|---|
 | `feat/<topic>` | 기능 추가 | `feat/room-deep-drill-toggle` |
 | `fix/<topic>` | 버그·회귀 수정 | `fix/qa-device-shutdown-guard` |
-| `docs/<topic>` | 문서·가이드 정리 | `docs/v0.7.13-korean-readme` |
-| `release/v<x.y.z>` | 버전 올림과 릴리스 패키징 | `release/v0.7.13` |
+| `docs/<topic>` | 문서·가이드 정리 | `docs/v0.7.14-korean-readme` |
+| `release/v<x.y.z>` | 버전 올림과 릴리스 패키징 | `release/v0.7.14` |
 
 - 커밋 전에 변경분을 스테이징하고 `sh tools/lint-diff.sh --staged`를 실행해 ADR·아키텍처 규칙과 주석 린트를 통과시킵니다.
 - 작업 범위, 금지 규칙, 리뷰 라운드 상한(최대 3라운드)은 [`AGENTS.md`](./AGENTS.md)와 [`REVIEW.md`](./REVIEW.md)를 따릅니다.
@@ -170,19 +172,19 @@ sh tools/lint-diff.sh --staged
 
 최신 macOS Apple Silicon DMG와 체크섬 파일은 공개 배포 저장소에서 내려받습니다.
 
-- 배포 페이지: [chonamdoo/agentflow (`v0.7.13`)](https://github.com/chonamdoo/agentflow/releases/tag/v0.7.13)
+- 배포 페이지: [chonamdoo/agentflow (`v0.7.14`)](https://github.com/chonamdoo/agentflow/releases/tag/v0.7.14)
 
 내려받은 파일의 SHA-256 해시를 검증하려면 아래 명령을 실행합니다.
 
 ```sh
-shasum -a 256 -c AgentFlow-0.7.13-apple-silicon.dmg.sha256
+shasum -a 256 -c AgentFlow-0.7.14-apple-silicon.dmg.sha256
 ```
 
 `.sha256` 파일 없이 해시값을 직접 비교할 때는 다음 명령을 사용합니다.
 
 ```sh
-shasum -a 256 AgentFlow-0.7.13-apple-silicon.dmg
-# 61d84a9d9f9927272b32528c9f818f948199f121dbc371d496cacd5ac48e3492  AgentFlow-0.7.13-apple-silicon.dmg
+shasum -a 256 AgentFlow-0.7.14-apple-silicon.dmg
+# e674da993c0bca46c1feb5137612c98d9304711a978d16f7e4a2e42c12340615  AgentFlow-0.7.14-apple-silicon.dmg
 ```
 
 업데이트할 때는 새 DMG의 `AgentFlow.app`으로 `응용 프로그램` 폴더의 앱을 덮어쓰면 됩니다. 로컬 데이터와 설정(`~/.agentflow-desk`)은 그대로 유지됩니다.
