@@ -1,30 +1,184 @@
-# AgentFlow Desk (가칭, 비공개)
+<div align="center">
+  <img src="./experiments/desk-gpui/assets/app-icon-macos.svg" width="88" height="88" alt="AgentFlow Desk 앱 아이콘" />
+  <h1>AgentFlow Desk</h1>
+  <p>코딩 에이전트 세션, 1:1·멀티 봇 협업, 작업 흐름(DAG), 코드 변경(diff) 검토, 모바일 연결을 한 창에서 다루는 macOS 네이티브 앱</p>
+  <p>
+    <a href="https://github.com/chonamdoo/agentflow-desk-releases/releases"><img src="https://img.shields.io/badge/Release-v0.7.11-3B82F6" alt="Release v0.7.11" /></a>
+    <img src="https://img.shields.io/badge/macOS-14%2B%20Apple%20Silicon-0B0D12?logo=apple&logoColor=white" alt="macOS 14+ Apple Silicon" />
+    <img src="https://img.shields.io/badge/UI-Rust%20GPUI%20(Metal%20%2B%20CoreText)-F5A93C" alt="Rust GPUI" />
+    <img src="https://img.shields.io/badge/Server-Standalone%20Rust-1F2937" alt="Standalone Rust Server" />
+    <a href="./THIRD_PARTY_NOTICES.md"><img src="https://img.shields.io/badge/License-MIT%20%2F%20Apache--2.0-16A34A" alt="MIT or Apache-2.0" /></a>
+  </p>
+  <p>
+    <a href="#화면-미리보기">화면 미리보기</a> |
+    <a href="#빠른-시작">빠른 시작</a> |
+    <a href="#주요-기능-v0711">주요 기능</a> |
+    <a href="#저장소-구성과-기술-스택">기술 스택</a> |
+    <a href="#브랜치와-기여-규칙">기여 규칙</a> |
+    <a href="#다운로드와-무결성-확인">다운로드</a>
+  </p>
+</div>
 
-CodeDen(MIT, v0.7.7)의 화면과 러너를 포크해 쓰되, **상태를 바꾸는 일은 전부 agentFlow `af`가 하는** 에이전트 개발 도구다.
+---
 
-- CLI는 `af` 자체다. `afx`는 같은 실행 파일의 별칭이다.
-- 데스크톱은 얇은 클라이언트다. 버튼 하나를 `af` 호출 하나로 바꾸고, `af status`를 화면에 그리고, 워커를 `af scope exec`로 감싼다.
-- 운영은 3단 구조다: Orchestrator → 프로젝트 PM → 작업 워커. 사람은 INBOX에서 결정한다.
-- 최종 목표는 Devin형 운영이다. 목표를 주면 나눠서 실행하고, 증거로 판정하고, 사람은 결정만 한다.
+**AgentFlow Desk**는 프로젝트 코딩 세션, 1:1 봇과 그룹 대화방, 작업 흐름(DAG) 편집기, 변경(diff) 검토, 승인 대기열을 한 화면에 모은 macOS 데스크톱 앱입니다.
 
-## 지금 상태
+Metal과 CoreText 기반 Rust GPUI 클라이언트에 단독 Rust 서버(`af-desk-server`)를 함께 묶어 배포합니다. Node.js나 별도 런타임을 설치하지 않아도 앱을 열면 로컬 SQLite 상태와 실행 서버가 바로 시작됩니다. 코딩 실행 상태는 `af` CLI 동사만 변경하고 완료는 `run.done`으로 판정하며, 파일 수정과 외부 발송처럼 부작용이 있는 작업은 `확인` 화면에서 사용자가 승인한 뒤에만 실행합니다.
 
-설계는 끝났다(5판). 구현은 M0부터 시작한다. 작업 관리는 이 저장소의 에픽 이슈와 하위 이슈로 한다.
+## 화면 미리보기
 
-| 문서 | 내용 |
+> 다크 모드 캡처 반영 예정 경로입니다. 아래 5개 경로(`./docs/assets/*-dark.png`)에 다크 모드 화면 캡처를 배치하면 바로 표시됩니다.
+
+<table>
+  <tr>
+    <td align="center">
+      <img src="./docs/assets/01-desktop-home-dark.png" alt="macOS 다크 모드 홈과 프로젝트 작업 공간" />
+      <br /><sub><b>1. 홈과 프로젝트 작업 공간</b><br />왼쪽 탐색 막대에서 홈, 확인, 연결·채널, 작업 흐름, 스케줄, 프로젝트와 봇을 오가고 가운데에서 작업을 지시합니다.</sub>
+    </td>
+  </tr>
+  <tr>
+    <td align="center">
+      <img src="./docs/assets/02-desktop-group-rooms-dark.png" alt="다크 모드 멀티 봇 그룹 대화와 딥 드릴 토글" />
+      <br /><sub><b>2. 멀티 봇 그룹 대화와 딥 드릴</b><br />기본 팀 파이프라인 5종과 진행 방식(파이프라인, 스탠드업, 코디네이터)을 고르고 턴 단위 딥 드릴 토글을 제어합니다.</sub>
+    </td>
+  </tr>
+  <tr>
+    <td align="center">
+      <img src="./docs/assets/03-desktop-workflow-dag-dark.png" alt="다크 모드 작업 흐름 DAG 편집기" />
+      <br /><sub><b>3. 작업 흐름(DAG) 편집기</b><br />내장 흐름을 확인·복제하고 단계 그래프와 YAML 원문에서 분기 조건과 단계별 AI 모델을 지정합니다.</sub>
+    </td>
+  </tr>
+</table>
+
+<table align="center">
+  <tr>
+    <td align="center" width="320">
+      <img src="./docs/assets/04-mobile-home-dark.png" width="280" alt="다크 모드 모바일 동반 앱 홈 화면" />
+      <br /><sub><b>4. 모바일 동반 앱 홈</b><br />Android·iOS 네이티브 앱에서 프로젝트 대화, 봇, 전역 스케줄, 승인 요청을 확인합니다.</sub>
+    </td>
+    <td align="center" width="320">
+      <img src="./docs/assets/05-mobile-quick-nav-dark.png" width="280" alt="다크 모드 모바일 빠른 이동과 QR 기기 연결" />
+      <br /><sub><b>5. 모바일 빠른 이동과 QR 연결</b><br />Tailscale HTTPS QR 스캔으로 Mac과 연결하고 전체 긴급 정지와 QA 현황을 조작합니다.</sub>
+    </td>
+  </tr>
+</table>
+
+## 핵심 설계 원칙
+
+- **단독 Rust 서버와 네이티브 GPUI**: 데스크톱 UI(`desk-gpui`)와 로컬 서버(`af-desk-server`)를 Rust로 통합했습니다. 로컬 작업 기록과 설정은 `~/.agentflow-desk`에 저장되며, 저장소 안에 추적되는 Python 파일은 0건입니다.
+- **실행과 승인의 분리**: 파일 변경, 스펙 확정, 메일·메신저 발송처럼 되돌리기 어려운 작업은 `확인` 화면에 승인 카드로 모입니다. QA 자동 테스트가 통과해도 사용자의 승인 없이는 병합이나 완료 처리로 넘어가지 않습니다.
+- **공통 `딥 드릴` 2단계 실행과 그룹 호출 상한**: 1:1 봇과 그룹 대화 입력창 모두에서 `딥 드릴` 토글을 켜고 끌 수 있습니다. Pass 1(`NoTools`)에서 질문을 정제한 뒤 Pass 2를 실행하며, 그룹 대화는 체인당 2-pass를 최대 1회로 제한해 호출 폭증과 이중 재작성을 막습니다.
+- **데스크톱과 네이티브 모바일 연동**: macOS에서 실행 중인 작업을 Android(Kotlin + Jetpack Compose)와 iOS(Swift + SwiftUI) 동반 앱에서 Tailscale HTTPS(`https://*.ts.net`)로 조회하고 승인합니다.
+
+## 빠른 시작
+
+### 1. macOS 프리뷰 앱으로 실행
+
+> **지원 환경**: macOS 14.0 (Sonoma) 이상, Apple Silicon Mac (M1 이상). Intel Mac은 지원하지 않습니다.
+
+1. [Releases](https://github.com/chonamdoo/agentflow-desk-releases/releases)에서 `AgentFlow-0.7.11-apple-silicon.dmg`를 내려받아 `AgentFlow.app`을 `응용 프로그램(Applications)` 폴더로 복사합니다.
+2. Ad-hoc 서명 프리뷰 빌드이므로 처음 실행할 때 Gatekeeper 경고가 나타나면 아래 명령을 터미널에서 한 번 실행한 뒤 앱을 엽니다.
+   ```sh
+   xattr -dr com.apple.quarantine /Applications/AgentFlow.app
+   ```
+3. 앱을 열고 AI 제공자 계정을 연결한 뒤, 프로젝트를 추가하거나 `그룹 대화 +`에서 기본 팀 파이프라인 5종 중 하나를 선택해 첫 작업을 시작합니다.
+
+### 2. 소스에서 빌드 및 실행
+
+개발 환경에서 Rust 서버와 GPUI 데스크톱 앱을 함께 빌드하고 실행합니다.
+
+```sh
+# 1. Rust 서버 및 GPUI 데스크톱 빌드·실행 (로컬 서버 자동 탐색·기동)
+sh experiments/desk-gpui/scripts/launch-real-desk.sh
+
+# 2. 독립 실행 가능한 macOS .app 번들 생성
+sh experiments/desk-gpui/scripts/bundle-macos-app.sh
+open experiments/desk-gpui/dist/AgentFlow.app
+```
+
+주요 테스트와 린트 명령은 다음과 같습니다.
+
+```sh
+# GPUI 워크스페이스 단위 테스트
+cargo test --manifest-path experiments/desk-gpui/Cargo.toml
+
+# 변경분 ADR·아키텍처 린트 (커밋 전 스테이징 기준)
+sh tools/lint-diff.sh --staged
+```
+
+## 주요 기능 (v0.7.11)
+
+| 영역 | 동작과 범위 |
 |---|---|
-| `design/SPEC/IMPLEMENTER-GUIDE.md` | **구현자가 처음 읽는 문서.** 준비, 금지 규칙, 작업 방식, 멈추고 물을 조건 |
-| `design/SPEC/CONTRACTS.md` | 인터페이스의 유일한 정의: af 동사, 원장 레코드, 오류 코드, 기한 |
-| `design/SPEC/M0.md` … `M6.md` | 단계별 구현 명세. M0이 가장 자세하다 |
-| `design/model/` | 중단 프로토콜의 전수 모델 검사기. 구현이 맞춰야 할 기준이다 |
-| `design/DESIGN.md` | 결정과 근거, 구조, 상태 원본 표, FMEA, 리뷰 반영 표 |
-| `design/RESEARCH.md` | CodeDen·t3code·Codex·agentFlow 코드 조사(파일:줄 근거) |
+| **프로젝트 작업 공간과 보조 패널** | `대화`, `작업 · PR`, `QA`, `팩토리 · 장애` 탭으로 프로젝트 작업을 관리합니다. 오른쪽 보조 패널에서 파일 트리(`폴더`), 세션·커밋 전 코드 변경(`변경`), 로컬 웹 미리보기(`브라우저`), `Git · 터미널`을 대화와 나란히 확인합니다. |
+| **1:1 봇과 멀티 봇 그룹 대화** | 봇마다 역할, 지시문, 기본 모델, 4단계 승인 수준을 지정합니다. 그룹 대화는 `파이프라인`(순서대로 이어받기), `스탠드업`(차례대로 보고), `코디네이터`(조정자 분배) 방식을 지원합니다. 등록된 봇이 0개여도 기본 팀 파이프라인 5종을 고르면 필요한 봇을 자동 생성해 대화방을 엽니다. |
+| **빠른 봇 프리셋 18종과 지시문 동기화** | `딥 드릴`, `코딩`, `UI 디자인`, `QA 검증`, `시장조사`, `회귀 테스트 수호`, `코드 단순화 감사`, `기획·의사결정 검증` 등 18종 빠른 프리셋을 제공하며, 기존 봇 지시문을 최신 템플릿에 맞춰 동기화할 수 있습니다. |
+| **공통 `딥 드릴` 토글과 그룹 정책** | 모든 1:1 봇과 그룹 대화 입력창에 `딥 드릴` 토글을 제공합니다. 일반 봇과 그룹 대화는 기본 OFF, 전용 `딥 드릴` 프리셋과 예약 스케줄은 기본 ON으로 시작합니다. 스케줄·감시 전용 봇은 그룹 대화 초대 대상에서 자동으로 제외됩니다. |
+| **작업 흐름(DAG) 편집기** | `기본 개발 흐름`, `버그 수정`, `리팩터링`, `조사 보고서`, `문서 작성`, `병렬 작업`, `복합 오케스트레이션` 등 내장 흐름을 단계 그래프와 YAML 원문으로 편집하고, 단계마다 다른 AI 제공자와 모델을 지정합니다. |
+| **전역 스케줄 허브와 자연어 일정** | 데스크톱과 Android·iOS에서 예약 루틴을 한 화면에 모아 관리합니다. 자연어 일정 입력, 요일 선택기, 루틴별 `딥 드릴` ON/OFF 설정을 지원합니다. |
+| **로컬·모바일 QA와 기기 제어** | PR을 만들기 전에도 로컬 웹 브라우저, Android 에뮬레이터, iOS 시뮬레이터에서 기기 상태 확인, 부팅·종료 보호, 화면 캡처를 실행합니다. iOS 시뮬레이터는 부팅·앱 실행·화면 캡처까지 지원하며 터치 자동 입력은 지원하지 않습니다. |
+| **다중 AI 계정과 OAuth 재로그인** | 여러 AI 제공자 계정의 할당량 창을 확인하고 한도 도달 시 자동 전환(failover) 규칙을 설정합니다. 인증이 만료된 계정은 설정 화면에서 격리 재로그인 명령을 복사하거나 터미널로 바로 열 수 있습니다. |
+| **외부 채널과 Tailscale 모바일 연결** | Slack, Telegram, Discord, WhatsApp, Gmail, IMAP/SMTP를 외부 포트 개방 없이 연결하고 읽기·초안과 실제 발송 승인을 분리합니다. 모바일 동반 앱은 Tailscale Serve(`https://*.ts.net`)와 1회용 QR 코드로 페어링합니다. |
 
-## 코드의 위치
+### 원클릭 기본 팀 파이프라인 5종
 
-- **M0**: agentFlow 저장소(`chonamdoo/agentflow-core`)를 고친다. PR도 그 저장소에 연다.
-- **M1부터**: 이 저장소에 CodeDen 포크가 들어온다(기준 커밋 `911551159b30ae44367c1cea5f2ba3fa9f755346`).
+| 팀 파이프라인 | 진행 방식 | 참여 봇 구성 |
+|---|---|---|
+| **신사업·기능 검증 파이프라인** | 파이프라인 | 시장조사 봇 → 레드팀 검증 봇 → UI 디자인 봇 |
+| **아이디어 → PRD → 구현 리뷰 파이프라인** | 파이프라인 | 스펙 초안 봇 → 아키텍처·보안 비평 봇 → 구현·태스크 분해 봇 |
+| **UI/UX 시안 교차 고도화 루프** | 파이프라인 | UI 디자인 봇 ↔ 사용성·접근성 비평 봇 |
+| **고객 피드백 → 우선순위 → 릴리스 기획 회의** | 스탠드업 | 피드백 요약 봇, 지원·버그 분류 봇, 제품 전략(PM) 봇 |
+| **런칭 전 최종 점검실 (Go / No-Go)** | 스탠드업 | QA 검증 봇, 보안·운영 리스크 봇, 출시 판정(PM) 봇 |
 
-## 라이선스
+## 저장소 구성과 기술 스택
 
-CodeDen은 MIT다. 포크를 들일 때 `LICENSE`와 원저작자 고지를 그대로 둔다. "CodeDen" 이름과 로고는 쓰지 않는다.
+| 경로 | 역할 | 공식 스택 |
+|---|---|---|
+| `server-rs/` | 로컬 백엔드(`af-desk-server`), SQLite 저장소(`af-desk-db`), 린트·평가 도구(`af-desk-tools`, `af-adr-lint`, `af-arch-lint`) | Rust (edition 2024) |
+| `experiments/desk-gpui/` | macOS 네이티브 데스크톱 클라이언트(`desk-gpui`)와 `.app`/DMG 번들 스크립트 | Rust GPUI (Metal + CoreText) |
+| `app/apps/web/` | 로컬 웹 클라이언트 UI | TypeScript, React, TanStack Query, Zod |
+| `mobile/android/` | Android 네이티브 동반 앱 | Kotlin, Jetpack Compose |
+| `mobile/ios/` | iOS 네이티브 동반 앱 | Swift, SwiftUI |
+| `docs/adr/` | 아키텍처 결정 기록 (`ADR-0001`~`ADR-0021`) | Markdown |
+| `skills/` | 번들 스킬 패키지와 버전 잠금 파일(`skills.lock.json`) | Markdown, JSON |
+
+## 브랜치와 기여 규칙
+
+작업 브랜치는 목적에 따라 다음 형식으로 만듭니다.
+
+| 접두사 | 용도 | 예시 |
+|---|---|---|
+| `feat/<topic>` | 기능 추가 | `feat/room-deep-drill-toggle` |
+| `fix/<topic>` | 버그·회귀 수정 | `fix/qa-device-shutdown-guard` |
+| `docs/<topic>` | 문서·가이드 정리 | `docs/v0.7.11-korean-readme` |
+| `release/v<x.y.z>` | 버전 올림과 릴리스 패키징 | `release/v0.7.11` |
+
+- 커밋 전에 변경분을 스테이징하고 `sh tools/lint-diff.sh --staged`를 실행해 ADR·아키텍처 규칙과 주석 린트를 통과시킵니다.
+- 작업 범위, 금지 규칙, 리뷰 라운드 상한(최대 3라운드)은 [`AGENTS.md`](./AGENTS.md)와 [`REVIEW.md`](./REVIEW.md)를 따릅니다.
+
+## 다운로드와 무결성 확인
+
+최신 macOS Apple Silicon DMG와 체크섬 파일은 공개 배포 저장소에서 내려받습니다.
+
+- 배포 페이지: [chonamdoo/agentflow-desk-releases](https://github.com/chonamdoo/agentflow-desk-releases/releases)
+
+내려받은 파일의 SHA-256 해시를 검증하려면 아래 명령을 실행합니다.
+
+```sh
+shasum -a 256 -c AgentFlow-0.7.11-apple-silicon.dmg.sha256
+```
+
+`.sha256` 파일 없이 해시값을 직접 비교할 때는 다음 명령을 사용합니다.
+
+```sh
+shasum -a 256 AgentFlow-0.7.11-apple-silicon.dmg
+```
+
+업데이트할 때는 새 DMG의 `AgentFlow.app`으로 `응용 프로그램` 폴더의 앱을 덮어쓰면 됩니다. 로컬 데이터와 설정(`~/.agentflow-desk`)은 그대로 유지됩니다.
+
+## 문서와 라이선스
+
+- 개발·기여 규칙: [`AGENTS.md`](./AGENTS.md), [`REVIEW.md`](./REVIEW.md)
+- 핵심 정책 문서: [`docs/adr/0019-platform-stack-rust-gpui-web-native-mobile-zero-python.md`](./docs/adr/0019-platform-stack-rust-gpui-web-native-mobile-zero-python.md), [`docs/adr/0021-bot-and-room-deep-drill-policy.md`](./docs/adr/0021-bot-and-room-deep-drill-policy.md)
+- 서드파티 고지: [`THIRD_PARTY_NOTICES.md`](./THIRD_PARTY_NOTICES.md)
+- 라이선스: **MIT** 또는 **Apache-2.0** 듀얼 라이선스
