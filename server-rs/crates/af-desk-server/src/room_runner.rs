@@ -1079,8 +1079,16 @@ struct BotTurnFailure {
 enum TurnExecutionResult {
     Succeeded(BotTurnOutput),
     Failed(BotTurnFailure),
-    Cancelled,
-    Stopped(StopTrigger),
+    BudgetExceeded {
+        tokens_used: i64,
+    },
+    Cancelled {
+        unsettled_tokens: i64,
+    },
+    Stopped {
+        trigger: StopTrigger,
+        unsettled_tokens: i64,
+    },
 }
 
 struct RoomCliRunParams<'a> {
@@ -1329,7 +1337,9 @@ async fn run_room_cli_pass(
             )
             .await;
             record_partial_chain_tokens(params, last_usage.as_ref()).await;
-            TurnExecutionResult::Cancelled
+            TurnExecutionResult::Cancelled {
+                unsettled_tokens: 0,
+            }
         }
         RoomPassOutcome::Stopped(trigger) => {
             let last_usage = usage_sink.lock().ok().and_then(|g| g.clone());
@@ -1341,7 +1351,10 @@ async fn run_room_cli_pass(
             )
             .await;
             record_partial_chain_tokens(params, last_usage.as_ref()).await;
-            TurnExecutionResult::Stopped(trigger)
+            TurnExecutionResult::Stopped {
+                trigger,
+                unsettled_tokens: 0,
+            }
         }
         RoomPassOutcome::Finished(output) => match *output {
             Ok(out) => {
@@ -1427,7 +1440,10 @@ async fn execute_single_room_bot_cli(
     )
     .await
     {
-        return TurnExecutionResult::Stopped(stop);
+        return TurnExecutionResult::Stopped {
+            trigger: stop,
+            unsettled_tokens: 0,
+        };
     }
 
     let tool_profile = tool_profile_for_bot(bot);
@@ -1654,7 +1670,9 @@ async fn execute_single_room_bot_cli(
         };
 
         if cancel_rx.try_recv().is_ok() {
-            return TurnExecutionResult::Cancelled;
+            return TurnExecutionResult::Cancelled {
+                unsettled_tokens: pass1_output.tokens_used,
+            };
         }
         if let Err(stop) = check_room_run_allowed(
             runtime,
@@ -1665,7 +1683,20 @@ async fn execute_single_room_bot_cli(
         )
         .await
         {
-            return TurnExecutionResult::Stopped(stop);
+            return TurnExecutionResult::Stopped {
+                trigger: stop,
+                unsettled_tokens: pass1_output.tokens_used,
+            };
+        }
+        if snapshot.active_chain_token_budget > 0
+            && snapshot
+                .active_chain_tokens_used
+                .saturating_add(pass1_output.tokens_used)
+                >= snapshot.active_chain_token_budget
+        {
+            return TurnExecutionResult::BudgetExceeded {
+                tokens_used: pass1_output.tokens_used,
+            };
         }
 
         let extracted =
@@ -1734,7 +1765,21 @@ async fn execute_single_room_bot_cli(
                 fail.tokens_used = fail.tokens_used.saturating_add(pass1_output.tokens_used);
                 TurnExecutionResult::Failed(fail)
             }
-            other => other,
+            TurnExecutionResult::Cancelled { unsettled_tokens } => TurnExecutionResult::Cancelled {
+                unsettled_tokens: unsettled_tokens.saturating_add(pass1_output.tokens_used),
+            },
+            TurnExecutionResult::Stopped {
+                trigger,
+                unsettled_tokens,
+            } => TurnExecutionResult::Stopped {
+                trigger,
+                unsettled_tokens: unsettled_tokens.saturating_add(pass1_output.tokens_used),
+            },
+            TurnExecutionResult::BudgetExceeded { tokens_used } => {
+                TurnExecutionResult::BudgetExceeded {
+                    tokens_used: tokens_used.saturating_add(pass1_output.tokens_used),
+                }
+            }
         }
     }
     .await;
@@ -1845,11 +1890,34 @@ impl ChainPassGuard {
             return false;
         };
         let pid = self.pass_id.clone();
-        run_db(&self.db, move |d| {
-            d.settle_chain_pass(&cid, &pid, actual_tokens)
+        matches!(
+            run_db(&self.db, move |d| {
+                d.settle_chain_pass(&cid, &pid, actual_tokens)
+            })
+            .await,
+            Ok(outcome) if !outcome.already_settled
+        )
+    }
+}
+
+async fn settle_or_accumulate_pass_tokens(
+    db: &Arc<DeskDb>,
+    pass_guard: &mut ChainPassGuard,
+    room_id: &str,
+    chain_id: Option<&str>,
+    tokens_used: i64,
+) {
+    let settled_via_pass = pass_guard.settle_now(tokens_used).await;
+    if !settled_via_pass
+        && tokens_used > 0
+        && let Some(cid) = chain_id
+    {
+        let rid = room_id.to_string();
+        let cid = cid.to_string();
+        let _ = run_db(db, move |d| {
+            d.add_p4_room_chain_tokens(&rid, &cid, tokens_used)
         })
-        .await
-        .is_ok()
+        .await;
     }
 }
 
@@ -1958,10 +2026,19 @@ struct RoomDeepDrillEntryParams<'a> {
     estop_epoch: i64,
 }
 
+enum DeepDrillEntryOutcome {
+    Completed {
+        rewritten_prompt: Option<String>,
+        tokens_used: i64,
+    },
+    Cancelled,
+    Stopped(StopTrigger),
+}
+
 async fn run_room_deep_drill_entry_pass1(
     params: &RoomDeepDrillEntryParams<'_>,
     cancel_rx: &mut oneshot::Receiver<()>,
-) -> Option<String> {
+) -> DeepDrillEntryOutcome {
     let runtime = params.runtime;
     let snapshot = params.snapshot;
     let run_id = params.run_id;
@@ -1971,7 +2048,7 @@ async fn run_room_deep_drill_entry_pass1(
     let estop_epoch = params.estop_epoch;
     let bot_id = bot["botId"].as_str().unwrap_or_default().to_string();
     let bot_id_for_db = bot_id.clone();
-    let (raw_provider, model, account_id, instructions, project_dir) =
+    let Ok((raw_provider, model, account_id, instructions, project_dir)) =
         run_db(&runtime.db, move |db| {
             let (provider, model, account_id) = resolve_bot_provider(db, &bot_id_for_db)?;
             let instructions = db.get_bot_instructions_md(&bot_id_for_db)?;
@@ -1979,10 +2056,25 @@ async fn run_room_deep_drill_entry_pass1(
             Ok((provider, model, account_id, instructions, project_dir))
         })
         .await
-        .ok()?;
-    let provider = SupportedProvider::from_id(&raw_provider).ok()?;
+    else {
+        return DeepDrillEntryOutcome::Completed {
+            rewritten_prompt: None,
+            tokens_used: 0,
+        };
+    };
+    let Ok(provider) = SupportedProvider::from_id(&raw_provider) else {
+        return DeepDrillEntryOutcome::Completed {
+            rewritten_prompt: None,
+            tokens_used: 0,
+        };
+    };
     let cwd = project_dir.as_deref().unwrap_or(runtime.data_dir.as_path());
-    let cli = ProviderCli::resolve(&runtime.state, provider, &runtime.data_dir, cwd).ok()?;
+    let Ok(cli) = ProviderCli::resolve(&runtime.state, provider, &runtime.data_dir, cwd) else {
+        return DeepDrillEntryOutcome::Completed {
+            rewritten_prompt: None,
+            tokens_used: 0,
+        };
+    };
     let agy_env = if provider.descriptor().account_env.profile_dir == ProfileDirEnv::AgyHome {
         let home = resolve_user_home_dir(&runtime.data_dir);
         Some(
@@ -2047,13 +2139,23 @@ async fn run_room_deep_drill_entry_pass1(
     {
         TurnExecutionResult::Succeeded(out) => {
             let extracted = strip_rewritten_prompt_tags(&extract_rewritten_prompt(&out.raw_text));
-            if extracted.is_empty() {
-                None
-            } else {
-                Some(redact_room_response(&extracted))
+            let rewritten_prompt =
+                (!extracted.is_empty()).then(|| redact_room_response(&extracted));
+            DeepDrillEntryOutcome::Completed {
+                rewritten_prompt,
+                tokens_used: out.tokens_used,
             }
         }
-        _ => None,
+        TurnExecutionResult::Failed(fail) => DeepDrillEntryOutcome::Completed {
+            rewritten_prompt: None,
+            tokens_used: fail.tokens_used,
+        },
+        TurnExecutionResult::BudgetExceeded { tokens_used } => DeepDrillEntryOutcome::Completed {
+            rewritten_prompt: None,
+            tokens_used,
+        },
+        TurnExecutionResult::Cancelled { .. } => DeepDrillEntryOutcome::Cancelled,
+        TurnExecutionResult::Stopped { trigger, .. } => DeepDrillEntryOutcome::Stopped(trigger),
     }
 }
 
@@ -2127,7 +2229,77 @@ async fn execute_room_chain(
         && !initial_task_prompt.trim().is_empty()
         && let Some(entry_bot) = select_room_deep_drill_entry_bot(&active_bots, &current_bot_id)
     {
-        if let Some(rewritten) = run_room_deep_drill_entry_pass1(
+        if initial_snapshot.active_chain_token_budget > 0
+            && initial_snapshot.active_chain_tokens_used
+                >= initial_snapshot.active_chain_token_budget
+        {
+            let reason = format!(
+                "token_budget_exceeded:{}>={}",
+                initial_snapshot.active_chain_tokens_used,
+                initial_snapshot.active_chain_token_budget
+            );
+            halt_room_with_guard(
+                runtime,
+                &req.room_id,
+                json!({
+                    "state": "HALTED_BUDGET",
+                    "reason": reason,
+                    "expectedChainId": expected_chain_id,
+                    "turnSeq": initial_snapshot.turn_seq,
+                }),
+            )
+            .await;
+            return;
+        }
+        let entry_bot_id = entry_bot["botId"].as_str().unwrap_or_default();
+        let entry_pass_id = format!(
+            "rpass:{}:{}:entry_pass1:{entry_bot_id}",
+            req.room_id, run_id
+        );
+        let entry_reserved = if let Some(cid) = expected_chain_id.clone() {
+            let pid = entry_pass_id.clone();
+            let est_reserve = ((initial_task_prompt.len() as i64 / 4).max(32))
+                .min((initial_snapshot.active_chain_token_budget / 4).max(1));
+            match run_db(&runtime.db, move |db| {
+                db.reserve_chain_pass(&cid, &pid, est_reserve)
+            })
+            .await
+            {
+                Ok(ChainPassReserveOutcome::BudgetExceeded {
+                    tokens_used,
+                    pending_reserved,
+                    token_budget,
+                }) => {
+                    let reason = format!(
+                        "token_budget_exceeded:{}+{}>={}",
+                        tokens_used, pending_reserved, token_budget
+                    );
+                    halt_room_with_guard(
+                        runtime,
+                        &req.room_id,
+                        json!({
+                            "state": "HALTED_BUDGET",
+                            "reason": reason,
+                            "expectedChainId": expected_chain_id,
+                            "turnSeq": initial_snapshot.turn_seq,
+                        }),
+                    )
+                    .await;
+                    return;
+                }
+                Ok(ChainPassReserveOutcome::Reserved { .. }) => true,
+                Err(_) => false,
+            }
+        } else {
+            false
+        };
+        let mut entry_pass_guard = ChainPassGuard::new(
+            Arc::clone(&runtime.db),
+            expected_chain_id.clone(),
+            entry_pass_id,
+            entry_reserved,
+        );
+        match run_room_deep_drill_entry_pass1(
             &RoomDeepDrillEntryParams {
                 runtime,
                 snapshot: &initial_snapshot,
@@ -2141,7 +2313,40 @@ async fn execute_room_chain(
         )
         .await
         {
-            initial_task_prompt = rewritten;
+            DeepDrillEntryOutcome::Completed {
+                rewritten_prompt,
+                tokens_used,
+            } => {
+                settle_or_accumulate_pass_tokens(
+                    &runtime.db,
+                    &mut entry_pass_guard,
+                    &req.room_id,
+                    expected_chain_id.as_deref(),
+                    tokens_used,
+                )
+                .await;
+                if let Some(rewritten) = rewritten_prompt {
+                    initial_task_prompt = rewritten;
+                }
+            }
+            DeepDrillEntryOutcome::Cancelled => {
+                entry_pass_guard.settle_now(0).await;
+                return;
+            }
+            DeepDrillEntryOutcome::Stopped(StopTrigger::Estop) => {
+                entry_pass_guard.settle_now(0).await;
+                halt_room_with_guard(
+                    runtime,
+                    &req.room_id,
+                    json!({ "state": "ESTOPPED", "reason": "estop_active" }),
+                )
+                .await;
+                return;
+            }
+            DeepDrillEntryOutcome::Stopped(StopTrigger::RoomInactive) => {
+                entry_pass_guard.settle_now(0).await;
+                return;
+            }
         }
         chain_deep_drill_used = true;
     }
@@ -2215,6 +2420,9 @@ async fn execute_room_chain(
             Ok(snap) => snap,
             Err(_) => return,
         };
+        if expected_chain_id.is_none() {
+            expected_chain_id = snapshot.active_chain_id.clone();
+        }
 
         if snapshot.active_chain_token_budget > 0
             && snapshot.active_chain_tokens_used >= snapshot.active_chain_token_budget
@@ -2343,12 +2551,29 @@ async fn execute_room_chain(
         )
         .await
         {
-            TurnExecutionResult::Cancelled => {
-                pass_guard.settle_now(0).await;
+            TurnExecutionResult::Cancelled { unsettled_tokens } => {
+                settle_or_accumulate_pass_tokens(
+                    &runtime.db,
+                    &mut pass_guard,
+                    &req.room_id,
+                    expected_chain_id.as_deref(),
+                    unsettled_tokens,
+                )
+                .await;
                 return;
             }
-            TurnExecutionResult::Stopped(StopTrigger::Estop) => {
-                pass_guard.settle_now(0).await;
+            TurnExecutionResult::Stopped {
+                trigger: StopTrigger::Estop,
+                unsettled_tokens,
+            } => {
+                settle_or_accumulate_pass_tokens(
+                    &runtime.db,
+                    &mut pass_guard,
+                    &req.room_id,
+                    expected_chain_id.as_deref(),
+                    unsettled_tokens,
+                )
+                .await;
                 halt_room_with_guard(
                     runtime,
                     &req.room_id,
@@ -2357,8 +2582,47 @@ async fn execute_room_chain(
                 .await;
                 return;
             }
-            TurnExecutionResult::Stopped(StopTrigger::RoomInactive) => {
-                pass_guard.settle_now(0).await;
+            TurnExecutionResult::Stopped {
+                trigger: StopTrigger::RoomInactive,
+                unsettled_tokens,
+            } => {
+                settle_or_accumulate_pass_tokens(
+                    &runtime.db,
+                    &mut pass_guard,
+                    &req.room_id,
+                    expected_chain_id.as_deref(),
+                    unsettled_tokens,
+                )
+                .await;
+                return;
+            }
+            TurnExecutionResult::BudgetExceeded { tokens_used } => {
+                settle_or_accumulate_pass_tokens(
+                    &runtime.db,
+                    &mut pass_guard,
+                    &req.room_id,
+                    expected_chain_id.as_deref(),
+                    tokens_used,
+                )
+                .await;
+                let total_used = snapshot
+                    .active_chain_tokens_used
+                    .saturating_add(tokens_used);
+                let reason = format!(
+                    "token_budget_exceeded:{total_used}>={}",
+                    snapshot.active_chain_token_budget
+                );
+                halt_room_with_guard(
+                    runtime,
+                    &req.room_id,
+                    json!({
+                        "state": "HALTED_BUDGET",
+                        "reason": reason,
+                        "expectedChainId": expected_chain_id,
+                        "turnSeq": snapshot.turn_seq,
+                    }),
+                )
+                .await;
                 return;
             }
             TurnExecutionResult::Failed(BotTurnFailure {
@@ -2461,6 +2725,11 @@ async fn execute_room_chain(
                     Ok(outcome) => outcome,
                     Err(_) => return,
                 };
+                if expected_chain_id.is_none() {
+                    expected_chain_id = outcome.room["activeChainId"]
+                        .as_str()
+                        .map(ToString::to_string);
+                }
                 if let Some(cid) = expected_chain_id.clone() {
                     let msgs = outcome.room["messages"]
                         .as_array()
@@ -3618,5 +3887,77 @@ mod tests {
         assert!(should_run_bot_deep_drill(&dd_one, false));
         assert!(!should_run_bot_deep_drill(&dd_one, true));
         assert!(!should_run_bot_deep_drill(&dd_two, true));
+    }
+
+    #[tokio::test]
+    async fn chain_pass_guard_settle_now_falls_back_when_pass_unsettled() {
+        let migrations =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../app/apps/server/drizzle");
+        let db = Arc::new(DeskDb::open_in_memory(Some(&migrations)).expect("in-memory db"));
+        let room = db
+            .create_or_upsert_p4_room(&json!({
+                "roomId": "room-guard-settle",
+                "name": "Guard Settle Room",
+                "mode": "pipeline",
+                "memberBotIds": ["bot-a"],
+                "chainTokenBudget": 1000,
+                "starterPrompt": "Check pass settlement"
+            }))
+            .expect("create room");
+        let chain_id = room["activeChainId"]
+            .as_str()
+            .expect("activeChainId")
+            .to_string();
+
+        db.reserve_chain_pass(&chain_id, "pass-ok", 50)
+            .expect("reserve pass-ok");
+        let mut ok_guard = ChainPassGuard::new(
+            Arc::clone(&db),
+            Some(chain_id.clone()),
+            "pass-ok".to_string(),
+            true,
+        );
+        assert!(ok_guard.settle_now(240).await);
+        assert_eq!(
+            db.load_p4_room_execution_snapshot("room-guard-settle")
+                .expect("snap")
+                .active_chain_tokens_used,
+            240
+        );
+
+        let mut missing_guard = ChainPassGuard::new(
+            Arc::clone(&db),
+            Some(chain_id.clone()),
+            "pass-unreserved".to_string(),
+            true,
+        );
+        assert!(!missing_guard.settle_now(160).await);
+        assert_eq!(
+            db.load_p4_room_execution_snapshot("room-guard-settle")
+                .expect("snap")
+                .active_chain_tokens_used,
+            240
+        );
+
+        let mut fallback_guard = ChainPassGuard::new(
+            Arc::clone(&db),
+            Some(chain_id.clone()),
+            "pass-unreserved-2".to_string(),
+            true,
+        );
+        settle_or_accumulate_pass_tokens(
+            &db,
+            &mut fallback_guard,
+            "room-guard-settle",
+            Some(&chain_id),
+            160,
+        )
+        .await;
+        assert_eq!(
+            db.load_p4_room_execution_snapshot("room-guard-settle")
+                .expect("snap")
+                .active_chain_tokens_used,
+            400
+        );
     }
 }

@@ -326,6 +326,18 @@ case "$prompt" in
         printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":400,"output_tokens":250}}'
         exit 0
         ;;
+    *"DEEP_DRILL_BUDGET_OVER_ENTRY"*)
+        printf '%s\n' "{\"type\":\"thread.started\",\"thread_id\":\"t-dd-entry-$count\"}"
+        printf '%s\n' '{"type":"item.completed","item":{"id":"am-dd-e1","type":"agent_message","text":"Entry pass1.\n<rewritten_prompt>SHOULD_NOT_RUN_HOP1</rewritten_prompt>"}}'
+        printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":420,"output_tokens":180}}'
+        exit 0
+        ;;
+    *"DEEP_DRILL_BUDGET_PASS1_OVER"*)
+        printf '%s\n' "{\"type\":\"thread.started\",\"thread_id\":\"t-dd-p1-$count\"}"
+        printf '%s\n' '{"type":"item.completed","item":{"id":"am-dd-p1","type":"agent_message","text":"Bot pass1.\n<rewritten_prompt>SHOULD_NOT_RUN_PASS2</rewritten_prompt>"}}'
+        printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":450,"output_tokens":150}}'
+        exit 0
+        ;;
     *"PROPOSE_ACTIONS_TAG"*)
         printf '%s\n' '{"thread_id":"t-prop-1","last_agent_message":"리서치 요약입니다.\n<action_proposal>{\"reason\":\"리서치 완료\",\"prompt\":\"다음 작업을 선택하세요.\",\"options\":[{\"optionId\":\"save-doc\",\"actionKind\":\"save_research_artifact\",\"label\":\"시장조사 문서 저장\",\"params\":{\"title\":\"Q4 Market\",\"content\":\"Findings with sk-ant-api03-abcdefghijklmnopqrstuvwxyz0123456789ABCDEF\"}},{\"optionId\":\"wireframe\",\"actionKind\":\"generate_wireframe_preview\",\"label\":\"와이어프레임 프리뷰\"},{\"optionId\":\"code-branch\",\"actionKind\":\"start_coding_new_branch\",\"label\":\"새 브랜치 코딩\"},{\"optionId\":\"new-proj\",\"actionKind\":\"create_new_project\",\"label\":\"새 프로젝트\"},{\"optionId\":\"bot-1on1\",\"actionKind\":\"continue_with_bot\",\"label\":\"1:1 이어가기\"}]}</action_proposal>\n<room_control action=\"complete\"/>"}'
         exit 0
@@ -2085,6 +2097,108 @@ async fn action_proposal_cards_and_commit_endpoint_work_for_both_agy_and_non_agy
         .await;
     assert_eq!(st, StatusCode::BAD_REQUEST, "{missing_bot}");
     assert_eq!(missing_bot["error"]["code"], "bot_id_required");
+
+    fixture.finish().await;
+}
+
+#[tokio::test]
+async fn deep_drill_entry_and_bot_pass1_settle_tokens_and_halt_over_budget() {
+    let fixture = Fixture::start().await;
+    fixture.create_two_bots().await;
+
+    let (st, dd_bot) = fixture
+        .request(
+            Method::POST,
+            "/api/bots",
+            json!({
+                "botId": "bot-dd",
+                "slug": "deep-drill",
+                "displayName": "딥드릴 봇",
+                "role": "researcher",
+                "agentHarness": "codex",
+                "model": "codex-test-model",
+                "executionMode": "rewrite_and_execute",
+                "instructionsMd": "Rewrite then execute."
+            }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{dd_bot}");
+
+    let (st, _) = fixture
+        .request(
+            Method::POST,
+            "/api/bots/rooms",
+            json!({
+                "roomId": "room-dd-entry-budget",
+                "name": "Deep Drill Entry Budget",
+                "mode": "pipeline",
+                "memberBotIds": ["bot-a", "bot-b"],
+                "chainTokenBudget": 500
+            }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    let calls_before_entry = fixture.call_count();
+    let (st, sent_entry) = fixture
+        .request(
+            Method::POST,
+            "/api/bots/rooms/room-dd-entry-budget/messages",
+            json!({
+                "content": "DEEP_DRILL_BUDGET_OVER_ENTRY check entry settlement",
+                "deepDrill": true
+            }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{sent_entry}");
+
+    let halted_entry = fixture
+        .wait_for_room_state("room-dd-entry-budget", "HALTED_BUDGET")
+        .await;
+    assert_eq!(halted_entry["activeChainTokensUsed"], 600);
+    assert_eq!(halted_entry["activeChainTokenBudget"], 500);
+    assert_eq!(fixture.call_count() - calls_before_entry, 1);
+    let entry_cards = halted_entry["ownerCards"].as_array().expect("ownerCards");
+    assert_eq!(entry_cards.len(), 1);
+    assert_eq!(entry_cards[0]["kind"], "halted_budget");
+
+    let (st, _) = fixture
+        .request(
+            Method::POST,
+            "/api/bots/rooms",
+            json!({
+                "roomId": "room-dd-pass1-budget",
+                "name": "Deep Drill Bot Pass1 Budget",
+                "mode": "pipeline",
+                "memberBotIds": ["bot-dd", "bot-b"],
+                "chainTokenBudget": 500
+            }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    let calls_before_pass1 = fixture.call_count();
+    let (st, sent_pass1) = fixture
+        .request(
+            Method::POST,
+            "/api/bots/rooms/room-dd-pass1-budget/messages",
+            json!({
+                "content": "DEEP_DRILL_BUDGET_PASS1_OVER check bot pass1 settlement",
+                "deepDrill": false
+            }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{sent_pass1}");
+
+    let halted_pass1 = fixture
+        .wait_for_room_state("room-dd-pass1-budget", "HALTED_BUDGET")
+        .await;
+    assert_eq!(halted_pass1["activeChainTokensUsed"], 600);
+    assert_eq!(halted_pass1["activeChainTokenBudget"], 500);
+    assert_eq!(fixture.call_count() - calls_before_pass1, 1);
+    let pass1_cards = halted_pass1["ownerCards"].as_array().expect("ownerCards");
+    assert_eq!(pass1_cards.len(), 1);
+    assert_eq!(pass1_cards[0]["kind"], "halted_budget");
 
     fixture.finish().await;
 }

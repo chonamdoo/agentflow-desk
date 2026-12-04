@@ -959,6 +959,17 @@ impl DeskDb {
         self.with_conn(|conn| turn_effort_patch_on_conn(conn, session_id, turn_id))
     }
 
+    fn validate_session_turn_action(action: &str) -> Result<(), DbError> {
+        match action {
+            "messages" | "message" | "send" | "steer" | "respond" | "interrupt" | "stop"
+            | "compact" => Ok(()),
+            _ => Err(DbError::InvalidInput {
+                code: "unsupported_turn_action",
+                message: format!("Unsupported session turn action: {action}"),
+            }),
+        }
+    }
+
     pub fn append_session_turn_with_model(
         &self,
         session_id: &str,
@@ -967,6 +978,7 @@ impl DeskDb {
         selection: Option<&ChatTurnModel>,
         effort_patch: &TurnEffortPatch,
     ) -> Result<Value, DbError> {
+        Self::validate_session_turn_action(action)?;
         let sid = session_id.to_string();
         let act = action.to_string();
         let payload = body.clone();
@@ -1065,7 +1077,7 @@ impl DeskDb {
                         )
                         .optional()?;
                     tx.execute(
-                        "UPDATE turns SET status = 'completed', completed_at = COALESCE(completed_at, ?2) \
+                        "UPDATE turns SET status = 'interrupted', completed_at = COALESCE(completed_at, ?2) \
                          WHERE session_id = ?1 AND status IN ('running', 'starting', 'queued')",
                         params![sid, now],
                     )?;
@@ -1134,40 +1146,48 @@ impl DeskDb {
                     }));
                 }
 
-                let (should_queue, interrupt_queued) = if act == "messages" {
-                    let when_busy = payload
-                        .get("whenBusy")
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_ascii_lowercase);
-                    let has_active_turn: bool = tx.query_row(
-                        "SELECT EXISTS(SELECT 1 FROM turns WHERE session_id = ?1 AND status IN ('running', 'starting', 'queued'))",
-                        [&sid],
-                        |r| r.get(0),
-                    )?;
-                    match when_busy.as_deref().unwrap_or("queue") {
-                        "queue" => (has_active_turn, false),
-                        "reject" => {
-                            if has_active_turn {
-                                return Err(DbError::Conflict {
-                                    code: "turn_running",
-                                    message: "A turn is already active".to_string(),
+                let (should_queue, interrupt_queued) = match act.as_str() {
+                    "messages" => {
+                        let when_busy = payload
+                            .get("whenBusy")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_ascii_lowercase);
+                        let has_active_turn: bool = tx.query_row(
+                            "SELECT EXISTS(SELECT 1 FROM turns WHERE session_id = ?1 AND status IN ('running', 'starting', 'queued'))",
+                            [&sid],
+                            |r| r.get(0),
+                        )?;
+                        match when_busy.as_deref().unwrap_or("queue") {
+                            "queue" => (has_active_turn, false),
+                            "reject" => {
+                                if has_active_turn {
+                                    return Err(DbError::Conflict {
+                                        code: "turn_running",
+                                        message: "A turn is already active".to_string(),
+                                    });
+                                }
+                                (false, false)
+                            }
+                            "steer" => (false, false),
+                            "interrupt" => (false, true),
+                            other => {
+                                return Err(DbError::InvalidInput {
+                                    code: "invalid_when_busy",
+                                    message: format!("Invalid whenBusy value: {other}"),
                                 });
                             }
-                            (false, false)
-                        }
-                        "steer" => (false, false),
-                        "interrupt" => (false, true),
-                        other => {
-                            return Err(DbError::InvalidInput {
-                                code: "invalid_when_busy",
-                                message: format!("Invalid whenBusy value: {other}"),
-                            });
                         }
                     }
-                } else {
-                    (false, act != "steer")
+                    "steer" => (false, false),
+                    "message" | "send" | "respond" => (false, true),
+                    _ => {
+                        return Err(DbError::InvalidInput {
+                            code: "unsupported_turn_action",
+                            message: format!("Unsupported session turn action: {act}"),
+                        });
+                    }
                 };
 
                 if !should_queue {
@@ -3208,6 +3228,103 @@ mod tests {
                 Some("/tmp/cwd-proj-root"),
             ),
             "/tmp/explicit"
+        );
+    }
+
+    #[test]
+    fn compact_marks_open_turns_interrupted_and_preserves_completed_turns() {
+        let db = DeskDb::open_in_memory(Some(&migrations_dir())).unwrap();
+        let (session, _) = db
+            .create_session(&json!({ "provider": "claude", "cwd": "/tmp/ws" }))
+            .expect("create session");
+
+        let finished = db
+            .append_session_turn_message(&session.id, "messages", &json!({ "text": "done turn" }))
+            .expect("append finished turn");
+        let finished_id = finished["turnId"].as_str().expect("finished turnId");
+        let thread_id = finished["threadId"].as_str().expect("threadId");
+        db.complete_session_turn(&session.id, thread_id, finished_id, "all set", None, None)
+            .expect("complete first turn");
+
+        let running = db
+            .append_session_turn_message(&session.id, "messages", &json!({ "text": "active turn" }))
+            .expect("append running turn");
+        let running_id = running["turnId"].as_str().expect("running turnId");
+        let queued = db
+            .append_session_turn_message(&session.id, "messages", &json!({ "text": "queued turn" }))
+            .expect("append queued turn");
+        let queued_id = queued["turnId"].as_str().expect("queued turnId");
+        assert_eq!(queued["status"], "queued");
+
+        let compact = db
+            .append_session_turn_message(&session.id, "compact", &json!({}))
+            .expect("compact session");
+        assert_eq!(compact["status"], "idle");
+        assert_eq!(db.get_session(&session.id).expect("session").status, "idle");
+
+        let turns = db.list_turns(&session.id).expect("list turns");
+        let status_for = |id: &str| {
+            turns
+                .iter()
+                .find(|t| t.id == id)
+                .map(|t| (t.status.as_str(), t.completed_at.is_some()))
+        };
+        assert_eq!(status_for(finished_id), Some(("completed", true)));
+        assert_eq!(status_for(running_id), Some(("interrupted", true)));
+        assert_eq!(status_for(queued_id), Some(("interrupted", true)));
+    }
+
+    #[test]
+    fn unsupported_derived_session_actions_fail_closed_without_interrupting_turns() {
+        let db = DeskDb::open_in_memory(Some(&migrations_dir())).unwrap();
+        let (session, _) = db
+            .create_session(&json!({ "provider": "claude", "cwd": "/tmp/ws" }))
+            .expect("create session");
+
+        let running = db
+            .append_session_turn_message(&session.id, "messages", &json!({ "text": "active turn" }))
+            .expect("append running turn");
+        let running_id = running["turnId"].as_str().expect("running turnId");
+        let queued = db
+            .append_session_turn_message(&session.id, "messages", &json!({ "text": "queued turn" }))
+            .expect("append queued turn");
+        let queued_id = queued["turnId"].as_str().expect("queued turnId");
+
+        for action in ["side-chat", "review", "handoff", "promote"] {
+            let err = db
+                .append_session_turn_message(&session.id, action, &json!({ "text": "probe" }))
+                .expect_err("derived action must fail closed");
+            assert!(
+                matches!(
+                    err,
+                    crate::DbError::InvalidInput {
+                        code: "unsupported_turn_action",
+                        ..
+                    }
+                ),
+                "unexpected error for {action}: {err:?}"
+            );
+        }
+
+        assert_eq!(
+            db.get_session(&session.id).expect("session").status,
+            "running"
+        );
+        let turns = db.list_turns(&session.id).expect("list turns");
+        assert_eq!(turns.len(), 2);
+        assert_eq!(
+            turns
+                .iter()
+                .find(|t| t.id == running_id)
+                .map(|t| t.status.as_str()),
+            Some("running")
+        );
+        assert_eq!(
+            turns
+                .iter()
+                .find(|t| t.id == queued_id)
+                .map(|t| t.status.as_str()),
+            Some("queued")
         );
     }
 }

@@ -76,6 +76,28 @@ impl From<DbError> for SessionTurnDispatchError {
     }
 }
 
+fn unimplemented_derived_session_action(action: &str) -> Option<(&'static str, &'static str)> {
+    match action {
+        "side-chat" => Some((
+            "side_chat_not_implemented",
+            "Read-only side-chat sessions are not implemented yet and cannot mutate the parent session.",
+        )),
+        "review" => Some((
+            "review_session_not_implemented",
+            "Read-only review sessions are not implemented yet and cannot mutate the parent session.",
+        )),
+        "handoff" => Some((
+            "handoff_session_not_implemented",
+            "Derived handoff sessions are not implemented yet and cannot mutate the parent session.",
+        )),
+        "promote" => Some((
+            "promote_session_not_implemented",
+            "Session promotion is not implemented yet and cannot mutate the parent session.",
+        )),
+        _ => None,
+    }
+}
+
 fn session_turn_error_response(
     ctx: &Batch3Context<'_>,
     err: SessionTurnDispatchError,
@@ -459,18 +481,14 @@ pub async fn handle(
             if let Some(qrest) = action.strip_prefix("queue") {
                 return handle_queue(method, sid, qrest, ctx).await;
             }
+            if *method == Method::POST
+                && let Some((code, message)) = unimplemented_derived_session_action(action)
+            {
+                return Some(ctx.err(StatusCode::NOT_IMPLEMENTED, code, message));
+            }
             if matches!(
                 action,
-                "messages"
-                    | "steer"
-                    | "interrupt"
-                    | "compact"
-                    | "respond"
-                    | "stop"
-                    | "handoff"
-                    | "review"
-                    | "side-chat"
-                    | "promote"
+                "messages" | "steer" | "interrupt" | "compact" | "respond" | "stop"
             ) && *method == Method::POST
             {
                 let body = match ctx.parse_json_or_empty() {
@@ -1358,5 +1376,147 @@ mod tests {
         assert!(!wt_clean.exists());
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn derived_session_routes_fail_closed_with_501_without_mutating_parent_turns() {
+        use std::sync::Arc;
+
+        use af_desk_db::DeskDb;
+        use http::{Method, StatusCode};
+        use http_body_util::BodyExt;
+        use serde_json::{Value, json};
+
+        use crate::auth::IngressMode;
+        use crate::config::HostMode;
+        use crate::model_discovery::ModelDiscoveryCache;
+        use crate::routes_batch2::Batch2State;
+        use crate::routes_batch3::{Batch3Context, Batch3State};
+        use crate::routes_batch4::Batch4State;
+        use crate::routes_wave0::HostRuntimeState;
+
+        let migrations =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../app/apps/server/drizzle");
+        let db = Arc::new(DeskDb::open_in_memory(Some(&migrations)).expect("in-memory db"));
+        let (session, _) = db
+            .create_session(&json!({ "provider": "claude", "cwd": "/tmp/ws" }))
+            .expect("create session");
+        let running = db
+            .append_session_turn_message(&session.id, "messages", &json!({ "text": "active" }))
+            .expect("append running turn");
+        let running_id = running["turnId"].as_str().expect("running turnId");
+        let queued = db
+            .append_session_turn_message(&session.id, "messages", &json!({ "text": "queued" }))
+            .expect("append queued turn");
+        let queued_id = queued["turnId"].as_str().expect("queued turnId");
+
+        let model_discovery = ModelDiscoveryCache::new(None);
+        let b2 = Arc::new(Batch2State::default());
+        let b3 = Arc::new(Batch3State::default());
+        let b4 = Arc::new(Batch4State::default());
+        let host_state = HostRuntimeState::new(HostMode::Normal);
+        let ingress = IngressMode::Local;
+        let data_dir = std::env::temp_dir();
+
+        let expected_codes = [
+            ("side-chat", "side_chat_not_implemented"),
+            ("review", "review_session_not_implemented"),
+            ("handoff", "handoff_session_not_implemented"),
+            ("promote", "promote_session_not_implemented"),
+        ];
+        let payload = serde_json::to_vec(&json!({ "text": "read-only question" })).expect("json");
+        for (action, expected_code) in expected_codes {
+            let ctx = Batch3Context {
+                model_discovery: &model_discovery,
+                db: &db,
+                b2: &b2,
+                state: &b3,
+                realtime: &b4,
+                data_dir: &data_dir,
+                host_state: &host_state,
+                ingress_mode: &ingress,
+                actor: "owner",
+                install_token: "tok",
+                version: "0.1.0",
+                port: 0,
+                csp_host: None,
+                skip_csp: true,
+                raw_query: None,
+                body: &payload,
+            };
+            let path = format!("/sessions/{}/{action}", session.id);
+            let resp = super::handle(&Method::POST, &path, &ctx)
+                .await
+                .expect("route matched");
+            assert_eq!(
+                resp.status(),
+                StatusCode::NOT_IMPLEMENTED,
+                "action={action}"
+            );
+            let bytes = resp.into_body().collect().await.expect("body").to_bytes();
+            let parsed: Value = serde_json::from_slice(&bytes).expect("json body");
+            assert_eq!(parsed["error"]["code"], expected_code, "action={action}");
+        }
+
+        assert!(
+            b3.active_turns.lock().expect("active_turns").is_empty(),
+            "fail-closed route must not spawn a parent turn"
+        );
+        assert_eq!(
+            db.get_session(&session.id).expect("session").status,
+            "running"
+        );
+        let turns = db.list_turns(&session.id).expect("turns");
+        assert_eq!(turns.len(), 2);
+        assert_eq!(
+            turns
+                .iter()
+                .find(|t| t.id == running_id)
+                .map(|t| t.status.as_str()),
+            Some("running")
+        );
+        assert_eq!(
+            turns
+                .iter()
+                .find(|t| t.id == queued_id)
+                .map(|t| t.status.as_str()),
+            Some("queued")
+        );
+        assert_eq!(db.list_items(&session.id).expect("items").len(), 2);
+
+        let empty_body = b"{}";
+        let compact_ctx = Batch3Context {
+            model_discovery: &model_discovery,
+            db: &db,
+            b2: &b2,
+            state: &b3,
+            realtime: &b4,
+            data_dir: &data_dir,
+            host_state: &host_state,
+            ingress_mode: &ingress,
+            actor: "owner",
+            install_token: "tok",
+            version: "0.1.0",
+            port: 0,
+            csp_host: None,
+            skip_csp: true,
+            raw_query: None,
+            body: empty_body,
+        };
+        let compact_resp = super::handle(
+            &Method::POST,
+            &format!("/sessions/{}/compact", session.id),
+            &compact_ctx,
+        )
+        .await
+        .expect("compact route matched");
+        assert_eq!(compact_resp.status(), StatusCode::OK);
+        let turns_after_compact = db.list_turns(&session.id).expect("turns after compact");
+        assert!(
+            turns_after_compact
+                .iter()
+                .all(|t| t.status == "interrupted" && t.completed_at.is_some()),
+            "compact must mark interrupted open turns as 'interrupted', got: {turns_after_compact:?}"
+        );
     }
 }
