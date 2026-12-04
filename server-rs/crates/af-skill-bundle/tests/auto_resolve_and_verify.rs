@@ -53,11 +53,15 @@ impl Drop for TempWorkspace {
 #[test]
 fn every_affinity_table_entry_matches_an_embedded_reviewed_release() {
     let releases = reviewed_releases().expect("reviewed releases");
-    assert_eq!(releases.len(), 78);
+    assert_eq!(releases.len(), 79);
     let embedded_ids: BTreeSet<&str> = releases.iter().map(|r| r.id.as_str()).collect();
     assert!(
         embedded_ids.contains(MANDATORY_CODING_PRINCIPLES_SKILL_ID),
         "Bundled coding-and-review-principles skill missing from embedded skills.lock.json"
+    );
+    assert!(
+        embedded_ids.contains("multi-platform-ui-design"),
+        "Bundled multi-platform-ui-design skill missing from embedded skills.lock.json"
     );
     assert!(
         embedded_ids.contains("app-qa"),
@@ -1143,4 +1147,79 @@ fn coding_and_review_principles_is_mandatory_for_coding_and_review_but_excluded_
         MANDATORY_CODING_PRINCIPLES_SKILL_ID
     );
     assert!(tiny_budget_review.truncated_by_budget);
+}
+
+#[test]
+fn resolves_multi_platform_ui_design_on_ui_queries_and_pin_without_backend_pollution() {
+    let expected = reviewed_releases()
+        .expect("reviewed releases")
+        .iter()
+        .find(|r| r.id == "multi-platform-ui-design" && r.release.version == "1.0.0")
+        .expect("multi-platform-ui-design@1.0.0 embedded");
+    assert!(
+        expected
+            .files
+            .iter()
+            .any(|(path, _)| *path == "references/platform-token-mapping.md"),
+        "platform-token-mapping.md reference must be bundled"
+    );
+    let expected_pin = format!("multi-platform-ui-design@sha256:{}", expected.release.tree.sha256);
+
+    let rust_ws = TempWorkspace::new("ui-design-rust");
+    rust_ws.write("Cargo.toml", "[package]\nname = \"desk-ui\"\nversion = \"0.1.0\"\n");
+
+    for query in [
+        "UI 디자인 시스템과 4플랫폼 프리뷰 설계",
+        "컴포즈 화면 설계 및 Material 3 토큰",
+        "스위프트UI 다크 모드 목업",
+        "design system W3C DTCG tokens WCAG",
+        "multi-platform-ui-design",
+    ] {
+        let general = resolve_auto_skills(
+            &rust_ws.root,
+            AutoSkillTaskKind::General,
+            Some(query),
+            DEFAULT_MAX_AUTO_SKILLS,
+        )
+        .expect("resolve ui general");
+        let matched = general
+            .skills
+            .iter()
+            .find(|s| s.id == "multi-platform-ui-design")
+            .unwrap_or_else(|| {
+                panic!(
+                    "Expected multi-platform-ui-design for query '{query}', got {:?}",
+                    general.skills.iter().map(|s| &s.id).collect::<Vec<_>>()
+                )
+            });
+        assert_eq!(matched.pinned_ref(), expected_pin);
+    }
+
+    let backend_ws = TempWorkspace::new("non-ui-backend");
+    backend_ws.write("Cargo.toml", "[package]\nname = \"api\"\nversion = \"0.1.0\"\n");
+    backend_ws.write("pyproject.toml", "[project]\nname = \"db-worker\"\n");
+
+    for (task_kind, query) in [
+        (AutoSkillTaskKind::Coding, None),
+        (AutoSkillTaskKind::CodeReview, None),
+        (AutoSkillTaskKind::Coding, Some("postgresql migration index sql query")),
+        (AutoSkillTaskKind::General, Some("postgresql migration index sql backend")),
+        (AutoSkillTaskKind::General, Some("auth token expiry jwt refresh backend")),
+    ] {
+        let resolved = resolve_auto_skills(
+            &backend_ws.root,
+            task_kind,
+            query,
+            DEFAULT_MAX_AUTO_SKILLS,
+        )
+        .expect("resolve backend");
+        assert!(
+            !resolved
+                .skills
+                .iter()
+                .any(|s| s.id == "multi-platform-ui-design"),
+            "Non-UI task ({task_kind:?}, {query:?}) must not be polluted by multi-platform-ui-design: {:?}",
+            resolved.skills.iter().map(|s| &s.id).collect::<Vec<_>>()
+        );
+    }
 }

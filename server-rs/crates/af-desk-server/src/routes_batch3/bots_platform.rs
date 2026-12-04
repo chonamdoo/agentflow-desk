@@ -50,6 +50,8 @@ use crate::routes_wave0::{json_error_opts, json_response_opts};
 const FORBIDDEN_SKILL_PATH_SEGMENTS: &[&str] = &[".git", ".agent-flow", "agent-flow"];
 const DEEP_RESEARCH_SKILL_ID: &str = "deep-research";
 const DEEP_RESEARCH_SKILL_VERSION: &str = "1.0.0";
+const MULTI_PLATFORM_UI_DESIGN_SKILL_ID: &str = "multi-platform-ui-design";
+const MULTI_PLATFORM_UI_DESIGN_SKILL_VERSION: &str = "1.0.0";
 
 pub fn is_market_research_bot(slug: &str, origin_template_id: Option<&str>) -> bool {
     let template_match = origin_template_id
@@ -61,6 +63,35 @@ pub fn is_market_research_bot(slug: &str, origin_template_id: Option<&str>) -> b
         || normalized_slug.starts_with("market-research-")
 }
 
+pub fn is_ui_design_bot(slug: &str, origin_template_id: Option<&str>) -> bool {
+    let template_match = origin_template_id.map(str::trim).is_some_and(|tpl| {
+        matches!(
+            tpl,
+            "ui-design" | "ui_design" | "ui-design-bot" | "multi-platform-ui-design"
+        )
+    });
+    let normalized_slug = slug.trim();
+    template_match
+        || normalized_slug == "ui-design"
+        || normalized_slug.starts_with("ui-design-")
+}
+
+fn default_skill_spec_for_bot(
+    slug: &str,
+    origin_template_id: Option<&str>,
+) -> Option<(&'static str, &'static str)> {
+    if is_market_research_bot(slug, origin_template_id) {
+        Some((DEEP_RESEARCH_SKILL_ID, DEEP_RESEARCH_SKILL_VERSION))
+    } else if is_ui_design_bot(slug, origin_template_id) {
+        Some((
+            MULTI_PLATFORM_UI_DESIGN_SKILL_ID,
+            MULTI_PLATFORM_UI_DESIGN_SKILL_VERSION,
+        ))
+    } else {
+        None
+    }
+}
+
 pub fn ensure_default_skills_for_bot(
     db: &af_desk_db::DeskDb,
     bots_root: &Path,
@@ -68,13 +99,14 @@ pub fn ensure_default_skills_for_bot(
     slug: &str,
     origin_template_id: Option<&str>,
 ) -> Result<bool, String> {
-    if !is_market_research_bot(slug, origin_template_id) {
+    let Some((skill_id, skill_version)) = default_skill_spec_for_bot(slug, origin_template_id)
+    else {
         return Ok(false);
-    }
+    };
     let releases = af_skill_bundle::registry::reviewed_releases().map_err(|e| e.to_string())?;
     let Some(release) = releases
         .iter()
-        .find(|r| r.id == DEEP_RESEARCH_SKILL_ID && r.release.version == DEEP_RESEARCH_SKILL_VERSION)
+        .find(|r| r.id == skill_id && r.release.version == skill_version)
     else {
         return Ok(false);
     };
@@ -86,7 +118,7 @@ pub fn ensure_default_skills_for_bot(
         skill
             .get("skillId")
             .and_then(Value::as_str)
-            .is_some_and(|id| id == DEEP_RESEARCH_SKILL_ID)
+            .is_some_and(|id| id == skill_id)
     });
     if already_installed {
         return Ok(false);
@@ -94,8 +126,8 @@ pub fn ensure_default_skills_for_bot(
     db.install_bot_skill_release(
         bot_id,
         bots_root,
-        DEEP_RESEARCH_SKILL_ID,
-        DEEP_RESEARCH_SKILL_VERSION,
+        skill_id,
+        skill_version,
         &release.release.tree.sha256,
     )
     .map_err(|e| e.to_string())?;

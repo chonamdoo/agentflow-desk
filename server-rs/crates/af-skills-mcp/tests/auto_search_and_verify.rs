@@ -685,3 +685,122 @@ fn mcp_exposes_readonly_coding_and_review_principles_for_coding_and_review_only(
         "General search must not auto-return coding-and-review-principles"
     );
 }
+
+#[test]
+fn mcp_exposes_readonly_multi_platform_ui_design_with_receipts_and_no_backend_pollution() {
+    let wire = SkillsWireState::from_embedded(None).expect("wire");
+
+    let list = wire
+        .dispatch_request(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "skills_list",
+                "arguments": {}
+            }
+        }))
+        .expect("skills_list");
+    assert_eq!(list["result"]["isError"], false);
+    let listed = list["result"]["structuredContent"]["skills"]
+        .as_array()
+        .expect("listed skills");
+    assert!(
+        listed.iter().any(|s| s["id"] == "multi-platform-ui-design"),
+        "multi-platform-ui-design must be listed via MCP skills_list"
+    );
+
+    let fetched = wire
+        .dispatch_request(&json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "skills_get",
+                "arguments": { "id": "multi-platform-ui-design" }
+            }
+        }))
+        .expect("skills_get");
+    assert_eq!(fetched["result"]["isError"], false);
+    let skill_obj = &fetched["result"]["structuredContent"]["skill"];
+    assert_eq!(skill_obj["id"], "multi-platform-ui-design");
+    let files = skill_obj["files"].as_array().expect("skill files");
+    assert!(
+        files
+            .iter()
+            .any(|f| f["relPath"] == "references/platform-token-mapping.md"),
+        "skills_get must expose platform-token-mapping.md reference"
+    );
+    let skill_text = files
+        .iter()
+        .find(|f| f["relPath"] == "SKILL.md")
+        .and_then(|f| f["text"].as_str())
+        .expect("SKILL.md text");
+    assert!(skill_text.contains("1280×800"));
+    assert!(skill_text.contains("412×915"));
+    assert!(skill_text.contains("393×852"));
+    assert!(skill_text.contains("390×844"));
+
+    let ui_search = wire
+        .dispatch_request(&json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "search_skills",
+                "arguments": {
+                    "taskKind": "general",
+                    "query": "UI 디자인 시스템 컴포즈 스위프트UI",
+                    "limit": 5
+                }
+            }
+        }))
+        .expect("ui search");
+    assert_eq!(ui_search["result"]["isError"], false);
+    let ui_skills = ui_search["result"]["structuredContent"]["skills"]
+        .as_array()
+        .expect("ui skills");
+    let ui_hit = ui_skills
+        .iter()
+        .find(|s| s["id"] == "multi-platform-ui-design")
+        .expect("multi-platform-ui-design must match UI design query");
+    assert!(
+        ui_hit["pinnedRef"]
+            .as_str()
+            .is_some_and(|p| p.starts_with("multi-platform-ui-design@sha256:"))
+    );
+
+    let backend_search = wire
+        .dispatch_request(&json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {
+                "name": "search_skills",
+                "arguments": {
+                    "taskKind": "general",
+                    "query": "postgresql index migration sql backend api",
+                    "limit": 6
+                }
+            }
+        }))
+        .expect("backend search");
+    assert_eq!(backend_search["result"]["isError"], false);
+    let backend_skills = backend_search["result"]["structuredContent"]["skills"]
+        .as_array()
+        .expect("backend skills");
+    assert!(
+        !backend_skills
+            .iter()
+            .any(|s| s["id"] == "multi-platform-ui-design"),
+        "Backend/DB search must not return multi-platform-ui-design"
+    );
+
+    let receipts = wire.invocation_receipts();
+    assert!(
+        receipts
+            .iter()
+            .any(|r| r.kind == "load" && r.method == "tools/call:skills_get" && r.sha256.is_some()),
+        "skills_get must record immutable sha256 load receipt"
+    );
+}

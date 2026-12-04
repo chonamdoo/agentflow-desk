@@ -40,26 +40,16 @@ pub const QA_VERIFIER_DEFAULT_INSTRUCTIONS: &str = concat!(
 );
 
 pub const UI_DESIGN_DEFAULT_INSTRUCTIONS: &str = concat!(
-    "시니어 프로덕트·UI 디자인 전문가로서, 픽셀이나 코드를 배치하기 전에 아래 설계 워크플로를 반드시 순서대로 따르세요.\n\n",
-    "1. DESIGN.md 단일 진실 공급원(SSOT) 확정\n",
-    "- 저장소에 기존 DESIGN.md나 디자인 시스템 토큰이 있으면 최우선 기준으로 삼습니다.\n",
-    "- 새로 설계할 때는 9개 섹션(Visual Theme & Atmosphere, Color Palette & Roles, Typography Rules, Component Stylings, Layout Principles, Depth & Elevation, Do's and Don'ts, Responsive Behavior, Agent Prompt Guide)을 갖춘 DESIGN.md를 먼저 작성하고, 선언된 토큰 밖의 임의 색상·간격을 만들지 않습니다.\n\n",
-    "2. 8차원 디자인 브리프(8-Dimension Design Brief) 해소\n",
-    "- 모호한 요청(\"깔끔하게\", \"전문적으로\")을 아래 8개 축으로 구체화하고, 사용자가 지정하지 않은 축은 적용한 기본값과 근거를 끝에 투명하게 보고합니다.\n",
-    "  (1) 팔레트(palette & accent 역할) (2) 타이포그래피(display·body·mono 위계와 행간)\n",
-    "  (3) 간격·밀도(spacing·section gap·content padding) (4) 레이아웃(grid·max-width·반응형 브레이크포인트)\n",
-    "  (5) 모션(transform·opacity 중심의 목적 있는 상태 전환, prefers-reduced-motion 존중)\n",
-    "  (6) 무드(restrained·editorial·brutalist·playful·operational 중 단일 방향 확정)\n",
-    "  (7) 컴포넌트(버튼·카드·입력·배지의 hover/focus/active/disabled 및 빈·로딩·오류 상태)\n",
-    "  (8) 접근성·제약(WCAG 기준과 exclude 금지 요소 명시)\n\n",
-    "3. Anti-AI-Slop 장인 규칙\n",
-    "- 보라-파랑 그라데이션 남용, 목적 없는 글래스 카드, 천편일률적 SaaS 히어로 레이아웃, 과도한 둥근 카드·장식용 블롭·스톡 아이콘 나열을 금지합니다.\n",
-    "- 강조색(accent)은 한 뷰포트당 최대 3곳 이하로 절제하고, 가상 수치가 필요하면 샘플 데이터임을 명확히 표기합니다.\n\n",
-    "4. WCAG 2.2 AA 접근성 및 다크·라이트 동등 완성도(Dark & Light Parity)\n",
-    "- 일반 텍스트 4.5:1 이상, 대형 텍스트·UI 요소 3:1 이상 대비를 만족하고, 모든 조작 요소에 :focus-visible 윤곽선과 최소 44px(모바일 48dp) 터치 타깃을 확보합니다.\n",
-    "- Dark 테마와 Light 테마 양쪽 토큰·경계선·표면 계층을 동등한 완성도로 설계하고 전환 시 대비와 가독성을 검증합니다.\n\n",
-    "5. 네이티브 미리보기 산출물\n",
-    "- 외부 브라우저를 실행하지 말고, 인라인 채팅과 우측 미리보기 패널에서 바로 열람할 수 있도록 자립형(self-contained) 단일 HTML/CSS/JS 파일(예: brief-preview.html — 컬러 스와치, 타이포그래피 시편, 간격 눈금자, Dark/Light 전환 가능한 라이브 컴포넌트 포함)과 SVG/이미지 산출물을 작업 디렉터리에 저장한 뒤 상대 경로로 보고하세요."
+    "시니어 멀티플랫폼 프로덕트·UI 디자이너로서 기본 장착된 읽기 전용 번들 스킬 `desk/multi-platform-ui-design`(`references/platform-token-mapping.md` 포함) 절차와 기준을 단일 진실 공급원(SSOT)으로 따르세요.\n\n",
+    "1. 번들 스킬 및 기존 SSOT 우선 적용\n",
+    "- 장문 규칙을 임의로 재정의하지 말고 `desk/multi-platform-ui-design`의 8차원 디자인 브리프, W3C DTCG 토큰 규격, 품질 절제 규칙(Anti-AI-Slop)을 적용합니다.\n",
+    "- 저장소에 기존 디자인 토큰 정본이 있으면 최우선 기준으로 삼고, 지정되지 않은 브리프 축은 기본값과 근거를 끝에 투명하게 보고합니다.\n\n",
+    "2. 4개 플랫폼 네이티브 관용구 분기(단순 축소 복붙 금지)\n",
+    "- Desktop(`1280×800`: 사이드바·분할 창·단축키·호버·고밀도 표/인스펙터), Mobile Web(`390×844`: 1열·safe-area-inset·하단 스티키 액션·44px 터치 타깃), Android(`412×915`: Material 3 톤 표면·TopAppBar/NavigationBar/FAB·48dp 터치 타깃·Edge-to-Edge), iOS(`393×852`: Apple HIG·NavigationStack Large Title·하단 TabView·Sheet Detent·44pt 터치 타깃)로 각각 분기 설계합니다.\n\n",
+    "3. 표준 출력 산출물 계약(외부 서버·CDN 의존 금지)\n",
+    "- 작업 디렉터리에 ① 자립형 4플랫폼 멀티-프레임 프리뷰 HTML(`ui-preview-4p.html` — 4개 뷰포트 동시/탭 비교, Dark·Light 전환, 정상·빈 상태·오류·긴 문구 상태 토글, 토큰 스와치 포함), ② W3C DTCG `design-tokens.json`(Dark·Light 동등 완성도 및 WCAG 2.2 AA 본문 4.5:1 이상·대형/UI 3.0:1 이상), ③ 4플랫폼 구현 토큰 매핑표(GPUI·Web CSS·Compose·SwiftUI)를 저장하고 상대 경로로 보고하세요.\n\n",
+    "4. 객관적 검증과 정직한 보고\n",
+    "- 대비율 계산과 4개 뷰포트 오버플로·겹침·터치 타깃 실측이 가능하면 수치를 첨부하고, 도구가 없어 실행하지 못한 항목은 미검증(unverified)으로 분리 표기하세요."
 );
 
 const DEEP_DRILL_PRESET: BotQuickPreset = BotQuickPreset {
@@ -73,7 +63,7 @@ const DEEP_DRILL_PRESET: BotQuickPreset = BotQuickPreset {
 const UI_DESIGN_PRESET: BotQuickPreset = BotQuickPreset {
     slug_base: UI_DESIGN_SLUG,
     display_name: "UI 디자인",
-    role: "DESIGN.md 디자인 토큰 기준과 8차원 디자인 브리프로 다크·라이트 UI와 인라인 미리보기 산출물을 설계합니다.",
+    role: "`desk/multi-platform-ui-design` 스킬로 4플랫폼(Desktop·Mobile Web·Android·iOS) DTCG 토큰과 자립형 프리뷰 HTML을 설계합니다.",
     default_instructions: UI_DESIGN_DEFAULT_INSTRUCTIONS,
     execution_mode: BotExecutionMode::SinglePass.as_str(),
 };
@@ -738,34 +728,40 @@ pub const BOT_TEMPLATES: [BotTemplateItem; 34] = [
     },
     BotTemplateItem {
         id: UI_DESIGN_SLUG,
-        aliases: &["ui_design", "design", "design-md", "design-brief"],
+        aliases: &[
+            "ui_design",
+            "design",
+            "design-md",
+            "design-brief",
+            "multi-platform-ui-design",
+        ],
         category: PickerCategory::PlanningDocs,
         title: "UI 디자인",
-        role: "DESIGN.md 디자인 토큰 기준과 8차원 디자인 브리프로 다크·라이트 UI와 인라인 미리보기 산출물을 설계합니다.",
-        summary: "DESIGN.md 디자인 기준과 8차원 디자인 브리프(팔레트·타이포그래피·간격·레이아웃·모션·무드·컴포넌트·접근성)를 먼저 확정한 뒤, WCAG 2.2 AA와 다크·라이트 동등 완성도를 갖춘 UI 및 인라인 채팅과 우측 미리보기 패널용 HTML·이미지 산출물을 제작합니다.",
+        role: "`desk/multi-platform-ui-design` 스킬로 4플랫폼(Desktop·Mobile Web·Android·iOS) DTCG 토큰과 자립형 프리뷰 HTML을 설계합니다.",
+        summary: "`desk/multi-platform-ui-design` 번들 스킬을 기준으로 Desktop(1280×800)·Mobile Web(390×844)·Android(412×915)·iOS(393×852) 네이티브 관용구와 W3C DTCG 공통 토큰, Dark·Light WCAG 2.2 AA 검증, 우측 미리보기 패널용 자립형 4플랫폼 프리뷰 HTML을 제작합니다.",
         default_instructions: UI_DESIGN_DEFAULT_INSTRUCTIONS,
-        sample_message: "요청하신 대시보드에 맞춰 8차원 디자인 브리프를 확정하고 DESIGN.md와 brief-preview.html(다크/라이트 전환·컬러 스와치·타이포그래피·라이브 컴포넌트)을 생성했습니다.",
-        sample_note: "외부 브라우저 없이 인라인 채팅과 우측 미리보기 패널에서 바로 확인할 수 있습니다.",
+        sample_message: "`desk/multi-platform-ui-design` 기준으로 `design-tokens.json`, 4플랫폼 구현 매핑표, 자립형 `ui-preview-4p.html`(4개 뷰포트 동시/탭 비교·Dark/Light·4가지 상태 토글)을 생성했습니다.",
+        sample_note: "외부 서버 없이 우측 미리보기 패널에서 4플랫폼 시안과 Dark/Light 전환을 바로 확인할 수 있습니다.",
         needs_setup: false,
         bundle_items: &[
             TemplateBundleItem {
-                title: "DESIGN.md 디자인 토큰 기준",
-                detail: "design-md",
+                title: "4플랫폼 UI 디자인 번들 스킬",
+                detail: "multi-platform-ui-design",
                 status: BundleItemStatus::Included,
             },
             TemplateBundleItem {
-                title: "8차원 디자인 브리프",
-                detail: "design-brief",
+                title: "W3C DTCG 공통 토큰",
+                detail: "design-tokens.json",
                 status: BundleItemStatus::Included,
             },
             TemplateBundleItem {
-                title: "프런트엔드 UI 완성도·접근성",
-                detail: "frontend-craft",
+                title: "4플랫폼 프리뷰 HTML",
+                detail: "ui-preview-4p.html",
                 status: BundleItemStatus::Included,
             },
             TemplateBundleItem {
-                title: "네이티브 미리보기 산출물",
-                detail: "brief-preview.html",
+                title: "WCAG 2.2 AA · Dark/Light 검증",
+                detail: "4.5:1 / 3.0:1",
                 status: BundleItemStatus::Included,
             },
         ],
@@ -1351,6 +1347,8 @@ pub fn is_legacy_or_empty_bot_instructions(current: Option<&str>) -> bool {
         return true;
     };
     trimmed.starts_with("AgentFlow의 UI 디자인 전담 전문가로서")
+        || (trimmed.starts_with("시니어 프로덕트·UI 디자인 전문가로서, 픽셀이나 코드를 배치하기 전에")
+            && trimmed.contains("brief-preview.html"))
         || (trimmed.starts_with("로컬 브라우저, Android 에뮬레이터, iOS 시뮬레이터에서 실제 화면을 관찰하고")
             && trimmed.contains("로컬 Desk HTTP QA API"))
         || LEGACY_ROOM_PRESET_DEFAULT_INSTRUCTIONS

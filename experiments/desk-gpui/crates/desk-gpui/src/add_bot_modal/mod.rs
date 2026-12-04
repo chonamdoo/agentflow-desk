@@ -299,7 +299,7 @@ const PRESET_NEW_BIZ_MEMBERS: [RoomPresetBotTemplate; 3] = [
         slug_base: "ui-design-bot",
         display_name: "UI 디자인 봇",
         harness_profile: RoomPresetHarnessProfile::ReasoningOrPrimary,
-        role: "목업·UX 설계",
+        role: "4플랫폼 목업·UX 설계",
         instructions: UI_DESIGN_DEFAULT_INSTRUCTIONS,
         execution_mode: BotExecutionMode::SinglePass.as_str(),
     },
@@ -337,7 +337,7 @@ const PRESET_UI_LOOP_MEMBERS: [RoomPresetBotTemplate; 2] = [
         slug_base: "ui-design-bot",
         display_name: "UI 디자인 봇",
         harness_profile: RoomPresetHarnessProfile::ReasoningOrPrimary,
-        role: "시안·목업 생성",
+        role: "4플랫폼 시안·프리뷰 생성",
         instructions: UI_DESIGN_DEFAULT_INSTRUCTIONS,
         execution_mode: BotExecutionMode::SinglePass.as_str(),
     },
@@ -8685,17 +8685,20 @@ mod tests {
             .as_deref()
             .expect("ui design default instructions");
         for required_phrase in [
-            "시니어 프로덕트·UI 디자인 전문가로서",
-            "DESIGN.md",
-            "8차원 디자인 브리프",
-            "Anti-AI-Slop",
-            "WCAG 2.2 AA",
-            "44px",
+            "desk/multi-platform-ui-design",
+            "platform-token-mapping.md",
+            "1280×800",
+            "390×844",
+            "412×915",
+            "393×852",
             "48dp",
+            "44pt",
+            "W3C DTCG",
+            "design-tokens.json",
+            "ui-preview-4p.html",
+            "WCAG 2.2 AA",
             "Dark",
             "Light",
-            "네이티브 미리보기 산출물",
-            "brief-preview.html",
         ] {
             assert!(
                 instructions.contains(required_phrase),
@@ -8703,6 +8706,14 @@ mod tests {
             );
         }
         assert!(!instructions.contains("AgentFlow"));
+
+        let ui_tpl_check = BOT_TEMPLATES
+            .iter()
+            .find(|t| t.id == UI_DESIGN_SLUG)
+            .expect("ui-design template");
+        assert!(ui_tpl_check.bundle_items.iter().any(|item| {
+            item.detail == "multi-platform-ui-design" && item.status == BundleItemStatus::Included
+        }));
 
         state.set_existing_bots(vec![picker_bot("b-ui-1", "ui-design", "UI 디자인", "active")]);
         state.apply_preset(UI_DESIGN_PRESET_INDEX);
@@ -9116,6 +9127,9 @@ mod tests {
         )));
         assert!(is_legacy_or_empty_bot_instructions(Some(
             "AgentFlow의 UI 디자인 전담 전문가로서, 픽셀이나 코드를 배치하기 전에 아래 설계 워크플로를 반드시 순서대로 따르세요."
+        )));
+        assert!(is_legacy_or_empty_bot_instructions(Some(
+            "시니어 프로덕트·UI 디자인 전문가로서, 픽셀이나 코드를 배치하기 전에 아래 설계 워크플로를 반드시 순서대로 따르세요.\n5. brief-preview.html"
         )));
         assert!(!is_legacy_or_empty_bot_instructions(Some(
             UI_DESIGN_DEFAULT_INSTRUCTIONS

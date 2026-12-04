@@ -1648,6 +1648,47 @@
       ]
     },
     {
+      "id": "multi-platform-ui-design",
+      "tier": "desk",
+      "releases": [
+        {
+          "version": "1.0.0",
+          "source": {
+            "path": "skills/desk/multi-platform-ui-design/1.0.0",
+            "baseCommit": "8564a0b3d79fb1003a157e0cb50d3056a3615caf"
+          },
+          "files": [
+            {
+              "relPath": "SKILL.md",
+              "sha256": "980e61a74dd7e70725995442b82871ba84e0c2f8daa24fd711cf037fd931d85e",
+              "bytes": 10565
+            },
+            {
+              "relPath": "references/platform-token-mapping.md",
+              "sha256": "7656ff9c7f591e1e14ea69e3676977010bad1ebb169e430177eafd1788a9d905",
+              "bytes": 15053
+            }
+          ],
+          "tree": {
+            "algo": "desk-tree-v1",
+            "sha256": "9edb8864beb73a02de6fda046df96e28324dda89d5e6da28327c3d5e578f80b2"
+          },
+          "body": {
+            "algo": "desk-body-v1",
+            "sha256": "366cf7b5539f32d61138db8f0dbb17b4f323ac1acba88e00ba52bfc6c2ef18bb",
+            "bytes": 10230
+          },
+          "toolPolicy": [],
+          "license": "MIT",
+          "provenance": {
+            "origin": "agentflow-desk",
+            "upstream": null
+          },
+          "revoked": false
+        }
+      ]
+    },
+    {
       "id": "nextjs-api-routing",
       "tier": "desk",
       "releases": [
