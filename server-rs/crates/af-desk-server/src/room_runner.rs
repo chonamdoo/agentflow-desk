@@ -2325,6 +2325,33 @@ async fn execute_room_chain(
                     tokens_used,
                 )
                 .await;
+                let room_id_snap = req.room_id.clone();
+                if let Ok(post_entry_snap) = run_db(&runtime.db, move |db| {
+                    db.load_p4_room_execution_snapshot(&room_id_snap)
+                })
+                .await
+                    && post_entry_snap.active_chain_token_budget > 0
+                    && post_entry_snap.active_chain_tokens_used
+                        >= post_entry_snap.active_chain_token_budget
+                {
+                    let reason = format!(
+                        "token_budget_exceeded:{}>={}",
+                        post_entry_snap.active_chain_tokens_used,
+                        post_entry_snap.active_chain_token_budget
+                    );
+                    halt_room_with_guard(
+                        runtime,
+                        &req.room_id,
+                        json!({
+                            "state": "HALTED_BUDGET",
+                            "reason": reason,
+                            "expectedChainId": expected_chain_id,
+                            "turnSeq": post_entry_snap.turn_seq,
+                        }),
+                    )
+                    .await;
+                    return;
+                }
                 if let Some(rewritten) = rewritten_prompt {
                     initial_task_prompt = rewritten;
                 }

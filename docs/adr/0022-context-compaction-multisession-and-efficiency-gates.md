@@ -45,17 +45,17 @@
   3. `desk-gpui`의 `estimate_latest_turn_context_tokens`(`main.rs:417-459`)에서 누적÷턴 폴백 계산을 제거한다. 서버가 `None`을 반환하면 `None`을 유지해 미계측·레거시 행에서 거짓 배너가 뜨지 않도록 숨긴다.
   4. `thread_pane.rs`의 장기 컨텍스트 배너 문구를 `"현재 누적 ..."`에서 실제 지표 의미에 맞는 `"현재 컨텍스트 ..."`로 교정한다.
 
-### 1.2 `R2-1 단계 0`: `/side-chat`·`/review` 부모 세션 쓰기 턴 주입 fail-closed 차단 `[Class A 안전 불변식 + Class B 전환 스텁]`
+### 1.2 `R2-1 단계 0`: `/side-chat`·`/review`·`/handoff`·`/promote` 부모 세션 쓰기 턴 주입 fail-closed 차단 `[Class A 안전 불변식 + Class B 전환 스텁]`
 
 - **대상 경로**: `server-rs/crates/af-desk-server/src/routes_batch3/sessions_inbox_orch.rs`, `server-rs/crates/af-desk-db/src/write_sessions.rs`
 - **관측 원인 (G5·S7)**:
   - `sessions_inbox_orch.rs:462-488`이 `/side-chat`, `/review`, `/handoff`, `/promote`를 부모 `session_id`의 `dispatch_session_turn_action` → `spawn_session_turn`으로 라우팅하고, `write_sessions.rs:1169-1171`에서 `interrupt_queued = (act != "steer")`가 `true`가 되어 읽기 전용 요청이 대기 중인 턴을 중단시키고 부모 세션 쓰기 권한으로 실행되는 안전 결함이 확인됐다.
-  - G5 확인 결과 `design/SPEC/CONTRACTS.md`에 해당 5개 HTTP 라우트 계약이 없으며, `experiments/desk-gpui/`와 `mobile/`(Android·iOS)의 실호출자는 0건이다.
+  - G5 확인 결과 `design/SPEC/CONTRACTS.md`에 해당 파생 HTTP 라우트 계약이 없으며, `experiments/desk-gpui/`와 `mobile/`(Android·iOS)의 실호출자는 0건이다. 반면 레거시 웹 UI(`app/apps/web`)에는 4곳의 호출 진입점(`app/apps/web/src/components/thread/review-dialog.tsx:85`, `app/apps/web/src/components/thread/promote-everyday.tsx:32`, `app/apps/web/src/components/shell/command-palette.tsx:144,168`, `app/apps/web/src/components/composer/composer.tsx:328`)이 존재하므로, 이들 경로는 `501` 에러를 수신하도록 fail-closed로 전환됨을 명시적으로 기록한다.
 - **확정 결정**:
-  1. `POST /api/sessions/:id/side-chat` 및 `POST /api/sessions/:id/review`는 대기 턴을 중단하거나 부모 세션 쓰기 턴을 spawn하지 않고 즉시 fail-closed(HTTP `501` `side_chat_not_implemented`)로 거부한다.
-  2. `write_sessions.rs`에서도 `side-chat`·`review` 액션에 대해 `interrupt_queued = true`가 절대 설정되지 않도록 방어한다.
+  1. `POST /api/sessions/:id/side-chat`, `POST /api/sessions/:id/review`, `POST /api/sessions/:id/handoff`, `POST /api/sessions/:id/promote`는 대기 턴을 중단하거나 부모 세션 쓰기 턴을 spawn하지 않고 즉시 fail-closed(HTTP `501`)로 거부하며 각 라우트별 에러 코드를 반환한다(`side_chat_not_implemented`, `review_session_not_implemented`, `handoff_session_not_implemented`, `promote_session_not_implemented`).
+  2. `write_sessions.rs`에서도 허용 목록(`messages`, `steer`, `interrupt`, `compact`, `respond`, `stop`) 외 파생 액션이 유입되면 `invalid_turn_action`으로 거부하고 `interrupt_queued = true`가 절대 설정되지 않도록 방어한다.
 - **격리 경계 및 삭제/Unship 트리거 (`ADR-0002 §2.3`)**:
-  - 임시 `501` 차단 스텁은 라우트 진입점 단일 분기에 격리한다.
+  - 임시 `501` 차단 스텁은 라우트 진입점 단일 함수(`unimplemented_derived_session_action`)에 격리한다.
   - **삭제/교체 트리거**: §2.3의 **R2-1 본체**(격리 read-only child 세션 + spawn 시점 canonical worktree 1-writer 제한 + 프로바이더별 read-only 부정 시험 통과)가 출하되면 임시 `501` 스텁 분기만 단일 diff로 제거·교체한다. 부모 쓰기 세션에 비격리 턴을 주입하거나 대기 턴을 중단하지 않는 불변식 자체는 Class A 영구 코어로 유지한다.
 
 ### 1.3 `S6+`: `POST /api/sessions/:id/compact` 중단 턴 상태 `'interrupted'` 교정 `[Class A 영구 코어]`
@@ -77,24 +77,26 @@
 - **대상 경로**: `server-rs/crates/af-desk-server/src/providers/claude.rs`, `server-rs/crates/af-desk-server/src/session_runner.rs`
 - **관측 원인 (S8)**: `providers/claude.rs:66`의 거절 감지가 `combined.contains("auto")` 같은 느슨한 부분 문자열 매칭을 사용해 OAuth 만료·네트워크 오류·일반 stderr 문자열을 오판할 위험이 있었고, 미지원 계정에서는 매 턴 실패 서브프로세스 1회를 낭비했다.
 - **확정 결정**:
-  1. 거절 판정을 CLI의 명시적 `--permission-mode` / `auto` 모드 미지원 오류 문구로만 엄격히 제한해 OAuth 세션 만료·네트워크 오류·일반 `"auto"` 문자열에 대한 오판을 원천 차단한다.
-  2. `(account_id, cli_version)` 키 기반의 프로세스 메모리 내 단기 TTL(예: 10분) 캐시를 추가해 미지원 계정의 반복 실패 스폰을 방지하고, TTL 만료 또는 CLI 업그레이드 시 자동 복구되도록 한다.
+  1. 거절 판정을 CLI의 명시적 `--permission-mode` / `auto` 모드 미지원 오류 문구로만 엄격히 제한하고, 비권한 오류 신호(`NON_PERMISSION_FAILURE_SIGNALS`)는 전체 메시지(stdout+stderr 전 행) 단위로 검사해 멀티라인 OAuth·네트워크 오류 오탐을 차단하되, 명시적 `auto` 거절 문구와 함께 나오는 `"api key"`/`"authentication"`(`"Auto mode is not available with API key authentication"`)은 미탐되지 않도록 판정한다.
+  2. `(account_id, cli_version, model)` 키(모델 미지정 시 `"default"`) 기반의 프로세스 메모리 내 단기 TTL(10분) 캐시를 추가해 특정 모델(예: Haiku) 거절이 다른 모델(Opus/Sonnet)을 강등하지 않게 격리하고, TTL 만료 또는 CLI 업그레이드 시 자동 복구되도록 한다.
+  3. `AFDESK_B_OFF=1`(`CLASS_B_OFF_ENV`) 설정 시 캐시 조회·기록·폴백 재시도를 입구에서 완전히 비활성화(패스스루)한다.
 - **격리 경계 및 삭제/Unship 트리거 (`ADR-0002 §2.3`)**:
-  - 판정 함수와 단기 TTL 캐시는 `providers/claude.rs` 내 단일 응집 헬퍼 경계에 격리하고, DB 영속화나 `session_runner.rs` 코어 상태 기계 결합을 금지한다.
-  - **삭제/Unship 트리거**: 업스트림 Claude CLI가 대상 플랜 전반에서 `--permission-mode auto`를 정식 지원하거나 구조화된 capability 메타데이터로 사전 판별을 제공하고, 정상 노출 하에 연속 관찰 기간 동안 거절 폴백 발동이 0건으로 수렴하면 해당 헬퍼와 캐시를 단일 diff로 삭제한다.
+  - 판정 함수, 단기 TTL 캐시, `AFDESK_B_OFF=1` 게이트, 세션 턴 단위 핸들(`ClaudeAutoFallbackSession`)은 모두 `providers/claude.rs` 내 `auto_mode_fallback` 단일 응집 경계에 격리하고, DB 영속화나 `session_runner.rs` 코어 상태 기계 결합을 금지한다.
+  - **삭제/Unship 트리거**: 업스트림 Claude CLI가 대상 플랜 전반에서 `--permission-mode auto`를 정식 지원하거나 구조화된 capability 메타데이터로 사전 판별을 제공하고, 정상 노출 하에 연속 관찰 기간 동안 거절 폴백 발동이 0건으로 수렴하면 해당 모듈과 호출 훅을 단일 diff로 삭제한다.
 
 ### 1.6 `R3-4` (재구성): `[Turn Context]` 동일 UTC 일자 연속 재개 턴 중복 생략 `[Class B 삭제 가능한 하네스]`
 
-- **대상 경로**: `server-rs/crates/af-desk-server/src/session_runner.rs`
+- **대상 경로**: `server-rs/crates/af-desk-server/src/session_runner.rs`, `server-rs/crates/af-desk-server/src/routes_batch3/sessions_inbox_orch.rs`
 - **재구성 근거**: Coding과 CodeReview는 중복 주입이 아니라 서로 다른 스킬 번들이며, `[Active Stack Skills Reminder]`를 제거하면 압축 직후 스킬 재주입 경로(`session_runner.rs:2606-2633`)와 정면 충돌한다.
 - **확정 결정**:
   1. Coding과 CodeReview 스킬 번들은 모두 유지한다.
   2. `[Active Stack Skills Reminder]`는 압축(`compacted`) 또는 UTC 날짜 변경 시 반드시 방출한다.
-  3. 동일 세션·동일 UTC 일자·비압축 연속 재개 턴에서 직전 턴과 바이트가 완전히 동일한 `[Turn Context]` 블록만 중복 생략(또는 축약 마커 대체)한다.
-  4. `session_runner.rs:830-836`(S5)의 `resume_token` 부재 시 `evaluate_session_resume_policy` 조기 반환 경계는 쓰기 코딩 턴 중 비의도 reseed를 막는 현 동작을 유지하고 단위 테스트로 고정한다.
+  3. `prepare_session_turn_context`는 `turn_context_dedup` 캐시를 **읽기 전용 조회**로만 판정해 조기 실패·취소 시 전역 상태를 오염시키지 않으며, 실제 전달 기록(`PendingTurnContextDelivery::commit_delivered`)은 CLI 실행 성공(`Ok(output)`) 직후 `(provider, resume_token, utc_date, content_sha256)` 단위로만 커밋한다. 동일 세션·동일 프로바이더·동일 재개 토큰·동일 UTC 일자·비압축 연속 재개 턴에서 직전 전달 블록과 바이트가 완전히 동일한 `[Turn Context]`만 축약 마커(`[Turn Context]\nunchanged`)로 대체하고, 유휴 세션 `/compact` 호출 시 즉시 무효화한다.
+  4. `AFDESK_B_OFF=1`(`CLASS_B_OFF_ENV`) 설정 시 중복 생략과 캐시 커밋을 입구에서 완전히 비활성화(패스스루)한다.
+  5. `session_runner.rs:830-836`(S5)의 `resume_token` 부재 시 `evaluate_session_resume_policy` 조기 반환 경계는 쓰기 코딩 턴 중 비의도 reseed를 막는 현 동작을 유지하고 단위 테스트로 고정한다.
 - **격리 경계 및 삭제/Unship 트리거 (`ADR-0002 §2.3`)**:
-  - 세션별 `[Turn Context]` 해시·UTC 일자 비교 로직은 `session_runner.rs` 내 단일 독립 헬퍼로 격리해 `ADR-0015`의 정적 층/턴 층 계약과 프롬프트 프레임 조립 코어를 오염시키지 않는다.
-  - **삭제/Unship 트리거**: 업스트림 프로바이더 CLI가 구조화된 턴 메타데이터 델타 API를 기본 제공하거나, 중복 생략으로 절감되는 턴 층 바이트가 실측상 무시 가능 수준으로 수렴할 때 헬퍼를 단일 diff로 제거한다.
+  - 세션별 `[Turn Context]` 해시·프로바이더·재개 토큰·UTC 일자 비교, `AFDESK_B_OFF=1` 게이트, 성공 후 커밋 핸들(`PendingTurnContextDelivery`)은 `session_runner.rs` 내 `turn_context_dedup` 단일 독립 모듈에 격리해 `ADR-0015`의 정적 층/턴 층 계약과 프롬프트 프레임 조립 코어를 오염시키지 않는다.
+  - **삭제/Unship 트리거**: 업스트림 프로바이더 CLI가 구조화된 턴 메타데이터 델타 API를 기본 제공하거나, 중복 생략으로 절감되는 턴 층 바이트가 실측상 무시 가능 수준으로 수렴할 때 모듈과 커밋/무효화 호출을 단일 diff로 제거한다.
 
 ---
 
@@ -142,7 +144,7 @@
 | **G2** | `server-rs/` 내 Claude `stream-json` 테스트 픽스처 | `tests/usage_ledger_e2e.rs`, `providers/claude.rs:947-1025`, `session_runner.rs:6584`에 **합성 픽스처만 존재**(실제 캡처된 멀티턴 `--resume` 비비밀 샘플 **0건**). 파서(`providers/claude.rs:515-565, 653-662, 670-746`)는 `total_cost_usd`를 그대로 읽고, `result.usage` 우선 후 `!snapshot.has_tokens()`일 때만 `modelUsage` 폴백. | **샘플 부재 확정.** `R3-6(b)` 원장 의미 전환 보류 유지 |
 | **G3** | `server-rs/` 내 Codex JSONL 픽스처 및 추출 경로 | 합성 픽스처만 존재(실측 멀티스텝 JSONL **0건**). `session_runner.rs:6742` 및 `providers/codex.rs:646-672, 689-704`에서 `extract_codex_token_count_usage`가 `total_token_usage`(`is_cumulative=true`)를 `last_token_usage`보다 우선 반환하고 `turn.completed.usage`가 덮어쓰며 `last_context_tokens`·`peak_context_tokens`를 전혀 채우지 않음. | **구조 확정.** `R1-A+R3-1`에서 `total_token_usage`와 별개로 `last_token_usage` 추출 경로 신설 |
 | **G4** | `usage_ledger`의 `cache_write_5m` vs `cache_write_1h` 및 `idle_gap_ms` 분포 | 전체 61행 중 **`cache_write_5m_tokens`는 61/61행 전부 `0`**. ADR-0015 이후 세분화 비영(non-zero) 행은 총 **`N = 8`**(`claude/bot` 5/5행 100% 1h `118,874`; `claude/user` 3/3행 100% 1h `12,713`; `claude/room` 16행은 전부 ADR-0015 이전; `codex` 19행 전부 `cw = 0`). `idle_gap_ms` 분포: `claude/bot`(6건 중 `<5m` 1건 7.5s, `5m..1h` **0건**, `>=1h` 5건 1.04h–23.99h), `claude/user`(5건 중 `<5m` 1건 실패 58.7s, `5m..1h` **0건**, `>=1h` 4건 1.24h–26.67h), `codex/bot`(2건: 94.6s, 23.97h). | **표본 미달(`N = 8 < 20`, `5m..1h` 0건).** 관측분은 100% 1h이나 통계적 근거 부족 → `R1-C`, `R3-2` 보류 유지 |
-| **G5** | `CONTRACTS.md` 계약 및 실호출자(`side-chat`, `review`, `handoff`, `promote`, `compact`) | `design/SPEC/CONTRACTS.md`에 해당 5개 HTTP 라우트 정의 **0건**(`promote`는 `af` abort-intent 승격 용어만 존재). 정본 스키마는 `app/packages/contracts/src/api.ts:361-465`·`app/docs/DESIGN.md:122, 226-257`에 있으며 `side-chat`/`review`는 신규 read-only child `{ sessionId }` 반환으로 정의. 실호출자: `experiments/desk-gpui/` **0건**, `mobile/` **0건**, 레거시 `app/apps/web/src/lib/api/http-client.ts:193-213`만 5개 연결. | **계약 충돌 없음 확정.** `R2-1 단계 0` fail-closed 차단 즉시 진행 가능 |
+| **G5** | `CONTRACTS.md` 계약 및 실호출자(`side-chat`, `review`, `handoff`, `promote`, `compact`) | `design/SPEC/CONTRACTS.md`에 해당 5개 HTTP 라우트 정의 **0건**(`promote`는 `af` abort-intent 승격 용어만 존재). 정본 스키마는 `app/packages/contracts/src/api.ts:361-465`·`app/docs/DESIGN.md:122, 226-257`에 있으며 `side-chat`/`review`는 신규 read-only child `{ sessionId }` 반환으로 정의. 실호출자: `experiments/desk-gpui/` **0건**, `mobile/` **0건**, 레거시 웹 UI `app/apps/web`의 `http-client.ts:193-213` 및 4개 컴포넌트(`review-dialog.tsx:85`, `promote-everyday.tsx:32`, `command-palette.tsx:144,168`, `composer.tsx:328`)만 연결. | **계약 충돌 없음 확정.** `R2-1 단계 0`에서 4개 파생 라우트(`/side-chat`·`/review`·`/handoff`·`/promote`)를 `501` fail-closed 차단(레거시 웹 UI 4곳 영향 명시) |
 | **G6** | one-shot CLI 네이티브 압축 지원 (`--help`·문서) | • `claude 2.1.336 --help`: 온디맨드 압축 플래그·서브커맨드 **없음**(`--autocompact <auto\|tokens>` 및 `--system-prompt-snapshot`만 존재). `app/docs/DESIGN.md:238`은 상주 스트림 입력(`--input-format stream-json`) 전제.<br>• `codex --help` / `codex exec --help` / `codex exec resume --help`: `compact` 매칭 **0건**(`resume`, `fork`, `review`, `help`만 존재). `app/docs/DESIGN.md:246` 기준 압축은 `codex app-server` JSON-RPC `thread/compact/start` 전용. | **one-shot 미지원 확정.** `R1-B` 보류 유지 |
 | **G7** | SQLite `journal_mode` 및 `estop` 쓰기 경로 전수 조사 | `PRAGMA journal_mode` = **`wal`**. 프로덕션 `estop` 쓰기 경로: ① 런타임 `DeskDb::set_estop`(`write_bots.rs:1670-1725`) 호출 2곳(`POST /api/bots/estop` `bots_platform.rs:1809-1825`, MCP `desk.bots.estop` `mcp_endpoint.rs:1302-1310`), ② 오프라인 복원·채택 `host_adopt.rs:1641-1680`. `crates/`(`af` 코어) 참조 **0건**, CLI(`bots-commands.ts:567-588`)는 HTTP 경유, `backup-sqlite-sanitize-p45.ts`는 오프라인 백업 정제 전용. | **WAL 확정 + 오프라인 쓰기 경로 존재.** `R3-5` 폴링 전면 교체 비권장 확정 |
 | **G8** | `p4_room_chains.tokens_used = 0` 원인 및 커밋 이력 | DB의 `p4_room_chains` 10행(`tokens_used = 0`, `token_budget = 50,000`)과 `source='room'` 25행은 모두 `2026-12-02 14:31–21:05 KST` 기록이며 `chain_pass`는 0행. `3ad4d91a5`(`20:52 KST`)에서 예산 누적이 최초 추가됐고 **`add20408c`(`21:54 KST`)**·`a92cfef4d`·`ac1bee96f`에서 `reserve_chain_pass`/`settle_chain_pass`가 도입·강화됨(마지막 DB 체인 종료 약 51분 뒤). 현재 `HEAD`는 `Succeeded`/`Failed` 시 정산·`HALTED_BUDGET` 차단하나, `Cancelled`/`Stopped`는 `0` 정산. | **레거시 시점 차이 + 취소 경로 공백 확인.** `G8` 정산 정합 점검·회귀 시험 즉시 실행 |
@@ -154,11 +156,11 @@
 
 1. **결정적 오프라인 회귀 시험 (`AGENTS.md §3` 장치를 끄면 실패하는 시험, 유료 호출 0건)**
    - **`R1-A + R3-1`**: `af-desk-db`에서 `UsageSessionSummary::latest_turn_context_tokens`가 최신 비영 `last_context_tokens`가 있으면 `Some(val)`, 없으면 `None`을 반환함을 검증; `providers::codex`가 `total_token_usage`와 별개로 `last_token_usage`에서 `last_context_tokens`를 추출함을 검증; `desk-gpui`에서 `latest_turn_context_tokens == None`일 때 누적÷턴 폴백 없이 `None`을 반환해 배너를 숨기고 `"현재 컨텍스트"` 문구를 렌더링함을 검증.
-   - **`R2-1 단계 0`**: `/side-chat`·`/review` 호출 시 fail-closed 응답 반환, `interrupt_queued` 미설정, 부모 세션 쓰기 턴 0건 검증.
-   - **`S6+`**: `/compact`가 활성 턴을 중단할 때 `'completed'`가 아닌 `'interrupted'`로 저장함을 DB 회귀 시험으로 검증.
-   - **`G8`**: 그룹방 체인 실행 시 실제 토큰이 `p4_room_chains.tokens_used`에 정산되고 `token_budget` 초과 시 `HALTED_BUDGET`으로 즉시 중단됨을 회귀 시험으로 검증.
-   - **`R3-6(a)`**: 명시적 `--permission-mode auto` 거절 오류만 `(account_id, cli_version)` 단기 TTL 캐시에 기록되고, OAuth 만료·네트워크 오류·일반 `"auto"` 포함 stderr는 오판 캐시 0건임을 검증.
-   - **`R3-4` & `S5`**: 동일 세션·동일 UTC 일자·비압축 연속 재개 턴에서 동일한 `[Turn Context]`만 중복 생략되고, 압축·UTC 날짜 변경 시 `[Active Stack Skills Reminder]`와 `[Turn Context]`가 반드시 재방출되며, Coding·CodeReview 번들과 `resume_token` 부재 시 조기 반환 경계(S5)가 유지됨을 검증.
+   - **`R2-1 단계 0`**: `/side-chat`·`/review`·`/handoff`·`/promote` 호출 시 각각 고유 에러 코드(`side_chat_not_implemented`, `review_session_not_implemented`, `handoff_session_not_implemented`, `promote_session_not_implemented`)의 HTTP `501` fail-closed 응답 반환, `interrupt_queued` 미설정, 부모 세션 쓰기 턴 0건 검증.
+   - **`S6+`**: `/compact`가 활성 턴을 중단할 때 `'completed'`가 아닌 `'interrupted'`로 저장하고, 유휴 세션 `/compact` 호출 시 `[Turn Context]` 중복 캐시를 무효화함을 회귀 시험으로 검증.
+   - **`G8`**: 그룹방 체인 실행 시 실제 토큰이 `p4_room_chains.tokens_used`에 정산되고 `token_budget` 초과 시(`entry_pass1` 정산 직후 포함) 메인 루프(`set_p4_room_turn_owner`) 진입 없이 `HALTED_BUDGET`으로 즉시 중단됨을 회귀 시험으로 검증.
+   - **`R3-6(a)`**: 명시적 `--permission-mode auto` 거절 오류(명시 거절 문구와 함께 나오는 `"api key"`/`"authentication"` 포함)만 `(account_id, cli_version, model)` 단기 TTL 캐시에 기록되고, 멀티라인 OAuth 만료·네트워크 오류·일반 `"auto"` 포함 stderr는 오판 캐시 0건이며, `AFDESK_B_OFF=1` 시 완전히 패스스루됨을 검증.
+   - **`R3-4` & `S5`**: `prepare_session_turn_context`가 전역 캐시를 선변경하지 않고 CLI 성공 후 커밋된 `(provider, resume_token, utc_date, sha256)` 일치 턴에서만 `[Turn Context]`를 축약하며, 조기 실패·유휴 `/compact`·`resume_token` 변경·UTC 날짜 변경·`AFDESK_B_OFF=1` 시 풀 블록이 방출되고 Coding·CodeReview 번들과 `resume_token` 부재 시 조기 반환 경계(S5)가 유지됨을 검증.
 2. **정량 전후 관측 지표**
    - `last_context_tokens > 0` 행의 단일 턴 컨텍스트 표시 오차 **0%** 및 미계측·레거시 행의 `2.0M` 오탐 배너 **0건**.
    - `last_token_usage`를 포함한 신규 Codex 턴의 `last_context_tokens > 0` 기록률 **100%**(기존 `0/19`).

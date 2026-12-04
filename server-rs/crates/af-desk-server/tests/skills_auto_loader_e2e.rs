@@ -375,10 +375,12 @@ async fn desk_merges_owner_pins_without_duplicates_switches_to_code_review_and_r
     let slugs: Vec<&str> = pinned_receipts.iter().map(|r| r.slug.as_str()).collect();
     let unique: BTreeSet<&str> = slugs.iter().copied().collect();
     assert_eq!(slugs.len(), unique.len(), "no duplicate skills: {slugs:?}");
-    assert_eq!(pinned_receipts[0].slug, "android-clean-architecture");
-    assert_eq!(pinned_receipts[0].source, "owner_pin");
-    assert_eq!(pinned_receipts[1].slug, "security-audit");
+    assert_eq!(pinned_receipts[0].slug, MANDATORY_CODING_PRINCIPLES_SKILL_ID);
+    assert_eq!(pinned_receipts[0].source, "host_pre_turn_injection");
+    assert_eq!(pinned_receipts[1].slug, "android-clean-architecture");
     assert_eq!(pinned_receipts[1].source, "owner_pin");
+    assert_eq!(pinned_receipts[2].slug, "security-audit");
+    assert_eq!(pinned_receipts[2].source, "owner_pin");
     assert!(pinned_receipts.iter().any(|r| r.source == "host_pre_turn_injection"));
 
     let (review_sess, _) = db
@@ -401,7 +403,7 @@ async fn desk_merges_owner_pins_without_duplicates_switches_to_code_review_and_r
     assert!(review_receipts.iter().any(|r| r.slug == "android-code-review"));
     assert!(review_receipts.iter().any(|r| r.slug == "code-review"));
 
-    let (opt_out_sess, _) = db
+    let (opt_out_coding_sess, _) = db
         .create_session(&json!({
             "projectId": proj.id,
             "provider": "agy",
@@ -409,17 +411,51 @@ async fn desk_merges_owner_pins_without_duplicates_switches_to_code_review_and_r
             "cwd": env.workspace.display().to_string(),
             "startMeta": { "autoSkills": false }
         }))
-        .expect("opt-out session");
-    let (opt_out_inst, opt_out_receipts) = resolve_session_turn_instructions_with_receipts(
-        &db,
-        &env.data_dir,
-        &opt_out_sess,
-        &opt_out_sess.cwd,
-        Some("Quick edit"),
-    )
-    .await;
-    assert!(opt_out_receipts.is_empty());
-    assert!(!opt_out_inst
+        .expect("opt-out coding session");
+    let (opt_out_coding_inst, opt_out_coding_receipts) =
+        resolve_session_turn_instructions_with_receipts(
+            &db,
+            &env.data_dir,
+            &opt_out_coding_sess,
+            &opt_out_coding_sess.cwd,
+            Some("Quick edit"),
+        )
+        .await;
+    assert_eq!(
+        opt_out_coding_receipts
+            .iter()
+            .map(|r| r.slug.as_str())
+            .collect::<Vec<_>>(),
+        vec![MANDATORY_CODING_PRINCIPLES_SKILL_ID],
+        "Coding turn with autoSkills=false must still inject only mandatory slot-0 principles"
+    );
+    assert!(
+        opt_out_coding_inst
+            .as_deref()
+            .unwrap_or_default()
+            .contains("coding-and-review-principles@sha256:")
+    );
+
+    let (opt_out_general_sess, _) = db
+        .create_session(&json!({
+            "projectId": proj.id,
+            "provider": "agy",
+            "role": "worker",
+            "cwd": env.workspace.display().to_string(),
+            "startMeta": { "autoSkills": false, "taskKind": "general" }
+        }))
+        .expect("opt-out general session");
+    let (opt_out_general_inst, opt_out_general_receipts) =
+        resolve_session_turn_instructions_with_receipts(
+            &db,
+            &env.data_dir,
+            &opt_out_general_sess,
+            &opt_out_general_sess.cwd,
+            Some("Quick note"),
+        )
+        .await;
+    assert!(opt_out_general_receipts.is_empty());
+    assert!(!opt_out_general_inst
         .as_deref()
         .unwrap_or_default()
         .contains(AUTO_SKILLS_SECTION_HEADER));
@@ -1071,4 +1107,86 @@ async fn coding_and_review_turns_always_inject_bundled_principles_while_general_
         );
         assert_eq!(general_pinned_receipts[0].source, "owner_pin");
     }
+
+    let env = TempEnv::new("mandatory-overrides-disable-settings");
+    env.init_kotlin_android_repo();
+    let db = env.open_empty_db();
+    db.patch_settings_json(&env.data_dir, &json!({ "skills": { "autoLoad": false } }))
+        .expect("disable settings.skills.autoLoad");
+    let (proj, _) = db
+        .create_project(&json!({
+            "name": "DisabledAutoLoadProj",
+            "path": env.workspace.display().to_string(),
+        }))
+        .expect("project");
+
+    for (label, role, start_meta, prompt) in [
+        ("settings-autoLoad-false-coding", "worker", json!({}), "Implement fix"),
+        ("settings-autoLoad-false-review", "reviewer", json!({}), "Review PR diff"),
+        (
+            "mode-off-coding",
+            "worker",
+            json!({ "autoSkillsMode": "off" }),
+            "Refactor helper",
+        ),
+        (
+            "mode-pinned-only-coding",
+            "worker",
+            json!({
+                "autoSkillsMode": "pinned_only",
+                "pinnedSkills": ["security-audit", "android-clean-architecture"]
+            }),
+            "Fix bug",
+        ),
+        (
+            "disable-auto-skills-review",
+            "reviewer",
+            json!({ "disableAutoSkills": true }),
+            "Code review changes",
+        ),
+    ] {
+        let (sess, _) = db
+            .create_session(&json!({
+                "projectId": proj.id,
+                "provider": "claude",
+                "role": role,
+                "cwd": env.workspace.display().to_string(),
+                "startMeta": start_meta,
+            }))
+            .expect(label);
+        let (_, receipts) = resolve_session_turn_instructions_with_receipts(
+            &db,
+            &env.data_dir,
+            &sess,
+            &sess.cwd,
+            Some(prompt),
+        )
+        .await;
+        assert!(
+            !receipts.is_empty() && receipts[0].slug == MANDATORY_CODING_PRINCIPLES_SKILL_ID,
+            "case={label} must inject mandatory principles at slot 0, got {receipts:?}"
+        );
+    }
+
+    let (general_off_sess, _) = db
+        .create_session(&json!({
+            "projectId": proj.id,
+            "provider": "claude",
+            "role": "worker",
+            "cwd": env.workspace.display().to_string(),
+            "startMeta": { "taskKind": "general", "autoSkillsMode": "off" },
+        }))
+        .expect("general off session");
+    let (_, general_off_receipts) = resolve_session_turn_instructions_with_receipts(
+        &db,
+        &env.data_dir,
+        &general_off_sess,
+        &general_off_sess.cwd,
+        Some("Summarize notes"),
+    )
+    .await;
+    assert!(
+        general_off_receipts.is_empty(),
+        "General turn with autoSkillsMode=off must remain empty: {general_off_receipts:?}"
+    );
 }

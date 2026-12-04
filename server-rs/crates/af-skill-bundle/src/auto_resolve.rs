@@ -1565,9 +1565,13 @@ pub fn resolve_auto_skills_from_candidates(
         if skills.len() >= clamped_max {
             break;
         }
+        let is_mandatory_slot0 =
+            skills.is_empty() && is_mandatory_skill_for_task(candidate.id, task_kind);
         if byte_budget > 0 && total_body_bytes.saturating_add(candidate.body_bytes) > byte_budget {
             truncated_by_budget = true;
-            continue;
+            if !is_mandatory_slot0 {
+                continue;
+            }
         }
         total_body_bytes = total_body_bytes.saturating_add(candidate.body_bytes);
         skills.push(ResolvedAutoSkill {

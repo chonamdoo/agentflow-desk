@@ -17,12 +17,12 @@ use crate::providers::drivers::{
     non_empty_trimmed, parse_json_values_fwd,
 };
 use crate::providers::{
-    AccountEnvSpec, ApiKeyEnv, BotRouting, Capabilities, CliSyncSpec, ConfigRootSpec,
-    DiscoveryContext, InstallHint, InstructionChannel, InstructionPolicy, IsolationScope,
-    LoginVerification, ModelDiscoverer, ModelPolicy, ModelRefreshPolicy, PermissionMapping,
-    ProcessSpec, ProfileDirEnv, ProviderAdapter, ProviderDescriptor, QuotaProbe,
+    AccountEnvSpec, AccountRuntimeEnv, ApiKeyEnv, BotRouting, Capabilities, CliSyncSpec,
+    ConfigRootSpec, DiscoveryContext, InstallHint, InstructionChannel, InstructionPolicy,
+    IsolationScope, LoginVerification, ModelDiscoverer, ModelPolicy, ModelRefreshPolicy,
+    PermissionMapping, ProcessSpec, ProfileDirEnv, ProviderAdapter, ProviderDescriptor, QuotaProbe,
     QuotaRefreshPolicy, ResolvedPermission, SetupProbe, SetupSpec, StartupTimeout, StreamDialect,
-    TurnLauncher, TurnRequest, TurnSpec, TurnTransport, UsageMode,
+    SupportedProvider, TurnLauncher, TurnRequest, TurnSpec, TurnTransport, UsageMode,
 };
 use crate::session_runner::{
     CliUsageSnapshot, ParsedCliOutput, ToolProfile, TurnPermissionPolicy,
@@ -61,10 +61,20 @@ pub fn matches_claude_session_not_found_signature(
 mod auto_mode_fallback {
     use super::*;
 
-    /// Default TTL for caching explicit Claude `--permission-mode auto` rejections per `(account_id, cli_version)`.
+    /// Default TTL for caching explicit Claude `--permission-mode auto` rejections per `(account_id, cli_version, model)`.
     pub const CLAUDE_AUTO_MODE_REJECTION_TTL: Duration = Duration::from_secs(600);
+    /// Environment variable that disables Class B optional harnesses when set to `"1"`.
+    pub const CLASS_B_OFF_ENV: &str = "AFDESK_B_OFF";
     const MAX_AUTO_MODE_REJECTION_ENTRIES: usize = 256;
     const MAX_CLI_VERSION_ENTRIES: usize = 64;
+
+    fn class_b_off_from(value: Option<&str>) -> bool {
+        value.is_some_and(|v| v.trim() == "1")
+    }
+
+    fn class_b_is_off() -> bool {
+        class_b_off_from(std::env::var(CLASS_B_OFF_ENV).ok().as_deref())
+    }
 
     const NON_PERMISSION_FAILURE_SIGNALS: &[&str] = &[
         "oauth",
@@ -80,14 +90,25 @@ mod auto_mode_fallback {
         "log in",
         "sign in",
         "login required",
-        "authentication",
+        "authentication failure",
+        "authentication failed",
+        "authentication error",
+        "authentication required",
+        "invalid authentication",
         "unauthenticated",
         "unauthorized",
         "invalid_grant",
         "invalid_token",
         "credentials",
-        "api key",
-        "api_key",
+        "invalid api key",
+        "invalid api_key",
+        "missing api key",
+        "missing api_key",
+        "expired api key",
+        "expired api_key",
+        "api key invalid",
+        "api key expired",
+        "api key required",
         "network",
         "internet",
         "offline",
@@ -120,6 +141,8 @@ mod auto_mode_fallback {
         "rate_limit",
         "overloaded",
     ];
+
+    const AMBIGUOUS_AUTH_FAILURE_SIGNALS: &[&str] = &["api key", "api_key", "authentication"];
 
     const FLAG_REJECTION_PHRASES: &[&str] = &[
         "invalid choice",
@@ -195,6 +218,18 @@ mod auto_mode_fallback {
             .any(|signal| line.contains(signal))
     }
 
+    fn line_has_ambiguous_auth_signal(line: &str) -> bool {
+        AMBIGUOUS_AUTH_FAILURE_SIGNALS
+            .iter()
+            .any(|signal| line.contains(signal))
+    }
+
+    fn line_matches_explicit_auto_mode_rejection(line: &str) -> bool {
+        EXPLICIT_AUTO_MODE_REJECTIONS
+            .iter()
+            .any(|phrase| line.contains(phrase))
+    }
+
     fn line_explicitly_rejects_auto_permission_mode(line: &str) -> bool {
         if line.is_empty() || line_has_non_permission_failure_signal(line) {
             return false;
@@ -237,17 +272,35 @@ mod auto_mode_fallback {
         {
             return true;
         }
-        EXPLICIT_AUTO_MODE_REJECTIONS
-            .iter()
-            .any(|phrase| line.contains(phrase))
+        line_matches_explicit_auto_mode_rejection(line)
     }
 
     /// Returns `true` when Claude CLI output explicitly indicates `--permission-mode auto` is unsupported or blocked by CLI version, plan, model, or org policy.
     pub fn claude_rejected_auto_permission_mode(stdout: &str, stderr: &str) -> bool {
-        stderr.lines().chain(stdout.lines()).any(|raw| {
-            let line = normalize_error_line(raw);
-            line_explicitly_rejects_auto_permission_mode(&line)
-        })
+        let lines: Vec<String> = stderr
+            .lines()
+            .chain(stdout.lines())
+            .map(normalize_error_line)
+            .filter(|line| !line.is_empty())
+            .collect();
+        if lines
+            .iter()
+            .any(|line| line_has_non_permission_failure_signal(line))
+        {
+            return false;
+        }
+        let ambiguous_lines: Vec<&String> = lines
+            .iter()
+            .filter(|line| line_has_ambiguous_auth_signal(line))
+            .collect();
+        if !ambiguous_lines.is_empty() {
+            return ambiguous_lines
+                .iter()
+                .all(|line| line_matches_explicit_auto_mode_rejection(line));
+        }
+        lines
+            .iter()
+            .any(|line| line_explicitly_rejects_auto_permission_mode(line))
     }
 
     /// Rewrites a one-shot Claude `TurnTransport` from `--permission-mode auto` to `--permission-mode acceptEdits` for single-retry fallback.
@@ -289,11 +342,11 @@ mod auto_mode_fallback {
         })
     }
 
-    /// In-process short-TTL cache of `(account_id, cli_version)` pairs whose Claude CLI explicitly rejected `--permission-mode auto`.
+    /// In-process short-TTL cache of `(account_id, cli_version, model)` tuples whose Claude CLI explicitly rejected `--permission-mode auto`.
     #[derive(Debug)]
     pub struct ClaudeAutoModeRejectionCache {
         ttl: Duration,
-        entries: HashMap<(String, String), Instant>,
+        entries: HashMap<(String, String, String), Instant>,
     }
 
     impl Default for ClaudeAutoModeRejectionCache {
@@ -311,7 +364,11 @@ mod auto_mode_fallback {
             }
         }
 
-        fn normalize_key(account_id: Option<&str>, cli_version: &str) -> (String, String) {
+        fn normalize_key(
+            account_id: Option<&str>,
+            cli_version: &str,
+            model: Option<&str>,
+        ) -> (String, String, String) {
             let account = account_id
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
@@ -323,17 +380,23 @@ mod auto_mode_fallback {
             } else {
                 trimmed_version.to_string()
             };
-            (account, version)
+            let normalized_model = model
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_ascii_lowercase)
+                .unwrap_or_else(|| "default".to_string());
+            (account, version, normalized_model)
         }
 
-        /// Returns `true` when `(account_id, cli_version)` has an active non-expired rejection entry at `now`.
+        /// Returns `true` when `(account_id, cli_version, model)` has an active non-expired rejection entry at `now`.
         pub fn is_rejected_at(
             &mut self,
             account_id: Option<&str>,
             cli_version: &str,
+            model: Option<&str>,
             now: Instant,
         ) -> bool {
-            let key = Self::normalize_key(account_id, cli_version);
+            let key = Self::normalize_key(account_id, cli_version, model);
             let Some(&rejected_at) = self.entries.get(&key) else {
                 return false;
             };
@@ -345,16 +408,17 @@ mod auto_mode_fallback {
             }
         }
 
-        /// Records an explicit `--permission-mode auto` rejection for `(account_id, cli_version)` at `now`.
+        /// Records an explicit `--permission-mode auto` rejection for `(account_id, cli_version, model)` at `now`.
         pub fn record_rejection_at(
             &mut self,
             account_id: Option<&str>,
             cli_version: &str,
+            model: Option<&str>,
             now: Instant,
         ) {
             self.entries
                 .retain(|_, ts| now.saturating_duration_since(*ts) < self.ttl);
-            let key = Self::normalize_key(account_id, cli_version);
+            let key = Self::normalize_key(account_id, cli_version, model);
             if self.entries.len() >= MAX_AUTO_MODE_REJECTION_ENTRIES
                 && !self.entries.contains_key(&key)
                 && let Some(oldest_key) = self
@@ -368,9 +432,14 @@ mod auto_mode_fallback {
             self.entries.insert(key, now);
         }
 
-        /// Removes any cached rejection record for `(account_id, cli_version)`.
-        pub fn clear_rejection(&mut self, account_id: Option<&str>, cli_version: &str) {
-            let key = Self::normalize_key(account_id, cli_version);
+        /// Removes any cached rejection record for `(account_id, cli_version, model)`.
+        pub fn clear_rejection(
+            &mut self,
+            account_id: Option<&str>,
+            cli_version: &str,
+            model: Option<&str>,
+        ) {
+            let key = Self::normalize_key(account_id, cli_version, model);
             self.entries.remove(&key);
         }
     }
@@ -424,35 +493,85 @@ mod auto_mode_fallback {
         AUTO_MODE_REJECTION_CACHE.get_or_init(|| Mutex::new(ClaudeAutoModeRejectionCache::default()))
     }
 
-    /// Returns `true` when `(account_id, cli_version)` has an active cached `--permission-mode auto` rejection.
-    pub fn is_claude_auto_mode_rejected(account_id: Option<&str>, cli_version: &str) -> bool {
+    fn is_claude_auto_mode_rejected_with_class_b_off(
+        account_id: Option<&str>,
+        cli_version: &str,
+        model: Option<&str>,
+        class_b_off: bool,
+    ) -> bool {
+        if class_b_off {
+            return false;
+        }
         global_cache()
             .lock()
             .ok()
-            .is_some_and(|mut cache| cache.is_rejected_at(account_id, cli_version, Instant::now()))
+            .is_some_and(|mut cache| cache.is_rejected_at(account_id, cli_version, model, Instant::now()))
+    }
+
+    /// Returns `true` when `(account_id, cli_version, model)` has an active cached `--permission-mode auto` rejection.
+    pub fn is_claude_auto_mode_rejected(
+        account_id: Option<&str>,
+        cli_version: &str,
+        model: Option<&str>,
+    ) -> bool {
+        is_claude_auto_mode_rejected_with_class_b_off(
+            account_id,
+            cli_version,
+            model,
+            class_b_is_off(),
+        )
+    }
+
+    fn record_claude_auto_mode_rejection_with_class_b_off(
+        account_id: Option<&str>,
+        cli_version: &str,
+        model: Option<&str>,
+        class_b_off: bool,
+    ) {
+        if class_b_off {
+            return;
+        }
+        if let Ok(mut cache) = global_cache().lock() {
+            cache.record_rejection_at(account_id, cli_version, model, Instant::now());
+        }
     }
 
     /// Records an explicit `--permission-mode auto` rejection in the process-local short-TTL cache.
-    pub fn record_claude_auto_mode_rejection(account_id: Option<&str>, cli_version: &str) {
+    pub fn record_claude_auto_mode_rejection(
+        account_id: Option<&str>,
+        cli_version: &str,
+        model: Option<&str>,
+    ) {
+        record_claude_auto_mode_rejection_with_class_b_off(
+            account_id,
+            cli_version,
+            model,
+            class_b_is_off(),
+        );
+    }
+
+    /// Clears any cached `--permission-mode auto` rejection for `(account_id, cli_version, model)`.
+    pub fn clear_claude_auto_mode_rejection(
+        account_id: Option<&str>,
+        cli_version: &str,
+        model: Option<&str>,
+    ) {
         if let Ok(mut cache) = global_cache().lock() {
-            cache.record_rejection_at(account_id, cli_version, Instant::now());
+            cache.clear_rejection(account_id, cli_version, model);
         }
     }
 
-    /// Clears any cached `--permission-mode auto` rejection for `(account_id, cli_version)`.
-    pub fn clear_claude_auto_mode_rejection(account_id: Option<&str>, cli_version: &str) {
-        if let Ok(mut cache) = global_cache().lock() {
-            cache.clear_rejection(account_id, cli_version);
-        }
-    }
-
-    /// Rewrites `transport` to `--permission-mode acceptEdits` up front when `(account_id, cli_version)` is in the short-TTL rejection cache.
-    pub fn apply_cached_claude_auto_fallback(
+    pub(super) fn apply_cached_claude_auto_fallback_with_class_b_off(
         transport: TurnTransport,
         account_id: Option<&str>,
         cli_version: &str,
+        model: Option<&str>,
+        class_b_off: bool,
     ) -> (TurnTransport, bool) {
-        if is_claude_auto_mode_rejected(account_id, cli_version)
+        if class_b_off {
+            return (transport, false);
+        }
+        if is_claude_auto_mode_rejected_with_class_b_off(account_id, cli_version, model, false)
             && let Some(fallback) = transport_with_claude_accept_edits_fallback(&transport)
         {
             return (fallback, true);
@@ -460,28 +579,173 @@ mod auto_mode_fallback {
         (transport, false)
     }
 
-    /// Checks whether a failed Claude CLI attempt explicitly rejected `--permission-mode auto`, records the rejection in the short-TTL cache, and returns the `acceptEdits` fallback transport.
-    pub fn maybe_fallback_after_claude_auto_rejection(
+    /// Rewrites `transport` to `--permission-mode acceptEdits` up front when `(account_id, cli_version, model)` is in the short-TTL rejection cache.
+    pub fn apply_cached_claude_auto_fallback(
+        transport: TurnTransport,
+        account_id: Option<&str>,
+        cli_version: &str,
+        model: Option<&str>,
+    ) -> (TurnTransport, bool) {
+        apply_cached_claude_auto_fallback_with_class_b_off(
+            transport,
+            account_id,
+            cli_version,
+            model,
+            class_b_is_off(),
+        )
+    }
+
+    pub(super) fn maybe_fallback_after_claude_auto_rejection_with_class_b_off(
         transport: &TurnTransport,
         account_id: Option<&str>,
         cli_version: &str,
+        model: Option<&str>,
         err_code: &str,
         err_message: &str,
+        class_b_off: bool,
     ) -> Option<TurnTransport> {
+        if class_b_off {
+            return None;
+        }
         if !matches!(err_code, "cli_exit_nonzero" | "cli_error")
             || !claude_rejected_auto_permission_mode("", err_message)
         {
             return None;
         }
         let fallback = transport_with_claude_accept_edits_fallback(transport)?;
-        record_claude_auto_mode_rejection(account_id, cli_version);
+        record_claude_auto_mode_rejection_with_class_b_off(account_id, cli_version, model, false);
         Some(fallback)
+    }
+
+    /// Checks whether a failed Claude CLI attempt explicitly rejected `--permission-mode auto`, records the rejection in the short-TTL cache, and returns the `acceptEdits` fallback transport.
+    pub fn maybe_fallback_after_claude_auto_rejection(
+        transport: &TurnTransport,
+        account_id: Option<&str>,
+        cli_version: &str,
+        model: Option<&str>,
+        err_code: &str,
+        err_message: &str,
+    ) -> Option<TurnTransport> {
+        maybe_fallback_after_claude_auto_rejection_with_class_b_off(
+            transport,
+            account_id,
+            cli_version,
+            model,
+            err_code,
+            err_message,
+            class_b_is_off(),
+        )
+    }
+
+    /// Inputs for preparing the Class B Claude `--permission-mode auto` rejection fallback boundary.
+    pub struct ClaudeAutoFallbackRequest<'a> {
+        pub provider: SupportedProvider,
+        pub permission: ResolvedPermission,
+        pub resolved_account_id: Option<&'a str>,
+        pub account_env: &'a AccountRuntimeEnv,
+        pub cli_binary: &'a Path,
+        pub model: Option<&'a str>,
+    }
+
+    /// Single cohesive Class B boundary encapsulating Claude `--permission-mode auto` rejection caching and single-retry fallback for one session turn.
+    #[derive(Debug, Clone)]
+    pub struct ClaudeAutoFallbackSession {
+        account_id: Option<String>,
+        cli_version: String,
+        model: Option<String>,
+        used_cached_fallback: bool,
+    }
+
+    impl ClaudeAutoFallbackSession {
+        /// Applies any cached `acceptEdits` fallback before spawning a Claude turn and returns a session handle for post-attempt cache updates.
+        pub fn prepare(
+            req: ClaudeAutoFallbackRequest<'_>,
+            transport: TurnTransport,
+        ) -> (TurnTransport, Option<Self>) {
+            Self::prepare_with_class_b_off(req, transport, class_b_is_off())
+        }
+
+        pub(super) fn prepare_with_class_b_off(
+            req: ClaudeAutoFallbackRequest<'_>,
+            transport: TurnTransport,
+            class_b_off: bool,
+        ) -> (TurnTransport, Option<Self>) {
+            if class_b_off
+                || req.provider != SupportedProvider::Claude
+                || req.permission.policy() != TurnPermissionPolicy::WorkspaceAutoEdit
+            {
+                return (transport, None);
+            }
+            let account_id = req
+                .resolved_account_id
+                .or_else(|| req.account_env.env.get("CLAUDE_CONFIG_DIR").map(String::as_str))
+                .map(ToOwned::to_owned);
+            let cli_version = claude_cli_version_key(req.cli_binary);
+            let model_owned = req
+                .model
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned);
+            let (transport, used_cached_fallback) =
+                apply_cached_claude_auto_fallback_with_class_b_off(
+                    transport,
+                    account_id.as_deref(),
+                    &cli_version,
+                    model_owned.as_deref(),
+                    false,
+                );
+            (
+                transport,
+                Some(Self {
+                    account_id,
+                    cli_version,
+                    model: model_owned,
+                    used_cached_fallback,
+                }),
+            )
+        }
+
+        /// Clears any cached rejection for this turn's `(account_id, cli_version, model)` when `--permission-mode auto` succeeded.
+        pub fn on_success(&self) {
+            if !self.used_cached_fallback {
+                clear_claude_auto_mode_rejection(
+                    self.account_id.as_deref(),
+                    &self.cli_version,
+                    self.model.as_deref(),
+                );
+            }
+        }
+
+        /// Evaluates a failed attempt and returns an `acceptEdits` retry transport when `--permission-mode auto` was explicitly rejected.
+        pub fn fallback_on_error(
+            &self,
+            transport: &TurnTransport,
+            err_code: &str,
+            err_message: &str,
+        ) -> Option<TurnTransport> {
+            if self.used_cached_fallback {
+                return None;
+            }
+            maybe_fallback_after_claude_auto_rejection(
+                transport,
+                self.account_id.as_deref(),
+                &self.cli_version,
+                self.model.as_deref(),
+                err_code,
+                err_message,
+            )
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn test_class_b_off_from(value: Option<&str>) -> bool {
+        class_b_off_from(value)
     }
 }
 
 pub use auto_mode_fallback::{
-    CLAUDE_AUTO_MODE_REJECTION_TTL, ClaudeAutoModeRejectionCache,
-    apply_cached_claude_auto_fallback, claude_cli_version_key,
+    CLAUDE_AUTO_MODE_REJECTION_TTL, ClaudeAutoFallbackRequest, ClaudeAutoFallbackSession,
+    ClaudeAutoModeRejectionCache, apply_cached_claude_auto_fallback, claude_cli_version_key,
     claude_rejected_auto_permission_mode, clear_claude_auto_mode_rejection,
     is_claude_auto_mode_rejected, maybe_fallback_after_claude_auto_rejection,
     record_claude_auto_mode_rejection, record_claude_cli_version,
@@ -1414,27 +1678,108 @@ mod tests {
     }
 
     #[test]
-    fn auto_mode_rejection_cache_scopes_by_account_and_cli_version_and_expires_after_ttl() {
+    fn auto_permission_mode_matcher_handles_multiline_oauth_and_explicit_api_key_rejections() {
+        assert!(
+            claude_rejected_auto_permission_mode(
+                "",
+                "Error: Auto mode is not available with API key authentication."
+            ),
+            "explicit API key rejection must not false-negative"
+        );
+        assert!(
+            claude_rejected_auto_permission_mode(
+                "",
+                "Error: Auto mode is not available with API key authentication.\nPlease switch to a subscription plan."
+            ),
+            "multiline explicit API key rejection with benign hint must match"
+        );
+        assert!(
+            !claude_rejected_auto_permission_mode(
+                "",
+                "Error: Auto mode is not available.\nOAuth token expired. Please run claude login."
+            ),
+            "multiline auto-mode line followed by OAuth token expired must not false-positive"
+        );
+        assert!(
+            !claude_rejected_auto_permission_mode(
+                "Auto mode is not available",
+                "OAuth token expired"
+            ),
+            "cross-stream auto-mode stdout with OAuth failure stderr must not false-positive"
+        );
+        assert!(
+            !claude_rejected_auto_permission_mode(
+                "",
+                "Error: Auto mode is not available.\nInvalid API key provided."
+            ),
+            "multiline auto-mode line followed by invalid API key must not false-positive"
+        );
+        assert!(
+            !claude_rejected_auto_permission_mode(
+                "",
+                "Error: Auto mode is unavailable due to authentication failure."
+            ),
+            "authentication failure must not false-positive"
+        );
+    }
+
+    #[test]
+    fn auto_mode_rejection_cache_scopes_by_account_cli_version_and_model_and_expires_after_ttl() {
         let mut cache = ClaudeAutoModeRejectionCache::new(CLAUDE_AUTO_MODE_REJECTION_TTL);
         let t0 = Instant::now();
 
-        assert!(!cache.is_rejected_at(Some("acc-pro"), "2.1.100", t0));
-        cache.record_rejection_at(Some("acc-pro"), "2.1.100", t0);
+        assert!(!cache.is_rejected_at(Some("acc-pro"), "2.1.100", Some("claude-haiku-4-5"), t0));
+        cache.record_rejection_at(Some("acc-pro"), "2.1.100", Some("claude-haiku-4-5"), t0);
 
-        assert!(cache.is_rejected_at(Some("acc-pro"), "2.1.100", t0 + Duration::from_secs(599)));
-        assert!(!cache.is_rejected_at(Some("acc-max"), "2.1.100", t0 + Duration::from_secs(10)));
-        assert!(!cache.is_rejected_at(Some("acc-pro"), "2.1.101", t0 + Duration::from_secs(10)));
+        assert!(cache.is_rejected_at(
+            Some("acc-pro"),
+            "2.1.100",
+            Some("Claude-Haiku-4-5"),
+            t0 + Duration::from_secs(599)
+        ));
+        assert!(!cache.is_rejected_at(
+            Some("acc-pro"),
+            "2.1.100",
+            Some("claude-opus-5-5"),
+            t0 + Duration::from_secs(10)
+        ));
+        assert!(!cache.is_rejected_at(
+            Some("acc-pro"),
+            "2.1.100",
+            Some("claude-sonnet-5-5"),
+            t0 + Duration::from_secs(10)
+        ));
+        assert!(!cache.is_rejected_at(
+            Some("acc-pro"),
+            "2.1.100",
+            None,
+            t0 + Duration::from_secs(10)
+        ));
+        assert!(!cache.is_rejected_at(
+            Some("acc-max"),
+            "2.1.100",
+            Some("claude-haiku-4-5"),
+            t0 + Duration::from_secs(10)
+        ));
+        assert!(!cache.is_rejected_at(
+            Some("acc-pro"),
+            "2.1.101",
+            Some("claude-haiku-4-5"),
+            t0 + Duration::from_secs(10)
+        ));
 
         assert!(!cache.is_rejected_at(
             Some("acc-pro"),
             "2.1.100",
+            Some("claude-haiku-4-5"),
             t0 + CLAUDE_AUTO_MODE_REJECTION_TTL
         ));
 
-        cache.record_rejection_at(None, "2.1.100", t0);
-        assert!(cache.is_rejected_at(None, "2.1.100", t0 + Duration::from_secs(1)));
-        cache.clear_rejection(None, "2.1.100");
-        assert!(!cache.is_rejected_at(None, "2.1.100", t0 + Duration::from_secs(1)));
+        cache.record_rejection_at(None, "2.1.100", None, t0);
+        assert!(cache.is_rejected_at(None, "2.1.100", None, t0 + Duration::from_secs(1)));
+        assert!(cache.is_rejected_at(None, "2.1.100", Some("  "), t0 + Duration::from_secs(1)));
+        cache.clear_rejection(None, "2.1.100", None);
+        assert!(!cache.is_rejected_at(None, "2.1.100", None, t0 + Duration::from_secs(1)));
     }
 
     #[test]
@@ -1463,31 +1808,58 @@ mod tests {
     }
 
     #[test]
-    fn fallback_boundary_ignores_auth_errors_and_caches_explicit_rejection() {
+    fn fallback_boundary_ignores_auth_errors_caches_explicit_rejection_and_honors_class_b_off() {
         let acct = format!("acc-fallback-{}", uuid::Uuid::new_v4());
         let ver = "2.1.99|test-bin";
+        let haiku = Some("claude-haiku-4-5");
+        let opus = Some("claude-opus-5-5");
         let transport = sample_claude_auto_transport();
+
+        assert!(super::auto_mode_fallback::test_class_b_off_from(Some("1")));
+        assert!(super::auto_mode_fallback::test_class_b_off_from(Some(" 1 ")));
+        for other in [None, Some("0"), Some(""), Some("true")] {
+            assert!(!super::auto_mode_fallback::test_class_b_off_from(other));
+        }
 
         assert!(
             maybe_fallback_after_claude_auto_rejection(
                 &transport,
                 Some(&acct),
                 ver,
+                haiku,
                 "auth_required",
                 "Auto mode is not available on your current plan.",
             )
             .is_none()
         );
         let (_, hit_after_auth) =
-            apply_cached_claude_auto_fallback(transport.clone(), Some(&acct), ver);
+            apply_cached_claude_auto_fallback(transport.clone(), Some(&acct), ver, haiku);
         assert!(!hit_after_auth);
+
+        assert!(
+            super::auto_mode_fallback::maybe_fallback_after_claude_auto_rejection_with_class_b_off(
+                &transport,
+                Some(&acct),
+                ver,
+                haiku,
+                "cli_exit_nonzero",
+                "error: option '--permission-mode <mode>' argument 'auto' is invalid choice.",
+                true,
+            )
+            .is_none(),
+            "AFDESK_B_OFF=1 must disable fallback retry and cache writes"
+        );
+        let (_, hit_after_off) =
+            apply_cached_claude_auto_fallback(transport.clone(), Some(&acct), ver, haiku);
+        assert!(!hit_after_off);
 
         let fallback = maybe_fallback_after_claude_auto_rejection(
             &transport,
             Some(&acct),
             ver,
+            haiku,
             "cli_exit_nonzero",
-            "error: option '--permission-mode <mode>' argument 'auto' is invalid choice.",
+            "Error: Cannot use auto mode with Haiku.",
         )
         .expect("explicit rejection must return acceptEdits fallback");
         match fallback {
@@ -1497,8 +1869,34 @@ mod tests {
             TurnTransport::AcpSession { .. } => panic!("expected one-shot cli transport"),
         }
 
+        let (opus_transport, opus_hit) =
+            apply_cached_claude_auto_fallback(transport.clone(), Some(&acct), ver, opus);
+        assert!(!opus_hit, "Haiku rejection must not downgrade Opus");
+        match opus_transport {
+            TurnTransport::OneShotCli { spawn, .. } => {
+                assert!(spawn.args.windows(2).any(|w| w == ["--permission-mode", "auto"]));
+            }
+            TurnTransport::AcpSession { .. } => panic!("expected one-shot cli transport"),
+        }
+
+        let (off_transport, off_hit) =
+            super::auto_mode_fallback::apply_cached_claude_auto_fallback_with_class_b_off(
+                transport.clone(),
+                Some(&acct),
+                ver,
+                haiku,
+                true,
+            );
+        assert!(!off_hit, "AFDESK_B_OFF=1 must bypass cached auto fallback");
+        match off_transport {
+            TurnTransport::OneShotCli { spawn, .. } => {
+                assert!(spawn.args.windows(2).any(|w| w == ["--permission-mode", "auto"]));
+            }
+            TurnTransport::AcpSession { .. } => panic!("expected one-shot cli transport"),
+        }
+
         let (cached_transport, cache_hit) =
-            apply_cached_claude_auto_fallback(transport, Some(&acct), ver);
+            apply_cached_claude_auto_fallback(transport, Some(&acct), ver, haiku);
         assert!(cache_hit);
         match cached_transport {
             TurnTransport::OneShotCli { spawn, .. } => {
@@ -1507,7 +1905,7 @@ mod tests {
             TurnTransport::AcpSession { .. } => panic!("expected one-shot cli transport"),
         }
 
-        clear_claude_auto_mode_rejection(Some(&acct), ver);
+        clear_claude_auto_mode_rejection(Some(&acct), ver, haiku);
     }
 
     #[test]

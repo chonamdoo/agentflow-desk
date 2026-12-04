@@ -4,8 +4,9 @@ use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 
 use af_skill_bundle::auto_resolve::{
-    AutoSkillResolution, AutoSkillTaskKind, DEFAULT_MAX_AUTO_SKILLS, MAX_AUTO_SKILLS_LIMIT,
-    ResolvedAutoSkill, detect_workspace_stacks, is_mandatory_skill_for_task, resolve_auto_skills,
+    AutoSkillResolution, AutoSkillTaskKind, DEFAULT_MAX_AUTO_SKILLS,
+    MANDATORY_CODING_PRINCIPLES_SKILL_ID, MAX_AUTO_SKILLS_LIMIT, ResolvedAutoSkill,
+    detect_workspace_stacks, is_mandatory_skill_for_task, resolve_auto_skills,
 };
 use af_skill_bundle::fs_no_follow::{append_line_no_follow, read_utf8_no_follow_ancestors};
 use af_skill_bundle::registry::reviewed_releases;
@@ -208,7 +209,13 @@ pub fn resolve_workspace_auto_skills_injection(
     workspace_dir: &Path,
     policy: &AutoSkillsPolicy,
 ) -> Option<AutoSkillsInjection> {
-    if (!policy.enabled && policy.pinned_skill_ids.is_empty()) || policy.byte_budget == 0 {
+    let has_mandatory = matches!(
+        policy.task_kind,
+        AutoSkillTaskKind::Coding | AutoSkillTaskKind::CodeReview
+    );
+    if (!policy.enabled && policy.pinned_skill_ids.is_empty() && !has_mandatory)
+        || policy.byte_budget == 0
+    {
         return None;
     }
     if is_symlink_path(workspace_dir).unwrap_or(true) || !workspace_dir.is_dir() {
@@ -220,6 +227,45 @@ pub fn resolve_workspace_auto_skills_injection(
     let mut seen_ids: HashSet<String> = HashSet::new();
     let mut candidate_skills: Vec<ResolvedAutoSkill> = Vec::new();
     let mut candidate_receipts: Vec<LoadedSkillReceiptEntry> = Vec::new();
+
+    if has_mandatory
+        && let Some(mandatory_release) = releases
+            .iter()
+            .find(|r| !r.release.revoked && r.id == MANDATORY_CODING_PRINCIPLES_SKILL_ID)
+    {
+        seen_ids.insert(mandatory_release.id.clone());
+        let explicitly_pinned = policy
+            .pinned_skill_ids
+            .iter()
+            .any(|raw| raw.trim() == MANDATORY_CODING_PRINCIPLES_SKILL_ID);
+        let mandatory_reason = match policy.task_kind {
+            AutoSkillTaskKind::Coding => "mandatory:coding",
+            AutoSkillTaskKind::CodeReview => "mandatory:code_review",
+            AutoSkillTaskKind::General => unreachable!(),
+        };
+        let mandatory_source = if explicitly_pinned {
+            "owner_pin"
+        } else {
+            "host_pre_turn_injection"
+        };
+        let resolved = ResolvedAutoSkill {
+            id: mandatory_release.id.clone(),
+            version: mandatory_release.release.version.clone(),
+            name: mandatory_release.parsed.name.clone(),
+            description: mandatory_release.parsed.description.clone(),
+            sha256: mandatory_release.release.tree.sha256.clone(),
+            score: u32::MAX,
+            reasons: vec![mandatory_reason.to_string()],
+            matched_stacks: Vec::new(),
+            body_bytes: mandatory_release.parsed.body_bytes,
+            instructions_md: mandatory_release.parsed.instructions_md.clone(),
+        };
+        candidate_receipts.push(LoadedSkillReceiptEntry::from_resolved(
+            &resolved,
+            mandatory_source,
+        ));
+        candidate_skills.push(resolved);
+    }
 
     for raw_pin in &policy.pinned_skill_ids {
         let pin = raw_pin.trim();
@@ -258,8 +304,7 @@ pub fn resolve_workspace_auto_skills_injection(
             Ok(auto) => {
                 let target_cap = clamped_max.max(candidate_skills.len());
                 for skill in auto.skills {
-                    let is_mandatory = is_mandatory_skill_for_task(&skill.id, policy.task_kind);
-                    if !is_mandatory && candidate_skills.len() >= target_cap {
+                    if candidate_skills.len() >= target_cap {
                         continue;
                     }
                     if !seen_ids.insert(skill.id.clone()) {
@@ -1981,19 +2026,70 @@ mod tests {
             },
         )
         .expect("coding with owner pins");
-        assert!(
-            coding_pinned_full
-                .loaded_receipt
-                .iter()
-                .any(|r| r.slug == "security-audit" && r.source == "owner_pin")
+        assert_eq!(
+            coding_pinned_full.loaded_receipt[0].slug,
+            MANDATORY_CODING_PRINCIPLES_SKILL_ID,
+            "Mandatory coding-and-review-principles must occupy priority slot 0 ahead of owner pins"
+        );
+        assert_eq!(
+            coding_pinned_full.loaded_receipt[0].source,
+            "host_pre_turn_injection"
+        );
+        assert_eq!(coding_pinned_full.loaded_receipt[1].slug, "security-audit");
+        assert_eq!(coding_pinned_full.loaded_receipt[1].source, "owner_pin");
+
+        let coding_tight_budget_pins = resolve_workspace_auto_skills_injection(
+            &data_dir,
+            &rust_ws,
+            &AutoSkillsPolicy {
+                enabled: false,
+                task_kind: AutoSkillTaskKind::Coding,
+                max_skills: 1,
+                byte_budget: 6_400,
+                pinned_skill_ids: vec![
+                    "security-audit".to_string(),
+                    "android-clean-architecture".to_string(),
+                    "rust-best-practices".to_string(),
+                ],
+                ..AutoSkillsPolicy::default()
+            },
+        )
+        .expect("coding disabled autoLoad with saturated owner pins and tight budget");
+        assert_eq!(
+            coding_tight_budget_pins.loaded_receipt[0].slug,
+            MANDATORY_CODING_PRINCIPLES_SKILL_ID,
+            "slot 0 mandatory skill must survive disabled autoLoad and saturated owner pins"
+        );
+        assert!(coding_tight_budget_pins.prompt_section.contains("단일 책임"));
+
+        let review_disabled = resolve_workspace_auto_skills_injection(
+            &data_dir,
+            &rust_ws,
+            &AutoSkillsPolicy {
+                enabled: false,
+                task_kind: AutoSkillTaskKind::CodeReview,
+                ..AutoSkillsPolicy::default()
+            },
+        )
+        .expect("review disabled autoLoad must still inject mandatory principles");
+        assert_eq!(review_disabled.loaded_receipt.len(), 1);
+        assert_eq!(
+            review_disabled.loaded_receipt[0].slug,
+            MANDATORY_CODING_PRINCIPLES_SKILL_ID
+        );
+
+        let general_disabled = resolve_workspace_auto_skills_injection(
+            &data_dir,
+            &rust_ws,
+            &AutoSkillsPolicy {
+                enabled: false,
+                task_kind: AutoSkillTaskKind::General,
+                ..AutoSkillsPolicy::default()
+            },
         );
         assert!(
-            coding_pinned_full
-                .loaded_receipt
-                .iter()
-                .any(|r| r.slug == MANDATORY_CODING_PRINCIPLES_SKILL_ID
-                    && r.source == "host_pre_turn_injection"),
-            "Mandatory coding-and-review-principles must not be dropped when owner pins fill max_skills"
+            general_disabled.is_none(),
+            "General turn with autoLoad disabled and no owner pins must remain empty"
         );
 
         let review = resolve_workspace_auto_skills_injection(

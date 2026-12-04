@@ -2571,7 +2571,9 @@ pub fn infer_session_auto_skills_policy(
         .and_then(Value::as_str)
         .and_then(AutoSkillTaskKind::parse);
     let task_kind = explicit_task_kind.unwrap_or_else(|| {
-        if role_lower.contains("review")
+        if role_lower == "orchestrator" {
+            AutoSkillTaskKind::General
+        } else if role_lower.contains("review")
             || turn_prompt.is_some_and(text_indicates_code_review)
             || text_indicates_code_review(&session.purpose)
         {
@@ -2609,13 +2611,74 @@ mod turn_context_dedup {
 
     /// Compact placeholder emitted when a resumed, non-compacted turn on the same UTC date has an identical `[Turn Context]` block.
     pub const UNCHANGED_TURN_CONTEXT_MARKER: &str = "[Turn Context]\nunchanged";
+    const CLASS_B_OFF_ENV: &str = "AFDESK_B_OFF";
     const MAX_ENTRIES: usize = 512;
+
+    fn class_b_off_from(value: Option<&str>) -> bool {
+        value.is_some_and(|v| v.trim() == "1")
+    }
+
+    fn class_b_is_off() -> bool {
+        class_b_off_from(std::env::var(CLASS_B_OFF_ENV).ok().as_deref())
+    }
+
+    fn normalize_provider(provider: &str) -> String {
+        provider.trim().to_ascii_lowercase()
+    }
+
+    fn normalize_resume_token(token: Option<&str>) -> Option<String> {
+        token
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+    }
 
     #[derive(Debug, Clone, PartialEq, Eq)]
     struct Entry {
+        provider: String,
+        resume_token: String,
         utc_date: chrono::NaiveDate,
         content_sha256: String,
         last_used_seq: u64,
+    }
+
+    /// Deferred Class B delivery receipt committed only after a session turn completes successfully.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct PendingTurnContextDelivery {
+        session_id: String,
+        provider: String,
+        utc_date: chrono::NaiveDate,
+        content_sha256: String,
+    }
+
+    impl PendingTurnContextDelivery {
+        /// Records the prepared `[Turn Context]` digest as delivered for `(session_id, provider, resume_token, utc_date)`.
+        pub fn commit_delivered(self, delivered_resume_token: Option<&str>) {
+            record_delivered_with_class_b_off(
+                &self.session_id,
+                &self.provider,
+                delivered_resume_token,
+                self.utc_date,
+                &self.content_sha256,
+                class_b_is_off(),
+            );
+        }
+
+        #[cfg(test)]
+        pub(super) fn commit_delivered_with_class_b_off(
+            self,
+            delivered_resume_token: Option<&str>,
+            class_b_off: bool,
+        ) {
+            record_delivered_with_class_b_off(
+                &self.session_id,
+                &self.provider,
+                delivered_resume_token,
+                self.utc_date,
+                &self.content_sha256,
+                class_b_off,
+            );
+        }
     }
 
     #[derive(Debug, Default)]
@@ -2625,27 +2688,50 @@ mod turn_context_dedup {
     }
 
     impl TurnContextDeduplicator {
-        pub(super) fn resolve(
-            &mut self,
+        pub(super) fn resolve_readonly(
+            &self,
             session_id: &str,
-            has_resume: bool,
+            provider: &str,
+            resume_token: Option<&str>,
             is_compacted: bool,
             utc_date: chrono::NaiveDate,
             rendered_context: Option<String>,
         ) -> Option<String> {
             let rendered = rendered_context?;
+            if is_compacted {
+                return Some(rendered);
+            }
+            let Some(normalized_resume) = normalize_resume_token(resume_token) else {
+                return Some(rendered);
+            };
+            let normalized_provider = normalize_provider(provider);
             let content_sha256 = af_desk_db::write::sha256_lower_hex(rendered.as_bytes());
-            self.next_seq = self.next_seq.saturating_add(1);
-            let seq = self.next_seq;
-            if has_resume
-                && !is_compacted
-                && let Some(prev) = self.entries.get_mut(session_id)
+            if let Some(prev) = self.entries.get(session_id)
+                && prev.provider == normalized_provider
+                && prev.resume_token == normalized_resume
                 && prev.utc_date == utc_date
                 && prev.content_sha256 == content_sha256
             {
-                prev.last_used_seq = seq;
                 return Some(UNCHANGED_TURN_CONTEXT_MARKER.to_string());
             }
+            Some(rendered)
+        }
+
+        pub(super) fn record_delivered(
+            &mut self,
+            session_id: &str,
+            provider: &str,
+            resume_token: Option<&str>,
+            utc_date: chrono::NaiveDate,
+            content_sha256: &str,
+        ) {
+            let Some(normalized_resume) = normalize_resume_token(resume_token) else {
+                self.entries.remove(session_id);
+                return;
+            };
+            let normalized_provider = normalize_provider(provider);
+            self.next_seq = self.next_seq.saturating_add(1);
+            let seq = self.next_seq;
             if self.entries.len() >= MAX_ENTRIES
                 && !self.entries.contains_key(session_id)
                 && let Some(oldest_key) = self
@@ -2659,12 +2745,13 @@ mod turn_context_dedup {
             self.entries.insert(
                 session_id.to_string(),
                 Entry {
+                    provider: normalized_provider,
+                    resume_token: normalized_resume,
                     utc_date,
-                    content_sha256,
+                    content_sha256: content_sha256.to_string(),
                     last_used_seq: seq,
                 },
             );
-            Some(rendered)
         }
 
         pub(super) fn invalidate(&mut self, session_id: &str) {
@@ -2678,29 +2765,93 @@ mod turn_context_dedup {
         DEDUP.get_or_init(|| Mutex::new(TurnContextDeduplicator::default()))
     }
 
-    pub(super) fn resolve_session_turn_context(
+    pub(super) fn resolve_session_turn_context_with_class_b_off(
         session_id: &str,
-        has_resume: bool,
+        provider: &str,
+        resume_token: Option<&str>,
         is_compacted: bool,
         utc_date: chrono::NaiveDate,
         rendered_context: Option<String>,
-    ) -> Option<String> {
-        match global_dedup().lock() {
-            Ok(mut guard) => {
-                guard.resolve(session_id, has_resume, is_compacted, utc_date, rendered_context)
-            }
-            Err(_) => rendered_context,
+        class_b_off: bool,
+    ) -> (Option<String>, Option<PendingTurnContextDelivery>) {
+        if class_b_off {
+            return (rendered_context, None);
+        }
+        let Some(rendered) = rendered_context else {
+            return (None, None);
+        };
+        let content_sha256 = af_desk_db::write::sha256_lower_hex(rendered.as_bytes());
+        let delivery = PendingTurnContextDelivery {
+            session_id: session_id.to_string(),
+            provider: normalize_provider(provider),
+            utc_date,
+            content_sha256,
+        };
+        let resolved = match global_dedup().lock() {
+            Ok(guard) => guard.resolve_readonly(
+                session_id,
+                provider,
+                resume_token,
+                is_compacted,
+                utc_date,
+                Some(rendered),
+            ),
+            Err(_) => Some(rendered),
+        };
+        (resolved, Some(delivery))
+    }
+
+    pub(super) fn resolve_session_turn_context(
+        session_id: &str,
+        provider: &str,
+        resume_token: Option<&str>,
+        is_compacted: bool,
+        utc_date: chrono::NaiveDate,
+        rendered_context: Option<String>,
+    ) -> (Option<String>, Option<PendingTurnContextDelivery>) {
+        resolve_session_turn_context_with_class_b_off(
+            session_id,
+            provider,
+            resume_token,
+            is_compacted,
+            utc_date,
+            rendered_context,
+            class_b_is_off(),
+        )
+    }
+
+    fn record_delivered_with_class_b_off(
+        session_id: &str,
+        provider: &str,
+        resume_token: Option<&str>,
+        utc_date: chrono::NaiveDate,
+        content_sha256: &str,
+        class_b_off: bool,
+    ) {
+        if class_b_off {
+            return;
+        }
+        if let Ok(mut guard) = global_dedup().lock() {
+            guard.record_delivered(session_id, provider, resume_token, utc_date, content_sha256);
         }
     }
 
-    pub(super) fn invalidate_session_turn_context(session_id: &str) {
+    /// Invalidates any cached `[Turn Context]` delivery digest for `session_id` so the next resumed turn emits the full block.
+    pub fn invalidate_session_turn_context(session_id: &str) {
         if let Ok(mut guard) = global_dedup().lock() {
             guard.invalidate(session_id);
         }
     }
+
+    #[cfg(test)]
+    pub(super) fn test_class_b_off_from(value: Option<&str>) -> bool {
+        class_b_off_from(value)
+    }
 }
 
-pub use turn_context_dedup::UNCHANGED_TURN_CONTEXT_MARKER;
+pub use turn_context_dedup::{
+    PendingTurnContextDelivery, UNCHANGED_TURN_CONTEXT_MARKER, invalidate_session_turn_context,
+};
 
 fn is_compacted_turn(session: &SessionRecord, prompt: &str) -> bool {
     if session
@@ -2741,6 +2892,16 @@ pub struct PreparedSessionTurnContext {
     pub effective_prompt: String,
     pub loaded_receipt: Vec<LoadedSkillReceiptEntry>,
     pub persist_loaded_receipt: bool,
+    pub turn_context_delivery: Option<PendingTurnContextDelivery>,
+}
+
+impl PreparedSessionTurnContext {
+    /// Commits the prepared `[Turn Context]` digest into the Class B dedup cache after a turn succeeds.
+    pub fn commit_turn_context_delivered(self, delivered_resume_token: Option<&str>) {
+        if let Some(delivery) = self.turn_context_delivery {
+            delivery.commit_delivered(delivered_resume_token);
+        }
+    }
 }
 
 /// Prepares per-turn instructions and prompt reinforcement so stack-matched `slug@sha256` skills survive Turn 1, resumed turns (with compact reminder when unchanged), and mid-task `/compact` across Claude, Codex, and Agy.
@@ -2778,6 +2939,7 @@ async fn prepare_session_turn_context_inner(
             effective_prompt: prompt.to_string(),
             loaded_receipt: Vec::new(),
             persist_loaded_receipt: false,
+            turn_context_delivery: None,
         };
     };
     let inst_policy = official.descriptor().instructions;
@@ -2828,16 +2990,17 @@ async fn prepare_session_turn_context_inner(
     };
     let rendered_turn_context =
         format_session_turn_context_for_date(&role_lower, &orchestrator_projects, utc_date);
-    let turn_context = if dedup_turn_context {
+    let (turn_context, turn_context_delivery) = if dedup_turn_context {
         turn_context_dedup::resolve_session_turn_context(
             &session.id,
-            has_resume,
+            &session.provider,
+            session.resume_token.as_deref(),
             is_compacted_turn(session, prompt),
             utc_date,
             rendered_turn_context,
         )
     } else {
-        rendered_turn_context
+        (rendered_turn_context, None)
     };
 
     let base_instructions = if inst_policy.channel.resolves_role_context(has_resume) {
@@ -2872,6 +3035,7 @@ async fn prepare_session_turn_context_inner(
             effective_prompt: assemble_session_turn_prompt(prompt, turn_context.as_deref(), None),
             loaded_receipt: Vec::new(),
             persist_loaded_receipt: false,
+            turn_context_delivery,
         };
     };
 
@@ -2904,6 +3068,7 @@ async fn prepare_session_turn_context_inner(
             ),
             loaded_receipt: injection.loaded_receipt,
             persist_loaded_receipt: fingerprint_changed,
+            turn_context_delivery,
         };
     }
 
@@ -2913,6 +3078,7 @@ async fn prepare_session_turn_context_inner(
             effective_prompt: assemble_session_turn_prompt(prompt, turn_context.as_deref(), None),
             loaded_receipt: injection.loaded_receipt,
             persist_loaded_receipt: fingerprint_changed,
+            turn_context_delivery,
         }
     } else {
         let needs_full_reinjection = turn_requires_full_resumed_skill_reinjection(
@@ -2937,6 +3103,7 @@ async fn prepare_session_turn_context_inner(
             ),
             loaded_receipt: injection.loaded_receipt,
             persist_loaded_receipt: fingerprint_changed,
+            turn_context_delivery,
         }
     }
 }
@@ -4167,7 +4334,6 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
                 }
             };
         if resume_decision.reseed_reason.is_some() {
-            turn_context_dedup::invalidate_session_turn_context(&session.id);
             let sid_clear = session.id.clone();
             match run_db(&db, move |d| d.clear_session_resume_token(&sid_clear)).await {
                 Ok(cleared) => {
@@ -4226,6 +4392,7 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
         let instructions = prepared_turn.instructions;
         let prefix_sha256 = compute_static_prefix_sha256(instructions.as_deref());
         let effective_prompt = prepared_turn.effective_prompt;
+        let turn_context_delivery = prepared_turn.turn_context_delivery;
         let handoff_context = match resolve_handoff_context_for_session(
             &db,
             &session,
@@ -4278,35 +4445,20 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
                 readonly_mcp: None,
             })
             .with_trace(&trace);
-        let claude_auto_cache_key = (provider == SupportedProvider::Claude
-            && permission.policy() == TurnPermissionPolicy::WorkspaceAutoEdit)
-            .then(|| {
-                let account_key = resolved_account_id
-                    .as_deref()
-                    .or_else(|| {
-                        runtime_account_env
-                            .env
-                            .get("CLAUDE_CONFIG_DIR")
-                            .map(String::as_str)
-                    })
-                    .map(ToOwned::to_owned);
-                let cli_version_key =
-                    crate::providers::claude::claude_cli_version_key(&cli.binary);
-                (account_key, cli_version_key)
-            });
-        let (transport, used_cached_auto_fallback) = match claude_auto_cache_key.as_ref() {
-            Some((account_key, cli_version_key)) => {
-                crate::providers::claude::apply_cached_claude_auto_fallback(
-                    launched_transport,
-                    account_key.as_deref(),
-                    cli_version_key,
-                )
-            }
-            None => (launched_transport, false),
-        };
+        let (transport, claude_auto_fallback) =
+            crate::providers::claude::ClaudeAutoFallbackSession::prepare(
+                crate::providers::claude::ClaudeAutoFallbackRequest {
+                    provider,
+                    permission,
+                    resolved_account_id: resolved_account_id.as_deref(),
+                    account_env: &runtime_account_env,
+                    cli_binary: &cli.binary,
+                    model: session.model.as_deref(),
+                },
+                launched_transport,
+            );
 
         if cancel_rx.try_recv().is_ok() {
-            turn_context_dedup::invalidate_session_turn_context(&session.id);
             return;
         }
         let heartbeat_interval = state.progress_heartbeat_interval();
@@ -4363,25 +4515,14 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
                 result = &mut cli_fut => Some(result),
             }
         };
-        if !used_cached_auto_fallback
-            && let Some((ref account_key, ref cli_version_key)) = claude_auto_cache_key
-        {
+        if let Some(ref fallback_session) = claude_auto_fallback {
             match maybe_outcome {
                 Some(Ok(_)) => {
-                    crate::providers::claude::clear_claude_auto_mode_rejection(
-                        account_key.as_deref(),
-                        cli_version_key,
-                    );
+                    fallback_session.on_success();
                 }
                 Some(Err(ref err)) => {
                     if let Some(fallback_transport) =
-                        crate::providers::claude::maybe_fallback_after_claude_auto_rejection(
-                            &transport,
-                            account_key.as_deref(),
-                            cli_version_key,
-                            err.code,
-                            &err.message,
-                        )
+                        fallback_session.fallback_on_error(&transport, err.code, &err.message)
                     {
                         let fallback_handles = TurnHandles {
                             provider_label: provider.id(),
@@ -4427,7 +4568,6 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
         }
         let files = std::mem::take(&mut *file_sink.lock().expect("file evidence")).finish(false);
         let Some(outcome) = maybe_outcome else {
-            turn_context_dedup::invalidate_session_turn_context(&session.id);
             drop(slot_guard);
             let lock = state.session_lock(&session.id);
             let _guard = lock.lock().await;
@@ -4452,7 +4592,6 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
         let session_lock = state.session_lock(&session.id);
         let _session_guard = session_lock.lock().await;
         if finish_active_turn_handle(&state, &session.id, &turn_id, &mut cancel_rx) {
-            turn_context_dedup::invalidate_session_turn_context(&session.id);
             persist_interrupted_files(&db, &realtime, &turn, files).await;
             let (resume_tok, usage) = match &outcome {
                 Ok(output) => (output.parsed.resume_token.as_deref(), output.usage.clone()),
@@ -4477,6 +4616,15 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
         }
         match outcome {
             Ok(output) => {
+                if let Some(delivery) = turn_context_delivery {
+                    delivery.commit_delivered(
+                        output
+                            .parsed
+                            .resume_token
+                            .as_deref()
+                            .or(session.resume_token.as_deref()),
+                    );
+                }
                 persist_session_turn_usage(
                     &db,
                     &session,
@@ -4502,7 +4650,6 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
                 .await;
             }
             Err(error) => {
-                turn_context_dedup::invalidate_session_turn_context(&session.id);
                 let fallback = error
                     .usage
                     .as_deref()
@@ -8497,7 +8644,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
     }
 
     #[test]
-    fn turn_context_deduplicator_dedups_only_identical_resumed_same_day_non_compacted_turns() {
+    fn turn_context_deduplicator_is_readonly_on_resolve_and_keys_by_provider_resume_token_date_and_hash() {
         let mut dedup = super::turn_context_dedup::TurnContextDeduplicator::default();
         let day1 = chrono::NaiveDate::from_ymd_opt(2026, 12, 3).expect("day1");
         let day2 = chrono::NaiveDate::from_ymd_opt(2026, 12, 4).expect("day2");
@@ -8507,6 +8654,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
             day1,
         )
         .expect("ctx_a");
+        let sha_a = af_desk_db::write::sha256_lower_hex(ctx_a.as_bytes());
         let ctx_ab = format_session_turn_context_for_date(
             "orchestrator",
             &[
@@ -8516,6 +8664,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
             day1,
         )
         .expect("ctx_ab");
+        let sha_ab = af_desk_db::write::sha256_lower_hex(ctx_ab.as_bytes());
         let ctx_day2 = format_session_turn_context_for_date(
             "orchestrator",
             &[
@@ -8525,49 +8674,202 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
             day2,
         )
         .expect("ctx_day2");
+        let sha_day2 = af_desk_db::write::sha256_lower_hex(ctx_day2.as_bytes());
+
+        assert!(super::turn_context_dedup::test_class_b_off_from(Some("1")));
+        assert!(super::turn_context_dedup::test_class_b_off_from(Some(" 1 ")));
+        for other in [None, Some("0"), Some(""), Some("true")] {
+            assert!(!super::turn_context_dedup::test_class_b_off_from(other));
+        }
 
         assert_eq!(
-            dedup.resolve("s1", false, false, day1, Some(ctx_a.clone())),
+            dedup.resolve_readonly("s1", "claude", None, false, day1, Some(ctx_a.clone())),
             Some(ctx_a.clone())
         );
         assert_eq!(
-            dedup.resolve("s1", true, false, day1, Some(ctx_a.clone())),
+            dedup.resolve_readonly(
+                "s1",
+                "claude",
+                Some("tok-1"),
+                false,
+                day1,
+                Some(ctx_a.clone())
+            ),
+            Some(ctx_a.clone()),
+            "read-only resolve before commit must not mark turn context delivered"
+        );
+
+        dedup.record_delivered("s1", "claude", Some("tok-1"), day1, &sha_a);
+        assert_eq!(
+            dedup.resolve_readonly(
+                "s1",
+                "claude",
+                Some("tok-1"),
+                false,
+                day1,
+                Some(ctx_a.clone())
+            ),
             Some(super::UNCHANGED_TURN_CONTEXT_MARKER.to_string())
         );
         assert_eq!(
-            dedup.resolve("s1", true, false, day1, Some(ctx_ab.clone())),
-            Some(ctx_ab.clone())
+            dedup.resolve_readonly(
+                "s1",
+                "claude",
+                Some("tok-2"),
+                false,
+                day1,
+                Some(ctx_a.clone())
+            ),
+            Some(ctx_a.clone()),
+            "resume_token change must emit full turn context"
         );
         assert_eq!(
-            dedup.resolve("s1", true, false, day1, Some(ctx_ab.clone())),
+            dedup.resolve_readonly(
+                "s1",
+                "codex",
+                Some("tok-1"),
+                false,
+                day1,
+                Some(ctx_a.clone())
+            ),
+            Some(ctx_a.clone()),
+            "provider change must emit full turn context"
+        );
+        assert_eq!(
+            dedup.resolve_readonly(
+                "s1",
+                "claude",
+                Some("tok-1"),
+                false,
+                day1,
+                Some(ctx_ab.clone())
+            ),
+            Some(ctx_ab.clone())
+        );
+        dedup.record_delivered("s1", "claude", Some("tok-1"), day1, &sha_ab);
+        assert_eq!(
+            dedup.resolve_readonly(
+                "s1",
+                "claude",
+                Some("tok-1"),
+                false,
+                day1,
+                Some(ctx_ab.clone())
+            ),
             Some(super::UNCHANGED_TURN_CONTEXT_MARKER.to_string())
         );
         assert_eq!(
-            dedup.resolve("s1", true, true, day1, Some(ctx_ab.clone())),
+            dedup.resolve_readonly(
+                "s1",
+                "claude",
+                Some("tok-1"),
+                true,
+                day1,
+                Some(ctx_ab.clone())
+            ),
             Some(ctx_ab.clone())
         );
         assert_eq!(
-            dedup.resolve("s1", true, false, day2, Some(ctx_day2.clone())),
+            dedup.resolve_readonly(
+                "s1",
+                "claude",
+                Some("tok-1"),
+                false,
+                day2,
+                Some(ctx_day2.clone())
+            ),
+            Some(ctx_day2.clone())
+        );
+        dedup.record_delivered("s1", "claude", Some("tok-1"), day2, &sha_day2);
+        assert_eq!(
+            dedup.resolve_readonly("s1", "claude", None, false, day2, Some(ctx_day2.clone())),
             Some(ctx_day2.clone())
         );
         assert_eq!(
-            dedup.resolve("s1", false, false, day2, Some(ctx_day2.clone())),
-            Some(ctx_day2.clone())
-        );
-        assert_eq!(
-            dedup.resolve("s1", true, false, day2, Some(ctx_day2.clone())),
+            dedup.resolve_readonly(
+                "s1",
+                "claude",
+                Some("tok-1"),
+                false,
+                day2,
+                Some(ctx_day2.clone())
+            ),
             Some(super::UNCHANGED_TURN_CONTEXT_MARKER.to_string())
         );
         dedup.invalidate("s1");
         assert_eq!(
-            dedup.resolve("s1", true, false, day2, Some(ctx_day2.clone())),
+            dedup.resolve_readonly(
+                "s1",
+                "claude",
+                Some("tok-1"),
+                false,
+                day2,
+                Some(ctx_day2.clone())
+            ),
             Some(ctx_day2)
         );
-        assert_eq!(dedup.resolve("s1", true, false, day2, None), None);
+        assert_eq!(
+            dedup.resolve_readonly("s1", "claude", Some("tok-1"), false, day2, None),
+            None
+        );
+    }
+
+    #[test]
+    fn turn_context_dedup_is_disabled_when_class_b_off() {
+        let sid = format!("s-b-off-{}", uuid::Uuid::new_v4());
+        let day = chrono::NaiveDate::from_ymd_opt(2026, 12, 4).expect("day");
+        let ctx = format_session_turn_context_for_date("pm", &[], day).expect("ctx");
+
+        let (first, delivery) = super::turn_context_dedup::resolve_session_turn_context_with_class_b_off(
+            &sid,
+            "claude",
+            None,
+            false,
+            day,
+            Some(ctx.clone()),
+            false,
+        );
+        assert_eq!(first, Some(ctx.clone()));
+        delivery
+            .expect("pending delivery when Class B enabled")
+            .commit_delivered_with_class_b_off(Some("tok-b-off"), false);
+
+        let (when_on, _) = super::turn_context_dedup::resolve_session_turn_context_with_class_b_off(
+            &sid,
+            "claude",
+            Some("tok-b-off"),
+            false,
+            day,
+            Some(ctx.clone()),
+            false,
+        );
+        assert_eq!(
+            when_on,
+            Some(super::UNCHANGED_TURN_CONTEXT_MARKER.to_string())
+        );
+
+        let (when_off, off_delivery) =
+            super::turn_context_dedup::resolve_session_turn_context_with_class_b_off(
+                &sid,
+                "claude",
+                Some("tok-b-off"),
+                false,
+                day,
+                Some(ctx.clone()),
+                true,
+            );
+        assert_eq!(
+            when_off,
+            Some(ctx),
+            "AFDESK_B_OFF=1 must pass full [Turn Context] through without dedup"
+        );
+        assert!(off_delivery.is_none());
+
+        super::invalidate_session_turn_context(&sid);
     }
 
     #[tokio::test]
-    async fn prepare_session_turn_context_dedups_turn_context_while_preserving_skill_bundles_and_reminders()
+    async fn prepare_session_turn_context_dedups_only_after_commit_and_resets_on_resume_token_change_or_early_failure()
     {
         let root =
             std::env::temp_dir().join(format!("af-turn-ctx-dedup-{}", uuid::Uuid::new_v4()));
@@ -8604,7 +8906,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
         let day1 = chrono::NaiveDate::from_ymd_opt(2026, 12, 3).expect("day1");
         let day2 = chrono::NaiveDate::from_ymd_opt(2026, 12, 4).expect("day2");
 
-        let turn1 = super::prepare_session_turn_context_inner(
+        let turn1_early_failed = super::prepare_session_turn_context_inner(
             &db,
             &data_dir,
             &session,
@@ -8615,20 +8917,40 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
         )
         .await;
         assert!(
-            turn1
+            turn1_early_failed
                 .effective_prompt
                 .starts_with("[Turn Context]\nCurrent UTC date: 2026-12-03."),
             "{}",
-            turn1.effective_prompt
+            turn1_early_failed.effective_prompt
+        );
+        drop(turn1_early_failed);
+
+        session.resume_token = Some("claude-dedup-tok-1".to_string());
+        let after_early_failure = super::prepare_session_turn_context_inner(
+            &db,
+            &data_dir,
+            &session,
+            &session.cwd,
+            "Retry after early failure before CLI spawn",
+            day1,
+            true,
+        )
+        .await;
+        assert!(
+            after_early_failure
+                .effective_prompt
+                .starts_with("[Turn Context]\nCurrent UTC date: 2026-12-03."),
+            "early failure before commit must never emit unchanged on next turn: {}",
+            after_early_failure.effective_prompt
         );
         crate::agent_instructions::persist_session_skill_receipts(
             &data_dir,
             &session.id,
-            &turn1.loaded_receipt,
+            &after_early_failure.loaded_receipt,
         )
         .expect("persist receipts");
-
-        session.resume_token = Some("claude-dedup-tok-1".to_string());
+        let turn1_instructions = after_early_failure.instructions.clone();
+        after_early_failure.commit_turn_context_delivered(session.resume_token.as_deref());
 
         let turn2_coding = super::prepare_session_turn_context_inner(
             &db,
@@ -8661,6 +8983,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
             "{}",
             turn2_coding.effective_prompt
         );
+        turn2_coding.commit_turn_context_delivered(session.resume_token.as_deref());
 
         let turn3_review = super::prepare_session_turn_context_inner(
             &db,
@@ -8692,9 +9015,30 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
             turn3_review.effective_prompt
         );
         assert_eq!(
-            turn1.instructions.as_deref(),
+            turn1_instructions.as_deref(),
             turn3_review.instructions.as_deref()
         );
+        turn3_review.commit_turn_context_delivered(session.resume_token.as_deref());
+
+        session.resume_token = Some("claude-dedup-tok-2".to_string());
+        let turn_new_token = super::prepare_session_turn_context_inner(
+            &db,
+            &data_dir,
+            &session,
+            &session.cwd,
+            "Continue on rotated resume token",
+            day1,
+            true,
+        )
+        .await;
+        assert!(
+            turn_new_token
+                .effective_prompt
+                .starts_with("[Turn Context]\nCurrent UTC date: 2026-12-03."),
+            "resume_token change must emit full turn context: {}",
+            turn_new_token.effective_prompt
+        );
+        turn_new_token.commit_turn_context_delivered(session.resume_token.as_deref());
 
         let turn4_compact = super::prepare_session_turn_context_inner(
             &db,
@@ -8720,6 +9064,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
             "{}",
             turn4_compact.effective_prompt
         );
+        turn4_compact.commit_turn_context_delivered(session.resume_token.as_deref());
 
         let turn5_next_day = super::prepare_session_turn_context_inner(
             &db,
@@ -8746,7 +9091,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
             turn5_next_day.effective_prompt
         );
 
-        super::turn_context_dedup::invalidate_session_turn_context(&session.id);
+        super::invalidate_session_turn_context(&session.id);
         let _ = std::fs::remove_dir_all(&root);
     }
 

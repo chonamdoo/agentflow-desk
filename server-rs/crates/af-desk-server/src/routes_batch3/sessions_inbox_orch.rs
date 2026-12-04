@@ -202,6 +202,9 @@ async fn dispatch_session_turn_action(
     .await?;
 
     if val.get("duplicate").and_then(Value::as_bool) != Some(true) {
+        if action == "compact" {
+            crate::session_runner::invalidate_session_turn_context(&sid);
+        }
         sync_db_events_and_notify(ctx.db, ctx.realtime).await;
     }
     if let Some((session, thread_id, turn_id, prompt)) = spawn_info {
@@ -1517,6 +1520,85 @@ mod tests {
                 .iter()
                 .all(|t| t.status == "interrupted" && t.completed_at.is_some()),
             "compact must mark interrupted open turns as 'interrupted', got: {turns_after_compact:?}"
+        );
+
+        let (mut idle_session, _) = db
+            .create_session(&json!({ "provider": "claude", "role": "pm", "cwd": "/tmp/ws" }))
+            .expect("create idle session");
+        idle_session.resume_token = Some("claude-compact-tok-1".to_string());
+        let first_turn = crate::session_runner::prepare_session_turn_context(
+            &db,
+            &data_dir,
+            &idle_session,
+            &idle_session.cwd,
+            "Turn 1 before idle compact",
+        )
+        .await;
+        first_turn.commit_turn_context_delivered(idle_session.resume_token.as_deref());
+        let second_before_compact = crate::session_runner::prepare_session_turn_context(
+            &db,
+            &data_dir,
+            &idle_session,
+            &idle_session.cwd,
+            "Turn 2 before idle compact",
+        )
+        .await;
+        assert!(
+            second_before_compact
+                .effective_prompt
+                .starts_with(crate::session_runner::UNCHANGED_TURN_CONTEXT_MARKER),
+            "{}",
+            second_before_compact.effective_prompt
+        );
+
+        let idle_compact_ctx = Batch3Context {
+            model_discovery: &model_discovery,
+            db: &db,
+            b2: &b2,
+            state: &b3,
+            realtime: &b4,
+            data_dir: &data_dir,
+            host_state: &host_state,
+            ingress_mode: &ingress,
+            actor: "owner",
+            install_token: "tok",
+            version: "0.1.0",
+            port: 0,
+            csp_host: None,
+            skip_csp: true,
+            raw_query: None,
+            body: empty_body,
+        };
+        let idle_compact_resp = super::handle(
+            &Method::POST,
+            &format!("/sessions/{}/compact", idle_session.id),
+            &idle_compact_ctx,
+        )
+        .await
+        .expect("idle compact route matched");
+        assert_eq!(idle_compact_resp.status(), StatusCode::OK);
+
+        let after_idle_compact = crate::session_runner::prepare_session_turn_context(
+            &db,
+            &data_dir,
+            &idle_session,
+            &idle_session.cwd,
+            "Turn 3 after idle compact",
+        )
+        .await;
+        assert!(
+            !after_idle_compact
+                .effective_prompt
+                .starts_with(crate::session_runner::UNCHANGED_TURN_CONTEXT_MARKER),
+            "idle /compact must invalidate [Turn Context] dedup cache: {}",
+            after_idle_compact.effective_prompt
+        );
+        assert!(
+            after_idle_compact
+                .effective_prompt
+                .starts_with("[Turn Context]\nCurrent UTC date:"),
+            "{}",
+            after_idle_compact.effective_prompt
         );
     }
 }

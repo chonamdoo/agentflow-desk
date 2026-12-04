@@ -1113,4 +1113,34 @@ fn coding_and_review_principles_is_mandatory_for_coding_and_review_but_excluded_
             .any(|s| s.id == MANDATORY_CODING_PRINCIPLES_SKILL_ID),
         "General turns must not auto-resolve coding-and-review-principles even on matching query hints"
     );
+
+    let tiny_budget_coding = resolve_auto_skills_with_budget(
+        &multi_ws.root,
+        AutoSkillTaskKind::Coding,
+        None,
+        6,
+        1_024,
+    )
+    .expect("resolve coding with small byte budget");
+    assert_eq!(tiny_budget_coding.skills.len(), 1);
+    assert_eq!(
+        tiny_budget_coding.skills[0].id,
+        MANDATORY_CODING_PRINCIPLES_SKILL_ID
+    );
+    assert!(tiny_budget_coding.truncated_by_budget);
+
+    let tiny_budget_review = resolve_auto_skills_with_budget(
+        &multi_ws.root,
+        AutoSkillTaskKind::CodeReview,
+        None,
+        6,
+        1_024,
+    )
+    .expect("resolve review with small byte budget");
+    assert_eq!(tiny_budget_review.skills.len(), 1);
+    assert_eq!(
+        tiny_budget_review.skills[0].id,
+        MANDATORY_CODING_PRINCIPLES_SKILL_ID
+    );
+    assert!(tiny_budget_review.truncated_by_budget);
 }

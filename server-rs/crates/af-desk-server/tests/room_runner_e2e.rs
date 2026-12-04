@@ -2161,6 +2161,20 @@ async fn deep_drill_entry_and_bot_pass1_settle_tokens_and_halt_over_budget() {
     let entry_cards = halted_entry["ownerCards"].as_array().expect("ownerCards");
     assert_eq!(entry_cards.len(), 1);
     assert_eq!(entry_cards[0]["kind"], "halted_budget");
+    let entry_db = fixture.open_db();
+    let entry_events = entry_db.list_events_after(0, 500).expect("list events");
+    let turn_active_events = entry_events
+        .iter()
+        .filter(|ev| {
+            ev.event_type == "room.updated"
+                && ev.payload["roomId"].as_str() == Some("room-dd-entry-budget")
+                && ev.payload["state"].as_str() == Some("TURN_ACTIVE")
+        })
+        .count();
+    assert_eq!(
+        turn_active_events, 1,
+        "entry_pass1 budget overflow must halt immediately without entering main loop or calling set_p4_room_turn_owner"
+    );
 
     let (st, _) = fixture
         .request(
