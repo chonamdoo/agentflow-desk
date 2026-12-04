@@ -12,7 +12,7 @@ use thiserror::Error;
 
 pub const DEFAULT_HOST: &str = "127.0.0.1";
 pub const DEFAULT_ATTACH_PORT: u16 = 4327;
-pub const DEFAULT_VERSION: &str = "0.7.10";
+pub const DEFAULT_VERSION: &str = "0.7.11";
 pub const TOKEN_ENV_VAR: &str = "AFDESK_TOKEN";
 pub const ATTACH_PORT_ENV_VAR: &str = "AFDESK_ATTACH_PORT";
 pub const SSH_ATTACH_PORT_ENV_VAR: &str = "AFDESK_SSH_ATTACH_PORT";
@@ -26,9 +26,7 @@ pub const LEGACY_HOME_ENV_VAR: &str = "AFDESK_LEGACY_HOME";
 pub const DATA_DIR_ENV_VAR: &str = "AFDESK_DATA_DIR";
 pub const WEB_DIR_ENV_VAR: &str = "AFDESK_WEB_DIR";
 pub const MIGRATIONS_DIR_ENV_VAR: &str = "AFDESK_MIGRATIONS_DIR";
-pub use crate::publish_credential::{
-    AFDESK_DATA_VOLUME_ROOT_ENV, CODEDEN_GIT_CREDENTIAL_FILE_ENV,
-};
+pub use crate::publish_credential::{AFDESK_DATA_VOLUME_ROOT_ENV, CODEDEN_GIT_CREDENTIAL_FILE_ENV};
 pub const MIN_TOKEN_CHARS: usize = 32;
 
 static INSTANCE_SEQ: AtomicU64 = AtomicU64::new(1);
