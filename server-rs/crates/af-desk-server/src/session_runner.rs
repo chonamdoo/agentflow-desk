@@ -2603,12 +2603,106 @@ pub fn infer_session_auto_skills_policy(
     }
 }
 
-fn turn_requires_full_resumed_skill_reinjection(
-    session: &SessionRecord,
-    prompt: &str,
-    current_fingerprint: &str,
-    prior_fingerprint: Option<&str>,
-) -> bool {
+mod turn_context_dedup {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+
+    /// Compact placeholder emitted when a resumed, non-compacted turn on the same UTC date has an identical `[Turn Context]` block.
+    pub const UNCHANGED_TURN_CONTEXT_MARKER: &str = "[Turn Context]\nunchanged";
+    const MAX_ENTRIES: usize = 512;
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    struct Entry {
+        utc_date: chrono::NaiveDate,
+        content_sha256: String,
+        last_used_seq: u64,
+    }
+
+    #[derive(Debug, Default)]
+    pub(super) struct TurnContextDeduplicator {
+        next_seq: u64,
+        entries: HashMap<String, Entry>,
+    }
+
+    impl TurnContextDeduplicator {
+        pub(super) fn resolve(
+            &mut self,
+            session_id: &str,
+            has_resume: bool,
+            is_compacted: bool,
+            utc_date: chrono::NaiveDate,
+            rendered_context: Option<String>,
+        ) -> Option<String> {
+            let rendered = rendered_context?;
+            let content_sha256 = af_desk_db::write::sha256_lower_hex(rendered.as_bytes());
+            self.next_seq = self.next_seq.saturating_add(1);
+            let seq = self.next_seq;
+            if has_resume
+                && !is_compacted
+                && let Some(prev) = self.entries.get_mut(session_id)
+                && prev.utc_date == utc_date
+                && prev.content_sha256 == content_sha256
+            {
+                prev.last_used_seq = seq;
+                return Some(UNCHANGED_TURN_CONTEXT_MARKER.to_string());
+            }
+            if self.entries.len() >= MAX_ENTRIES
+                && !self.entries.contains_key(session_id)
+                && let Some(oldest_key) = self
+                    .entries
+                    .iter()
+                    .min_by_key(|(_, entry)| entry.last_used_seq)
+                    .map(|(k, _)| k.clone())
+            {
+                self.entries.remove(&oldest_key);
+            }
+            self.entries.insert(
+                session_id.to_string(),
+                Entry {
+                    utc_date,
+                    content_sha256,
+                    last_used_seq: seq,
+                },
+            );
+            Some(rendered)
+        }
+
+        pub(super) fn invalidate(&mut self, session_id: &str) {
+            self.entries.remove(session_id);
+        }
+    }
+
+    static DEDUP: OnceLock<Mutex<TurnContextDeduplicator>> = OnceLock::new();
+
+    fn global_dedup() -> &'static Mutex<TurnContextDeduplicator> {
+        DEDUP.get_or_init(|| Mutex::new(TurnContextDeduplicator::default()))
+    }
+
+    pub(super) fn resolve_session_turn_context(
+        session_id: &str,
+        has_resume: bool,
+        is_compacted: bool,
+        utc_date: chrono::NaiveDate,
+        rendered_context: Option<String>,
+    ) -> Option<String> {
+        match global_dedup().lock() {
+            Ok(mut guard) => {
+                guard.resolve(session_id, has_resume, is_compacted, utc_date, rendered_context)
+            }
+            Err(_) => rendered_context,
+        }
+    }
+
+    pub(super) fn invalidate_session_turn_context(session_id: &str) {
+        if let Ok(mut guard) = global_dedup().lock() {
+            guard.invalidate(session_id);
+        }
+    }
+}
+
+pub use turn_context_dedup::UNCHANGED_TURN_CONTEXT_MARKER;
+
+fn is_compacted_turn(session: &SessionRecord, prompt: &str) -> bool {
     if session
         .start_meta
         .as_ref()
@@ -2619,11 +2713,19 @@ fn turn_requires_full_resumed_skill_reinjection(
         return true;
     }
     let lower = prompt.to_ascii_lowercase();
-    if lower.contains("/compact")
+    lower.contains("/compact")
         || lower.contains("post-compact")
         || lower.contains("after compact")
         || lower.contains("컨텍스트 압축")
-    {
+}
+
+fn turn_requires_full_resumed_skill_reinjection(
+    session: &SessionRecord,
+    prompt: &str,
+    current_fingerprint: &str,
+    prior_fingerprint: Option<&str>,
+) -> bool {
+    if is_compacted_turn(session, prompt) {
         return true;
     }
     match prior_fingerprint {
@@ -2648,6 +2750,27 @@ pub async fn prepare_session_turn_context(
     session: &SessionRecord,
     cwd: &str,
     prompt: &str,
+) -> PreparedSessionTurnContext {
+    prepare_session_turn_context_inner(
+        db,
+        data_dir,
+        session,
+        cwd,
+        prompt,
+        chrono::Utc::now().date_naive(),
+        true,
+    )
+    .await
+}
+
+async fn prepare_session_turn_context_inner(
+    db: &Arc<DeskDb>,
+    data_dir: &Path,
+    session: &SessionRecord,
+    cwd: &str,
+    prompt: &str,
+    utc_date: chrono::NaiveDate,
+    dedup_turn_context: bool,
 ) -> PreparedSessionTurnContext {
     let Ok(official) = SupportedProvider::from_id(&session.provider) else {
         return PreparedSessionTurnContext {
@@ -2703,11 +2826,19 @@ pub async fn prepare_session_turn_context(
     } else {
         Vec::new()
     };
-    let turn_context = format_session_turn_context_for_date(
-        &role_lower,
-        &orchestrator_projects,
-        chrono::Utc::now().date_naive(),
-    );
+    let rendered_turn_context =
+        format_session_turn_context_for_date(&role_lower, &orchestrator_projects, utc_date);
+    let turn_context = if dedup_turn_context {
+        turn_context_dedup::resolve_session_turn_context(
+            &session.id,
+            has_resume,
+            is_compacted_turn(session, prompt),
+            utc_date,
+            rendered_turn_context,
+        )
+    } else {
+        rendered_turn_context
+    };
 
     let base_instructions = if inst_policy.channel.resolves_role_context(has_resume) {
         let (role_prompt, project_dir) = match role_lower.as_str() {
@@ -2818,9 +2949,16 @@ pub async fn resolve_session_turn_instructions_with_receipts(
     cwd: &str,
     turn_prompt: Option<&str>,
 ) -> (TurnInstructions, Vec<LoadedSkillReceiptEntry>) {
-    let prepared =
-        prepare_session_turn_context(db, data_dir, session, cwd, turn_prompt.unwrap_or_default())
-            .await;
+    let prepared = prepare_session_turn_context_inner(
+        db,
+        data_dir,
+        session,
+        cwd,
+        turn_prompt.unwrap_or_default(),
+        chrono::Utc::now().date_naive(),
+        false,
+    )
+    .await;
     (prepared.instructions, prepared.loaded_receipt)
 }
 
@@ -4029,6 +4167,7 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
                 }
             };
         if resume_decision.reseed_reason.is_some() {
+            turn_context_dedup::invalidate_session_turn_context(&session.id);
             let sid_clear = session.id.clone();
             match run_db(&db, move |d| d.clear_session_resume_token(&sid_clear)).await {
                 Ok(cleared) => {
@@ -4124,7 +4263,7 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
             env: account_env,
             env_remove: account_env_remove,
         };
-        let transport = provider
+        let launched_transport = provider
             .launch(&TurnRequest {
                 prompt: &effective_prompt,
                 resume_token: session.resume_token.as_deref(),
@@ -4139,8 +4278,35 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
                 readonly_mcp: None,
             })
             .with_trace(&trace);
+        let claude_auto_cache_key = (provider == SupportedProvider::Claude
+            && permission.policy() == TurnPermissionPolicy::WorkspaceAutoEdit)
+            .then(|| {
+                let account_key = resolved_account_id
+                    .as_deref()
+                    .or_else(|| {
+                        runtime_account_env
+                            .env
+                            .get("CLAUDE_CONFIG_DIR")
+                            .map(String::as_str)
+                    })
+                    .map(ToOwned::to_owned);
+                let cli_version_key =
+                    crate::providers::claude::claude_cli_version_key(&cli.binary);
+                (account_key, cli_version_key)
+            });
+        let (transport, used_cached_auto_fallback) = match claude_auto_cache_key.as_ref() {
+            Some((account_key, cli_version_key)) => {
+                crate::providers::claude::apply_cached_claude_auto_fallback(
+                    launched_transport,
+                    account_key.as_deref(),
+                    cli_version_key,
+                )
+            }
+            None => (launched_transport, false),
+        };
 
         if cancel_rx.try_recv().is_ok() {
+            turn_context_dedup::invalidate_session_turn_context(&session.id);
             return;
         }
         let heartbeat_interval = state.progress_heartbeat_interval();
@@ -4197,52 +4363,71 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
                 result = &mut cli_fut => Some(result),
             }
         };
-        if provider == SupportedProvider::Claude
-            && permission.policy() == TurnPermissionPolicy::WorkspaceAutoEdit
-            && let Some(Err(ref err)) = maybe_outcome
-            && crate::providers::claude::claude_rejected_auto_permission_mode("", &err.message)
-            && let Some(fallback_transport) =
-                crate::providers::claude::transport_with_claude_accept_edits_fallback(&transport)
+        if !used_cached_auto_fallback
+            && let Some((ref account_key, ref cli_version_key)) = claude_auto_cache_key
         {
-            let fallback_handles = TurnHandles {
-                provider_label: provider.id(),
-                heartbeat_interval,
-                usage_sink: Some(Arc::clone(&usage_sink)),
-                file_sink: Some(Arc::clone(&file_sink)),
-                activity_sink: Some(Arc::clone(&activity_sink)),
-                cancel_rx: None,
-            };
-            let activity_for_fallback = Arc::clone(&activity_sink);
-            let mut fallback_fut = std::pin::pin!(run_turn(
-                &cli,
-                &fallback_transport,
-                fallback_handles,
-                |signal| {
-                    let active_label = activity_for_fallback.lock().ok().and_then(|g| g.clone());
-                    emit_turn_progress(
-                        &realtime,
-                        &session.id,
-                        &turn_id,
-                        active_label
-                            .as_deref()
-                            .unwrap_or(NORMAL_TURN_PROGRESS_LABEL),
-                        Some("running"),
-                        signal,
-                        Some(&trace),
+            match maybe_outcome {
+                Some(Ok(_)) => {
+                    crate::providers::claude::clear_claude_auto_mode_rejection(
+                        account_key.as_deref(),
+                        cli_version_key,
                     );
                 }
-            ));
-            maybe_outcome = tokio::select! {
-                biased;
-                _ = &mut cancel_rx => {
-                    let _ = tokio::time::timeout(cancel_timeout, &mut fallback_fut).await;
-                    None
+                Some(Err(ref err)) => {
+                    if let Some(fallback_transport) =
+                        crate::providers::claude::maybe_fallback_after_claude_auto_rejection(
+                            &transport,
+                            account_key.as_deref(),
+                            cli_version_key,
+                            err.code,
+                            &err.message,
+                        )
+                    {
+                        let fallback_handles = TurnHandles {
+                            provider_label: provider.id(),
+                            heartbeat_interval,
+                            usage_sink: Some(Arc::clone(&usage_sink)),
+                            file_sink: Some(Arc::clone(&file_sink)),
+                            activity_sink: Some(Arc::clone(&activity_sink)),
+                            cancel_rx: None,
+                        };
+                        let activity_for_fallback = Arc::clone(&activity_sink);
+                        let mut fallback_fut = std::pin::pin!(run_turn(
+                            &cli,
+                            &fallback_transport,
+                            fallback_handles,
+                            |signal| {
+                                let active_label =
+                                    activity_for_fallback.lock().ok().and_then(|g| g.clone());
+                                emit_turn_progress(
+                                    &realtime,
+                                    &session.id,
+                                    &turn_id,
+                                    active_label
+                                        .as_deref()
+                                        .unwrap_or(NORMAL_TURN_PROGRESS_LABEL),
+                                    Some("running"),
+                                    signal,
+                                    Some(&trace),
+                                );
+                            }
+                        ));
+                        maybe_outcome = tokio::select! {
+                            biased;
+                            _ = &mut cancel_rx => {
+                                let _ = tokio::time::timeout(cancel_timeout, &mut fallback_fut).await;
+                                None
+                            }
+                            result = &mut fallback_fut => Some(result),
+                        };
+                    }
                 }
-                result = &mut fallback_fut => Some(result),
-            };
+                None => {}
+            }
         }
         let files = std::mem::take(&mut *file_sink.lock().expect("file evidence")).finish(false);
         let Some(outcome) = maybe_outcome else {
+            turn_context_dedup::invalidate_session_turn_context(&session.id);
             drop(slot_guard);
             let lock = state.session_lock(&session.id);
             let _guard = lock.lock().await;
@@ -4267,6 +4452,7 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
         let session_lock = state.session_lock(&session.id);
         let _session_guard = session_lock.lock().await;
         if finish_active_turn_handle(&state, &session.id, &turn_id, &mut cancel_rx) {
+            turn_context_dedup::invalidate_session_turn_context(&session.id);
             persist_interrupted_files(&db, &realtime, &turn, files).await;
             let (resume_tok, usage) = match &outcome {
                 Ok(output) => (output.parsed.resume_token.as_deref(), output.usage.clone()),
@@ -4316,6 +4502,7 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
                 .await;
             }
             Err(error) => {
+                turn_context_dedup::invalidate_session_turn_context(&session.id);
                 let fallback = error
                     .usage
                     .as_deref()
@@ -8307,5 +8494,483 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
 
         drop(db);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn turn_context_deduplicator_dedups_only_identical_resumed_same_day_non_compacted_turns() {
+        let mut dedup = super::turn_context_dedup::TurnContextDeduplicator::default();
+        let day1 = chrono::NaiveDate::from_ymd_opt(2026, 12, 3).expect("day1");
+        let day2 = chrono::NaiveDate::from_ymd_opt(2026, 12, 4).expect("day2");
+        let ctx_a = format_session_turn_context_for_date(
+            "orchestrator",
+            &[("Alpha".to_string(), "/work/alpha".to_string())],
+            day1,
+        )
+        .expect("ctx_a");
+        let ctx_ab = format_session_turn_context_for_date(
+            "orchestrator",
+            &[
+                ("Alpha".to_string(), "/work/alpha".to_string()),
+                ("Beta".to_string(), "/work/beta".to_string()),
+            ],
+            day1,
+        )
+        .expect("ctx_ab");
+        let ctx_day2 = format_session_turn_context_for_date(
+            "orchestrator",
+            &[
+                ("Alpha".to_string(), "/work/alpha".to_string()),
+                ("Beta".to_string(), "/work/beta".to_string()),
+            ],
+            day2,
+        )
+        .expect("ctx_day2");
+
+        assert_eq!(
+            dedup.resolve("s1", false, false, day1, Some(ctx_a.clone())),
+            Some(ctx_a.clone())
+        );
+        assert_eq!(
+            dedup.resolve("s1", true, false, day1, Some(ctx_a.clone())),
+            Some(super::UNCHANGED_TURN_CONTEXT_MARKER.to_string())
+        );
+        assert_eq!(
+            dedup.resolve("s1", true, false, day1, Some(ctx_ab.clone())),
+            Some(ctx_ab.clone())
+        );
+        assert_eq!(
+            dedup.resolve("s1", true, false, day1, Some(ctx_ab.clone())),
+            Some(super::UNCHANGED_TURN_CONTEXT_MARKER.to_string())
+        );
+        assert_eq!(
+            dedup.resolve("s1", true, true, day1, Some(ctx_ab.clone())),
+            Some(ctx_ab.clone())
+        );
+        assert_eq!(
+            dedup.resolve("s1", true, false, day2, Some(ctx_day2.clone())),
+            Some(ctx_day2.clone())
+        );
+        assert_eq!(
+            dedup.resolve("s1", false, false, day2, Some(ctx_day2.clone())),
+            Some(ctx_day2.clone())
+        );
+        assert_eq!(
+            dedup.resolve("s1", true, false, day2, Some(ctx_day2.clone())),
+            Some(super::UNCHANGED_TURN_CONTEXT_MARKER.to_string())
+        );
+        dedup.invalidate("s1");
+        assert_eq!(
+            dedup.resolve("s1", true, false, day2, Some(ctx_day2.clone())),
+            Some(ctx_day2)
+        );
+        assert_eq!(dedup.resolve("s1", true, false, day2, None), None);
+    }
+
+    #[tokio::test]
+    async fn prepare_session_turn_context_dedups_turn_context_while_preserving_skill_bundles_and_reminders()
+    {
+        let root =
+            std::env::temp_dir().join(format!("af-turn-ctx-dedup-{}", uuid::Uuid::new_v4()));
+        let data_dir = root.join("data");
+        let workspace = root.join("workspace");
+        std::fs::create_dir_all(&data_dir).expect("data dir");
+        std::fs::create_dir_all(workspace.join("app/src/main")).expect("workspace dir");
+        std::fs::write(
+            workspace.join("build.gradle.kts"),
+            "plugins { id(\"com.android.application\") }\n",
+        )
+        .expect("gradle");
+        std::fs::write(workspace.join("app/src/main/Main.kt"), "fun main() {}\n").expect("kotlin");
+
+        let migrations = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../app/apps/server/drizzle");
+        let db =
+            std::sync::Arc::new(af_desk_db::DeskDb::open_in_memory(Some(&migrations)).expect("db"));
+        let (proj, _) = db
+            .create_project(&json!({
+                "name": "DedupKotlinApp",
+                "path": workspace.display().to_string(),
+            }))
+            .expect("project");
+        let (mut session, _) = db
+            .create_session(&json!({
+                "projectId": proj.id,
+                "provider": "claude",
+                "role": "pm",
+                "cwd": workspace.display().to_string(),
+            }))
+            .expect("session");
+
+        let day1 = chrono::NaiveDate::from_ymd_opt(2026, 12, 3).expect("day1");
+        let day2 = chrono::NaiveDate::from_ymd_opt(2026, 12, 4).expect("day2");
+
+        let turn1 = super::prepare_session_turn_context_inner(
+            &db,
+            &data_dir,
+            &session,
+            &session.cwd,
+            "Plan the Kotlin coroutine state holder",
+            day1,
+            true,
+        )
+        .await;
+        assert!(
+            turn1
+                .effective_prompt
+                .starts_with("[Turn Context]\nCurrent UTC date: 2026-12-03."),
+            "{}",
+            turn1.effective_prompt
+        );
+        crate::agent_instructions::persist_session_skill_receipts(
+            &data_dir,
+            &session.id,
+            &turn1.loaded_receipt,
+        )
+        .expect("persist receipts");
+
+        session.resume_token = Some("claude-dedup-tok-1".to_string());
+
+        let turn2_coding = super::prepare_session_turn_context_inner(
+            &db,
+            &data_dir,
+            &session,
+            &session.cwd,
+            "Continue implementing the ViewModel state flow",
+            day1,
+            true,
+        )
+        .await;
+        assert!(
+            turn2_coding
+                .effective_prompt
+                .starts_with(super::UNCHANGED_TURN_CONTEXT_MARKER),
+            "{}",
+            turn2_coding.effective_prompt
+        );
+        assert!(
+            !turn2_coding
+                .effective_prompt
+                .contains("Current UTC date: 2026-12-03."),
+            "{}",
+            turn2_coding.effective_prompt
+        );
+        assert!(
+            turn2_coding
+                .effective_prompt
+                .contains(crate::agent_instructions::AUTO_SKILLS_REMINDER_HEADER),
+            "{}",
+            turn2_coding.effective_prompt
+        );
+
+        let turn3_review = super::prepare_session_turn_context_inner(
+            &db,
+            &data_dir,
+            &session,
+            &session.cwd,
+            "Please do a code review and review PR diff for regressions",
+            day1,
+            true,
+        )
+        .await;
+        assert!(
+            turn3_review
+                .effective_prompt
+                .starts_with(super::UNCHANGED_TURN_CONTEXT_MARKER),
+            "{}",
+            turn3_review.effective_prompt
+        );
+        assert!(
+            turn3_review
+                .effective_prompt
+                .contains(crate::agent_instructions::AUTO_SKILLS_SECTION_HEADER),
+            "{}",
+            turn3_review.effective_prompt
+        );
+        assert!(
+            turn3_review.effective_prompt.contains("code-review"),
+            "{}",
+            turn3_review.effective_prompt
+        );
+        assert_eq!(
+            turn1.instructions.as_deref(),
+            turn3_review.instructions.as_deref()
+        );
+
+        let turn4_compact = super::prepare_session_turn_context_inner(
+            &db,
+            &data_dir,
+            &session,
+            &session.cwd,
+            "Continue after /compact with next edit",
+            day1,
+            true,
+        )
+        .await;
+        assert!(
+            turn4_compact
+                .effective_prompt
+                .starts_with("[Turn Context]\nCurrent UTC date: 2026-12-03."),
+            "{}",
+            turn4_compact.effective_prompt
+        );
+        assert!(
+            turn4_compact
+                .effective_prompt
+                .contains(crate::agent_instructions::AUTO_SKILLS_REMINDER_HEADER),
+            "{}",
+            turn4_compact.effective_prompt
+        );
+
+        let turn5_next_day = super::prepare_session_turn_context_inner(
+            &db,
+            &data_dir,
+            &session,
+            &session.cwd,
+            "Continue coding on the next day",
+            day2,
+            true,
+        )
+        .await;
+        assert!(
+            turn5_next_day
+                .effective_prompt
+                .starts_with("[Turn Context]\nCurrent UTC date: 2026-12-04."),
+            "{}",
+            turn5_next_day.effective_prompt
+        );
+        assert!(
+            turn5_next_day
+                .effective_prompt
+                .contains(crate::agent_instructions::AUTO_SKILLS_REMINDER_HEADER),
+            "{}",
+            turn5_next_day.effective_prompt
+        );
+
+        super::turn_context_dedup::invalidate_session_turn_context(&session.id);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn evaluate_session_resume_policy_absent_token_and_write_role_boundaries() {
+        let high_usage = af_desk_db::SessionLatestUsage {
+            last_context_tokens: super::PM_SESSION_RESEED_TOKEN_THRESHOLD + 50_000,
+            peak_context_tokens: super::PM_SESSION_RESEED_TOKEN_THRESHOLD + 50_000,
+            input_tokens: 10_000,
+            output_tokens: 5_000,
+            cache_read_tokens: 150_000,
+            cache_write_tokens: 5_000,
+        };
+
+        for role in ["pm", "orchestrator", "worker", "agent"] {
+            for absent_token in [None, Some(""), Some("   ")] {
+                let d_clean = super::evaluate_session_resume_policy(
+                    role,
+                    "claude",
+                    Some("claude-sonnet-5-5"),
+                    absent_token,
+                    Some(&high_usage),
+                    Some(("completed", None)),
+                );
+                assert_eq!(d_clean.effective_resume_token, None);
+                assert_eq!(d_clean.reseed_reason, None);
+                assert!(!d_clean.use_structured_handoff);
+
+                let d_non_poison = super::evaluate_session_resume_policy(
+                    role,
+                    "claude",
+                    Some("claude-sonnet-5-5"),
+                    absent_token,
+                    Some(&high_usage),
+                    Some(("failed", Some("usage_limit_reached"))),
+                );
+                assert_eq!(d_non_poison.effective_resume_token, None);
+                assert_eq!(d_non_poison.reseed_reason, None);
+                assert!(!d_non_poison.use_structured_handoff);
+
+                let d_poisoned = super::evaluate_session_resume_policy(
+                    role,
+                    "claude",
+                    Some("claude-sonnet-5-5"),
+                    absent_token,
+                    Some(&high_usage),
+                    Some(("failed", Some("turn_timeout"))),
+                );
+                assert_eq!(d_poisoned.effective_resume_token, None);
+                assert_eq!(d_poisoned.reseed_reason, None);
+                assert!(d_poisoned.use_structured_handoff);
+            }
+        }
+
+        for coding_role in ["agent", "worker", "coder"] {
+            let d_mid_write = super::evaluate_session_resume_policy(
+                coding_role,
+                "claude",
+                Some("claude-sonnet-5-5"),
+                Some("tok-write-1"),
+                Some(&high_usage),
+                Some(("completed", None)),
+            );
+            assert_eq!(
+                d_mid_write.effective_resume_token.as_deref(),
+                Some("tok-write-1"),
+                "mid-write coding role {coding_role} must never auto-reseed on context threshold"
+            );
+            assert_eq!(d_mid_write.reseed_reason, None);
+            assert!(!d_mid_write.use_structured_handoff);
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn claude_auto_mode_rejection_cache_skips_second_spawn_and_recovers_after_cli_upgrade() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir =
+            std::env::temp_dir().join(format!("af-claude-auto-cache-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let calls_log = dir.join("calls.log");
+        let claude_mock = dir.join("fake-claude.sh");
+        let v1_script = format!(
+            "#!/bin/sh\n\
+             mode=\"\"\n\
+             prev=\"\"\n\
+             for arg in \"$@\"; do\n\
+               if [ \"$prev\" = \"--permission-mode\" ]; then mode=\"$arg\"; fi\n\
+               prev=\"$arg\"\n\
+             done\n\
+             echo \"MODE=$mode\" >> \"{}\"\n\
+             if [ \"$mode\" = \"auto\" ]; then\n\
+               echo \"error: option '--permission-mode <mode>' argument 'auto' is invalid choice. Allowed choices are acceptEdits, bypassPermissions, dontAsk, plan.\" >&2\n\
+               exit 1\n\
+             fi\n\
+             printf '{{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"cli-cache-1\"}}\\n'\n\
+             printf '{{\"type\":\"result\",\"subtype\":\"success\",\"session_id\":\"cli-cache-1\",\"result\":\"ok\"}}\\n'\n",
+            calls_log.display()
+        );
+        std::fs::write(&claude_mock, v1_script).expect("write v1 script");
+        std::fs::set_permissions(&claude_mock, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod v1");
+
+        let migrations = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../app/apps/server/drizzle");
+        let db =
+            std::sync::Arc::new(af_desk_db::DeskDb::open_in_memory(Some(&migrations)).expect("db"));
+        let state = std::sync::Arc::new(crate::routes_batch3::Batch3State::default());
+        *state.test_provider_bin.lock().expect("lock") = Some(claude_mock.clone());
+        let realtime = std::sync::Arc::new(crate::routes_batch4::Batch4State::default());
+
+        let (proj, _) = db
+            .create_project(&json!({
+                "name": "AutoCacheProj",
+                "path": dir.display().to_string(),
+            }))
+            .expect("project");
+        let (sess, _) = db
+            .create_session(&json!({
+                "projectId": proj.id,
+                "provider": "claude",
+                "role": "pm",
+                "cwd": dir.display().to_string(),
+            }))
+            .expect("session");
+
+        let wait_completed = |db: &af_desk_db::DeskDb, sid: &str, expected: usize| {
+            let sid = sid.to_string();
+            let turns = db.list_turns(&sid).expect("list turns");
+            turns.len() >= expected && turns.iter().take(expected).all(|t| t.status == "completed")
+        };
+
+        for (idx, text) in [(1usize, "turn 1"), (2usize, "turn 2")] {
+            let current = db.get_session(&sess.id).expect("get session");
+            let turn_val = db
+                .append_session_turn_message(&sess.id, "messages", &json!({ "text": text }))
+                .expect("append turn");
+            super::spawn_session_turn(super::SpawnTurnParams {
+                db: std::sync::Arc::clone(&db),
+                state: std::sync::Arc::clone(&state),
+                realtime: std::sync::Arc::clone(&realtime),
+                data_dir: dir.clone(),
+                session: current,
+                thread_id: turn_val["threadId"].as_str().expect("tid").to_string(),
+                turn_id: turn_val["turnId"].as_str().expect("trid").to_string(),
+                prompt: text.to_string(),
+                is_queued_recovery: false,
+            });
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+            while !wait_completed(&db, &sess.id, idx) {
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "turn {idx} did not complete"
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        }
+
+        let logged_after_two = std::fs::read_to_string(&calls_log).expect("read log");
+        let modes_after_two: Vec<&str> = logged_after_two
+            .lines()
+            .filter_map(|line| line.strip_prefix("MODE="))
+            .collect();
+        assert_eq!(
+            modes_after_two,
+            vec!["auto", "acceptEdits", "acceptEdits"],
+            "turn 2 must hit short-TTL cache and skip redundant auto cold-start spawn"
+        );
+
+        let v2_script = format!(
+            "#!/bin/sh\n\
+             mode=\"\"\n\
+             prev=\"\"\n\
+             for arg in \"$@\"; do\n\
+               if [ \"$prev\" = \"--permission-mode\" ]; then mode=\"$arg\"; fi\n\
+               prev=\"$arg\"\n\
+             done\n\
+             echo \"MODE=$mode\" >> \"{}\"\n\
+             printf '{{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"cli-cache-1\"}}\\n'\n\
+             printf '{{\"type\":\"result\",\"subtype\":\"success\",\"session_id\":\"cli-cache-1\",\"result\":\"upgraded ok\"}}\\n'\n",
+            calls_log.display()
+        );
+        std::fs::write(&claude_mock, v2_script).expect("write v2 script");
+        std::fs::set_permissions(&claude_mock, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod v2");
+
+        let current = db.get_session(&sess.id).expect("get session 3");
+        let turn_val = db
+            .append_session_turn_message(&sess.id, "messages", &json!({ "text": "turn 3" }))
+            .expect("append turn 3");
+        super::spawn_session_turn(super::SpawnTurnParams {
+            db: std::sync::Arc::clone(&db),
+            state: std::sync::Arc::clone(&state),
+            realtime: std::sync::Arc::clone(&realtime),
+            data_dir: dir.clone(),
+            session: current,
+            thread_id: turn_val["threadId"].as_str().expect("tid").to_string(),
+            turn_id: turn_val["turnId"].as_str().expect("trid").to_string(),
+            prompt: "turn 3".to_string(),
+            is_queued_recovery: false,
+        });
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !wait_completed(&db, &sess.id, 3) {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "turn 3 did not complete"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+
+        let logged_after_three = std::fs::read_to_string(&calls_log).expect("read log 3");
+        let modes_after_three: Vec<&str> = logged_after_three
+            .lines()
+            .filter_map(|line| line.strip_prefix("MODE="))
+            .collect();
+        assert_eq!(
+            modes_after_three,
+            vec!["auto", "acceptEdits", "acceptEdits", "auto"],
+            "CLI binary upgrade must invalidate rejection cache and auto-recover --permission-mode auto"
+        );
+
+        super::turn_context_dedup::invalidate_session_turn_context(&sess.id);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
