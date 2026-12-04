@@ -138,6 +138,8 @@ pub struct ItemRecord {
 pub struct SessionSnapshotResponse {
     pub seq: i64,
     pub session: SessionRecord,
+    #[serde(default)]
+    pub project_archived: bool,
     pub threads: Vec<ThreadRecord>,
     pub turns: Vec<TurnRecord>,
     pub items: Vec<ItemRecord>,

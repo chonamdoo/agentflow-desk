@@ -123,6 +123,7 @@ pub struct ThreadLoadedPayload {
     pub work_items: Vec<SessionWorkItem>,
     pub seq: u64,
     pub archived: bool,
+    pub project_archived: bool,
     pub project_id: Option<String>,
 }
 
@@ -1562,6 +1563,7 @@ impl BackendController {
                         .archived_at
                         .as_deref()
                         .is_some_and(|v| !v.trim().is_empty());
+                    let project_archived = snap.project_archived;
                     let project_id = snap.session.project_id.clone();
                     Ok(ThreadLoadedPayload {
                         title,
@@ -1571,6 +1573,7 @@ impl BackendController {
                         work_items,
                         seq,
                         archived,
+                        project_archived,
                         project_id,
                     })
                 });
@@ -7224,9 +7227,20 @@ pub(crate) fn format_work_item_error_ko(err: &DeskError) -> String {
                 return "작업 항목을 찾을 수 없습니다. 목록을 새로 불러온 뒤 다시 시도해 주세요."
                     .to_string();
             }
+            if lower.contains("work_item_limit_exceeded") {
+                return "이 대화의 작업 항목 수 상한을 초과했습니다.".to_string();
+            }
+            if lower.contains("invalid_work_item_evidence_too_long") {
+                return "완료 근거가 허용 길이를 초과했습니다. 더 짧게 입력해 주세요.".to_string();
+            }
+            if lower.contains("invalid_work_item_title_too_long")
+                || lower.contains("invalid_work_item_constraint_too_long")
+                || lower.contains("_too_long")
+            {
+                return "작업 항목 입력 길이가 허용 범위를 초과했습니다.".to_string();
+            }
             if lower.contains("evidence_required_for_completion")
-                || lower.contains("evidenceref")
-                || lower.contains("evidence_ref")
+                || lower.contains("requires a fresh, non-empty evidenceref")
             {
                 return "완료 확인에는 완료 근거가 필요합니다.".to_string();
             }
@@ -9663,6 +9677,7 @@ mod tests {
         let items = build_thread_items(&SessionSnapshot {
             seq: 1,
             session: sample_session(),
+            project_archived: false,
             threads: vec![],
             turns: turns.into(),
             items: vec![
@@ -9807,6 +9822,7 @@ Idle: 2
         let mut snap = SessionSnapshot {
             seq: 1,
             session: sample_session(),
+            project_archived: false,
             threads: vec![],
             turns: vec![],
             items: vec![],
@@ -9943,6 +9959,7 @@ Idle: 2
         let snap = SessionSnapshot {
             seq: 1,
             session: sample_session(),
+            project_archived: false,
             threads: Vec::new(),
             turns: vec![Turn {
                 id: turn_uuid.to_string(),
@@ -11063,9 +11080,37 @@ Idle: 2
             (
                 DeskError::HttpStatus {
                     status: 400,
-                    message: "missing evidenceRef".to_string(),
+                    message: r#"{"code":"invalid_work_item_evidence_too_long","message":"evidenceRef exceeds 1000 characters"}"#.to_string(),
                 },
-                "완료 근거가 필요합니다",
+                "완료 근거가 허용 길이를 초과했습니다",
+            ),
+            (
+                DeskError::HttpStatus {
+                    status: 400,
+                    message: r#"{"code":"work_item_limit_exceeded","message":"Session work item limit (200) exceeded"}"#.to_string(),
+                },
+                "작업 항목 수 상한을 초과했습니다",
+            ),
+            (
+                DeskError::HttpStatus {
+                    status: 400,
+                    message: r#"{"code":"invalid_work_item_title_too_long","message":"title exceeds 400 characters"}"#.to_string(),
+                },
+                "작업 항목 입력 길이가 허용 범위를 초과했습니다",
+            ),
+            (
+                DeskError::HttpStatus {
+                    status: 400,
+                    message: r#"{"code":"invalid_work_item_constraint_too_long","message":"verbatimConstraint exceeds 2000 characters"}"#.to_string(),
+                },
+                "작업 항목 입력 길이가 허용 범위를 초과했습니다",
+            ),
+            (
+                DeskError::HttpStatus {
+                    status: 400,
+                    message: r#"{"code":"invalid_work_item_evidence_ref","message":"evidenceRef must be a string"}"#.to_string(),
+                },
+                "작업 항목을 변경하지 못했습니다 (HTTP 400)",
             ),
             (
                 DeskError::HttpStatus {

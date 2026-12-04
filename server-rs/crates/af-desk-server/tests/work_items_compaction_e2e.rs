@@ -214,20 +214,17 @@ MODE="normal"
 if [ -f "$MODE_FILE" ]; then
   MODE=$(cat "$MODE_FILE")
 fi
-if [ "$MODE" = "auto_compact_token_drop_no_resume" ]; then
+if [ "$MODE" = "auto_compact_token_drop" ]; then
   printf '{{"type":"assistant","message":{{"id":"msg-drop-%s","model":"claude-sonnet-4-5","usage":{{"input_tokens":28000,"output_tokens":300,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}}}}}}\n' "$SEQ"
-  printf '{{"type":"result","subtype":"success","result":"ok-drop-%s","usage":{{"input_tokens":28000,"output_tokens":300}}}}\n' "$SEQ"
-elif [ "$MODE" = "auto_compact_boundary_no_resume" ]; then
+  printf '{{"type":"result","subtype":"success","session_id":"fake-resume-1","result":"ok-drop-%s","usage":{{"input_tokens":28000,"output_tokens":300}}}}\n' "$SEQ"
+elif [ "$MODE" = "auto_compact_boundary" ]; then
   printf '{{"type":"system","subtype":"compact_boundary","compact_metadata":{{"trigger":"auto","pre_tokens":118000}}}}\n'
   printf '{{"type":"assistant","message":{{"id":"msg-bound-%s","model":"claude-sonnet-4-5","usage":{{"input_tokens":34000,"output_tokens":250,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}}}}}}\n' "$SEQ"
-  printf '{{"type":"result","subtype":"success","result":"ok-bound-%s","usage":{{"input_tokens":34000,"output_tokens":250}}}}\n' "$SEQ"
+  printf '{{"type":"result","subtype":"success","session_id":"fake-resume-1","result":"ok-bound-%s","usage":{{"input_tokens":34000,"output_tokens":250}}}}\n' "$SEQ"
 elif [ "$MODE" = "failed_after_compact_boundary" ]; then
   printf '{{"type":"system","subtype":"compact_boundary","compact_metadata":{{"trigger":"auto","pre_tokens":120000}}}}\n'
   printf '{{"type":"assistant","message":{{"id":"msg-fail-%s","model":"claude-sonnet-4-5","usage":{{"input_tokens":32000,"output_tokens":50,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}}}}}}\n' "$SEQ"
   exit 1
-elif [ "$MODE" = "normal_no_resume" ]; then
-  printf '{{"type":"assistant","message":{{"id":"msg-norm-nr-%s","model":"claude-sonnet-4-5","usage":{{"input_tokens":120000,"output_tokens":400,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}}}}}}\n' "$SEQ"
-  printf '{{"type":"result","subtype":"success","result":"ok-norm-nr-%s","usage":{{"input_tokens":120000,"output_tokens":400}}}}\n' "$SEQ"
 else
   printf '{{"type":"assistant","message":{{"id":"msg-norm-%s","model":"claude-sonnet-4-5","usage":{{"input_tokens":120000,"output_tokens":400,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}}}}}}\n' "$SEQ"
   printf '{{"type":"result","subtype":"success","session_id":"fake-resume-1","result":"ok-norm-%s","usage":{{"input_tokens":120000,"output_tokens":400}}}}\n' "$SEQ"
@@ -661,7 +658,7 @@ async fn adversarial_compaction_e2e_preserves_open_work_items_and_blocks_false_c
     .expect("set wi-4 blocked");
     assert_eq!(st_blk, StatusCode::OK);
 
-    fs::write(&mode_file, "normal_no_resume").expect("set normal_no_resume mode");
+    fs::write(&mode_file, "normal").expect("set normal mode with resume token");
     let (st_t1, _) = http_req(
         srv.port,
         Method::POST,
@@ -672,7 +669,12 @@ async fn adversarial_compaction_e2e_preserves_open_work_items_and_blocks_false_c
     .expect("send turn 1");
     assert_eq!(st_t1, StatusCode::OK);
     let _ = wait_for_prompt_file(&calls_dir, 3).await;
-    wait_for_session_idle(srv.port, &sid, false).await;
+    let snap_after_t1 = wait_for_session_idle(srv.port, &sid, false).await;
+    assert_eq!(
+        snap_after_t1["session"]["resumeToken"].as_str(),
+        Some("fake-resume-1"),
+        "Turn 1 must establish resumeToken so subsequent turns run as resumed turns"
+    );
 
     for (id, title, constraint) in [
         ("wi-6", "오토 컴팩션 토큰 급감 감지", "35% 이상 급감 시 재주입"),
@@ -704,7 +706,7 @@ async fn adversarial_compaction_e2e_preserves_open_work_items_and_blocks_false_c
     .expect("trigger /compact");
     assert_eq!(st_compact, StatusCode::OK);
 
-    fs::write(&mode_file, "auto_compact_token_drop_no_resume").expect("set token drop mode");
+    fs::write(&mode_file, "auto_compact_token_drop").expect("set token drop mode");
     let (st_t2, _) = http_req(
         srv.port,
         Method::POST,
@@ -715,7 +717,12 @@ async fn adversarial_compaction_e2e_preserves_open_work_items_and_blocks_false_c
     .expect("send post-compact turn 2");
     assert_eq!(st_t2, StatusCode::OK);
     let post_compact_prompt = wait_for_prompt_file(&calls_dir, 4).await;
-    wait_for_session_idle(srv.port, &sid, false).await;
+    let snap_after_t2 = wait_for_session_idle(srv.port, &sid, false).await;
+    assert_eq!(
+        snap_after_t2["session"]["resumeToken"].as_str(),
+        Some("fake-resume-1"),
+        "Turn 2 must preserve identical resumeToken so Turn 3 proves context_token_drop alone triggers reinjection"
+    );
 
     let expected_open = [
         ("wi-3", "REST 엔드포인트 구현", "허위 완료는 반드시 HTTP 400"),
@@ -765,7 +772,7 @@ async fn adversarial_compaction_e2e_preserves_open_work_items_and_blocks_false_c
 
     assert_prompt_matches_open_ledger("post-manual-compact", &post_compact_prompt);
 
-    fs::write(&mode_file, "auto_compact_boundary_no_resume").expect("set compact_boundary mode");
+    fs::write(&mode_file, "auto_compact_boundary").expect("set compact_boundary mode");
     let (st_t3, _) = http_req(
         srv.port,
         Method::POST,
@@ -777,9 +784,10 @@ async fn adversarial_compaction_e2e_preserves_open_work_items_and_blocks_false_c
     assert_eq!(st_t3, StatusCode::OK);
     let post_token_drop_prompt = wait_for_prompt_file(&calls_dir, 5).await;
     let snap_after_t3 = wait_for_session_idle(srv.port, &sid, false).await;
-    assert!(
-        snap_after_t3["session"]["resumeToken"].is_null(),
-        "resumeToken must stay null so Turn 3 proves token-drop detection alone triggered reinjection"
+    assert_eq!(
+        snap_after_t3["session"]["resumeToken"].as_str(),
+        Some("fake-resume-1"),
+        "resumeToken must remain Some(fake-resume-1) with unchanged digest so Turn 3 proves context_token_drop alone triggered reinjection"
     );
     assert_prompt_matches_open_ledger("post-auto-compact-token-drop", &post_token_drop_prompt);
 
@@ -1155,7 +1163,7 @@ async fn class_b_off_suppresses_work_item_reinjection_while_preserving_class_a_a
     .expect("compact under AFDESK_B_OFF=1");
     assert_eq!(st_compact, StatusCode::OK);
 
-    fs::write(&mode_file, "auto_compact_boundary_no_resume").expect("set boundary mode");
+    fs::write(&mode_file, "auto_compact_boundary").expect("set boundary mode");
     let (st_m1, _) = http_req(
         srv.port,
         Method::POST,

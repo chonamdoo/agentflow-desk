@@ -1923,4 +1923,46 @@ mod tests {
             None
         );
     }
+
+    #[test]
+    fn session_snapshot_reports_project_archived_for_archived_project_sessions() {
+        let db = open_test_db();
+        let (proj, _) = db
+            .create_project(&json!({
+                "name": "Archived Snapshot Project",
+                "path": "/tmp/archived-snapshot-project"
+            }))
+            .expect("create project");
+        let (session, _) = db
+            .create_session(&json!({
+                "provider": "claude",
+                "projectId": proj.id,
+                "cwd": "/tmp/archived-snapshot-project"
+            }))
+            .expect("create session");
+
+        let before = db
+            .session_snapshot(&session.id, None)
+            .expect("snapshot before archive");
+        assert!(!before.project_archived);
+        let before_limited = db
+            .session_snapshot(&session.id, Some(5))
+            .expect("limited snapshot before archive");
+        assert!(!before_limited.project_archived);
+
+        db.archive_project(&proj.id).expect("archive project");
+
+        let after = db
+            .session_snapshot(&session.id, None)
+            .expect("snapshot after archive");
+        assert!(after.project_archived);
+        assert!(after.session.archived_at.is_none());
+        let after_limited = db
+            .session_snapshot(&session.id, Some(5))
+            .expect("limited snapshot after archive");
+        assert!(after_limited.project_archived);
+
+        let serialized = serde_json::to_value(&after).expect("serialize snapshot");
+        assert_eq!(serialized["projectArchived"], json!(true));
+    }
 }

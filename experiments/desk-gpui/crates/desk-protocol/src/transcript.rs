@@ -369,6 +369,8 @@ pub struct SessionSnapshot {
     pub seq: u64,
     pub session: Session,
     #[serde(default)]
+    pub project_archived: bool,
+    #[serde(default)]
     pub threads: Vec<Thread>,
     #[serde(default)]
     pub turns: Vec<Turn>,
@@ -412,4 +414,36 @@ pub struct SendMessageResponse {
     pub status: SendMessageStatus,
     #[serde(default)]
     pub queued_message_id: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::SessionSnapshot;
+    use serde_json::json;
+
+    #[test]
+    fn session_snapshot_deserializes_project_archived_with_false_default() {
+        let legacy: SessionSnapshot = serde_json::from_value(json!({
+            "seq": 1,
+            "session": {
+                "id": "s-legacy",
+                "provider": "claude",
+                "status": "idle"
+            }
+        }))
+        .expect("deserialize legacy snapshot without projectArchived");
+        assert!(!legacy.project_archived);
+
+        let archived: SessionSnapshot = serde_json::from_value(json!({
+            "seq": 2,
+            "projectArchived": true,
+            "session": {
+                "id": "s-proj-archived",
+                "provider": "claude",
+                "status": "idle"
+            }
+        }))
+        .expect("deserialize snapshot with projectArchived=true");
+        assert!(archived.project_archived);
+    }
 }

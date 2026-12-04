@@ -733,6 +733,23 @@ impl DeskDb {
             let seq: i64 =
                 conn.query_row("SELECT COALESCE(MAX(seq), 0) FROM events", [], |r| r.get(0))?;
             let session = get_session_on_conn(conn, session_id)?;
+            let project_archived = match session
+                .project_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(project_id) => conn
+                    .query_row(
+                        "SELECT archived_at FROM projects WHERE id = ?1 LIMIT 1",
+                        [project_id],
+                        |r| r.get::<_, Option<String>>(0),
+                    )
+                    .optional()?
+                    .flatten()
+                    .is_some_and(|v| !v.trim().is_empty()),
+                None => false,
+            };
             let threads = list_threads_on_conn(conn, session_id)?;
             let all_turns = list_turns_on_conn(conn, session_id)?;
             let all_items = list_items_on_conn(conn, session_id)?;
@@ -742,6 +759,7 @@ impl DeskDb {
                 return Ok(SessionSnapshotResponse {
                     seq,
                     session,
+                    project_archived,
                     threads,
                     turns: all_turns,
                     items: all_items,
@@ -761,6 +779,7 @@ impl DeskDb {
                 return Ok(SessionSnapshotResponse {
                     seq,
                     session,
+                    project_archived,
                     threads: Vec::new(),
                     turns: Vec::new(),
                     items: Vec::new(),
@@ -854,6 +873,7 @@ impl DeskDb {
             Ok(SessionSnapshotResponse {
                 seq,
                 session,
+                project_archived,
                 threads: out_threads,
                 turns: out_turns,
                 items: included_items,
