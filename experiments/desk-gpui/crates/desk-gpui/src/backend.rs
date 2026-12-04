@@ -233,11 +233,22 @@ pub enum BackendMsg {
     ThreadLoaded {
         session_id: String,
         generation: u64,
-        result: Result<(String, String, Vec<ThreadItemView>, usize, Vec<SessionWorkItem>), String>,
+        result: Result<
+            (
+                String,
+                String,
+                Vec<ThreadItemView>,
+                usize,
+                Vec<SessionWorkItem>,
+                u64,
+            ),
+            String,
+        >,
     },
     WorkItemsUpdated {
         session_id: String,
-        result: Result<Vec<SessionWorkItem>, String>,
+        request_seq: u64,
+        result: Result<(Vec<SessionWorkItem>, Option<u64>), String>,
     },
     ChatSendFinished {
         request: u64,
@@ -877,6 +888,7 @@ pub struct BackendController {
     self_improvement_settings_gen: AtomicU64,
     self_improvement_project_gen: AtomicU64,
     self_improvement_export_gen: AtomicU64,
+    work_items_req_seq: AtomicU64,
     settings_order: Mutex<SettingsOrder>,
     quota_requests: QuotaRequests,
     composition_lists: Mutex<CompositionListRequests>,
@@ -1123,6 +1135,7 @@ impl BackendController {
             self_improvement_settings_gen: AtomicU64::new(0),
             self_improvement_project_gen: AtomicU64::new(0),
             self_improvement_export_gen: AtomicU64::new(0),
+            work_items_req_seq: AtomicU64::new(0),
             settings_order: Default::default(),
             quota_requests: Default::default(),
             composition_lists: Default::default(),
@@ -1541,7 +1554,8 @@ impl BackendController {
                     let raw_item_count = snap.items.len();
                     let views = build_thread_items(&snap);
                     let work_items = snap.work_items;
-                    Ok((title, status, views, raw_item_count, work_items))
+                    let seq = snap.seq;
+                    Ok((title, status, views, raw_item_count, work_items, seq))
                 });
             let _ = tx
                 .send(BackendMsg::ThreadLoaded {
@@ -1563,6 +1577,7 @@ impl BackendController {
         let Some(client) = self.client_slot.lock().expect("client").clone() else {
             return;
         };
+        let request_seq = self.work_items_req_seq.fetch_add(1, Ordering::AcqRel) + 1;
         let tx = self.ui_tx.clone();
         self.runtime.spawn(async move {
             let res = client
@@ -1573,10 +1588,12 @@ impl BackendController {
                     evidence_ref.as_deref(),
                 )
                 .await
-                .map_err(|e| e.to_string());
+                .map(|resp| (resp.work_items, resp.seq))
+                .map_err(|e| format_work_item_error_ko(&e));
             let _ = tx
                 .send(BackendMsg::WorkItemsUpdated {
                     session_id,
+                    request_seq,
                     result: res,
                 })
                 .await;
@@ -7175,6 +7192,43 @@ pub(crate) fn format_bot_channel_binding_error_ko(err: &DeskError) -> String {
     }
 }
 
+pub(crate) fn format_work_item_error_ko(err: &DeskError) -> String {
+    match err {
+        DeskError::SessionRevoked => "세션이 만료되었습니다. 다시 연결해 주세요.".to_string(),
+        DeskError::Transport(_) => {
+            "서버와 통신하지 못했습니다. 연결 상태를 확인한 뒤 다시 시도해 주세요.".to_string()
+        }
+        DeskError::HttpStatus { status, message } => {
+            let lower = message.to_ascii_lowercase();
+            if lower.contains("work_item_not_found") || *status == 404 {
+                return "작업 항목을 찾을 수 없습니다. 목록을 새로 불러온 뒤 다시 시도해 주세요."
+                    .to_string();
+            }
+            if lower.contains("work_item_evidence_required") || lower.contains("evidence_ref") {
+                return "완료 확인에는 완료 근거가 필요합니다.".to_string();
+            }
+            if lower.contains("invalid_work_item_status") || lower.contains("work_item_transition")
+            {
+                return "요청한 작업 상태로 변경할 수 없습니다.".to_string();
+            }
+            if lower.contains("estop_active") {
+                return "전체 정지 상태에서는 작업 항목을 변경할 수 없습니다.".to_string();
+            }
+            if lower.contains("host_boot_hold") {
+                return "호스트 재개 대기 중에는 작업 항목을 변경할 수 없습니다.".to_string();
+            }
+            if *status == 403 {
+                return "이 세션의 작업 항목을 변경할 권한이 없습니다.".to_string();
+            }
+            format!("작업 항목을 변경하지 못했습니다 (HTTP {status}).")
+        }
+        DeskError::Protocol(_) | DeskError::Decode(_) => {
+            "서버 응답 형식이 올바르지 않아 작업 목록을 반영하지 못했습니다.".to_string()
+        }
+        _ => "작업 항목을 변경하지 못했습니다.".to_string(),
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProjectRemoveFailure {
     Blocked(ProjectRemoveBlocker),
@@ -10947,5 +11001,58 @@ Idle: 2
         assert!(backend.accepts_self_improvement_project(conn2, p_req2));
         assert!(!backend.accepts_self_improvement_export(conn1, e_req2));
         assert!(backend.accepts_self_improvement_export(conn2, e_req2));
+    }
+
+    #[test]
+    fn format_work_item_error_ko_maps_all_errors_to_korean_without_raw_english() {
+        let cases = [
+            (
+                DeskError::SessionRevoked,
+                "세션이 만료되었습니다",
+            ),
+            (
+                DeskError::Transport("connection refused".to_string()),
+                "서버와 통신하지 못했습니다",
+            ),
+            (
+                DeskError::HttpStatus {
+                    status: 404,
+                    message: r#"{"code":"work_item_not_found"}"#.to_string(),
+                },
+                "작업 항목을 찾을 수 없습니다",
+            ),
+            (
+                DeskError::HttpStatus {
+                    status: 400,
+                    message: "work_item_evidence_required".to_string(),
+                },
+                "완료 근거가 필요합니다",
+            ),
+            (
+                DeskError::HttpStatus {
+                    status: 403,
+                    message: "forbidden".to_string(),
+                },
+                "권한이 없습니다",
+            ),
+            (
+                DeskError::Protocol("missing workItems".to_string()),
+                "서버 응답 형식이 올바르지 않아",
+            ),
+        ];
+        for (err, expected_ko) in cases {
+            let rendered = format_work_item_error_ko(&err);
+            assert!(
+                rendered.contains(expected_ko),
+                "expected '{expected_ko}' in '{rendered}'"
+            );
+            assert!(
+                !rendered.contains("connection refused")
+                    && !rendered.contains("missing workItems")
+                    && !rendered.contains("work_item_not_found")
+                    && !rendered.contains("forbidden"),
+                "raw english error leaked: {rendered}"
+            );
+        }
     }
 }

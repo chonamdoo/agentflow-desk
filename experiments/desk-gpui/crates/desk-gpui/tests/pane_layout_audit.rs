@@ -215,7 +215,9 @@ use crate::task_pane::{
     BotSidebarItem, RoomSidebarItem, SidebarCallbacks, TaskListPane, TaskSessionItem,
 };
 use crate::theme::{ThemeMode, ThemePalette};
-use crate::thread_pane::{ThreadItemView, ThreadPane, ThreadRoleKind};
+use crate::thread_pane::{
+    ThreadItemView, ThreadPane, ThreadRoleKind, WORK_ITEMS_LIST_MAX_H_PX,
+};
 use crate::ui_components::factory_stop::FactoryStopControl;
 use crate::ui_components::{
     ChildLayoutProbe, probe_div_children, render_connections_channel_chips,
@@ -1715,6 +1717,62 @@ fn sample_audit_work_items() -> Vec<SessionWorkItem> {
     ]
 }
 
+fn sample_bulk_audit_work_items(count: usize) -> Vec<SessionWorkItem> {
+    let statuses = [
+        "open",
+        "in_progress",
+        "blocked",
+        "verified_done",
+        "dropped_by_user",
+    ];
+    (0..count)
+        .map(|ix| {
+            let status = statuses[ix % statuses.len()];
+            SessionWorkItem {
+                id: format!("wi-bulk-{}", ix + 1),
+                session_id: "audit-work-items-sess".to_string(),
+                project_id: Some("p1".to_string()),
+                origin_turn_seq: (ix + 1) as i64,
+                title: format!(
+                    "대량 작업 항목 #{}: 다중 뷰포트 레이아웃·스크롤 상한 검증",
+                    ix + 1
+                ),
+                verbatim_constraint: Some(format!(
+                    "조건 #{}: 오버플로 0건 및 하단 대화·컴포저 가시 높이 유지",
+                    ix + 1
+                )),
+                status: status.to_string(),
+                evidence_ref: (status == "verified_done").then(|| "audit:verified".to_string()),
+                created_at: "2026-12-04T00:00:00Z".to_string(),
+                updated_at: "2026-12-04T00:00:00Z".to_string(),
+            }
+        })
+        .collect()
+}
+
+fn sample_audit_thread_messages(count: usize) -> Vec<ThreadItemView> {
+    (0..count)
+        .map(|ix| ThreadItemView {
+            id: format!("audit-msg-{ix}"),
+            badge: if ix % 2 == 0 {
+                "사용자".into()
+            } else {
+                "에이전트".into()
+            },
+            role_kind: if ix % 2 == 0 {
+                ThreadRoleKind::User
+            } else {
+                ThreadRoleKind::Assistant
+            },
+            body: format!(
+                "작업 목록 바가 펼쳐져도 하단 대화 본문과 컴포저가 가시 영역 안에 유지되는지 실측하는 메시지 {ix}"
+            ),
+            meta: None,
+            file_evidence: None,
+        })
+        .collect()
+}
+
 fn measure_thread_work_items_bar(
     window: &mut Window,
     cx: &mut App,
@@ -1725,7 +1783,9 @@ fn measure_thread_work_items_bar(
 ) {
     let center_w = win_w - SIDEBAR_W - DIFF_W;
     let pane_h = win_h - CHROME_H;
-    let work_items = sample_audit_work_items();
+    let sample_items = sample_audit_work_items();
+    let bulk_items = sample_bulk_audit_work_items(15);
+    let sample_messages = sample_audit_thread_messages(6);
 
     let pane = cx.new(|cx| {
         let mut p = ThreadPane::new(cx, Arc::new(|_| {}), Arc::new(|| {}), Arc::new(|| {}));
@@ -1734,22 +1794,30 @@ fn measure_thread_work_items_bar(
         p.session_title = "작업 목록 바 레이아웃 실측".to_string();
         p.session_status = "running".to_string();
         p.begin_session_load("audit-work-items-sess");
-        p.set_work_items("audit-work-items-sess".to_string(), work_items.clone());
+        p.set_items("audit-work-items-sess".to_string(), sample_messages.clone());
+        p.set_work_items("audit-work-items-sess".to_string(), sample_items.clone());
         p
     });
 
-    for expanded in [false, true] {
-        let state_label = if expanded { "expanded" } else { "collapsed" };
+    let cases: [(&str, bool, &[SessionWorkItem]); 3] = [
+        ("collapsed", false, &sample_items),
+        ("expanded", true, &sample_items),
+        ("expanded_bulk15", true, &bulk_items),
+    ];
+
+    for (state_label, expanded, items) in cases {
         let child_probe: ChildLayoutProbe = Rc::new(RefCell::new(Vec::new()));
-        let map_probe = new_probe();
+        let pane_probe = new_probe();
         pane.update(cx, |p, cx| {
+            p.set_work_items("audit-work-items-sess".to_string(), items.to_vec());
             p.work_items_expanded = expanded;
-            p.layout_probe = Some(Arc::clone(&map_probe));
+            p.layout_probe = Some(Arc::clone(&pane_probe));
             p.work_items_layout_probe = Some(Rc::clone(&child_probe));
             cx.notify();
         });
         let (outer, probed) =
             prepaint_entity_with_probe(pane.clone(), &child_probe, center_w, pane_h, window, cx);
+        let map = pane_probe.lock().expect("pane_probe").clone();
         pane.update(cx, |p, _| {
             p.layout_probe = None;
             p.work_items_layout_probe = None;
@@ -1757,69 +1825,139 @@ fn measure_thread_work_items_bar(
         let scope = format!("thread_work_items[{state_label}] {win_w}x{win_h} ({theme:?})");
         if px_f(outer.size.width) < center_w - EPS || px_f(outer.size.height) < pane_h - EPS {
             failures.push(format!(
-                "{scope}: collapsed outer ({:.1}x{:.1})",
+                "{scope}: {state_label} outer ({:.1}x{:.1}) smaller than expected ({center_w:.1}x{pane_h:.1})",
                 px_f(outer.size.width),
                 px_f(outer.size.height)
             ));
         }
-        let mut required_tags = vec![
-            "work-items-header[0]",
-            "work-items-header[1]",
-            "work-items-header-left[0]",
-            "work-items-header-left[1]",
-            "work-items-header-left[2]",
-            "work-items-header-actions[0]",
-            "work-items-header-actions[1]",
-        ];
-        let mut chip_exact = Vec::new();
-        if expanded {
-            required_tags.extend([
-                "work-items-rows[0]",
-                "work-items-rows[1]",
-                "work-items-rows[2]",
-                "work-items-rows[3]",
-                "work-items-row-0[0]",
-                "work-items-row-0[1]",
-                "work-items-row-1[0]",
-                "work-items-row-1[1]",
-                "work-items-row-2[0]",
-                "work-items-row-2[1]",
-                "work-items-row-3[0]",
-                "work-items-row-left-0[0]",
-                "work-items-row-left-0[1]",
-                "work-items-row-left-1[0]",
-                "work-items-row-left-1[1]",
-                "work-items-row-left-2[0]",
-                "work-items-row-left-2[1]",
-                "work-items-row-left-3[0]",
-                "work-items-row-left-3[1]",
-                "work-items-row-actions-0[0]",
-                "work-items-row-actions-0[1]",
-                "work-items-row-actions-1[0]",
-                "work-items-row-actions-1[1]",
-                "work-items-row-actions-2[0]",
-                "work-items-row-actions-2[1]",
-            ]);
-            chip_exact.extend([
-                "work-items-row-left-0[0]",
-                "work-items-row-left-1[0]",
-                "work-items-row-left-2[0]",
-                "work-items-row-left-3[0]",
-            ]);
+
+        for key in [
+            "work-items-header-left",
+            "work-items-header-actions",
+            "thread-list",
+            "thread-composer-hints",
+            "thread-composer-actions",
+            "thread-send-btn",
+        ] {
+            match map.get(key).copied() {
+                Some(b) => {
+                    let w = px_f(b.size.width);
+                    let h = px_f(b.size.height);
+                    if w <= 0.0 || h <= 0.0 {
+                        failures.push(format!(
+                            "{scope}: pane_probe '{key}' non-positive size ({w:.1}x{h:.1})"
+                        ));
+                    }
+                    if bottom_of(b) > bottom_of(outer) + EPS {
+                        failures.push(format!(
+                            "{scope}: pane_probe '{key}' clipped past pane bottom ({:.1} > {:.1})",
+                            bottom_of(b),
+                            bottom_of(outer)
+                        ));
+                    }
+                    if right_of(b) > right_of(outer) + EPS {
+                        failures.push(format!(
+                            "{scope}: pane_probe '{key}' clipped past pane right ({:.1} > {:.1})",
+                            right_of(b),
+                            right_of(outer)
+                        ));
+                    }
+                }
+                None => failures.push(format!("{scope}: missing pane_probe '{key}'")),
+            }
         }
+
+        let mut required_tags: Vec<String> = vec![
+            "work-items-bar[0]".to_string(),
+            "work-items-card-sections[0]".to_string(),
+            "work-items-header[0]".to_string(),
+            "work-items-header[1]".to_string(),
+            "work-items-header-left[0]".to_string(),
+            "work-items-header-left[1]".to_string(),
+            "work-items-header-left[2]".to_string(),
+            "work-items-header-actions[0]".to_string(),
+            "work-items-header-actions[1]".to_string(),
+        ];
+        let mut chip_exact: Vec<String> = Vec::new();
+        if expanded {
+            required_tags.push("work-items-card-sections[1]".to_string());
+            for (idx, item) in items.iter().enumerate() {
+                required_tags.push(format!("work-items-rows[{idx}]"));
+                required_tags.push(format!("work-items-row-{idx}[0]"));
+                required_tags.push(format!("work-items-row-left-{idx}[0]"));
+                required_tags.push(format!("work-items-row-left-{idx}[1]"));
+                chip_exact.push(format!("work-items-row-left-{idx}[0]"));
+                if item.is_open() {
+                    required_tags.push(format!("work-items-row-{idx}[1]"));
+                    required_tags.push(format!("work-items-row-actions-{idx}[0]"));
+                    required_tags.push(format!("work-items-row-actions-{idx}[1]"));
+                }
+            }
+        }
+        let required_refs: Vec<&str> = required_tags.iter().map(String::as_str).collect();
+        let chip_exact_refs: Vec<&str> = chip_exact.iter().map(String::as_str).collect();
         audit_probed_children(
             &scope,
             outer,
             &probed,
-            &required_tags,
+            &required_refs,
             &[
                 "work-items-header-left[",
                 "work-items-header-actions[",
                 "work-items-row-actions-",
             ],
-            &chip_exact,
+            &chip_exact_refs,
             failures,
         );
+
+        if expanded {
+            let mut measured_vh = 0.0_f32;
+            if let Some(viewport) =
+                require_probed_tag(&scope, &probed, "work-items-card-sections[1]", failures)
+            {
+                let vh = px_f(viewport.size.height);
+                measured_vh = vh;
+                if vh <= 0.0 || vh > WORK_ITEMS_LIST_MAX_H_PX + EPS {
+                    failures.push(format!(
+                        "{scope}: work-items scroll viewport height {vh:.1} outside (0, {:.1}]",
+                        WORK_ITEMS_LIST_MAX_H_PX
+                    ));
+                }
+            }
+            if let Some(bar) = require_probed_tag(&scope, &probed, "work-items-bar[0]", failures) {
+                let bh = px_f(bar.size.height);
+                let max_bar_h = WORK_ITEMS_LIST_MAX_H_PX + 140.0;
+                if bh > max_bar_h + EPS {
+                    failures.push(format!(
+                        "{scope}: work-items bar height {bh:.1} exceeds cap {max_bar_h:.1}"
+                    ));
+                }
+                if let Some(thread_list) = map.get("thread-list").copied() {
+                    let list_h = px_f(thread_list.size.height);
+                    let send_b = map
+                        .get("thread-send-btn")
+                        .copied()
+                        .map(bottom_of)
+                        .unwrap_or(0.0);
+                    println!(
+                        "[{scope}] bar_h={bh:.1} viewport_h={measured_vh:.1} thread_list_h={list_h:.1} send_b={send_b:.1}/{:.1}",
+                        bottom_of(outer)
+                    );
+                    if list_h < 40.0 {
+                        failures.push(format!(
+                            "{scope}: thread-list height {list_h:.1} crushed below 40.0px"
+                        ));
+                    }
+                    if px_f(thread_list.origin.y) + EPS < bottom_of(bar) {
+                        failures.push(format!(
+                            "{scope}: thread-list y {:.1} overlaps work-items-bar bottom {:.1}",
+                            px_f(thread_list.origin.y),
+                            bottom_of(bar)
+                        ));
+                    }
+                }
+            }
+        }
     }
 }
 

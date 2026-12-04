@@ -9140,6 +9140,41 @@ mod tests {
         assert!(!is_legacy_or_empty_bot_instructions(Some(
             ROOM_REDTEAM_VERIFIER_INSTRUCTIONS
         )));
+        let legacy_usability_critic = concat!(
+            "시니어 접근성·UX 비평가 기준으로 감상평 대신 측정 가능한 시각·조작·반응형 결함만 구체적으로 지적하세요.\n\n",
+            "1. 전문가 핵심 관점: 첫 화면 3초 내 핵심 행동 인지 여부, 정보 위계 혼잡, 다크/라이트 대비 깨짐, 좁은 모바일 폭 오버플로·잘림, 키보드·포커스 트랩을 우선 감사합니다.\n",
+            "2. 원시 1차 자료: 설명 문구 대신 실제 생성된 HTML/CSS/SVG 코드, 색상 토큰 값, 레이아웃 치수, 렌더링 캡처에서 출발합니다.\n",
+            "3. 방법·도구: WCAG 2.2 AA 대비(일반 4.5:1, 대형·UI 3:1), 44px(모바일 48dp) 터치 타깃, 360px/768px/1280px 뷰포트 깨짐을 수치로 점검하고 `@UI 디자인 봇`에게 수정 항목만 넘깁니다.\n",
+            "4. 객관적 검증 기준: 모든 지적에 정확한 요소·수치(예: 대비비, px 크기, 오버플로 폭)와 통과 기준을 명시합니다."
+        );
+        assert!(is_legacy_or_empty_bot_instructions(Some(
+            legacy_usability_critic
+        )));
+        assert!(!is_legacy_or_empty_bot_instructions(Some(
+            ROOM_USABILITY_A11Y_CRITIC_INSTRUCTIONS
+        )));
+        assert_eq!(
+            resolve_latest_template_instructions(
+                "usability-a11y-critic",
+                None,
+                "사용성·접근성 비평 봇",
+            ),
+            Some(ROOM_USABILITY_A11Y_CRITIC_INSTRUCTIONS)
+        );
+        let ui_preset = &BOT_QUICK_PRESETS[UI_DESIGN_PRESET_INDEX];
+        assert!(!ui_preset.role.contains('`'));
+        assert!(!ui_preset.role.contains("desk/multi-platform-ui-design"));
+        let ui_tpl = BOT_TEMPLATES
+            .iter()
+            .find(|t| t.id == UI_DESIGN_SLUG)
+            .expect("ui-design template");
+        for label in [ui_tpl.role, ui_tpl.summary, ui_tpl.sample_message] {
+            assert!(!label.contains('`'), "plain-text UI label must not contain backticks: {label}");
+            assert!(
+                !label.contains("desk/multi-platform-ui-design"),
+                "plain-text UI label must not expose internal skill path: {label}"
+            );
+        }
     }
 
     #[test]

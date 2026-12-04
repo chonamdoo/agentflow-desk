@@ -63,7 +63,7 @@ const DEEP_DRILL_PRESET: BotQuickPreset = BotQuickPreset {
 const UI_DESIGN_PRESET: BotQuickPreset = BotQuickPreset {
     slug_base: UI_DESIGN_SLUG,
     display_name: "UI 디자인",
-    role: "`desk/multi-platform-ui-design` 스킬로 4플랫폼(Desktop·Mobile Web·Android·iOS) DTCG 토큰과 자립형 프리뷰 HTML을 설계합니다.",
+    role: "4플랫폼(Desktop·Mobile Web·Android·iOS) 공통 디자인 토큰과 자립형 프리뷰 HTML을 설계합니다.",
     default_instructions: UI_DESIGN_DEFAULT_INSTRUCTIONS,
     execution_mode: BotExecutionMode::SinglePass.as_str(),
 };
@@ -737,10 +737,10 @@ pub const BOT_TEMPLATES: [BotTemplateItem; 34] = [
         ],
         category: PickerCategory::PlanningDocs,
         title: "UI 디자인",
-        role: "`desk/multi-platform-ui-design` 스킬로 4플랫폼(Desktop·Mobile Web·Android·iOS) DTCG 토큰과 자립형 프리뷰 HTML을 설계합니다.",
-        summary: "`desk/multi-platform-ui-design` 번들 스킬을 기준으로 Desktop(1280×800)·Mobile Web(390×844)·Android(412×915)·iOS(393×852) 네이티브 관용구와 W3C DTCG 공통 토큰, Dark·Light WCAG 2.2 AA 검증, 우측 미리보기 패널용 자립형 4플랫폼 프리뷰 HTML을 제작합니다.",
+        role: "4플랫폼(Desktop·Mobile Web·Android·iOS) 공통 디자인 토큰과 자립형 프리뷰 HTML을 설계합니다.",
+        summary: "Desktop(1280×800)·Mobile Web(390×844)·Android(412×915)·iOS(393×852) 화면 규칙과 W3C DTCG 공통 토큰, Dark·Light WCAG 2.2 AA 대비 검증, 우측 미리보기 패널용 자립형 4플랫폼 프리뷰 HTML을 제작합니다.",
         default_instructions: UI_DESIGN_DEFAULT_INSTRUCTIONS,
-        sample_message: "`desk/multi-platform-ui-design` 기준으로 `design-tokens.json`, 4플랫폼 구현 매핑표, 자립형 `ui-preview-4p.html`(4개 뷰포트 동시/탭 비교·Dark/Light·4가지 상태 토글)을 생성했습니다.",
+        sample_message: "4플랫폼 UI 디자인 기준으로 공통 디자인 토큰(design-tokens.json), 플랫폼별 구현 매핑표, 자립형 4플랫폼 프리뷰(ui-preview-4p.html: 4개 뷰포트 동시·탭 비교, Dark·Light, 4가지 상태 전환)를 생성했습니다.",
         sample_note: "외부 서버 없이 우측 미리보기 패널에서 4플랫폼 시안과 Dark/Light 전환을 바로 확인할 수 있습니다.",
         needs_setup: false,
         bundle_items: &[
@@ -1185,7 +1185,7 @@ const LEGACY_DISPLAY_NAME_INSTRUCTIONS: [(&str, &str); 4] = [
     ("딥드릴", DEEP_DRILL_DEFAULT_INSTRUCTIONS),
 ];
 
-const LEGACY_ROOM_PRESET_DEFAULT_INSTRUCTIONS: [&str; 14] = [
+const LEGACY_ROOM_PRESET_DEFAULT_INSTRUCTIONS: [&str; 15] = [
     "시장 규모, 경쟁사, 수치 근거를 출처 URL과 함께 구조화된 보고서로 정리합니다.",
     "칭찬 금지. 출처 없는 주장은 전부 표시하고 가장 약한 가정 3가지만 공격적으로 반박한 뒤 통과·보류·기각을 판정합니다.",
     "검증을 통과한 핵심 가치 1~2개만 반영해 DESIGN.md 토큰과 데스크톱·모바일 HTML/SVG 인터랙티브 목업을 생성합니다.",
@@ -1194,6 +1194,13 @@ const LEGACY_ROOM_PRESET_DEFAULT_INSTRUCTIONS: [&str; 14] = [
     "앞 단계 합의를 파일 단위 작업 목록과 검증 테스트 케이스로 변환합니다.",
     "요구사항에 맞는 UI 초안 시안과 캡처를 생성하고, 비평 지적 항목만 반영한 수정본을 만듭니다.",
     "색 대비(4.5:1), 44px 터치 타깃, 정보 위계, 모바일 좁은 폭 깨짐만 구체적으로 지적하고 @UI 디자인 봇에게 수정본을 요청합니다.",
+    concat!(
+        "시니어 접근성·UX 비평가 기준으로 감상평 대신 측정 가능한 시각·조작·반응형 결함만 구체적으로 지적하세요.\n\n",
+        "1. 전문가 핵심 관점: 첫 화면 3초 내 핵심 행동 인지 여부, 정보 위계 혼잡, 다크/라이트 대비 깨짐, 좁은 모바일 폭 오버플로·잘림, 키보드·포커스 트랩을 우선 감사합니다.\n",
+        "2. 원시 1차 자료: 설명 문구 대신 실제 생성된 HTML/CSS/SVG 코드, 색상 토큰 값, 레이아웃 치수, 렌더링 캡처에서 출발합니다.\n",
+        "3. 방법·도구: WCAG 2.2 AA 대비(일반 4.5:1, 대형·UI 3:1), 44px(모바일 48dp) 터치 타깃, 360px/768px/1280px 뷰포트 깨짐을 수치로 점검하고 `@UI 디자인 봇`에게 수정 항목만 넘깁니다.\n",
+        "4. 객관적 검증 기준: 모든 지적에 정확한 요소·수치(예: 대비비, px 크기, 오버플로 폭)와 통과 기준을 명시합니다."
+    ),
     "고객 피드백과 이슈를 빈도와 심각도별로 묶어 핵심 패턴을 요약합니다.",
     "당장 사용자 이탈을 부르는 치명적 결함과 재현 조건을 최우선으로 분리합니다.",
     "요약과 결함 분석을 바탕으로 이번 주 Top 3 우선순위와 보류 목록을 확정합니다.",
@@ -1351,6 +1358,9 @@ pub fn is_legacy_or_empty_bot_instructions(current: Option<&str>) -> bool {
             && trimmed.contains("brief-preview.html"))
         || (trimmed.starts_with("로컬 브라우저, Android 에뮬레이터, iOS 시뮬레이터에서 실제 화면을 관찰하고")
             && trimmed.contains("로컬 Desk HTTP QA API"))
+        || (trimmed.starts_with(
+            "시니어 접근성·UX 비평가 기준으로 감상평 대신 측정 가능한 시각·조작·반응형 결함만 구체적으로 지적하세요.",
+        ) && trimmed.contains("360px/768px/1280px"))
         || LEGACY_ROOM_PRESET_DEFAULT_INSTRUCTIONS
             .iter()
             .any(|legacy| *legacy == trimmed)

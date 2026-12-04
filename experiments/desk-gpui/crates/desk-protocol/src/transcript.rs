@@ -353,6 +353,15 @@ impl SessionWorkItem {
     }
 }
 
+/// Response payload from `GET /api/sessions/:id/work-items` or `PATCH /api/sessions/:id/work-items/:item_id`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionWorkItemsResponse {
+    pub work_items: Vec<SessionWorkItem>,
+    #[serde(default)]
+    pub seq: Option<u64>,
+}
+
 /// Response payload from `GET /api/sessions/:id/snapshot`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

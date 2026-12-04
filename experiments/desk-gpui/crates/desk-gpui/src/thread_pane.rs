@@ -58,16 +58,16 @@ use crate::selectable_text::{
 use crate::task_pane::normalize_session_title;
 use crate::theme::{
     StatusBadgeSpec, StatusTone, ThemeMode, ThemePalette, amber_rimmed_card,
-    badge_for_session_status, danger_pill_colors, primary_action_style, radius, spacing,
-    status_badge,
+    badge_for_session_status, danger_pill_colors, primary_action_style, radius, space, spacing,
+    status_badge, status_pill, type_scale,
 };
 use crate::ui_components::{
     BotMentionCandidate, ChildLayoutProbe, HoverPausableTimer, MentionSegment,
     UserMessageBubbleStyle, apply_at_mention, explain_inbox_approval_reason_ko,
     extract_at_mention_query, filter_mention_candidates, parse_mention_segments,
-    probe_div_children, render_approval_reason_callout, render_bot_mention_popup,
-    render_mcp_preview_tray, render_restart_recovery_card, render_user_message_bubble,
-    render_user_message_with_mentions,
+    probe_div_children, render_approval_reason_callout, render_block_scroll_viewport,
+    render_bot_mention_popup, render_mcp_preview_tray, render_restart_recovery_card,
+    render_user_message_bubble, render_user_message_with_mentions,
 };
 use crate::working_card::{
     WORKING_LATE_THRESHOLD_MS, WorkingCardCallbacks, WorkingCardData, WorkingDetails,
@@ -1302,6 +1302,53 @@ pub fn work_item_status_badge_spec(status: &str) -> StatusBadgeSpec {
     }
 }
 
+/// Maximum vertical height for the expanded work-items scroll viewport inside `ThreadPane`.
+pub const WORK_ITEMS_LIST_MAX_H_PX: f32 = 200.0;
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct WorkItemsOrderMarker {
+    ledger_seq: Option<u64>,
+    request_seq: Option<u64>,
+}
+
+fn should_apply_work_items_update(
+    last: Option<WorkItemsOrderMarker>,
+    incoming: WorkItemsOrderMarker,
+) -> bool {
+    let Some(prev) = last else {
+        return true;
+    };
+    match (prev.ledger_seq, incoming.ledger_seq) {
+        (Some(prev_seq), Some(next_seq)) => next_seq >= prev_seq,
+        (Some(_), None) => match (prev.request_seq, incoming.request_seq) {
+            (Some(prev_req), Some(next_req)) => next_req >= prev_req,
+            _ => false,
+        },
+        (None, Some(_)) => true,
+        (None, None) => match (prev.request_seq, incoming.request_seq) {
+            (Some(prev_req), Some(next_req)) => next_req >= prev_req,
+            _ => true,
+        },
+    }
+}
+
+fn merge_work_items_order(
+    last: Option<WorkItemsOrderMarker>,
+    incoming: WorkItemsOrderMarker,
+) -> WorkItemsOrderMarker {
+    let prev = last.unwrap_or_default();
+    WorkItemsOrderMarker {
+        ledger_seq: match (prev.ledger_seq, incoming.ledger_seq) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (a, b) => a.or(b),
+        },
+        request_seq: match (prev.request_seq, incoming.request_seq) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (a, b) => a.or(b),
+        },
+    }
+}
+
 /// Counts unfinished work items (`open`, `in_progress`, or `blocked`).
 pub fn count_open_work_items(items: &[SessionWorkItem]) -> usize {
     items.iter().filter(|item| item.is_open()).count()
@@ -1426,6 +1473,8 @@ pub struct ThreadPane {
     compact_suggestion_dismissed_sessions: std::collections::VecDeque<String>,
     pub work_items: Vec<SessionWorkItem>,
     work_items_session_id: Option<String>,
+    work_items_order: HashMap<String, WorkItemsOrderMarker>,
+    work_items_scroll_handle: ScrollHandle,
     pub work_items_expanded: bool,
     on_transition_work_item: Option<WorkItemTransitionHandler>,
     pub(crate) streaming_md_cache: Arc<Mutex<StreamingMarkdownCache>>,
@@ -1553,6 +1602,8 @@ impl ThreadPane {
             compact_suggestion_dismissed_sessions: std::collections::VecDeque::new(),
             work_items: Vec::new(),
             work_items_session_id: None,
+            work_items_order: HashMap::new(),
+            work_items_scroll_handle: ScrollHandle::new(),
             work_items_expanded: false,
             on_transition_work_item: None,
             streaming_md_cache: Arc::new(Mutex::new(StreamingMarkdownCache::default())),
@@ -1571,6 +1622,50 @@ impl ThreadPane {
             self.work_items_expanded = false;
         }
         self.work_items = items;
+    }
+
+    /// Applies a work-items update only when its ledger/request sequence is not older than the last applied update for that session.
+    pub fn apply_ordered_work_items(
+        &mut self,
+        session_id: String,
+        ledger_seq: Option<u64>,
+        request_seq: Option<u64>,
+        items: Vec<SessionWorkItem>,
+    ) -> bool {
+        let incoming = WorkItemsOrderMarker {
+            ledger_seq,
+            request_seq,
+        };
+        let last = self.work_items_order.get(&session_id).copied();
+        if !should_apply_work_items_update(last, incoming) {
+            return false;
+        }
+        self.work_items_order
+            .insert(session_id.clone(), merge_work_items_order(last, incoming));
+        self.set_work_items(session_id, items);
+        true
+    }
+
+    /// Returns true if a failed work-item request is not superseded by a newer request for the same session.
+    pub fn accepts_work_items_error(&mut self, session_id: &str, request_seq: u64) -> bool {
+        let last = self.work_items_order.get(session_id).copied();
+        if last
+            .and_then(|m| m.request_seq)
+            .is_some_and(|prev| request_seq < prev)
+        {
+            return false;
+        }
+        self.work_items_order.insert(
+            session_id.to_string(),
+            merge_work_items_order(
+                last,
+                WorkItemsOrderMarker {
+                    ledger_seq: None,
+                    request_seq: Some(request_seq),
+                },
+            ),
+        );
+        true
     }
 
     pub fn visible_work_items(&self) -> &[SessionWorkItem] {
@@ -1659,6 +1754,12 @@ impl ThreadPane {
             "펼치기"
         };
 
+        let count_label = if open_count > 0 {
+            format!("남은 작업 {open_count}건 · {done_count}/{total}")
+        } else {
+            format!("완료 {done_count}/{total}")
+        };
+
         let header_left = probe_div_children(
             child_probe,
             "work-items-header-left",
@@ -1666,12 +1767,12 @@ impl ThreadPane {
                 .flex()
                 .flex_wrap()
                 .items_center()
-                .gap(px(8.0))
+                .gap(px(space::S2U))
                 .child(
                     div()
                         .flex_shrink_0()
                         .whitespace_nowrap()
-                        .text_size(px(12.5))
+                        .text_size(px(type_scale::UI))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(rgb(palette.fg))
                         .child("작업 목록"),
@@ -1682,38 +1783,24 @@ impl ThreadPane {
                         .whitespace_nowrap()
                         .child(status_badge(palette, summary_spec)),
                 )
-                .child(
-                    div()
-                        .flex_shrink_0()
-                        .whitespace_nowrap()
-                        .px(px(7.0))
-                        .py(px(2.0))
-                        .rounded(px(radius::PILL))
-                        .bg(rgb(palette.s2))
-                        .border_1()
-                        .border_color(rgba(palette.line))
-                        .text_size(px(11.0))
-                        .text_color(rgb(palette.fg2))
-                        .child(if open_count > 0 {
-                            format!("남은 작업 {open_count}건 · {done_count}/{total}")
-                        } else {
-                            format!("완료 {done_count}/{total}")
-                        }),
-                ),
+                .child(status_pill(palette, "•", count_label, StatusTone::Idle)),
         );
 
-        let mut header_row = probe_div_children(
-            child_probe,
-            "work-items-header",
-            div()
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .justify_between()
-                .gap(px(8.0))
-                .when_some(probe.clone(), |el, p| {
+        let header_probe = probe.clone();
+        let header_child_probe = child_probe.cloned();
+        let mut header_row = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap(px(space::S2U))
+            .when(
+                header_probe.is_some() || header_child_probe.is_some(),
+                |el| {
                     el.on_children_prepainted(move |children, _, _| {
-                        if let Ok(mut map) = p.lock() {
+                        if let Some(p) = &header_probe
+                            && let Ok(mut map) = p.lock()
+                        {
                             if let Some(b) = children.first().copied() {
                                 map.insert("work-items-header-left", b);
                             }
@@ -1721,16 +1808,22 @@ impl ThreadPane {
                                 map.insert("work-items-header-actions", b);
                             }
                         }
+                        if let Some(cp) = &header_child_probe {
+                            let mut sink = cp.borrow_mut();
+                            for (ix, child) in children.iter().enumerate() {
+                                sink.push((format!("work-items-header[{ix}]"), *child));
+                            }
+                        }
                     })
-                })
-                .child(header_left),
-        );
+                },
+            )
+            .child(header_left);
 
         let mut actions_row = div()
             .flex()
             .flex_wrap()
             .items_center()
-            .gap(px(6.0))
+            .gap(px(space::S2U))
             .flex_shrink_0();
         if open_count > 0 {
             actions_row = actions_row.child(
@@ -1738,11 +1831,11 @@ impl ThreadPane {
                     .id("work-items-resume-unfinished")
                     .flex_shrink_0()
                     .whitespace_nowrap()
-                    .px(px(10.0))
-                    .py(px(4.0))
+                    .px(px(space::S3U))
+                    .py(px(space::S1U))
                     .rounded(px(radius::SM))
                     .bg(resume_bg)
-                    .text_size(px(11.5))
+                    .text_size(px(type_scale::XS2))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(resume_fg)
                     .cursor_pointer()
@@ -1757,14 +1850,14 @@ impl ThreadPane {
                 .id("work-items-toggle")
                 .flex_shrink_0()
                 .whitespace_nowrap()
-                .px(px(9.0))
-                .py(px(4.0))
+                .px(px(space::S3U))
+                .py(px(space::S1U))
                 .rounded(px(radius::SM))
                 .bg(rgb(palette.s2))
                 .hover(|s| s.bg(rgb(palette.s3)))
                 .border_1()
                 .border_color(rgba(palette.line2))
-                .text_size(px(11.5))
+                .text_size(px(type_scale::XS2))
                 .text_color(rgb(palette.fg2))
                 .cursor_pointer()
                 .on_click(cx.listener(|this, _, _, cx| {
@@ -1780,22 +1873,30 @@ impl ThreadPane {
         ));
 
         let mut card = div()
-            .id("thread-work-items-bar")
             .w_full()
-            .mt(px(8.0))
-            .px(px(12.0))
-            .py(px(8.0))
+            .mt(px(space::S2U))
+            .px(px(space::S3U))
+            .py(px(space::S2U))
             .rounded(px(radius::MD))
             .bg(rgb(palette.s1))
             .border_1()
             .border_color(rgba(palette.line2))
             .flex()
             .flex_col()
-            .gap(px(8.0))
+            .gap(px(space::S2U))
+            .when_some(child_probe.cloned(), |el, p| {
+                el.on_children_prepainted(move |children, _, _| {
+                    let mut sink = p.borrow_mut();
+                    for (ix, child) in children.iter().enumerate() {
+                        sink.push((format!("work-items-card-sections[{ix}]"), *child));
+                    }
+                })
+            })
+            .id("thread-work-items-bar")
             .child(header_row);
 
         if self.work_items_expanded {
-            let mut list_col = div().flex().flex_col().gap(px(6.0));
+            let mut list_col = div().w_full().flex().flex_col().gap(px(space::S1U));
             for (idx, item) in items.iter().enumerate() {
                 let badge = work_item_status_badge_spec(&item.status);
                 let item_id_confirm = item.id.clone();
@@ -1807,10 +1908,10 @@ impl ThreadPane {
                     .flex_1()
                     .flex()
                     .flex_col()
-                    .gap(px(2.0))
+                    .gap_0p5()
                     .child(
                         div()
-                            .text_size(px(12.5))
+                            .text_size(px(type_scale::UI))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(if is_open {
                                 rgb(palette.fg)
@@ -1827,7 +1928,7 @@ impl ThreadPane {
                 {
                     text_col = text_col.child(
                         div()
-                            .text_size(px(11.0))
+                            .text_size(px(type_scale::XS2))
                             .text_color(rgb(palette.fg3))
                             .child(format!("조건: {constraint}")),
                     );
@@ -1837,7 +1938,7 @@ impl ThreadPane {
                     .flex()
                     .flex_wrap()
                     .items_start()
-                    .gap(px(8.0))
+                    .gap(px(space::S2U))
                     .min_w(px(120.0))
                     .flex_1()
                     .when_some(child_probe.cloned(), |el, p| {
@@ -1858,8 +1959,8 @@ impl ThreadPane {
 
                 let mut row = div()
                     .w_full()
-                    .px(px(10.0))
-                    .py(px(6.0))
+                    .px(px(space::S3U))
+                    .py(px(space::S1U))
                     .rounded(px(radius::SM))
                     .bg(rgb(palette.s2))
                     .border_1()
@@ -1868,7 +1969,7 @@ impl ThreadPane {
                     .flex_wrap()
                     .items_start()
                     .justify_between()
-                    .gap(px(8.0))
+                    .gap(px(space::S2U))
                     .when_some(child_probe.cloned(), |el, p| {
                         el.on_children_prepainted(move |children, _, _| {
                             let mut sink = p.borrow_mut();
@@ -1887,7 +1988,7 @@ impl ThreadPane {
                         .flex()
                         .flex_wrap()
                         .items_center()
-                        .gap(px(6.0))
+                        .gap(px(space::S1U))
                         .flex_shrink_0()
                         .when_some(child_probe.cloned(), |el, p| {
                             el.on_children_prepainted(move |children, _, _| {
@@ -1907,14 +2008,14 @@ impl ThreadPane {
                                 ))))
                                 .flex_shrink_0()
                                 .whitespace_nowrap()
-                                .px(px(8.0))
-                                .py(px(3.0))
+                                .px(px(space::S2U))
+                                .py(px(space::S1U))
                                 .rounded(px(radius::SM))
                                 .bg(rgb(palette.s1))
                                 .hover(|s| s.bg(rgb(palette.s3)))
                                 .border_1()
                                 .border_color(rgba(palette.line2))
-                                .text_size(px(11.0))
+                                .text_size(px(type_scale::XS2))
                                 .text_color(rgb(palette.fg))
                                 .cursor_pointer()
                                 .on_click(cx.listener(move |this, _, _, _| {
@@ -1933,14 +2034,14 @@ impl ThreadPane {
                                 ))))
                                 .flex_shrink_0()
                                 .whitespace_nowrap()
-                                .px(px(8.0))
-                                .py(px(3.0))
+                                .px(px(space::S2U))
+                                .py(px(space::S1U))
                                 .rounded(px(radius::SM))
                                 .bg(rgb(palette.s1))
                                 .hover(|s| s.bg(rgb(palette.s3)))
                                 .border_1()
                                 .border_color(rgba(palette.line))
-                                .text_size(px(11.0))
+                                .text_size(px(type_scale::XS2))
                                 .text_color(rgb(palette.fg3))
                                 .cursor_pointer()
                                 .on_click(cx.listener(move |this, _, _, _| {
@@ -1956,10 +2057,17 @@ impl ThreadPane {
                 }
                 list_col = list_col.child(row);
             }
-            card = card.child(probe_div_children(child_probe, "work-items-rows", list_col));
+            let list_viewport = render_block_scroll_viewport(
+                "thread-work-items-scroll",
+                &self.work_items_scroll_handle,
+                probe_div_children(child_probe, "work-items-rows", list_col),
+            )
+            .flex_none()
+            .max_h(px(WORK_ITEMS_LIST_MAX_H_PX));
+            card = card.child(list_viewport);
         }
 
-        Some(centered_reading_row(card).flex_shrink_0())
+        Some(probe_div_children(child_probe, "work-items-bar", centered_reading_row(card)).flex_shrink_0())
     }
 
     pub fn set_session_context_tokens(
@@ -8745,19 +8853,80 @@ mod tests {
         assert!(!prompt.contains("마이그레이션 완료"));
         assert!(!prompt.contains("불필요한 옵션 제거"));
 
-        for (status, expected_label) in [
-            ("open", "대기"),
-            ("in_progress", "진행 중"),
-            ("blocked", "막힘"),
-            ("verified_done", "완료"),
-            ("dropped_by_user", "제외됨"),
+        for (status, expected_label, expected_tone) in [
+            ("open", "대기", StatusTone::Idle),
+            ("in_progress", "진행 중", StatusTone::Running),
+            ("blocked", "막힘", StatusTone::Needs),
+            ("verified_done", "완료", StatusTone::Done),
+            ("dropped_by_user", "제외됨", StatusTone::Idle),
         ] {
             let spec = work_item_status_badge_spec(status);
             assert_eq!(spec.label, expected_label);
+            assert_eq!(spec.tone, expected_tone);
             for mode in [ThemeMode::Dark, ThemeMode::Light] {
                 let palette = ThemePalette::for_mode(mode);
+                let (fg, bg, border) = palette.badge_colors(spec.tone);
+                assert_ne!(fg, Hsla::from(bg));
+                assert!(bg.a > 0.0 && border.a > 0.0);
                 let _ = status_badge(palette, spec);
             }
         }
+    }
+
+    #[test]
+    fn work_items_order_rejects_stale_ledger_and_request_sequences() {
+        let initial = WorkItemsOrderMarker {
+            ledger_seq: Some(10),
+            request_seq: Some(2),
+        };
+        assert!(!should_apply_work_items_update(
+            Some(initial),
+            WorkItemsOrderMarker {
+                ledger_seq: Some(9),
+                request_seq: Some(3),
+            }
+        ));
+        assert!(should_apply_work_items_update(
+            Some(initial),
+            WorkItemsOrderMarker {
+                ledger_seq: Some(10),
+                request_seq: None,
+            }
+        ));
+        assert!(should_apply_work_items_update(
+            Some(initial),
+            WorkItemsOrderMarker {
+                ledger_seq: Some(11),
+                request_seq: Some(1),
+            }
+        ));
+        assert!(!should_apply_work_items_update(
+            Some(initial),
+            WorkItemsOrderMarker {
+                ledger_seq: None,
+                request_seq: Some(1),
+            }
+        ));
+        assert!(should_apply_work_items_update(
+            Some(initial),
+            WorkItemsOrderMarker {
+                ledger_seq: None,
+                request_seq: Some(3),
+            }
+        ));
+        let merged = merge_work_items_order(
+            Some(initial),
+            WorkItemsOrderMarker {
+                ledger_seq: Some(12),
+                request_seq: Some(1),
+            },
+        );
+        assert_eq!(
+            merged,
+            WorkItemsOrderMarker {
+                ledger_seq: Some(12),
+                request_seq: Some(2),
+            }
+        );
     }
 }

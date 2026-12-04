@@ -5938,7 +5938,7 @@ impl DeskApp {
                     return;
                 }
                 match result {
-                    Ok((title, status, items, raw_count, work_items)) => {
+                    Ok((title, status, items, raw_count, work_items, snap_seq)) => {
                         let clean_title = normalize_session_title(&title);
                         let prev_running = self.last_active_session_was_running;
                         let now_running = is_active_turn_status(&status);
@@ -5948,7 +5948,12 @@ impl DeskApp {
                             pane.session_title = clean_title;
                             pane.session_status = status;
                             pane.set_items(session_id.clone(), items);
-                            pane.set_work_items(session_id.clone(), work_items);
+                            pane.apply_ordered_work_items(
+                                session_id.clone(),
+                                Some(snap_seq),
+                                None,
+                                work_items,
+                            );
                             pane.sync_working_timer(cx);
                             pane.error_message = None;
                             cx.notify();
@@ -5973,22 +5978,34 @@ impl DeskApp {
                     }
                 }
             }
-            BackendMsg::WorkItemsUpdated { session_id, result } => {
+            BackendMsg::WorkItemsUpdated {
+                session_id,
+                request_seq,
+                result,
+            } => {
                 if self.active_session_id.as_deref() != Some(session_id.as_str()) {
                     return;
                 }
                 match result {
-                    Ok(work_items) => {
+                    Ok((work_items, seq)) => {
                         self.thread_pane.update(cx, |pane, cx| {
-                            pane.set_work_items(session_id, work_items);
-                            pane.error_message = None;
-                            cx.notify();
+                            if pane.apply_ordered_work_items(
+                                session_id,
+                                seq,
+                                Some(request_seq),
+                                work_items,
+                            ) {
+                                pane.error_message = None;
+                                cx.notify();
+                            }
                         });
                     }
                     Err(err) => {
                         self.thread_pane.update(cx, |pane, cx| {
-                            pane.error_message = Some(err);
-                            cx.notify();
+                            if pane.accepts_work_items_error(&session_id, request_seq) {
+                                pane.error_message = Some(err);
+                                cx.notify();
+                            }
                         });
                     }
                 }

@@ -878,6 +878,22 @@ impl DeskClient {
         decode_json_response(response).await
     }
 
+    /// Calls `GET /api/sessions/:id/work-items` to fetch the persistent work-item ledger.
+    pub async fn get_session_work_items(
+        &self,
+        session_id: &str,
+    ) -> Result<crate::transcript::SessionWorkItemsResponse, DeskError> {
+        let url = self.session_url(session_id, "work-items")?;
+        let response = self
+            .authorized_request(Method::GET, url)?
+            .send()
+            .await
+            .map_err(|err| DeskError::Transport(err.to_string()))?;
+
+        let value: serde_json::Value = decode_json_response(response).await?;
+        parse_work_items_response(value)
+    }
+
     /// Calls `PATCH /api/sessions/:id/work-items/:item_id` to transition status and optional completion evidence.
     pub async fn transition_session_work_item(
         &self,
@@ -885,7 +901,7 @@ impl DeskClient {
         item_id: &str,
         status: &str,
         evidence_ref: Option<&str>,
-    ) -> Result<Vec<crate::transcript::SessionWorkItem>, DeskError> {
+    ) -> Result<crate::transcript::SessionWorkItemsResponse, DeskError> {
         let mut url = self.session_url(session_id, "work-items")?;
         url.path_segments_mut()
             .map_err(|()| DeskError::InvalidConfig("base URL cannot be a base".to_string()))?
@@ -907,11 +923,7 @@ impl DeskClient {
             .map_err(|err| DeskError::Transport(err.to_string()))?;
 
         let value: serde_json::Value = decode_json_response(response).await?;
-        let items_val = value
-            .get("workItems")
-            .cloned()
-            .unwrap_or_else(|| serde_json::Value::Array(Vec::new()));
-        serde_json::from_value(items_val).map_err(DeskError::Decode)
+        parse_work_items_response(value)
     }
 
     /// Calls `POST /api/sessions/:id/messages` to send, queue, or steer a user message.
@@ -1602,6 +1614,27 @@ async fn response_bytes(response: reqwest::Response) -> Result<impl AsRef<[u8]>,
         });
     }
     Ok(bytes)
+}
+
+fn parse_work_items_response(
+    value: serde_json::Value,
+) -> Result<crate::transcript::SessionWorkItemsResponse, DeskError> {
+    let items_val = value.get("workItems").ok_or_else(|| {
+        DeskError::Protocol("work-items response missing required 'workItems' array".to_string())
+    })?;
+    if !items_val.is_array() {
+        return Err(DeskError::Protocol(
+            "work-items response 'workItems' field must be an array".to_string(),
+        ));
+    }
+    let work_items = serde_json::from_value(items_val.clone()).map_err(DeskError::Decode)?;
+    let seq = match value.get("seq") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(raw) => Some(raw.as_u64().ok_or_else(|| {
+            DeskError::Protocol("work-items response 'seq' must be an unsigned integer".to_string())
+        })?),
+    };
+    Ok(crate::transcript::SessionWorkItemsResponse { work_items, seq })
 }
 
 #[cfg(test)]
@@ -2658,6 +2691,102 @@ mod tests {
         ));
         let resp = client.refresh_provider_models(" agy ").await.unwrap();
         assert_eq!(resp["provider"], "agy");
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn work_items_endpoints_fail_fast_when_work_items_array_missing_and_parse_seq() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            for step in 0..4 {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 4096];
+                let n = tokio::io::AsyncReadExt::read(&mut stream, &mut buf)
+                    .await
+                    .unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let resp_body = match step {
+                    0 => {
+                        assert!(req.starts_with("GET /api/sessions/s-wi/work-items HTTP/1.1"));
+                        json!({ "sessionId": "s-wi" }).to_string()
+                    }
+                    1 => {
+                        assert!(req.starts_with("GET /api/sessions/s-wi/work-items HTTP/1.1"));
+                        json!({
+                            "sessionId": "s-wi",
+                            "workItems": [{
+                                "id": "wi-1",
+                                "sessionId": "s-wi",
+                                "originTurnSeq": 1,
+                                "title": "작업 확인",
+                                "status": "open"
+                            }],
+                            "seq": 12
+                        })
+                        .to_string()
+                    }
+                    2 => {
+                        assert!(
+                            req.starts_with("PATCH /api/sessions/s-wi/work-items/wi-1 HTTP/1.1")
+                        );
+                        json!({ "sessionId": "s-wi", "workItems": "invalid" }).to_string()
+                    }
+                    _ => {
+                        assert!(
+                            req.starts_with("PATCH /api/sessions/s-wi/work-items/wi-1 HTTP/1.1")
+                        );
+                        json!({
+                            "sessionId": "s-wi",
+                            "workItems": [{
+                                "id": "wi-1",
+                                "sessionId": "s-wi",
+                                "originTurnSeq": 1,
+                                "title": "작업 확인",
+                                "status": "verified_done",
+                                "evidenceRef": "user_confirmed"
+                            }],
+                            "seq": 13
+                        })
+                        .to_string()
+                    }
+                };
+                let http_resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    resp_body.len(),
+                    resp_body
+                );
+                tokio::io::AsyncWriteExt::write_all(&mut stream, http_resp.as_bytes())
+                    .await
+                    .unwrap();
+            }
+        });
+
+        let cfg = DeskConfig::new(format!("http://{addr}"), "test-token").unwrap();
+        let client = DeskClient::new(cfg).unwrap();
+
+        let missing_err = client.get_session_work_items("s-wi").await.unwrap_err();
+        assert!(matches!(missing_err, DeskError::Protocol(_)));
+
+        let loaded = client.get_session_work_items("s-wi").await.unwrap();
+        assert_eq!(loaded.work_items.len(), 1);
+        assert_eq!(loaded.work_items[0].id, "wi-1");
+        assert_eq!(loaded.seq, Some(12));
+
+        let non_array_err = client
+            .transition_session_work_item("s-wi", "wi-1", "verified_done", Some("user_confirmed"))
+            .await
+            .unwrap_err();
+        assert!(matches!(non_array_err, DeskError::Protocol(_)));
+
+        let transitioned = client
+            .transition_session_work_item("s-wi", "wi-1", "verified_done", Some("user_confirmed"))
+            .await
+            .unwrap();
+        assert_eq!(transitioned.work_items.len(), 1);
+        assert_eq!(transitioned.work_items[0].status, "verified_done");
+        assert_eq!(transitioned.seq, Some(13));
+
         server.await.unwrap();
     }
 }
